@@ -2,6 +2,7 @@ import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
 import {
   readClassroom,
+  readClassroomPoll,
   saveNotes,
   renameClassroom,
   deleteClassroom,
@@ -37,6 +38,28 @@ export const GET = (req: Request, ctx: Context) =>
     const owner = user(req);
     const id = identifier.parse((await ctx.params).id);
     const url = new URL(req.url);
+    const segmentsParam = url.searchParams.get("segments");
+    const knownRevisionParam = url.searchParams.get("knownRevision");
+    const knownAnalysisCountParam = url.searchParams.get("knownAnalysisCount");
+    if (
+      segmentsParam === "0" &&
+      knownRevisionParam !== null &&
+      knownAnalysisCountParam !== null
+    ) {
+      const nonNegativeIntString = z.string().regex(/^\d+$/).transform(Number);
+      const known = z
+        .object({
+          revision: nonNegativeIntString,
+          analysisCount: nonNegativeIntString,
+          latestAnalysisId: z.string().max(256),
+        })
+        .parse({
+          revision: knownRevisionParam,
+          analysisCount: knownAnalysisCountParam,
+          latestAnalysisId: url.searchParams.get("knownLatestAnalysisId") ?? "",
+        });
+      return json(await readClassroomPoll(owner, id, known));
+    }
     const cursor = z.coerce
       .number()
       .int()
@@ -47,7 +70,7 @@ export const GET = (req: Request, ctx: Context) =>
         owner,
         id,
         cursor,
-        url.searchParams.get("segments") === "0" ? 0 : 100,
+        segmentsParam === "0" ? 0 : 100,
       ),
     );
   });
