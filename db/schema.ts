@@ -25,8 +25,15 @@ export const segments = sqliteTable(
     english: text("english").notNull(),
     chinese: text("chinese").notNull().default(""),
     translationGroup: text("translation_group").notNull().default("[]"),
+    translationAnchorId: text("translation_anchor_id"),
   },
-  (t) => [index("idx_segments_classroom_seq").on(t.classroomId, t.seq)],
+  (t) => [
+    index("idx_segments_classroom_seq").on(t.classroomId, t.seq),
+    index("idx_segments_classroom_anchor").on(
+      t.classroomId,
+      t.translationAnchorId,
+    ),
+  ],
 );
 export const analyses = sqliteTable(
   "analyses",
