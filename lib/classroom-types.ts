@@ -36,6 +36,12 @@ export type ClassroomData = {
   analyses: Analysis[];
   nextCursor: number | null;
 };
+export type ClassroomPage = {
+  classroom?: Classroom;
+  segments: Segment[];
+  analyses?: Analysis[];
+  nextCursor: number | null;
+};
 export const LIVE_MODEL = "gemini-3.5-transcribe-live";
 export const TRANSLATION_MODEL = "deepseek-flash";
 export const formatTime = (ms: number) => {

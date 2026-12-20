@@ -42,12 +42,14 @@ export const GET = (req: Request, ctx: Context) =>
       .int()
       .nonnegative()
       .parse(url.searchParams.get("cursor") || 0);
+    const includeMeta = url.searchParams.get("meta") !== "0";
     return json(
       await readClassroom(
         owner,
         id,
         cursor,
         url.searchParams.get("segments") === "0" ? 0 : 100,
+        includeMeta,
       ),
     );
   });

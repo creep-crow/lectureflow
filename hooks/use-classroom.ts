@@ -100,6 +100,7 @@ export function useClassroom() {
     started = useRef(0),
     offset = useRef(0),
     loading = useRef(0),
+    loadAbort = useRef<AbortController | null>(null),
     queue = useRef(
       new Map<string, { classroomId: string; segment: Segment }>(),
     ),
@@ -433,6 +434,7 @@ export function useClassroom() {
     window.addEventListener("beforeunload", unload);
     return () => {
       abort.abort();
+      loadAbort.current?.abort();
       clearInterval(timer);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
@@ -474,37 +476,33 @@ export function useClassroom() {
       setError("请先停止听讲、保存笔记，并等待转写与翻译同步完成。");
       return;
     }
+    loadAbort.current?.abort();
+    const abort = new AbortController();
+    loadAbort.current = abort;
     const version = ++loading.current;
     setBusy(true);
     setError("");
     try {
-      let cursor: number | null = 0;
-      let all: Segment[] = [];
-      let first: ClassroomData | undefined;
-      do {
-        const data: ClassroomData = await api(
-          "/api/classrooms/" + id + "?cursor=" + cursor,
-        );
-        if (version !== loading.current) return;
-        first ??= data;
-        all = all.concat(data.segments);
-        cursor = data.nextCursor;
-      } while (cursor !== null);
-      currentRef.current = first!.classroom;
+      const data = await readFullClassroom(id, abort.signal);
+      if (abort.signal.aborted || version !== loading.current) return;
+      currentRef.current = data.classroom;
       resetSemantic();
-      setCurrent(first!.classroom);
+      setCurrent(data.classroom);
       updateSegments(() =>
-        all.map((s) => ({ ...s, translationError: !s.chinese })),
+        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
       );
-      setNotes(first!.classroom.notes);
-      setAnalyses(first!.analyses);
+      setNotes(data.classroom.notes);
+      setAnalyses(data.analyses);
       setDemo(false);
       setDirty(false);
-      setElapsed(all.at(-1)?.offset_ms || 0);
+      setElapsed(data.segments.at(-1)?.offset_ms || 0);
     } catch (e) {
-      report(e);
+      if (!abort.signal.aborted && version === loading.current) report(e);
     } finally {
-      if (version === loading.current) setBusy(false);
+      if (version === loading.current) {
+        if (loadAbort.current === abort) loadAbort.current = null;
+        setBusy(false);
+      }
     }
   }
   async function newClassroom(title: string) {

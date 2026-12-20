@@ -168,7 +168,13 @@ export async function POST(req: Request) {
           })
           .strict()
           .parse(call.arguments);
-        result = await readClassroom(owner, a.classroom_id, a.cursor, a.limit);
+        result = await readClassroom(
+          owner,
+          a.classroom_id,
+          a.cursor,
+          a.limit,
+          a.cursor === 0,
+        );
       } else if (call.name === "read_notes") {
         const a = z
           .object({ classroom_id: identifier })

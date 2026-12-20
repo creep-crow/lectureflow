@@ -49,10 +49,10 @@ try {
     first.callTool({ name: 'read_classroom', arguments: { classroom_id: fixture.id, limit: 1 } }),
     second.callTool({ name: 'read_notes', arguments: { classroom_id: fixture.id } }),
   ]);
-  check(page.structuredContent.segments[0].id === rows[0].id && page.structuredContent.nextCursor !== null, 'concurrent clients preserve transcript pagination');
+  check(page.structuredContent.segments[0].id === rows[0].id && page.structuredContent.nextCursor !== null && !!page.structuredContent.classroom && Array.isArray(page.structuredContent.analyses), 'concurrent clients preserve transcript pagination');
   check(notes.structuredContent.notes === 'Review the meaning of a derivative.', 'second client reads shared personal notes');
   const tail = await second.callTool({ name: 'read_classroom', arguments: { classroom_id: fixture.id, cursor: page.structuredContent.nextCursor, limit: 1 } });
-  check(tail.structuredContent.segments[0].id === rows[1].id && tail.structuredContent.nextCursor === null, 'second client finishes the same classroom pagination');
+  check(tail.structuredContent.segments[0].id === rows[1].id && tail.structuredContent.nextCursor === null && !('classroom' in tail.structuredContent) && !('analyses' in tail.structuredContent), 'second client finishes the same classroom pagination without redundant metadata');
   check((await first.listPrompts()).prompts[0].name === 'summarize_classroom', 'SDK discovers summary template');
   const prompt = await first.getPrompt({ name: 'summarize_classroom', arguments: { classroom_id: fixture.id, language: 'en' } });
   check(prompt.messages[0].content.text.includes(fixture.id) && prompt.messages[0].content.text.includes('English'), 'SDK fetches classroom-specific English prompt');
