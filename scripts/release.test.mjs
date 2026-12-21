@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import {
   normalizeLineEndings,
   normalizeTag,
   packageRelease,
+  resolveTarCommand,
   validateReleaseMetadata,
   verifyChecksums,
 } from "./package-release.mjs";
@@ -133,21 +134,21 @@ test("packageRelease creates verifiable .zip and .tar.gz archives with expected 
     const notesText = await readFile(result.notesPath, "utf8");
     assert.match(notesText, new RegExp(`^## ${result.version.replace(/\./g, "\\.")}`));
 
+    const tarCommand = resolveTarCommand();
+
     // Extract .tar.gz
     await rm(extractTarDir, { recursive: true, force: true });
-    const mkdirTar = spawnSync(process.execPath, ["-e", `require("node:fs").mkdirSync(process.argv[1], { recursive: true })`, extractTarDir]);
-    assert.equal(mkdirTar.status, 0);
-    const untar = spawnSync("tar", ["-xzf", result.tarPath, "-C", extractTarDir], {
+    await mkdir(extractTarDir, { recursive: true });
+    const untar = spawnSync(tarCommand, ["-xzf", result.tarPath, "-C", extractTarDir], {
       encoding: "utf8",
     });
     assert.equal(untar.status, 0, untar.stderr);
 
     // Extract .zip
-    const mkdirZip = spawnSync(process.execPath, ["-e", `require("node:fs").mkdirSync(process.argv[1], { recursive: true })`, extractZipDir]);
-    assert.equal(mkdirZip.status, 0);
+    await mkdir(extractZipDir, { recursive: true });
     const unzip =
       process.platform === "win32"
-        ? spawnSync("tar", ["-xf", result.zipPath, "-C", extractZipDir], {
+        ? spawnSync(tarCommand, ["-xf", result.zipPath, "-C", extractZipDir], {
             encoding: "utf8",
           })
         : spawnSync("unzip", ["-q", result.zipPath, "-d", extractZipDir], {
@@ -192,9 +193,8 @@ test("packageRelease creates verifiable .zip and .tar.gz archives with expected 
   }
 });
 
-test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split jobs, and safe env passing", async () => {
-  const workflowPath = join(REPO_ROOT, ".github", "workflows", "release.yml");
-  const content = await readFile(workflowPath, "utf8");
+function assertValidReleaseWorkflow(rawContent) {
+  const content = String(rawContent).replace(/\r\n/g, "\n");
 
   // Trigger on vX.Y.Z tags and workflow_dispatch
   assert.match(content, /tags:\s*\n\s*-\s*["']?v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+["']?/);
@@ -229,7 +229,7 @@ test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split
   }
 
   // No run: block may interpolate ${{ ... }}
-  const lines = content.split(/\r?\n/);
+  const lines = content.split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const runMatch = /^(\s*)run:\s*(.*)$/.exec(lines[i]);
     if (!runMatch) continue;
@@ -252,4 +252,12 @@ test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split
       }
     }
   }
+}
+
+test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split jobs, and safe env passing", async () => {
+  const workflowPath = join(REPO_ROOT, ".github", "workflows", "release.yml");
+  const rawContent = await readFile(workflowPath, "utf8");
+  assertValidReleaseWorkflow(rawContent);
+  // Also verify CRLF checkouts (e.g. Windows runners with core.autocrlf=true)
+  assertValidReleaseWorkflow(rawContent.replace(/\r?\n/g, "\r\n"));
 });

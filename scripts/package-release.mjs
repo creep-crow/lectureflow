@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   appendFile,
   chmod,
@@ -11,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SEMVER_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+$/;
@@ -249,6 +250,19 @@ function listTrackedFiles(repoRoot) {
     .sort((a, b) => a.localeCompare(b));
 }
 
+export function resolveTarCommand() {
+  if (process.platform === "win32") {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+    if (systemRoot) {
+      const systemTar = join(systemRoot, "System32", "tar.exe");
+      if (existsSync(systemTar)) {
+        return systemTar;
+      }
+    }
+  }
+  return "tar";
+}
+
 function createZipArchive(stagingParent, rootName, destZipPath) {
   const zipAttempt = spawnSync("zip", ["-rq", destZipPath, rootName], {
     cwd: stagingParent,
@@ -258,7 +272,14 @@ function createZipArchive(stagingParent, rootName, destZipPath) {
     return;
   }
   if (process.platform === "win32") {
-    runCommandOrThrow("tar", ["-a", "-cf", destZipPath, "-C", stagingParent, rootName]);
+    runCommandOrThrow(resolveTarCommand(), [
+      "-a",
+      "-cf",
+      destZipPath,
+      "-C",
+      stagingParent,
+      rootName,
+    ]);
     return;
   }
   if (zipAttempt.error) {
@@ -270,7 +291,13 @@ function createZipArchive(stagingParent, rootName, destZipPath) {
 }
 
 function createTarGzArchive(stagingParent, rootName, destTarPath) {
-  runCommandOrThrow("tar", ["-czf", destTarPath, "-C", stagingParent, rootName]);
+  runCommandOrThrow(resolveTarCommand(), [
+    "-czf",
+    destTarPath,
+    "-C",
+    stagingParent,
+    rootName,
+  ]);
 }
 
 export async function sha256File(filePath) {
@@ -328,7 +355,9 @@ export async function packageRelease({
 
   const relOutDir = relative(root, resolvedOutDir);
   const extraExcluded =
-    relOutDir && !relOutDir.startsWith("..") ? [relOutDir] : [];
+    relOutDir && !isAbsolute(relOutDir) && !relOutDir.startsWith("..")
+      ? [relOutDir]
+      : [];
 
   const trackedFiles = listTrackedFiles(root);
   const includedFiles = trackedFiles.filter(
