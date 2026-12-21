@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -40,7 +41,11 @@ function createD1Adapter(sqlite, onQuery) {
       const results = [];
       sqlite.exec("BEGIN");
       try {
-        for (const s of stmts) results.push(await s.run());
+        for (const s of stmts) {
+          results.push(
+            /^\s*SELECT\b/i.test(s._sql) ? await s.all() : await s.run(),
+          );
+        }
         sqlite.exec("COMMIT");
       } catch (error) {
         sqlite.exec("ROLLBACK");
@@ -646,4 +651,275 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
   assert.equal(afterSplit[3].translation_anchor_id, null);
 
   sqlite.close();
+});
+
+async function createDisposableDiskDb() {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lectureflow-store-"));
+  const dbPath = path.join(dir, "test.sqlite");
+  const sqlite = new DatabaseSync(dbPath);
+  for (const file of await migrationFiles()) {
+    await execMigration(sqlite, file.fullPath);
+  }
+  activeDb = createD1Adapter(sqlite);
+  return {
+    sqlite,
+    dbPath,
+    reopen() {
+      sqlite.close();
+      const reopened = new DatabaseSync(dbPath);
+      activeDb = createD1Adapter(reopened);
+      return reopened;
+    },
+    async cleanup(conn) {
+      try {
+        conn?.close();
+      } catch {
+        // already closed
+      }
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("Atomic failure test: rejected saveSegments leaves zero orphan rows and unchanged segments_revision after restart", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-atomic";
+    const room = await store.createClassroom(owner, "Atomic Batch Class");
+    const s1 = {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "First sentence.",
+      chinese: "第一句与第二句。",
+      translation_group: [],
+    };
+    const s2 = {
+      id: crypto.randomUUID(),
+      offset_ms: 2000,
+      english: "Second sentence.",
+      chinese: "",
+      translation_group: [],
+    };
+    s1.translation_group = [s1.id, s2.id];
+    await store.saveSegments(owner, room.id, [s1, s2]);
+
+    const revBefore = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(revBefore.segments_revision, 1);
+    assert.equal(revBefore.revision, 0);
+
+    // Case 1: New segment s3 grouped with already-grouped s2 (conflict / out-of-order -> 409)
+    const s3 = {
+      id: crypto.randomUUID(),
+      offset_ms: 3000,
+      english: "Third sentence.",
+      chinese: "冲突分组。",
+      translation_group: [],
+    };
+    s3.translation_group = [s3.id, s2.id];
+    await assert.rejects(
+      () => store.saveSegments(owner, room.id, [s3]),
+      (err) => err.status === 409,
+    );
+
+    // Case 2: Existing s2 attempting to re-group with new s3 -> 409, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s2, chinese: "抢占分组", translation_group: [s2.id, s3.id] },
+          { ...s3, chinese: "", translation_group: [] },
+        ]),
+      (err) => err.status === 409,
+    );
+
+    // Case 3: Duplicate IDs in batch -> 400, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s3, chinese: "重复1", translation_group: [] },
+          { ...s3, chinese: "重复2", translation_group: [] },
+        ]),
+      (err) => err.status === 400,
+    );
+
+    // Case 4: Empty translation text on grouped segment -> 400, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s3, chinese: "   ", translation_group: [s3.id] },
+        ]),
+      (err) => err.status === 400,
+    );
+
+    // Reopen SQLite file to simulate restart and read back
+    conn = ctx.reopen();
+    const countS3 = conn
+      .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+      .get(s3.id);
+    assert.equal(countS3.n, 0);
+    const revAfter = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(revAfter.segments_revision, revBefore.segments_revision);
+    assert.equal(revAfter.revision, 0);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Multi-tab sync and resume test: saveSegments bumps segments_revision only and readClassroomPoll detects change after restart", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-sync";
+    const room = await store.createClassroom(owner, "Multi-tab Class");
+    assert.equal(room.revision, 0);
+    assert.equal(room.segments_revision, 0);
+
+    const seg = {
+      id: crypto.randomUUID(),
+      offset_ms: 120000,
+      english: "Segment saved in Tab A.",
+      chinese: "在标签页 A 保存的片段。",
+      translation_group: [],
+    };
+    await store.saveSegments(owner, room.id, [seg]);
+
+    // Reopen database to simulate restart
+    conn = ctx.reopen();
+    const row = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(row.segments_revision, 1);
+    assert.equal(row.revision, 0);
+
+    // Tab B polling with knownSegmentsRevision = 0 must receive updated classroom state
+    const polled = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.equal("unchanged" in polled, false);
+    assert.equal(polled.classroom.segments_revision, 1);
+    assert.equal(polled.classroom.revision, 0);
+
+    // Once Tab B has segmentsRevision = 1, poll returns unchanged
+    const settled = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: 1,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(settled, { unchanged: true });
+
+    // Secondary tab loads latest segments and computes resumeBase >= 121000
+    const full = await store.readClassroom(owner, room.id, 0, 100);
+    const lastOffset = full.segments.at(-1)?.offset_ms;
+    assert.equal(lastOffset, 120000);
+    const resumeBase = Math.max(lastOffset + 1000, 0);
+    assert.ok(resumeBase >= 121000);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Refinement propagation test: refineTranslations increments segments_revision by 1 while keeping revision unchanged", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-refine";
+    const room = await store.createClassroom(owner, "Refine Class");
+    const s1 = {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "Hello world.",
+      chinese: "初译1",
+      translation_group: [],
+    };
+    const s2 = {
+      id: crypto.randomUUID(),
+      offset_ms: 2000,
+      english: "How are you?",
+      chinese: "初译2",
+      translation_group: [],
+    };
+    await store.saveSegments(owner, room.id, [s1, s2]);
+    const before = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(before.segments_revision, 1);
+    assert.equal(before.revision, 0);
+
+    const expected = [
+      { id: s1.id, chinese: "初译1", translation_group: [] },
+      { id: s2.id, chinese: "初译2", translation_group: [] },
+    ];
+    const groups = [{ ids: [s1.id, s2.id], translation: "你好世界，你好吗？" }];
+    await store.refineTranslations(owner, room.id, expected, groups);
+
+    // Reopen database and verify segments_revision incremented by 1 while revision stayed 0
+    conn = ctx.reopen();
+    const after = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(after.segments_revision, before.segments_revision + 1);
+    assert.equal(after.revision, 0);
+
+    // Idempotent retry must not double-increment segments_revision
+    await store.refineTranslations(owner, room.id, expected, groups);
+    const afterRetry = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(afterRetry.segments_revision, after.segments_revision);
+    assert.equal(afterRetry.revision, 0);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Note concurrency regression test: saveNotes succeeds without HTTP 409 during concurrent saveSegments", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-notes";
+    const room = await store.createClassroom(owner, "Concurrent Notes Class");
+    assert.equal(room.revision, 0);
+    assert.equal(room.segments_revision, 0);
+
+    // Interleave multiple segment saves before and concurrently with saveNotes
+    await store.saveSegments(owner, room.id, [
+      {
+        id: crypto.randomUUID(),
+        offset_ms: 1000,
+        english: "Background segment 1",
+        chinese: "后台片段 1",
+        translation_group: [],
+      },
+    ]);
+
+    const [savedNotes] = await Promise.all([
+      store.saveNotes(owner, room.id, "My draft notes", 0),
+      store.saveSegments(owner, room.id, [
+        {
+          id: crypto.randomUUID(),
+          offset_ms: 2000,
+          english: "Background segment 2",
+          chinese: "后台片段 2",
+          translation_group: [],
+        },
+      ]),
+    ]);
+    assert.equal(savedNotes.revision, 1);
+    assert.equal(savedNotes.notes, "My draft notes");
+
+    const finalState = await store.readClassroom(owner, room.id, 0, 100);
+    assert.equal(finalState.classroom.revision, 1);
+    assert.equal(finalState.classroom.segments_revision, 2);
+    assert.equal(finalState.classroom.notes, "My draft notes");
+    assert.equal(finalState.segments.length, 2);
+  } finally {
+    sqlite.close();
+  }
 });

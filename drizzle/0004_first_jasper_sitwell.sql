@@ -1,0 +1,1 @@
+ALTER TABLE `classrooms` ADD `segments_revision` integer DEFAULT 0 NOT NULL;

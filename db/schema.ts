@@ -8,6 +8,7 @@ export const classrooms = sqliteTable(
     createdAt: text("created_at").notNull(),
     notes: text("notes").notNull().default(""),
     revision: integer("revision").notNull().default(0),
+    segmentsRevision: integer("segments_revision").notNull().default(0),
     deletedAt: text("deleted_at"),
   },
   (t) => [index("idx_classrooms_owner_created").on(t.owner, t.createdAt)],

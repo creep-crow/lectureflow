@@ -1,9 +1,17 @@
 import {
   formatTime,
+  type Analysis,
   type Classroom,
   type ClassroomData,
   type ClassroomPage,
+  type Segment,
 } from "./classroom-types";
+import {
+  buildClassroomPollPath,
+  hasNewerRevision,
+  isClassroomPollUnchanged,
+  type ClassroomPollResponse,
+} from "./classroom-polling";
 import { displaySegments } from "./semantic-translation";
 export class ApiError extends Error {
   constructor(
@@ -81,14 +89,105 @@ export type ClassroomExportData = {
   segments: ClassroomData["segments"];
   analyses: ClassroomData["analyses"];
 };
-export function downloadClassroom(data: ClassroomExportData) {
-  const text =
+export function computeResumeBase(
+  segments: readonly Pick<Segment, "offset_ms">[],
+  elapsedMs: number,
+  fresh: boolean,
+): number {
+  const last = segments.at(-1)?.offset_ms;
+  return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+}
+export function mergePendingSegments(
+  serverSegments: Segment[],
+  localSegments: Segment[],
+  pendingIds?: ReadonlySet<string>,
+): Segment[] {
+  if (!pendingIds?.size) return serverSegments;
+  const seen = new Set(serverSegments.map((s) => s.id));
+  const extra = localSegments.filter(
+    (s) => pendingIds.has(s.id) && !seen.has(s.id),
+  );
+  return extra.length ? [...serverSegments, ...extra] : serverSegments;
+}
+export async function refreshClassroomIfStale({
+  classroom,
+  segments,
+  analyses,
+  signal,
+  pollFn = (path, reqSignal) =>
+    api<ClassroomPollResponse>(path, { signal: reqSignal }),
+  readFullFn = readFullClassroom,
+}: {
+  classroom: Classroom;
+  segments: Segment[];
+  analyses: Analysis[];
+  signal?: AbortSignal;
+  pollFn?: (
+    path: string,
+    reqSignal?: AbortSignal,
+  ) => Promise<ClassroomPollResponse>;
+  readFullFn?: (id: string, reqSignal?: AbortSignal) => Promise<ClassroomData>;
+}): Promise<{
+  changed: boolean;
+  segmentsReloaded: boolean;
+  classroom: Classroom;
+  segments: Segment[];
+  analyses: Analysis[];
+}> {
+  const path = buildClassroomPollPath(classroom.id, {
+    revision: classroom.revision,
+    segmentsRevision: classroom.segments_revision ?? 0,
+    analysisCount: analyses.length,
+    latestAnalysisId: analyses[0]?.id ?? "",
+  });
+  const polled = await pollFn(path, signal);
+  if (isClassroomPollUnchanged(polled)) {
+    return {
+      changed: false,
+      segmentsReloaded: false,
+      classroom,
+      segments,
+      analyses,
+    };
+  }
+  if (
+    hasNewerRevision(
+      classroom.segments_revision,
+      polled.classroom.segments_revision ?? 0,
+    )
+  ) {
+    const full = await readFullFn(classroom.id, signal);
+    return {
+      changed: true,
+      segmentsReloaded: true,
+      classroom: full.classroom,
+      segments: full.segments,
+      analyses: full.analyses,
+    };
+  }
+  return {
+    changed: true,
+    segmentsReloaded: false,
+    classroom: {
+      ...polled.classroom,
+      segments_revision: classroom.segments_revision ?? 0,
+    },
+    segments,
+    analyses: polled.analyses,
+  };
+}
+export function formatClassroomMarkdown(data: ClassroomExportData): string {
+  return (
     `# ${data.classroom.title}\n\n` +
     displaySegments(data.segments)
       .map((s) => `[${formatTime(s.offset_ms)}] ${s.english}\n\n${s.chinese}`)
       .join("\n\n") +
     `\n\n## 我的笔记\n\n${data.classroom.notes}\n\n` +
-    data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n");
+    data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n")
+  );
+}
+export function downloadClassroom(data: ClassroomExportData) {
+  const text = formatClassroomMarkdown(data);
   const url = URL.createObjectURL(
     new Blob([text], { type: "text/markdown;charset=utf-8" }),
   );

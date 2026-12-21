@@ -21,7 +21,7 @@ export async function managedClassrooms(
     .first<{ n: number }>();
   const rows = await db()
     .prepare(
-      `SELECT id,title,created_at,revision,deleted_at,
+      `SELECT id,title,created_at,revision,segments_revision,deleted_at,
     (length(notes)>0) AS has_notes,
     (SELECT COUNT(*) FROM segments WHERE classroom_id=c.id AND owner=c.owner) AS segment_count,
     (SELECT COUNT(*) FROM analyses WHERE classroom_id=c.id AND owner=c.owner) AS analysis_count,
@@ -86,7 +86,7 @@ export async function listClassrooms(owner: string) {
   return (
     await db()
       .prepare(
-        "SELECT id,title,created_at,revision FROM classrooms WHERE owner=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
+        "SELECT id,title,created_at,revision,segments_revision FROM classrooms WHERE owner=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
       )
       .bind(owner)
       .all()
@@ -95,7 +95,7 @@ export async function listClassrooms(owner: string) {
 export async function classroom(owner: string, id: string) {
   const row = await db()
     .prepare(
-      "SELECT id,title,created_at,notes,revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
     )
     .bind(id, owner)
     .first<Classroom>();
@@ -109,6 +109,7 @@ export async function createClassroom(owner: string, title: string) {
     created_at: new Date().toISOString(),
     notes: "",
     revision: 0,
+    segments_revision: 0,
   };
   await db()
     .prepare(
@@ -146,7 +147,7 @@ export async function readClassroom(
   if (includeMeta) {
     const classroomStmt = d1
       .prepare(
-        "SELECT id,title,created_at,notes,revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
       )
       .bind(id, owner);
     const analysesStmt = d1
@@ -209,13 +210,14 @@ export async function readClassroomPoll(
   id: string,
   known: {
     revision: number;
+    segmentsRevision?: number;
     analysisCount: number;
     latestAnalysisId: string;
   },
 ) {
   const meta = await db()
     .prepare(
-      `SELECT revision,
+      `SELECT revision, segments_revision,
         (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
         (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
       FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
@@ -223,12 +225,15 @@ export async function readClassroomPoll(
     .bind(id, owner, ANALYSES_LIMIT, id, owner)
     .first<{
       revision: number;
+      segments_revision: number;
       analysis_count: number;
       latest_analysis_id: string | null;
     }>();
   if (!meta) throw new HttpError(404, "未找到课堂。");
   if (
     meta.revision === known.revision &&
+    (known.segmentsRevision === undefined ||
+      meta.segments_revision === known.segmentsRevision) &&
     meta.analysis_count === known.analysisCount &&
     (meta.latest_analysis_id ?? "") === known.latestAnalysisId
   )
@@ -272,7 +277,10 @@ export async function saveNotes(
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   await classroom(owner, id);
   if (!rows.length) return { saved: 0 };
-  await db()
+  if (new Set(rows.map((row) => row.id)).size !== rows.length)
+    throw new HttpError(400, "重复的原文片段标识。");
+  const d1 = db();
+  const insertStmt = d1
     .prepare(
       `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
       SELECT
@@ -303,10 +311,17 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           chinese: s.translation_group?.length ? "" : s.chinese,
         })),
       ),
-    )
-    .run();
+    );
   const grouped = rows.filter((row) => row.translation_group?.length);
-  if (!grouped.length) return { saved: rows.length };
+  if (!grouped.length) {
+    const bumpRevStmt = d1
+      .prepare(
+        "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>0",
+      )
+      .bind(id, owner);
+    await d1.batch([insertStmt, bumpRevStmt]);
+    return { saved: rows.length };
+  }
   const claimed = new Set<string>();
   for (const s of grouped) {
     const ids = s.translation_group!;
@@ -319,16 +334,35 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       throw new HttpError(400, "翻译分组无效。");
     ids.forEach((source) => claimed.add(source));
   }
-  const sources = await db()
+  const lookupIds = [...new Set([...rows.map((row) => row.id), ...claimed])];
+  const existingRows = await d1
     .prepare(
-      "SELECT id,seq FROM segments WHERE +classroom_id=? AND owner=? AND id IN (SELECT value FROM json_each(?)) ORDER BY seq",
+      "SELECT id,classroom_id,owner,seq,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
     )
-    .bind(id, owner, JSON.stringify([...claimed]))
-    .all<{ id: string; seq: number }>();
-  const byId = new Map(
-    sources.results.map((source) => [source.id, source.seq]),
+    .bind(JSON.stringify(lookupIds))
+    .all<{
+      id: string;
+      classroom_id: string;
+      owner: string;
+      seq: number;
+      translation_group: string;
+      translation_anchor_id: string | null;
+    }>();
+  const allExistingIds = new Set(existingRows.results.map((r) => r.id));
+  const existingById = new Map(
+    existingRows.results
+      .filter((r) => r.classroom_id === id && r.owner === owner)
+      .map((r) => [r.id, r]),
   );
+  const newRowIndexById = new Map<string, number>();
+  let nextNewIndex = 0;
+  for (const row of rows) {
+    if (!allExistingIds.has(row.id)) {
+      newRowIndexById.set(row.id, nextNewIndex++);
+    }
+  }
   const ranges: { min: number; max: number; count: number }[] = [];
+  const mustBeLastSeqs: number[] = [];
   const memberUpdates: {
     id: string;
     anchor_id: string;
@@ -338,19 +372,39 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   }[] = [];
   for (const s of grouped) {
     const ids = s.translation_group!;
-    let prevSeq = -Infinity;
+    let prevIsNew = -1;
+    let prevPos = -Infinity;
+    const existingSeqs: number[] = [];
+    const newIndexes: number[] = [];
     for (const memberId of ids) {
-      const seq = byId.get(memberId);
-      if (seq === undefined || seq <= prevSeq)
+      const existing = existingById.get(memberId);
+      const newIndex = newRowIndexById.get(memberId);
+      if (existing === undefined && newIndex === undefined)
         throw new HttpError(409, "原文尚未全部同步，翻译分组将稍后重试。");
-      prevSeq = seq;
+      const isNew = existing !== undefined ? 0 : 1;
+      const pos = existing !== undefined ? existing.seq : newIndex!;
+      if (isNew < prevIsNew || (isNew === prevIsNew && pos <= prevPos))
+        throw new HttpError(409, "原文尚未全部同步，翻译分组将稍后重试。");
+      prevIsNew = isNew;
+      prevPos = pos;
+      if (isNew === 0) existingSeqs.push(pos);
+      else newIndexes.push(pos);
     }
-    if (ids.length > 1) {
+    if (existingSeqs.length > 1) {
       ranges.push({
-        min: byId.get(ids[0])!,
-        max: byId.get(ids.at(-1)!)!,
-        count: ids.length,
+        min: existingSeqs[0],
+        max: existingSeqs.at(-1)!,
+        count: existingSeqs.length,
       });
+    }
+    if (newIndexes.length > 0) {
+      if (newIndexes.at(-1)! - newIndexes[0] + 1 !== newIndexes.length)
+        throw new HttpError(400, "翻译只能合并相邻原文片段。");
+      if (existingSeqs.length > 0) {
+        if (newIndexes[0] !== 0)
+          throw new HttpError(400, "翻译只能合并相邻原文片段。");
+        mustBeLastSeqs.push(existingSeqs.at(-1)!);
+      }
     }
     const groupJson = JSON.stringify(ids);
     memberUpdates.push({
@@ -370,8 +424,22 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       });
     }
   }
+  for (const u of memberUpdates) {
+    const existing = existingById.get(u.id);
+    if (!existing) continue;
+    if (
+      (existing.translation_anchor_id !== null &&
+        existing.translation_anchor_id !== u.anchor_id) ||
+      (u.is_anchor === 1 &&
+        existing.translation_group !== "[]" &&
+        existing.translation_group !== u.translation_group) ||
+      (u.is_anchor === 0 && existing.translation_group !== "[]")
+    ) {
+      throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
+    }
+  }
   if (ranges.length) {
-    const nonAdjacent = await db()
+    const nonAdjacent = await d1
       .prepare(
         `SELECT 1 FROM json_each(?) AS r
         WHERE (
@@ -386,7 +454,17 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     if (nonAdjacent)
       throw new HttpError(400, "翻译只能合并相邻原文片段。");
   }
-  const result = await db()
+  if (mustBeLastSeqs.length) {
+    const afterLast = await d1
+      .prepare(
+        "SELECT 1 FROM segments WHERE classroom_id=? AND owner=? AND seq>? LIMIT 1",
+      )
+      .bind(id, owner, Math.min(...mustBeLastSeqs))
+      .first<{ 1: number }>();
+    if (afterLast)
+      throw new HttpError(400, "翻译只能合并相邻原文片段。");
+  }
+  const updateStmt = d1
     .prepare(
       `WITH updates AS (
         SELECT
@@ -434,9 +512,18 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       owner,
       id,
       owner,
+    );
+  const bumpRevStmt = d1
+    .prepare(
+      "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
-    .run();
-  if (result.meta.changes !== memberUpdates.length)
+    .bind(id, owner, memberUpdates.length);
+  const [, updateResult] = await d1.batch([
+    insertStmt,
+    updateStmt,
+    bumpRevStmt,
+  ]);
+  if (updateResult.meta.changes !== memberUpdates.length)
     throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
   return { saved: rows.length };
 }
@@ -447,7 +534,6 @@ export async function refineTranslations(
   expected: TranslationSnapshot[],
   groups: TranslationGroup[],
 ) {
-  await classroom(owner, id);
   const ids = expected.map((r) => r.id);
   if (
     new Set(ids).size !== ids.length ||
@@ -465,29 +551,57 @@ export async function refineTranslations(
   } catch {
     throw new HttpError(400, "整理结果遗漏或重复了原文。");
   }
+  const d1 = db();
   const placeholders = ids.map(() => "?").join(",");
-  const sources = await db()
+  const joined = await d1
     .prepare(
-      `SELECT id,seq,chinese,translation_group,translation_anchor_id FROM segments WHERE +classroom_id=? AND owner=? AND id IN (${placeholders}) ORDER BY seq`,
+      `SELECT
+        c.id AS classroom_id,
+        s.id,
+        s.seq,
+        s.chinese,
+        s.translation_group,
+        s.translation_anchor_id
+      FROM classrooms AS c
+      LEFT JOIN segments AS s
+        ON +s.classroom_id=c.id
+        AND s.owner=c.owner
+        AND s.id IN (${placeholders})
+      WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
+      ORDER BY s.seq`,
     )
-    .bind(id, owner, ...ids)
+    .bind(...ids, id, owner)
     .all<{
+      classroom_id: string;
+      id: string | null;
+      seq: number | null;
+      chinese: string | null;
+      translation_group: string | null;
+      translation_anchor_id: string | null;
+    }>();
+  if (!joined.results.length) throw new HttpError(404, "未找到课堂。");
+  const sources = joined.results.filter(
+    (
+      r,
+    ): r is {
+      classroom_id: string;
       id: string;
       seq: number;
       chinese: string;
       translation_group: string;
       translation_anchor_id: string | null;
-    }>();
+    } => r.id !== null && r.seq !== null,
+  );
   if (
-    sources.results.length !== ids.length ||
-    sources.results.some((r, i) => r.id !== ids[i])
+    sources.length !== ids.length ||
+    sources.some((r, i) => r.id !== ids[i])
   )
     throw new HttpError(409, "原文尚未同步或已更新，请重试整理。");
-  const between = await db()
+  const between = await d1
     .prepare(
       "SELECT COUNT(*) AS n FROM segments WHERE classroom_id=? AND owner=? AND seq BETWEEN ? AND ?",
     )
-    .bind(id, owner, sources.results[0].seq, sources.results.at(-1)!.seq)
+    .bind(id, owner, sources[0].seq, sources.at(-1)!.seq)
     .first<{ n: number }>();
   if (between?.n !== ids.length)
     throw new HttpError(400, "只能整理相邻原文片段。");
@@ -503,7 +617,7 @@ export async function refineTranslations(
     translation_anchor_id: anchorOf.get(source) ?? null,
   }));
   if (
-    sources.results.every(
+    sources.every(
       (r, i) =>
         r.chinese === desired[i].chinese &&
         r.translation_group === JSON.stringify(desired[i].translation_group) &&
@@ -511,7 +625,22 @@ export async function refineTranslations(
     )
   )
     return { saved: ids.length }; // A successful save whose response was lost may be retried.
-  const result = await db()
+  const expectedIdSet = new Set(ids);
+  if (
+    sources.some(
+      (r, i) =>
+        r.chinese !== expected[i].chinese ||
+        r.translation_group !==
+          JSON.stringify(expected[i].translation_group || []) ||
+        (r.translation_anchor_id !== null &&
+          !expectedIdSet.has(r.translation_anchor_id)),
+    )
+  )
+    throw new HttpError(
+      409,
+      "译文已在其他窗口更新，保留当前译文，请重新载入课堂后整理。",
+    );
+  const updateStmt = d1
     .prepare(
       `
     WITH expected AS (
@@ -565,8 +694,13 @@ export async function refineTranslations(
       owner,
       id,
       owner,
+    );
+  const bumpRevStmt = d1
+    .prepare(
+      "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
-    .run();
+    .bind(id, owner, ids.length);
+  const [result] = await d1.batch([updateStmt, bumpRevStmt]);
   if (result.meta.changes !== ids.length)
     throw new HttpError(
       409,

@@ -18,6 +18,8 @@ export function inferLegacyMigrations(columns, indexes) {
   return ['0000_rapid_vulture.sql',
     ...(columns.segments.includes('translation_group') ? ['0001_colorful_changeling.sql'] : []),
     ...(columns.classrooms.includes('deleted_at') ? ['0002_confused_shadowcat.sql'] : []),
+    ...(columns.segments.includes('translation_anchor_id') && indexes.includes('idx_segments_classroom_anchor') ? ['0003_warm_toad.sql'] : []),
+    ...(columns.classrooms.includes('segments_revision') ? ['0004_first_jasper_sitwell.sql'] : []),
   ];
 }
 

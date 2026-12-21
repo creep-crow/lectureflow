@@ -3,8 +3,11 @@ import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import {
   api,
   ApiError,
+  computeResumeBase,
   downloadClassroom,
+  mergePendingSegments,
   readFullClassroom,
+  refreshClassroomIfStale,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import {
@@ -107,6 +110,9 @@ export function useClassroom() {
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
     analysesRef = useRef<Analysis[]>([]),
+    statusRef = useRef<
+      "idle" | "connecting" | "live" | "reconnecting" | "stopping"
+    >("idle"),
     recorder = useRef<GeminiLive | GeminiChunks | null>(null),
     started = useRef(0),
     offset = useRef(0),
@@ -194,6 +200,9 @@ export function useClassroom() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
   const applyAnalyses = useCallback((next: Analysis[]) => {
     if (!analysesChanged(analysesRef.current, next)) return;
     analysesRef.current = next;
@@ -202,14 +211,22 @@ export function useClassroom() {
   const notesAutosave = useNotesAutosave({
     onSaved: (saved) => {
       if (currentRef.current?.id === saved.id) {
-        currentRef.current = saved;
-        setCurrent(saved);
+        const merged: Classroom = {
+          ...saved,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
+        currentRef.current = merged;
+        setCurrent(merged);
       }
     },
     onConflictLoaded: (latest) => {
       if (currentRef.current?.id === latest.classroom.id) {
-        currentRef.current = latest.classroom;
-        setCurrent(latest.classroom);
+        const merged: Classroom = {
+          ...latest.classroom,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
+        currentRef.current = merged;
+        setCurrent(merged);
         applyAnalyses(latest.analyses);
       }
     },
@@ -527,6 +544,15 @@ export function useClassroom() {
       semantic.current?.dispose();
     };
   }, [applyClassroomData, flush, hasPendingNotes, report]);
+  const isIdleForSegmentSync = useCallback(
+    () =>
+      statusRef.current === "idle" &&
+      !recorder.current &&
+      queue.current.size === 0 &&
+      !flushing.current &&
+      pendingRef.current === 0,
+    [],
+  );
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
@@ -538,6 +564,7 @@ export function useClassroom() {
           currentRef.current?.id === id
             ? {
                 revision: currentRef.current.revision,
+                segmentsRevision: currentRef.current.segments_revision ?? 0,
                 analysisCount: analysesRef.current.length,
                 latestAnalysisId: analysesRef.current[0]?.id ?? "",
               }
@@ -559,17 +586,69 @@ export function useClassroom() {
         )
           return;
         applyAnalyses(data.analyses);
+        const segmentsChanged = hasNewerRevision(
+          currentRef.current?.segments_revision,
+          data.classroom.segments_revision ?? 0,
+        );
         if (
           !hasPendingNotes() &&
           hasNewerRevision(currentRef.current?.revision, data.classroom.revision)
         ) {
-          syncNotesFromServer(data.classroom);
-          setCurrent(data.classroom);
-          currentRef.current = data.classroom;
+          const merged: Classroom = {
+            ...data.classroom,
+            segments_revision: currentRef.current.segments_revision ?? 0,
+          };
+          syncNotesFromServer(merged);
+          setCurrent(merged);
+          currentRef.current = merged;
+        }
+        if (segmentsChanged && isIdleForSegmentSync()) {
+          const full = await readFullClassroom(id, requestSignal);
+          if (
+            signal.aborted ||
+            currentRef.current?.id !== id ||
+            demoRef.current ||
+            !isIdleForSegmentSync()
+          )
+            return;
+          updateSegments(() =>
+            full.segments.map((s) => ({ ...s, translationError: !s.chinese })),
+          );
+          applyAnalyses(full.analyses);
+          setElapsedBoundary(
+            Math.max(elapsedRef.current, full.segments.at(-1)?.offset_ms || 0),
+          );
+          if (
+            !hasPendingNotes() &&
+            hasNewerRevision(
+              currentRef.current?.revision,
+              full.classroom.revision,
+            )
+          ) {
+            syncNotesFromServer(full.classroom);
+            setCurrent(full.classroom);
+            currentRef.current = full.classroom;
+          } else {
+            const merged: Classroom = {
+              ...currentRef.current,
+              segments_revision: full.classroom.segments_revision ?? 0,
+            };
+            setCurrent(merged);
+            currentRef.current = merged;
+          }
         }
       },
     });
-  }, [applyAnalyses, currentId, demo, hasPendingNotes, syncNotesFromServer]);
+  }, [
+    applyAnalyses,
+    currentId,
+    demo,
+    hasPendingNotes,
+    isIdleForSegmentSync,
+    setElapsedBoundary,
+    syncNotesFromServer,
+    updateSegments,
+  ]);
   async function loadClassroom(id: string): Promise<boolean> {
     if (status !== "idle" || unsaved || translationPending) {
       setError("请先停止听讲，并等待转写与翻译同步完成。");
@@ -657,14 +736,78 @@ export function useClassroom() {
       }
       if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const id = c.id;
+      if (!fresh) {
+        const refreshed = await refreshClassroomIfStale({
+          classroom: c,
+          segments: segmentsRef.current,
+          analyses: analysesRef.current,
+        });
+        if (startRunRef.current !== runId || cancellingConnectRef.current)
+          return;
+        if (refreshed.changed && currentRef.current?.id === id) {
+          applyAnalyses(refreshed.analyses);
+          if (refreshed.segmentsReloaded) {
+            const pendingIds = new Set(
+              [...queue.current.entries()]
+                .filter(([, item]) => item.classroomId === id)
+                .map(([segId]) => segId),
+            );
+            if (
+              pendingIds.size === 0 &&
+              !flushing.current &&
+              pendingRef.current === 0
+            ) {
+              updateSegments(() =>
+                refreshed.segments.map((s) => ({
+                  ...s,
+                  translationError: !s.chinese,
+                })),
+              );
+              const syncedElapsed = Math.max(
+                previousElapsed,
+                refreshed.segments.at(-1)?.offset_ms || 0,
+              );
+              previousElapsed = syncedElapsed;
+              previousElapsedRef.current = syncedElapsed;
+              elapsedRef.current = syncedElapsed;
+              if (
+                !hasPendingNotes() &&
+                hasNewerRevision(
+                  currentRef.current.revision,
+                  refreshed.classroom.revision,
+                )
+              ) {
+                syncNotesFromServer(refreshed.classroom);
+                currentRef.current = refreshed.classroom;
+                setCurrent(refreshed.classroom);
+              } else {
+                const merged: Classroom = {
+                  ...currentRef.current,
+                  segments_revision: refreshed.classroom.segments_revision ?? 0,
+                };
+                currentRef.current = merged;
+                setCurrent(merged);
+              }
+            } else {
+              const serverLast = refreshed.segments.at(-1)?.offset_ms;
+              if (serverLast !== undefined) {
+                elapsedRef.current = Math.max(
+                  elapsedRef.current,
+                  serverLast + 1000,
+                );
+              }
+            }
+          }
+        }
+      }
       const translator = semanticFor(id);
-      const last = segmentsRef.current.at(-1)?.offset_ms;
       // `elapsedRef.current` holds the previous session's end time for this classroom
-      // (or the last segment offset right after loadClassroom).
-      const resumeBase =
-        fresh || last === undefined
-          ? 0
-          : Math.max(last + 1000, elapsedRef.current);
+      // (or the last segment offset right after loadClassroom / resume refresh).
+      const resumeBase = computeResumeBase(
+        segmentsRef.current,
+        elapsedRef.current,
+        fresh,
+      );
       const startTime = Date.now();
       offset.current = resumeBase;
       started.current = startTime;
@@ -900,15 +1043,82 @@ export function useClassroom() {
     return true;
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
-  function exportClassroom() {
-    downloadClassroom({
-      classroom: {
-        title: demo ? "示例课堂" : current?.title || "课堂",
-        notes,
-      },
-      segments,
-      analyses,
-    });
+  async function exportClassroom() {
+    const active = currentRef.current;
+    const draftNotes = notes;
+    if (demoRef.current || !active) {
+      downloadClassroom({
+        classroom: {
+          title: demoRef.current ? "示例课堂" : active?.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: segmentsRef.current,
+        analyses: analysesRef.current,
+      });
+      return;
+    }
+    try {
+      const refreshed = await refreshClassroomIfStale({
+        classroom: active,
+        segments: segmentsRef.current,
+        analyses: analysesRef.current,
+      });
+      const pendingIds = new Set(
+        [...queue.current.entries()]
+          .filter(([, item]) => item.classroomId === active.id)
+          .map(([segId]) => segId),
+      );
+      const exportSegments = mergePendingSegments(
+        refreshed.segments,
+        segmentsRef.current,
+        pendingIds,
+      );
+      if (
+        refreshed.changed &&
+        currentRef.current?.id === active.id &&
+        !demoRef.current
+      ) {
+        applyAnalyses(refreshed.analyses);
+        if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
+          updateSegments(() =>
+            refreshed.segments.map((s) => ({
+              ...s,
+              translationError: !s.chinese,
+            })),
+          );
+          setElapsedBoundary(
+            Math.max(
+              elapsedRef.current,
+              refreshed.segments.at(-1)?.offset_ms || 0,
+            ),
+          );
+          const merged: Classroom = {
+            ...currentRef.current,
+            title: refreshed.classroom.title,
+            segments_revision: refreshed.classroom.segments_revision ?? 0,
+          };
+          currentRef.current = merged;
+          setCurrent(merged);
+        }
+      }
+      downloadClassroom({
+        classroom: {
+          title: refreshed.classroom.title || active.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: exportSegments,
+        analyses: refreshed.analyses,
+      });
+    } catch {
+      downloadClassroom({
+        classroom: {
+          title: active.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: segmentsRef.current,
+        analyses: analysesRef.current,
+      });
+    }
   }
   return {
     settings,
