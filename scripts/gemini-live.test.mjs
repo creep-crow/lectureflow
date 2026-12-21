@@ -477,17 +477,14 @@ async function mountUseClassroom({
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
     export function computeResumeBase(segments, elapsedMs, fresh) {
-      if (fresh) return 0;
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
-      return last !== undefined ? Math.max(last + 1000, elapsedMs) : elapsedMs;
+      return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
     }
     export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
       if (!pendingIds || pendingIds.size === 0) return serverSegments;
-      const byId = new Map(serverSegments.map((s) => [s.id, s]));
-      for (const s of localSegments) {
-        if (pendingIds.has(s.id) && !byId.has(s.id)) byId.set(s.id, s);
-      }
-      return Array.from(byId.values());
+      const seen = new Set(serverSegments.map((s) => s.id));
+      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
+      return extra.length ? [...serverSegments, ...extra] : serverSegments;
     }
     export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
       return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
