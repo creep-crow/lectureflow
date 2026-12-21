@@ -1,9 +1,17 @@
 import {
   formatTime,
+  type Analysis,
   type Classroom,
   type ClassroomData,
   type ClassroomPage,
+  type Segment,
 } from "./classroom-types";
+import {
+  buildClassroomPollPath,
+  hasNewerRevision,
+  isClassroomPollUnchanged,
+  type ClassroomPollResponse,
+} from "./classroom-polling";
 import { displaySegments } from "./semantic-translation";
 export type UpstreamErrorCategory = "permanent" | "rate_limit" | "transient";
 export type ApiErrorMeta = {
@@ -293,6 +301,107 @@ export type ClassroomExportData = {
   analyses: ClassroomData["analyses"];
   nextCursor?: number | null;
 };
+export function computeResumeBase(
+  segments: readonly Pick<Segment, "offset_ms">[],
+  elapsedMs: number,
+  fresh: boolean,
+): number {
+  const last = segments.at(-1)?.offset_ms;
+  return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+}
+export function mergePendingSegments(
+  serverSegments: Segment[],
+  localSegments: Segment[],
+  pendingIds?: ReadonlySet<string>,
+): Segment[] {
+  if (!pendingIds?.size) return serverSegments;
+  const localById = new Map<string, Segment>();
+  for (const s of localSegments) {
+    if (pendingIds.has(s.id)) localById.set(s.id, s);
+  }
+  if (!localById.size) return serverSegments;
+  const seen = new Set<string>();
+  const merged = serverSegments.map((s) => {
+    const local = localById.get(s.id);
+    if (!local) return s;
+    seen.add(s.id);
+    return local;
+  });
+  for (const s of localSegments) {
+    if (pendingIds.has(s.id) && !seen.has(s.id)) {
+      seen.add(s.id);
+      merged.push(s);
+    }
+  }
+  return merged;
+}
+export async function refreshClassroomIfStale({
+  classroom,
+  segments,
+  analyses,
+  signal,
+  pollFn = (path, reqSignal) =>
+    api<ClassroomPollResponse>(path, { signal: reqSignal }),
+  readFullFn = readFullClassroom,
+}: {
+  classroom: Classroom;
+  segments: Segment[];
+  analyses: Analysis[];
+  signal?: AbortSignal;
+  pollFn?: (
+    path: string,
+    reqSignal?: AbortSignal,
+  ) => Promise<ClassroomPollResponse>;
+  readFullFn?: (id: string, reqSignal?: AbortSignal) => Promise<ClassroomData>;
+}): Promise<{
+  changed: boolean;
+  segmentsReloaded: boolean;
+  classroom: Classroom;
+  segments: Segment[];
+  analyses: Analysis[];
+}> {
+  const path = buildClassroomPollPath(classroom.id, {
+    revision: classroom.revision,
+    segmentsRevision: classroom.segments_revision ?? 0,
+    analysisCount: analyses.length,
+    latestAnalysisId: analyses[0]?.id ?? "",
+  });
+  const polled = await pollFn(path, signal);
+  if (isClassroomPollUnchanged(polled)) {
+    return {
+      changed: false,
+      segmentsReloaded: false,
+      classroom,
+      segments,
+      analyses,
+    };
+  }
+  if (
+    hasNewerRevision(
+      classroom.segments_revision,
+      polled.classroom.segments_revision ?? 0,
+    )
+  ) {
+    const full = await readFullFn(classroom.id, signal);
+    return {
+      changed: true,
+      segmentsReloaded: true,
+      classroom: full.classroom,
+      segments: full.segments,
+      analyses: full.analyses,
+    };
+  }
+  return {
+    changed: true,
+    segmentsReloaded: false,
+    classroom: {
+      ...polled.classroom,
+      segments_revision: classroom.segments_revision ?? 0,
+    },
+    segments,
+    analyses: polled.analyses,
+  };
+}
 export type ClassroomExportOptions = {
   partial?: boolean;
 };
@@ -315,6 +424,12 @@ export function buildClassroomExport(
   const safeTitle = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-");
   const filename = `${safeTitle}${partial ? "-部分" : ""}.md`;
   return { filename, content, partial };
+}
+export function formatClassroomMarkdown(
+  data: ClassroomExportData,
+  options?: ClassroomExportOptions,
+): string {
+  return buildClassroomExport(data, options).content;
 }
 export function downloadClassroom(
   data: ClassroomExportData,

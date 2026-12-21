@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -42,7 +43,10 @@ function createD1Adapter(sqlite, onQuery, onBatch) {
       sqlite.exec("BEGIN");
       try {
         for (const s of stmts) {
-          if (/^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+          const isWrite = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+            s._sql,
+          );
+          if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
             results.push(await s.all());
           } else {
             results.push(await s.run());
@@ -655,6 +659,277 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
   sqlite.close();
 });
 
+async function createDisposableDiskDb() {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lectureflow-store-"));
+  const dbPath = path.join(dir, "test.sqlite");
+  const sqlite = new DatabaseSync(dbPath);
+  for (const file of await migrationFiles()) {
+    await execMigration(sqlite, file.fullPath);
+  }
+  activeDb = createD1Adapter(sqlite);
+  return {
+    sqlite,
+    dbPath,
+    reopen() {
+      sqlite.close();
+      const reopened = new DatabaseSync(dbPath);
+      activeDb = createD1Adapter(reopened);
+      return reopened;
+    },
+    async cleanup(conn) {
+      try {
+        conn?.close();
+      } catch {
+        // already closed
+      }
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("Atomic failure test: rejected saveSegments leaves zero orphan rows and unchanged segments_revision after restart", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-atomic";
+    const room = await store.createClassroom(owner, "Atomic Batch Class");
+    const s1 = {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "First sentence.",
+      chinese: "第一句与第二句。",
+      translation_group: [],
+    };
+    const s2 = {
+      id: crypto.randomUUID(),
+      offset_ms: 2000,
+      english: "Second sentence.",
+      chinese: "",
+      translation_group: [],
+    };
+    s1.translation_group = [s1.id, s2.id];
+    await store.saveSegments(owner, room.id, [s1, s2]);
+
+    const revBefore = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(revBefore.segments_revision, 1);
+    assert.equal(revBefore.revision, 0);
+
+    // Case 1: New segment s3 grouped with already-grouped s2 (conflict / out-of-order -> 409)
+    const s3 = {
+      id: crypto.randomUUID(),
+      offset_ms: 3000,
+      english: "Third sentence.",
+      chinese: "冲突分组。",
+      translation_group: [],
+    };
+    s3.translation_group = [s3.id, s2.id];
+    await assert.rejects(
+      () => store.saveSegments(owner, room.id, [s3]),
+      (err) => err.status === 409,
+    );
+
+    // Case 2: Existing s2 attempting to re-group with new s3 -> 409, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s2, chinese: "抢占分组", translation_group: [s2.id, s3.id] },
+          { ...s3, chinese: "", translation_group: [] },
+        ]),
+      (err) => err.status === 409,
+    );
+
+    // Case 3: Duplicate IDs in batch -> 400, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s3, chinese: "重复1", translation_group: [] },
+          { ...s3, chinese: "重复2", translation_group: [] },
+        ]),
+      (err) => err.status === 400,
+    );
+
+    // Case 4: Empty translation text on grouped segment -> 400, must not insert s3
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          { ...s3, chinese: "   ", translation_group: [s3.id] },
+        ]),
+      (err) => err.status === 400,
+    );
+
+    // Reopen SQLite file to simulate restart and read back
+    conn = ctx.reopen();
+    const countS3 = conn
+      .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+      .get(s3.id);
+    assert.equal(countS3.n, 0);
+    const revAfter = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(revAfter.segments_revision, revBefore.segments_revision);
+    assert.equal(revAfter.revision, 0);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Multi-tab sync and resume test: saveSegments bumps segments_revision only and readClassroomPoll detects change after restart", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-sync";
+    const room = await store.createClassroom(owner, "Multi-tab Class");
+    assert.equal(room.revision, 0);
+    assert.equal(room.segments_revision, 0);
+
+    const seg = {
+      id: crypto.randomUUID(),
+      offset_ms: 120000,
+      english: "Segment saved in Tab A.",
+      chinese: "在标签页 A 保存的片段。",
+      translation_group: [],
+    };
+    await store.saveSegments(owner, room.id, [seg]);
+
+    // Reopen database to simulate restart
+    conn = ctx.reopen();
+    const row = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(row.segments_revision, 1);
+    assert.equal(row.revision, 0);
+
+    // Tab B polling with knownSegmentsRevision = 0 must receive updated classroom state
+    const polled = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.equal("unchanged" in polled, false);
+    assert.equal(polled.classroom.segments_revision, 1);
+    assert.equal(polled.classroom.revision, 0);
+
+    // Once Tab B has segmentsRevision = 1, poll returns unchanged
+    const settled = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: 1,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(settled, { unchanged: true });
+
+    // Secondary tab loads latest segments and computes resumeBase >= 121000
+    const full = await store.readClassroom(owner, room.id, 0, 100);
+    const lastOffset = full.segments.at(-1)?.offset_ms;
+    assert.equal(lastOffset, 120000);
+    const resumeBase = Math.max(lastOffset + 1000, 0);
+    assert.ok(resumeBase >= 121000);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Refinement propagation test: refineTranslations increments segments_revision by 1 while keeping revision unchanged", async () => {
+  const ctx = await createDisposableDiskDb();
+  let conn = ctx.sqlite;
+  try {
+    const owner = "owner-refine";
+    const room = await store.createClassroom(owner, "Refine Class");
+    const s1 = {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "Hello world.",
+      chinese: "初译1",
+      translation_group: [],
+    };
+    const s2 = {
+      id: crypto.randomUUID(),
+      offset_ms: 2000,
+      english: "How are you?",
+      chinese: "初译2",
+      translation_group: [],
+    };
+    await store.saveSegments(owner, room.id, [s1, s2]);
+    const before = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(before.segments_revision, 1);
+    assert.equal(before.revision, 0);
+
+    const expected = [
+      { id: s1.id, chinese: "初译1", translation_group: [] },
+      { id: s2.id, chinese: "初译2", translation_group: [] },
+    ];
+    const groups = [{ ids: [s1.id, s2.id], translation: "你好世界，你好吗？" }];
+    await store.refineTranslations(owner, room.id, expected, groups);
+
+    // Reopen database and verify segments_revision incremented by 1 while revision stayed 0
+    conn = ctx.reopen();
+    const after = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(after.segments_revision, before.segments_revision + 1);
+    assert.equal(after.revision, 0);
+
+    // Idempotent retry must not double-increment segments_revision
+    await store.refineTranslations(owner, room.id, expected, groups);
+    const afterRetry = conn
+      .prepare("SELECT revision, segments_revision FROM classrooms WHERE id=?")
+      .get(room.id);
+    assert.equal(afterRetry.segments_revision, after.segments_revision);
+    assert.equal(afterRetry.revision, 0);
+  } finally {
+    await ctx.cleanup(conn);
+  }
+});
+
+test("Note concurrency regression test: saveNotes succeeds without HTTP 409 during concurrent saveSegments", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-notes";
+    const room = await store.createClassroom(owner, "Concurrent Notes Class");
+    assert.equal(room.revision, 0);
+    assert.equal(room.segments_revision, 0);
+
+    // Interleave multiple segment saves before and concurrently with saveNotes
+    await store.saveSegments(owner, room.id, [
+      {
+        id: crypto.randomUUID(),
+        offset_ms: 1000,
+        english: "Background segment 1",
+        chinese: "后台片段 1",
+        translation_group: [],
+      },
+    ]);
+
+    const [savedNotes] = await Promise.all([
+      store.saveNotes(owner, room.id, "My draft notes", 0),
+      store.saveSegments(owner, room.id, [
+        {
+          id: crypto.randomUUID(),
+          offset_ms: 2000,
+          english: "Background segment 2",
+          chinese: "后台片段 2",
+          translation_group: [],
+        },
+      ]),
+    ]);
+    assert.equal(savedNotes.revision, 1);
+    assert.equal(savedNotes.notes, "My draft notes");
+
+    const finalState = await store.readClassroom(owner, room.id, 0, 100);
+    assert.equal(finalState.classroom.revision, 1);
+    assert.equal(finalState.classroom.segments_revision, 2);
+    assert.equal(finalState.classroom.notes, "My draft notes");
+    assert.equal(finalState.segments.length, 2);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("Drizzle migration 0004 applies cleanly on top of 0000-0003 with zero data backfill and creates covering composite indexes", async () => {
   const files = await migrationFiles();
   const baseMigrations = files.filter((f) => /^000[0-3]_/.test(f.name));
@@ -947,6 +1222,106 @@ test("managedClassrooms batches count and page queries in one round-trip, uses c
   sqlite.close();
 });
 
+test("existing classrooms upgraded from 0004 to 0005 paginate cleanly with consistent segment writes, revision increments, and atomic rollback", async () => {
+  const store = await loadClassroomStore();
+  const files = await migrationFiles();
+  const preUpgrade = files.filter((f) => /^000[0-4]_/.test(f.name));
+  const upgrade0005 = files.find((f) => f.name.startsWith("0005_"));
+  assert.equal(preUpgrade.length, 5, "Expected migrations 0000 through 0004");
+  assert.ok(upgrade0005, "Expected 0005 segments_revision migration");
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of preUpgrade) await execMigration(sqlite, file.fullPath);
+
+  const owner = "upgrade-owner";
+  const insertRoom = sqlite.prepare(
+    "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,deleted_at) VALUES (?,?,?,?,?,?,?)",
+  );
+  for (let i = 1; i <= 35; i++) {
+    const id = `legacy-${String(i).padStart(2, "0")}`;
+    const createdAt = new Date(Date.UTC(2026, 0, 1, i)).toISOString();
+    insertRoom.run(id, owner, `Legacy Lecture ${i}`, createdAt, i === 35 ? "has note" : "", 0, null);
+  }
+  sqlite
+    .prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .run("seg-legacy-1", "legacy-35", owner, 1000, "Legacy opening.", "旧版开场。", "[]", null);
+  sqlite
+    .prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .run(
+      "seg-legacy-2",
+      "legacy-35",
+      owner,
+      2000,
+      "Legacy second.",
+      "旧版第二句。",
+      JSON.stringify(["seg-legacy-2"]),
+      "seg-legacy-2",
+    );
+
+  // Upgrade existing DB with 0005 segments_revision migration
+  await execMigration(sqlite, upgrade0005.fullPath);
+  activeDb = createD1Adapter(sqlite);
+
+  // Verify batched pagination still works on upgraded classrooms with segments_revision = 0
+  const page1 = await store.managedClassrooms(owner, false, "", 0);
+  assert.equal(page1.total, 35);
+  assert.equal(page1.classrooms.length, 30);
+  assert.equal(page1.nextOffset, 30);
+  const upgradedTarget = page1.classrooms.find((c) => c.id === "legacy-35");
+  assert.ok(upgradedTarget);
+  assert.equal(upgradedTarget.segments_revision, 0);
+  assert.equal(upgradedTarget.segment_count, 2);
+  assert.equal(upgradedTarget.has_notes, 1);
+
+  const page2 = await store.managedClassrooms(owner, false, "", 30);
+  assert.equal(page2.total, 35);
+  assert.equal(page2.classrooms.length, 5);
+  assert.equal(page2.nextOffset, null);
+
+  // Verify valid segment write increments segments_revision while keeping revision unchanged
+  await store.saveSegments(owner, "legacy-35", [
+    {
+      id: "seg-legacy-3",
+      offset_ms: 3000,
+      english: "Upgraded third.",
+      chinese: "升级后第三句。",
+      translation_group: [],
+    },
+  ]);
+  const afterWrite = await store.readClassroom(owner, "legacy-35", 0, 100);
+  assert.equal(afterWrite.classroom.segments_revision, 1);
+  assert.equal(afterWrite.classroom.revision, 0);
+  assert.equal(afterWrite.segments.length, 3);
+
+  // Verify conflicting grouped write rolls back atomically with no orphan row or revision bump
+  await assert.rejects(
+    store.saveSegments(owner, "legacy-35", [
+      {
+        id: "seg-legacy-4",
+        offset_ms: 4000,
+        english: "Should roll back.",
+        chinese: "冲突分组。",
+        translation_group: ["seg-legacy-2", "seg-legacy-4"],
+      },
+    ]),
+    (err) => err?.status === 400 || err?.status === 409,
+  );
+  const afterRollback = await store.readClassroom(owner, "legacy-35", 0, 100);
+  assert.equal(afterRollback.classroom.segments_revision, 1);
+  assert.equal(afterRollback.classroom.revision, 0);
+  assert.equal(afterRollback.segments.length, 3);
+  assert.equal(
+    afterRollback.segments.some((s) => s.id === "seg-legacy-4"),
+    false,
+  );
+
+  sqlite.close();
+});
+
 test("readClassroom keeps multi-fragment translation_groups intact across limit=100 and tiny custom page boundaries", async () => {
   const executed = [];
   const sqlite = await createMigratedDb((sql) => executed.push(sql));
@@ -1063,6 +1438,249 @@ test("readClassroom keeps multi-fragment translation_groups intact across limit=
     ["g5"],
   );
   assert.equal(tinyPage2.nextCursor, null);
+
+  sqlite.close();
+});
+
+test("interleaved concurrent saveSegments prevents partial inserts when group conflict occurs between pre-check and d1.batch", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "concurrent-owner";
+  const c = await store.createClassroom(owner, "Concurrent Batch Classroom");
+
+  // Seed ungrouped segment `a` (segments_revision becomes 1)
+  const a = crypto.randomUUID();
+  const b = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: a,
+      offset_ms: 0,
+      english: "First sentence.",
+      chinese: "",
+      translation_group: [],
+    },
+  ]);
+
+  const initial = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(initial.classroom.segments_revision, 1);
+  assert.equal(initial.segments.length, 1);
+
+  // Wrap d1.batch so that right before Request A executes its batch (after A's pre-checks),
+  // Request B commits an independent group [a] (segments_revision becomes 2).
+  const baseAdapter = activeDb;
+  let interleaved = false;
+  let snapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!interleaved) {
+        interleaved = true;
+        await store.saveSegments(owner, c.id, [
+          {
+            id: a,
+            offset_ms: 0,
+            english: "First sentence.",
+            chinese: "第一句独立译文。",
+            translation_group: [a],
+          },
+        ]);
+        snapshotAfterB = await store.readClassroom(owner, c.id, 0, 100);
+        assert.equal(snapshotAfterB.classroom.segments_revision, 2);
+        assert.deepEqual(
+          snapshotAfterB.segments.map((s) => s.id),
+          [a],
+        );
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  // Request A attempts to merge existing `a` with new `b` as group [a, b]
+  await assert.rejects(
+    store.saveSegments(owner, c.id, [
+      {
+        id: a,
+        offset_ms: 0,
+        english: "First sentence.",
+        chinese: "合并译文。",
+        translation_group: [a, b],
+      },
+      {
+        id: b,
+        offset_ms: 1000,
+        english: "Second sentence.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(interleaved, true);
+  assert.ok(snapshotAfterB);
+
+  // Restore adapter and verify classroom data and segments_revision match Request B's commit exactly
+  activeDb = baseAdapter;
+  const afterConflict = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(
+    afterConflict.classroom.segments_revision,
+    snapshotAfterB.classroom.segments_revision,
+  );
+  assert.equal(afterConflict.classroom.segments_revision, 2);
+  assert.deepEqual(afterConflict.segments, snapshotAfterB.segments);
+  const rawCountB = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(b);
+  assert.equal(rawCountB.n, 0, "Segment b must not be inserted on 409 conflict");
+
+  // Also test interleaved concurrent insertion after `a` breaking adjacency for mixed group [d, e]
+  const c2 = await store.createClassroom(owner, "Concurrent Tail Classroom");
+  const d = crypto.randomUUID();
+  const e = crypto.randomUUID();
+  const intruder = crypto.randomUUID();
+  await store.saveSegments(owner, c2.id, [
+    {
+      id: d,
+      offset_ms: 0,
+      english: "Existing tail.",
+      chinese: "",
+      translation_group: [],
+    },
+  ]);
+
+  let tailInterleaved = false;
+  let tailSnapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!tailInterleaved) {
+        tailInterleaved = true;
+        await store.saveSegments(owner, c2.id, [
+          {
+            id: intruder,
+            offset_ms: 500,
+            english: "Concurrent segment.",
+            chinese: "并发插入。",
+            translation_group: [],
+          },
+        ]);
+        tailSnapshotAfterB = await store.readClassroom(owner, c2.id, 0, 100);
+        assert.equal(tailSnapshotAfterB.classroom.segments_revision, 2);
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveSegments(owner, c2.id, [
+      {
+        id: d,
+        offset_ms: 0,
+        english: "Existing tail.",
+        chinese: "跨段合并。",
+        translation_group: [d, e],
+      },
+      {
+        id: e,
+        offset_ms: 1000,
+        english: "New segment.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(tailInterleaved, true);
+  assert.ok(tailSnapshotAfterB);
+
+  activeDb = baseAdapter;
+  const afterTailConflict = await store.readClassroom(owner, c2.id, 0, 100);
+  assert.equal(afterTailConflict.classroom.segments_revision, 2);
+  assert.deepEqual(afterTailConflict.segments, tailSnapshotAfterB.segments);
+  const rawCountE = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(e);
+  assert.equal(rawCountE.n, 0, "Segment e must not be inserted on tail conflict");
+
+  // Also test interleaved concurrent insertion when all group members are brand new at pre-check time:
+  // 1. Empty classroom: Request A prepares [a(0ms), b(1000ms)] with a.translation_group = [a, b].
+  // 2. Before A calls d1.batch, Request B commits ungrouped [a(0ms), x(500ms)].
+  // 3. Request A must reject with 409, preserve B's segments [a, x] and segments_revision=1, and not insert b.
+  const c3 = await store.createClassroom(owner, "Concurrent All-New Group Classroom");
+  const aNew = crypto.randomUUID();
+  const bNew = crypto.randomUUID();
+  const xMid = crypto.randomUUID();
+
+  let allNewInterleaved = false;
+  let allNewSnapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!allNewInterleaved) {
+        allNewInterleaved = true;
+        await store.saveSegments(owner, c3.id, [
+          {
+            id: aNew,
+            offset_ms: 0,
+            english: "First concurrent sentence.",
+            chinese: "并发第一句。",
+            translation_group: [],
+          },
+          {
+            id: xMid,
+            offset_ms: 500,
+            english: "Interleaved middle sentence.",
+            chinese: "并发中间句。",
+            translation_group: [],
+          },
+        ]);
+        allNewSnapshotAfterB = await store.readClassroom(owner, c3.id, 0, 100);
+        assert.equal(allNewSnapshotAfterB.classroom.segments_revision, 1);
+        assert.deepEqual(
+          allNewSnapshotAfterB.segments.map((s) => s.id),
+          [aNew, xMid],
+        );
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveSegments(owner, c3.id, [
+      {
+        id: aNew,
+        offset_ms: 0,
+        english: "First concurrent sentence.",
+        chinese: "整组译文。",
+        translation_group: [aNew, bNew],
+      },
+      {
+        id: bNew,
+        offset_ms: 1000,
+        english: "Second concurrent sentence.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(allNewInterleaved, true);
+  assert.ok(allNewSnapshotAfterB);
+
+  activeDb = baseAdapter;
+  const afterAllNewConflict = await store.readClassroom(owner, c3.id, 0, 100);
+  assert.equal(
+    afterAllNewConflict.classroom.segments_revision,
+    allNewSnapshotAfterB.classroom.segments_revision,
+  );
+  assert.equal(afterAllNewConflict.classroom.segments_revision, 1);
+  assert.deepEqual(afterAllNewConflict.segments, allNewSnapshotAfterB.segments);
+  const rawCountBNew = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(bNew);
+  assert.equal(
+    rawCountBNew.n,
+    0,
+    "Segment b must not be inserted when an expected-new group member already exists at batch time",
+  );
 
   sqlite.close();
 });

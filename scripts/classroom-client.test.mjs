@@ -17,15 +17,21 @@ async function compileTs(relativePath) {
 }
 
 const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+const pollingUrl = asModule(await compileTs("../lib/classroom-polling.ts"));
 const semanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
 const clientCode = (await compileTs("../lib/classroom-client.ts"))
   .replace('from "./classroom-types"', "from " + JSON.stringify(typesUrl))
+  .replace('from "./classroom-polling"', "from " + JSON.stringify(pollingUrl))
   .replace(
     'from "./semantic-translation"',
     "from " + JSON.stringify(semanticUrl),
   );
-const { readFullClassroom, buildClassroomExport, ApiError } =
-  await import(asModule(clientCode));
+const {
+  readFullClassroom,
+  buildClassroomExport,
+  refreshClassroomIfStale,
+  ApiError,
+} = await import(asModule(clientCode));
 
 function makeClassroom() {
   return {
@@ -532,16 +538,31 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   const lucideUrl = import.meta.resolve("lucide-react");
   const downloads = [];
   let loadCalls = 0;
+  let pollCalls = 0;
   let currentReadImpl = null;
+  let currentPollImpl = async () => ({ unchanged: true });
 
   // Expose helpers on globalThis for the shim
   globalThis.__testRecordDetail = {
     setReadImpl(fn) {
       currentReadImpl = fn;
     },
+    setPollImpl(fn) {
+      currentPollImpl = fn;
+    },
     read(id, signal, options) {
       loadCalls++;
       return currentReadImpl(id, signal, options);
+    },
+    refresh(params) {
+      return refreshClassroomIfStale({
+        ...params,
+        pollFn: async (path, signal) => {
+          pollCalls++;
+          return currentPollImpl(path, signal);
+        },
+        readFullFn: (id, signal) => currentReadImpl(id, signal),
+      });
     },
     recordDownload(data, options) {
       downloads.push({ data, options, built: buildClassroomExport(data, options) });
@@ -551,6 +572,9 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   const wiredClientShimUrl = asModule(`
     export function readFullClassroom(id, signal, options) {
       return globalThis.__testRecordDetail.read(id, signal, options);
+    }
+    export function refreshClassroomIfStale(params) {
+      return globalThis.__testRecordDetail.refresh(params);
     }
     export function downloadClassroom(data, options) {
       return globalThis.__testRecordDetail.recordDownload(data, options);
@@ -684,15 +708,45 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     assert.match(exportBtn.textContent, /导出部分 Markdown/);
     assert.ok(retryBtn, "expected retry button when subsequent page fails");
 
+    // Server revision/segments_revision unchanged -> must still export as partial, never full.
+    globalThis.__testRecordDetail.setPollImpl(async () => ({ unchanged: true }));
     await act(async () => {
       exportBtn.click();
     });
+    assert.equal(pollCalls, 1, "export should poll for newer revisions");
     assert.equal(downloads.length, 1);
     assert.equal(downloads[0].built.partial, true);
     assert.equal(downloads[0].built.filename, "Algorithms 101-部分.md");
     assert.match(downloads[0].built.content, /尚未完整读取/);
 
+    // Analyses updated while segments_revision unchanged -> still partial with fresh analyses.
+    globalThis.__testRecordDetail.setPollImpl(async () => ({
+      classroom: { ...makeClassroom(), segments_revision: 0 },
+      segments: [],
+      analyses: [
+        {
+          id: "ana-1",
+          classroom_id: "cls-1",
+          title: "Summary",
+          content: "Fresh summary",
+          created_at: "2026-01-01T00:05:00Z",
+        },
+      ],
+      nextCursor: null,
+    }));
+    await act(async () => {
+      exportBtn.click();
+    });
+    assert.equal(pollCalls, 2);
+    assert.equal(downloads.length, 2);
+    assert.equal(downloads[1].built.partial, true);
+    assert.equal(downloads[1].built.filename, "Algorithms 101-部分.md");
+    assert.match(downloads[1].built.content, /尚未完整读取/);
+    assert.match(downloads[1].built.content, /Fresh summary/);
+    assert.ok(findRetryBtn(), "retry button must remain visible when segments were not reloaded");
+
     // Click retry -> page 1 then page 2 succeed -> full export restored.
+    globalThis.__testRecordDetail.setPollImpl(async () => ({ unchanged: true }));
     let resolveRetryPage2;
     globalThis.__testRecordDetail.setReadImpl(async (_id, _signal, options) => {
       const page1 = {
@@ -733,11 +787,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     await act(async () => {
       exportBtn.click();
     });
-    assert.equal(downloads.length, 2);
-    assert.equal(downloads[1].built.partial, false);
-    assert.equal(downloads[1].built.filename, "Algorithms 101.md");
-    assert.doesNotMatch(downloads[1].built.content, /尚未完整读取/);
-    assert.match(downloads[1].built.content, /Line 3/);
+    assert.equal(downloads.length, 3);
+    assert.equal(downloads[2].built.partial, false);
+    assert.equal(downloads[2].built.filename, "Algorithms 101.md");
+    assert.doesNotMatch(downloads[2].built.content, /尚未完整读取/);
+    assert.match(downloads[2].built.content, /Line 3/);
   } finally {
     if (root) {
       await act(async () => {

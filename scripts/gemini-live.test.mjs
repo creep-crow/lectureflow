@@ -483,6 +483,19 @@ async function mountUseClassroom({
     }
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
+    export function computeResumeBase(segments, elapsedMs, fresh) {
+      const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
+      return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+    }
+    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
+      if (!pendingIds || pendingIds.size === 0) return serverSegments;
+      const seen = new Set(serverSegments.map((s) => s.id));
+      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
+      return extra.length ? [...serverSegments, ...extra] : serverSegments;
+    }
+    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+      return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
+    }
     export async function readFullClassroom() {
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
