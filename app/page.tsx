@@ -38,14 +38,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ConnectionSettings } from "@/components/connection-settings";
-import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
 import { LiveStatusRegion } from "@/components/live-status-region";
-import { MicLevelMeter } from "@/components/mic-level-meter";
+import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
+import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import { translationKeys } from "@/lib/connection-preferences";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
-import { formatTime } from "@/lib/classroom-types";
 
 export default function Home() {
   const router = useRouter();
@@ -382,15 +381,11 @@ export default function Home() {
                 aria-relevant="additions"
               >
                 {c.segments.length ? (
-                  c.segments.map((s) => (
-                    <BilingualTranscriptRow
-                      key={s.id}
-                      segment={s}
-                      showTranslation={translation}
-                      variant="live"
-                      onRetryTranslation={c.retryTranslation}
-                    />
-                  ))
+                  <TranscriptList
+                    segments={c.segments}
+                    showTranslation={translation}
+                    onRetryTranslation={c.retryTranslation}
+                  />
                 ) : (
                   <div className="empty-class">
                     <div className="empty-wave">
@@ -467,14 +462,21 @@ export default function Home() {
                 <div>
                   <strong>{recording ? "正在使用麦克风" : "系统麦克风"}</strong>
                   {recording ? (
-                    <MicLevelMeter level={c.level} />
+                    <LevelMeter
+                      subscribe={c.subscribeLevel}
+                      getLevel={c.getLevel}
+                    />
                   ) : (
                     <span>仅在开始听讲后采集声音</span>
                   )}
                 </div>
               </div>
               <div className="record-actions">
-                <span className="timer">{formatTime(c.elapsed)}</span>
+                <RecordingTimer
+                  running={recording}
+                  baseMs={c.elapsedBase}
+                  startedAt={c.recordingStartedAt}
+                />
                 {recording ? (
                   <button
                     className="primary-btn stop-btn"

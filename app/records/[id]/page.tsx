@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
@@ -24,6 +24,11 @@ export default function RecordDetail() {
       });
     return () => abort.abort();
   }, [id]);
+  const rawSegments = data?.segments;
+  const visibleSegments = useMemo(
+    () => (rawSegments ? displaySegments(rawSegments) : []),
+    [rawSegments],
+  );
   return (
     <RecordsShell>
       <Link href="/records" className="record-back">
@@ -86,7 +91,7 @@ export default function RecordDetail() {
                 </label>
               </div>
               {data.segments.length ? (
-                displaySegments(data.segments).map((segment) => (
+                visibleSegments.map((segment) => (
                   <BilingualTranscriptRow
                     key={segment.id}
                     segment={segment}
