@@ -1,5 +1,5 @@
 "use client";
-import { useState, useRef, useId } from "react";
+import { useState, useRef, useEffect, useId } from "react";
 import {
   AlertTriangle,
   Check,
@@ -140,6 +140,23 @@ export function ConnectionSettings({
     [advancedOpen, setAdvancedOpen] = useState(false),
     [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const requestVersion = useRef(0);
+  const pendingUrlFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (advancedOpen && pendingUrlFocusRef.current) {
+      pendingUrlFocusRef.current = false;
+      urlInputRef.current?.focus();
+    }
+  }, [advancedOpen]);
+
+  function focusUrlField() {
+    if (advancedOpen) {
+      urlInputRef.current?.focus();
+    } else {
+      pendingUrlFocusRef.current = true;
+      setAdvancedOpen(true);
+    }
+  }
   const serverKey = (() => {
     try {
       return (
@@ -197,12 +214,11 @@ export function ConnectionSettings({
     } catch (e) {
       if (version === requestVersion.current) {
         setFetching(false);
-        setAdvancedOpen(true);
         setFieldErrors((prev) => ({
           ...prev,
           translationUrl: formatUrlError(e),
         }));
-        requestAnimationFrame(() => urlInputRef.current?.focus());
+        focusUrlField();
       }
       return;
     }
@@ -294,6 +310,9 @@ export function ConnectionSettings({
           if (Object.keys(nextErrors).length > 0) {
             setFieldErrors(nextErrors);
             setError("");
+            if (nextErrors.translationUrl) {
+              setAdvancedOpen(true);
+            }
             if (nextErrors.geminiKey) {
               geminiKeyInputRef.current?.focus();
             } else if (nextErrors.deepseekKey) {
@@ -301,8 +320,7 @@ export function ConnectionSettings({
             } else if (nextErrors.translationModel) {
               modelInputRef.current?.focus();
             } else if (nextErrors.translationUrl) {
-              setAdvancedOpen(true);
-              requestAnimationFrame(() => urlInputRef.current?.focus());
+              focusUrlField();
             }
             return;
           }
