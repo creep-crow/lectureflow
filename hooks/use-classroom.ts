@@ -728,14 +728,18 @@ export function useClassroom() {
             })
           : new GeminiChunks({
               ...callbacks,
-              transcribe: async (audio) => {
+              transcribe: async (audio, previousTranscript) => {
                 const s = settingsRef.current;
                 const result = await api<{ text: string }>(
                   "/api/gemini/transcribe",
                   {
                     method: "POST",
                     headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                    body: JSON.stringify({ audio, model: s.chunkModel }),
+                    body: JSON.stringify({
+                      audio,
+                      model: s.chunkModel,
+                      ...(previousTranscript ? { previousTranscript } : {}),
+                    }),
                   },
                 );
                 return result.text;
