@@ -14,13 +14,15 @@ import {
   Plug,
   Play,
   Check,
-  Languages,
   Square,
   Plus,
   Copy,
   Save,
   X,
   History,
+  ArrowDown,
+  PanelRightClose,
+  PanelRightOpen,
 } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
@@ -42,6 +44,7 @@ import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import { translationKeys } from "@/lib/connection-preferences";
+import { isNearBottom } from "@/lib/transcript-scroll";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 
@@ -62,6 +65,7 @@ export default function Home() {
     [newOpen, setNewOpen] = useState(false),
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
+    [assistantCollapsed, setAssistantCollapsed] = useState(false),
     [title, setTitle] = useState(""),
     [copied, setCopied] = useState(false),
     [endpoint, setEndpoint] = useState(""),
@@ -72,6 +76,7 @@ export default function Home() {
     [mcpLoading, setMcpLoading] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   const scroll = useRef<HTMLDivElement>(null);
+  const programmaticScroll = useRef(false);
   useEffect(() => {
     if (!mcpOpen) return;
     const controller = new AbortController();
@@ -90,17 +95,59 @@ export default function Home() {
       })
       .catch(() => {});
   }, []);
+  function scrollToBottom() {
+    const el = scroll.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - maxScroll) > 1) {
+      programmaticScroll.current = true;
+      el.scrollTop = el.scrollHeight;
+      requestAnimationFrame(() => {
+        programmaticScroll.current = false;
+      });
+    }
+  }
   useEffect(() => {
-    if (follow && scroll.current)
-      scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (follow) scrollToBottom();
   }, [c.segments, c.interim, follow]);
+  function handleTranscriptScroll() {
+    const el = scroll.current;
+    if (!el) return;
+    const nearBottom = isNearBottom({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (programmaticScroll.current) {
+      programmaticScroll.current = false;
+      if (nearBottom) return;
+    }
+    setFollow((prev) => (prev === nearBottom ? prev : nearBottom));
+  }
+  function jumpToLatest() {
+    setFollow(true);
+    scrollToBottom();
+  }
   const recording = c.status !== "idle",
     locked =
       recording ||
       c.busy ||
       c.dirty ||
       c.unsaved > 0 ||
-      c.translationPending > 0;
+      c.translationPending > 0,
+    canResumeDuringTranslation = Boolean(c.current && !c.demo),
+    startDisabled =
+      c.busy || (c.translationPending > 0 && !canResumeDuringTranslation),
+    recordDisabledReason =
+      c.status === "stopping"
+        ? "正在收尾当前录音，请稍候…"
+        : !recording && c.busy
+          ? "正在加载课堂数据，请稍候…"
+          : !recording &&
+              c.translationPending > 0 &&
+              !canResumeDuringTranslation
+            ? "正在等待翻译同步完成…"
+            : "";
   const prompt = c.current
     ? "请使用 LectureFlow 工具读取课堂「" +
       c.current.title +
@@ -157,7 +204,7 @@ export default function Home() {
     void c.start();
   }
   return (
-    <div className="app-shell">
+    <div className="app-shell workspace-shell">
       <header className="topbar">
         <Link className="brand" href="/">
           <span className="brand-mark">
@@ -200,18 +247,36 @@ export default function Home() {
       </header>
       <main className="workspace">
         <section className="page-heading">
-          <div>
-            <div className="eyebrow">YOUR LEARNING SPACE</div>
+          <div className="page-heading-copy">
             <h1>
               专注听讲，理解更多<span>。</span>
             </h1>
-            <p>让语言不再成为课堂的边界。</p>
+            <p>让语言不再成为课堂的边界</p>
           </div>
-          <button className="outline-btn" onClick={() => openMcp(true)}>
-            <Plug size={16} />
-            连接总结助手
-            <ArrowUpRight size={15} />
-          </button>
+          <div className="page-heading-actions">
+            <button className="outline-btn" onClick={() => openMcp(true)}>
+              <Plug size={15} />
+              连接总结助手
+              <ArrowUpRight size={14} />
+            </button>
+            <button
+              type="button"
+              className="outline-btn assistant-toggle-btn"
+              aria-expanded={!assistantCollapsed}
+              aria-controls="assistant-panel"
+              onClick={() => setAssistantCollapsed((v) => !v)}
+            >
+              {assistantCollapsed ? (
+                <PanelRightOpen size={15} />
+              ) : (
+                <PanelRightClose size={15} />
+              )}
+              {assistantCollapsed ? "展开助手" : "收起助手"}
+              {assistantCollapsed && c.dirty && (
+                <span className="unsaved-dot" aria-label="有未保存笔记" />
+              )}
+            </button>
+          </div>
         </section>
         {c.error && (
           <div className="error-banner" role="alert">
@@ -307,7 +372,11 @@ export default function Home() {
             <Download size={18} />
           </button>
         </section>
-        <div className="work-grid">
+        <div
+          className={
+            "work-grid" + (assistantCollapsed ? " assistant-collapsed" : "")
+          }
+        >
           <section className="transcript-panel">
             <div className="panel-heading">
               <h2>
@@ -339,20 +408,18 @@ export default function Home() {
                       stopping: "正在收尾…",
                     }[c.status]}
               </span>
-              <button
-                className="follow-btn"
-                aria-pressed={follow}
-                onClick={() => setFollow((v) => !v)}
-              >
-                {follow ? "自动跟随 ↓" : "已暂停跟随"}
-              </button>
+              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                <span className="follow-paused-label">已暂停自动跟随</span>
+              )}
             </div>
-            <div
-              className="transcript-scroll"
-              ref={scroll}
-              role="log"
-              aria-label="课堂转写"
-            >
+            <div className="transcript-body">
+              <div
+                className="transcript-scroll"
+                ref={scroll}
+                onScroll={handleTranscriptScroll}
+                role="log"
+                aria-label="课堂转写"
+              >
               {c.segments.length ? (
                 <TranscriptList
                   segments={c.segments}
@@ -397,6 +464,17 @@ export default function Home() {
                   <p className="english pending">{c.interim}</p>
                 </article>
               )}
+              </div>
+              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                <button
+                  type="button"
+                  className="jump-latest-btn"
+                  onClick={jumpToLatest}
+                >
+                  <ArrowDown size={14} />
+                  回到最新
+                </button>
+              )}
             </div>
             {(c.unsaved > 0 || c.translationPending > 0) && (
               <div className="sync-bar" role="status">
@@ -438,26 +516,40 @@ export default function Home() {
                 </div>
               </div>
               <div className="record-actions">
+                {recordDisabledReason && (
+                  <span className="record-status-hint" role="status">
+                    {recordDisabledReason}
+                  </span>
+                )}
                 <RecordingTimer
                   running={recording}
                   baseMs={c.elapsedBase}
                   startedAt={c.recordingStartedAt}
                 />
-                {recording ? (
+                {c.status === "connecting" ? (
                   <button
+                    type="button"
+                    className="primary-btn cancel-btn"
+                    onClick={() => void c.cancelConnect()}
+                  >
+                    <X size={15} />
+                    取消连接
+                  </button>
+                ) : recording ? (
+                  <button
+                    type="button"
                     className="primary-btn stop-btn"
-                    disabled={
-                      c.status === "stopping" || c.status === "connecting"
-                    }
+                    disabled={c.status === "stopping"}
                     onClick={() => void c.stop()}
                   >
                     <Square size={14} />
-                    停止听讲
+                    {c.status === "stopping" ? "正在停止…" : "停止听讲"}
                   </button>
                 ) : (
                   <button
+                    type="button"
                     className="primary-btn"
-                    disabled={c.busy || c.translationPending > 0}
+                    disabled={startDisabled}
                     onClick={begin}
                   >
                     <Mic size={16} />
@@ -467,7 +559,8 @@ export default function Home() {
               </div>
             </footer>
           </section>
-          <aside className="assistant-panel">
+          {!assistantCollapsed && (
+          <aside id="assistant-panel" className="assistant-panel">
             <div className="panel-heading">
               <h2>
                 <Sparkles size={18} />
@@ -583,17 +676,8 @@ export default function Home() {
                 )}
               </TabsContent>
             </Tabs>
-            <div className="tip-card">
-              <Languages size={19} />
-              <div>
-                <strong>跟上课堂的节奏</strong>
-                <p>
-                  原文帮助理解语境，译文辅助快速掌握。遇到难点，课后交给 AI 助手
-                  深入解析。
-                </p>
-              </div>
-            </div>
           </aside>
+          )}
         </div>
         <footer className="page-footer">
           <span>
