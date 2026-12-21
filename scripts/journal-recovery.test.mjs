@@ -706,5 +706,8 @@ test("Source wiring connects IndexedDB journal, stop() drainAllSaves, beforeNavi
   assert.match(hookSource, /!s\.chinese && s\.translationError/);
   assert.match(hookSource, /requeueQuarantined/);
   assert.match(pageSource, /guardClassroomLeave\(/);
-  assert.match(pageSource, /if \(await beforeNavigate\(\)\)/);
+  assert.match(
+    pageSource,
+    /async function openRecords\(\)[\s\S]*?guardClassroomLeave\(/,
+  );
 });
