@@ -476,6 +476,22 @@ async function mountUseClassroom({
     }
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
+    export function computeResumeBase(segments, elapsedMs, fresh) {
+      if (fresh) return 0;
+      const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
+      return last !== undefined ? Math.max(last + 1000, elapsedMs) : elapsedMs;
+    }
+    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
+      if (!pendingIds || pendingIds.size === 0) return serverSegments;
+      const byId = new Map(serverSegments.map((s) => [s.id, s]));
+      for (const s of localSegments) {
+        if (pendingIds.has(s.id) && !byId.has(s.id)) byId.set(s.id, s);
+      }
+      return Array.from(byId.values());
+    }
+    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+      return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
+    }
     export async function readFullClassroom() {
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
