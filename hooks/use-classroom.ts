@@ -1065,7 +1065,11 @@ export function useClassroom() {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
           setStatus(s === "stopped" ? "idle" : s);
+          if (s === "reconnecting") {
+            setInterim("");
+          }
           if (s === "stopped") {
+            setInterim("");
             finalizeElapsed();
             publishLevel(0);
             clearCaptureHealth();
@@ -1126,6 +1130,7 @@ export function useClassroom() {
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
         await live.cleanup();
         if (startRunRef.current === runId) {
+          setInterim("");
           setElapsedBoundary(previousElapsed);
           publishLevel(0);
           clearCaptureHealth();
@@ -1140,6 +1145,7 @@ export function useClassroom() {
     } catch (e) {
       if (startRunRef.current !== runId) return;
       if (cancellingConnectRef.current) {
+        setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         clearCaptureHealth();
@@ -1147,6 +1153,7 @@ export function useClassroom() {
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
+        setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         clearCaptureHealth();

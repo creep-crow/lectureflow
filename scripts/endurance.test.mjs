@@ -1014,13 +1014,13 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         goAwayReconnects++;
       }
 
-      // 3. 15s to 60s network outages: exercises GeminiLive 10s fail-safe cutoff + clean recovery
+      // 3. 15s to 60s network outages: exercises GeminiLive 60s ring buffer survival + reconnect/recovery
       const outageMs = outageSchedule.get(i + 1);
       if (outageMs) {
         const activeWs = fake.activeSocket();
         networkDown = true;
         activeWs.close();
-        // Push >80 PCM frames during the outage (~10.5s of audio) so GeminiLive triggers its fail-safe stop cleanly
+        // Push >80 PCM frames during the outage (~10.88s of audio) — 60s ring buffer must survive without aborting
         for (let frame = 0; frame < 85; frame++) {
           await clock.advance(128);
           fake.emitFrame(0.2);
@@ -1028,22 +1028,34 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         await clock.flushMicrotasks(12);
         assert.equal(
           liveStates.at(-1),
-          "stopped",
-          `GeminiLive should stop cleanly during ${outageMs}ms network outage`,
+          "reconnecting",
+          `GeminiLive should stay reconnecting past 85 frames during ${outageMs}ms network outage`,
         );
-        finalizeRecordingClock();
 
         // Wait out remaining outage duration while disconnected
         const remainingOutage = Math.max(0, outageMs - 85 * 128);
         await clock.advance(remainingOutage);
+        await clock.flushMicrotasks(12);
         networkDown = false;
 
-        // Resume recording cleanly on a fresh GeminiLive session
-        live = createLiveSession();
-        beginRecordingClock(segments.at(-1)?.offset_ms);
-        await live.start();
-        await clock.flushMicrotasks(12);
-        assert.equal(liveStates.at(-1), "live");
+        if (liveStates.at(-1) === "reconnecting") {
+          // Allow bounded backoff timer to complete automatic reconnect
+          await clock.advance(6_000);
+          await clock.flushMicrotasks(16);
+        }
+        if (liveStates.at(-1) === "stopped") {
+          // Outage exceeded the 60s reconnect budget: resume cleanly on a fresh session
+          finalizeRecordingClock();
+          live = createLiveSession();
+          beginRecordingClock(segments.at(-1)?.offset_ms);
+          await live.start();
+          await clock.flushMicrotasks(12);
+        }
+        assert.equal(
+          liveStates.at(-1),
+          "live",
+          `GeminiLive should recover to live after ${outageMs}ms network outage`,
+        );
         networkOutagesRecovered++;
       }
 
