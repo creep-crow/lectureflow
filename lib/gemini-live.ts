@@ -6,6 +6,49 @@ import {
   type MicCaptureOptions,
 } from "./mic-capture";
 
+const SPEECH_LEVEL_THRESHOLD = 0.004;
+const PCM_BYTES_PER_SECOND = 16000 * 2;
+const RECONNECT_DEDUPE_WINDOW_MS = 8000;
+const STOP_DRAIN_MS = 1500;
+const HANDOFF_DRAIN_MS = 1500;
+const CONNECT_TIMEOUT_MS = 15000;
+
+type WordToken = { norm: string; start: number };
+
+function tokenizeWords(text: string): WordToken[] {
+  const tokens: WordToken[] = [];
+  const re = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const norm = match[0]
+      .toLowerCase()
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    if (norm) tokens.push({ norm, start: match.index });
+  }
+  return tokens;
+}
+
+function mergeIncremental(prev: string, next: string): string {
+  if (!prev) return next;
+  if (!next) return prev;
+  if (next.startsWith(prev)) return next;
+  if (prev.startsWith(next)) return prev;
+  if (
+    /\s$/.test(prev) ||
+    /^\s/.test(next) ||
+    /^[,.;:!?'"\])]/.test(next)
+  ) {
+    return prev + next;
+  }
+  return `${prev} ${next}`;
+}
+
+type SocketTranscriptState = {
+  latestInterim: string;
+  pendingInput: string;
+  speechAt: number;
+};
+
 type Callbacks = {
   token: (
     signal?: AbortSignal,
@@ -17,6 +60,7 @@ type Callbacks = {
   onError: (s: string) => void;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
+
 export type GeminiLiveOptions = {
   ringBufferCapacity?: number;
   connectTimeoutMs?: number;
@@ -61,7 +105,7 @@ type ResolvedOptions = {
 
 const DEFAULT_OPTIONS: ResolvedOptions = {
   ringBufferCapacity: 480, // 480 * 128ms = 61.44s (~2.7 MiB peak base64 JSON)
-  connectTimeoutMs: 15000,
+  connectTimeoutMs: CONNECT_TIMEOUT_MS,
   reconnectBudgetMs: 60000,
   watchdogIntervalMs: 2000,
   stallTimeoutMs: 15000,
@@ -69,11 +113,9 @@ const DEFAULT_OPTIONS: ResolvedOptions = {
   maxBufferedAmountBytes: 256 * 1024,
   speechLevelThreshold: 0.02,
   handoffOverlapFrames: 2,
-  handoffDrainMs: 1500,
-  dedupeWindowMs: 5000,
+  handoffDrainMs: HANDOFF_DRAIN_MS,
+  dedupeWindowMs: RECONNECT_DEDUPE_WINDOW_MS,
 };
-
-const PCM_BYTES_PER_SECOND = 16000 * 2;
 
 function isPermanentClientError(error: unknown): boolean {
   const record = error as
@@ -87,25 +129,6 @@ function isPermanentClientError(error: unknown): boolean {
   );
 }
 
-type WordToken = { norm: string; start: number };
-
-function tokenizeWords(text: string): WordToken[] {
-  const tokens: WordToken[] = [];
-  const re = /\S+/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
-    const norm = match[0]
-      .toLowerCase()
-      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-    if (norm) tokens.push({ norm, start: match.index });
-  }
-  return tokens;
-}
-
-type SocketTranscriptState = {
-  latestInterim: string;
-};
-
 export class AudioRingBuffer {
   private buffer: (string | undefined)[];
   private head = 0;
@@ -113,7 +136,9 @@ export class AudioRingBuffer {
   private count = 0;
   private droppedFrames = 0;
 
-  constructor(public readonly capacity: number = DEFAULT_OPTIONS.ringBufferCapacity) {
+  constructor(
+    public readonly capacity: number = DEFAULT_OPTIONS.ringBufferCapacity,
+  ) {
     this.buffer = new Array<string | undefined>(Math.max(1, capacity));
   }
 
@@ -173,7 +198,7 @@ export class GeminiLive {
   private standbySocket?: WebSocket;
   private draining = new Map<WebSocket, ReturnType<typeof setTimeout>>();
   private socketState = new Map<WebSocket, SocketTranscriptState>();
-  private deferredFinals: string[] = [];
+  private deferredFinals: { text: string; at: number }[] = [];
   private active = false;
   private ready = false;
   private reconnecting = false;
@@ -182,6 +207,7 @@ export class GeminiLive {
   private handoffOverlap: string[] = [];
   private resumeHandle?: string;
   private pendingInterim = "";
+  private pendingSpeechAt = 0;
   private lastFinalText = "";
   private dedupeUntil = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -191,6 +217,7 @@ export class GeminiLive {
   private watchdogTimer?: ReturnType<typeof setInterval>;
   private connectingReject?: (e: Error) => void;
   private standbyReject?: (e: Error) => void;
+  private stopResolve?: () => void;
   private speaking = false;
   private silenceBytes = 0;
   private preRoll: Uint8Array[] = [];
@@ -244,7 +271,7 @@ export class GeminiLive {
     };
     this.ringBuffer = new AudioRingBuffer(this.options.ringBufferCapacity);
     this.mic = new MicCapture(callbacks.onLevel, options.mic);
-    this.silenceThreshold = options.silenceThreshold ?? 0.004;
+    this.silenceThreshold = options.silenceThreshold ?? SPEECH_LEVEL_THRESHOLD;
     const hangoverMs = options.hangoverMs ?? 800;
     this.hangoverBytes = Math.max(
       0,
@@ -276,7 +303,7 @@ export class GeminiLive {
   private getSocketState(ws: WebSocket): SocketTranscriptState {
     let state = this.socketState.get(ws);
     if (!state) {
-      state = { latestInterim: "" };
+      state = { latestInterim: "", pendingInput: "", speechAt: 0 };
       this.socketState.set(ws, state);
     }
     return state;
@@ -288,7 +315,7 @@ export class GeminiLive {
     this.preRoll = [];
   }
 
-  private sendAudioFrame(bytes: Uint8Array, level = 0) {
+  private sendAudioFrame(bytes: Uint8Array, level = 0, isSpeech = false) {
     if (!this.active) return;
     const packet = JSON.stringify({
       realtimeInput: {
@@ -298,8 +325,15 @@ export class GeminiLive {
         },
       },
     });
+    const frameMs = Math.round((bytes.length / PCM_BYTES_PER_SECOND) * 1000);
     if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
       if (this.sendPacket(this.socket, packet)) {
+        if (isSpeech) {
+          const state = this.getSocketState(this.socket);
+          if (state.speechAt === 0) {
+            state.speechAt = Math.max(0, this.now() - frameMs);
+          }
+        }
         if (
           level >= this.options.speechLevelThreshold &&
           this.activeSpeechSince === null
@@ -313,9 +347,15 @@ export class GeminiLive {
           }
         }
       } else {
+        if (isSpeech && this.pendingSpeechAt === 0) {
+          this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
+        }
         this.ringBuffer.push(packet);
       }
     } else {
+      if (isSpeech && this.pendingSpeechAt === 0) {
+        this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
+      }
       this.ringBuffer.push(packet);
     }
   }
@@ -353,6 +393,7 @@ export class GeminiLive {
     this.socketState.clear();
     this.deferredFinals = [];
     this.pendingInterim = "";
+    this.pendingSpeechAt = 0;
     this.lastFinalText = "";
     this.dedupeUntil = 0;
     this.handoffInProgress = false;
@@ -385,12 +426,12 @@ export class GeminiLive {
               const buffered = this.preRoll;
               this.preRoll = [];
               for (const frame of buffered) {
-                this.sendAudioFrame(frame, 0);
+                this.sendAudioFrame(frame, 0, false);
                 if (!this.active) return;
               }
             }
             this.silenceBytes = 0;
-            this.sendAudioFrame(bytes, level);
+            this.sendAudioFrame(bytes, level, true);
             return;
           }
           if (this.speaking) {
@@ -398,7 +439,7 @@ export class GeminiLive {
               this.speaking = false;
               this.silenceBytes = 0;
             } else {
-              this.sendAudioFrame(bytes, level);
+              this.sendAudioFrame(bytes, level, false);
               this.silenceBytes += bytes.length;
               if (this.silenceBytes >= this.hangoverBytes) {
                 this.speaking = false;
@@ -421,7 +462,7 @@ export class GeminiLive {
           await this.cleanup(this.terminalError);
         return;
       }
-      if (this.ready && !this.reconnecting) {
+      if (this.ready && !this.reconnecting && !this.handoffInProgress) {
         this.callbacks.onState("live");
       }
     } catch (e) {
@@ -510,14 +551,19 @@ export class GeminiLive {
   private hasDrainingUnfinalized(): boolean {
     for (const ws of this.draining.keys()) {
       const state = this.socketState.get(ws);
-      if (state?.latestInterim.trim()) {
+      if (
+        state &&
+        (state.pendingInput.trim() ||
+          state.latestInterim.trim() ||
+          state.speechAt > 0)
+      ) {
         return true;
       }
     }
     return false;
   }
 
-  private commitFinal(text: string): void {
+  private commitFinal(text: string, at?: number): void {
     const trimmed = text.trim();
     if (!trimmed) return;
     const { emitted, hadOverlap } = this.deduplicateFinal(trimmed);
@@ -526,7 +572,7 @@ export class GeminiLive {
     if (!hadOverlap && this.draining.size === 0) {
       this.dedupeUntil = 0;
     }
-    this.callbacks.onFinal(emitted);
+    this.callbacks.onFinal(emitted, at ?? this.now());
   }
 
   private flushDeferredFinals(): void {
@@ -534,18 +580,20 @@ export class GeminiLive {
     const pending = this.deferredFinals;
     this.deferredFinals = [];
     for (const item of pending) {
-      this.commitFinal(item);
+      this.commitFinal(item.text, item.at);
     }
   }
 
-  private emitFinalText(
-    ws: WebSocket,
-    text: string,
-    isDraining: boolean,
-  ): void {
+  private emitFinal(ws: WebSocket, rawText: string, isDraining: boolean): void {
     const state = this.getSocketState(ws);
-    const hadInterim = Boolean(state.latestInterim.trim());
+    const hadInterim = Boolean(
+      state.latestInterim.trim() || state.pendingInput.trim(),
+    );
+    const trimmed = rawText.trim();
+    const at = state.speechAt || this.now();
     state.latestInterim = "";
+    state.pendingInput = "";
+    state.speechAt = 0;
     if (!isDraining && this.socket === ws) {
       this.pendingInterim = "";
       this.callbacks.onInterim("");
@@ -556,7 +604,6 @@ export class GeminiLive {
     ) {
       this.callbacks.onInterim("");
     }
-    const trimmed = text.trim();
     if (!trimmed) {
       if (isDraining && !this.hasDrainingUnfinalized()) {
         this.flushDeferredFinals();
@@ -564,21 +611,88 @@ export class GeminiLive {
       return;
     }
     if (!isDraining && this.hasDrainingUnfinalized()) {
-      this.deferredFinals.push(trimmed);
+      this.deferredFinals.push({ text: trimmed, at });
       return;
     }
-    this.commitFinal(trimmed);
+    this.commitFinal(trimmed, at);
     if (isDraining && !this.hasDrainingUnfinalized()) {
       this.flushDeferredFinals();
     }
   }
 
-  private promoteDrainingUnfinalized(ws: WebSocket): void {
+  private promoteUnfinalized(ws: WebSocket, isDraining: boolean): void {
     const state = this.socketState.get(ws);
     if (!state) return;
-    const candidate = state.latestInterim.trim();
+    const candidate = (state.pendingInput || state.latestInterim).trim();
     if (!candidate) return;
-    this.emitFinalText(ws, candidate, true);
+    this.emitFinal(ws, candidate, isDraining);
+  }
+
+  private promoteAllUnfinalized(): void {
+    for (const ws of [...this.draining.keys()]) {
+      this.promoteUnfinalized(ws, true);
+      const state = this.socketState.get(ws);
+      if (state) state.speechAt = 0;
+    }
+    this.flushDeferredFinals();
+    if (this.socket) {
+      this.promoteUnfinalized(this.socket, false);
+    }
+    this.flushDeferredFinals();
+    const stashed = this.pendingInterim.trim();
+    this.pendingInterim = "";
+    if (stashed) {
+      const at = this.pendingSpeechAt || this.now();
+      this.pendingSpeechAt = 0;
+      this.commitFinal(stashed, at);
+    }
+    this.callbacks.onInterim("");
+  }
+
+  private handleServerContent(
+    ws: WebSocket,
+    content: {
+      interimInputTranscription?: { text?: string };
+      inputTranscription?: { text?: string; finished?: boolean };
+      turnComplete?: boolean;
+    },
+    isDraining: boolean,
+  ): void {
+    const state = this.getSocketState(ws);
+    if (content.interimInputTranscription?.text) {
+      const interimText = content.interimInputTranscription.text;
+      if (interimText.trim()) {
+        if (state.speechAt === 0) state.speechAt = this.now();
+        state.latestInterim = interimText;
+      }
+      if (!isDraining && this.socket === ws) {
+        this.pendingInterim = "";
+        this.callbacks.onInterim(interimText);
+      }
+    }
+    if (content.inputTranscription) {
+      const { text = "", finished } = content.inputTranscription;
+      if (finished === false) {
+        if (text) {
+          state.pendingInput = mergeIncremental(state.pendingInput, text);
+          if (state.pendingInput.trim()) {
+            if (state.speechAt === 0) state.speechAt = this.now();
+            state.latestInterim = state.pendingInput;
+          }
+          if (!isDraining && this.socket === ws) {
+            this.pendingInterim = "";
+            this.callbacks.onInterim(state.pendingInput);
+          }
+        }
+      } else {
+        const merged = mergeIncremental(state.pendingInput, text);
+        if (merged.trim()) this.emitFinal(ws, merged, isDraining);
+        else if (state.pendingInput.trim())
+          this.emitFinal(ws, state.pendingInput, isDraining);
+      }
+    } else if (content.turnComplete && state.pendingInput.trim()) {
+      this.emitFinal(ws, state.pendingInput, isDraining);
+    }
   }
 
   private finishDrainingSocket(ws: WebSocket, closeSocket: boolean): void {
@@ -588,7 +702,7 @@ export class GeminiLive {
     ws.onclose = null;
     ws.onmessage = null;
     ws.onerror = null;
-    this.promoteDrainingUnfinalized(ws);
+    this.promoteUnfinalized(ws, true);
     this.socketState.delete(ws);
     if (!this.hasDrainingUnfinalized()) {
       this.flushDeferredFinals();
@@ -619,38 +733,30 @@ export class GeminiLive {
     }
   }
 
-  private commitPendingInterim(): void {
-    for (const ws of [...this.draining.keys()]) {
-      this.promoteDrainingUnfinalized(ws);
-    }
-    this.flushDeferredFinals();
-    const activeState = this.socket
-      ? this.socketState.get(this.socket)
-      : undefined;
-    const activeInterim = activeState?.latestInterim ?? "";
-    if (activeState) activeState.latestInterim = "";
-    const text = (activeInterim || this.pendingInterim).trim();
-    this.pendingInterim = "";
-    if (text) {
-      this.commitFinal(text);
-    }
-    this.callbacks.onInterim("");
-  }
-
-  private handleDisconnectInterim(ws: WebSocket | undefined, canResume: boolean): void {
-    const interim = ws ? (this.socketState.get(ws)?.latestInterim ?? "") : "";
+  private handleDisconnectInterim(
+    ws: WebSocket | undefined,
+    canResume: boolean,
+  ): void {
+    const state = ws ? this.socketState.get(ws) : undefined;
+    const interim = state ? state.pendingInput || state.latestInterim : "";
+    const speechAt = state?.speechAt || 0;
     if (ws) this.socketState.delete(ws);
     if (!canResume) {
       const text = (interim || this.pendingInterim).trim();
+      const at = speechAt || this.pendingSpeechAt || this.now();
       this.pendingInterim = "";
+      this.pendingSpeechAt = 0;
       if (text) {
-        this.commitFinal(text);
+        this.commitFinal(text, at);
       }
       this.callbacks.onInterim("");
       return;
     }
     if (interim.trim()) {
       this.pendingInterim = interim;
+      if (speechAt > 0 && this.pendingSpeechAt === 0) {
+        this.pendingSpeechAt = speechAt;
+      }
     }
     this.callbacks.onInterim("");
   }
@@ -760,38 +866,27 @@ export class GeminiLive {
     const content = message.serverContent as
       | {
           interimInputTranscription?: { text?: string };
-          inputTranscription?: { text?: string };
+          inputTranscription?: { text?: string; finished?: boolean };
+          turnComplete?: boolean;
         }
       | undefined;
 
-    const state = this.getSocketState(ws);
-    if (content?.interimInputTranscription?.text) {
-      const interimText = content.interimInputTranscription.text;
-      if (interimText.trim()) {
-        state.latestInterim = interimText;
-      }
-      if (!isDraining && this.socket === ws) {
-        this.pendingInterim = "";
-        this.callbacks.onInterim(interimText);
-      }
-    }
-    if (content?.inputTranscription?.text) {
-      // The dedicated transcribe-live model emits finalized utterances here.
-      // Speculative updates belong only in interimInputTranscription.
-      this.emitFinalText(ws, content.inputTranscription.text, isDraining);
+    if (content) {
+      this.handleServerContent(ws, content, isDraining);
     }
     if (message.goAway && this.active && !isDraining && this.socket === ws) {
       void this.startProactiveHandoff();
     }
   }
 
-  private fetchToken(): Promise<{
+  private fetchToken(isHandoff = false): Promise<{
     token: string;
     model: string;
     config: unknown;
   }> {
     const controller = new AbortController();
-    this.tokenAbort = controller;
+    if (isHandoff) this.standbyTokenAbort = controller;
+    else this.tokenAbort = controller;
     return new Promise((resolve, reject) => {
       let settled = false;
       const onAbort = (error: Error) => {
@@ -801,12 +896,19 @@ export class GeminiLive {
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
-        if (this.tokenAbort === controller) this.tokenAbort = undefined;
-        if (this.connectingReject === onAbort)
-          this.connectingReject = undefined;
+        if (isHandoff) {
+          if (this.standbyTokenAbort === controller)
+            this.standbyTokenAbort = undefined;
+          if (this.standbyReject === onAbort) this.standbyReject = undefined;
+        } else {
+          if (this.tokenAbort === controller) this.tokenAbort = undefined;
+          if (this.connectingReject === onAbort)
+            this.connectingReject = undefined;
+        }
         fn();
       };
-      this.connectingReject = onAbort;
+      if (isHandoff) this.standbyReject = onAbort;
+      else this.connectingReject = onAbort;
       Promise.resolve()
         .then(() => this.callbacks.token(controller.signal))
         .then(
@@ -817,7 +919,7 @@ export class GeminiLive {
   }
 
   private async connect(emitLive = true) {
-    const session = await this.fetchToken();
+    const session = await this.fetchToken(false);
     if (!this.active) return;
     const usedHandle = this.resumeHandle;
     await new Promise<void>((resolve, reject) => {
@@ -835,6 +937,7 @@ export class GeminiLive {
         if (this.connectingReject === onAbort)
           this.connectingReject = undefined;
         if (this.socket === ws) this.socket = undefined;
+        this.socketState.delete(ws);
         ws.onclose = null;
         ws.onmessage = null;
         ws.onerror = null;
@@ -886,6 +989,11 @@ export class GeminiLive {
               this.timer = undefined;
               if (this.connectingReject === onAbort)
                 this.connectingReject = undefined;
+              if (this.pendingSpeechAt > 0) {
+                const state = this.getSocketState(ws);
+                if (state.speechAt === 0) state.speechAt = this.pendingSpeechAt;
+                this.pendingSpeechAt = 0;
+              }
               this.ready = true;
               this.startWatchdog();
               if (emitLive) this.callbacks.onState("live");
@@ -920,13 +1028,7 @@ export class GeminiLive {
           this.finishDrainingSocket(ws, false);
           return;
         }
-        if (this.socket !== ws) {
-          this.socketState.delete(ws);
-          return;
-        }
         const code = event?.code;
-        this.ready = false;
-        this.stopWatchdog();
         if (!settled) {
           this.socketState.delete(ws);
           failConnect(
@@ -935,6 +1037,12 @@ export class GeminiLive {
           );
           return;
         }
+        if (this.socket !== ws) {
+          this.socketState.delete(ws);
+          return;
+        }
+        this.ready = false;
+        this.stopWatchdog();
         this.socket = undefined;
         if (code === 1008) {
           this.resumeHandle = undefined;
@@ -942,13 +1050,16 @@ export class GeminiLive {
         if (this.active) {
           this.handleDisconnectInterim(ws, Boolean(this.resumeHandle));
           this.armDedupBoundary();
+          this.stopResolve?.();
           if (this.handoffInProgress) {
             this.callbacks.onState("reconnecting");
           } else {
             void this.reconnect();
           }
         } else {
+          this.promoteUnfinalized(ws, false);
           this.socketState.delete(ws);
+          this.stopResolve?.();
         }
       };
     });
@@ -960,8 +1071,9 @@ export class GeminiLive {
     const standbyAbort = this.standbyTokenAbort;
     this.standbyTokenAbort = undefined;
     standbyAbort?.abort(new Error("备用连接已取消。"));
-    this.standbyReject?.(new Error("备用连接已取消。"));
+    const rejectStandby = this.standbyReject;
     this.standbyReject = undefined;
+    rejectStandby?.(new Error("备用连接已取消。"));
     if (this.standbySocket) {
       this.standbySocket.onclose = null;
       this.standbySocket.onmessage = null;
@@ -974,16 +1086,7 @@ export class GeminiLive {
   }
 
   private async openStandbySocket(usedHandle?: string): Promise<void> {
-    const controller = new AbortController();
-    this.standbyTokenAbort = controller;
-    let session: { token: string; model: string; config: unknown };
-    try {
-      session = await this.callbacks.token(controller.signal);
-    } finally {
-      if (this.standbyTokenAbort === controller) {
-        this.standbyTokenAbort = undefined;
-      }
-    }
+    const session = await this.fetchToken(true);
     if (!this.active || !this.handoffInProgress) return;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(
@@ -997,8 +1100,9 @@ export class GeminiLive {
         settled = true;
         clearTimeout(this.standbyTimer);
         this.standbyTimer = undefined;
-        this.standbyReject = undefined;
+        if (this.standbyReject === onAbort) this.standbyReject = undefined;
         if (this.standbySocket === ws) this.standbySocket = undefined;
+        this.socketState.delete(ws);
         ws.onclose = null;
         ws.onmessage = null;
         ws.onerror = null;
@@ -1010,7 +1114,8 @@ export class GeminiLive {
         }
         reject(error);
       };
-      this.standbyReject = (err) => failStandby(err);
+      const onAbort = (err: Error) => failStandby(err);
+      this.standbyReject = onAbort;
       this.standbyTimer = setTimeout(
         () =>
           failStandby(
@@ -1057,7 +1162,14 @@ export class GeminiLive {
               settled = true;
               clearTimeout(this.standbyTimer);
               this.standbyTimer = undefined;
-              this.standbyReject = undefined;
+              if (this.standbyReject === onAbort)
+                this.standbyReject = undefined;
+
+              if (this.pendingSpeechAt > 0) {
+                const state = this.getSocketState(ws);
+                if (state.speechAt === 0) state.speechAt = this.pendingSpeechAt;
+                this.pendingSpeechAt = 0;
+              }
 
               const draining = this.socket;
               this.socket = ws;
@@ -1068,7 +1180,7 @@ export class GeminiLive {
               // If the previous socket already closed and we fell back to a fresh
               // standby session, commit any stashed interim before replaying audio.
               if (!draining && !usedHandle && this.pendingInterim.trim()) {
-                this.commitPendingInterim();
+                this.promoteAllUnfinalized();
               }
 
               this.armDedupBoundary();
@@ -1080,7 +1192,10 @@ export class GeminiLive {
               this.handoffOverlap = [];
               if (buffered.length > 0) {
                 this.flushPackets(ws, buffered);
-              } else if (overlap.length > 0) {
+              } else if (
+                overlap.length > 0 &&
+                (!draining || draining.readyState !== WebSocket.OPEN)
+              ) {
                 this.flushPackets(ws, overlap);
               }
 
@@ -1141,13 +1256,16 @@ export class GeminiLive {
         if (this.active) {
           this.handleDisconnectInterim(ws, Boolean(this.resumeHandle));
           this.armDedupBoundary();
+          this.stopResolve?.();
           if (this.handoffInProgress) {
             this.callbacks.onState("reconnecting");
           } else {
             void this.reconnect();
           }
         } else {
+          this.promoteUnfinalized(ws, false);
           this.socketState.delete(ws);
+          this.stopResolve?.();
         }
       };
     });
@@ -1157,6 +1275,8 @@ export class GeminiLive {
     if (!this.active || this.handoffInProgress || this.reconnecting) return;
     this.handoffInProgress = true;
     this.handoffOverlap = [];
+    this.armDedupBoundary();
+    this.callbacks.onState("reconnecting");
     try {
       const handle = this.resumeHandle;
       try {
@@ -1175,9 +1295,14 @@ export class GeminiLive {
     } catch {
       this.handoffInProgress = false;
       this.handoffOverlap = [];
+      if (!this.active) return;
       // If the primary socket already closed during the failed handoff, enter reconnect.
-      if (this.active && !this.ready && !this.socket) {
+      if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
         void this.reconnect();
+        return;
+      }
+      if (!this.reconnecting) {
+        this.callbacks.onState("live");
       }
     }
   }
@@ -1187,6 +1312,7 @@ export class GeminiLive {
     this.reconnecting = true;
     this.ready = false;
     this.stopWatchdog();
+    this.armDedupBoundary();
     this.callbacks.onState("reconnecting");
     const deadline = this.now() + this.options.reconnectBudgetMs;
     try {
@@ -1236,6 +1362,7 @@ export class GeminiLive {
         const hadHandle = Boolean(this.resumeHandle);
         try {
           await this.connect(true);
+          this.armDedupBoundary();
           return;
         } catch (e) {
           last = e;
@@ -1244,7 +1371,7 @@ export class GeminiLive {
             // Clear rejected handle, commit any pending interim before discarding
             // the old session, and immediately retry with a fresh session.
             this.resumeHandle = undefined;
-            this.commitPendingInterim();
+            this.promoteAllUnfinalized();
             this.armDedupBoundary();
             immediateFreshRetry = true;
             continue;
@@ -1261,20 +1388,23 @@ export class GeminiLive {
   }
 
   private fail(message: string) {
+    this.promoteAllUnfinalized();
     if (this.terminalError === undefined) {
       this.terminalError = message;
-      this.commitPendingInterim();
       this.callbacks.onError(message);
     }
     void this.cleanup(message);
   }
+
   getActiveDeviceId(): string {
     return this.mic.getActiveDeviceId();
   }
+
   async resumeCapture(): Promise<boolean> {
     if (!this.active) return false;
     return this.mic.resume();
   }
+
   async rebindMic(deviceId = ""): Promise<boolean> {
     if (!this.active) return false;
     this.resetSilenceGate();
@@ -1284,6 +1414,7 @@ export class GeminiLive {
       throw mapMicError(e);
     }
   }
+
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     if (this.cleanupPromise) return this.cleanupPromise;
@@ -1300,9 +1431,17 @@ export class GeminiLive {
           this.socket,
           JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
         );
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timeout);
+            if (this.stopResolve === done) this.stopResolve = undefined;
+            resolve();
+          };
+          const timeout = setTimeout(done, STOP_DRAIN_MS);
+          this.stopResolve = done;
+        });
       }
-      this.commitPendingInterim();
+      this.promoteAllUnfinalized();
       await this.cleanup();
     })().finally(() => {
       if (this.stopPromise === run) this.stopPromise = undefined;
@@ -1328,6 +1467,9 @@ export class GeminiLive {
     this.cancelReconnectSleep();
     clearTimeout(this.timer);
     this.timer = undefined;
+    const resolveStop = this.stopResolve;
+    this.stopResolve = undefined;
+    resolveStop?.();
     const rejectError = new Error(
       reason ?? this.terminalError ?? "连接已取消。",
     );
@@ -1356,6 +1498,7 @@ export class GeminiLive {
     this.ringBuffer.clear();
     this.socketState.clear();
     this.deferredFinals = [];
+    this.pendingSpeechAt = 0;
     this.resumeHandle = undefined;
     this.pendingInterim = "";
     this.lastFinalText = "";

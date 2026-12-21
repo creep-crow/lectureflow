@@ -2,7 +2,6 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import {
   api,
-  ApiError,
   downloadClassroom,
   readFullClassroom,
 } from "@/lib/classroom-client";
@@ -29,10 +28,26 @@ import {
 } from "@/lib/connection-preferences";
 import { TranslationKeyPool } from "@/lib/translation-key-pool";
 import { translationApi } from "@/lib/translation-client";
-import { drainSaves } from "@/lib/save-queue";
+import {
+  clampSegmentOffset,
+  drainSaves,
+  flushSegmentBatch,
+  normalizeSegmentForSave,
+  type QueuedSegmentItem,
+} from "@/lib/save-queue";
+import {
+  createSegmentJournal,
+  journalKey,
+  mergePendingSegments,
+  type PendingJournalEntry,
+  type QuarantinedSegment,
+  type SegmentJournal,
+} from "@/lib/segment-journal";
 import {
   DEEPSEEK_URL,
+  translationStageOptions,
   type TranslationProtocol,
+  type TranslationStage,
 } from "@/lib/translation-config";
 import {
   applyReloadTranslationErrors,
@@ -107,6 +122,7 @@ export function useClassroom() {
     [recordingStartedAt, setRecordingStartedAt] = useState(0),
     [demo, setDemoState] = useState(false),
     [unsaved, setUnsaved] = useState(0),
+    [quarantined, setQuarantined] = useState<QuarantinedSegment[]>([]),
     [syncPaused, setSyncPaused] = useState(false),
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
@@ -128,9 +144,11 @@ export function useClassroom() {
     levelListeners = useRef(new Set<() => void>()),
     loading = useRef(0),
     loadAbort = useRef<AbortController | null>(null),
-    queue = useRef(
-      new Map<string, { classroomId: string; segment: Segment }>(),
-    ),
+    queue = useRef(new Map<string, QueuedSegmentItem>()),
+    journalRef = useRef<SegmentJournal | null>(null),
+    quarantinedRef = useRef<QuarantinedSegment[]>([]),
+    nextVersionRef = useRef(0),
+    nextSeqRef = useRef(0),
     flushing = useRef<Promise<boolean> | null>(null),
     blockedSync = useRef(false),
     semantic = useRef<FastTranslator | null>(null),
@@ -308,73 +326,187 @@ export function useClassroom() {
     segmentsRef.current = fn(segmentsRef.current);
     setSegments(segmentsRef.current);
   }, []);
+  const getJournal = useCallback(() => {
+    if (!journalRef.current) {
+      journalRef.current = createSegmentJournal();
+    }
+    return journalRef.current;
+  }, []);
+  const syncQuarantinedState = useCallback((next: QuarantinedSegment[]) => {
+    quarantinedRef.current = next;
+    setQuarantined(next);
+  }, []);
+  const hydrateJournal = useCallback(async () => {
+    const journal = getJournal();
+    const [pendingRows, quarantinedRows] = await Promise.all([
+      journal.listAllPending(),
+      journal.listAllQuarantined(),
+    ]);
+    for (const entry of pendingRows) {
+      if (entry.version > nextVersionRef.current) {
+        nextVersionRef.current = entry.version;
+      }
+      if (entry.seq > nextSeqRef.current) {
+        nextSeqRef.current = entry.seq;
+      }
+      const existing = queue.current.get(entry.segment.id);
+      if (!existing || existing.version < entry.version) {
+        queue.current.set(entry.segment.id, {
+          classroomId: entry.classroomId,
+          segment: normalizeSegmentForSave(entry.segment),
+          version: entry.version,
+          seq: entry.seq,
+        });
+      }
+    }
+    setUnsaved(queue.current.size);
+    syncQuarantinedState(quarantinedRows);
+  }, [getJournal, syncQuarantinedState]);
+  const pendingForClassroom = useCallback(
+    (classroomId: string): PendingJournalEntry[] =>
+      [...queue.current.values()]
+        .filter((item) => item.classroomId === classroomId)
+        .map((item) => ({
+          key: journalKey(item.classroomId, item.segment.id),
+          classroomId: item.classroomId,
+          segment: item.segment,
+          version: item.version,
+          seq: item.seq,
+          updatedAt: 0,
+        })),
+    [],
+  );
   const applyClassroomData = useCallback(
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
-      updateSegments(() => applyReloadTranslationErrors(data.segments));
+      const pending = pendingForClassroom(data.classroom.id);
+      const merged = mergePendingSegments(
+        applyReloadTranslationErrors(data.segments),
+        pending,
+      );
+      updateSegments(() => merged);
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
-      setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
+      setElapsedBoundary(clampSegmentOffset(merged.at(-1)?.offset_ms || 0));
     },
-    [applyAnalyses, loadNotesForClassroom, setElapsedBoundary, updateSegments],
+    [
+      applyAnalyses,
+      loadNotesForClassroom,
+      pendingForClassroom,
+      setElapsedBoundary,
+      updateSegments,
+    ],
   );
-  const enqueue = useCallback((classroomId: string, segment: Segment) => {
-    const { id, english, chinese, offset_ms, translation_group } = segment;
-    queue.current.set(id, {
-      classroomId,
-      segment: { id, english, chinese, offset_ms, translation_group },
-    });
-    setUnsaved(queue.current.size);
-  }, []);
+  const enqueue = useCallback(
+    (classroomId: string, segment: Segment) => {
+      const normalized = normalizeSegmentForSave({
+        id: segment.id,
+        english: segment.english,
+        chinese: segment.chinese,
+        offset_ms: segment.offset_ms,
+        translation_group: segment.translation_group,
+      });
+      const version = ++nextVersionRef.current;
+      const seq = ++nextSeqRef.current;
+      queue.current.set(normalized.id, {
+        classroomId,
+        segment: normalized,
+        version,
+        seq,
+      });
+      setUnsaved(queue.current.size);
+      void getJournal()
+        .putPending({
+          key: journalKey(classroomId, normalized.id),
+          classroomId,
+          segment: normalized,
+          version,
+          seq,
+          updatedAt: Date.now(),
+        })
+        .catch(() => undefined);
+    },
+    [getJournal],
+  );
   const flush = useCallback(async () => {
     if (flushing.current) return flushing.current;
     if (blockedSync.current) return false;
     if (!queue.current.size) return true;
     const task = (async () => {
       try {
-        const first = [...queue.current.values()][0];
-        const batch = [...queue.current.values()]
-          .filter((x) => x.classroomId === first.classroomId)
-          .slice(0, 50);
-        const included = new Set(batch.map((item) => item.segment.id));
-        const deferred = new Set(
-          batch
-            .filter((item) =>
-              item.segment.translation_group?.some(
-                (source) => queue.current.has(source) && !included.has(source),
-              ),
-            )
-            .map((item) => item.segment.id),
-        );
-        await api("/api/classrooms/" + first.classroomId + "/segments", {
-          method: "POST",
-          body: JSON.stringify({
-            segments: batch.map((x) =>
-              deferred.has(x.segment.id)
-                ? { ...x.segment, chinese: "", translation_group: undefined }
-                : x.segment,
-            ),
-          }),
+        const journal = getJournal();
+        const result = await flushSegmentBatch({
+          queue: queue.current,
+          postBatch: async (classroomId, batchSegments) => {
+            await api("/api/classrooms/" + classroomId + "/segments", {
+              method: "POST",
+              body: JSON.stringify({ segments: batchSegments }),
+            });
+          },
+          onAck: async (item) => {
+            await journal.ackPending(
+              item.classroomId,
+              item.segment.id,
+              item.version,
+            );
+            if (queue.current.get(item.segment.id)?.version === item.version) {
+              queue.current.delete(item.segment.id);
+            }
+            setUnsaved(queue.current.size);
+          },
+          onQuarantine: async (item, statusCode, reason) => {
+            if (queue.current.get(item.segment.id)?.version !== item.version) {
+              return false;
+            }
+            const entry: QuarantinedSegment = {
+              key: journalKey(item.classroomId, item.segment.id),
+              classroomId: item.classroomId,
+              segment: item.segment,
+              status: statusCode,
+              reason,
+              quarantinedAt: Date.now(),
+            };
+            const moved = await journal.quarantinePending(entry, item.version);
+            if (!moved) {
+              return false;
+            }
+            if (queue.current.get(item.segment.id)?.version === item.version) {
+              queue.current.delete(item.segment.id);
+            }
+            const nextQuarantined = [
+              ...quarantinedRef.current.filter((q) => q.key !== entry.key),
+              entry,
+            ];
+            syncQuarantinedState(nextQuarantined);
+            setUnsaved(queue.current.size);
+            return true;
+          },
         });
-        for (const item of batch) {
-          if (
-            !deferred.has(item.segment.id) &&
-            queue.current.get(item.segment.id) === item
-          )
-            queue.current.delete(item.segment.id);
-        }
-        setUnsaved(queue.current.size);
-        return true;
-      } catch (e) {
-        if (e instanceof ApiError && [400, 404, 413, 422].includes(e.status)) {
+        if (result.pauseSync) {
           blockedSync.current = true;
           setSyncPaused(true);
+          const msg =
+            result.error instanceof Error
+              ? result.error.message
+              : "保存失败。";
           setError(
-            e.message +
+            msg +
               " 自动保存已暂停，内容仍保留在页面。请导出课堂备份，处理问题后点击重试同步。",
           );
-        } else report(e);
+          return false;
+        }
+        if (result.quarantinedCount > 0) {
+          setError(
+            `有 ${result.quarantinedCount} 段内容因格式校验未通过已移入隔离区，其余内容已继续自动保存。可导出课堂备份或点击重试同步。`,
+          );
+        }
+        if (!result.ok && result.error) {
+          report(result.error);
+        }
+        return result.ok;
+      } catch (e) {
+        report(e);
         return false;
       } finally {
         flushing.current = null;
@@ -382,7 +514,16 @@ export function useClassroom() {
     })();
     flushing.current = task;
     return task;
-  }, [report]);
+  }, [getJournal, report, syncQuarantinedState]);
+  const drainAllSaves = useCallback(
+    () =>
+      drainSaves(
+        () => queue.current,
+        flush,
+        () => !!flushing.current,
+      ),
+    [flush],
+  );
   const semanticFor = useCallback(
     (id: string) => {
       if (semantic.current && semanticId.current === id)
@@ -392,17 +533,21 @@ export function useClassroom() {
       function requestTranslation<T>(
         path: string,
         payload: Record<string, unknown>,
+        stage: TranslationStage,
       ) {
         const config = { ...settingsRef.current };
+        const { thinking, thinkingControl } = translationStageOptions(
+          stage,
+          config.translationThinking,
+          config.translationThinkingControl,
+        );
         return poolFor(config).run((key) =>
           translationApi<T>(
             path,
             {
               method: "POST",
               signal: AbortSignal.timeout(
-                config.translationStream || config.translationThinking
-                  ? 180000
-                  : 55000,
+                config.translationStream || thinking ? 180000 : 55000,
               ),
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
@@ -411,8 +556,8 @@ export function useClassroom() {
                 baseUrl: config.translationUrl,
                 protocol: config.translationProtocol,
                 stream: config.translationStream,
-                thinking: config.translationThinking,
-                thinkingControl: config.translationThinkingControl,
+                thinking,
+                thinkingControl,
               }),
             },
             config.translationStream,
@@ -436,18 +581,23 @@ export function useClassroom() {
               context,
               ...(lookback.length ? { lookback } : {}),
             },
+            "draft",
           );
           return result.translation;
         },
         refine: async (window) => {
           const result = await requestTranslation<{
             groups: TranslationGroup[];
-          }>("/api/translate/segments", {
-            fragments: window.fragments,
-            drafts: window.drafts,
-            context: window.context,
-            force: true,
-          });
+          }>(
+            "/api/translate/segments",
+            {
+              fragments: window.fragments,
+              drafts: window.drafts,
+              context: window.context,
+              force: true,
+            },
+            "refine",
+          );
           return result.groups;
         },
         onDraft: (fragment, translation) => {
@@ -563,10 +713,13 @@ export function useClassroom() {
         report(new Error("浏览器未允许读取已保存的连接设置。"));
       }
     });
-    void api<{ classrooms: Classroom[] }>("/api/classrooms", {
-      signal: abort.signal,
-    })
-      .then(async (r) => {
+    void (async () => {
+      try {
+        await hydrateJournal();
+        if (abort.signal.aborted) return;
+        const r = await api<{ classrooms: Classroom[] }>("/api/classrooms", {
+          signal: abort.signal,
+        });
         if (abort.signal.aborted) return;
         setClassrooms(r.classrooms);
         const id = new URL(location.href).searchParams.get("classroom");
@@ -575,13 +728,24 @@ export function useClassroom() {
           if (abort.signal.aborted) return;
           applyClassroomData(data);
         }
-      })
-      .catch((e) => {
-        if (!abort.signal.aborted) report(e);
-      })
-      .finally(() => {
+        if (queue.current.size) void flush();
+      } catch (e) {
+        if (abort.signal.aborted) return;
+        const id = new URL(location.href).searchParams.get("classroom");
+        if (id) {
+          const pending = pendingForClassroom(id);
+          if (pending.length) {
+            updateSegments(() => mergePendingSegments([], pending));
+            setElapsedBoundary(
+              clampSegmentOffset(pending.at(-1)?.segment.offset_ms || 0),
+            );
+          }
+        }
+        report(e);
+      } finally {
         if (!abort.signal.aborted) setBusy(false);
-      });
+      }
+    })();
     const timer = setInterval(() => void flush(), 4000);
     const unload = (e: BeforeUnloadEvent) => {
       if (
@@ -605,8 +769,18 @@ export function useClassroom() {
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
       semantic.current?.dispose();
+      journalRef.current?.close();
     };
-  }, [applyClassroomData, flush, hasPendingNotes, report]);
+  }, [
+    applyClassroomData,
+    flush,
+    hasPendingNotes,
+    hydrateJournal,
+    pendingForClassroom,
+    report,
+    setElapsedBoundary,
+    updateSegments,
+  ]);
   const currentId = current?.id;
   useEffect(() => {
     return subscribeAudioDeviceChanges((audioInputs) => {
@@ -848,7 +1022,9 @@ export function useClassroom() {
             : offset.current;
           const segment: Segment = {
             id: crypto.randomUUID(),
-            offset_ms: Math.max(lastOffset, Math.round(rawOffset)),
+            offset_ms: clampSegmentOffset(
+              Math.max(lastOffset, Math.round(rawOffset)),
+            ),
             english: text.trim(),
             chinese: "",
           };
@@ -1025,8 +1201,8 @@ export function useClassroom() {
         setStatus("idle");
         setInterim("");
       }
-      void flush();
-      void semantic.current?.finish().finally(() => void flush());
+      await drainAllSaves();
+      void semantic.current?.finish().finally(() => void drainAllSaves());
     })().finally(() => {
       if (stopPromiseRef.current === run) stopPromiseRef.current = null;
     });
@@ -1152,6 +1328,90 @@ export function useClassroom() {
     return true;
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
+  const currentQuarantined = useMemo(
+    () =>
+      current
+        ? quarantined.filter((q) => q.classroomId === current.id)
+        : quarantined,
+    [current, quarantined],
+  );
+  const hasTranslationErrors = useMemo(
+    () =>
+      segments.some(
+        (s) =>
+          (!s.chinese && s.translationError) ||
+          (Boolean(s.chinese) && s.refinementError),
+      ),
+    [segments],
+  );
+  const requeueQuarantined = useCallback(
+    async (classroomId?: string) => {
+      const targets = classroomId
+        ? quarantinedRef.current.filter((q) => q.classroomId === classroomId)
+        : quarantinedRef.current;
+      if (!targets.length) return true;
+      const journal = getJournal();
+      let allRestored = true;
+      for (const item of targets) {
+        const normalized = normalizeSegmentForSave({
+          id: item.segment.id,
+          english: item.segment.english,
+          chinese: item.segment.chinese,
+          offset_ms: item.segment.offset_ms,
+          translation_group: item.segment.translation_group,
+        });
+        const version = ++nextVersionRef.current;
+        const seq = ++nextSeqRef.current;
+        const pendingEntry: PendingJournalEntry = {
+          key: journalKey(item.classroomId, normalized.id),
+          classroomId: item.classroomId,
+          segment: normalized,
+          version,
+          seq,
+          updatedAt: Date.now(),
+        };
+        try {
+          const result = await journal.restoreQuarantined(pendingEntry);
+          if (result.restored) {
+            if (!queue.current.has(normalized.id)) {
+              queue.current.set(normalized.id, {
+                classroomId: pendingEntry.classroomId,
+                segment: pendingEntry.segment,
+                version: pendingEntry.version,
+                seq: pendingEntry.seq,
+              });
+              setUnsaved(queue.current.size);
+            }
+          } else if (
+            result.pending &&
+            !queue.current.has(result.pending.segment.id)
+          ) {
+            if (result.pending.version > nextVersionRef.current) {
+              nextVersionRef.current = result.pending.version;
+            }
+            if (result.pending.seq > nextSeqRef.current) {
+              nextSeqRef.current = result.pending.seq;
+            }
+            queue.current.set(result.pending.segment.id, {
+              classroomId: result.pending.classroomId,
+              segment: normalizeSegmentForSave(result.pending.segment),
+              version: result.pending.version,
+              seq: result.pending.seq,
+            });
+            setUnsaved(queue.current.size);
+          }
+          syncQuarantinedState(
+            quarantinedRef.current.filter((q) => q.key !== item.key),
+          );
+        } catch (err) {
+          allRestored = false;
+          report(err);
+        }
+      }
+      return allRestored;
+    },
+    [getJournal, report, syncQuarantinedState],
+  );
   function exportClassroom() {
     downloadClassroom({
       classroom: {
@@ -1162,6 +1422,41 @@ export function useClassroom() {
       analyses,
     });
   }
+  const retrySync = async () => {
+    const id = currentRef.current?.id;
+    blockedSync.current = false;
+    setSyncPaused(false);
+    setError("");
+    const restoredAll = await requeueQuarantined(id);
+    const saved = await drainAllSaves();
+    if (saved && id && currentRef.current?.id === id) {
+      const failedDrafts = segmentsRef.current.filter(
+        (s) => !s.chinese && s.translationError,
+      );
+      const failedRefinements = segmentsRef.current
+        .filter((s) => s.chinese && s.refinementError)
+        .map((s) => s.id);
+      if (failedDrafts.length) {
+        const translator = semanticFor(id);
+        const failedIds = new Set(failedDrafts.map((s) => s.id));
+        updateSegments((rows) =>
+          rows.map((s) =>
+            failedIds.has(s.id) ? { ...s, translationError: false } : s,
+          ),
+        );
+        for (const seg of failedDrafts) {
+          if (!translator.has(seg.id)) {
+            translator.append({ id: seg.id, text: seg.english });
+          }
+        }
+        void translator.finish();
+      }
+      if (failedRefinements.length) {
+        semanticFor(id).retryRefinements(failedRefinements);
+      }
+    }
+    return restoredAll && saved;
+  };
   return {
     settings,
     setSettings,
@@ -1189,6 +1484,8 @@ export function useClassroom() {
     recordingStartedAt,
     demo,
     unsaved,
+    quarantined: currentQuarantined,
+    hasTranslationErrors,
     syncPaused,
     translationPending,
     draftPending,
@@ -1213,23 +1510,8 @@ export function useClassroom() {
     exportClassroom,
     retryTranslation,
     refreshDevices,
-    flush: async () => {
-      const id = currentRef.current?.id;
-      blockedSync.current = false;
-      setSyncPaused(false);
-      setError("");
-      const saved = await drainSaves(
-        () => queue.current,
-        flush,
-        () => !!flushing.current,
-      );
-      if (saved && id && currentRef.current?.id === id) {
-        const failed = segmentsRef.current
-          .filter((s) => s.chinese && s.refinementError)
-          .map((s) => s.id);
-        if (failed.length) semanticFor(id).retryRefinements(failed);
-      }
-      return saved;
-    },
+    drainPendingSaves: drainAllSaves,
+    flush: retrySync,
+    retryQuarantined: retrySync,
   };
 }
