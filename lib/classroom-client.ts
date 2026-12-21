@@ -15,11 +15,26 @@ import {
 import { displaySegments } from "./semantic-translation";
 export type UpstreamErrorCategory = "permanent" | "rate_limit" | "transient";
 export type ApiErrorMeta = {
+  code?: string;
   retryAfter?: string;
   upstreamCategory?: UpstreamErrorCategory;
   upstreamStatus?: number;
   partial?: ClassroomData;
 };
+export const AUTH_ERROR_CODES = new Set([
+  "LOCAL_SESSION_EXPIRED",
+  "UNAUTHORIZED",
+  "AUTH_REQUIRED",
+  "SESSION_EXPIRED",
+]);
+export type RecoveryError = {
+  message: string;
+  status?: number;
+  code?: string;
+};
+export function parseErrorCode(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
 export function parseUpstreamCategory(
   value: unknown,
 ): UpstreamErrorCategory | undefined {
@@ -38,6 +53,7 @@ export function parseUpstreamStatus(value: unknown): number | undefined {
     : undefined;
 }
 export class ApiError extends Error {
+  public code?: string;
   public retryAfter?: string;
   public upstreamCategory?: UpstreamErrorCategory;
   public upstreamStatus?: number;
@@ -51,12 +67,51 @@ export class ApiError extends Error {
     if (typeof retryAfterOrMeta === "string") {
       this.retryAfter = retryAfterOrMeta;
     } else if (retryAfterOrMeta) {
+      this.code = parseErrorCode(retryAfterOrMeta.code);
       this.retryAfter = retryAfterOrMeta.retryAfter;
       this.upstreamCategory = retryAfterOrMeta.upstreamCategory;
       this.upstreamStatus = retryAfterOrMeta.upstreamStatus;
       if (retryAfterOrMeta.partial) this.partial = retryAfterOrMeta.partial;
     }
   }
+}
+export function toRecoveryError(
+  error: unknown,
+  fallback = "操作未完成，请重试。",
+): RecoveryError {
+  if (error instanceof ApiError) {
+    return {
+      message: error.message || fallback,
+      status: error.status,
+      code: error.code,
+    };
+  }
+  if (error && typeof error === "object") {
+    const rec = error as {
+      message?: unknown;
+      status?: unknown;
+      code?: unknown;
+    };
+    const message =
+      typeof rec.message === "string" && rec.message ? rec.message : fallback;
+    return {
+      message,
+      status: typeof rec.status === "number" ? rec.status : undefined,
+      code: parseErrorCode(rec.code),
+    };
+  }
+  if (typeof error === "string" && error) {
+    return { message: error };
+  }
+  return { message: fallback };
+}
+export function isAuthRecoveryError(
+  error: RecoveryError | null | undefined,
+): boolean {
+  if (!error) return false;
+  if (error.status === 401) return true;
+  if (error.code && AUTH_ERROR_CODES.has(error.code)) return true;
+  return false;
 }
 
 export function isLocalOrigin(
@@ -145,6 +200,7 @@ export async function api<T>(
   let data:
     | (T & {
         error?: string;
+        code?: unknown;
         upstreamCategory?: unknown;
         upstreamStatus?: unknown;
       })
@@ -159,6 +215,7 @@ export async function api<T>(
       response.status,
       data?.error || `请求失败（${response.status}），请重试。`,
       {
+        code: parseErrorCode(data?.code),
         retryAfter: response.headers.get("retry-after") || undefined,
         upstreamCategory: parseUpstreamCategory(data?.upstreamCategory),
         upstreamStatus: parseUpstreamStatus(data?.upstreamStatus),

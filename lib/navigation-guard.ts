@@ -54,6 +54,7 @@ export async function handleGuardedNavigation(
 
 export type ClassroomLeaveGuardOptions = {
   recording: boolean;
+  busy?: boolean;
   unsaved: number;
   translationPending: number;
   hasPendingNotes: () => boolean;
@@ -68,6 +69,10 @@ export function guardClassroomLeave(
 ): boolean | Promise<boolean> {
   if (options.recording) {
     options.onBlocked?.("请先停止听讲，再离开当前课堂。");
+    return false;
+  }
+  if (options.busy) {
+    options.onBlocked?.("正在加载课堂数据，请稍候再离开当前课堂。");
     return false;
   }
   if (options.translationPending > 0) {

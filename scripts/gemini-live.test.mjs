@@ -500,6 +500,16 @@ async function mountUseClassroom({
     export async function readFullClassroom() {
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
+    export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+      if (error && typeof error === "object") {
+        return {
+          message: typeof error.message === "string" && error.message ? error.message : fallback,
+          status: typeof error.status === "number" ? error.status : undefined,
+          code: typeof error.code === "string" && error.code.trim() ? error.code.trim() : undefined,
+        };
+      }
+      return { message: typeof error === "string" && error ? error : fallback };
+    }
   `);
 
   const notesStubUrl = asModule(`
@@ -512,6 +522,7 @@ async function mountUseClassroom({
       saveState: "saved",
       localDraftState: "idle",
       error: "",
+      errorInfo: null,
       conflict: false,
       setDraft: noop,
       saveNow: asyncTrue,

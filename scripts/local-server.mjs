@@ -114,7 +114,7 @@ export async function startLocalServer(port, {
       response.end(); return;
     }
     if (!authenticated(request.headers, secret)) {
-      if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') json(response, 401, { error: '请先打开本地课堂。' });
+      if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') json(response, 401, { error: '请先打开本地课堂。', code: 'LOCAL_SESSION_EXPIRED' });
       else { response.writeHead(302, { Location: '/signin-with-chatgpt?return_to=' + encodeURIComponent(url.pathname + url.search) }); response.end(); }
       return;
     }

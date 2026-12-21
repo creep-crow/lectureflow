@@ -4,6 +4,7 @@ import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
 import { NotesEditor } from "@/components/notes-editor";
+import { RecoveryBanner } from "@/components/recovery-banner";
 import { RecordsShell } from "@/components/records-shell";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { TranscriptList } from "@/components/transcript-list";
@@ -11,15 +12,21 @@ import {
   readFullClassroom,
   downloadClassroom,
   refreshClassroomIfStale,
+  isAuthRecoveryError,
+  toRecoveryError,
+  type RecoveryError,
 } from "@/lib/classroom-client";
-import { isAuthErrorMessage, reauthenticateInline } from "@/lib/reauth";
+import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
+    [loading, setLoading] = useState(true),
     [loadingMore, setLoadingMore] = useState(false),
-    [error, setError] = useState(""),
+    [error, setError] = useState<RecoveryError | null>(null),
+    [dismissedNotesError, setDismissedNotesError] =
+      useState<RecoveryError | null>(null),
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true);
@@ -60,7 +67,8 @@ export default function RecordDetail() {
     void readFullClassroom(id, abort.signal, {
       onProgress: (partial, { complete }) => {
         if (abort.signal.aborted) return;
-        setError("");
+        setLoading(false);
+        setError(null);
         const isFirstForClassroom = notesLoadedIdRef.current !== id;
         if (isFirstForClassroom) {
           notesLoadedIdRef.current = id;
@@ -85,7 +93,8 @@ export default function RecordDetail() {
     })
       .then((result) => {
         if (!abort.signal.aborted) {
-          setError("");
+          setLoading(false);
+          setError(null);
           if (notesLoadedIdRef.current !== id) {
             notesLoadedIdRef.current = id;
             loadNotesForClassroom(result.classroom);
@@ -111,15 +120,20 @@ export default function RecordDetail() {
       })
       .catch((e) => {
         if (!abort.signal.aborted) {
+          setLoading(false);
           setLoadingMore(false);
-          setError((e as Error).message);
+          setError(toRecoveryError(e));
         }
       });
     return () => abort.abort();
   }, [id, loadNotesForClassroom, reloadSeq]);
   function retryLoad() {
-    setError("");
-    if (data) setLoadingMore(true);
+    setError(null);
+    if (data) {
+      setLoadingMore(true);
+    } else {
+      setLoading(true);
+    }
     setReloadSeq((n) => n + 1);
   }
   useEffect(() => {
@@ -147,10 +161,11 @@ export default function RecordDetail() {
     try {
       const result = await reauthenticateInline(`/records/${id}`);
       if (!result.ok) {
-        setError(result.message);
+        setError({ message: result.message, status: 401 });
         return;
       }
-      setError("");
+      setError(null);
+      setDismissedNotesError(null);
       if (!data || isIncomplete) {
         retryLoad();
       }
@@ -177,7 +192,7 @@ export default function RecordDetail() {
       const partial = nextCursor !== null;
       if (refreshed.changed) {
         if (refreshed.segmentsReloaded) {
-          setError("");
+          setError(null);
         }
         setData((prev) =>
           prev && prev.classroom.id === refreshed.classroom.id
@@ -226,38 +241,45 @@ export default function RecordDetail() {
   );
   const isIncomplete = data !== null && data.nextCursor !== null;
   const exportDisabled = loadingMore;
+  const notesAuthError =
+    notes.errorInfo &&
+    isAuthRecoveryError(notes.errorInfo) &&
+    notes.errorInfo !== dismissedNotesError
+      ? notes.errorInfo
+      : null;
+  const bannerError = error ?? notesAuthError;
+  const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
+  const reconnectHref =
+    "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
   return (
     <RecordsShell onBeforeNavigate={beforeNavigate}>
       <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
-      {error || (notes.error && isAuthErrorMessage(notes.error)) ? (
-        <div role="alert" className="error-banner">
-          <span>{error || notes.error}</span>
-          {error && isIncomplete && !loadingMore && (
-            <button
-              type="button"
-              className="outline-btn record-retry-btn"
-              onClick={retryLoad}
-            >
-              重试加载完整内容
-            </button>
-          )}
-          {isAuthErrorMessage(error || notes.error) && (
-            <button
-              type="button"
-              className="login-link"
-              disabled={reauthenticating}
-              onClick={() => void handleReauth()}
-            >
-              {reauthenticating ? "正在重新连接…" : "重新连接登录"}
-            </button>
-          )}
-        </div>
-      ) : null}
-      {!data && !error ? (
+      <RecoveryBanner
+        error={bannerError}
+        reconnectHref={reconnectHref}
+        reauthenticating={reauthenticating}
+        onReconnect={() => void handleReauth()}
+        retryLabel={isIncomplete ? "重试加载完整内容" : "重试加载"}
+        onRetry={canRetryLoad ? retryLoad : undefined}
+        onDismiss={() => {
+          if (error) setError(null);
+          if (notesAuthError) setDismissedNotesError(notesAuthError);
+        }}
+      />
+      {!data && loading ? (
         <div role="status" className="records-empty">
           正在读取完整课堂…
+        </div>
+      ) : !data ? (
+        <div className="records-empty">
+          <BookOpen size={32} aria-hidden="true" />
+          <h2>未能读取课堂详情</h2>
+          <p>请检查连接后重试，或返回课堂记录列表。</p>
+          <button type="button" className="outline-btn" onClick={retryLoad}>
+            重试加载
+          </button>
         </div>
       ) : data ? (
         <>

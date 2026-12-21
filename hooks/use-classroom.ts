@@ -13,6 +13,8 @@ import {
   downloadClassroom,
   readFullClassroom,
   refreshClassroomIfStale,
+  toRecoveryError,
+  type RecoveryError,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import {
@@ -127,7 +129,7 @@ export function useClassroom() {
     [current, setCurrent] = useState<Classroom | null>(null),
     [segments, setSegments] = useState<Segment[]>([]),
     [analyses, setAnalyses] = useState<Analysis[]>([]),
-    [error, setError] = useState(""),
+    [errorInfo, setErrorInfo] = useState<RecoveryError | null>(null),
     [busy, setBusy] = useState(true),
     [status, setStatus] = useState<
       "idle" | "connecting" | "live" | "reconnecting" | "stopping"
@@ -340,6 +342,7 @@ export function useClassroom() {
     saveState: notesSaveState,
     localDraftState: notesLocalDraftState,
     error: notesError,
+    errorInfo: notesErrorInfo,
     conflict: notesConflict,
     setDraft: setNotes,
     saveNow: saveNotes,
@@ -359,9 +362,12 @@ export function useClassroom() {
     demoRef.current = value;
     setDemoState(value);
   }
+  const error = errorInfo?.message ?? "";
+  const setError = useCallback((value: string) => {
+    setErrorInfo(value ? { message: value } : null);
+  }, []);
   const report = useCallback(
-    (e: unknown) =>
-      setError(e instanceof Error ? e.message : "操作未完成，请重试。"),
+    (e: unknown) => setErrorInfo(toRecoveryError(e)),
     [],
   );
   const updateSegments = useCallback((fn: (rows: Segment[]) => Segment[]) => {
@@ -537,14 +543,13 @@ export function useClassroom() {
         if (result.pauseSync) {
           blockedSync.current = true;
           setSyncPaused(true);
-          const msg =
-            result.error instanceof Error
-              ? result.error.message
-              : "保存失败。";
-          setError(
-            msg +
+          const base = toRecoveryError(result.error, "保存失败。");
+          setErrorInfo({
+            ...base,
+            message:
+              base.message +
               " 自动保存已暂停，内容仍保留在页面。请导出课堂备份，处理问题后点击重试同步。",
-          );
+          });
           return false;
         }
         if (result.quarantinedCount > 0) {
@@ -565,7 +570,7 @@ export function useClassroom() {
     })();
     flushing.current = task;
     return task;
-  }, [getJournal, report, syncQuarantinedState]);
+  }, [getJournal, report, setError, syncQuarantinedState]);
   const drainAllSaves = useCallback(
     () =>
       drainSaves(
@@ -739,7 +744,7 @@ export function useClassroom() {
       });
       return semantic.current;
     },
-    [enqueue, flush, poolFor, updateSegments],
+    [enqueue, flush, poolFor, setError, updateSegments],
   );
   function resetSemantic() {
     semantic.current?.dispose();
@@ -1828,6 +1833,7 @@ export function useClassroom() {
     notesSaveState,
     notesLocalDraftState,
     notesError,
+    notesErrorInfo,
     notesConflict,
     journalStorageState,
     retryQuarantinedSegment,
@@ -1835,7 +1841,9 @@ export function useClassroom() {
     reauthenticate,
     reauthenticating,
     error,
+    errorInfo,
     setError,
+    setErrorInfo,
     busy,
     status,
     interim,
