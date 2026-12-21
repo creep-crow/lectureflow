@@ -92,10 +92,22 @@ const serverUrl = asModule(
     .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
 );
 const { handle, json, upstream, user } = await import(serverUrl);
+const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
+const usageStoreStubUrl = asModule(
+  "export async function recordProviderUsage() { return false; }",
+);
 const { POST: transcribePost } = await import(
   asModule(
     (await compile("../app/api/gemini/transcribe/route.ts"))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverUrl))
+      .replace(
+        'from "@/lib/provider-usage"',
+        "from " + JSON.stringify(providerUsageUrl),
+      )
+      .replace(
+        'from "@/lib/usage-store"',
+        "from " + JSON.stringify(usageStoreStubUrl),
+      )
       .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
   )
 );

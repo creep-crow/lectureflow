@@ -802,6 +802,8 @@ test("System prompts explicitly enforce negation/polarity preservation and anti-
 test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate/repeat lookback, and enforces combined budget", async () => {
   const captured = [];
   const routeServerUrl = asModule(`
+    import { z } from ${JSON.stringify(import.meta.resolve("zod"))};
+    export const identifier = z.string().uuid();
     export class HttpError extends Error {
       constructor(status, message) {
         super(message);
@@ -839,9 +841,15 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     export function completionText(data) {
       return data.choices[0].message.content;
     }
+    export function completionResult(data) {
+      return { text: data.choices[0].message.content, usage: {} };
+    }
   `);
   const routeStreamUrl = asModule(
     `export function translationStreamResponse() { return new Response("stream"); }`,
+  );
+  const routeUsageStoreUrl = asModule(
+    `export async function recordProviderUsage() { return false; }`,
   );
   const translateRouteUrl = asModule(
     compile(
@@ -866,6 +874,10 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
       .replace(
         'from "@/lib/translation-stream-response"',
         "from " + JSON.stringify(routeStreamUrl),
+      )
+      .replace(
+        'from "@/lib/usage-store"',
+        "from " + JSON.stringify(routeUsageStoreUrl),
       ),
   );
   const { POST } = await import(translateRouteUrl);

@@ -53,6 +53,7 @@ export async function readCompletionStream(
 ) {
   let content = "",
     finish: string | null = null,
+    usage: Record<string, unknown> | undefined,
     done = false;
   await readEventStream(response, (raw) => {
     if (raw === "[DONE]") {
@@ -62,6 +63,13 @@ export async function readCompletionStream(
     if (done) return;
     const event = JSON.parse(raw);
     if (event.error) throw new Error("翻译接口返回了流式错误。");
+    if (
+      event.usage &&
+      typeof event.usage === "object" &&
+      !Array.isArray(event.usage)
+    ) {
+      usage = event.usage as Record<string, unknown>;
+    }
     const choice =
       event.choices?.find((item: { index?: number }) => item.index === 0) ||
       event.choices?.[0];
@@ -84,5 +92,8 @@ export async function readCompletionStream(
   });
   if (!finish || !content.trim())
     throw new Error("流式翻译提前结束或没有完整内容。");
-  return { choices: [{ message: { content }, finish_reason: finish }] };
+  return {
+    choices: [{ message: { content }, finish_reason: finish }],
+    ...(usage ? { usage } : {}),
+  };
 }
