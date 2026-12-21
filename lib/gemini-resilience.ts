@@ -12,6 +12,7 @@ export type TranscribeApiResponse = {
     blockReasonMessage?: string;
   };
   candidates?: TranscribeCandidate[];
+  usageMetadata?: unknown;
 };
 
 export type ParsedTranscribeResult =

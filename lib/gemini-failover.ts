@@ -3,6 +3,7 @@ import {
   GeminiLive,
   type GeminiLiveOptions,
   type LiveFallbackHandoff,
+  type LiveUsageReport,
 } from "./gemini-live";
 import { isAuthFailure, type CaptureHealthEvent } from "./mic-capture";
 
@@ -24,6 +25,7 @@ export type GeminiFailoverCallbacks = {
   onError: (s: string) => void;
   onModeChange?: (state: FailoverModeState) => void;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
+  onUsage?: (event: LiveUsageReport) => void | Promise<void>;
 };
 
 export type GeminiFailoverOptions = {
@@ -175,6 +177,7 @@ export class GeminiFailoverController {
           if (this.disposed || this.stopping || this.activeLive !== live) return;
           return this.enterFallback(handoff);
         },
+        onUsage: (usageEvent) => this.callbacks.onUsage?.(usageEvent),
       },
       this.liveOptions,
     );

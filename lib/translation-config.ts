@@ -355,6 +355,7 @@ export function completionOptions(
 ) {
   return {
     stream,
+    ...(stream ? { stream_options: { include_usage: true } } : {}),
     ...(json ? { response_format: { type: "json_object" } } : {}),
     ...(thinking ? {} : { temperature: 0.1 }),
     ...(protocol === "deepseek"

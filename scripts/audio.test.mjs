@@ -93,6 +93,10 @@ const serverUrl = asModule(
 );
 const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
 const { handle, json, upstream, user } = await import(serverUrl);
+const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
+const usageStoreStubUrl = asModule(
+  "export async function recordProviderUsage() { return false; }",
+);
 const { POST: transcribePost } = await import(
   asModule(
     (await compile("../app/api/gemini/transcribe/route.ts"))
@@ -100,6 +104,14 @@ const { POST: transcribePost } = await import(
       .replace(
         'from "@/lib/gemini-resilience"',
         "from " + JSON.stringify(resilienceUrl),
+      )
+      .replace(
+        'from "@/lib/provider-usage"',
+        "from " + JSON.stringify(providerUsageUrl),
+      )
+      .replace(
+        'from "@/lib/usage-store"',
+        "from " + JSON.stringify(usageStoreStubUrl),
       )
       .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
   )

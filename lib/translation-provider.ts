@@ -344,7 +344,60 @@ export async function translationFetch(
     );
   }
 }
-export function completionText(data: unknown) {
+export interface CompletionUsage {
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  reasoningTokens: number | null;
+  audioTokens: null;
+}
+
+function toUsageInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+    return null;
+  return Math.round(value);
+}
+
+export function completionUsage(data: unknown): CompletionUsage {
+  const root =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  const raw =
+    root?.usage &&
+    typeof root.usage === "object" &&
+    !Array.isArray(root.usage)
+      ? (root.usage as Record<string, unknown>)
+      : null;
+  if (!raw) {
+    return {
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+      reasoningTokens: null,
+      audioTokens: null,
+    };
+  }
+  const details =
+    raw.completion_tokens_details &&
+    typeof raw.completion_tokens_details === "object" &&
+    !Array.isArray(raw.completion_tokens_details)
+      ? (raw.completion_tokens_details as Record<string, unknown>)
+      : null;
+  return {
+    promptTokens: toUsageInt(raw.prompt_tokens),
+    completionTokens: toUsageInt(raw.completion_tokens),
+    totalTokens: toUsageInt(raw.total_tokens),
+    reasoningTokens:
+      toUsageInt(details?.reasoning_tokens) ?? toUsageInt(raw.reasoning_tokens),
+    audioTokens: null,
+  };
+}
+
+export function completionResult(data: unknown): {
+  text: string;
+  usage: CompletionUsage;
+} {
   const result = z
     .object({
       choices: z
@@ -366,7 +419,14 @@ export function completionText(data: unknown) {
       502,
       "翻译接口返回的内容为空或不完整，请检查模型后重试。",
     );
-  return result.data.choices[0].message.content!;
+  return {
+    text: result.data.choices[0].message.content!,
+    usage: completionUsage(data),
+  };
+}
+
+export function completionText(data: unknown) {
+  return completionResult(data).text;
 }
 
 /** Parses a JSON object from model output, stripping optional leading/trailing markdown code fences. */
