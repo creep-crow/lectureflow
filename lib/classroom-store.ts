@@ -151,6 +151,7 @@ export async function readClassroom(
     nextCursor: more ? items[items.length - 1].seq : null,
   };
 }
+const ANALYSES_LIMIT = 100;
 export async function readClassroomPoll(
   owner: string,
   id: string,
@@ -163,11 +164,11 @@ export async function readClassroomPoll(
   const meta = await db()
     .prepare(
       `SELECT revision,
-        (SELECT COUNT(*) FROM analyses WHERE classroom_id=c.id AND owner=c.owner) AS analysis_count,
-        (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC LIMIT 1) AS latest_analysis_id
+        (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
+        (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
       FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
     )
-    .bind(id, owner)
+    .bind(id, owner, ANALYSES_LIMIT, id, owner)
     .first<{
       revision: number;
       analysis_count: number;
@@ -190,9 +191,9 @@ async function analysesFor(owner: string, id: string) {
   return (
     await db()
       .prepare(
-        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC LIMIT 100",
+        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       )
-      .bind(id, owner)
+      .bind(id, owner, ANALYSES_LIMIT)
       .all<Analysis>()
   ).results;
 }

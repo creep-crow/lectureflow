@@ -322,3 +322,251 @@ test("buildClassroomPollPath and isClassroomPollUnchanged handle lightweight pol
     false,
   );
 });
+
+const serverShimUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    `let activeDb = null;
+export class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+export function setTestDb(next) {
+  activeDb = next;
+}
+export function db() {
+  if (!activeDb) throw new Error("Test DB not initialized");
+  return activeDb;
+}
+`,
+  ).toString("base64");
+
+const semanticStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from("export function validateGroups() {}\n").toString("base64");
+
+const { setTestDb } = await import(serverShimUrl);
+
+const storeCompiled = ts
+  .transpileModule(
+    await readFile(new URL("../lib/classroom-store.ts", import.meta.url), "utf8"),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ES2022,
+      },
+    },
+  )
+  .outputText.replace(
+    /from\s+["']\.\/server["']/g,
+    `from ${JSON.stringify(serverShimUrl)}`,
+  )
+  .replace(
+    /from\s+["']\.\/semantic-translation["']/g,
+    `from ${JSON.stringify(semanticStubUrl)}`,
+  );
+
+const { createClassroom, readClassroom, readClassroomPoll, saveAnalysis } =
+  await import(
+    "data:text/javascript;base64," +
+      Buffer.from(storeCompiled).toString("base64"),
+  );
+
+const migrationSql = await Promise.all(
+  [
+    "../drizzle/0000_rapid_vulture.sql",
+    "../drizzle/0001_colorful_changeling.sql",
+    "../drizzle/0002_confused_shadowcat.sql",
+  ].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
+);
+
+async function createInMemoryD1() {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sqlite = new DatabaseSync(":memory:");
+  for (const sql of migrationSql) {
+    for (const statement of sql.split("--> statement-breakpoint")) {
+      const trimmed = statement.trim();
+      if (trimmed) sqlite.exec(trimmed);
+    }
+  }
+  let queryCount = 0;
+  const d1 = {
+    prepare(sql) {
+      let params = [];
+      const stmt = {
+        bind(...args) {
+          params = args;
+          return stmt;
+        },
+        async first() {
+          queryCount++;
+          return sqlite.prepare(sql).get(...params) ?? null;
+        },
+        async all() {
+          queryCount++;
+          return { results: sqlite.prepare(sql).all(...params) };
+        },
+        async run() {
+          queryCount++;
+          const info = sqlite.prepare(sql).run(...params);
+          return { meta: { changes: Number(info.changes) } };
+        },
+      };
+      return stmt;
+    },
+    async batch(statements) {
+      const results = [];
+      for (const s of statements) results.push(await s.run());
+      return results;
+    },
+  };
+  return {
+    sqlite,
+    d1,
+    getQueryCount: () => queryCount,
+    resetQueryCount: () => {
+      queryCount = 0;
+    },
+  };
+}
+
+test("readClassroomPoll returns unchanged consecutively when analyses exceed 100 and refreshes when a new analysis is added", async () => {
+  const { sqlite, d1, getQueryCount, resetQueryCount } =
+    await createInMemoryD1();
+  setTestDb(d1);
+  try {
+    const owner = "test-owner";
+    const room = await createClassroom(owner, "101+ analyses classroom");
+
+    // Seed 101 analyses (more than the 100-row analysesFor cap).
+    const baseMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const insert = sqlite.prepare(
+      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+    );
+    for (let i = 1; i <= 101; i++) {
+      insert.run(
+        `analysis-${String(i).padStart(3, "0")}`,
+        room.id,
+        owner,
+        `Summary ${i}`,
+        `Body ${i}`,
+        new Date(baseMs + i * 1000).toISOString(),
+      );
+    }
+
+    const initial = await readClassroom(owner, room.id, 0, 0);
+    assert.equal(initial.analyses.length, 100);
+    assert.equal(initial.analyses[0].id, "analysis-101");
+
+    const known = {
+      revision: initial.classroom.revision,
+      analysisCount: initial.analyses.length,
+      latestAnalysisId: initial.analyses[0].id,
+    };
+
+    // Consecutive polls with 101 analyses in DB must return { unchanged: true } in 1 query each.
+    resetQueryCount();
+    const firstPoll = await readClassroomPoll(owner, room.id, known);
+    assert.deepEqual(firstPoll, { unchanged: true });
+    assert.equal(getQueryCount(), 1);
+
+    resetQueryCount();
+    const secondPoll = await readClassroomPoll(owner, room.id, known);
+    assert.deepEqual(secondPoll, { unchanged: true });
+    assert.equal(getQueryCount(), 1);
+
+    // Adding a 102nd analysis must refresh the 100-item list on the next poll.
+    const added = await saveAnalysis(
+      owner,
+      room.id,
+      "analysis-102",
+      "Summary 102",
+      "Body 102",
+    );
+    assert.equal(added.id, "analysis-102");
+
+    const refreshed = await readClassroomPoll(owner, room.id, known);
+    assert.equal(isClassroomPollUnchanged(refreshed), false);
+    assert.equal(refreshed.analyses.length, 100);
+    assert.equal(refreshed.analyses[0].id, "analysis-102");
+    assert.equal(refreshed.analyses[1].id, "analysis-101");
+    assert.equal(analysesChanged(initial.analyses, refreshed.analyses), true);
+
+    // Subsequent poll with the refreshed client state returns { unchanged: true } again.
+    resetQueryCount();
+    const settledPoll = await readClassroomPoll(owner, room.id, {
+      revision: refreshed.classroom.revision,
+      analysisCount: refreshed.analyses.length,
+      latestAnalysisId: refreshed.analyses[0].id,
+    });
+    assert.deepEqual(settledPoll, { unchanged: true });
+    assert.equal(getQueryCount(), 1);
+  } finally {
+    setTestDb(null);
+    sqlite.close();
+  }
+});
+
+test("readClassroomPoll and analysesFor keep stable ordering for same-millisecond analyses beyond 100", async () => {
+  const { sqlite, d1 } = await createInMemoryD1();
+  setTestDb(d1);
+  try {
+    const owner = "test-owner";
+    const room = await createClassroom(owner, "Same-timestamp analyses");
+    const sameTs = "2026-06-01T12:00:00.000Z";
+    const insert = sqlite.prepare(
+      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+    );
+    for (let i = 1; i <= 100; i++) {
+      insert.run(
+        `m-analysis-${String(i).padStart(3, "0")}`,
+        room.id,
+        owner,
+        `Summary ${i}`,
+        `Body ${i}`,
+        sameTs,
+      );
+    }
+    // 101st analysis has a lexicographically large id at the exact same timestamp.
+    insert.run("z-analysis-101", room.id, owner, "Summary 101", "Body 101", sameTs);
+
+    const initial = await readClassroom(owner, room.id, 0, 0);
+    assert.equal(initial.analyses.length, 100);
+    assert.equal(initial.analyses[0].id, "z-analysis-101");
+
+    const known = {
+      revision: initial.classroom.revision,
+      analysisCount: initial.analyses.length,
+      latestAnalysisId: initial.analyses[0].id,
+    };
+    assert.deepEqual(await readClassroomPoll(owner, room.id, known), {
+      unchanged: true,
+    });
+    assert.deepEqual(await readClassroomPoll(owner, room.id, known), {
+      unchanged: true,
+    });
+
+    // 102nd analysis inserted in the exact same millisecond with a lexicographically smaller id.
+    insert.run("a-analysis-102", room.id, owner, "Summary 102", "Body 102", sameTs);
+
+    const refreshed = await readClassroomPoll(owner, room.id, known);
+    assert.equal(isClassroomPollUnchanged(refreshed), false);
+    assert.equal(refreshed.analyses.length, 100);
+    assert.equal(refreshed.analyses[0].id, "a-analysis-102");
+    assert.equal(refreshed.analyses[1].id, "z-analysis-101");
+
+    assert.deepEqual(
+      await readClassroomPoll(owner, room.id, {
+        revision: refreshed.classroom.revision,
+        analysisCount: refreshed.analyses.length,
+        latestAnalysisId: refreshed.analyses[0].id,
+      }),
+      { unchanged: true },
+    );
+  } finally {
+    setTestDb(null);
+    sqlite.close();
+  }
+});
