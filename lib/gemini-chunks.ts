@@ -118,6 +118,10 @@ export class GeminiChunks {
           this.flush();
       };
       await this.context.resume();
+      if (!this.active) {
+        this.releaseMic();
+        return;
+      }
       this.callbacks.onState("live");
     } catch (e) {
       await this.cleanup();

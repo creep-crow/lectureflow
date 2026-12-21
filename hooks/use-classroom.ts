@@ -121,7 +121,11 @@ export function useClassroom() {
     semantic = useRef<FastTranslator | null>(null),
     semanticId = useRef(""),
     pendingRef = useRef(0),
-    demoRef = useRef(false);
+    demoRef = useRef(false),
+    cancellingConnectRef = useRef(false),
+    connectAbortRef = useRef<AbortController | null>(null),
+    startRunRef = useRef(0),
+    previousElapsedRef = useRef(0);
   const keyPool = useRef<{
     signature: string;
     pool: TranslationKeyPool;
@@ -483,6 +487,7 @@ export function useClassroom() {
     return () => {
       abort.abort();
       loadAbort.current?.abort();
+      connectAbortRef.current?.abort();
       clearInterval(timer);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
@@ -587,9 +592,13 @@ export function useClassroom() {
   }
   async function start() {
     if (busy || status !== "idle") return;
+    const runId = ++startRunRef.current;
+    cancellingConnectRef.current = false;
     setError("");
     setBusy(true);
     let previousElapsed = elapsedRef.current;
+    previousElapsedRef.current = previousElapsed;
+    let live: GeminiLive | GeminiChunks | null = null;
     try {
       let c = currentRef.current;
       let fresh = false;
@@ -599,7 +608,9 @@ export function useClassroom() {
         );
         fresh = true;
         previousElapsed = 0;
+        previousElapsedRef.current = 0;
       }
+      if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const id = c.id;
       const translator = semanticFor(id);
       const last = segmentsRef.current.at(-1)?.offset_ms;
@@ -615,6 +626,8 @@ export function useClassroom() {
       elapsedRef.current = resumeBase;
       setElapsedBase(resumeBase);
       setRecordingStartedAt(startTime);
+      const connectAbort = new AbortController();
+      connectAbortRef.current = connectAbort;
       const callbacks: Omit<
         ConstructorParameters<typeof GeminiLive>[0],
         "token"
@@ -639,23 +652,30 @@ export function useClassroom() {
         onLevel: publishLevel,
         onError: setError,
         onState: (s) => {
+          if (startRunRef.current !== runId || cancellingConnectRef.current)
+            return;
           setStatus(s === "stopped" ? "idle" : s);
           if (s === "stopped") {
             finalizeElapsed();
             publishLevel(0);
-            recorder.current = null;
+            if (recorder.current === live) recorder.current = null;
             void translator.finish();
           }
         },
       };
-      const live =
+      live =
         settingsRef.current.mode === "live"
           ? new GeminiLive({
               ...callbacks,
               token: () => {
                 const s = settingsRef.current;
+                const signal =
+                  connectAbortRef.current === connectAbort
+                    ? connectAbort.signal
+                    : undefined;
                 return api("/api/gemini/token", {
                   method: "POST",
+                  signal,
                   headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
                   body: JSON.stringify({ model: s.liveModel }),
                 });
@@ -678,32 +698,78 @@ export function useClassroom() {
             });
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
+      if (connectAbortRef.current === connectAbort)
+        connectAbortRef.current = null;
+      if (startRunRef.current !== runId || cancellingConnectRef.current) {
+        await live.cleanup();
+        if (startRunRef.current === runId) {
+          setElapsedBoundary(previousElapsed);
+          publishLevel(0);
+          setStatus("idle");
+          if (recorder.current === live) recorder.current = null;
+        }
+        return;
+      }
       const list = await navigator.mediaDevices.enumerateDevices();
-      setDevices(list.filter((d) => d.kind === "audioinput"));
+      if (startRunRef.current === runId)
+        setDevices(list.filter((d) => d.kind === "audioinput"));
     } catch (e) {
-      await recorder.current?.cleanup();
-      setElapsedBoundary(previousElapsed);
-      publishLevel(0);
-      report(e);
-      setStatus("idle");
-      recorder.current = null;
+      if (startRunRef.current !== runId) return;
+      if (cancellingConnectRef.current) {
+        setElapsedBoundary(previousElapsed);
+        publishLevel(0);
+        setStatus("idle");
+        if (recorder.current === live) recorder.current = null;
+      } else {
+        await recorder.current?.cleanup();
+        setElapsedBoundary(previousElapsed);
+        publishLevel(0);
+        report(e);
+        setStatus("idle");
+        if (recorder.current === live) recorder.current = null;
+      }
     } finally {
-      setBusy(false);
+      if (startRunRef.current === runId) {
+        connectAbortRef.current = null;
+        cancellingConnectRef.current = false;
+        setBusy(false);
+      }
+    }
+  }
+  async function cancelConnect() {
+    if (status !== "connecting") return;
+    cancellingConnectRef.current = true;
+    startRunRef.current++;
+    connectAbortRef.current?.abort();
+    connectAbortRef.current = null;
+    const active = recorder.current;
+    recorder.current = null;
+    setError("");
+    setInterim("");
+    setElapsedBoundary(previousElapsedRef.current);
+    publishLevel(0);
+    setStatus("idle");
+    setBusy(false);
+    try {
+      await active?.cleanup();
+    } finally {
+      cancellingConnectRef.current = false;
     }
   }
   async function stop() {
     setStatus("stopping");
+    const active = recorder.current;
     try {
-      await recorder.current?.stop();
-      await semantic.current?.finish();
-      await flush();
+      await active?.stop();
     } finally {
+      if (recorder.current === active) recorder.current = null;
       finalizeElapsed();
       publishLevel(0);
-      recorder.current = null;
       setStatus("idle");
       setInterim("");
     }
+    void flush();
+    void semantic.current?.finish().finally(() => void flush());
   }
   async function saveNotes() {
     if (!current || demo) return;
@@ -904,6 +970,7 @@ export function useClassroom() {
     loadClassroom,
     newClassroom,
     start,
+    cancelConnect,
     stop,
     saveNotes,
     showDemo,

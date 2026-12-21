@@ -6,11 +6,13 @@ import { AudioLines } from "lucide-react";
 import Link from "@/components/classroom-link";
 
 export function AppShell({
+  className,
   headerContent,
   mainClassName,
   children,
   footer,
 }: {
+  className?: string;
   headerContent?: ReactNode;
   mainClassName: string;
   children: ReactNode;
@@ -18,7 +20,7 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   return (
-    <div className="app-shell">
+    <div className={className ? `app-shell ${className}` : "app-shell"}>
       <header className="topbar">
         <Link
           className="brand"
