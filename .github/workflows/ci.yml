@@ -72,6 +72,32 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+  endurance-tests:
+    name: Endurance Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run accelerated 2.5-hour endurance suite
+        run: npm run test:endurance
+
   mcp-smoke:
     name: Local MCP Smoke
     runs-on: ubuntu-latest

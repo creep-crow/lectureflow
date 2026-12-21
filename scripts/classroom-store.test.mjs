@@ -946,3 +946,123 @@ test("managedClassrooms batches count and page queries in one round-trip, uses c
 
   sqlite.close();
 });
+
+test("readClassroom keeps multi-fragment translation_groups intact across limit=100 and tiny custom page boundaries", async () => {
+  const executed = [];
+  const sqlite = await createMigratedDb((sql) => executed.push(sql));
+  const owner = "pagination-owner";
+  const c = await store.createClassroom(owner, "Boundary Classroom");
+
+  // Seed 105 segments with a 3-fragment group crossing the limit=100 boundary at seq 100, 101, 102
+  const allSegments = [];
+  for (let i = 1; i <= 105; i++) {
+    allSegments.push({
+      id: `seg-${String(i).padStart(3, "0")}`,
+      offset_ms: i * 1000,
+      english:
+        i === 100
+          ? "This is non-"
+          : i === 101
+            ? "convex optimization"
+            : i === 102
+              ? ", without constraints."
+              : `Sentence ${i}.`,
+      chinese: i === 100 ? "这是无约束非凸优化。" : i === 101 || i === 102 ? "" : `句子 ${i}。`,
+      translation_group:
+        i === 100 ? ["seg-100", "seg-101", "seg-102"] : [],
+    });
+  }
+  await store.saveSegments(owner, c.id, allSegments.slice(0, 50));
+  await store.saveSegments(owner, c.id, allSegments.slice(50, 99));
+  await store.saveSegments(owner, c.id, allSegments.slice(99));
+
+  // Page 1 (limit=100) must extend to include seg-101 and seg-102 so the 3-fragment group stays intact
+  const page1 = await store.readClassroom(owner, c.id, 0, 100, true);
+  assert.equal(page1.segments.length, 102);
+  assert.deepEqual(
+    page1.segments.slice(-3).map((s) => s.id),
+    ["seg-100", "seg-101", "seg-102"],
+  );
+  assert.deepEqual(page1.segments[99].translation_group, [
+    "seg-100",
+    "seg-101",
+    "seg-102",
+  ]);
+  assert.equal(page1.nextCursor, page1.segments[101].seq);
+
+  // Page 2 resumes cleanly right after seg-102 with no duplicates or omissions
+  const page2 = await store.readClassroom(owner, c.id, page1.nextCursor, 100, false);
+  assert.deepEqual(
+    page2.segments.map((s) => s.id),
+    ["seg-103", "seg-104", "seg-105"],
+  );
+  assert.equal(page2.nextCursor, null);
+
+  // Raw SQLite english columns must remain untouched
+  const rawGroupRows = sqlite
+    .prepare("SELECT id, english FROM segments WHERE id IN ('seg-100', 'seg-101', 'seg-102') ORDER BY seq")
+    .all()
+    .map((r) => ({ id: r.id, english: r.english }));
+  assert.deepEqual(rawGroupRows, [
+    { id: "seg-100", english: "This is non-" },
+    { id: "seg-101", english: "convex optimization" },
+    { id: "seg-102", english: ", without constraints." },
+  ]);
+
+  // Also test anchor at seq 99 covering [99, 100, 101] when group ends at the exact end of classroom
+  const c2 = await store.createClassroom(owner, "Tail Group Classroom");
+  const tailSegments = [];
+  for (let i = 1; i <= 101; i++) {
+    tailSegments.push({
+      id: `tail-${String(i).padStart(3, "0")}`,
+      offset_ms: i * 1000,
+      english: `Tail ${i}`,
+      chinese: i === 99 ? "尾部合并译文" : i >= 100 ? "" : `尾部 ${i}`,
+      translation_group:
+        i === 99 ? ["tail-099", "tail-100", "tail-101"] : [],
+    });
+  }
+  await store.saveSegments(owner, c2.id, tailSegments.slice(0, 50));
+  await store.saveSegments(owner, c2.id, tailSegments.slice(50, 98));
+  await store.saveSegments(owner, c2.id, tailSegments.slice(98));
+
+  const tailPage = await store.readClassroom(owner, c2.id, 0, 100, true);
+  assert.equal(tailPage.segments.length, 101);
+  assert.deepEqual(
+    tailPage.segments.slice(-3).map((s) => s.id),
+    ["tail-099", "tail-100", "tail-101"],
+  );
+  assert.equal(tailPage.nextCursor, null);
+
+  // Edge case: single translation_group larger than tiny custom page size (limit=2, group size=4)
+  const c3 = await store.createClassroom(owner, "Tiny Limit Classroom");
+  await store.saveSegments(owner, c3.id, [
+    {
+      id: "g1",
+      offset_ms: 0,
+      english: "Part 1",
+      chinese: "完整四段译文",
+      translation_group: ["g1", "g2", "g3", "g4"],
+    },
+    { id: "g2", offset_ms: 1000, english: "Part 2", chinese: "", translation_group: [] },
+    { id: "g3", offset_ms: 2000, english: "Part 3", chinese: "", translation_group: [] },
+    { id: "g4", offset_ms: 3000, english: "Part 4", chinese: "", translation_group: [] },
+    { id: "g5", offset_ms: 4000, english: "After group", chinese: "组后内容", translation_group: [] },
+  ]);
+
+  const tinyPage1 = await store.readClassroom(owner, c3.id, 0, 2, false);
+  assert.deepEqual(
+    tinyPage1.segments.map((s) => s.id),
+    ["g1", "g2", "g3", "g4"],
+  );
+  assert.equal(tinyPage1.nextCursor, tinyPage1.segments[3].seq);
+
+  const tinyPage2 = await store.readClassroom(owner, c3.id, tinyPage1.nextCursor, 2, false);
+  assert.deepEqual(
+    tinyPage2.segments.map((s) => s.id),
+    ["g5"],
+  );
+  assert.equal(tinyPage2.nextCursor, null);
+
+  sqlite.close();
+});
