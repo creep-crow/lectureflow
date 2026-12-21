@@ -1441,3 +1441,164 @@ test("readClassroom keeps multi-fragment translation_groups intact across limit=
 
   sqlite.close();
 });
+
+test("interleaved concurrent saveSegments prevents partial inserts when group conflict occurs between pre-check and d1.batch", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "concurrent-owner";
+  const c = await store.createClassroom(owner, "Concurrent Batch Classroom");
+
+  // Seed ungrouped segment `a` (segments_revision becomes 1)
+  const a = crypto.randomUUID();
+  const b = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: a,
+      offset_ms: 0,
+      english: "First sentence.",
+      chinese: "",
+      translation_group: [],
+    },
+  ]);
+
+  const initial = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(initial.classroom.segments_revision, 1);
+  assert.equal(initial.segments.length, 1);
+
+  // Wrap d1.batch so that right before Request A executes its batch (after A's pre-checks),
+  // Request B commits an independent group [a] (segments_revision becomes 2).
+  const baseAdapter = activeDb;
+  let interleaved = false;
+  let snapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!interleaved) {
+        interleaved = true;
+        await store.saveSegments(owner, c.id, [
+          {
+            id: a,
+            offset_ms: 0,
+            english: "First sentence.",
+            chinese: "第一句独立译文。",
+            translation_group: [a],
+          },
+        ]);
+        snapshotAfterB = await store.readClassroom(owner, c.id, 0, 100);
+        assert.equal(snapshotAfterB.classroom.segments_revision, 2);
+        assert.deepEqual(
+          snapshotAfterB.segments.map((s) => s.id),
+          [a],
+        );
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  // Request A attempts to merge existing `a` with new `b` as group [a, b]
+  await assert.rejects(
+    store.saveSegments(owner, c.id, [
+      {
+        id: a,
+        offset_ms: 0,
+        english: "First sentence.",
+        chinese: "合并译文。",
+        translation_group: [a, b],
+      },
+      {
+        id: b,
+        offset_ms: 1000,
+        english: "Second sentence.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(interleaved, true);
+  assert.ok(snapshotAfterB);
+
+  // Restore adapter and verify classroom data and segments_revision match Request B's commit exactly
+  activeDb = baseAdapter;
+  const afterConflict = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(
+    afterConflict.classroom.segments_revision,
+    snapshotAfterB.classroom.segments_revision,
+  );
+  assert.equal(afterConflict.classroom.segments_revision, 2);
+  assert.deepEqual(afterConflict.segments, snapshotAfterB.segments);
+  const rawCountB = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(b);
+  assert.equal(rawCountB.n, 0, "Segment b must not be inserted on 409 conflict");
+
+  // Also test interleaved concurrent insertion after `a` breaking adjacency for mixed group [d, e]
+  const c2 = await store.createClassroom(owner, "Concurrent Tail Classroom");
+  const d = crypto.randomUUID();
+  const e = crypto.randomUUID();
+  const intruder = crypto.randomUUID();
+  await store.saveSegments(owner, c2.id, [
+    {
+      id: d,
+      offset_ms: 0,
+      english: "Existing tail.",
+      chinese: "",
+      translation_group: [],
+    },
+  ]);
+
+  let tailInterleaved = false;
+  let tailSnapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!tailInterleaved) {
+        tailInterleaved = true;
+        await store.saveSegments(owner, c2.id, [
+          {
+            id: intruder,
+            offset_ms: 500,
+            english: "Concurrent segment.",
+            chinese: "并发插入。",
+            translation_group: [],
+          },
+        ]);
+        tailSnapshotAfterB = await store.readClassroom(owner, c2.id, 0, 100);
+        assert.equal(tailSnapshotAfterB.classroom.segments_revision, 2);
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveSegments(owner, c2.id, [
+      {
+        id: d,
+        offset_ms: 0,
+        english: "Existing tail.",
+        chinese: "跨段合并。",
+        translation_group: [d, e],
+      },
+      {
+        id: e,
+        offset_ms: 1000,
+        english: "New segment.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(tailInterleaved, true);
+  assert.ok(tailSnapshotAfterB);
+
+  activeDb = baseAdapter;
+  const afterTailConflict = await store.readClassroom(owner, c2.id, 0, 100);
+  assert.equal(afterTailConflict.classroom.segments_revision, 2);
+  assert.deepEqual(afterTailConflict.segments, tailSnapshotAfterB.segments);
+  const rawCountE = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(e);
+  assert.equal(rawCountE.n, 0, "Segment e must not be inserted on tail conflict");
+
+  sqlite.close();
+});

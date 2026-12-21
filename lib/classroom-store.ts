@@ -344,40 +344,37 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   if (new Set(rows.map((row) => row.id)).size !== rows.length)
     throw new HttpError(400, "重复的原文片段标识。");
   const d1 = db();
-  const insertStmt = d1
-    .prepare(
-      `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
-      SELECT
-        json_extract(value,'$.id'),
-        ?,
-        ?,
-        json_extract(value,'$.offset_ms'),
-        json_extract(value,'$.english'),
-        json_extract(value,'$.chinese')
-      FROM json_each(?)
-      WHERE true
-      ON CONFLICT(id) DO UPDATE SET
-        chinese=CASE
-          WHEN excluded.chinese<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
-          THEN excluded.chinese
-          ELSE segments.chinese
-        END
-      WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`,
-    )
-    .bind(
-      id,
-      owner,
-      JSON.stringify(
-        rows.map((s) => ({
-          id: s.id,
-          offset_ms: s.offset_ms,
-          english: s.english,
-          chinese: s.translation_group?.length ? "" : s.chinese,
-        })),
-      ),
-    );
+  const incomingJson = JSON.stringify(
+    rows.map((s) => ({
+      id: s.id,
+      offset_ms: s.offset_ms,
+      english: s.english,
+      chinese: s.translation_group?.length ? "" : s.chinese,
+    })),
+  );
   const grouped = rows.filter((row) => row.translation_group?.length);
   if (!grouped.length) {
+    const insertStmt = d1
+      .prepare(
+        `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
+        SELECT
+          json_extract(value,'$.id'),
+          ?,
+          ?,
+          json_extract(value,'$.offset_ms'),
+          json_extract(value,'$.english'),
+          json_extract(value,'$.chinese')
+        FROM json_each(?)
+        WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
+        ON CONFLICT(id) DO UPDATE SET
+          chinese=CASE
+            WHEN excluded.chinese<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+            THEN excluded.chinese
+            ELSE segments.chinese
+          END
+        WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`,
+      )
+      .bind(id, owner, incomingJson, id, owner);
     const bumpRevStmt = d1
       .prepare(
         "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>0",
@@ -528,6 +525,82 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     if (afterLast)
       throw new HttpError(400, "翻译只能合并相邻原文片段。");
   }
+  const memberUpdatesJson = JSON.stringify(memberUpdates);
+  const insertTailGuardSql = mustBeLastSeqs.length
+    ? "AND NOT EXISTS (SELECT 1 FROM segments WHERE classroom_id=? AND owner=? AND seq>?)"
+    : "";
+  const insertParams: (string | number)[] = [
+    incomingJson,
+    memberUpdatesJson,
+    id,
+    owner,
+    id,
+    owner,
+  ];
+  if (mustBeLastSeqs.length) {
+    insertParams.push(id, owner, Math.min(...mustBeLastSeqs));
+  }
+  insertParams.push(id, owner);
+  const insertStmt = d1
+    .prepare(
+      `WITH incoming AS (
+        SELECT
+          json_extract(value,'$.id') AS id,
+          json_extract(value,'$.offset_ms') AS offset_ms,
+          json_extract(value,'$.english') AS english,
+          json_extract(value,'$.chinese') AS chinese
+        FROM json_each(?)
+      ),
+      updates AS (
+        SELECT
+          json_extract(value,'$.id') AS id,
+          json_extract(value,'$.anchor_id') AS anchor_id,
+          json_extract(value,'$.is_anchor') AS is_anchor,
+          json_extract(value,'$.translation_group') AS translation_group
+        FROM json_each(?)
+      ),
+      permitted AS MATERIALIZED (
+        SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM updates AS u LEFT JOIN segments AS s
+          ON s.id=u.id
+          WHERE (
+            s.id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM incoming AS inc WHERE inc.id=u.id)
+          )
+          OR (
+            s.id IS NOT NULL
+            AND (s.classroom_id<>? OR s.owner<>?)
+          )
+          OR (
+            s.translation_anchor_id IS NOT NULL
+            AND s.translation_anchor_id<>u.anchor_id
+          )
+          OR (
+            u.is_anchor=1
+            AND s.translation_group<>'[]'
+            AND s.translation_group<>u.translation_group
+          )
+          OR (
+            u.is_anchor=0
+            AND s.translation_group<>'[]'
+          )
+        )
+        ${insertTailGuardSql}
+      )
+      INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
+      SELECT inc.id, ?, ?, inc.offset_ms, inc.english, inc.chinese
+      FROM incoming AS inc
+      WHERE EXISTS (SELECT 1 FROM permitted)
+      ON CONFLICT(id) DO UPDATE SET
+        chinese=CASE
+          WHEN excluded.chinese<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+          THEN excluded.chinese
+          ELSE segments.chinese
+        END
+      WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`,
+    )
+    .bind(...insertParams);
   const updateStmt = d1
     .prepare(
       `WITH updates AS (
@@ -541,6 +614,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       ),
       permitted AS MATERIALIZED (
         SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL
+        AND changes()>0
         AND NOT EXISTS (
           SELECT 1 FROM updates AS u LEFT JOIN segments AS s
           ON s.id=u.id AND s.classroom_id=? AND s.owner=?
@@ -569,7 +643,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         AND EXISTS (SELECT 1 FROM permitted)`,
     )
     .bind(
-      JSON.stringify(memberUpdates),
+      memberUpdatesJson,
       id,
       owner,
       id,
