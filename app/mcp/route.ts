@@ -37,6 +37,7 @@ const tools = [
         classroom_id: { type: "string", format: "uuid" },
         cursor: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: 100 },
+        includeMeta: { type: "boolean", default: true },
       },
       required: ["classroom_id"],
       additionalProperties: false,
@@ -165,6 +166,7 @@ export async function POST(req: Request) {
             classroom_id: identifier,
             cursor: z.number().int().nonnegative().default(0),
             limit: z.number().int().min(1).max(100).default(100),
+            includeMeta: z.boolean().default(true),
           })
           .strict()
           .parse(call.arguments);
@@ -173,7 +175,7 @@ export async function POST(req: Request) {
           a.classroom_id,
           a.cursor,
           a.limit,
-          a.cursor === 0,
+          a.includeMeta,
         );
       } else if (call.name === "read_notes") {
         const a = z
