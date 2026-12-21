@@ -614,7 +614,10 @@ test("Source wiring preserves isolated telemetry, memoized displaySegments, and 
     /useMemo\(\(\)\s*=>\s*displaySegments\(segments\),\s*\[segments\]\)/,
   );
   assert.match(hookSource, /const retryTranslation = useCallback\(/);
-  assert.match(hookSource, /onLevel:\s*publishLevel/);
+  assert.match(
+    hookSource,
+    /onLevel:\s*(?:publishLevel|\([^)]*\)\s*=>\s*\{[\s\S]*?publishLevel\()/,
+  );
   assert.match(homeSource, /<TranscriptList/);
   assert.match(homeSource, /<LevelMeter/);
   assert.match(homeSource, /<RecordingTimer/);
