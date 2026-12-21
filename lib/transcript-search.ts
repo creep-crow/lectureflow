@@ -23,6 +23,32 @@ export function findNearestSegmentByTimestamp(
 }
 
 /**
+ * Resolves a timestamp against raw (unmerged) transcript segments first, then
+ * maps the matched fragment to the visible display row that contains it
+ * (e.g. the anchor row of a merged `translation_group`).
+ */
+export function findNearestDisplaySegmentByTimestamp(
+  rawSegments: readonly Segment[],
+  visibleSegments: readonly Segment[],
+  targetMs: number,
+): Segment | null {
+  if (!visibleSegments.length || !Number.isFinite(targetMs)) return null;
+  const rawMatch = findNearestSegmentByTimestamp(rawSegments, targetMs);
+  if (!rawMatch) {
+    return findNearestSegmentByTimestamp(visibleSegments, targetMs);
+  }
+  const direct = visibleSegments.find((seg) => seg.id === rawMatch.id);
+  if (direct) return direct;
+  const groupedAnchor = visibleSegments.find(
+    (seg) =>
+      seg.translation_group?.[0] === seg.id &&
+      seg.translation_group.includes(rawMatch.id),
+  );
+  if (groupedAnchor) return groupedAnchor;
+  return findNearestSegmentByTimestamp(visibleSegments, targetMs);
+}
+
+/**
  * Returns the indices of segments matching `query` (case-insensitive)
  * in either English text or Chinese translation.
  */

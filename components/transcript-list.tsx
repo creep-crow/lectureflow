@@ -253,9 +253,14 @@ export const TranscriptList = memo(function TranscriptList({
   useEffect(() => {
     offsetsRef.current = offsets;
   }, [offsets]);
+  const consumedScrollSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!scrollTarget) return;
+    if (!scrollTarget) {
+      consumedScrollSeqRef.current = null;
+      return;
+    }
+    if (consumedScrollSeqRef.current === scrollTarget.seq) return;
     const el = scrollContainerRef?.current;
     if (!el) return;
     const targetIndex = segments.findIndex(
@@ -273,9 +278,10 @@ export const TranscriptList = memo(function TranscriptList({
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(scrollTarget.segmentId)
         : scrollTarget.segmentId.replace(/["\\]/g, "\\$&");
-    const existingNode = el.querySelector<HTMLElement>(
-      `[data-segment-id="${escapedId}"]`,
-    );
+    const existingNode =
+      typeof el.querySelector === "function"
+        ? el.querySelector<HTMLElement>(`[data-segment-id="${escapedId}"]`)
+        : null;
     let desiredTop: number;
     if (existingNode) {
       const containerRect = el.getBoundingClientRect();
@@ -299,6 +305,7 @@ export const TranscriptList = memo(function TranscriptList({
     } else {
       el.scrollTop = desiredTop;
     }
+    consumedScrollSeqRef.current = scrollTarget.seq;
   }, [scrollTarget, segments, scrollContainerRef]);
 
   const range = useMemo(

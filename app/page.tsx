@@ -48,7 +48,7 @@ import {
   TranscriptList,
   type TranscriptScrollTarget,
 } from "@/components/transcript-list";
-import { findNearestSegmentByTimestamp } from "@/lib/transcript-search";
+import { findNearestDisplaySegmentByTimestamp } from "@/lib/transcript-search";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import {
   missingConnectionKeys,
@@ -246,7 +246,11 @@ export default function Home() {
             ? "正在等待翻译同步完成…"
             : "";
   function handleTimestampJump(offsetMs: number) {
-    const target = findNearestSegmentByTimestamp(c.segments, offsetMs);
+    const target = findNearestDisplaySegmentByTimestamp(
+      c.rawSegments,
+      c.segments,
+      offsetMs,
+    );
     if (!target) return;
     followRef.current = false;
     setFollow(false);

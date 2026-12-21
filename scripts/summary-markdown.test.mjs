@@ -35,6 +35,7 @@ async function compileModule(relativePath, replacements = [], isTsx = false) {
 
 const markdownLibUrl = await compileModule("../lib/summary-markdown.ts");
 const searchLibUrl = await compileModule("../lib/transcript-search.ts");
+const semanticLibUrl = await compileModule("../lib/semantic-translation.ts");
 const promptLibUrl = await compileModule("../lib/mcp-prompt.ts");
 const protocolLibUrl = await compileModule("../lib/mcp-protocol.ts");
 const classroomTypesUrl = await compileModule("../lib/classroom-types.ts");
@@ -57,9 +58,11 @@ const { parseSummaryMarkdown, parseTimestampToMs } = await import(
 );
 const {
   findNearestSegmentByTimestamp,
+  findNearestDisplaySegmentByTimestamp,
   findMatchingSegmentIndices,
   splitTextByQuery,
 } = await import(searchLibUrl);
+const { displaySegments } = await import(semanticLibUrl);
 const { buildWorkspaceSummaryPrompt } = await import(promptLibUrl);
 const { summaryMessages } = await import(protocolLibUrl);
 const { SummaryMarkdown } = await import(summaryComponentUrl);
@@ -202,6 +205,72 @@ test("transcript search helpers find nearest timestamp, bilingual matches, and s
     { text: "Gradient", match: true },
     { text: " World", match: false },
   ]);
+});
+
+test("findNearestDisplaySegmentByTimestamp resolves raw segments first and maps merged translation_group members to their visible anchor", () => {
+  const raw = [
+    {
+      id: "a",
+      offset_ms: 0,
+      english: "First fragment",
+      chinese: "合并后的第一组译文。",
+      translation_group: ["a", "b"],
+    },
+    {
+      id: "b",
+      offset_ms: 8000,
+      english: "second fragment",
+      chinese: "",
+    },
+    {
+      id: "c",
+      offset_ms: 9000,
+      english: "Third fragment",
+      chinese: "独立段落译文。",
+    },
+  ];
+  const visible = displaySegments(raw);
+  assert.deepEqual(
+    visible.map((s) => s.id),
+    ["a", "c"],
+  );
+
+  // [00:08] hits raw segment `b`, which is covered by visible anchor `a` (not `c`).
+  assert.equal(findNearestDisplaySegmentByTimestamp(raw, visible, 8000)?.id, "a");
+  assert.equal(findNearestDisplaySegmentByTimestamp(raw, visible, 0)?.id, "a");
+  assert.equal(findNearestDisplaySegmentByTimestamp(raw, visible, 9000)?.id, "c");
+
+  // When a translation_group is incomplete, `b` stays visible and resolves directly to `b`.
+  const partialRaw = [
+    {
+      id: "a",
+      offset_ms: 0,
+      english: "First fragment",
+      chinese: "不完整分组。",
+      translation_group: ["a", "b", "missing"],
+    },
+    {
+      id: "b",
+      offset_ms: 8000,
+      english: "second fragment",
+      chinese: "",
+    },
+    {
+      id: "c",
+      offset_ms: 9000,
+      english: "Third fragment",
+      chinese: "独立段落译文。",
+    },
+  ];
+  const partialVisible = displaySegments(partialRaw);
+  assert.deepEqual(
+    partialVisible.map((s) => s.id),
+    ["a", "b", "c"],
+  );
+  assert.equal(
+    findNearestDisplaySegmentByTimestamp(partialRaw, partialVisible, 8000)?.id,
+    "b",
+  );
 });
 
 test("BilingualTranscriptRow renders highlighted state and <mark> search matches", () => {

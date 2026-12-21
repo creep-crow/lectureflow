@@ -33,7 +33,7 @@ import { isAuthErrorMessage, reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import {
   findMatchingSegmentIndices,
-  findNearestSegmentByTimestamp,
+  findNearestDisplaySegmentByTimestamp,
 } from "@/lib/transcript-search";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
@@ -286,7 +286,11 @@ export default function RecordDetail() {
     }, 3500);
   }
   function handleTimestampJump(offsetMs: number) {
-    const target = findNearestSegmentByTimestamp(visibleSegments, offsetMs);
+    const target = findNearestDisplaySegmentByTimestamp(
+      rawSegments ?? [],
+      visibleSegments,
+      offsetMs,
+    );
     if (!target) return;
     triggerRowHighlight(target.id, offsetMs);
   }
