@@ -11,6 +11,7 @@ import {
   api,
   computeResumeBase,
   downloadClassroom,
+  isAuthRecoveryError,
   readFullClassroom,
   refreshClassroomIfStale,
   toRecoveryError,
@@ -1769,7 +1770,21 @@ export function useClassroom() {
           : "/";
       const result = await reauthenticateInline(returnTo);
       if (!result.ok) {
-        setError(result.message);
+        setErrorInfo((prev) => {
+          const code =
+            prev && isAuthRecoveryError(prev) && prev.code
+              ? prev.code
+              : notesErrorInfo &&
+                  isAuthRecoveryError(notesErrorInfo) &&
+                  notesErrorInfo.code
+                ? notesErrorInfo.code
+                : undefined;
+          return {
+            message: result.message,
+            status: 401,
+            ...(code ? { code } : {}),
+          };
+        });
         return false;
       }
       setError("");
