@@ -1,5 +1,42 @@
 import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
 
+const SPEECH_LEVEL_THRESHOLD = 0.004;
+const BYTES_PER_SECOND = 16000 * 2;
+const RECONNECT_DEDUPE_WINDOW_MS = 8000;
+const STOP_DRAIN_MS = 1500;
+const HANDOFF_DRAIN_MS = 1500;
+const CONNECT_TIMEOUT_MS = 15000;
+
+type WordToken = { norm: string; start: number };
+
+function tokenizeWords(text: string): WordToken[] {
+  const tokens: WordToken[] = [];
+  const re = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const norm = match[0]
+      .toLowerCase()
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    if (norm) tokens.push({ norm, start: match.index });
+  }
+  return tokens;
+}
+
+function mergeIncremental(prev: string, next: string): string {
+  if (!prev) return next;
+  if (!next) return prev;
+  if (next.startsWith(prev)) return next;
+  if (prev.startsWith(next)) return prev;
+  if (
+    /\s$/.test(prev) ||
+    /^\s/.test(next) ||
+    /^[,.;:!?'"\])]/.test(next)
+  ) {
+    return prev + next;
+  }
+  return `${prev} ${next}`;
+}
+
 type Callbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
   onFinal: (text: string, at?: number) => void;
@@ -11,23 +48,44 @@ type Callbacks = {
 export class GeminiLive {
   private mic: MicCapture;
   private socket?: WebSocket;
+  private nextSocket?: WebSocket;
+  private draining = new Map<WebSocket, ReturnType<typeof setTimeout>>();
   private active = false;
   private ready = false;
   private reconnecting = false;
+  private handoffInProgress = false;
   private pending: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
+  private handoffTimer?: ReturnType<typeof setTimeout>;
   private connectingReject?: (e: Error) => void;
+  private handoffReject?: (e: Error) => void;
+  private stopResolve?: () => void;
+  private latestInterim = "";
+  private pendingInput = "";
+  private speechAt = 0;
+  private lastFinalText = "";
+  private dedupeUntil = 0;
   constructor(private callbacks: Callbacks) {
     this.mic = new MicCapture(callbacks.onLevel);
   }
   async start(deviceId = "") {
     this.active = true;
+    this.latestInterim = "";
+    this.pendingInput = "";
+    this.speechAt = 0;
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
+    this.handoffInProgress = false;
     this.callbacks.onState("connecting");
     try {
       const started = await this.mic.start(deviceId, {
         onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
-        onFrame: (bytes, level) => {
+        onFrame: (bytes, level, rawLevel) => {
           if (!this.active) return;
+          if (rawLevel > SPEECH_LEVEL_THRESHOLD && this.speechAt === 0) {
+            const frameMs = Math.round((bytes.length / BYTES_PER_SECOND) * 1000);
+            this.speechAt = Math.max(0, Date.now() - frameMs);
+          }
           const packet = JSON.stringify({
             realtimeInput: {
               audio: {
@@ -58,7 +116,113 @@ export class GeminiLive {
       throw mapMicError(e);
     }
   }
-  private async connect() {
+  private deduplicateFinal(text: string): string {
+    const trimmed = text.trim();
+    if (!trimmed) return "";
+    if (!this.lastFinalText || Date.now() > this.dedupeUntil) return trimmed;
+    const prevTokens = tokenizeWords(this.lastFinalText);
+    const nextTokens = tokenizeWords(trimmed);
+    if (nextTokens.length === 0) {
+      return trimmed.toLowerCase() === this.lastFinalText.toLowerCase()
+        ? ""
+        : trimmed;
+    }
+    const maxOverlap = Math.min(prevTokens.length, nextTokens.length);
+    for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+      let matched = true;
+      for (let j = 0; j < overlap; j++) {
+        if (
+          prevTokens[prevTokens.length - overlap + j].norm !==
+          nextTokens[j].norm
+        ) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        if (overlap === nextTokens.length) return "";
+        return trimmed.slice(nextTokens[overlap].start).trim();
+      }
+    }
+    return trimmed;
+  }
+  private emitFinal(rawText: string) {
+    const trimmed = rawText.trim();
+    const at = this.speechAt || Date.now();
+    this.latestInterim = "";
+    this.pendingInput = "";
+    this.speechAt = 0;
+    this.callbacks.onInterim("");
+    if (!trimmed) return;
+    const emitted = this.deduplicateFinal(trimmed);
+    if (!emitted) return;
+    this.lastFinalText = trimmed;
+    this.callbacks.onFinal(emitted, at);
+  }
+  private promoteUnfinalized() {
+    const candidate = (this.pendingInput || this.latestInterim).trim();
+    if (!candidate) return;
+    this.emitFinal(candidate);
+  }
+  private handleServerContent(
+    content: {
+      interimInputTranscription?: { text?: string };
+      inputTranscription?: { text?: string; finished?: boolean };
+      turnComplete?: boolean;
+    },
+    isDraining: boolean,
+  ) {
+    if (!isDraining && content.interimInputTranscription?.text) {
+      const interimText = content.interimInputTranscription.text;
+      if (interimText.trim()) {
+        if (this.speechAt === 0) this.speechAt = Date.now();
+        this.latestInterim = interimText;
+      }
+      this.callbacks.onInterim(interimText);
+    }
+    if (content.inputTranscription) {
+      const { text = "", finished } = content.inputTranscription;
+      if (finished === false) {
+        if (!isDraining && text) {
+          this.pendingInput = mergeIncremental(this.pendingInput, text);
+          if (this.pendingInput.trim()) {
+            if (this.speechAt === 0) this.speechAt = Date.now();
+            this.latestInterim = this.pendingInput;
+          }
+          this.callbacks.onInterim(this.pendingInput);
+        }
+      } else {
+        const merged = mergeIncremental(this.pendingInput, text);
+        if (merged.trim()) this.emitFinal(merged);
+        else if (this.pendingInput.trim()) this.emitFinal(this.pendingInput);
+      }
+    } else if (content.turnComplete && this.pendingInput.trim()) {
+      this.emitFinal(this.pendingInput);
+    }
+  }
+  private drainSocket(ws: WebSocket) {
+    if (this.draining.has(ws)) return;
+    const finishDrain = () => {
+      const t = this.draining.get(ws);
+      if (t !== undefined) clearTimeout(t);
+      this.draining.delete(ws);
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+    };
+    ws.onclose = () => {
+      const t = this.draining.get(ws);
+      if (t !== undefined) clearTimeout(t);
+      this.draining.delete(ws);
+    };
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      const timer = setTimeout(finishDrain, HANDOFF_DRAIN_MS);
+      this.draining.set(ws, timer);
+    } else {
+      finishDrain();
+    }
+  }
+  private async openSocket(isHandoff: boolean) {
     const session = await this.callbacks.token();
     if (!this.active) return;
     await new Promise<void>((resolve, reject) => {
@@ -66,22 +230,42 @@ export class GeminiLive {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
           encodeURIComponent(session.token),
       );
-      this.socket = ws;
+      if (isHandoff) this.nextSocket = ws;
+      else this.socket = ws;
       let settled = false;
+      const clearConnectTimer = () => {
+        if (isHandoff) {
+          clearTimeout(this.handoffTimer);
+          this.handoffTimer = undefined;
+          this.handoffReject = undefined;
+        } else {
+          clearTimeout(this.timer);
+          this.timer = undefined;
+          this.connectingReject = undefined;
+        }
+      };
       const fail = (error: Error) => {
         if (settled) return;
         settled = true;
-        clearTimeout(this.timer);
-        this.connectingReject = undefined;
+        clearConnectTimer();
+        if (isHandoff && this.nextSocket === ws) this.nextSocket = undefined;
         ws.onclose = null;
         ws.close();
         reject(error);
       };
-      this.connectingReject = fail;
-      this.timer = setTimeout(
-        () => fail(new Error("Gemini 连接超时，请检查网络和模型权限。")),
-        15000,
-      );
+      if (isHandoff) {
+        this.handoffReject = fail;
+        this.handoffTimer = setTimeout(
+          () => fail(new Error("Gemini 连接超时，请检查网络和模型权限。")),
+          CONNECT_TIMEOUT_MS,
+        );
+      } else {
+        this.connectingReject = fail;
+        this.timer = setTimeout(
+          () => fail(new Error("Gemini 连接超时，请检查网络和模型权限。")),
+          CONNECT_TIMEOUT_MS,
+        );
+      }
       ws.onopen = () =>
         ws.send(
           JSON.stringify({
@@ -100,40 +284,58 @@ export class GeminiLive {
               typeof event.data === "string"
                 ? event.data
                 : await (event.data as Blob).text();
-            if (this.socket !== ws) return;
+            const isCurrent = this.socket === ws;
+            const isNext = this.nextSocket === ws;
+            const isDraining = this.draining.has(ws);
+            if (!isCurrent && !isNext && !isDraining) return;
             const message = JSON.parse(raw);
             if (message.error) {
+              if (isDraining) return;
               const error = new Error(
                 "Gemini 拒绝了实时会话，请检查模型名称、密钥权限及额度。",
               );
               if (!settled) fail(error);
-              else this.fail(error.message);
+              else if (isCurrent) this.fail(error.message);
               return;
             }
-            if (message.setupComplete) {
+            if (message.setupComplete && !settled) {
               settled = true;
-              clearTimeout(this.timer);
-              this.connectingReject = undefined;
-              this.ready = true;
-              this.callbacks.onState("live");
-              for (const packet of this.pending) ws.send(packet);
-              this.pending = [];
+              clearConnectTimer();
+              if (isNext) {
+                const oldWs = this.socket;
+                this.socket = ws;
+                this.nextSocket = undefined;
+                this.ready = true;
+                this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+                for (const packet of this.pending) ws.send(packet);
+                this.pending = [];
+                this.callbacks.onState("live");
+                if (oldWs && oldWs !== ws) this.drainSocket(oldWs);
+              } else {
+                this.ready = true;
+                this.callbacks.onState("live");
+                for (const packet of this.pending) ws.send(packet);
+                this.pending = [];
+              }
               resolve();
             }
+            const nowCurrent = this.socket === ws;
+            const nowDraining = this.draining.has(ws);
             const content = message.serverContent;
-            if (content?.interimInputTranscription?.text)
-              this.callbacks.onInterim(content.interimInputTranscription.text);
-            if (content?.inputTranscription?.text) {
-              // The dedicated transcribe-live model emits finalized utterances here.
-              // Speculative updates belong only in interimInputTranscription.
-              this.callbacks.onFinal(content.inputTranscription.text);
-              this.callbacks.onInterim("");
+            if (content && (nowCurrent || nowDraining)) {
+              this.handleServerContent(content, nowDraining);
             }
-            if (message.goAway && this.active) {
-              this.callbacks.onState("reconnecting");
+            if (message.goAway && this.active && nowCurrent) {
+              void this.handoff();
             }
           })
-          .catch(() => this.fail("Gemini 返回了无法解析的数据，已停止采集。"));
+          .catch(() => {
+            if (this.draining.has(ws)) return;
+            if (!settled)
+              fail(new Error("Gemini 返回了无法解析的数据，已停止采集。"));
+            else if (this.socket === ws)
+              this.fail("Gemini 返回了无法解析的数据，已停止采集。");
+          });
       };
       ws.onerror = () => {
         if (!settled)
@@ -142,19 +344,53 @@ export class GeminiLive {
           );
       };
       ws.onclose = () => {
-        this.ready = false;
+        if (this.draining.has(ws)) {
+          const t = this.draining.get(ws);
+          if (t !== undefined) clearTimeout(t);
+          this.draining.delete(ws);
+          return;
+        }
         if (!settled) {
           fail(new Error("Gemini 会话未能建立，请检查模型权限。"));
           return;
         }
-        if (this.active) void this.reconnect();
+        if (this.socket !== ws) return;
+        this.ready = false;
+        this.promoteUnfinalized();
+        this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+        this.stopResolve?.();
+        if (this.active && !this.handoffInProgress) void this.reconnect();
       };
     });
+  }
+  private async connect() {
+    await this.openSocket(false);
+  }
+  private async handoff() {
+    if (this.handoffInProgress || !this.active) return;
+    this.handoffInProgress = true;
+    this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+    this.callbacks.onState("reconnecting");
+    try {
+      await this.openSocket(true);
+    } catch {
+      if (
+        this.active &&
+        (!this.ready || this.socket?.readyState !== WebSocket.OPEN)
+      ) {
+        this.handoffInProgress = false;
+        void this.reconnect();
+        return;
+      }
+    } finally {
+      this.handoffInProgress = false;
+    }
   }
   private async reconnect() {
     if (this.reconnecting || !this.active) return;
     this.reconnecting = true;
     this.ready = false;
+    this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
     this.callbacks.onState("reconnecting");
     try {
       let last: unknown;
@@ -164,6 +400,7 @@ export class GeminiLive {
         if (!this.active) return;
         try {
           await this.connect();
+          this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
           return;
         } catch (e) {
           last = e;
@@ -176,6 +413,7 @@ export class GeminiLive {
     }
   }
   private fail(message: string) {
+    this.promoteUnfinalized();
     this.callbacks.onError(message);
     void this.cleanup();
   }
@@ -188,21 +426,54 @@ export class GeminiLive {
       this.socket.send(
         JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
       );
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timeout);
+          this.stopResolve = undefined;
+          resolve();
+        };
+        const timeout = setTimeout(done, STOP_DRAIN_MS);
+        this.stopResolve = done;
+      });
     }
+    this.promoteUnfinalized();
     await this.cleanup();
   }
   async cleanup() {
     this.active = false;
     this.ready = false;
+    this.handoffInProgress = false;
     clearTimeout(this.timer);
+    this.timer = undefined;
+    clearTimeout(this.handoffTimer);
+    this.handoffTimer = undefined;
+    this.stopResolve?.();
+    this.stopResolve = undefined;
     this.connectingReject?.(new Error("连接已取消。"));
     this.connectingReject = undefined;
+    this.handoffReject?.(new Error("连接已取消。"));
+    this.handoffReject = undefined;
+    if (this.nextSocket) {
+      this.nextSocket.onclose = null;
+      this.nextSocket.close();
+      this.nextSocket = undefined;
+    }
+    for (const [ws, t] of this.draining) {
+      clearTimeout(t);
+      ws.onclose = null;
+      ws.close();
+    }
+    this.draining.clear();
     if (this.socket) {
       this.socket.onclose = null;
       this.socket.close();
       this.socket = undefined;
     }
+    this.latestInterim = "";
+    this.pendingInput = "";
+    this.speechAt = 0;
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
     await this.mic.release();
     this.pending = [];
     this.callbacks.onState("stopped");
