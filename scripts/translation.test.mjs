@@ -162,7 +162,7 @@ test("Adapter payloads isolate DeepSeek fields and support namespaced model IDs"
   );
 });
 const serverUrl = asModule(
-  `export class HttpError extends Error {constructor(status,message){super(message);this.status=status}};export function secret(){return 'server-credential'};export async function upstream(r){if(!r.ok)throw new HttpError(502,'upstream');}`,
+  `export class HttpError extends Error {constructor(status,message){super(message);this.status=status}};export function envVar(name){return process.env[name]};export function secret(){return 'server-credential'};export async function upstream(r){if(!r.ok)throw new HttpError(502,'upstream');}`,
 );
 test("Stream and thinking switches use provider-specific parameters with a compatible default", () => {
   const ds = config.completionOptions(
@@ -237,6 +237,7 @@ test("Transport authenticates models and completions, blocks redirects and malfo
     calls.push({ url, init });
     return Response.json({ data: [{ id: "vendor/text" }] });
   };
+  const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
   const req = new Request("https://lecture.example.com", {
     headers: { "x-translation-key": "custom-key" },
   });
@@ -244,11 +245,25 @@ test("Transport authenticates models and completions, blocks redirects and malfo
     protocol: "openai",
     baseUrl: "https://gateway.example.com/v1",
   });
-  await provider.translationFetch(connection, "/models");
-  await provider.translationFetch(connection, "/chat/completions", {
-    model: "vendor/text",
-    messages: [],
-  });
+  await provider.translationFetch(
+    connection,
+    "/models",
+    undefined,
+    undefined,
+    undefined,
+    { dnsLookup: publicDns },
+  );
+  await provider.translationFetch(
+    connection,
+    "/chat/completions",
+    {
+      model: "vendor/text",
+      messages: [],
+    },
+    undefined,
+    undefined,
+    { dnsLookup: publicDns },
+  );
   assert.equal(calls[0].url, "https://gateway.example.com/v1/models");
   assert.equal(calls[0].init.headers.Authorization, "Bearer custom-key");
   assert.equal(calls[0].init.method, "GET");
@@ -260,11 +275,25 @@ test("Transport authenticates models and completions, blocks redirects and malfo
       protocol,
       baseUrl: "https://gateway.example.com/prefix/v1/chat/completions",
     });
-    await provider.translationFetch(explicit, "/models");
-    await provider.translationFetch(explicit, "/chat/completions", {
-      model: "vendor/text",
-      messages: [],
-    });
+    await provider.translationFetch(
+      explicit,
+      "/models",
+      undefined,
+      undefined,
+      undefined,
+      { dnsLookup: publicDns },
+    );
+    await provider.translationFetch(
+      explicit,
+      "/chat/completions",
+      {
+        model: "vendor/text",
+        messages: [],
+      },
+      undefined,
+      undefined,
+      { dnsLookup: publicDns },
+    );
     assert.equal(
       calls.at(-2).url,
       "https://gateway.example.com/prefix/v1/models",
@@ -295,7 +324,15 @@ test("Transport authenticates models and completions, blocks redirects and malfo
       headers: { Location: "https://other.example.com" },
     });
   await assert.rejects(
-    () => provider.translationFetch(connection, "/models"),
+    () =>
+      provider.translationFetch(
+        connection,
+        "/models",
+        undefined,
+        undefined,
+        undefined,
+        { dnsLookup: publicDns },
+      ),
     /重定向/,
   );
   assert.equal(
@@ -311,4 +348,248 @@ test("Transport authenticates models and completions, blocks redirects and malfo
     { choices: [{ message: { content: 17 } }] },
   ])
     assert.throws(() => provider.completionText(data));
+});
+
+test("IP range classifier rejects loopback, private, link-local, CGNAT, ULA, unspecified, and IPv4-mapped IPv6 addresses", () => {
+  for (const ip of [
+    "127.0.0.1",
+    "127.255.255.254",
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.255",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "100.127.255.255",
+    "0.0.0.0",
+    "0.1.2.3",
+    "224.0.0.1",
+    "240.0.0.1",
+    "255.255.255.255",
+    "192.0.2.1",
+    "198.18.0.1",
+    "::1",
+    "::",
+    "fe80::1",
+    "fe80::1%eth0",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "ff02::1",
+    "2001:db8::1",
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "::ffff:169.254.169.254",
+    "::ffff:7f00:1",
+    "::ffff:8.8.8.8",
+    "0:0:0:0:0:ffff:192.168.1.1",
+    "2002:7f00:0001::1",
+    "64:ff9b::127.0.0.1",
+    "not-an-ip",
+    "0127.0.0.1",
+    "",
+  ]) {
+    assert.equal(config.isPublicIpAddress(ip), false, `expected ${ip} to be rejected`);
+  }
+  for (const ip of [
+    "1.1.1.1",
+    "8.8.8.8",
+    "93.184.216.34",
+    "172.32.0.1",
+    "100.128.0.1",
+    "2606:2800:220:1:248:1893:25c8:1946",
+    "2001:4860:4860::8888",
+  ]) {
+    assert.equal(config.isPublicIpAddress(ip), true, `expected ${ip} to be allowed`);
+  }
+});
+
+test("Host allowlist parser and matcher enforce exact hosts and wildcard subdomains", () => {
+  assert.deepEqual(config.DEFAULT_TRANSLATION_ALLOWED_HOSTS, [
+    "api.deepseek.com",
+    "api.openai.com",
+  ]);
+  const parsed = config.parseTranslationAllowedHosts(
+    " API.DEEPSEEK.COM, *.gateway.example.com. , invalid-host, https://bad.example ",
+  );
+  assert.deepEqual(parsed, ["api.deepseek.com", "*.gateway.example.com"]);
+  assert.equal(config.isTranslationHostAllowed("api.deepseek.com", parsed), true);
+  assert.equal(
+    config.isTranslationHostAllowed("us.gateway.example.com", parsed),
+    true,
+  );
+  assert.equal(
+    config.isTranslationHostAllowed("gateway.example.com", parsed),
+    false,
+  );
+  assert.equal(
+    config.isTranslationHostAllowed("api.deepseek.com.evil.example", parsed),
+    false,
+  );
+  assert.equal(config.isTranslationHostAllowed("any.example.com", ["*"]), false);
+  assert.equal(
+    config.isTranslationHostAllowed("any.example.com", ["*"], {
+      allowWildcardAll: true,
+    }),
+    true,
+  );
+});
+
+test("translationFetch enforces host allowlist, rejects private/dual-stack DNS resolutions, and fails closed before fetch", async (t) => {
+  const savedFetch = globalThis.fetch;
+  const savedAllowedHosts = process.env.TRANSLATION_ALLOWED_HOSTS;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+    if (savedAllowedHosts === undefined)
+      delete process.env.TRANSLATION_ALLOWED_HOSTS;
+    else process.env.TRANSLATION_ALLOWED_HOSTS = savedAllowedHosts;
+  });
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls++;
+    return Response.json({ data: [{ id: "ok" }] });
+  };
+  const req = new Request("https://lectureflow.example/api/translate/models", {
+    method: "POST",
+    headers: {
+      "oai-authenticated-user-id": "canary-user",
+      "x-translation-key": "canary-key",
+    },
+  });
+
+  // 1. Offline SSRF regression check: unresolvable/canary domain must reject before fetch
+  const canaryConn = provider.translationConnection(req, {
+    protocol: "openai",
+    baseUrl: "https://canary-loopback.example/v1",
+  });
+  await assert.rejects(
+    () => provider.translationFetch(canaryConn, "/models"),
+    (err) => err.status === 400,
+  );
+  assert.equal(fetchCalls, 0);
+
+  // 2. DNS-resolved private, loopback, link-local, IPv4-mapped IPv6, and dual-stack mixed records must reject before fetch
+  for (const records of [
+    [{ address: "127.0.0.1", family: 4 }],
+    [{ address: "10.0.0.5", family: 4 }],
+    [{ address: "169.254.169.254", family: 4 }],
+    [{ address: "::1", family: 6 }],
+    [{ address: "fe80::1", family: 6 }],
+    [{ address: "::ffff:127.0.0.1", family: 6 }],
+    [
+      { address: "93.184.216.34", family: 4 },
+      { address: "fc00::1", family: 6 },
+    ],
+    [],
+  ]) {
+    await assert.rejects(
+      () =>
+        provider.translationFetch(
+          canaryConn,
+          "/models",
+          undefined,
+          undefined,
+          undefined,
+          { dnsLookup: async () => records },
+        ),
+      (err) => err.status === 400,
+    );
+  }
+  assert.equal(fetchCalls, 0);
+
+  // 3. DNS lookup errors must fail closed before fetch
+  await assert.rejects(
+    () =>
+      provider.translationFetch(
+        canaryConn,
+        "/models",
+        undefined,
+        undefined,
+        undefined,
+        {
+          dnsLookup: async () => {
+            throw new Error("ENOTFOUND");
+          },
+        },
+      ),
+    (err) => err.status === 400,
+  );
+  assert.equal(fetchCalls, 0);
+
+  // 4. Operator-configured TRANSLATION_ALLOWED_HOSTS blocks non-allowlisted hosts before DNS or fetch
+  process.env.TRANSLATION_ALLOWED_HOSTS = "api.deepseek.com, api.openai.com";
+  let dnsCalled = false;
+  await assert.rejects(
+    () =>
+      provider.translationFetch(
+        canaryConn,
+        "/models",
+        undefined,
+        undefined,
+        undefined,
+        {
+          dnsLookup: async () => {
+            dnsCalled = true;
+            return [{ address: "93.184.216.34", family: 4 }];
+          },
+        },
+      ),
+    (err) => err.status === 400,
+  );
+  assert.equal(dnsCalled, false);
+  assert.equal(fetchCalls, 0);
+
+  // Allowlisted host with public DNS succeeds
+  const openaiConn = provider.translationConnection(req, {
+    protocol: "openai",
+    baseUrl: "https://api.openai.com/v1",
+  });
+  await provider.translationFetch(
+    openaiConn,
+    "/models",
+    undefined,
+    undefined,
+    undefined,
+    { dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }] },
+  );
+  assert.equal(fetchCalls, 1);
+
+  // 5. Cloudflare Workers mode defaults to official providers when TRANSLATION_ALLOWED_HOSTS is unset
+  delete process.env.TRANSLATION_ALLOWED_HOSTS;
+  await assert.rejects(
+    () =>
+      provider.translationFetch(
+        canaryConn,
+        "/models",
+        undefined,
+        undefined,
+        undefined,
+        { workersRuntime: true },
+      ),
+    (err) => err.status === 400,
+  );
+  assert.equal(fetchCalls, 1);
+  // Wildcard "*" must not bypass allowlist in Workers runtime
+  await assert.rejects(
+    () =>
+      provider.translationFetch(
+        canaryConn,
+        "/models",
+        undefined,
+        undefined,
+        undefined,
+        { workersRuntime: true, allowedHosts: "*" },
+      ),
+    (err) => err.status === 400,
+  );
+  assert.equal(fetchCalls, 1);
+  // Official provider works in Workers runtime by default
+  await provider.translationFetch(
+    openaiConn,
+    "/models",
+    undefined,
+    undefined,
+    undefined,
+    { workersRuntime: true },
+  );
+  assert.equal(fetchCalls, 2);
 });
