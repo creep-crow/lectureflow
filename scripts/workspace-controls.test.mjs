@@ -377,3 +377,100 @@ test("Source wiring preserves smart scroll, viewport-adaptive layout, collapsibl
   assert.match(pageSource, /canResumeDuringTranslation/);
   assert.match(hookSource, /beforeunload/);
 });
+
+test("All flushNotes failure guards expand a collapsed assistant panel onto the Notes tab with layout-shift protection", async () => {
+  const pageSource = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Shared layout-shift guard and revealNotesPanel helper
+  const revealMatch = pageSource.match(
+    /function revealNotesPanel\(\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(revealMatch, "Expected revealNotesPanel() helper in app/page.tsx");
+  const revealBody = revealMatch[1];
+  assert.match(
+    revealBody,
+    /assistantCollapsedRef\.current/,
+    "revealNotesPanel() should check whether assistant panel is collapsed",
+  );
+  assert.match(
+    revealBody,
+    /startLayoutShiftGuard\(\)/,
+    "revealNotesPanel() should guard transcript scroll via layoutShiftGuard when expanding",
+  );
+  assert.match(
+    revealBody,
+    /setAssistantCollapsed\(false\)/,
+    "revealNotesPanel() should expand #assistant-panel",
+  );
+  assert.match(
+    revealBody,
+    /setActiveTab\("notes"\)/,
+    "revealNotesPanel() should select the Notes tab",
+  );
+
+  // Every one of the five flushNotes() failure guards must call revealNotesPanel()
+  const guardNames = [
+    "create",
+    "beforeNavigate",
+    "openRecords",
+    "switchClassroom",
+    "enterDemo",
+  ];
+  for (const name of guardNames) {
+    const fnMatch = pageSource.match(
+      new RegExp(
+        `(?:async\\s+)?function ${name}\\([^)]*\\)(?:\\s*:\\s*[^\\{]+)?\\s*\\{([\\s\\S]*?)\\n  \\}`,
+      ),
+    );
+    assert.ok(fnMatch, `Expected ${name}() in app/page.tsx`);
+    const body = fnMatch[1];
+    assert.match(
+      body,
+      /c\.flushNotes\(\)/,
+      `${name}() should guard with c.flushNotes()`,
+    );
+    assert.match(
+      body,
+      /revealNotesPanel\(\)/,
+      `${name}() must call revealNotesPanel() on flushNotes() failure`,
+    );
+    assert.doesNotMatch(
+      body,
+      /setActiveTab\("notes"\)/,
+      `${name}() must not call setActiveTab("notes") directly without expanding the panel`,
+    );
+  }
+
+  // create() reveals #assistant-panel before closing the New Classroom dialog and preserves title on failure
+  const createBody = pageSource.match(
+    /async function create\(\)\s*\{([\s\S]*?)\n  \}/,
+  )?.[1];
+  assert.ok(createBody);
+  const failureBlock = createBody.match(
+    /if\s*\(!\(await c\.flushNotes\(\)\)\)\s*\{([\s\S]*?)\}/,
+  )?.[1];
+  assert.ok(failureBlock, "Expected flushNotes() failure block in create()");
+  const revealIdx = failureBlock.indexOf("revealNotesPanel()");
+  const closeIdx = failureBlock.indexOf("setNewOpen(false)");
+  assert.ok(
+    revealIdx !== -1 && (closeIdx === -1 || revealIdx < closeIdx),
+    "create() should reveal #assistant-panel before closing the dialog",
+  );
+  assert.doesNotMatch(
+    failureBlock,
+    /setTitle\(""\)/,
+    "create() must preserve typed title when flushNotes() fails",
+  );
+
+  // Collapsed assistant toggle button reflects notesSaveState === "error" and notesConflict in addition to dirty
+  const toggleBtn = pageSource.match(
+    /className="outline-btn assistant-toggle-btn"[\s\S]*?<\/button>/,
+  )?.[0];
+  assert.ok(toggleBtn, "Expected assistant toggle button in app/page.tsx");
+  assert.match(toggleBtn, /c\.dirty/);
+  assert.match(toggleBtn, /c\.notesSaveState === "error"/);
+  assert.match(toggleBtn, /c\.notesConflict/);
+});
