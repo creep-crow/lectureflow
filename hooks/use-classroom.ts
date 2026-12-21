@@ -143,7 +143,8 @@ export function useClassroom() {
     cancellingConnectRef = useRef(false),
     connectAbortRef = useRef<AbortController | null>(null),
     startRunRef = useRef(0),
-    previousElapsedRef = useRef(0);
+    previousElapsedRef = useRef(0),
+    stopPromiseRef = useRef<Promise<void> | null>(null);
   const keyPool = useRef<{
     signature: string;
     pool: TranslationKeyPool;
@@ -496,10 +497,14 @@ export function useClassroom() {
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
-        translate: async (fragment, context) => {
+        translate: async (fragment, context, lookback) => {
           const result = await requestTranslation<{ translation: string }>(
             "/api/translate",
-            { text: fragment.text, context: JSON.stringify(context) },
+            {
+              text: fragment.text,
+              context: JSON.stringify(context),
+              ...(lookback.length ? { lookback } : {}),
+            },
           );
           return result.translation;
         },
@@ -540,7 +545,7 @@ export function useClassroom() {
             currentRef.current?.id !== id ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
-            return;
+            return false;
           const included = new Set(window.expected.map((r) => r.id));
           // Wait for initial translations to be saved; never re-upload stale prior groups.
           if (
@@ -552,15 +557,24 @@ export function useClassroom() {
             ))
           )
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
-          if (!snapshotMatches(segmentsRef.current, window.expected)) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           await api("/api/classrooms/" + id + "/refine", {
             method: "POST",
             body: JSON.stringify({ expected: window.expected, groups }),
           });
-          if (currentRef.current?.id !== id) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           updateSegments((rows) =>
             applyRefinement(rows, window.expected, groups),
           );
+          return true;
         },
         onPending: (count, polishing) => {
           pendingRef.current = count + (polishing ? 1 : 0);
@@ -663,8 +677,10 @@ export function useClassroom() {
         e.returnValue = "";
       }
     };
+    const startRun = startRunRef;
     window.addEventListener("beforeunload", unload);
     return () => {
+      startRun.current++;
       abort.abort();
       loadAbort.current?.abort();
       connectAbortRef.current?.abort();
@@ -793,7 +809,7 @@ export function useClassroom() {
     return row;
   }
   async function start() {
-    if (busy || status !== "idle") return;
+    if (busy || status !== "idle" || cancellingConnectRef.current) return;
     const runId = ++startRunRef.current;
     cancellingConnectRef.current = false;
     setError("");
@@ -801,6 +817,7 @@ export function useClassroom() {
     let previousElapsed = elapsedRef.current;
     previousElapsedRef.current = previousElapsed;
     let live: GeminiLive | GeminiChunks | null = null;
+    let reportedError = false;
     try {
       let c = currentRef.current;
       let fresh = false;
@@ -835,6 +852,7 @@ export function useClassroom() {
         "token"
       > = {
         onFinal: (text, at) => {
+          if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
           const segment: Segment = {
             id: crypto.randomUUID(),
@@ -850,9 +868,19 @@ export function useClassroom() {
           void flush();
           translator.append({ id: segment.id, text: segment.english });
         },
-        onInterim: setInterim,
-        onLevel: publishLevel,
-        onError: setError,
+        onInterim: (text) => {
+          if (startRunRef.current !== runId) return;
+          setInterim(text);
+        },
+        onLevel: (level) => {
+          if (startRunRef.current !== runId) return;
+          publishLevel(level);
+        },
+        onError: (message) => {
+          if (startRunRef.current !== runId) return;
+          reportedError = Boolean(message);
+          setError(message);
+        },
         onState: (s) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
@@ -869,12 +897,18 @@ export function useClassroom() {
         settingsRef.current.mode === "live"
           ? new GeminiLive({
               ...callbacks,
-              token: () => {
+              token: (tokenSignal) => {
                 const s = settingsRef.current;
-                const signal =
+                const externalSignal =
                   connectAbortRef.current === connectAbort
                     ? connectAbort.signal
                     : undefined;
+                const signal =
+                  tokenSignal && externalSignal
+                    ? typeof AbortSignal.any === "function"
+                      ? AbortSignal.any([tokenSignal, externalSignal])
+                      : tokenSignal
+                    : (tokenSignal ?? externalSignal);
                 return api("/api/gemini/token", {
                   method: "POST",
                   signal,
@@ -885,14 +919,18 @@ export function useClassroom() {
             })
           : new GeminiChunks({
               ...callbacks,
-              transcribe: async (audio) => {
+              transcribe: async (audio, previousTranscript) => {
                 const s = settingsRef.current;
                 const result = await api<{ text: string }>(
                   "/api/gemini/transcribe",
                   {
                     method: "POST",
                     headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                    body: JSON.stringify({ audio, model: s.chunkModel }),
+                    body: JSON.stringify({
+                      audio,
+                      model: s.chunkModel,
+                      ...(previousTranscript ? { previousTranscript } : {}),
+                    }),
                   },
                 );
                 return result.text;
@@ -926,7 +964,7 @@ export function useClassroom() {
         await recorder.current?.cleanup();
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
-        report(e);
+        if (!reportedError) report(e);
         setStatus("idle");
         if (recorder.current === live) recorder.current = null;
       }
@@ -939,39 +977,51 @@ export function useClassroom() {
     }
   }
   async function cancelConnect() {
-    if (status !== "connecting") return;
+    if (status !== "connecting" || cancellingConnectRef.current) return;
     cancellingConnectRef.current = true;
     startRunRef.current++;
     connectAbortRef.current?.abort();
     connectAbortRef.current = null;
     const active = recorder.current;
     recorder.current = null;
+    setBusy(true);
     setError("");
     setInterim("");
     setElapsedBoundary(previousElapsedRef.current);
     publishLevel(0);
-    setStatus("idle");
-    setBusy(false);
     try {
       await active?.cleanup();
     } finally {
       cancellingConnectRef.current = false;
+      setStatus("idle");
+      setBusy(false);
     }
   }
   async function stop() {
-    setStatus("stopping");
+    if (stopPromiseRef.current) return stopPromiseRef.current;
     const active = recorder.current;
-    try {
-      await active?.stop();
-    } finally {
-      if (recorder.current === active) recorder.current = null;
-      finalizeElapsed();
-      publishLevel(0);
+    if (!active) {
       setStatus("idle");
-      setInterim("");
+      return;
     }
-    await drainAllSaves();
-    void semantic.current?.finish().finally(() => void drainAllSaves());
+    setStatus("stopping");
+    const run = (async () => {
+      try {
+        await active.stop();
+      } finally {
+        if (recorder.current === active) recorder.current = null;
+        finalizeElapsed();
+        publishLevel(0);
+        setStatus("idle");
+        setInterim("");
+      }
+      await drainAllSaves();
+      void semantic.current?.finish().finally(() => void drainAllSaves());
+    })().finally(() => {
+      if (stopPromiseRef.current === run) stopPromiseRef.current = null;
+    });
+    stopPromiseRef.current = run;
+    return run;
   }
   async function refreshDevices() {
     try {
