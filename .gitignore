@@ -44,6 +44,7 @@ next-env.d.ts
 /.codex/
 /outputs/
 /work/
+/release-artifacts/
 !.env.example
 *.tsbuildinfo
 /.dev.vars*
