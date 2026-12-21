@@ -51,3 +51,51 @@ export async function handleGuardedNavigation(
   }
   return false;
 }
+
+export type ClassroomLeaveGuardOptions = {
+  recording: boolean;
+  unsaved: number;
+  translationPending: number;
+  hasPendingNotes: () => boolean;
+  flushSaves: () => Promise<boolean>;
+  flushNotes: () => Promise<boolean>;
+  onBlocked?: (message: string) => void;
+  onNotesFailed?: () => void;
+};
+
+export function guardClassroomLeave(
+  options: ClassroomLeaveGuardOptions,
+): boolean | Promise<boolean> {
+  if (options.recording) {
+    options.onBlocked?.("请先停止听讲，再离开当前课堂。");
+    return false;
+  }
+  if (options.translationPending > 0) {
+    options.onBlocked?.("正在等待翻译完成，请稍候再离开当前课堂。");
+    return false;
+  }
+  const needsSaves = options.unsaved > 0;
+  const needsNotes = options.hasPendingNotes();
+  if (!needsSaves && !needsNotes) {
+    return true;
+  }
+  return (async () => {
+    if (needsSaves) {
+      const saved = await options.flushSaves();
+      if (!saved) {
+        options.onBlocked?.(
+          "仍有未保存的课堂转写，请等待同步完成或导出备份后再离开。",
+        );
+        return false;
+      }
+    }
+    if (options.hasPendingNotes()) {
+      const notesOk = await options.flushNotes();
+      if (!notesOk) {
+        options.onNotesFailed?.();
+        return false;
+      }
+    }
+    return true;
+  })();
+}
