@@ -1,7 +1,7 @@
 import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
 
 const SPEECH_LEVEL_THRESHOLD = 0.004;
-const BYTES_PER_SECOND = 16000 * 2;
+const PCM_BYTES_PER_SECOND = 16000 * 2;
 const RECONNECT_DEDUPE_WINDOW_MS = 8000;
 const STOP_DRAIN_MS = 1500;
 const HANDOFF_DRAIN_MS = 1500;
@@ -53,6 +53,32 @@ type Callbacks = {
   onLevel: (n: number) => void;
   onError: (s: string) => void;
 };
+export type GeminiLiveOptions = {
+  silenceThreshold?: number;
+  hangoverMs?: number;
+  preRollFrames?: number;
+  maxSessionReconnects?: number;
+  reconnectWindowMs?: number;
+  maxReconnectsPerWindow?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  random?: () => number;
+};
+
+function isPermanentClientError(error: unknown): boolean {
+  const record = error as
+    | { status?: number; upstreamCategory?: string }
+    | null
+    | undefined;
+  if (record?.upstreamCategory === "permanent") return true;
+  const status = record?.status;
+  return (
+    status === 400 || status === 401 || status === 403 || status === 404
+  );
+}
+
 export class GeminiLive {
   private mic: MicCapture;
   private socket?: WebSocket;
@@ -65,6 +91,8 @@ export class GeminiLive {
   private pending: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private handoffTimer?: ReturnType<typeof setTimeout>;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private reconnectWake?: () => void;
   private connectingReject?: (e: Error) => void;
   private handoffReject?: (e: Error) => void;
   private stopResolve?: () => void;
@@ -73,13 +101,60 @@ export class GeminiLive {
   private pendingSpeechAt = 0;
   private lastFinalText = "";
   private dedupeUntil = 0;
+  private speaking = false;
+  private silenceBytes = 0;
+  private preRoll: Uint8Array[] = [];
+  private sessionReconnects = 0;
+  private reconnectTimestamps: number[] = [];
   private tokenAbort?: AbortController;
   private handoffTokenAbort?: AbortController;
   private terminalError?: string;
   private stopPromise?: Promise<void>;
   private cleanupPromise?: Promise<void>;
-  constructor(private callbacks: Callbacks) {
+  private readonly silenceThreshold: number;
+  private readonly hangoverBytes: number;
+  private readonly preRollFrames: number;
+  private readonly maxSessionReconnects: number;
+  private readonly reconnectWindowMs: number;
+  private readonly maxReconnectsPerWindow: number;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly customSleep?: (ms: number) => Promise<void>;
+  private readonly now: () => number;
+  private readonly random: () => number;
+
+  constructor(
+    private callbacks: Callbacks,
+    options: GeminiLiveOptions = {},
+  ) {
     this.mic = new MicCapture(callbacks.onLevel);
+    this.silenceThreshold = options.silenceThreshold ?? SPEECH_LEVEL_THRESHOLD;
+    const hangoverMs = options.hangoverMs ?? 800;
+    this.hangoverBytes = Math.max(
+      0,
+      Math.round((PCM_BYTES_PER_SECOND * hangoverMs) / 1000),
+    );
+    this.preRollFrames = Math.max(0, options.preRollFrames ?? 3);
+    this.maxSessionReconnects = Math.max(
+      0,
+      options.maxSessionReconnects ?? 10,
+    );
+    this.reconnectWindowMs = Math.max(1, options.reconnectWindowMs ?? 60_000);
+    this.maxReconnectsPerWindow = Math.max(
+      0,
+      options.maxReconnectsPerWindow ?? 4,
+    );
+    this.reconnectBaseDelayMs = Math.max(
+      0,
+      options.reconnectBaseDelayMs ?? 500,
+    );
+    this.reconnectMaxDelayMs = Math.max(
+      this.reconnectBaseDelayMs,
+      options.reconnectMaxDelayMs ?? 4_000,
+    );
+    this.customSleep = options.sleep;
+    this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? (() => Math.random());
   }
   private getSocketState(ws: WebSocket): SocketTranscriptState {
     let state = this.socketState.get(ws);
@@ -89,6 +164,66 @@ export class GeminiLive {
     }
     return state;
   }
+
+  private resetSilenceGate() {
+    this.speaking = false;
+    this.silenceBytes = 0;
+    this.preRoll = [];
+  }
+
+  private sendAudioFrame(bytes: Uint8Array, isSpeech = false) {
+    if (!this.active) return;
+    const packet = JSON.stringify({
+      realtimeInput: {
+        audio: {
+          data: bytesToBase64(bytes),
+          mimeType: "audio/pcm;rate=16000",
+        },
+      },
+    });
+    if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
+      if (isSpeech) {
+        const state = this.getSocketState(this.socket);
+        if (state.speechAt === 0) {
+          const frameMs = Math.round(
+            (bytes.length / PCM_BYTES_PER_SECOND) * 1000,
+          );
+          state.speechAt = Math.max(0, this.now() - frameMs);
+        }
+      }
+      this.socket.send(packet);
+    } else {
+      if (isSpeech && this.pendingSpeechAt === 0) {
+        const frameMs = Math.round(
+          (bytes.length / PCM_BYTES_PER_SECOND) * 1000,
+        );
+        this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
+      }
+      this.pending.push(packet);
+      if (this.pending.length > 80)
+        this.fail(
+          "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
+        );
+    }
+  }
+
+  private waitReconnect(ms: number): Promise<void> {
+    if (this.customSleep) return this.customSleep(ms);
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = undefined;
+        }
+        if (this.reconnectWake === done) this.reconnectWake = undefined;
+        resolve();
+      };
+      this.reconnectWake = done;
+      this.reconnectTimer = setTimeout(done, ms);
+    });
+  }
+
   async start(deviceId = "") {
     this.terminalError = undefined;
     this.active = true;
@@ -98,6 +233,9 @@ export class GeminiLive {
     this.lastFinalText = "";
     this.dedupeUntil = 0;
     this.handoffInProgress = false;
+    this.resetSilenceGate();
+    this.sessionReconnects = 0;
+    this.reconnectTimestamps = [];
     this.callbacks.onState("connecting");
     try {
       await this.connect(false);
@@ -109,41 +247,39 @@ export class GeminiLive {
         onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
         onFrame: (bytes, level, rawLevel) => {
           if (!this.active) return;
-          const packet = JSON.stringify({
-            realtimeInput: {
-              audio: {
-                data: bytesToBase64(bytes),
-                mimeType: "audio/pcm;rate=16000",
-              },
-            },
-          });
           this.callbacks.onLevel(level);
-          if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
-            if (rawLevel > SPEECH_LEVEL_THRESHOLD) {
-              const state = this.getSocketState(this.socket);
-              if (state.speechAt === 0) {
-                const frameMs = Math.round(
-                  (bytes.length / BYTES_PER_SECOND) * 1000,
-                );
-                state.speechAt = Math.max(0, Date.now() - frameMs);
+          if (rawLevel > this.silenceThreshold) {
+            if (!this.speaking) {
+              this.speaking = true;
+              const buffered = this.preRoll;
+              this.preRoll = [];
+              for (const frame of buffered) {
+                this.sendAudioFrame(frame, false);
+                if (!this.active) return;
               }
             }
-            this.socket.send(packet);
-          } else {
-            if (
-              rawLevel > SPEECH_LEVEL_THRESHOLD &&
-              this.pendingSpeechAt === 0
-            ) {
-              const frameMs = Math.round(
-                (bytes.length / BYTES_PER_SECOND) * 1000,
-              );
-              this.pendingSpeechAt = Math.max(0, Date.now() - frameMs);
+            this.silenceBytes = 0;
+            this.sendAudioFrame(bytes, true);
+            return;
+          }
+          if (this.speaking) {
+            if (this.hangoverBytes <= 0) {
+              this.speaking = false;
+              this.silenceBytes = 0;
+            } else {
+              this.sendAudioFrame(bytes, false);
+              this.silenceBytes += bytes.length;
+              if (this.silenceBytes >= this.hangoverBytes) {
+                this.speaking = false;
+                this.silenceBytes = 0;
+                this.preRoll = [];
+              }
+              return;
             }
-            this.pending.push(packet);
-            if (this.pending.length > 80)
-              this.fail(
-                "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
-              );
+          }
+          if (this.preRollFrames > 0) {
+            this.preRoll.push(bytes);
+            if (this.preRoll.length > this.preRollFrames) this.preRoll.shift();
           }
         },
       });
@@ -164,7 +300,7 @@ export class GeminiLive {
   private deduplicateFinal(text: string): string {
     const trimmed = text.trim();
     if (!trimmed) return "";
-    if (!this.lastFinalText || Date.now() > this.dedupeUntil) return trimmed;
+    if (!this.lastFinalText || this.now() > this.dedupeUntil) return trimmed;
     const prevTokens = tokenizeWords(this.lastFinalText);
     const nextTokens = tokenizeWords(trimmed);
     if (nextTokens.length === 0) {
@@ -223,7 +359,7 @@ export class GeminiLive {
     const state = this.getSocketState(ws);
     const hadInterim = Boolean(state.latestInterim || state.pendingInput);
     const trimmed = rawText.trim();
-    const at = state.speechAt || Date.now();
+    const at = state.speechAt || this.now();
     state.latestInterim = "";
     state.pendingInput = "";
     state.speechAt = 0;
@@ -283,7 +419,7 @@ export class GeminiLive {
     if (content.interimInputTranscription?.text) {
       const interimText = content.interimInputTranscription.text;
       if (interimText.trim()) {
-        if (state.speechAt === 0) state.speechAt = Date.now();
+        if (state.speechAt === 0) state.speechAt = this.now();
         state.latestInterim = interimText;
       }
       if (!isDraining) {
@@ -296,7 +432,7 @@ export class GeminiLive {
         if (text) {
           state.pendingInput = mergeIncremental(state.pendingInput, text);
           if (state.pendingInput.trim()) {
-            if (state.speechAt === 0) state.speechAt = Date.now();
+            if (state.speechAt === 0) state.speechAt = this.now();
             state.latestInterim = state.pendingInput;
           }
           if (!isDraining) {
@@ -469,7 +605,7 @@ export class GeminiLive {
                 this.socket = ws;
                 this.nextSocket = undefined;
                 this.ready = true;
-                this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+                this.dedupeUntil = this.now() + RECONNECT_DEDUPE_WINDOW_MS;
                 for (const packet of this.pending) ws.send(packet);
                 this.pending = [];
                 if (emitLive) this.callbacks.onState("live");
@@ -523,7 +659,7 @@ export class GeminiLive {
         this.ready = false;
         this.promoteUnfinalized(ws, false);
         this.socketState.delete(ws);
-        this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+        this.dedupeUntil = this.now() + RECONNECT_DEDUPE_WINDOW_MS;
         this.stopResolve?.();
         if (this.active && !this.handoffInProgress) void this.reconnect();
       };
@@ -535,7 +671,7 @@ export class GeminiLive {
   private async handoff() {
     if (this.handoffInProgress || !this.active) return;
     this.handoffInProgress = true;
-    this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+    this.dedupeUntil = this.now() + RECONNECT_DEDUPE_WINDOW_MS;
     this.callbacks.onState("reconnecting");
     try {
       await this.openSocket(true, true);
@@ -557,20 +693,48 @@ export class GeminiLive {
     if (this.reconnecting || !this.active) return;
     this.reconnecting = true;
     this.ready = false;
-    this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+    this.dedupeUntil = this.now() + RECONNECT_DEDUPE_WINDOW_MS;
     this.callbacks.onState("reconnecting");
     try {
       let last: unknown;
       for (let i = 0; i < 3 && this.active; i++) {
-        // Leave the first recovery immediate; back off subsequent failures.
-        if (i > 0) await new Promise((r) => setTimeout(r, 500 * 2 ** i));
+        if (this.sessionReconnects >= this.maxSessionReconnects) {
+          this.fail(
+            "实时连接频繁断开，已达到本次会话重连上限，请检查网络或密钥后重试。",
+          );
+          return;
+        }
+        const currentTime = this.now();
+        this.reconnectTimestamps = this.reconnectTimestamps.filter(
+          (t) => currentTime - t < this.reconnectWindowMs,
+        );
+        if (this.reconnectTimestamps.length >= this.maxReconnectsPerWindow) {
+          this.fail(
+            "实时连接在短时间内多次断开，已停止自动重连，请稍后重试。",
+          );
+          return;
+        }
+        const recentCount = this.reconnectTimestamps.length;
+        // Leave an isolated first recovery immediate; back off subsequent or repeated disconnects.
+        if (i > 0 || recentCount > 0) {
+          const step = Math.max(i, recentCount) - 1;
+          const base = Math.min(
+            this.reconnectMaxDelayMs,
+            this.reconnectBaseDelayMs * 2 ** step,
+          );
+          const delay = Math.round(base * (0.5 + 0.5 * this.random()));
+          if (delay > 0) await this.waitReconnect(delay);
+        }
         if (!this.active) return;
+        this.sessionReconnects++;
+        this.reconnectTimestamps.push(this.now());
         try {
           await this.connect(true);
-          this.dedupeUntil = Date.now() + RECONNECT_DEDUPE_WINDOW_MS;
+          this.dedupeUntil = this.now() + RECONNECT_DEDUPE_WINDOW_MS;
           return;
         } catch (e) {
           last = e;
+          if (isPermanentClientError(e)) break;
         }
       }
       if (this.active)
@@ -636,6 +800,13 @@ export class GeminiLive {
     const resolveStop = this.stopResolve;
     this.stopResolve = undefined;
     resolveStop?.();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const wake = this.reconnectWake;
+    this.reconnectWake = undefined;
+    wake?.();
     const rejectError = new Error(
       reason ?? this.terminalError ?? "连接已取消。",
     );
@@ -674,6 +845,7 @@ export class GeminiLive {
     this.dedupeUntil = 0;
     await this.mic.release();
     this.pending = [];
+    this.resetSilenceGate();
     this.callbacks.onState("stopped");
   }
 }
