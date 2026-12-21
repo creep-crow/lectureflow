@@ -637,64 +637,91 @@ check(
   (await request("/api/classrooms/" + id + "/restore", {})).status === 200,
   "classroom restored",
 );
-const restored = (await request("/api/classrooms/" + id)).data;
-check(
-  restored.classroom.title === "Managed record renamed" &&
-    restored.segments.length === 102 &&
-    restored.classroom.notes === renamed.classroom.notes &&
-    restored.analyses.length === 1,
-  "restoring retains original transcript notes analyses and title",
-);
-check(
-  (
-    await request(
-      "/api/translate/models",
-      { protocol: "deepseek", baseUrl: "https://api.deepseek.com" },
-      false,
-    )
-  ).status === 401,
-  "model discovery requires sign-in",
-);
-check(
-  (
-    await request("/api/translate/models", {
-      protocol: "openai",
-      baseUrl: "https://api.example.com/v1",
-    })
-  ).status === 400,
-  "custom providers cannot borrow stored server key",
-);
-check(
-  (
-    await request("/api/translate/models", {
-      protocol: "deepseek",
-      baseUrl: "https://api.deepseek.com.evil.example",
-    })
-  ).status === 400,
-  "lookalike provider cannot borrow stored server key",
-);
-check(
-  (
-    await request(
-      "/api/translate/models",
-      { protocol: "openai", baseUrl: "https://127.0.0.1/v1" },
-      true,
-      "POST",
-      { "x-translation-key": "fake-test-key" },
-    )
-  ).status === 400,
-  "private IP provider rejected before key transmission",
-);
-check(
-  (
-    await request(
-      "/api/translate/models",
-      { protocol: "openai", baseUrl: "http://api.example.com/v1" },
-      true,
-      "POST",
-      { "x-translation-key": "fake-test-key" },
-    )
-  ).status === 400,
-  "unencrypted provider rejected",
-);
-console.log(JSON.stringify({ checks, fixtureClassroom: id }));
+let testFailed = false;
+try {
+  const restored = (await request("/api/classrooms/" + id)).data;
+  check(
+    restored.classroom.title === "Managed record renamed" &&
+      restored.segments.length === 102 &&
+      restored.classroom.notes === renamed.classroom.notes &&
+      restored.analyses.length === 1,
+    "restoring retains original transcript notes analyses and title",
+  );
+  check(
+    (
+      await request(
+        "/api/translate/models",
+        { protocol: "deepseek", baseUrl: "https://api.deepseek.com" },
+        false,
+      )
+    ).status === 401,
+    "model discovery requires sign-in",
+  );
+  check(
+    (
+      await request("/api/translate/models", {
+        protocol: "openai",
+        baseUrl: "https://api.example.com/v1",
+      })
+    ).status === 400,
+    "custom providers cannot borrow stored server key",
+  );
+  check(
+    (
+      await request("/api/translate/models", {
+        protocol: "deepseek",
+        baseUrl: "https://api.deepseek.com.evil.example",
+      })
+    ).status === 400,
+    "lookalike provider cannot borrow stored server key",
+  );
+  check(
+    (
+      await request(
+        "/api/translate/models",
+        { protocol: "openai", baseUrl: "https://127.0.0.1/v1" },
+        true,
+        "POST",
+        { "x-translation-key": "fake-test-key" },
+      )
+    ).status === 400,
+    "private IP provider rejected before key transmission",
+  );
+  check(
+    (
+      await request(
+        "/api/translate/models",
+        { protocol: "openai", baseUrl: "http://api.example.com/v1" },
+        true,
+        "POST",
+        { "x-translation-key": "fake-test-key" },
+      )
+    ).status === 400,
+    "unencrypted provider rejected",
+  );
+  console.log(JSON.stringify({ checks, fixtureClassroom: id }));
+} catch (error) {
+  testFailed = true;
+  throw error;
+} finally {
+  try {
+    const current = await request("/api/classrooms/" + id);
+    if (current.status === 200 && current.data?.classroom) {
+      const deleted = await request(
+        "/api/classrooms/" + id,
+        { revision: current.data.classroom.revision },
+        true,
+        "DELETE",
+      );
+      if (!testFailed) {
+        assert.equal(
+          deleted.status,
+          200,
+          "cleanup soft-deleted integration fixture classroom",
+        );
+      }
+    }
+  } catch (cleanupError) {
+    if (!testFailed) throw cleanupError;
+  }
+}
