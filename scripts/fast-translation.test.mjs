@@ -19,12 +19,13 @@ const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
 const {
   FastTranslator,
   completedContext,
+  draftContext,
   refinementWindow,
+  snapshotMatches,
   applyRefinement,
   hasCompleteSentenceEnding,
   isStandaloneSentence,
-} =
-  await import(
+} = await import(
     moduleUrl(
       (await compile("../lib/fast-translation.ts")).replace(
         'from "./semantic-translation"',
@@ -66,7 +67,10 @@ function fixture(
       );
     },
     onRefined: async (window, groups) => {
-      rows = applyRefinement(rows, window.expected, groups);
+      const next = applyRefinement(rows, window.expected, groups);
+      if (next === rows) return false;
+      rows = next;
+      return true;
     },
     onPending: (...values) => counts.push(values),
     onError: (...values) => errors.push(values),
@@ -259,7 +263,11 @@ test("After save recovery, failed post-edits resume together without retranslati
     onRefined: async (window, groups) => {
       commits++;
       if (!canSave) throw new Error("初译尚未保存");
-      f.setRows(applyRefinement(f.rows(), window.expected, groups));
+      const current = f.rows();
+      const next = applyRefinement(current, window.expected, groups);
+      if (next === current) return false;
+      f.setRows(next);
+      return true;
     },
   });
   try {
@@ -562,4 +570,683 @@ test("FastTranslator.polish keeps preceding settled units immutable and rejects 
   } finally {
     f.translator.dispose();
   }
+});
+test("Dirty-only refinement preserves unapplied fragments when onRefined returns false and across separated dirty windows", async () => {
+  const initial = [
+    {
+      id: "u0",
+      english: "First settled sentence.",
+      chinese: "已定稿0。",
+      offset_ms: 0,
+      translation_group: ["u0"],
+    },
+    {
+      id: "u1",
+      english: "First dirty clause",
+      chinese: "初译u1",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+    {
+      id: "u2",
+      english: "Middle settled sentence.",
+      chinese: "已定稿2。",
+      offset_ms: 2000,
+      translation_group: ["u2"],
+    },
+    {
+      id: "u3",
+      english: "Second dirty clause",
+      chinese: "初译u3",
+      offset_ms: 3000,
+      translation_group: [],
+    },
+  ];
+  let skippedFirst = false;
+  const f = fixture(
+    {
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "润色:" + window.fragments.map((r) => r.id).join("+"),
+          },
+        ];
+      },
+      onRefined: async (window, groups) => {
+        if (!skippedFirst && window.fragments[0].id === "u1") {
+          skippedFirst = true;
+          // Simulate state drifting on u1 before apply; must NOT clear u1 or u3 from dirty.
+          f.setRows(
+            f.rows().map((r) =>
+              r.id === "u1" ? { ...r, chinese: "更新初译u1" } : r,
+            ),
+          );
+          return false;
+        }
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.translator.retryRefinements(["u1", "u3"]);
+    await f.translator.finish();
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["u1"], ["u1"], ["u3"]],
+    );
+    assert.equal(f.refines[1].drafts[0].translation, "更新初译u1");
+    assert.equal(f.rows()[0].chinese, "已定稿0。");
+    assert.equal(f.rows()[1].chinese, "润色:u1");
+    assert.deepEqual(f.rows()[1].translation_group, ["u1"]);
+    assert.equal(f.rows()[2].chinese, "已定稿2。");
+    assert.equal(f.rows()[3].chinese, "润色:u3");
+    assert.deepEqual(f.rows()[3].translation_group, ["u3"]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("Snapshot drift during async onRefined retains dirty IDs and retries automatically", async () => {
+  let drifted = false;
+  let attempts = 0;
+  const f = fixture(
+    {
+      onRefined: async (window, groups) => {
+        attempts++;
+        if (!drifted) {
+          drifted = true;
+          // Simulate state drifting while drainSaves() is awaiting.
+          await delay();
+          f.setRows(
+            f.rows().map((r) =>
+              r.id === "a" ? { ...r, chinese: "更新后的初译a" } : r,
+            ),
+          );
+          const next = applyRefinement(f.rows(), window.expected, groups);
+          if (next === f.rows()) return false;
+          f.setRows(next);
+          return true;
+        }
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.append("a", "First clause");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(attempts, 2);
+    assert.equal(f.refines.length, 2);
+    assert.equal(f.refines[1].drafts[0].translation, "更新后的初译a");
+    assert.deepEqual(f.rows()[0].translation_group, ["a"]);
+    assert.equal(f.rows()[0].chinese, "润色后的连贯译文");
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("finish() bounds retries if onRefined repeatedly returns false, clears busy state, and supports manual retry", async () => {
+  let attempts = 0;
+  let allowApply = false;
+  const f = fixture(
+    {
+      onRefined: async (window, groups) => {
+        attempts++;
+        if (!allowApply) return false;
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.append("a", "First clause");
+    await f.translator.finish();
+    assert.equal(attempts, 3);
+    assert.equal(f.rows()[0].chinese, "初译a");
+    assert.equal(f.errors.length, 1);
+    assert.deepEqual(f.errors[0][1], ["a"]);
+    assert.equal(f.errors[0][2], "refine");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(attempts, 3);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    f.setRows(
+      f.rows().map((r) => (r.id === "a" ? { ...r, chinese: "最新初译a" } : r)),
+    );
+    allowApply = true;
+    f.translator.retryRefinement("a");
+    await f.translator.finish();
+    assert.equal(attempts, 4);
+    assert.equal(f.refines.at(-1).drafts[0].translation, "最新初译a");
+    assert.equal(f.rows()[0].chinese, "润色后的连贯译文");
+    assert.deepEqual(f.rows()[0].translation_group, ["a"]);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("Continuous speech honors maxWait while draft tasks remain active", async () => {
+  const refineTimes = [];
+  let firstDraftDoneAt = 0;
+  let activeDrafts = 0;
+  let activeAtFirstRefine = 0;
+  const f = fixture(
+    {
+      translate: async (fragment) => {
+        activeDrafts++;
+        await new Promise((r) => setTimeout(r, 35));
+        activeDrafts--;
+        if (!firstDraftDoneAt) firstDraftDoneAt = Date.now();
+        return "初译" + fragment.id;
+      },
+      refine: async (window) => {
+        if (!refineTimes.length) activeAtFirstRefine = activeDrafts;
+        refineTimes.push({
+          at: Date.now(),
+          ids: window.fragments.map((frag) => frag.id),
+        });
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((frag) => frag.id),
+            translation: "润色后的连贯译文",
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 50, maxWait: 80 },
+  );
+  try {
+    for (let i = 0; i < 8; i++) {
+      f.append("s" + i, "Sentence " + i);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await f.translator.finish();
+    assert.ok(refineTimes.length >= 1, "expected at least one refinement");
+    const elapsed = refineTimes[0].at - firstDraftDoneAt;
+    assert.ok(
+      elapsed < 160,
+      `expected first refinement near maxWait (80ms), got ${elapsed}ms`,
+    );
+    assert.ok(
+      activeAtFirstRefine > 0,
+      "expected first refinement to run while draft tasks were still active",
+    );
+    assert.ok(
+      refineTimes[0].ids.length < 8,
+      "expected refinement to include only already-completed drafts",
+    );
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+function referenceCompletedContext(rows, beforeId) {
+  const before = rows.findIndex((r) => r.id === beforeId);
+  const result = [];
+  let size = 0;
+  for (const row of displaySegments(
+    rows.slice(0, Math.max(0, before)),
+  ).reverse()) {
+    if (!row.chinese) continue;
+    const item = { english: row.english, chinese: row.chinese };
+    const length = JSON.stringify(item).length;
+    if (size + length > 11000 || result.length === 8) break;
+    result.unshift(item);
+    size += length;
+  }
+  return result;
+}
+
+function referenceRefinementWindow(rows, dirty) {
+  const units = displaySegments(rows);
+  const first = units.findIndex(
+    (r) =>
+      r.chinese &&
+      (r.translation_group?.length ? r.translation_group : [r.id]).some((id) =>
+        dirty.has(id),
+      ),
+  );
+  if (first < 0) return;
+  let selected = [];
+  let size = 0;
+  for (const unit of units.slice(first)) {
+    if (!unit.chinese) break;
+    const ids = unit.translation_group?.length
+      ? unit.translation_group
+      : [unit.id];
+    const isDirty = ids.some((id) => dirty.has(id));
+    if (!isDirty && unit.translation_group?.length) break;
+    const sources = ids.map((id) => rows.find((r) => r.id === id));
+    const nextSize = sources.reduce((n, r) => n + r.english.length, 0);
+    if (
+      selected.length + ids.length > 20 ||
+      size + nextSize > 12000 ||
+      selected.reduce((n, r) => n + r.chinese.length, 0) +
+        sources.reduce((n, r) => n + r.chinese.length, 0) >
+        32000
+    )
+      break;
+    selected = selected.concat(sources);
+    size += nextSize;
+    if (selected.some((r) => dirty.has(r.id)) && selected.length >= 12) break;
+  }
+  if (!selected.length || !selected.some((r) => dirty.has(r.id))) return;
+  return {
+    fragments: selected.map((r) => ({ id: r.id, text: r.english })),
+    expected: selected.map((r) => ({
+      id: r.id,
+      chinese: r.chinese,
+      translation_group: r.translation_group || [],
+    })),
+    drafts: selected
+      .filter((r) => r.chinese)
+      .map((r) => ({
+        id: r.id,
+        ids: r.translation_group?.length ? r.translation_group : [r.id],
+        translation: r.chinese,
+      })),
+    context: referenceCompletedContext(rows, selected[0].id),
+  };
+}
+
+function referenceSnapshotMatches(rows, expected) {
+  return expected.every((prior) => {
+    const row = rows.find((r) => r.id === prior.id);
+    return (
+      !!row &&
+      row.chinese === prior.chinese &&
+      JSON.stringify(row.translation_group || []) ===
+        JSON.stringify(prior.translation_group || [])
+    );
+  });
+}
+
+test("completedContext matches full-history displaySegments across grouped rows, boundaries, and size limits", () => {
+  const rows = [
+    { id: "s0", english: "Zero", chinese: "零", translation_group: [] },
+    {
+      id: "s1",
+      english: "One",
+      chinese: "一和二",
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "Two", chinese: "", translation_group: [] },
+    { id: "s3", english: "Three", chinese: "", translation_group: [] },
+    {
+      id: "s4",
+      english: "Four",
+      chinese: "四五六",
+      translation_group: ["s4", "s5", "s6"],
+    },
+    { id: "s5", english: "Five", chinese: "", translation_group: [] },
+    { id: "s6", english: "Six", chinese: "", translation_group: [] },
+    { id: "s7", english: "Seven", chinese: "七", translation_group: [] },
+  ];
+  for (const beforeId of ["missing", "s0", "s1", "s2", "s3", "s5", "s7"]) {
+    assert.deepEqual(
+      completedContext(rows, beforeId),
+      referenceCompletedContext(rows, beforeId),
+      `mismatch for beforeId=${beforeId}`,
+    );
+  }
+  assert.deepEqual(completedContext(rows, "missing"), []);
+  assert.deepEqual(completedContext(rows, "s0"), []);
+  // Mid-group beforeId leaves the anchor English unjoined when a group member is outside the prefix.
+  assert.deepEqual(completedContext(rows, "s5").at(-1), {
+    english: "Four",
+    chinese: "四五六",
+  });
+
+  // 11000-character serialized limit stops before exceeding the budget.
+  const largeRows = Array.from({ length: 10 }, (_, i) => ({
+    id: "l" + i,
+    english: "E".repeat(1800) + i,
+    chinese: "中".repeat(1800) + i,
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    completedContext(largeRows, "l9"),
+    referenceCompletedContext(largeRows, "l9"),
+  );
+  assert.ok(completedContext(largeRows, "l9").length < 8);
+});
+
+test("refinementWindow matches full-history displaySegments for non-anchor dirty IDs, untranslated gaps, retry fallback, and size caps", () => {
+  // Grouped rows + untranslated gap + non-anchor dirty IDs.
+  const rows = [
+    { id: "r0", english: "E0", chinese: "C0", translation_group: ["r0", "r1"] },
+    { id: "r1", english: "E1", chinese: "", translation_group: [] },
+    { id: "r2", english: "E2", chinese: "C2", translation_group: ["r2", "r3"] },
+    { id: "r3", english: "E3", chinese: "", translation_group: [] },
+    { id: "r4", english: "E4", chinese: "", translation_group: [] },
+    { id: "r5", english: "E5", chinese: "C5", translation_group: ["r5", "r6"] },
+    { id: "r6", english: "E6", chinese: "", translation_group: [] },
+    { id: "r7", english: "E7", chinese: "C7", translation_group: [] },
+    { id: "r8", english: "E8", chinese: "C8", translation_group: [] },
+  ];
+  for (const dirtyIds of [
+    [],
+    ["missing"],
+    ["r4"],
+    ["r4", "r6"],
+    ["r1"],
+    ["r3"],
+    ["r6"],
+    ["r7"],
+    ["r8"],
+    ["r1", "r8"],
+  ]) {
+    const dirty = new Set(dirtyIds);
+    assert.deepEqual(
+      refinementWindow(rows, dirty),
+      referenceRefinementWindow(rows, dirty),
+      `mismatch for dirty=${dirtyIds.join(",")}`,
+    );
+  }
+
+  // Older large group consumes the 20-segment window -> retries from dirty unit with full context.
+  const largeGroupIds = Array.from({ length: 16 }, (_, i) => "g" + i);
+  const retryRows = [
+    { id: "ctx0", english: "Prior", chinese: "前文", translation_group: [] },
+    ...largeGroupIds.map((id, i) => ({
+      id,
+      english: "Old " + i,
+      chinese: i === 0 ? "旧大组" : "",
+      translation_group: i === 0 ? largeGroupIds : [],
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: "d" + i,
+      english: "Dirty " + i,
+      chinese: i === 0 ? "新组" : "",
+      translation_group: i === 0 ? ["d0", "d1", "d2", "d3", "d4", "d5"] : [],
+    })),
+    { id: "tail", english: "Tail", chinese: "尾部", translation_group: [] },
+  ];
+  const retryWin = refinementWindow(retryRows, new Set(["d3"]));
+  const expectedRetryWin = referenceRefinementWindow(
+    retryRows,
+    new Set(["d3"]),
+  );
+  assert.deepEqual(retryWin, expectedRetryWin);
+  assert.equal(retryWin.fragments[0].id, "d0");
+  assert.equal(retryWin.context.at(-1).chinese, "旧大组");
+
+  // English (12000) and Chinese (32000) character caps.
+  const engCapRows = Array.from({ length: 8 }, (_, i) => ({
+    id: "e" + i,
+    english: "A".repeat(4500),
+    chinese: "译" + i,
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    refinementWindow(engCapRows, new Set(["e5"])),
+    referenceRefinementWindow(engCapRows, new Set(["e5"])),
+  );
+
+  const zhCapRows = Array.from({ length: 8 }, (_, i) => ({
+    id: "z" + i,
+    english: "En " + i,
+    chinese: "中".repeat(12000),
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    refinementWindow(zhCapRows, new Set(["z5"])),
+    referenceRefinementWindow(zhCapRows, new Set(["z5"])),
+  );
+});
+
+test("snapshotMatches matches linear scan semantics across tail, head, mutated, and missing rows", () => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    id: "m" + i,
+    english: "En " + i,
+    chinese: i % 3 === 0 ? "译" + i : "",
+    translation_group: i % 3 === 0 ? ["m" + i, "m" + (i + 1)] : [],
+  }));
+  const tailExpected = rows.slice(24).map((r) => ({
+    id: r.id,
+    chinese: r.chinese,
+    translation_group: r.translation_group,
+  }));
+  const headExpected = rows.slice(0, 3).map((r) => ({
+    id: r.id,
+    chinese: r.chinese,
+    translation_group: r.translation_group,
+  }));
+  const cases = [
+    [],
+    tailExpected,
+    headExpected,
+    [
+      ...tailExpected.slice(0, -1),
+      { ...tailExpected.at(-1), chinese: "changed" },
+    ],
+    [
+      { ...headExpected[0], translation_group: ["m0"] },
+      ...headExpected.slice(1),
+    ],
+    [...tailExpected, { id: "missing", chinese: "", translation_group: [] }],
+  ];
+  for (const expected of cases) {
+    assert.equal(
+      snapshotMatches(rows, expected),
+      referenceSnapshotMatches(rows, expected),
+    );
+  }
+});
+
+test("Concurrent draft dispatch supplies in-flight English lookback in source order (S3a)", async () => {
+  for (const concurrency of [2, 3, 4, 5, 6]) {
+    const gates = new Map();
+    const seen = new Map();
+    const f = fixture({
+      concurrency: () => concurrency,
+      translate: (fragment, context, lookback) => {
+        seen.set(fragment.id, { context, lookback });
+        return new Promise((resolve) => {
+          gates.set(fragment.id, resolve);
+        });
+      },
+    });
+    try {
+      const clauses = Array.from(
+        { length: concurrency },
+        (_, i) => `Clause ${i + 1} with negation and term ${i + 1}.`,
+      );
+      clauses.forEach((text, i) => f.append(`seg-${i + 1}`, text));
+      assert.equal(
+        seen.size,
+        concurrency,
+        `all ${concurrency} fragments should dispatch immediately in parallel`,
+      );
+      for (let i = 0; i < concurrency; i++) {
+        const entry = seen.get(`seg-${i + 1}`);
+        assert.deepEqual(entry.context, []);
+        assert.deepEqual(
+          entry.lookback,
+          clauses.slice(0, i),
+          `concurrency=${concurrency} seg-${i + 1} should see all preceding in-flight clauses`,
+        );
+      }
+      for (const [id, resolve] of gates) resolve(`译文-${id}`);
+      await f.translator.finish();
+    } finally {
+      for (const resolve of gates.values()) resolve("cleanup");
+      f.translator.dispose();
+    }
+  }
+});
+
+test("Out-of-order completion preserves row order, combines completed and in-flight lookback, and refines cleanly (S3b)", async () => {
+  const gates = new Map();
+  const seen = new Map();
+  const f = fixture({
+    concurrency: () => 3,
+    translate: (fragment, context, lookback) => {
+      seen.set(fragment.id, { context, lookback });
+      return new Promise((resolve) => {
+        gates.set(fragment.id, resolve);
+      });
+    },
+    refine: async (window) => {
+      f.refines.push(window);
+      return [
+        {
+          ids: window.fragments.slice(0, 2).map((r) => r.id),
+          translation: "合并一二句",
+        },
+        {
+          ids: window.fragments.slice(2).map((r) => r.id),
+          translation: "合并三四句",
+        },
+      ];
+    },
+  });
+  try {
+    f.append("seg-1", "Do not assume the matrix is invertible");
+    f.append("seg-2", "unless its determinant is non-zero");
+    f.append("seg-3", "because singular matrices have no inverse.");
+    assert.deepEqual(seen.get("seg-1"), { context: [], lookback: [] });
+    assert.deepEqual(seen.get("seg-2"), {
+      context: [],
+      lookback: ["Do not assume the matrix is invertible"],
+    });
+    assert.deepEqual(seen.get("seg-3"), {
+      context: [],
+      lookback: [
+        "Do not assume the matrix is invertible",
+        "unless its determinant is non-zero",
+      ],
+    });
+
+    // Complete seg-2 first while seg-1 and seg-3 remain in-flight.
+    gates.get("seg-2")("除非它的行列式不为零");
+    await delay();
+    assert.deepEqual(
+      f.rows().map((r) => [r.id, r.chinese]),
+      [
+        ["seg-1", ""],
+        ["seg-2", "除非它的行列式不为零"],
+        ["seg-3", ""],
+      ],
+    );
+
+    // Dispatching seg-4 should see seg-2 in completed context and seg-1, seg-3 in lookback.
+    f.append("seg-4", "Let us check an example now.");
+    assert.deepEqual(seen.get("seg-4"), {
+      context: [
+        {
+          english: "unless its determinant is non-zero",
+          chinese: "除非它的行列式不为零",
+        },
+      ],
+      lookback: [
+        "Do not assume the matrix is invertible",
+        "because singular matrices have no inverse.",
+      ],
+    });
+
+    // Finish remaining requests out of order: seg-4, then seg-3, then seg-1.
+    gates.get("seg-4")("现在我们来看一个例子。");
+    gates.get("seg-3")("因为奇异矩阵没有逆矩阵。");
+    gates.get("seg-1")("不要假设该矩阵是可逆的");
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.rows().map((r) => r.id),
+      ["seg-1", "seg-2", "seg-3", "seg-4"],
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["seg-1", "seg-2"]);
+    assert.equal(f.rows()[0].chinese, "合并一二句");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[2].translation_group, ["seg-3", "seg-4"]);
+    assert.equal(f.rows()[2].chinese, "合并三四句");
+    assert.equal(f.rows()[3].chinese, "");
+  } finally {
+    for (const resolve of gates.values()) resolve("cleanup");
+    f.translator.dispose();
+  }
+});
+
+test("draftContext excludes merged non-anchor rows from lookback, strips private fields, and enforces combined budget", () => {
+  const rows = [
+    {
+      id: "s0",
+      english: "Zero",
+      chinese: "零",
+      translation_group: [],
+      notes: "private-note",
+      apiKey: "secret-key",
+    },
+    {
+      id: "s1",
+      english: "One",
+      chinese: "一和二",
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "Two", chinese: "", translation_group: [] },
+    {
+      id: "s3",
+      english: "Three in flight",
+      chinese: "",
+      translation_group: [],
+      notes: "private-note-3",
+      apiKey: "secret-key-3",
+    },
+    { id: "s4", english: "   ", chinese: "", translation_group: [] },
+    { id: "s5", english: "Four target", chinese: "", translation_group: [] },
+  ];
+  const ctx = draftContext(rows, "s5");
+  assert.deepEqual(ctx.completed, [
+    { english: "Zero", chinese: "零" },
+    { english: "One Two", chinese: "一和二" },
+  ]);
+  assert.deepEqual(ctx.lookback, ["Three in flight"]);
+  assert.ok(
+    ctx.completed.every((r) => Object.keys(r).join(",") === "english,chinese"),
+  );
+  assert.ok(!JSON.stringify(ctx).includes("private-note"));
+  assert.ok(!JSON.stringify(ctx).includes("secret-key"));
+
+  // Combined 8-item and 11,000-character budget across completed and lookback.
+  const mixedMany = Array.from({ length: 12 }, (_, i) => ({
+    id: `m${i}`,
+    english: `English ${i}`,
+    chinese: i % 2 === 0 ? `译文${i}` : "",
+    translation_group: [],
+  }));
+  const boundedCount = draftContext(mixedMany, "m11");
+  assert.equal(boundedCount.completed.length + boundedCount.lookback.length, 8);
+
+  const largeMixed = Array.from({ length: 10 }, (_, i) => ({
+    id: `b${i}`,
+    english: "E".repeat(2500) + i,
+    chinese: i % 2 === 0 ? "中".repeat(2500) + i : "",
+    translation_group: [],
+  }));
+  const boundedChars = draftContext(largeMixed, "b9");
+  const combinedSerialized =
+    JSON.stringify(boundedChars.completed).length +
+    JSON.stringify(boundedChars.lookback).length;
+  assert.ok(combinedSerialized <= 11000);
+  assert.ok(boundedChars.completed.length + boundedChars.lookback.length < 8);
 });
