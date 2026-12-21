@@ -1,6 +1,11 @@
 "use client";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
-import { api, ApiError, readFullClassroom } from "@/lib/classroom-client";
+import {
+  api,
+  ApiError,
+  downloadClassroom,
+  readFullClassroom,
+} from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import {
   analysesChanged,
@@ -37,8 +42,8 @@ import {
 import {
   LIVE_MODEL,
   TRANSLATION_MODEL,
-  formatTime,
   type Classroom,
+  type ClassroomData,
   type Segment,
   type Analysis,
 } from "@/lib/classroom-types";
@@ -236,6 +241,19 @@ export function useClassroom() {
     segmentsRef.current = fn(segmentsRef.current);
     setSegments(segmentsRef.current);
   }, []);
+  const applyClassroomData = useCallback(
+    (data: ClassroomData) => {
+      currentRef.current = data.classroom;
+      setCurrent(data.classroom);
+      updateSegments(() =>
+        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
+      );
+      loadNotesForClassroom(data.classroom);
+      applyAnalyses(data.analyses);
+      setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
+    },
+    [applyAnalyses, loadNotesForClassroom, setElapsedBoundary, updateSegments],
+  );
   const enqueue = useCallback((classroomId: string, segment: Segment) => {
     const { id, english, chinese, offset_ms, translation_group } = segment;
     queue.current.set(id, {
@@ -477,14 +495,7 @@ export function useClassroom() {
         if (id) {
           const data = await readFullClassroom(id, abort.signal);
           if (abort.signal.aborted) return;
-          currentRef.current = data.classroom;
-          setCurrent(data.classroom);
-          updateSegments(() =>
-            data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-          );
-          loadNotesForClassroom(data.classroom);
-          applyAnalyses(data.analyses);
-          setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
+          applyClassroomData(data);
         }
       })
       .catch((e) => {
@@ -515,15 +526,7 @@ export function useClassroom() {
       void recorder.current?.cleanup();
       semantic.current?.dispose();
     };
-  }, [
-    applyAnalyses,
-    flush,
-    hasPendingNotes,
-    loadNotesForClassroom,
-    report,
-    setElapsedBoundary,
-    updateSegments,
-  ]);
+  }, [applyClassroomData, flush, hasPendingNotes, report]);
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
@@ -591,16 +594,9 @@ export function useClassroom() {
         }
         if (abort.signal.aborted || version !== loading.current) return false;
       }
-      currentRef.current = data.classroom;
       resetSemantic();
-      setCurrent(data.classroom);
-      updateSegments(() =>
-        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-      );
-      loadNotesForClassroom(data.classroom);
-      applyAnalyses(data.analyses);
+      applyClassroomData(data);
       setDemo(false);
-      setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
       return true;
     } catch (e) {
       if (!abort.signal.aborted && version === loading.current) report(e);
@@ -905,34 +901,14 @@ export function useClassroom() {
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
   function exportClassroom() {
-    const title = demo ? "示例课堂" : current?.title || "课堂";
-    const text =
-      "# " +
-      title +
-      "\n\n" +
-      visibleSegments
-        .map(
-          (s) =>
-            "[" +
-            formatTime(s.offset_ms) +
-            "] " +
-            s.english +
-            "\n\n" +
-            s.chinese,
-        )
-        .join("\n\n") +
-      "\n\n## 我的笔记\n\n" +
-      notes +
-      "\n\n" +
-      analyses.map((a) => "## " + a.title + "\n\n" + a.content).join("\n\n");
-    const url = URL.createObjectURL(
-      new Blob([text], { type: "text/markdown;charset=utf-8" }),
-    );
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = title.replace(/[<>:"/\\|?*]/g, "-") + ".md";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadClassroom({
+      classroom: {
+        title: demo ? "示例课堂" : current?.title || "课堂",
+        notes,
+      },
+      segments,
+      analyses,
+    });
   }
   return {
     settings,
