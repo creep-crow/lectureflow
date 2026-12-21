@@ -979,6 +979,564 @@ test("GeminiFailoverController ignores late malformed and error frames from drai
   }
 });
 
+test("Unified 480-frame ring buffer does not fall back at >80 frames during standby handoff, and triggers fallback only when ringBufferCapacity is exceeded without dropping PCM", async () => {
+  // 1. Default 480-frame capacity: 100 offline speech frames (>80) must NOT trigger fallback;
+  //    standby socket takes over and flushes all 100 frames to Live.
+  const fake = setupFakeBrowser();
+  let tokenCalls = 0;
+  let releaseStandbyToken;
+  let transcribeCalls = 0;
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 2) {
+          await new Promise((r) => {
+            releaseStandbyToken = r;
+          });
+        }
+        return {
+          token: `ring-tok-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => {
+        transcribeCalls++;
+        return "should not fall back";
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    { preferredMode: "live", maxProbes: 0 },
+  );
+
+  try {
+    await controller.start();
+    const primary = fake.sockets[0];
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    // Buffer 100 speech frames (> old 80-frame threshold, < 480-frame ring buffer).
+    fake.sendSpeechFrames(100, 0x33);
+    assert.equal(
+      controller.isFallbackActive,
+      false,
+      "100 buffered frames (< 480) must not prematurely trigger fallback",
+    );
+    assert.equal(transcribeCalls, 0);
+
+    // Standby completes setup and flushes all 100 buffered frames.
+    releaseStandbyToken();
+    await tick();
+    await tick();
+    const standby = fake.sockets[1];
+    assert.ok(standby, "standby socket must be established");
+    const flushedAudio = standby.sent.filter((m) => m.realtimeInput?.audio);
+    assert.equal(
+      flushedAudio.length,
+      100,
+      "all 100 buffered frames must flush to standby without fallback",
+    );
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(transcribeCalls, 0);
+    await controller.stop();
+  } finally {
+    releaseStandbyToken?.();
+    await controller.cleanup();
+    fake.restore();
+  }
+
+  // 2. Exceeding ringBufferCapacity while offline triggers fallback and hands off all unsent PCM frames.
+  const fakeOverflow = setupFakeBrowser();
+  let overflowTokenCalls = 0;
+  let standbySignal;
+  const wavPayloads = [];
+  const overflowController = new GeminiFailoverController(
+    {
+      token: async (signal) => {
+        overflowTokenCalls++;
+        if (overflowTokenCalls >= 2) {
+          standbySignal = signal;
+          await new Promise(() => {});
+        }
+        return {
+          token: "overflow-tok-1",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async (audio) => {
+        wavPayloads.push(Buffer.from(audio, "base64"));
+        return "Overflow handoff speech";
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { ringBufferCapacity: 10 },
+      chunkOptions: { overlapMs: 0 },
+    },
+  );
+
+  try {
+    await overflowController.start();
+    const primary = fakeOverflow.sockets[0];
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    // Push exactly capacity (10 frames) -> stays buffered, no fallback yet.
+    fakeOverflow.sendSpeechFrames(10, 0x55);
+    assert.equal(overflowController.isFallbackActive, false);
+
+    // 11th frame exceeds capacity -> aborts standby and hands off all 11 unsent frames to Chunked.
+    fakeOverflow.sendSpeechFrames(1, 0x66);
+    assert.equal(overflowController.isFallbackActive, true);
+    assert.equal(
+      standbySignal?.aborted,
+      true,
+      "in-flight standby must be aborted when buffer capacity triggers fallback",
+    );
+
+    await overflowController.stop();
+    const totalPcmBytes = wavPayloads.reduce(
+      (sum, wav) => sum + Math.max(0, wav.length - 44),
+      0,
+    );
+    assert.equal(
+      totalPcmBytes,
+      11 * 3200,
+      "all 11 unsent PCM frames must be handed off to Chunked without loss",
+    );
+  } finally {
+    await overflowController.cleanup();
+    fakeOverflow.restore();
+  }
+});
+
+test("Fallback after standby handoff or partial flush hands off only unsent PCM frames without duplicating audio sent to standby", async () => {
+  // Case A: Standby flushes 5 buffered frames successfully, then drops and falls back with 3 new frames.
+  const fakeA = setupFakeBrowser();
+  let tokenCallsA = 0;
+  let releaseStandbyA;
+  const wavPayloadsA = [];
+  const controllerA = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCallsA++;
+        if (tokenCallsA === 1) {
+          return {
+            token: "tok-a-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        if (tokenCallsA === 2) {
+          await new Promise((r) => {
+            releaseStandbyA = r;
+          });
+          return {
+            token: "tok-a-2",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async (audio) => {
+        wavPayloadsA.push(Buffer.from(audio, "base64"));
+        return "Unsent tail only";
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: {
+        reconnectBaseDelayMs: 0,
+        reconnectMaxDelayMs: 0,
+        sleep: async () => tick(),
+      },
+      chunkOptions: { overlapMs: 0 },
+    },
+  );
+
+  try {
+    await controllerA.start();
+    const primary = fakeA.sockets[0];
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    // 5 frames with marker 0x11 buffered while standby is establishing.
+    fakeA.sendSpeechFrames(5, 0x11);
+    releaseStandbyA();
+    await tick();
+    await tick();
+
+    const standby = fakeA.sockets[1];
+    assert.equal(
+      standby.sent.filter((m) => m.realtimeInput?.audio).length,
+      5,
+      "standby must flush the 5 buffered 0x11 frames",
+    );
+
+    // Standby disconnects; 3 NEW frames with marker 0x22 arrive while offline; reconnect fails -> fallback.
+    standby.close();
+    await tick();
+    fakeA.sendSpeechFrames(3, 0x22);
+
+    const deadline = Date.now() + 2000;
+    while (!controllerA.isFallbackActive && Date.now() < deadline) {
+      await tick();
+    }
+    assert.equal(controllerA.isFallbackActive, true);
+
+    await controllerA.stop();
+    assert.equal(wavPayloadsA.length, 1);
+    const pcmA = wavPayloadsA[0].subarray(44);
+    assert.equal(
+      pcmA.length,
+      3 * 3200,
+      "Chunked queue must receive only the 3 unsent frames, not the 5 already sent to standby",
+    );
+    assert.ok(
+      pcmA.every((b) => b === 0x22),
+      "handed-off PCM must contain exclusively the 0x22 unsent frames",
+    );
+  } finally {
+    releaseStandbyA?.();
+    await controllerA.cleanup();
+    fakeA.restore();
+  }
+
+  // Case B: Standby fails partway through flushing 6 buffered frames (2 sent, 4 failed) ->
+  //         fallback hands off ONLY the 4 unsent frames.
+  const fakeB = setupFakeBrowser();
+  let tokenCallsB = 0;
+  let releaseStandbyB;
+  const wavPayloadsB = [];
+  const controllerB = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCallsB++;
+        if (tokenCallsB === 1) {
+          return {
+            token: "tok-b-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        if (tokenCallsB === 2) {
+          await new Promise((r) => {
+            releaseStandbyB = r;
+          });
+          return {
+            token: "tok-b-2",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async (audio) => {
+        wavPayloadsB.push(Buffer.from(audio, "base64"));
+        return "Unsent remainder";
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: {
+        reconnectBaseDelayMs: 0,
+        reconnectMaxDelayMs: 0,
+        sleep: async () => tick(),
+      },
+      chunkOptions: { overlapMs: 0 },
+    },
+  );
+
+  try {
+    await controllerB.start();
+    const primary = fakeB.sockets[0];
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    // Buffer 6 frames with distinct byte markers 0x31..0x36.
+    for (let i = 0; i < 6; i++) {
+      fakeB.sendSpeechFrames(1, 0x31 + i);
+    }
+
+    // Intercept standby WebSocket send so setup + first 2 audio packets succeed, then 3rd throws.
+    const OriginalWS = globalThis.WebSocket;
+    let audioSends = 0;
+    globalThis.WebSocket = class PartialFailWebSocket extends OriginalWS {
+      send(data) {
+        const parsed = JSON.parse(data);
+        if (parsed.realtimeInput?.audio) {
+          audioSends++;
+          if (audioSends > 2) {
+            throw new Error("socket write failed mid-flush");
+          }
+        }
+        return super.send(data);
+      }
+    };
+
+    releaseStandbyB();
+    await tick();
+    await tick();
+    globalThis.WebSocket = OriginalWS;
+
+    const standby = fakeB.sockets[1];
+    assert.equal(
+      standby.sent.filter((m) => m.realtimeInput?.audio).length,
+      2,
+      "only first 2 frames should have been sent to standby",
+    );
+
+    // Standby closes -> reconnect fails -> fallback must hand off ONLY the 4 unsent frames (0x33..0x36).
+    standby.close();
+    const deadline = Date.now() + 2000;
+    while (!controllerB.isFallbackActive && Date.now() < deadline) {
+      await tick();
+    }
+    assert.equal(controllerB.isFallbackActive, true);
+
+    await controllerB.stop();
+    assert.equal(wavPayloadsB.length, 1);
+    const pcmB = wavPayloadsB[0].subarray(44);
+    assert.equal(
+      pcmB.length,
+      4 * 3200,
+      "only the 4 unsent frames should be handed off to Chunked",
+    );
+    const markers = [0, 1, 2, 3].map((idx) => pcmB[idx * 3200]);
+    assert.deepEqual(
+      markers,
+      [0x33, 0x34, 0x35, 0x36],
+      "handed-off frames must exclude 0x31 and 0x32 already sent to standby",
+    );
+  } finally {
+    releaseStandbyB?.();
+    await controllerB.cleanup();
+    fakeB.restore();
+  }
+});
+
+test("GeminiFailoverController.stop() when primary is offline and standby is establishing handles both timely flush and timeout while clearing interim and resetting fallback state", async () => {
+  // Subcase A: Standby finishes in time during stop() -> flushes buffered audio, delivers final, clears interim.
+  const fakeFlush = setupFakeBrowser();
+  let tokenCountA = 0;
+  let releaseStandbyA;
+  let transcribeCallsA = 0;
+  const finalsA = [];
+  const interimsA = [];
+  const statesA = [];
+  const errorsA = [];
+  const modeEventsA = [];
+
+  const controllerA = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCountA++;
+        if (tokenCountA === 2) {
+          await new Promise((r) => {
+            releaseStandbyA = r;
+          });
+        }
+        return {
+          token: `stop-standby-a-${tokenCountA}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => {
+        transcribeCallsA++;
+        return "should not fall back during stop";
+      },
+      onFinal: (text) => finalsA.push(text),
+      onInterim: (text) => interimsA.push(text),
+      onState: (s) => statesA.push(s),
+      onLevel() {},
+      onError: (e) => {
+        if (e) errorsA.push(e);
+      },
+      onModeChange: (m) => modeEventsA.push(m),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 120, reconnectFlushTimeoutMs: 500 },
+    },
+  );
+
+  try {
+    await controllerA.start();
+    const primary = fakeFlush.sockets[0];
+    primary.message({
+      serverContent: { interimInputTranscription: { text: "partial before drop" } },
+    });
+    await tick();
+
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    fakeFlush.sendSpeechFrames(4, 0x41);
+    const stopPromise = controllerA.stop();
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(fakeFlush.track.stopped, true);
+
+    releaseStandbyA();
+    await tick();
+    await tick();
+    const standby = fakeFlush.sockets[1];
+    assert.ok(standby, "standby socket must complete during stop()");
+    standby.message({
+      serverContent: {
+        inputTranscription: { text: "Flushed standby final", finished: true },
+        turnComplete: true,
+      },
+    });
+
+    await stopPromise;
+    assert.equal(
+      standby.sent.filter((m) => m.realtimeInput?.audio).length,
+      4,
+      "all 4 buffered frames must flush to standby before stop",
+    );
+    assert.ok(
+      finalsA.includes("Flushed standby final"),
+      "final emitted from standby during stop() must be delivered through controller",
+    );
+    assert.equal(interimsA.at(-1), "", "interim must be cleared on stop");
+    assert.equal(controllerA.isFallbackActive, false);
+    assert.equal(modeEventsA.at(-1).fallbackActive, false);
+    assert.equal(
+      statesA.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted once",
+    );
+    assert.equal(transcribeCallsA, 0, "stop() must not trigger chunked fallback");
+    assert.deepEqual(errorsA, []);
+  } finally {
+    releaseStandbyA?.();
+    await controllerA.cleanup();
+    fakeFlush.restore();
+  }
+
+  // Subcase B: Standby times out during stop() -> aborts standby, surfaces error, clears interim, resets fallback state.
+  const fakeTimeout = setupFakeBrowser();
+  let tokenCountB = 0;
+  let standbySignalB;
+  let transcribeCallsB = 0;
+  const interimsB = [];
+  const statesB = [];
+  const errorsB = [];
+  const modeEventsB = [];
+
+  const controllerB = new GeminiFailoverController(
+    {
+      token: async (signal) => {
+        tokenCountB++;
+        if (tokenCountB >= 2) {
+          standbySignalB = signal;
+          await new Promise(() => {});
+        }
+        return {
+          token: "stop-standby-b-1",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => {
+        transcribeCallsB++;
+        return "should not fall back during stop";
+      },
+      onFinal() {},
+      onInterim: (text) => interimsB.push(text),
+      onState: (s) => statesB.push(s),
+      onLevel() {},
+      onError: (e) => {
+        if (e) errorsB.push(e);
+      },
+      onModeChange: (m) => modeEventsB.push(m),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 50, reconnectFlushTimeoutMs: 80 },
+    },
+  );
+
+  try {
+    await controllerB.start();
+    const primary = fakeTimeout.sockets[0];
+    primary.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    primary.close();
+    await tick();
+
+    fakeTimeout.sendSpeechFrames(4, 0x42);
+    await controllerB.stop();
+
+    assert.equal(
+      standbySignalB?.aborted,
+      true,
+      "standby token fetch must be aborted on stop timeout",
+    );
+    assert.equal(fakeTimeout.track.stopped, true);
+    assert.equal(
+      errorsB.length,
+      1,
+      "controller must surface error when buffered speech cannot flush on stop timeout",
+    );
+    assert.match(errorsB[0], /语音/);
+    assert.equal(interimsB.at(-1), "", "interim must be cleared on stop timeout");
+    assert.equal(controllerB.isFallbackActive, false);
+    assert.equal(modeEventsB.at(-1).fallbackActive, false);
+    assert.equal(
+      statesB.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted once",
+    );
+    assert.equal(transcribeCallsB, 0, "stop timeout must not trigger chunked fallback");
+  } finally {
+    await controllerB.cleanup();
+    fakeTimeout.restore();
+  }
+});
+
 test("computeBackoffDelay grows exponentially with non-zero jitter", () => {
   const d0 = computeBackoffDelay(0, {
     baseDelayMs: 200,

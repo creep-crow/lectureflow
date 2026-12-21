@@ -1218,6 +1218,7 @@ export function useClassroom() {
     if (stopPromiseRef.current) return stopPromiseRef.current;
     const active = recorder.current;
     if (!active) {
+      setInterim("");
       setFallbackActive(false);
       clearCaptureHealth();
       setStatus("idle");

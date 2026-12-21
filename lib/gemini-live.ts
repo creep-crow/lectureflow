@@ -142,8 +142,13 @@ function isPermanentClientError(error: unknown): boolean {
   );
 }
 
-export class AudioRingBuffer {
-  private buffer: (string | undefined)[];
+type BufferedAudioFrame = {
+  packet: string;
+  pcm?: BufferedPcmFrame;
+};
+
+export class AudioRingBuffer<T = string> {
+  private buffer: (T | undefined)[];
   private head = 0;
   private tail = 0;
   private count = 0;
@@ -152,7 +157,7 @@ export class AudioRingBuffer {
   constructor(
     public readonly capacity: number = DEFAULT_OPTIONS.ringBufferCapacity,
   ) {
-    this.buffer = new Array<string | undefined>(Math.max(1, capacity));
+    this.buffer = new Array<T | undefined>(Math.max(1, capacity));
   }
 
   get length(): number {
@@ -163,7 +168,7 @@ export class AudioRingBuffer {
     return this.droppedFrames;
   }
 
-  push(packet: string): void {
+  push(packet: T): void {
     this.buffer[this.tail] = packet;
     this.tail = (this.tail + 1) % this.buffer.length;
     if (this.count === this.buffer.length) {
@@ -174,12 +179,12 @@ export class AudioRingBuffer {
     }
   }
 
-  drain(): string[] {
+  drain(): T[] {
     if (this.count === 0) return [];
-    const out = new Array<string>(this.count);
+    const out = new Array<T>(this.count);
     for (let i = 0; i < this.count; i++) {
       const idx = (this.head + i) % this.buffer.length;
-      out[i] = this.buffer[idx] as string;
+      out[i] = this.buffer[idx] as T;
       this.buffer[idx] = undefined;
     }
     this.head = 0;
@@ -220,9 +225,8 @@ export class GeminiLive {
   private reconnectPromise?: Promise<void>;
   private handoffInProgress = false;
   private handoffPromise?: Promise<void>;
-  private ringBuffer: AudioRingBuffer;
-  private pendingPcm: BufferedPcmFrame[] = [];
-  private handoffOverlap: string[] = [];
+  private ringBuffer: AudioRingBuffer<BufferedAudioFrame>;
+  private handoffOverlap: BufferedAudioFrame[] = [];
   private resumeHandle?: string;
   private pendingInterim = "";
   private pendingSpeechAt: number | null = null;
@@ -291,7 +295,9 @@ export class GeminiLive {
       handoffDrainMs: options.handoffDrainMs ?? DEFAULT_OPTIONS.handoffDrainMs,
       dedupeWindowMs: options.dedupeWindowMs ?? DEFAULT_OPTIONS.dedupeWindowMs,
     };
-    this.ringBuffer = new AudioRingBuffer(this.options.ringBufferCapacity);
+    this.ringBuffer = new AudioRingBuffer<BufferedAudioFrame>(
+      this.options.ringBufferCapacity,
+    );
     this.mic = new MicCapture(callbacks.onLevel, options.mic);
     this.silenceThreshold = options.silenceThreshold ?? SPEECH_LEVEL_THRESHOLD;
     const hangoverMs = options.hangoverMs ?? 800;
@@ -370,7 +376,7 @@ export class GeminiLive {
           this.activeSpeechSince = this.now();
         }
         if (this.handoffInProgress && this.options.handoffOverlapFrames > 0) {
-          this.handoffOverlap.push(packet);
+          this.handoffOverlap.push({ packet });
           if (this.handoffOverlap.length > this.options.handoffOverlapFrames) {
             this.handoffOverlap.shift();
           }
@@ -379,27 +385,41 @@ export class GeminiLive {
         if (isSpeech && this.pendingSpeechAt === null) {
           this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
         }
-        this.ringBuffer.push(packet);
-        this.pushPendingPcm(bytes, rawLevel);
+        this.bufferUnsentFrame(packet, bytes, rawLevel);
       }
     } else {
       if (isSpeech && this.pendingSpeechAt === null) {
         this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
       }
-      this.ringBuffer.push(packet);
-      this.pushPendingPcm(bytes, rawLevel);
+      this.bufferUnsentFrame(packet, bytes, rawLevel);
     }
   }
 
-  private pushPendingPcm(bytes: Uint8Array, rawLevel: number) {
-    this.pendingPcm.push({
+  private bufferUnsentFrame(
+    packet: string,
+    bytes: Uint8Array,
+    rawLevel: number,
+  ): void {
+    const pcm: BufferedPcmFrame = {
       bytes: new Uint8Array(bytes),
       rawLevel,
       at: this.now(),
-    });
-    if (this.pendingPcm.length > this.options.ringBufferCapacity) {
-      this.pendingPcm.shift();
+    };
+    if (
+      this.callbacks.onFallback &&
+      this.ringBuffer.length >= this.options.ringBufferCapacity
+    ) {
+      if (
+        this.tryFallback(
+          "实时连接重连期间音频缓存已满，已自动切换至分段转写。",
+          undefined,
+          pcm,
+        ).triggered
+      ) {
+        return;
+      }
     }
+    this.ringBuffer.push({ packet, pcm });
   }
 
   private micCallbacks() {
@@ -482,6 +502,7 @@ export class GeminiLive {
   private tryFallback(
     reason: string,
     error?: unknown,
+    extraPcm?: BufferedPcmFrame,
   ): { triggered: boolean; done?: Promise<void> } {
     if (
       !this.callbacks.onFallback ||
@@ -530,6 +551,10 @@ export class GeminiLive {
       this.socket.close();
       this.socket = undefined;
     }
+    const bufferedPcm = this.ringBuffer
+      .drain()
+      .flatMap((entry) => (entry.pcm ? [entry.pcm] : []));
+    if (extraPcm) bufferedPcm.push(extraPcm);
     this.ringBuffer.clear();
     this.socketState.clear();
     this.deferredFinals = [];
@@ -538,8 +563,6 @@ export class GeminiLive {
     this.pendingInterim = "";
     this.lastFinalText = "";
     this.dedupeUntil = 0;
-    const bufferedPcm = this.pendingPcm;
-    this.pendingPcm = [];
     this.resetSilenceGate();
     const result = this.callbacks.onFallback({
       mic: this.mic.isRunning() ? this.mic : undefined,
@@ -618,7 +641,7 @@ export class GeminiLive {
     this.dedupeUntil = 0;
     this.handoffInProgress = false;
     this.handoffOverlap = [];
-    this.pendingPcm = [];
+    this.ringBuffer.clear();
     this.resetSilenceGate();
     this.sessionReconnects = 0;
     this.reconnectTimestamps = [];
@@ -641,9 +664,9 @@ export class GeminiLive {
     }
   }
 
-  private flushPackets(ws: WebSocket, packets: string[]): void {
+  private flushPackets(ws: WebSocket, packets: BufferedAudioFrame[]): void {
     for (let i = 0; i < packets.length; i++) {
-      if (!this.sendPacket(ws, packets[i])) {
+      if (!this.sendPacket(ws, packets[i].packet)) {
         for (let j = i; j < packets.length; j++) {
           this.ringBuffer.push(packets[j]);
         }
@@ -1191,7 +1214,6 @@ export class GeminiLive {
               this.startWatchdog();
               if (emitLive && !this.stopping) this.callbacks.onState("live");
               const buffered = this.ringBuffer.drain();
-              this.pendingPcm = [];
               if (this.reconnecting || buffered.length > 0) {
                 this.armDedupBoundary();
               }
@@ -1398,7 +1420,6 @@ export class GeminiLive {
               if (!this.stopping) this.callbacks.onState("live");
 
               const buffered = this.ringBuffer.drain();
-              this.pendingPcm = [];
               const overlap = this.handoffOverlap;
               this.handoffOverlap = [];
               if (buffered.length > 0) {
@@ -1828,7 +1849,6 @@ export class GeminiLive {
       await this.mic.release();
     }
     this.ringBuffer.clear();
-    this.pendingPcm = [];
     this.socketState.clear();
     this.deferredFinals = [];
     this.pendingSpeechAt = null;

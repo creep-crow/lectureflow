@@ -1,5 +1,9 @@
 import { GeminiChunks, type GeminiChunksOptions } from "./gemini-chunks";
-import { GeminiLive, type LiveFallbackHandoff } from "./gemini-live";
+import {
+  GeminiLive,
+  type GeminiLiveOptions,
+  type LiveFallbackHandoff,
+} from "./gemini-live";
 import { isAuthFailure, type CaptureHealthEvent } from "./mic-capture";
 
 export type FailoverModeState = {
@@ -26,6 +30,7 @@ export type GeminiFailoverOptions = {
   preferredMode: "live" | "chunks";
   probeIntervalsMs?: number[];
   maxProbes?: number;
+  liveOptions?: GeminiLiveOptions;
   chunkOptions?: GeminiChunksOptions;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 };
@@ -51,6 +56,8 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 export class GeminiFailoverController {
   private activeLive: GeminiLive | null = null;
   private activeChunks: GeminiChunks | null = null;
+  private stoppingLive: GeminiLive | null = null;
+  private stoppingChunks: GeminiChunks | null = null;
   private probingLive: GeminiLive | null = null;
   private drainingChunks: {
     instance: GeminiChunks;
@@ -68,6 +75,7 @@ export class GeminiFailoverController {
   private readonly preferredMode: "live" | "chunks";
   private readonly probeIntervalsMs: number[];
   private readonly maxProbes: number;
+  private readonly liveOptions?: GeminiLiveOptions;
   private readonly chunkOptions?: GeminiChunksOptions;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
 
@@ -81,6 +89,7 @@ export class GeminiFailoverController {
         ? options.probeIntervalsMs
         : DEFAULT_PROBE_INTERVALS_MS;
     this.maxProbes = Math.max(0, options.maxProbes ?? DEFAULT_MAX_PROBES);
+    this.liveOptions = options.liveOptions;
     this.chunkOptions = options.chunkOptions;
     this.sleepFn = options.sleep ?? defaultSleep;
   }
@@ -116,41 +125,59 @@ export class GeminiFailoverController {
   }
 
   private createLiveInstance(): GeminiLive {
-    const live = new GeminiLive({
-      token: this.callbacks.token,
-      onFinal: (text, at) => {
-        if (this.disposed || this.activeLive !== live) return;
-        if (this.drainingChunks) {
-          this.deferredLiveFinals.push({ text, at });
-          return;
-        }
-        this.callbacks.onFinal(text, at);
+    const live = new GeminiLive(
+      {
+        token: this.callbacks.token,
+        onFinal: (text, at) => {
+          if (
+            this.disposed ||
+            (this.activeLive !== live && this.stoppingLive !== live)
+          ) {
+            return;
+          }
+          if (this.drainingChunks) {
+            this.deferredLiveFinals.push({ text, at });
+            return;
+          }
+          this.callbacks.onFinal(text, at);
+        },
+        onInterim: (text) => {
+          if (
+            this.disposed ||
+            (this.activeLive !== live && this.stoppingLive !== live)
+          ) {
+            return;
+          }
+          this.callbacks.onInterim(text);
+        },
+        onState: (state) => {
+          if (this.disposed || this.stopping || this.activeLive !== live) return;
+          this.callbacks.onState(state);
+        },
+        onLevel: (level) => {
+          if (this.disposed || this.stopping || this.activeLive !== live) return;
+          this.callbacks.onLevel(level);
+        },
+        onError: (msg) => {
+          if (
+            this.disposed ||
+            (this.activeLive !== live && this.stoppingLive !== live)
+          ) {
+            return;
+          }
+          this.callbacks.onError(msg);
+        },
+        onCaptureHealth: (event) => {
+          if (this.disposed || this.stopping || this.activeLive !== live) return;
+          this.callbacks.onCaptureHealth?.(event);
+        },
+        onFallback: (handoff) => {
+          if (this.disposed || this.stopping || this.activeLive !== live) return;
+          return this.enterFallback(handoff);
+        },
       },
-      onInterim: (text) => {
-        if (this.disposed || this.activeLive !== live) return;
-        this.callbacks.onInterim(text);
-      },
-      onState: (state) => {
-        if (this.disposed || this.activeLive !== live) return;
-        this.callbacks.onState(state);
-      },
-      onLevel: (level) => {
-        if (this.disposed || this.activeLive !== live) return;
-        this.callbacks.onLevel(level);
-      },
-      onError: (msg) => {
-        if (this.disposed || this.activeLive !== live) return;
-        this.callbacks.onError(msg);
-      },
-      onCaptureHealth: (event) => {
-        if (this.disposed || this.activeLive !== live) return;
-        this.callbacks.onCaptureHealth?.(event);
-      },
-      onFallback: (handoff) => {
-        if (this.activeLive !== live) return;
-        return this.enterFallback(handoff);
-      },
-    });
+      this.liveOptions,
+    );
     return live;
   }
 
@@ -163,20 +190,33 @@ export class GeminiFailoverController {
           this.callbacks.onFinal(text, at);
         },
         onInterim: (text) => {
-          if (this.disposed || this.activeChunks !== chunks) return;
+          if (
+            this.disposed ||
+            (this.activeChunks !== chunks && this.stoppingChunks !== chunks)
+          ) {
+            return;
+          }
           this.callbacks.onInterim(text);
         },
         onState: (state) => {
-          if (this.disposed || this.activeChunks !== chunks) return;
+          if (this.disposed || this.stopping || this.activeChunks !== chunks) {
+            return;
+          }
           this.callbacks.onState(state);
         },
         onLevel: (level) => {
-          if (this.disposed || this.activeChunks !== chunks) return;
+          if (this.disposed || this.stopping || this.activeChunks !== chunks) {
+            return;
+          }
           this.callbacks.onLevel(level);
         },
         onError: (msg) => {
           if (this.disposed) return;
-          if (this.activeChunks === chunks || this.drainingChunks?.instance === chunks) {
+          if (
+            this.activeChunks === chunks ||
+            this.stoppingChunks === chunks ||
+            this.drainingChunks?.instance === chunks
+          ) {
             this.callbacks.onError(msg);
           }
         },
@@ -357,6 +397,8 @@ export class GeminiFailoverController {
     const draining = this.drainingChunks;
     this.activeLive = null;
     this.activeChunks = null;
+    this.stoppingLive = live;
+    this.stoppingChunks = chunks;
     this.fallbackActive = false;
 
     try {
@@ -373,9 +415,12 @@ export class GeminiFailoverController {
         }
       }
     } finally {
+      this.stoppingLive = null;
+      this.stoppingChunks = null;
       this.drainingChunks = null;
       this.deferredLiveFinals = [];
       if (!this.disposed) {
+        this.callbacks.onInterim("");
         this.callbacks.onModeChange?.({
           activeMode: this.preferredMode,
           fallbackActive: false,
@@ -403,6 +448,8 @@ export class GeminiFailoverController {
     const draining = this.drainingChunks;
     this.activeLive = null;
     this.activeChunks = null;
+    this.stoppingLive = null;
+    this.stoppingChunks = null;
     this.drainingChunks = null;
     this.deferredLiveFinals = [];
     this.fallbackActive = false;
