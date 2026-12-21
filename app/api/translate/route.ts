@@ -5,6 +5,7 @@ import {
   translationFields,
   modelId,
   completionOptions,
+  translationStageOptions,
 } from "@/lib/translation-config";
 import {
   translationConnection,
@@ -27,6 +28,11 @@ export const POST = (req: Request) =>
       .strict()
       .parse(await body(req));
     const connection = translationConnection(req, input);
+    const draftThinking = translationStageOptions(
+      "draft",
+      input.thinking,
+      input.thinkingControl,
+    );
     const run = async (
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
@@ -55,8 +61,8 @@ export const POST = (req: Request) =>
             connection.baseUrl,
             false,
             input.stream,
-            input.thinking,
-            input.thinkingControl,
+            draftThinking.thinking,
+            draftThinking.thinkingControl,
           ),
         },
         progress,

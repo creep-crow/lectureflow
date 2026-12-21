@@ -199,6 +199,91 @@ test("Stream and thinking switches use provider-specific parameters with a compa
   assert.equal(enabled.stream, true);
   assert.equal(enabled.thinking, undefined);
 });
+test("Draft stage disables DeepSeek thinking and never enables OpenAI reasoning_effort while refine honors settings", async () => {
+  const oaiUrl = "https://gateway.example.com/v1/chat/completions";
+  for (const [thinking, thinkingControl] of [
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ]) {
+    const draft = config.translationStageOptions(
+      "draft",
+      thinking,
+      thinkingControl,
+    );
+    assert.equal(draft.thinking, false);
+    const dsDraft = config.completionOptions(
+      "deepseek",
+      "https://api.deepseek.com",
+      false,
+      false,
+      draft.thinking,
+      draft.thinkingControl,
+    );
+    assert.deepEqual(dsDraft.thinking, { type: "disabled" });
+    assert.equal(dsDraft.temperature, 0.1);
+
+    const oaiDraft = config.completionOptions(
+      "openai",
+      oaiUrl,
+      false,
+      false,
+      draft.thinking,
+      draft.thinkingControl,
+    );
+    assert.notEqual(oaiDraft.reasoning_effort, "medium");
+    assert.equal(
+      oaiDraft.reasoning_effort,
+      thinkingControl ? "none" : undefined,
+    );
+  }
+
+  const refineEnabled = config.translationStageOptions("refine", true, true);
+  assert.deepEqual(
+    config.completionOptions(
+      "deepseek",
+      "https://api.deepseek.com",
+      true,
+      true,
+      refineEnabled.thinking,
+      refineEnabled.thinkingControl,
+    ).thinking,
+    { type: "enabled" },
+  );
+  assert.equal(
+    config.completionOptions(
+      "openai",
+      oaiUrl,
+      true,
+      true,
+      refineEnabled.thinking,
+      refineEnabled.thinkingControl,
+    ).reasoning_effort,
+    "medium",
+  );
+
+  // Verify source wiring splits draft (/api/translate) and refine (/api/translate/segments).
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(hookSource, /translationStageOptions\(\s*stage,/);
+  assert.match(hookSource, /"\/api\/translate",[\s\S]*?"draft"/);
+  assert.match(hookSource, /"\/api\/translate\/segments",[\s\S]*?"refine"/);
+
+  const draftRouteSource = await readFile(
+    new URL("../app/api/translate/route.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(draftRouteSource, /translationStageOptions\(\s*"draft"/);
+
+  const segmentsRouteSource = await readFile(
+    new URL("../app/api/translate/segments/route.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(segmentsRouteSource, /input\.thinking,\s*input\.thinkingControl/);
+});
 const providerUrl = asModule(
   compile(
     await readFile(

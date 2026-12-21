@@ -283,6 +283,18 @@ export function usesDefaultTranslationKey(
     )
   );
 }
+export type TranslationStage = "draft" | "refine";
+/** Ephemeral drafts never enable model reasoning; refinement honors the user's thinking setting. */
+export function translationStageOptions(
+  stage: TranslationStage,
+  thinking = false,
+  thinkingControl = false,
+) {
+  return {
+    thinking: stage === "refine" ? thinking : false,
+    thinkingControl,
+  };
+}
 export function completionOptions(
   protocol: TranslationProtocol,
   baseUrl: string,

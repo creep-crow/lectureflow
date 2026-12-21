@@ -36,7 +36,29 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result;
 }
 
-/** Revisit whole existing groups, including the preceding thought, never half of a group. */
+const TRAILING_ABBREVIATION =
+  /(?:^|\s)(?:e\.g|i\.e|vs|etc|dr|mr|mrs|ms|prof|fig|eq|eqs|thm|sec|ch|no|vol|pp|st|jr|sr|inc|ltd|al)\.$/i;
+
+/** Returns true when a unit ends cleanly as a complete sentence rather than an unfinished tail. */
+export function hasCompleteSentenceEnding(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/(?:\.\.\.|…)\s*$/.test(trimmed)) return false;
+  if (TRAILING_ABBREVIATION.test(trimmed)) return false;
+  return /[.!?。！？]["')\]”’）]*$/.test(trimmed);
+}
+
+/** Returns true when a single fragment already forms a complete standalone sentence. */
+export function isStandaloneSentence(text: string): boolean {
+  const trimmed = text.trim();
+  if (!hasCompleteSentenceEnding(trimmed)) return false;
+  if (!/\s/.test(trimmed)) return false;
+  if (/^[a-z,;:—–-]/.test(trimmed)) return false;
+  if (/^\.{2,}|^…/.test(trimmed)) return false;
+  return true;
+}
+
+/** Refine dirty units only; keep already-refined preceding units in read-only context. */
 export function refinementWindow(
   rows: Segment[],
   dirty: Set<string>,
@@ -50,15 +72,15 @@ export function refinementWindow(
       ),
   );
   if (first < 0) return;
-  let start = first;
-  while (start > Math.max(0, first - 2) && units[start - 1].chinese) start--;
   let selected: Segment[] = [];
   let size = 0;
-  for (const unit of units.slice(start)) {
+  for (const unit of units.slice(first)) {
     if (!unit.chinese) break;
     const ids = unit.translation_group?.length
       ? unit.translation_group
       : [unit.id];
+    const isDirty = ids.some((id) => dirty.has(id));
+    if (!isDirty && unit.translation_group?.length) break;
     const sources = ids.map((id) => rows.find((r) => r.id === id)!);
     const nextSize = sources.reduce((n, r) => n + r.english.length, 0);
     if (
@@ -72,15 +94,6 @@ export function refinementWindow(
     selected = selected.concat(sources);
     size += nextSize;
     if (selected.some((r) => dirty.has(r.id)) && selected.length >= 12) break;
-  }
-  // An older large group may consume the window. Retry from the dirty unit instead.
-  if (!selected.some((r) => dirty.has(r.id)) && start < first) {
-    const window = refinementWindow(
-      rows.slice(rows.findIndex((r) => r.id === units[first].id)),
-      dirty,
-    );
-    if (window) window.context = completedContext(rows, window.fragments[0].id);
-    return window;
   }
   if (!selected.length || !selected.some((r) => dirty.has(r.id))) return;
   return {
@@ -211,9 +224,32 @@ export class FastTranslator {
             throw new Error("初译内容为空或过长。");
           this.callbacks.onDraft(item.fragment, translation);
           this.pending.delete(item.fragment.id);
-          this.dirty.add(item.fragment.id);
-          this.dirtySince ||= Date.now();
-          this.refineFailed = false;
+          const units = displaySegments(this.callbacks.snapshot());
+          const index = units.findIndex((u) =>
+            (u.translation_group?.length
+              ? u.translation_group
+              : [u.id]
+            ).includes(item.fragment.id),
+          );
+          const prev = index > 0 ? units[index - 1] : undefined;
+          const prevUnfinished = Boolean(
+            prev && !hasCompleteSentenceEnding(prev.english),
+          );
+          if (prevUnfinished) {
+            if (prev?.chinese) {
+              const prevIds = prev.translation_group?.length
+                ? prev.translation_group
+                : [prev.id];
+              prevIds.forEach((id) => this.dirty.add(id));
+            }
+            this.dirty.add(item.fragment.id);
+            this.dirtySince ||= Date.now();
+            this.refineFailed = false;
+          } else if (!isStandaloneSentence(item.fragment.text)) {
+            this.dirty.add(item.fragment.id);
+            this.dirtySince ||= Date.now();
+            this.refineFailed = false;
+          }
         } catch (error) {
           if (this.disposed) return;
           item.state = "failed";
