@@ -1,6 +1,14 @@
 "use client";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { api, ApiError, readFullClassroom } from "@/lib/classroom-client";
+import {
+  analysesChanged,
+  buildClassroomPollPath,
+  hasNewerRevision,
+  isClassroomPollUnchanged,
+  startClassroomPolling,
+  type ClassroomPollResponse,
+} from "@/lib/classroom-polling";
 import { GeminiLive } from "@/lib/gemini-live";
 import { GeminiChunks } from "@/lib/gemini-chunks";
 import {
@@ -95,6 +103,7 @@ export function useClassroom() {
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
+    analysesRef = useRef<Analysis[]>([]),
     dirtyRef = useRef(false),
     recorder = useRef<GeminiLive | GeminiChunks | null>(null),
     started = useRef(0),
@@ -199,6 +208,11 @@ export function useClassroom() {
   const updateSegments = useCallback((fn: (rows: Segment[]) => Segment[]) => {
     segmentsRef.current = fn(segmentsRef.current);
     setSegments(segmentsRef.current);
+  }, []);
+  const applyAnalyses = useCallback((next: Analysis[]) => {
+    if (!analysesChanged(analysesRef.current, next)) return;
+    analysesRef.current = next;
+    setAnalyses(next);
   }, []);
   const enqueue = useCallback((classroomId: string, segment: Segment) => {
     const { id, english, chinese, offset_ms, translation_group } = segment;
@@ -447,7 +461,7 @@ export function useClassroom() {
             data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
           );
           setNotes(data.classroom.notes);
-          setAnalyses(data.analyses);
+          applyAnalyses(data.analyses);
           setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
         }
       })
@@ -479,29 +493,50 @@ export function useClassroom() {
       void recorder.current?.cleanup();
       semantic.current?.dispose();
     };
-  }, [flush, report, setElapsedBoundary, updateSegments]);
+  }, [applyAnalyses, flush, report, setElapsedBoundary, updateSegments]);
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
     const id = currentId;
-    const timer = setInterval(() => {
-      void api<ClassroomData>("/api/classrooms/" + id + "?segments=0")
-        .then((data) => {
-          if (currentRef.current?.id !== id || demoRef.current) return;
-          setAnalyses(data.analyses);
-          if (
-            !dirtyRef.current &&
-            data.classroom.revision >= (currentRef.current?.revision ?? 0)
-          ) {
-            setNotes(data.classroom.notes);
-            setCurrent(data.classroom);
-            currentRef.current = data.classroom;
-          }
-        })
-        .catch(() => {});
-    }, 6000);
-    return () => clearInterval(timer);
-  }, [currentId, demo]);
+    return startClassroomPolling({
+      intervalMs: 6000,
+      poll: async (signal) => {
+        const known =
+          currentRef.current?.id === id
+            ? {
+                revision: currentRef.current.revision,
+                analysisCount: analysesRef.current.length,
+                latestAnalysisId: analysesRef.current[0]?.id ?? "",
+              }
+            : undefined;
+        const requestSignal =
+          typeof AbortSignal.any === "function" &&
+          typeof AbortSignal.timeout === "function"
+            ? AbortSignal.any([signal, AbortSignal.timeout(55000)])
+            : signal;
+        const data = await api<ClassroomPollResponse>(
+          buildClassroomPollPath(id, known),
+          { signal: requestSignal },
+        );
+        if (
+          signal.aborted ||
+          currentRef.current?.id !== id ||
+          demoRef.current ||
+          isClassroomPollUnchanged(data)
+        )
+          return;
+        applyAnalyses(data.analyses);
+        if (
+          !dirtyRef.current &&
+          hasNewerRevision(currentRef.current?.revision, data.classroom.revision)
+        ) {
+          setNotes(data.classroom.notes);
+          setCurrent(data.classroom);
+          currentRef.current = data.classroom;
+        }
+      },
+    });
+  }, [applyAnalyses, currentId, demo]);
   async function loadClassroom(id: string) {
     if (status !== "idle" || dirty || unsaved || translationPending) {
       setError("请先停止听讲、保存笔记，并等待转写与翻译同步完成。");
@@ -523,7 +558,7 @@ export function useClassroom() {
         data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
       );
       setNotes(data.classroom.notes);
-      setAnalyses(data.analyses);
+      applyAnalyses(data.analyses);
       setDemo(false);
       setDirty(false);
       setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
@@ -549,7 +584,7 @@ export function useClassroom() {
     setClassrooms((c) => [row, ...c]);
     updateSegments(() => []);
     setNotes("");
-    setAnalyses([]);
+    applyAnalyses([]);
     setElapsedBoundary(0);
     setDemo(false);
     setDirty(false);
@@ -767,7 +802,7 @@ export function useClassroom() {
         if (currentRef.current?.id !== id) return;
         currentRef.current = latest.classroom;
         setCurrent(latest.classroom);
-        setAnalyses(latest.analyses);
+        applyAnalyses(latest.analyses);
         const server = latest.classroom.notes;
         const merge = server !== draft && !!draft.trim();
         setNotes(
@@ -839,7 +874,7 @@ export function useClassroom() {
     currentRef.current = null;
     setCurrent(null);
     setNotes("");
-    setAnalyses([]);
+    applyAnalyses([]);
     setElapsedBoundary(46000);
     updateSegments(() => [
       {

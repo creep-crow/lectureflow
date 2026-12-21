@@ -85,3 +85,56 @@ export function saveConnectionSettings(
 export function clearConnectionSettings(storage: StorageAccess) {
   storage.removeItem(CONNECTION_STORAGE_KEY);
 }
+export type MissingConnectionKeys = {
+  gemini: boolean;
+  translation: boolean;
+};
+export function missingConnectionKeys(
+  settings: Pick<Settings, "geminiKey" | "deepseekKey" | "translationKeys">,
+  configured: { gemini: boolean; hasServerTranslationKey: boolean },
+): MissingConnectionKeys | null {
+  const gemini = !settings.geminiKey.trim() && !configured.gemini;
+  const translation =
+    !translationKeys(settings).length && !configured.hasServerTranslationKey;
+  return gemini || translation ? { gemini, translation } : null;
+}
+export function applyTranslationPreset(
+  draft: Settings,
+  preset: "deepseek" | "openai",
+  urls: { deepseek: string; openai: string },
+): Settings {
+  if (preset === "deepseek") {
+    return {
+      ...draft,
+      translationProtocol: "deepseek",
+      translationUrl: urls.deepseek,
+      translationModel: "deepseek-flash",
+    };
+  }
+  return {
+    ...draft,
+    translationProtocol: "openai",
+    translationUrl: urls.openai,
+    translationModel:
+      draft.translationModel && draft.translationModel !== "deepseek-flash"
+        ? draft.translationModel
+        : "gpt-4o-mini",
+  };
+}
+export function applyTranslationProtocol(
+  draft: Settings,
+  protocol: Settings["translationProtocol"],
+  urls: { deepseek: string; openai: string },
+): Settings {
+  const isPresetUrl = [urls.deepseek, urls.openai].includes(
+    draft.translationUrl,
+  );
+  if (!isPresetUrl) {
+    return {
+      ...draft,
+      translationProtocol: protocol,
+    };
+  }
+  return applyTranslationPreset(draft, protocol, urls);
+}
+

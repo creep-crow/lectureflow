@@ -20,6 +20,9 @@ const {
   saveConnectionSettings,
   clearConnectionSettings,
   translationKeys,
+  missingConnectionKeys,
+  applyTranslationPreset,
+  applyTranslationProtocol,
 } = await moduleAt("../lib/connection-preferences.ts");
 const defaults = {
   geminiKey: "",
@@ -205,3 +208,91 @@ test("All-key failure is bounded and cooled keys fail promptly without losing th
     /密钥/,
   );
 });
+test("missingConnectionKeys identifies missing Gemini and translation keys accurately", () => {
+  assert.deepEqual(
+    missingConnectionKeys(defaults, {
+      gemini: false,
+      hasServerTranslationKey: false,
+    }),
+    { gemini: true, translation: true },
+  );
+  assert.deepEqual(
+    missingConnectionKeys(
+      { ...defaults, geminiKey: "   ", deepseekKey: "sk-trans" },
+      { gemini: false, hasServerTranslationKey: false },
+    ),
+    { gemini: true, translation: false },
+  );
+  assert.deepEqual(
+    missingConnectionKeys(
+      { ...defaults, geminiKey: "gm-key" },
+      { gemini: false, hasServerTranslationKey: false },
+    ),
+    { gemini: false, translation: true },
+  );
+  assert.equal(
+    missingConnectionKeys(defaults, {
+      gemini: true,
+      hasServerTranslationKey: true,
+    }),
+    null,
+  );
+  assert.equal(
+    missingConnectionKeys(
+      { ...defaults, geminiKey: "gm-key", translationKeys: ["sk-2"] },
+      { gemini: false, hasServerTranslationKey: false },
+    ),
+    null,
+  );
+});
+test("Switching translation presets or protocols preserves entered API keys", () => {
+  const urls = {
+    deepseek: "https://api.deepseek.com",
+    openai: "https://api.openai.com/v1",
+  };
+  const draft = {
+    ...defaults,
+    geminiKey: "gm-secret",
+    deepseekKey: "sk-primary\nsk-backup",
+    translationKeys: ["sk-extra"],
+    translationProtocol: "deepseek",
+    translationUrl: urls.deepseek,
+    translationModel: "deepseek-flash",
+  };
+  const openai = applyTranslationPreset(draft, "openai", urls);
+  assert.equal(openai.translationProtocol, "openai");
+  assert.equal(openai.translationUrl, urls.openai);
+  assert.equal(openai.translationModel, "gpt-4o-mini");
+  assert.equal(openai.deepseekKey, draft.deepseekKey);
+  assert.deepEqual(openai.translationKeys, draft.translationKeys);
+  assert.equal(openai.geminiKey, draft.geminiKey);
+
+  const customOpenAiModel = { ...openai, translationModel: "gpt-4.1-mini" };
+  const backToDeepSeek = applyTranslationProtocol(
+    customOpenAiModel,
+    "deepseek",
+    urls,
+  );
+  assert.equal(backToDeepSeek.translationProtocol, "deepseek");
+  assert.equal(backToDeepSeek.translationUrl, urls.deepseek);
+  assert.equal(backToDeepSeek.translationModel, "deepseek-flash");
+  assert.equal(backToDeepSeek.deepseekKey, draft.deepseekKey);
+  assert.deepEqual(backToDeepSeek.translationKeys, draft.translationKeys);
+
+  const customRelay = {
+    ...draft,
+    translationUrl: "https://relay.example.com/v1",
+    translationModel: "custom-model",
+  };
+  const switchedProtocol = applyTranslationProtocol(
+    customRelay,
+    "openai",
+    urls,
+  );
+  assert.equal(switchedProtocol.translationProtocol, "openai");
+  assert.equal(switchedProtocol.translationUrl, "https://relay.example.com/v1");
+  assert.equal(switchedProtocol.translationModel, "custom-model");
+  assert.equal(switchedProtocol.deepseekKey, draft.deepseekKey);
+  assert.deepEqual(switchedProtocol.translationKeys, draft.translationKeys);
+});
+
