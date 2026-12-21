@@ -53,6 +53,7 @@ import {
   resolveFollowOnScroll,
   type ScrollMetrics,
 } from "@/lib/transcript-scroll";
+import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 
@@ -278,17 +279,30 @@ export default function Home() {
     }
   }
   function beforeNavigate(): boolean | Promise<boolean> {
-    if (!c.hasPendingNotes()) return true;
-    return c.flushNotes().then((ok) => {
-      if (!ok) revealNotesPanel();
-      return ok;
+    return guardClassroomLeave({
+      recording,
+      unsaved: c.unsaved,
+      translationPending: c.translationPending,
+      hasPendingNotes: c.hasPendingNotes,
+      flushSaves: c.drainPendingSaves,
+      flushNotes: () => c.flushNotes(),
+      onBlocked: c.setError,
+      onNotesFailed: () => revealNotesPanel(),
     });
   }
   async function openRecords() {
-    if (await c.flushNotes()) {
+    const allowed = await guardClassroomLeave({
+      recording,
+      unsaved: c.unsaved,
+      translationPending: c.translationPending,
+      hasPendingNotes: c.hasPendingNotes,
+      flushSaves: c.drainPendingSaves,
+      flushNotes: () => c.flushNotes(),
+      onBlocked: c.setError,
+      onNotesFailed: () => revealNotesPanel(),
+    });
+    if (allowed) {
       router.push("/records");
-    } else {
-      revealNotesPanel();
     }
   }
   async function switchClassroom(id: string) {
@@ -679,13 +693,25 @@ export default function Home() {
                 </button>
               )}
             </div>
-            {(c.unsaved > 0 || c.translationPending > 0) && (
+            {(c.unsaved > 0 ||
+              c.quarantined.length > 0 ||
+              c.hasTranslationErrors ||
+              c.translationPending > 0) && (
               <div className="sync-bar" role="status">
-                {c.unsaved > 0 && (
+                {(c.unsaved > 0 ||
+                  c.quarantined.length > 0 ||
+                  c.hasTranslationErrors) && (
                   <button onClick={() => void c.flush()}>
-                    {c.unsaved} 段待保存{c.syncPaused ? " · 保存暂停" : ""} ·
-                    重试同步
+                    {c.unsaved > 0
+                      ? `${c.unsaved} 段待保存${c.syncPaused ? " · 保存暂停" : ""}`
+                      : c.quarantined.length > 0
+                        ? `${c.quarantined.length} 段已隔离`
+                        : "部分译文待重试"}{" "}
+                    · 重试同步
                   </button>
+                )}
+                {c.quarantined.length > 0 && (
+                  <button onClick={c.exportClassroom}>导出备份</button>
                 )}
                 {c.translationPending > 0 && (
                   <span>
