@@ -1,11 +1,11 @@
 # AGENTS.md
 
-This file documents the automated CI checks defined in `.github/workflows/ci.yml` and the exact commands to reproduce every check locally.
+This file documents the automated CI checks defined in `.github/workflows/ci.yml`, the local verification checks for `lectureflow`, and the pre-commit hooks enforced in this repository.
 
 ## Prerequisites
 
-- **Node.js**: `>=22.13.0` (CI pins Node.js `22`).
-- **No external API keys required**: All CI checks run offline/locally without Gemini, DeepSeek, or OpenAI credentials.
+- **Node.js**: `>=22.13.0` (see `engines.node` in `package.json`; CI pins Node.js `22`).
+- **No external API keys required**: All CI and required local checks run offline/locally without Gemini, DeepSeek, or OpenAI credentials.
 
 ## Installing Dependencies
 
@@ -21,11 +21,23 @@ Alternatively, `npm run install:ci` runs `scripts/install-ci.mjs` (which default
 LECTUREFLOW_NPM_REGISTRY=https://registry.npmjs.org/
 ```
 
+## Required Local Checks
+
+Run all of the following checks from the repository root and confirm each exits with code `0`:
+
+| Command | Purpose | Pass Criteria |
+| --- | --- | --- |
+| `npm run typecheck` | Runs `tsc --noEmit` across the TypeScript project. | Exits `0` with zero type errors. |
+| `npm run lint` | Runs ESLint across the repository (including `build/` Vite and Worker source files) with `--max-warnings=0`. | Exits `0` with zero errors and zero warnings. |
+| `npm test` | Runs the Node.js unit test suite (`node --test`). | Exits `0` with all tests passing. |
+| `npm run build` | Builds the application and Cloudflare Worker bundles via `scripts/run-framework.mjs build`. | Exits `0` and produces `dist/`. |
+| `npm run verify:release` | Runs `node scripts/verify-release.mjs` to strip local sidecars and audit `dist/` for leaked runtime secrets or local environment files (`.env`, `.dev.vars`). | Exits `0` and prints `PASS release output contains no configured API keys or local environment files.` |
+
 ## CI Checks and Local Commands
 
 ### 1. Quality & Build (`quality-and-build` on `ubuntu-latest`)
 
-Runs TypeScript type checking, ESLint, production build, and release hygiene validation (`scripts/verify-release.mjs`, which strips local sidecars and scans `dist/` for leaked secrets or `.env` files):
+Runs TypeScript type checking, strict ESLint (`--max-warnings=0`, including `build/`), production build, and release hygiene validation:
 
 ```sh
 npm run typecheck
@@ -68,6 +80,21 @@ npm run test:local
 # 5. Stop the local server cleanly
 kill -TERM "$SERVER_PID"
 ```
+
+## Optional Runtime Integration Checks
+
+When the local server is running (e.g., via `npm start` or `npm run dev`), you can also run:
+
+- `npm run test:integration` — end-to-end HTTP integration checks against the running local server.
+- `npm run test:mcp` — verifies stdio and Streamable HTTP MCP endpoints using the official MCP SDK.
+- `npm run test:downloads` — verifies download/installer scripts.
+
+## Pre-Commit Hook
+
+This repository uses `husky` and `lint-staged` (configured in `package.json` and `.husky/pre-commit`) to automatically run `eslint --max-warnings=0` on staged `*.{js,mjs,cjs,ts,tsx}` files before every commit.
+
+- The `prepare` script (`husky || true`) installs hooks automatically on `npm ci` / `npm install` while remaining safe in non-git or archive installs.
+- Do not bypass pre-commit checks with `--no-verify` unless explicitly requested.
 
 ## Full Local Verification Sequence
 

@@ -4,9 +4,10 @@ import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
+import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
 import { displaySegments } from "@/lib/semantic-translation";
-import { formatTime, type ClassroomData } from "@/lib/classroom-types";
+import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
@@ -23,6 +24,11 @@ export default function RecordDetail() {
       });
     return () => abort.abort();
   }, [id]);
+  useEffect(() => {
+    document.title = data?.classroom.title
+      ? `${data.classroom.title} · LectureFlow`
+      : "课堂详情 · LectureFlow";
+  }, [data?.classroom.title]);
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -64,11 +70,11 @@ export default function RecordDetail() {
                 className="outline-btn"
                 onClick={() => downloadClassroom(data)}
               >
-                <Download size={16} />
+                <Download size={16} aria-hidden="true" />
                 导出 Markdown
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
-                <Mic size={16} />
+                <Mic size={16} aria-hidden="true" />
                 打开课堂
               </Link>
             </div>
@@ -77,7 +83,7 @@ export default function RecordDetail() {
             <section className="record-detail-panel">
               <div className="record-panel-heading">
                 <h2>
-                  <BookOpen size={18} />
+                  <BookOpen size={18} aria-hidden="true" />
                   课堂原文
                 </h2>
                 <label>
@@ -91,17 +97,12 @@ export default function RecordDetail() {
               </div>
               {data.segments.length ? (
                 visibleSegments.map((segment) => (
-                  <article className="record-transcript" key={segment.id}>
-                    <span>{formatTime(segment.offset_ms)}</span>
-                    <div>
-                      <p>{segment.english}</p>
-                      {translation && (
-                        <p className="record-chinese">
-                          {segment.chinese || "这段尚未保存翻译。"}
-                        </p>
-                      )}
-                    </div>
-                  </article>
+                  <BilingualTranscriptRow
+                    key={segment.id}
+                    segment={segment}
+                    showTranslation={translation}
+                    variant="archive"
+                  />
                 ))
               ) : (
                 <p className="record-placeholder">这堂课还没有转写内容。</p>
@@ -110,7 +111,7 @@ export default function RecordDetail() {
             <aside className="record-review">
               <section className="record-detail-panel">
                 <h2>
-                  <BookOpen size={18} />
+                  <BookOpen size={18} aria-hidden="true" />
                   我的笔记
                 </h2>
                 <div className="record-notes">
@@ -119,7 +120,7 @@ export default function RecordDetail() {
               </section>
               <section className="record-detail-panel">
                 <h2>
-                  <Sparkles size={18} />
+                  <Sparkles size={18} aria-hidden="true" />
                   课堂总结
                 </h2>
                 {data.analyses.length ? (

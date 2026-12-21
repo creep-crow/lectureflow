@@ -11,6 +11,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
+import { LiveStatusRegion } from "@/components/live-status-region";
 import {
   Dialog,
   DialogContent,
@@ -101,7 +102,7 @@ export default function RecordsPage() {
           onClick={() => void reload()}
           disabled={loading || action}
         >
-          <RefreshCw size={16} />
+          <RefreshCw size={16} aria-hidden="true" />
           刷新
         </button>
       </div>
@@ -139,7 +140,7 @@ export default function RecordsPage() {
           }}
           className="records-search"
         >
-          <Search size={17} />
+          <Search size={17} aria-hidden="true" />
           <input
             aria-label="搜索课堂名称"
             placeholder="搜索课堂名称"
@@ -168,19 +169,19 @@ export default function RecordsPage() {
           {notice}
         </p>
       )}
-      <div className="records-count">
+      <LiveStatusRegion as="div" className="records-count">
         {view === "trash" ? "回收站" : "课堂"} · {page.total} 条
         {view === "trash" && (
           <span>删除的课堂可恢复，原文、笔记和总结会一并保留。</span>
         )}
-      </div>
+      </LiveStatusRegion>
       {loading ? (
         <div className="records-empty" role="status">
           正在加载课堂记录…
         </div>
       ) : !page.classrooms.length ? (
         <div className="records-empty">
-          <BookOpen size={32} />
+          <BookOpen size={32} aria-hidden="true" />
           <h2>
             {search
               ? "没有找到匹配的课堂"
@@ -206,7 +207,7 @@ export default function RecordsPage() {
           {page.classrooms.map((row) => (
             <article className="record-card" key={row.id}>
               <div className="record-card-icon">
-                <BookOpen size={23} />
+                <BookOpen size={23} aria-hidden="true" />
               </div>
               <div className="record-card-body">
                 <h2>
@@ -248,7 +249,7 @@ export default function RecordsPage() {
                       )
                     }
                   >
-                    <RotateCcw size={15} />
+                    <RotateCcw size={15} aria-hidden="true" />
                     恢复课堂
                   </button>
                 ) : (
@@ -265,7 +266,7 @@ export default function RecordsPage() {
                         setTitle(row.title);
                       }}
                     >
-                      <Pencil size={17} />
+                      <Pencil size={17} aria-hidden="true" />
                     </button>
                     <button
                       className="icon-btn"
@@ -282,7 +283,7 @@ export default function RecordsPage() {
                         }
                       }}
                     >
-                      <Download size={17} />
+                      <Download size={17} aria-hidden="true" />
                     </button>
                     <button
                       className="icon-btn delete-record"
@@ -290,7 +291,7 @@ export default function RecordsPage() {
                       disabled={action}
                       onClick={() => setRemove(row)}
                     >
-                      <Trash2 size={17} />
+                      <Trash2 size={17} aria-hidden="true" />
                     </button>
                   </>
                 )}

@@ -2,7 +2,7 @@ import handler from "vinext/server/fetch-handler";
 import { runWithConnectorBinding } from "../lib/connector-context";
 import type { ConnectorBinding } from "../lib/connector-contract.mjs";
 
-export default {
+const sitesWorker = {
   fetch(request: Request, env: Cloudflare.Env, ctx: ExecutionContext<{ CONNECTORS?: ConnectorBinding }>) {
     let binding = ctx.props?.CONNECTORS;
     // Local preview emulates the same request-scoped capability. This branch and
@@ -26,3 +26,5 @@ export default {
     return runWithConnectorBinding(binding, () => handler.fetch(request, env, ctx));
   },
 };
+
+export default sitesWorker;

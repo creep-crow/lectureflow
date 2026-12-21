@@ -16,9 +16,8 @@ async function loadTsModule(relativePath) {
   );
 }
 
-const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom } = await loadTsModule(
-  "../lib/transcript-scroll.ts",
-);
+const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom, resolveFollowOnScroll } =
+  await loadTsModule("../lib/transcript-scroll.ts");
 const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts");
 const { GeminiChunks } = await loadTsModule("../lib/gemini-chunks.ts");
 
@@ -48,6 +47,56 @@ test("isNearBottom pauses follow above threshold and resumes at bottom", () => {
   assert.equal(
     isNearBottom({ scrollTop: 0, scrollHeight: 1100, clientHeight: 500 }),
     false,
+  );
+});
+
+test("resolveFollowOnScroll ignores layout shifts when toggling assistant panel while scrolled away from bottom", () => {
+  const scrolledUp = { scrollTop: 120, scrollHeight: 1100, clientHeight: 480 };
+
+  // 1. Toggling assistant panel triggers layout shift guard: shrinking scrollHeight
+  //    or growing clientHeight into the 32px bottom zone must NOT re-enable follow.
+  assert.deepEqual(
+    resolveFollowOnScroll({
+      currentFollow: false,
+      metrics: { scrollTop: 120, scrollHeight: 610, clientHeight: 480 },
+      previousMetrics: scrolledUp,
+      ignoreLayoutShift: true,
+    }),
+    { nextFollow: false, ignored: true },
+  );
+
+  // 2. Even without explicit guard flag, viewport height / content height change
+  //    that clamps scrollTop downward or leaves scrollTop unchanged must NOT re-enable follow.
+  assert.deepEqual(
+    resolveFollowOnScroll({
+      currentFollow: false,
+      metrics: { scrollTop: 100, scrollHeight: 700, clientHeight: 600 },
+      previousMetrics: scrolledUp,
+      ignoreLayoutShift: false,
+    }),
+    { nextFollow: false, ignored: true },
+  );
+
+  // 3. Genuine user scroll downward to the bottom (scrollTop increased) DOES resume follow.
+  assert.deepEqual(
+    resolveFollowOnScroll({
+      currentFollow: false,
+      metrics: { scrollTop: 610, scrollHeight: 1100, clientHeight: 480 },
+      previousMetrics: scrolledUp,
+      ignoreLayoutShift: false,
+    }),
+    { nextFollow: true, ignored: false },
+  );
+
+  // 4. Layout shift while already following preserves follow=true.
+  assert.deepEqual(
+    resolveFollowOnScroll({
+      currentFollow: true,
+      metrics: { scrollTop: 400, scrollHeight: 1100, clientHeight: 480 },
+      previousMetrics: { scrollTop: 620, scrollHeight: 1100, clientHeight: 480 },
+      ignoreLayoutShift: true,
+    }),
+    { nextFollow: true, ignored: true },
   );
 });
 
@@ -278,11 +327,18 @@ test("Source wiring preserves smart scroll, viewport-adaptive layout, collapsibl
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
   ]);
 
-  // Smart scroll & floating jump-to-latest
+  // Smart scroll, layout-shift guard & floating jump-to-latest
   assert.match(pageSource, /onScroll=\{handleTranscriptScroll\}/);
+  assert.match(pageSource, /resolveFollowOnScroll\(/);
+  assert.match(pageSource, /onClick=\{toggleAssistantPanel\}/);
   assert.match(pageSource, /className="jump-latest-btn"/);
   assert.doesNotMatch(pageSource, /className="follow-btn"/);
   assert.doesNotMatch(cssSource, /\.follow-btn\s*\{/);
+
+  // Reuses shared AppShell, bilingual TranscriptList, and independent RecordingTimer
+  assert.match(pageSource, /<AppShell[\s\S]*className="workspace-shell"/);
+  assert.match(pageSource, /<TranscriptList/);
+  assert.match(pageSource, /<RecordingTimer/);
 
   // Compact header, no tip-card, collapsible assistant
   assert.doesNotMatch(pageSource, /className="tip-card"/);
