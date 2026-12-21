@@ -543,10 +543,16 @@ async function mountUseClassroom({
 
   const translationConfigStubUrl = asModule(`
     export const DEEPSEEK_URL = "https://api.deepseek.com";
+    export function translationStageOptions(stage, thinking = false, thinkingControl = false) {
+      return { thinking: stage === "refine" ? thinking : false, thinkingControl };
+    }
   `);
 
   const semanticStubUrl = asModule(`
     export function displaySegments(s) { return s; }
+    export function applyReloadTranslationErrors(s) {
+      return s.map((row) => ({ ...row, translationError: !row.chinese }));
+    }
   `);
 
   const fastTranslationStubUrl = asModule(`

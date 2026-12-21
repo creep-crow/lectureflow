@@ -32,9 +32,12 @@ import { translationApi } from "@/lib/translation-client";
 import { drainSaves } from "@/lib/save-queue";
 import {
   DEEPSEEK_URL,
+  translationStageOptions,
   type TranslationProtocol,
+  type TranslationStage,
 } from "@/lib/translation-config";
 import {
+  applyReloadTranslationErrors,
   displaySegments,
   type TranslationGroup,
 } from "@/lib/semantic-translation";
@@ -316,9 +319,7 @@ export function useClassroom() {
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
-      updateSegments(() =>
-        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-      );
+      updateSegments(() => applyReloadTranslationErrors(data.segments));
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
       setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
@@ -398,17 +399,21 @@ export function useClassroom() {
       function requestTranslation<T>(
         path: string,
         payload: Record<string, unknown>,
+        stage: TranslationStage,
       ) {
         const config = { ...settingsRef.current };
+        const { thinking, thinkingControl } = translationStageOptions(
+          stage,
+          config.translationThinking,
+          config.translationThinkingControl,
+        );
         return poolFor(config).run((key) =>
           translationApi<T>(
             path,
             {
               method: "POST",
               signal: AbortSignal.timeout(
-                config.translationStream || config.translationThinking
-                  ? 180000
-                  : 55000,
+                config.translationStream || thinking ? 180000 : 55000,
               ),
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
@@ -417,8 +422,8 @@ export function useClassroom() {
                 baseUrl: config.translationUrl,
                 protocol: config.translationProtocol,
                 stream: config.translationStream,
-                thinking: config.translationThinking,
-                thinkingControl: config.translationThinkingControl,
+                thinking,
+                thinkingControl,
               }),
             },
             config.translationStream,
@@ -442,18 +447,23 @@ export function useClassroom() {
               context,
               ...(lookback.length ? { lookback } : {}),
             },
+            "draft",
           );
           return result.translation;
         },
         refine: async (window) => {
           const result = await requestTranslation<{
             groups: TranslationGroup[];
-          }>("/api/translate/segments", {
-            fragments: window.fragments,
-            drafts: window.drafts,
-            context: window.context,
-            force: true,
-          });
+          }>(
+            "/api/translate/segments",
+            {
+              fragments: window.fragments,
+              drafts: window.drafts,
+              context: window.context,
+              force: true,
+            },
+            "refine",
+          );
           return result.groups;
         },
         onDraft: (fragment, translation) => {
