@@ -8,7 +8,7 @@ import ts from "typescript";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function createD1Adapter(sqlite, onQuery) {
+function createD1Adapter(sqlite, onQuery, onBatch) {
   function prepare(sql) {
     return {
       _sql: sql,
@@ -37,10 +37,17 @@ function createD1Adapter(sqlite, onQuery) {
   return {
     prepare,
     async batch(stmts) {
+      onBatch?.(stmts.map((s) => ({ sql: s._sql, params: s._params })));
       const results = [];
       sqlite.exec("BEGIN");
       try {
-        for (const s of stmts) results.push(await s.run());
+        for (const s of stmts) {
+          if (/^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+            results.push(await s.all());
+          } else {
+            results.push(await s.run());
+          }
+        }
         sqlite.exec("COMMIT");
       } catch (error) {
         sqlite.exec("ROLLBACK");
@@ -116,12 +123,12 @@ async function execMigration(sqlite, filePath) {
   }
 }
 
-async function createMigratedDb(onQuery) {
+async function createMigratedDb(onQuery, onBatch) {
   const sqlite = new DatabaseSync(":memory:");
   for (const file of await migrationFiles()) {
     await execMigration(sqlite, file.fullPath);
   }
-  activeDb = createD1Adapter(sqlite, onQuery);
+  activeDb = createD1Adapter(sqlite, onQuery, onBatch);
   return sqlite;
 }
 
@@ -644,6 +651,298 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
   assert.equal(afterSplit[2].translation_group, "[]");
   assert.equal(afterSplit[2].translation_anchor_id, s2.id);
   assert.equal(afterSplit[3].translation_anchor_id, null);
+
+  sqlite.close();
+});
+
+test("Drizzle migration 0004 applies cleanly on top of 0000-0003 with zero data backfill and creates covering composite indexes", async () => {
+  const files = await migrationFiles();
+  const baseMigrations = files.filter((f) => /^000[0-3]_/.test(f.name));
+  const indexMigration = files.find((f) => f.name.startsWith("0004_"));
+  assert.equal(baseMigrations.length, 4, "Expected migrations 0000 through 0003");
+  assert.ok(indexMigration, "Expected 0004 migration file");
+
+  const sql = await readFile(indexMigration.fullPath, "utf8");
+  const stmts = sql
+    .split("--> statement-breakpoint")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.equal(stmts.length, 4, "Expected exactly 4 CREATE INDEX statements");
+  for (const stmt of stmts) {
+    assert.match(stmt, /^CREATE INDEX\b/i, `Expected only CREATE INDEX statements, got: ${stmt}`);
+  }
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of baseMigrations) await execMigration(sqlite, file.fullPath);
+  await execMigration(sqlite, indexMigration.fullPath);
+
+  const indexNames = new Set(
+    sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+      .all()
+      .map((r) => r.name),
+  );
+  for (const expected of [
+    "idx_classrooms_owner_active_created",
+    "idx_classrooms_owner_trash_deleted",
+    "idx_segments_owner_classroom_seq",
+    "idx_analyses_owner_classroom_created",
+  ]) {
+    assert.ok(indexNames.has(expected), `Missing index ${expected}`);
+  }
+
+  sqlite.close();
+});
+
+test("managedClassrooms batches count and page queries in one round-trip, uses covering indexes with no temp B-tree sort, and handles active, trash, search escaping, and out-of-range offsets", async () => {
+  const batches = [];
+  const queries = [];
+  const sqlite = await createMigratedDb(
+    (sql, params) => queries.push({ sql, params }),
+    (stmts) => batches.push(stmts),
+  );
+
+  const owner = "records-owner";
+  const otherOwner = "other-owner";
+  const insertClassroom = sqlite.prepare(
+    "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,deleted_at) VALUES (?,?,?,?,?,?,?)",
+  );
+  const insertSegment = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
+  );
+  const insertAnalysis = sqlite.prepare(
+    "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+  );
+
+  // Seed 35 active classrooms for owner (with tie-breaking on created_at)
+  for (let i = 0; i < 35; i++) {
+    const id = `active-${String(i).padStart(2, "0")}`;
+    // Make active-34 and active-33 share the exact same created_at to test id DESC tie-breaking
+    const sec = i === 34 ? 33 : i;
+    const createdAt = `2026-01-01T00:00:${String(sec).padStart(2, "0")}.000Z`;
+    const title =
+      i === 34
+        ? "100% Real_World \\ Search"
+        : i === 33
+          ? "1000 RealXWorld Lecture"
+          : `Active Lecture ${i}`;
+    insertClassroom.run(
+      id,
+      owner,
+      title,
+      createdAt,
+      i === 34 ? "Important note" : "",
+      i,
+      null,
+    );
+  }
+
+  // Add segments and analyses to active-34 (with >220 char english excerpt)
+  const longEnglish = "E".repeat(250);
+  insertSegment.run("seg-34-1", "active-34", owner, 0, longEnglish, "长句");
+  insertSegment.run("seg-34-2", "active-34", owner, 1000, "Second sentence", "二");
+  insertAnalysis.run(
+    "ana-34-1",
+    "active-34",
+    owner,
+    "Summary",
+    "Content",
+    "2026-01-02T00:00:00.000Z",
+  );
+
+  // Seed 3 trashed classrooms for owner
+  insertClassroom.run(
+    "trash-1",
+    owner,
+    "Trashed Old",
+    "2026-01-01T00:00:01.000Z",
+    "",
+    1,
+    "2026-02-01T00:00:01.000Z",
+  );
+  insertClassroom.run(
+    "trash-2",
+    owner,
+    "Trashed 50%_Match",
+    "2026-01-01T00:00:02.000Z",
+    "trash notes",
+    2,
+    "2026-02-01T00:00:05.000Z",
+  );
+  insertClassroom.run(
+    "trash-3",
+    owner,
+    "Trashed Tie",
+    "2026-01-01T00:00:03.000Z",
+    "",
+    3,
+    "2026-02-01T00:00:05.000Z",
+  );
+  insertSegment.run("seg-trash-2", "trash-2", owner, 0, "Trash excerpt", "译");
+
+  // Seed another owner's classrooms to verify isolation
+  insertClassroom.run(
+    "other-active",
+    otherOwner,
+    "100% Real_World \\ Search",
+    "2026-03-01T00:00:00.000Z",
+    "secret",
+    0,
+    null,
+  );
+  insertClassroom.run(
+    "other-trash",
+    otherOwner,
+    "Trashed Other",
+    "2026-03-01T00:00:00.000Z",
+    "",
+    0,
+    "2026-03-02T00:00:00.000Z",
+  );
+
+  // 1. Active view with empty search
+  batches.length = 0;
+  queries.length = 0;
+  const activePage1 = await store.managedClassrooms(owner, false, "", 0);
+  assert.equal(batches.length, 1, "Expected exactly 1 d1.batch round-trip");
+  assert.equal(batches[0].length, 2, "Expected count and page statements in batch");
+  assert.equal(queries.length, 2, "Expected no extra standalone queries outside batch");
+  for (const stmt of batches[0]) {
+    assert.ok(
+      !/\bLIKE\b/i.test(stmt.sql),
+      `Empty search must omit LIKE predicate: ${stmt.sql}`,
+    );
+  }
+  assert.deepEqual(batches[0][0].params, [owner]);
+  assert.deepEqual(batches[0][1].params, [owner, 0]);
+
+  // Verify EXPLAIN QUERY PLAN for active view
+  const activePlan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + batches[0][1].sql)
+    .all(...batches[0][1].params)
+    .map((r) => r.detail);
+  assert.ok(
+    !activePlan.some((line) => /USE TEMP B-TREE FOR ORDER BY/i.test(line)),
+    `Active view must not use temp B-tree for ORDER BY:\n${activePlan.join("\n")}`,
+  );
+  assert.ok(
+    activePlan.some((line) => /CO-ROUTINE page/i.test(line)),
+    `Active view must materialize/co-routine 30-row page CTE:\n${activePlan.join("\n")}`,
+  );
+  assert.ok(
+    activePlan.some((line) =>
+      /SEARCH segments USING COVERING INDEX idx_segments_owner_classroom_seq \(owner=\? AND classroom_id=\?\)/i.test(
+        line,
+      ),
+    ),
+    `Active view segment_count must use covering index:\n${activePlan.join("\n")}`,
+  );
+  assert.ok(
+    activePlan.some((line) =>
+      /SEARCH analyses USING COVERING INDEX idx_analyses_owner_classroom_created \(owner=\? AND classroom_id=\?\)/i.test(
+        line,
+      ),
+    ),
+    `Active view analysis_count must use covering index:\n${activePlan.join("\n")}`,
+  );
+
+  assert.equal(activePage1.total, 35);
+  assert.equal(activePage1.classrooms.length, 30);
+  assert.equal(activePage1.nextOffset, 30);
+  // Tie-breaker: active-34 comes before active-33 (same created_at, higher id)
+  assert.equal(activePage1.classrooms[0].id, "active-34");
+  assert.equal(activePage1.classrooms[1].id, "active-33");
+  assert.equal(activePage1.classrooms[0].has_notes, 1);
+  assert.equal(activePage1.classrooms[0].segment_count, 2);
+  assert.equal(activePage1.classrooms[0].analysis_count, 1);
+  assert.equal(activePage1.classrooms[0].excerpt, "E".repeat(220));
+  assert.equal(activePage1.classrooms[1].has_notes, 0);
+  assert.equal(activePage1.classrooms[1].segment_count, 0);
+  assert.equal(activePage1.classrooms[1].analysis_count, 0);
+  assert.equal(activePage1.classrooms[1].excerpt, null);
+
+  // Page 2 of active view
+  const activePage2 = await store.managedClassrooms(owner, false, "", 30);
+  assert.equal(activePage2.total, 35);
+  assert.equal(activePage2.classrooms.length, 5);
+  assert.equal(activePage2.nextOffset, null);
+  assert.equal(activePage2.classrooms[0].id, "active-04");
+  assert.equal(activePage2.classrooms[4].id, "active-00");
+
+  // 2. Out-of-range offset preserves accurate total and null nextOffset
+  const outOfRange = await store.managedClassrooms(owner, false, "", 60);
+  assert.equal(outOfRange.total, 35);
+  assert.deepEqual(outOfRange.classrooms, []);
+  assert.equal(outOfRange.nextOffset, null);
+
+  // 3. Trash view with empty search + EXPLAIN QUERY PLAN
+  batches.length = 0;
+  queries.length = 0;
+  const trashPage = await store.managedClassrooms(owner, true, "", 0);
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].length, 2);
+  const trashPlan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + batches[0][1].sql)
+    .all(...batches[0][1].params)
+    .map((r) => r.detail);
+  assert.ok(
+    !trashPlan.some((line) => /USE TEMP B-TREE FOR ORDER BY/i.test(line)),
+    `Trash view must not use temp B-tree for ORDER BY:\n${trashPlan.join("\n")}`,
+  );
+  assert.ok(
+    trashPlan.some((line) => /CO-ROUTINE page/i.test(line)),
+    `Trash view must co-routine 30-row page CTE:\n${trashPlan.join("\n")}`,
+  );
+  assert.ok(
+    trashPlan.some((line) =>
+      /SEARCH segments USING COVERING INDEX idx_segments_owner_classroom_seq \(owner=\? AND classroom_id=\?\)/i.test(
+        line,
+      ),
+    ),
+    `Trash view segment_count must use covering index:\n${trashPlan.join("\n")}`,
+  );
+  assert.ok(
+    trashPlan.some((line) =>
+      /SEARCH analyses USING COVERING INDEX idx_analyses_owner_classroom_created \(owner=\? AND classroom_id=\?\)/i.test(
+        line,
+      ),
+    ),
+    `Trash view analysis_count must use covering index:\n${trashPlan.join("\n")}`,
+  );
+
+  assert.equal(trashPage.total, 3);
+  assert.equal(trashPage.nextOffset, null);
+  assert.deepEqual(
+    trashPage.classrooms.map((c) => c.id),
+    ["trash-3", "trash-2", "trash-1"],
+  );
+  assert.equal(trashPage.classrooms[1].has_notes, 1);
+  assert.equal(trashPage.classrooms[1].segment_count, 1);
+  assert.equal(trashPage.classrooms[1].excerpt, "Trash excerpt");
+
+  // 4. Non-empty search with %, _, and \ escaping
+  batches.length = 0;
+  const escapedActive = await store.managedClassrooms(
+    owner,
+    false,
+    "100% Real_World \\",
+    0,
+  );
+  assert.equal(batches.length, 1);
+  assert.match(batches[0][0].sql, /title LIKE \? ESCAPE '\\'/);
+  assert.deepEqual(batches[0][0].params, [owner, "%100\\% Real\\_World \\\\%"]);
+  assert.equal(escapedActive.total, 1);
+  assert.deepEqual(
+    escapedActive.classrooms.map((c) => c.id),
+    ["active-34"],
+  );
+
+  const escapedTrash = await store.managedClassrooms(owner, true, "50%_", 0);
+  assert.equal(escapedTrash.total, 1);
+  assert.deepEqual(
+    escapedTrash.classrooms.map((c) => c.id),
+    ["trash-2"],
+  );
 
   sqlite.close();
 });
