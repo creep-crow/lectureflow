@@ -1065,7 +1065,7 @@ test("Proactive dual-socket handoff on goAway opens standby, promotes cleanly, a
       onLevel() {},
       onError: (e) => errors.push(e),
     },
-    { watchdogIntervalMs: 1000 },
+    { watchdogIntervalMs: 1000, handoffDrainMs: 60 },
   );
   try {
     await live.start();
@@ -1095,10 +1095,13 @@ test("Proactive dual-socket handoff on goAway opens standby, promotes cleanly, a
     });
     await tick();
 
-    // Standby completes setup -> primary closes cleanly and standby takes over.
+    // Standby completes setup -> primary receives audioStreamEnd to drain and standby takes over.
     releaseStandbySetup();
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(primary.readyState, 3, "draining primary socket must be closed");
+    assert.ok(
+      primary.sent.some((p) => p.realtimeInput?.audioStreamEnd),
+      "draining primary socket must receive audioStreamEnd",
+    );
     assert.equal(standby.readyState, 1, "standby socket must be promoted and open");
     assert.equal(states.at(-1), "live");
 
@@ -1119,7 +1122,234 @@ test("Proactive dual-socket handoff on goAway opens standby, promotes cleanly, a
       serverContent: { inputTranscription: { text: "Next sentence." } },
     });
     await tick();
+
+    // Wait for drain timeout so primary closes cleanly without triggering reconnect.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(primary.readyState, 3, "draining primary socket must close after drain timeout");
+    assert.equal(fake.sockets.length, 2, "closing drained primary must not trigger reconnect");
     assert.deepEqual(finals, ["Boundary sentence.", "Next sentence."]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive preserves genuine repeated sentences on a normal single connection while deduplicating handoff replays", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "repeat-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { watchdogIntervalMs: 1000, handoffDrainMs: 50 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Normal single connection: two consecutive identical sentences with independent audio frames within 5s.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    first.message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    await tick();
+
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    first.message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals,
+      ["Pay attention.", "Pay attention."],
+      "normal single-connection repeats must NOT be deduplicated",
+    );
+
+    // Now trigger a goAway handoff and verify cross-connection replay deduplication.
+    first.message({
+      serverContent: { inputTranscription: { text: "Today we cover gradient descent" } },
+    });
+    await tick();
+    first.message({ goAway: { timeLeft: "5s" } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // Exact replay and suffix-prefix overlap across handoff boundary are deduplicated.
+    second.message({
+      serverContent: { inputTranscription: { text: "Today we cover gradient descent." } },
+    });
+    second.message({
+      serverContent: { inputTranscription: { text: "gradient descent and backpropagation." } },
+    });
+    await tick();
+
+    // After draining completes and a fresh non-overlapping utterance commits, normal repeats work again.
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(first.readyState, 3);
+    second.message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    second.message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "Pay attention.",
+      "Pay attention.",
+      "Today we cover gradient descent",
+      "and backpropagation.",
+      "Pay attention.",
+      "Pay attention.",
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive goAway handoff preserves draining old-socket trailing sentences and isolates old vs new interim text", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const partials = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "isolate-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim: (t) => partials.push(t),
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { watchdogIntervalMs: 1000, handoffDrainMs: 120 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket has an in-flight sentence before goAway.
+    first.message({
+      serverContent: {
+        interimInputTranscription: { text: "The first topic" },
+      },
+    });
+    await tick();
+    assert.equal(partials.at(-1), "The first topic");
+
+    // Trigger goAway -> standby opens and promotes while old socket drains.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+    assert.ok(first.sent.some((p) => p.realtimeInput?.audioStreamEnd));
+
+    // New socket emits its own interim text.
+    second.message({
+      serverContent: {
+        interimInputTranscription: { text: "Next we discuss" },
+      },
+    });
+    await tick();
+    assert.equal(partials.at(-1), "Next we discuss");
+
+    // Draining old socket emits an interim update: must NOT overwrite active socket's interim display.
+    first.message({
+      serverContent: {
+        interimInputTranscription: { text: "The first topic almost" },
+      },
+    });
+    await tick();
+    assert.equal(
+      partials.at(-1),
+      "Next we discuss",
+      "draining socket interim must not overwrite active socket interim",
+    );
+
+    // Draining old socket finishes its trailing sentence: must be preserved and must NOT clear active interim.
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "The first topic ends." },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["The first topic ends."]);
+    assert.equal(
+      partials.at(-1),
+      "Next we discuss",
+      "draining socket final must not clear active socket interim",
+    );
+
+    // New socket finishes its sentence and clears its own interim.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "Next we discuss matrices." },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "The first topic ends.",
+      "Next we discuss matrices.",
+    ]);
+    assert.equal(partials.at(-1), "");
+
+    // Second handoff: new socket finishes BEFORE old draining socket finishes -> chronological order preserved on drain timeout.
+    second.message({
+      serverContent: {
+        interimInputTranscription: { text: "Trailing thought" },
+      },
+    });
+    await tick();
+    second.message({ goAway: { timeLeft: "5s" } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.sockets.length, 3);
+    const third = fake.sockets[2];
+
+    third.message({
+      serverContent: {
+        inputTranscription: { text: "After the handoff." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals,
+      ["The first topic ends.", "Next we discuss matrices."],
+      "new socket final must defer while draining old socket still has unfinalized interim",
+    );
+
+    // Wait for drain timeout -> old socket's trailing interim promotes first, then deferred new final flushes in order.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(second.readyState, 3);
+    assert.deepEqual(finals, [
+      "The first topic ends.",
+      "Next we discuss matrices.",
+      "Trailing thought",
+      "After the handoff.",
+    ]);
     assert.deepEqual(errors, []);
   } finally {
     await live.cleanup();
