@@ -488,12 +488,6 @@ async function mountUseClassroom({
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
     }
-    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
-      if (!pendingIds || pendingIds.size === 0) return serverSegments;
-      const seen = new Set(serverSegments.map((s) => s.id));
-      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
-      return extra.length ? [...serverSegments, ...extra] : serverSegments;
-    }
     export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
       return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
     }
@@ -620,24 +614,11 @@ async function mountUseClassroom({
     export const localJournal = {
       subscribe: () => () => {},
       getStorageState: () => "unknown",
-      putSegment: async () => true,
       awaitPendingWrites: async () => {},
-      deleteSegments: async () => true,
-      loadSegments: async () => [],
     };
   `);
 
   const segmentSyncStubUrl = asModule(`
-    export function buildSegmentBatch() { return []; }
-    export function mergePendingSegments(serverSegments) {
-      return { merged: serverSegments, unsynced: [], alreadySyncedIds: [] };
-    }
-    export function reconcileBatchSendResult() {
-      return { confirmedIds: [], quarantined: [] };
-    }
-    export async function sendBatchWithIsolation() {
-      return { saved: [], quarantined: [] };
-    }
     export function splitFinalizedUtterance(text, offsetMs) {
       const trimmed = text.trim();
       if (!trimmed) return [];
