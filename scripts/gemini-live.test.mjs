@@ -1,0 +1,1029 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import ts from "typescript";
+
+const asModule = (code) =>
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+
+async function compileTs(relativePath) {
+  const source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  return ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+}
+
+const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
+const geminiLiveCode = (await compileTs("../lib/gemini-live.ts")).replace(
+  'from "./mic-capture"',
+  "from " + JSON.stringify(micUrl),
+);
+const geminiLiveUrl = asModule(geminiLiveCode);
+const { GeminiLive } = await import(geminiLiveUrl);
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function setupBrowserEnv(options = {}) {
+  const {
+    closeDelayMs = 0,
+    autoSetupComplete = true,
+    onGetUserMedia,
+  } = options;
+
+  let activeMics = 0;
+  let maxConcurrentMics = 0;
+  let getUserMediaCalls = 0;
+  const tracks = [];
+  const audios = [];
+  const captures = [];
+  const sockets = [];
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.sampleRate = 16000;
+      this.destination = {};
+      this.audioWorklet = { addModule: async () => {} };
+      this.closeCalls = 0;
+      audios.push(this);
+    }
+    createMediaStreamSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {} };
+    }
+    async resume() {}
+    async close() {
+      this.closeCalls++;
+      if (closeDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, closeDelayMs));
+      }
+      this.state = "closed";
+    }
+  }
+
+  class FakeAudioWorkletNode {
+    constructor() {
+      this.port = { postMessage() {}, onmessage: null };
+      captures.push(this);
+    }
+    connect() {}
+    disconnect() {}
+  }
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup && autoSetupComplete) {
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }),
+        );
+      }
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    emitMessage(data) {
+      this.onmessage?.({
+        data: typeof data === "string" ? data : JSON.stringify(data),
+      });
+    }
+  }
+
+  const originals = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    WebSocket: globalThis.WebSocket,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: FakeAudioWorkletNode,
+    WebSocket: FakeWebSocket,
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          getUserMediaCalls++;
+          if (onGetUserMedia) {
+            await onGetUserMedia(getUserMediaCalls);
+          }
+          activeMics++;
+          if (activeMics > maxConcurrentMics) maxConcurrentMics = activeMics;
+          const track = {
+            stopped: false,
+            onended: null,
+            stop() {
+              if (!this.stopped) {
+                this.stopped = true;
+                activeMics = Math.max(0, activeMics - 1);
+              }
+            },
+          };
+          tracks.push(track);
+          return {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+          };
+        },
+        enumerateDevices: async () => [],
+      },
+    },
+  });
+
+  return {
+    tracks,
+    audios,
+    captures,
+    sockets,
+    get activeMics() {
+      return activeMics;
+    },
+    get maxConcurrentMics() {
+      return maxConcurrentMics;
+    },
+    get getUserMediaCalls() {
+      return getUserMediaCalls;
+    },
+    restore() {
+      Object.assign(globalThis, {
+        AudioContext: originals.AudioContext,
+        AudioWorkletNode: originals.AudioWorkletNode,
+        WebSocket: originals.WebSocket,
+      });
+      if (originals.navigator) {
+        Object.defineProperty(globalThis, "navigator", originals.navigator);
+      } else {
+        delete globalThis.navigator;
+      }
+    },
+  };
+}
+
+test("Slow 12-second token and WebSocket setup completes before mic capture starts without buffer overflow", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = setupBrowserEnv({ autoSetupComplete: false });
+  const states = [];
+  const errors = [];
+
+  const live = new GeminiLive({
+    token: async () => {
+      await new Promise((r) => setTimeout(r, 12000));
+      return {
+        token: "slow-token",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      };
+    },
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+
+  try {
+    const startPromise = live.start();
+    assert.deepEqual(states, ["connecting"]);
+    assert.equal(env.getUserMediaCalls, 0);
+    await tick();
+
+    // Advance 12s for slow /api/gemini/token
+    t.mock.timers.tick(12000);
+    await tick();
+
+    // WebSocket is now open waiting for setupComplete; mic must still not have started.
+    assert.equal(env.sockets.length, 1);
+    assert.equal(env.getUserMediaCalls, 0);
+
+    // Advance 12s for slow WebSocket setupComplete (within 15s WS timeout, > 10.24s audio buffer cap)
+    t.mock.timers.tick(12000);
+    await tick();
+    assert.equal(env.getUserMediaCalls, 0);
+    assert.deepEqual(errors, []);
+
+    env.sockets[0].emitMessage({ setupComplete: {} });
+    await startPromise;
+
+    assert.equal(env.getUserMediaCalls, 1);
+    assert.deepEqual(states, ["connecting", "live"]);
+    assert.deepEqual(errors, []);
+
+    // Verify audio frames stream immediately after start() resolves.
+    env.captures[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    assert.equal(
+      env.sockets[0].sent.at(-1).realtimeInput.audio.mimeType,
+      "audio/pcm;rate=16000",
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("Post-connect reconnect enforces 80-frame cap, aborts in-flight token fetch, and preserves the real error", async () => {
+  const env = setupBrowserEnv();
+  const states = [];
+  const errors = [];
+  const tokenSignals = [];
+  let tokenAttempt = 0;
+
+  const live = new GeminiLive({
+    token: async (signal) => {
+      tokenSignals.push(signal);
+      tokenAttempt++;
+      if (tokenAttempt === 1) {
+        return {
+          token: "initial-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      }
+      // Hang during reconnect token fetch
+      return new Promise(() => {});
+    },
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+
+  try {
+    await live.start();
+    assert.equal(states.at(-1), "live");
+
+    // Simulate unexpected disconnect -> triggers reconnect()
+    env.sockets[0].close();
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+    assert.equal(tokenSignals.length, 2);
+    assert.equal(tokenSignals[1]?.aborted, false);
+
+    // Emit 81 frames (> 80 pending cap) while reconnecting
+    for (let i = 0; i < 81; i++) {
+      env.captures[0].port.onmessage({
+        data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+      });
+    }
+    await tick();
+
+    assert.equal(tokenSignals[1]?.aborted, true);
+    assert.deepEqual(errors, [
+      "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
+    ]);
+    assert.equal(states.at(-1), "stopped");
+    assert.equal(env.tracks[0].stopped, true);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("fail() during WebSocket setup or slow token() preserves the real error and settles start() promptly", async () => {
+  const env = setupBrowserEnv({ autoSetupComplete: false });
+  const errors = [];
+
+  // Case 1: Malformed WebSocket message triggers fail() during setup (before setupComplete)
+  const liveWsFail = new GeminiLive({
+    token: async () => ({
+      token: "ws-fail-token",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+
+  try {
+    const startPromise = liveWsFail.start();
+    await tick();
+    assert.equal(env.sockets.length, 1);
+
+    env.sockets[0].emitMessage("not-valid-json{{{");
+    await assert.rejects(
+      startPromise,
+      /Gemini 返回了无法解析的数据，已停止采集。/,
+    );
+    assert.deepEqual(errors, ["Gemini 返回了无法解析的数据，已停止采集。"]);
+  } finally {
+    await liveWsFail.cleanup();
+  }
+
+  // Case 2: cleanup(reason) / fail() during a slow token() aborts AbortSignal and settles start() promptly
+  const tokenErrors = [];
+  let capturedSignal;
+  const liveTokenAbort = new GeminiLive({
+    token: (signal) => {
+      capturedSignal = signal;
+      // Intentionally ignore signal to ensure GeminiLive's abortable promise wrapper still settles start()
+      return new Promise(() => {});
+    },
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => tokenErrors.push(e),
+  });
+
+  try {
+    const startedAt = Date.now();
+    const startPromise = liveTokenAbort.start();
+    await tick();
+    assert.ok(capturedSignal instanceof AbortSignal);
+    assert.equal(capturedSignal.aborted, false);
+
+    // Trigger internal fail() during slow token()
+    liveTokenAbort.fail("自定义令牌失败原因");
+    await assert.rejects(startPromise, /自定义令牌失败原因/);
+    assert.equal(capturedSignal.aborted, true);
+    assert.deepEqual(tokenErrors, ["自定义令牌失败原因"]);
+    assert.ok(Date.now() - startedAt < 500);
+  } finally {
+    await liveTokenAbort.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive.stop() and cleanup() are single-flight across concurrent callers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = setupBrowserEnv({ closeDelayMs: 120 });
+
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "stop-test-token",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+  });
+
+  try {
+    await live.start();
+
+    let stop1Done = false;
+    let stop2Done = false;
+    const stop1 = live.stop().then(() => {
+      stop1Done = true;
+    });
+    const stop2 = live.stop().then(() => {
+      stop2Done = true;
+    });
+
+    // Advance 80ms for mic.flush()
+    t.mock.timers.tick(80);
+    await tick();
+    // Advance 1000ms (< 1500ms audioStreamEnd flush) -> neither stop() may settle early
+    t.mock.timers.tick(1000);
+    await tick();
+    assert.equal(stop1Done, false);
+    assert.equal(stop2Done, false);
+
+    // Finish remaining 500ms of audioStreamEnd flush + 120ms AudioContext.close()
+    t.mock.timers.tick(500);
+    await tick();
+    assert.equal(stop1Done, false);
+    assert.equal(stop2Done, false);
+
+    t.mock.timers.tick(120);
+    await Promise.all([stop1, stop2]);
+    assert.equal(stop1Done, true);
+    assert.equal(stop2Done, true);
+
+    const streamEndCount = env.sockets[0].sent.filter(
+      (m) => m.realtimeInput?.audioStreamEnd,
+    ).length;
+    assert.equal(streamEndCount, 1);
+    assert.equal(env.audios[0].closeCalls, 1);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+// --- useClassroom hook test harness ---
+async function mountUseClassroom({
+  apiImpl,
+  geminiLiveModuleUrl = geminiLiveUrl,
+}) {
+  const stateSlots = [];
+  const refSlots = [];
+  const memoSlots = [];
+  const effectSlots = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  let mounted = true;
+  let latestHook = null;
+
+  const reactStubUrl = asModule(`
+    let runtime;
+    export function __setRuntime(r) { runtime = r; }
+    export function useState(init) { return runtime.useState(init); }
+    export function useRef(init) { return runtime.useRef(init); }
+    export function useEffect(fn, deps) { return runtime.useEffect(fn, deps); }
+    export function useCallback(fn, deps) { return runtime.useCallback(fn, deps); }
+    export function useMemo(fn, deps) { return runtime.useMemo(fn, deps); }
+  `);
+
+  const clientStubUrl = asModule(`
+    let apiFn;
+    export function __setApi(fn) { apiFn = fn; }
+    export class ApiError extends Error {
+      constructor(status, message) {
+        super(message);
+        this.status = status;
+      }
+    }
+    export function api(path, options) { return apiFn(path, options); }
+    export function downloadClassroom() {}
+    export async function readFullClassroom() {
+      return { classroom: null, segments: [], analyses: [], nextCursor: null };
+    }
+  `);
+
+  const notesStubUrl = asModule(`
+    const noop = () => {};
+    const asyncTrue = async () => true;
+    const returnFalse = () => false;
+    const stableNotes = {
+      draft: "",
+      dirty: false,
+      saveState: "saved",
+      error: "",
+      conflict: false,
+      setDraft: noop,
+      saveNow: asyncTrue,
+      flush: asyncTrue,
+      discard: noop,
+      loadClassroom: noop,
+      syncFromServer: noop,
+      hasPendingWork: returnFalse,
+    };
+    export function useNotesAutosave() {
+      return stableNotes;
+    }
+  `);
+
+  const pollingStubUrl = asModule(`
+    export function analysesChanged() { return false; }
+    export function buildClassroomPollPath(id) { return "/api/classrooms/" + id; }
+    export function hasNewerRevision() { return false; }
+    export function isClassroomPollUnchanged() { return true; }
+    export function startClassroomPolling() { return () => {}; }
+  `);
+
+  const chunksStubUrl = asModule(`
+    export class GeminiChunks {
+      async start() {}
+      async stop() {}
+      async cleanup() {}
+    }
+  `);
+
+  const prefsStubUrl = asModule(`
+    export function clearConnectionSettings() {}
+    export function readConnectionSettings(_storage, init) { return init; }
+    export function saveConnectionSettings() {}
+    export function translationKeys() { return []; }
+  `);
+
+  const keyPoolStubUrl = asModule(`
+    export class TranslationKeyPool {
+      constructor() {}
+    }
+  `);
+
+  const translationClientStubUrl = asModule(`
+    export async function translationApi() { return {}; }
+  `);
+
+  const saveQueueStubUrl = asModule(`
+    export async function drainSaves() { return true; }
+  `);
+
+  const translationConfigStubUrl = asModule(`
+    export const DEEPSEEK_URL = "https://api.deepseek.com";
+  `);
+
+  const semanticStubUrl = asModule(`
+    export function displaySegments(s) { return s; }
+  `);
+
+  const fastTranslationStubUrl = asModule(`
+    export class FastTranslator {
+      append() {}
+      async finish() {}
+      dispose() {}
+      has() { return false; }
+      retryRefinement() {}
+    }
+    export function applyRefinement(s) { return s; }
+    export function snapshotMatches() { return true; }
+  `);
+
+  const typesStubUrl = asModule(`
+    export const LIVE_MODEL = "gemini-3.5-transcribe-live";
+    export const TRANSLATION_MODEL = "deepseek-chat";
+  `);
+
+  let hookCode = await compileTs("../hooks/use-classroom.ts");
+  const replacements = [
+    ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
+    ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
+    ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(notesStubUrl)}`],
+    ['from "@/lib/classroom-polling"', `from ${JSON.stringify(pollingStubUrl)}`],
+    ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
+    ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
+    ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
+    [
+      'from "@/lib/connection-preferences"',
+      `from ${JSON.stringify(prefsStubUrl)}`,
+    ],
+    [
+      'from "@/lib/translation-key-pool"',
+      `from ${JSON.stringify(keyPoolStubUrl)}`,
+    ],
+    [
+      'from "@/lib/translation-client"',
+      `from ${JSON.stringify(translationClientStubUrl)}`,
+    ],
+    ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueStubUrl)}`],
+    [
+      'from "@/lib/translation-config"',
+      `from ${JSON.stringify(translationConfigStubUrl)}`,
+    ],
+    [
+      'from "@/lib/semantic-translation"',
+      `from ${JSON.stringify(semanticStubUrl)}`,
+    ],
+    [
+      'from "@/lib/fast-translation"',
+      `from ${JSON.stringify(fastTranslationStubUrl)}`,
+    ],
+    ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
+  ];
+  for (const [from, to] of replacements) {
+    hookCode = hookCode.replaceAll(from, to);
+  }
+
+  const reactMod = await import(reactStubUrl);
+  const clientMod = await import(clientStubUrl);
+  clientMod.__setApi(apiImpl);
+
+  const origWindow = globalThis.window;
+  const origLocalStorage = globalThis.localStorage;
+  const origLocation = globalThis.location;
+  const origQueueMicrotask = globalThis.queueMicrotask;
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.localStorage = {
+    getItem: () => null,
+    setItem() {},
+    removeItem() {},
+  };
+  globalThis.location = { href: "http://localhost:3000/" };
+
+  const { useClassroom: runClassroomHook } = await import(asModule(hookCode));
+
+  let renderScheduled = false;
+  function depsChanged(prev, next) {
+    if (!prev || !next || prev.length !== next.length) return true;
+    return prev.some((v, i) => !Object.is(v, next[i]));
+  }
+
+  function render() {
+    if (!mounted) return;
+    renderScheduled = false;
+    stateIdx = 0;
+    refIdx = 0;
+    memoIdx = 0;
+    effectIdx = 0;
+    latestHook = runClassroomHook();
+    for (const slot of effectSlots) {
+      if (slot.pending) {
+        slot.pending = false;
+        slot.cleanup?.();
+        slot.cleanup = slot.fn() ?? undefined;
+      }
+    }
+  }
+
+  function scheduleRender() {
+    if (!mounted || renderScheduled) return;
+    renderScheduled = true;
+    // Render synchronously-enough via microtask so state updates are visible after await
+    queueMicrotask(() => {
+      if (renderScheduled && mounted) render();
+    });
+  }
+
+  reactMod.__setRuntime({
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in stateSlots)) {
+        stateSlots[i] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        if (!mounted) return;
+        const val = typeof next === "function" ? next(stateSlots[i]) : next;
+        if (!Object.is(stateSlots[i], val)) {
+          stateSlots[i] = val;
+          scheduleRender();
+        }
+      };
+      return [stateSlots[i], setState];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (!(i in refSlots)) refSlots[i] = { current: init };
+      return refSlots[i];
+    },
+    useCallback(fn, deps) {
+      const i = memoIdx++;
+      if (!memoSlots[i] || depsChanged(memoSlots[i].deps, deps)) {
+        memoSlots[i] = { value: fn, deps };
+      }
+      return memoSlots[i].value;
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      if (!memoSlots[i] || depsChanged(memoSlots[i].deps, deps)) {
+        memoSlots[i] = { value: fn(), deps };
+      }
+      return memoSlots[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effectSlots[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        effectSlots[i] = {
+          fn,
+          deps,
+          cleanup: prev?.cleanup,
+          pending: true,
+        };
+      }
+    },
+  });
+
+  render();
+  // Wait for initial /api/classrooms load to clear initial busy state
+  await tick();
+  await tick();
+  if (renderScheduled) render();
+
+  return {
+    get current() {
+      if (renderScheduled) render();
+      return latestHook;
+    },
+    flushRender() {
+      if (renderScheduled) render();
+    },
+    unmount() {
+      mounted = false;
+      for (const slot of effectSlots) {
+        slot.cleanup?.();
+        slot.cleanup = undefined;
+      }
+      globalThis.window = origWindow;
+      globalThis.localStorage = origLocalStorage;
+      globalThis.location = origLocation;
+      globalThis.queueMicrotask = origQueueMicrotask;
+    },
+  };
+}
+
+test("useClassroom cancelConnect keeps busy=true during 120ms AudioContext.close and prevents concurrent microphones", async () => {
+  let secondMicStarted = false;
+  const micGate = deferred();
+  const env = setupBrowserEnv({
+    closeDelayMs: 120,
+    onGetUserMedia: async (call) => {
+      if (call === 1) {
+        // Hold first start() in connecting state after mic stream is acquired?
+        // Actually AudioContext is created right after getUserMedia resolves;
+        // we release micGate only after AudioContext is created or hold resume.
+      } else {
+        secondMicStarted = true;
+      }
+    },
+  });
+
+  // Make AudioContext.resume() pause on first session so status stays "connecting"
+  // while an AudioContext exists and takes 120ms to close!
+  const OrigAudioContext = globalThis.AudioContext;
+  let resumeCount = 0;
+  globalThis.AudioContext = class extends OrigAudioContext {
+    async resume() {
+      resumeCount++;
+      if (resumeCount === 1) {
+        await micGate.promise;
+      }
+    }
+  };
+
+  const mounted = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return {
+          id: "cls-1",
+          title: "Test",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+        };
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        return {
+          token: "tok-1",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    assert.equal(mounted.current.busy, false);
+    assert.equal(mounted.current.status, "idle");
+
+    const start1 = mounted.current.start();
+    await tick();
+    await tick();
+    mounted.flushRender();
+
+    assert.equal(mounted.current.status, "connecting");
+    assert.equal(mounted.current.busy, true);
+    assert.equal(env.activeMics, 1);
+
+    // Call cancelConnect() while AudioContext.close() will take 120ms
+    const cancelPromise = mounted.current.cancelConnect();
+    await tick();
+    mounted.flushRender();
+
+    // Must STILL be busy=true while cleanup (120ms close) is in progress!
+    assert.equal(mounted.current.busy, true);
+
+    // Attempt an overlapping start() immediately -> must be ignored!
+    await mounted.current.start();
+    assert.equal(secondMicStarted, false);
+    assert.equal(env.maxConcurrentMics, 1);
+
+    // Release resume gate and wait for 120ms close to settle
+    micGate.resolve();
+    await Promise.all([cancelPromise, start1]);
+    mounted.flushRender();
+
+    assert.equal(mounted.current.busy, false);
+    assert.equal(mounted.current.status, "idle");
+    assert.equal(env.activeMics, 0);
+    assert.equal(env.maxConcurrentMics, 1);
+  } finally {
+    micGate.resolve();
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom double stop() during 1500ms flush awaits the same promise and unlocks UI only after cleanup", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = setupBrowserEnv({ closeDelayMs: 50 });
+
+  const mounted = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return {
+          id: "cls-2",
+          title: "Test 2",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+        };
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        return {
+          token: "tok-2",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "live");
+
+    let firstSettled = false;
+    let secondSettled = false;
+    const stop1 = mounted.current.stop();
+    const stop2 = mounted.current.stop();
+    stop1.then(() => {
+      firstSettled = true;
+    });
+    stop2.then(() => {
+      secondSettled = true;
+    });
+    mounted.flushRender();
+
+    assert.equal(mounted.current.status, "stopping");
+
+    // Advance past 80ms mic.flush() + 1000ms (< 1500ms audioStreamEnd flush)
+    t.mock.timers.tick(80);
+    await tick();
+    t.mock.timers.tick(1000);
+    await tick();
+    mounted.flushRender();
+
+    assert.equal(firstSettled, false);
+    assert.equal(secondSettled, false);
+    assert.equal(mounted.current.status, "stopping");
+
+    // Complete 1500ms flush + 50ms AudioContext.close()
+    t.mock.timers.tick(500);
+    await tick();
+    t.mock.timers.tick(50);
+    await Promise.all([stop1, stop2]);
+    mounted.flushRender();
+
+    assert.equal(firstSettled, true);
+    assert.equal(secondSettled, true);
+    assert.equal(mounted.current.status, "idle");
+  } finally {
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom unmount while newClassroom() is pending never invokes live.start(), and stale callbacks are ignored", async () => {
+  // Subtest 1: Unmount during pending newClassroom()
+  const createGate = deferred();
+  let tokenCalls = 0;
+  const env = setupBrowserEnv();
+
+  const mounted1 = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return createGate.promise;
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        tokenCalls++;
+        return {
+          token: "should-not-happen",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    const startPromise = mounted1.current.start();
+    await tick();
+    // Unmount before newClassroom() resolves
+    mounted1.unmount();
+
+    createGate.resolve({
+      id: "cls-unmounted",
+      title: "Unmounted",
+      created_at: "2026-01-01T00:00:00.000Z",
+      notes: "",
+      revision: 1,
+    });
+    await startPromise;
+
+    assert.equal(tokenCalls, 0);
+    assert.equal(env.sockets.length, 0);
+    assert.equal(env.getUserMediaCalls, 0);
+  } finally {
+    env.restore();
+  }
+
+  // Subtest 2: Stale recorder callbacks after a new run are ignored, and onError is not overwritten by cancellation
+  const env2 = setupBrowserEnv();
+  const mockLiveUrl = asModule(`
+    export const instances = [];
+    export class GeminiLive {
+      constructor(callbacks) {
+        this.callbacks = callbacks;
+        instances.push(this);
+      }
+      async start() {
+        this.callbacks.onState("connecting");
+        if (instances.length === 1) {
+          this.callbacks.onError("真实的连接失败消息");
+          throw new Error("连接已取消。");
+        }
+        this.callbacks.onState("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        this.callbacks.onState("stopped");
+      }
+      async cleanup() {
+        this.callbacks.onState("stopped");
+      }
+    }
+  `);
+  const mockLiveMod = await import(mockLiveUrl);
+
+  const mounted2 = await mountUseClassroom({
+    geminiLiveModuleUrl: mockLiveUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return {
+          id: "cls-stale",
+          title: "Stale Test",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+        };
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      return {};
+    },
+  });
+
+  try {
+    // Run 1: onError reports real error, then start() throws "连接已取消。"
+    await mounted2.current.start();
+    mounted2.flushRender();
+    assert.equal(mounted2.current.error, "真实的连接失败消息");
+    assert.equal(mounted2.current.busy, false);
+    assert.equal(mounted2.current.status, "idle");
+
+    // Run 2: starts cleanly
+    await mounted2.current.start();
+    mounted2.flushRender();
+    assert.equal(mounted2.current.status, "live");
+    assert.equal(mounted2.current.error, "");
+
+    // Fire stale callbacks from Run 1 -> all must be ignored!
+    const stale = mockLiveMod.instances[0].callbacks;
+    stale.onFinal("Stale transcript sentence");
+    stale.onInterim("Stale interim");
+    stale.onLevel(0.9);
+    stale.onError("Stale error");
+    mounted2.flushRender();
+
+    assert.equal(mounted2.current.segments.length, 0);
+    assert.equal(mounted2.current.interim, "");
+    assert.equal(mounted2.current.getLevel(), 0);
+    assert.equal(mounted2.current.error, "");
+  } finally {
+    mounted2.unmount();
+    env2.restore();
+  }
+});
