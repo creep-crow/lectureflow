@@ -490,7 +490,7 @@ export function useClassroom() {
             "/api/translate",
             {
               text: fragment.text,
-              context: JSON.stringify(context),
+              context,
               ...(lookback.length ? { lookback } : {}),
             },
           );
@@ -502,7 +502,7 @@ export function useClassroom() {
           }>("/api/translate/segments", {
             fragments: window.fragments,
             drafts: window.drafts,
-            context: JSON.stringify(window.context),
+            context: window.context,
             force: true,
           });
           return result.groups;
