@@ -19,6 +19,7 @@ const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
 const {
   FastTranslator,
   completedContext,
+  draftContext,
   refinementWindow,
   snapshotMatches,
   applyRefinement,
@@ -759,4 +760,201 @@ test("snapshotMatches matches linear scan semantics across tail, head, mutated, 
       referenceSnapshotMatches(rows, expected),
     );
   }
+});
+
+test("Concurrent draft dispatch supplies in-flight English lookback in source order (S3a)", async () => {
+  for (const concurrency of [2, 3, 4, 5, 6]) {
+    const gates = new Map();
+    const seen = new Map();
+    const f = fixture({
+      concurrency: () => concurrency,
+      translate: (fragment, context, lookback) => {
+        seen.set(fragment.id, { context, lookback });
+        return new Promise((resolve) => {
+          gates.set(fragment.id, resolve);
+        });
+      },
+    });
+    try {
+      const clauses = Array.from(
+        { length: concurrency },
+        (_, i) => `Clause ${i + 1} with negation and term ${i + 1}.`,
+      );
+      clauses.forEach((text, i) => f.append(`seg-${i + 1}`, text));
+      assert.equal(
+        seen.size,
+        concurrency,
+        `all ${concurrency} fragments should dispatch immediately in parallel`,
+      );
+      for (let i = 0; i < concurrency; i++) {
+        const entry = seen.get(`seg-${i + 1}`);
+        assert.deepEqual(entry.context, []);
+        assert.deepEqual(
+          entry.lookback,
+          clauses.slice(0, i),
+          `concurrency=${concurrency} seg-${i + 1} should see all preceding in-flight clauses`,
+        );
+      }
+      for (const [id, resolve] of gates) resolve(`译文-${id}`);
+      await f.translator.finish();
+    } finally {
+      for (const resolve of gates.values()) resolve("cleanup");
+      f.translator.dispose();
+    }
+  }
+});
+
+test("Out-of-order completion preserves row order, combines completed and in-flight lookback, and refines cleanly (S3b)", async () => {
+  const gates = new Map();
+  const seen = new Map();
+  const f = fixture({
+    concurrency: () => 3,
+    translate: (fragment, context, lookback) => {
+      seen.set(fragment.id, { context, lookback });
+      return new Promise((resolve) => {
+        gates.set(fragment.id, resolve);
+      });
+    },
+    refine: async (window) => {
+      f.refines.push(window);
+      return [
+        {
+          ids: window.fragments.slice(0, 2).map((r) => r.id),
+          translation: "合并一二句",
+        },
+        {
+          ids: window.fragments.slice(2).map((r) => r.id),
+          translation: "合并三四句",
+        },
+      ];
+    },
+  });
+  try {
+    f.append("seg-1", "Do not assume the matrix is invertible");
+    f.append("seg-2", "unless its determinant is non-zero");
+    f.append("seg-3", "because singular matrices have no inverse.");
+    assert.deepEqual(seen.get("seg-1"), { context: [], lookback: [] });
+    assert.deepEqual(seen.get("seg-2"), {
+      context: [],
+      lookback: ["Do not assume the matrix is invertible"],
+    });
+    assert.deepEqual(seen.get("seg-3"), {
+      context: [],
+      lookback: [
+        "Do not assume the matrix is invertible",
+        "unless its determinant is non-zero",
+      ],
+    });
+
+    // Complete seg-2 first while seg-1 and seg-3 remain in-flight.
+    gates.get("seg-2")("除非它的行列式不为零");
+    await delay();
+    assert.deepEqual(
+      f.rows().map((r) => [r.id, r.chinese]),
+      [
+        ["seg-1", ""],
+        ["seg-2", "除非它的行列式不为零"],
+        ["seg-3", ""],
+      ],
+    );
+
+    // Dispatching seg-4 should see seg-2 in completed context and seg-1, seg-3 in lookback.
+    f.append("seg-4", "Let us check an example now.");
+    assert.deepEqual(seen.get("seg-4"), {
+      context: [
+        {
+          english: "unless its determinant is non-zero",
+          chinese: "除非它的行列式不为零",
+        },
+      ],
+      lookback: [
+        "Do not assume the matrix is invertible",
+        "because singular matrices have no inverse.",
+      ],
+    });
+
+    // Finish remaining requests out of order: seg-4, then seg-3, then seg-1.
+    gates.get("seg-4")("现在我们来看一个例子。");
+    gates.get("seg-3")("因为奇异矩阵没有逆矩阵。");
+    gates.get("seg-1")("不要假设该矩阵是可逆的");
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.rows().map((r) => r.id),
+      ["seg-1", "seg-2", "seg-3", "seg-4"],
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["seg-1", "seg-2"]);
+    assert.equal(f.rows()[0].chinese, "合并一二句");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[2].translation_group, ["seg-3", "seg-4"]);
+    assert.equal(f.rows()[2].chinese, "合并三四句");
+    assert.equal(f.rows()[3].chinese, "");
+  } finally {
+    for (const resolve of gates.values()) resolve("cleanup");
+    f.translator.dispose();
+  }
+});
+
+test("draftContext excludes merged non-anchor rows from lookback, strips private fields, and enforces combined budget", () => {
+  const rows = [
+    {
+      id: "s0",
+      english: "Zero",
+      chinese: "零",
+      translation_group: [],
+      notes: "private-note",
+      apiKey: "secret-key",
+    },
+    {
+      id: "s1",
+      english: "One",
+      chinese: "一和二",
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "Two", chinese: "", translation_group: [] },
+    {
+      id: "s3",
+      english: "Three in flight",
+      chinese: "",
+      translation_group: [],
+      notes: "private-note-3",
+      apiKey: "secret-key-3",
+    },
+    { id: "s4", english: "   ", chinese: "", translation_group: [] },
+    { id: "s5", english: "Four target", chinese: "", translation_group: [] },
+  ];
+  const ctx = draftContext(rows, "s5");
+  assert.deepEqual(ctx.completed, [
+    { english: "Zero", chinese: "零" },
+    { english: "One Two", chinese: "一和二" },
+  ]);
+  assert.deepEqual(ctx.lookback, ["Three in flight"]);
+  assert.ok(
+    ctx.completed.every((r) => Object.keys(r).join(",") === "english,chinese"),
+  );
+  assert.ok(!JSON.stringify(ctx).includes("private-note"));
+  assert.ok(!JSON.stringify(ctx).includes("secret-key"));
+
+  // Combined 8-item and 11,000-character budget across completed and lookback.
+  const mixedMany = Array.from({ length: 12 }, (_, i) => ({
+    id: `m${i}`,
+    english: `English ${i}`,
+    chinese: i % 2 === 0 ? `译文${i}` : "",
+    translation_group: [],
+  }));
+  const boundedCount = draftContext(mixedMany, "m11");
+  assert.equal(boundedCount.completed.length + boundedCount.lookback.length, 8);
+
+  const largeMixed = Array.from({ length: 10 }, (_, i) => ({
+    id: `b${i}`,
+    english: "E".repeat(2500) + i,
+    chinese: i % 2 === 0 ? "中".repeat(2500) + i : "",
+    translation_group: [],
+  }));
+  const boundedChars = draftContext(largeMixed, "b9");
+  const combinedSerialized =
+    JSON.stringify(boundedChars.completed).length +
+    JSON.stringify(boundedChars.lookback).length;
+  assert.ok(combinedSerialized <= 11000);
+  assert.ok(boundedChars.completed.length + boundedChars.lookback.length < 8);
 });

@@ -6,6 +6,10 @@ import {
 } from "./semantic-translation";
 
 export type CompletedTranslation = { english: string; chinese: string };
+export type DraftContext = {
+  completed: CompletedTranslation[];
+  lookback: string[];
+};
 export type TranslationSnapshot = Pick<
   Segment,
   "id" | "chinese" | "translation_group"
@@ -135,6 +139,64 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result.reverse();
 }
 
+/** Collect recent completed bilingual pairs and in-flight English lookback in source order within a shared budget. */
+export function draftContext(rows: Segment[], beforeId: string): DraftContext {
+  let before = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === beforeId) {
+      before = i;
+      break;
+    }
+  }
+  if (before <= 0) return { completed: [], lookback: [] };
+  const visited = new Map<string, Segment>();
+  const covered = new Set<string>();
+  const completed: CompletedTranslation[] = [];
+  const lookback: string[] = [];
+  let checkedDownTo = before;
+  let size = 4; // Reserve brackets for JSON.stringify(completed) + JSON.stringify(lookback).
+  for (let i = before - 1; i >= 0; i--) {
+    const row = rows[i];
+    visited.set(row.id, row);
+    if (!row.chinese) {
+      if (i < checkedDownTo) {
+        let k = i - 1;
+        while (k >= 0 && !rows[k].chinese) k--;
+        if (k >= 0) {
+          const ids = rows[k].translation_group;
+          if (ids?.length && ids[0] === rows[k].id) {
+            for (const id of ids) covered.add(id);
+          }
+        }
+        checkedDownTo = k;
+      }
+      if (covered.has(row.id)) continue;
+      const english = row.english.trim();
+      if (!english) continue;
+      const length = JSON.stringify(english).length + 1;
+      if (size + length > 11000 || completed.length + lookback.length === 8)
+        break;
+      lookback.push(english);
+      size += length;
+      if (completed.length + lookback.length === 8) break;
+      continue;
+    }
+    const ids = row.translation_group;
+    const english =
+      ids?.length && ids[0] === row.id && ids.every((id) => visited.has(id))
+        ? ids.map((id) => visited.get(id)!.english).join(" ")
+        : row.english;
+    const item = { english, chinese: row.chinese };
+    const length = JSON.stringify(item).length + 1;
+    if (size + length > 11000 || completed.length + lookback.length === 8)
+      break;
+    completed.push(item);
+    size += length;
+    if (completed.length + lookback.length === 8) break;
+  }
+  return { completed: completed.reverse(), lookback: lookback.reverse() };
+}
+
 /** Revisit whole existing groups, including the preceding thought, never half of a group. */
 export function refinementWindow(
   rows: Segment[],
@@ -246,6 +308,7 @@ type Callbacks = {
   translate: (
     fragment: Fragment,
     context: CompletedTranslation[],
+    lookback: string[],
   ) => Promise<string>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
@@ -301,12 +364,16 @@ export class FastTranslator {
       if (this.tasks.size >= limit) break;
       if (item.state !== "queued") continue;
       item.state = "active";
-      const context = completedContext(
+      const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
       );
       // Invocation precedes any segmentation timer, including for unfinished clauses.
-      const request = this.callbacks.translate(item.fragment, context);
+      const request = this.callbacks.translate(
+        item.fragment,
+        completed,
+        lookback,
+      );
       const task = (async () => {
         try {
           const translation = await request;
