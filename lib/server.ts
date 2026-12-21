@@ -1,11 +1,33 @@
 import { env } from "cloudflare:workers";
 import { z } from "zod";
+export type UpstreamErrorCategory = "permanent" | "rate_limit" | "transient";
+export type HttpErrorMeta = {
+  retryAfter?: string;
+  upstreamCategory?: UpstreamErrorCategory;
+  upstreamStatus?: number;
+};
+export function classifyUpstreamStatus(status: number): UpstreamErrorCategory {
+  if (status === 429) return "rate_limit";
+  if (status >= 400 && status < 500 && status !== 408) return "permanent";
+  return "transient";
+}
 export class HttpError extends Error {
+  public retryAfter?: string;
+  public upstreamCategory?: UpstreamErrorCategory;
+  public upstreamStatus?: number;
   constructor(
     public status: number,
     message: string,
+    retryAfterOrMeta?: string | HttpErrorMeta,
   ) {
     super(message);
+    if (typeof retryAfterOrMeta === "string") {
+      this.retryAfter = retryAfterOrMeta;
+    } else if (retryAfterOrMeta) {
+      this.retryAfter = retryAfterOrMeta.retryAfter;
+      this.upstreamCategory = retryAfterOrMeta.upstreamCategory;
+      this.upstreamStatus = retryAfterOrMeta.upstreamStatus;
+    }
   }
 }
 export function user(request: Request) {
@@ -59,17 +81,34 @@ export function secret(
   if (value.length > 512) throw new HttpError(400, "密钥格式不正确。");
   return value.trim();
 }
-export function json(data: unknown, status = 200) {
+export function json(
+  data: unknown,
+  status = 200,
+  headers?: Record<string, string>,
+) {
   return Response.json(data, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: { "Cache-Control": "no-store", ...headers },
   });
 }
 export async function handle(action: () => Promise<Response>) {
   try {
     return await action();
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError)
+      return json(
+        {
+          error: e.message,
+          ...(e.upstreamCategory
+            ? { upstreamCategory: e.upstreamCategory }
+            : {}),
+          ...(e.upstreamStatus !== undefined
+            ? { upstreamStatus: e.upstreamStatus }
+            : {}),
+        },
+        e.status,
+        e.retryAfter ? { "Retry-After": e.retryAfter } : undefined,
+      );
     if (e instanceof z.ZodError)
       return json(
         {
@@ -86,6 +125,7 @@ export async function handle(action: () => Promise<Response>) {
 }
 export async function upstream(response: Response, provider: string) {
   if (response.ok) return;
+  const upstreamCategory = classifyUpstreamStatus(response.status);
   const message =
     response.status === 401 || response.status === 403
       ? "密钥无效或没有模型访问权限"
@@ -93,10 +133,21 @@ export async function upstream(response: Response, provider: string) {
         ? "请求过于频繁或额度不足"
         : response.status === 404
           ? "模型不可用，请检查模型名称"
-          : "服务暂时不可用";
+          : response.status === 400
+            ? "请求参数无效"
+            : "服务暂时不可用";
+  const retryAfter =
+    response.status === 429
+      ? response.headers.get("retry-after") || undefined
+      : undefined;
   throw new HttpError(
     response.status === 429 ? 429 : 502,
     provider + "：" + message + "（" + response.status + "）。",
+    {
+      retryAfter,
+      upstreamCategory,
+      upstreamStatus: response.status,
+    },
   );
 }
 export const identifier = z.string().uuid();
