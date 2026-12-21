@@ -158,6 +158,8 @@ type Callbacks = {
 };
 
 /** Dispatch primary translation immediately. Polish only after drafts are visible. */
+const MAX_STALLED_REFINES = 3;
+
 export class FastTranslator {
   private pending = new Map<
     string,
@@ -169,6 +171,7 @@ export class FastTranslator {
   private timer?: ReturnType<typeof setTimeout>;
   private dirtySince = 0;
   private refineFailed = false;
+  private stalledRefines = 0;
   private disposed = false;
   private finishing?: Promise<void>;
   constructor(
@@ -215,6 +218,7 @@ export class FastTranslator {
           this.dirty.add(item.fragment.id);
           this.dirtySince ||= Date.now();
           this.refineFailed = false;
+          this.stalledRefines = 0;
         } catch (error) {
           if (this.disposed) return;
           item.state = "failed";
@@ -267,12 +271,19 @@ export class FastTranslator {
         const groups = await this.callbacks.refine(window);
         if (this.disposed) return false;
         validateGroups(window.fragments, groups, true);
-        if (!snapshotMatches(this.callbacks.snapshot(), window.expected))
+        if (!snapshotMatches(this.callbacks.snapshot(), window.expected)) {
+          this.handleStalledRefine(ids);
           return false;
+        }
         const applied = await this.callbacks.onRefined(window, groups);
-        if (this.disposed || !applied) return false;
+        if (this.disposed) return false;
+        if (!applied) {
+          this.handleStalledRefine(ids);
+          return false;
+        }
         ids.forEach((id) => this.dirty.delete(id));
         this.dirtySince = this.dirty.size ? Date.now() : 0;
+        this.stalledRefines = 0;
         return true;
       } catch (error) {
         if (this.disposed) return false;
@@ -293,6 +304,16 @@ export class FastTranslator {
     this.notify();
     return task;
   }
+  private handleStalledRefine(ids: string[]) {
+    if (++this.stalledRefines >= MAX_STALLED_REFINES) {
+      this.refineFailed = true;
+      this.callbacks.onError(
+        "译文内容持续变化，暂未应用整理结果。",
+        ids,
+        "refine",
+      );
+    }
+  }
   retryRefinement(id: string) {
     this.retryRefinements([id]);
   }
@@ -301,6 +322,7 @@ export class FastTranslator {
     ids.forEach((id) => this.dirty.add(id));
     this.dirtySince ||= Date.now();
     this.refineFailed = false;
+    this.stalledRefines = 0;
     void this.polish();
   }
   finish() {
@@ -314,15 +336,9 @@ export class FastTranslator {
         await Promise.all([...this.tasks]);
       await this.refineTask;
       // Failed initial translations and failed polishing are retried explicitly.
-      let retries = 0;
       while (this.dirty.size && !this.refineFailed && !this.disposed) {
         if (!refinementWindow(this.callbacks.snapshot(), this.dirty)) break;
-        const applied = await this.polish();
-        if (applied) {
-          retries = 0;
-        } else if (++retries >= 3) {
-          break;
-        }
+        await this.polish();
       }
     })().finally(() => {
       this.finishing = undefined;

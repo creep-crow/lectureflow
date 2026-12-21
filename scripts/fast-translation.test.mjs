@@ -389,19 +389,49 @@ test("Snapshot drift during async onRefined retains dirty IDs and retries automa
     f.translator.dispose();
   }
 });
-test("finish() bounds retries if onRefined repeatedly returns false", async () => {
+test("finish() bounds retries if onRefined repeatedly returns false, clears busy state, and supports manual retry", async () => {
   let attempts = 0;
-  const f = fixture({
-    onRefined: async () => {
-      attempts++;
-      return false;
+  let allowApply = false;
+  const f = fixture(
+    {
+      onRefined: async (window, groups) => {
+        attempts++;
+        if (!allowApply) return false;
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
     },
-  });
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
   try {
     f.append("a", "First clause");
     await f.translator.finish();
     assert.equal(attempts, 3);
     assert.equal(f.rows()[0].chinese, "初译a");
+    assert.equal(f.errors.length, 1);
+    assert.deepEqual(f.errors[0][1], ["a"]);
+    assert.equal(f.errors[0][2], "refine");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(attempts, 3);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    f.setRows(
+      f.rows().map((r) => (r.id === "a" ? { ...r, chinese: "最新初译a" } : r)),
+    );
+    allowApply = true;
+    f.translator.retryRefinement("a");
+    await f.translator.finish();
+    assert.equal(attempts, 4);
+    assert.equal(f.refines.at(-1).drafts[0].translation, "最新初译a");
+    assert.equal(f.rows()[0].chinese, "润色后的连贯译文");
+    assert.deepEqual(f.rows()[0].translation_group, ["a"]);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
   } finally {
     f.translator.dispose();
   }
