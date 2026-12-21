@@ -4,22 +4,49 @@
 
 ## Windows：双击即可
 
-1. 从 GitHub 下载源码 ZIP，**解压全部文件**到可写的文件夹。
-2. 双击根目录的 **start.cmd**。不要以管理员身份运行。
-3. 首次启动会检查 Node.js 和 npm；缺少时从 npmmirror 下载项目内的 Node.js 24，失败自动尝试华为云镜像，核对 SHA256 后解压。随后通过 npmmirror 安装锁定依赖、构建、初始化本地数据库，自动打开浏览器。
-4. 在网页“连接设置”填写 Gemini 和翻译接口的密钥。无需填写 Sites ID 或登录 ChatGPT。
+1. 前往 [GitHub Releases](https://github.com/creep-crow/lectureflow/releases) 下载最新版本的 `lectureflow-vX.Y.Z.zip` 和 `SHA256SUMS.txt`。
+2. 在 PowerShell 中核对 SHA256 校验值（与 `SHA256SUMS.txt` 中对应行一致后再解压）：
+
+```powershell
+Get-FileHash .\lectureflow-vX.Y.Z.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+3. **解压全部文件**到可写的文件夹。
+4. 双击根目录的 **start.cmd**。不要以管理员身份运行。
+5. 首次启动会检查 Node.js 和 npm；缺少时从 npmmirror 下载项目内的 Node.js 24，失败自动尝试华为云镜像，核对 SHA256 后解压。随后通过 npmmirror 安装锁定依赖、构建、初始化本地数据库，自动打开浏览器。
+6. 在网页“连接设置”填写 Gemini 和翻译接口的密钥。无需填写 Sites ID 或登录 ChatGPT。
 
 保留启动窗口。按 Ctrl+C 停止本次启动的后台；再次启动保留课堂与设置。重复双击会打开已有服务，不会再启动一份后台。
 
 ## macOS / Linux
 
-在解压后的目录运行：
+1. 前往 [GitHub Releases](https://github.com/creep-crow/lectureflow/releases) 下载最新版本的 `lectureflow-vX.Y.Z.tar.gz`（或 `.zip`）与 `SHA256SUMS.txt`，放在同一目录后校验完整性并解压：
 
 ```sh
+# Linux
+sha256sum --ignore-missing -c SHA256SUMS.txt
+tar -xzf lectureflow-vX.Y.Z.tar.gz
+
+# macOS
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+tar -xzf lectureflow-vX.Y.Z.tar.gz
+```
+
+2. 进入解压后的目录运行：
+
+```sh
+cd lectureflow-vX.Y.Z
 bash start.sh
 ```
 
 脚本优先使用已有合适的 Node.js / npm，否则下载并校验项目内的 Node.js 24。首次下载需要系统 curl、tar 及 sha256sum 或 shasum；桌面环境缺少自动打开工具时，手动访问终端显示的网址即可。
+
+如需进一步验证发布包的 SLSA 构建来源证明（需安装 [GitHub CLI](https://cli.github.com/)）：
+
+```sh
+gh attestation verify lectureflow-vX.Y.Z.tar.gz -R creep-crow/lectureflow
+```
 
 ## 常用选项
 

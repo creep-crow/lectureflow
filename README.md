@@ -4,7 +4,7 @@
 通过系统麦克风实时转写英文课堂，先显示中文初译，再结合前文拼接、断句和润色；使用支持 MCP 的 AI 助手读取课堂并保存总结分析。
 
 
-**Windows：下载并解压源码，双击 `start.cmd`。macOS / Linux：运行 `bash start.sh`。** 首次启动后在网页填写自己的 Gemini 和翻译密钥。详细步骤见[本地一键运行](docs/LOCAL.md)。
+**Windows：从 [GitHub Releases](https://github.com/creep-crow/lectureflow/releases) 下载对应版本的 `.zip` 压缩包与 `SHA256SUMS.txt`，核对 SHA256 后解压并双击 `start.cmd`。macOS / Linux：下载 `.tar.gz`（或 `.zip`）与 `SHA256SUMS.txt`，核对 SHA256 后解压并运行 `bash start.sh`。** 首次启动后在网页填写自己的 Gemini 和翻译密钥。详细步骤与校验命令见[本地一键运行](docs/LOCAL.md)。
 
 ## 功能
 
@@ -75,7 +75,8 @@ npm run typecheck
 npm run lint
 npm test
 npm run build
-node scripts/verify-release.mjs
+npm run verify:release
+npm run package:release
 ```
 
 本地后台启动后，可运行 `npm run test:integration` 和 `npm run test:mcp`。后者使用官方 MCP SDK 验证 stdio / Streamable HTTP、多个同时连接的客户端、只读限制、分页和总结写回，不调用外部模型。测试会创建并移入回收站测试课堂。真实 Gemini Live 和 DeepSeek 调用曾验证通过；真实接口脚本会使用自己的密钥和额度，不属于普通测试。

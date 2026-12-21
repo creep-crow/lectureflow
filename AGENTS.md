@@ -96,6 +96,37 @@ This repository uses `husky` and `lint-staged` (configured in `package.json` and
 - The `prepare` script (`husky || true`) installs hooks automatically on `npm ci` / `npm install` while remaining safe in non-git or archive installs.
 - Do not bypass pre-commit checks with `--no-verify` unless explicitly requested.
 
+## Release Workflow & Local Packaging Check
+
+Tag-triggered releases are automated by `.github/workflows/release.yml`:
+
+- Pushing a semantic version tag matching `v[0-9]+.[0-9]+.[0-9]+` triggers a split-job workflow:
+  1. `verify-and-package` (read-only `contents: read`): validates tag parity against `package.json` and `CHANGELOG.md`, runs `npm ci`, `typecheck`, `lint`, `test`, `build`, and `verify:release`, packages versioned `.zip` and `.tar.gz` archives honoring `.gitattributes` line endings (`CRLF` for `.cmd`/`.ps1`, `LF` for `.sh`/`.conf`), generates `SHA256SUMS.txt` and `RELEASE_NOTES.md`, verifies checksums, and uploads staged artifacts.
+  2. `publish-release` (`contents: write`, `id-token: write`, `attestations: write`, tag pushes only): downloads staged artifacts, re-verifies `SHA256SUMS.txt`, runs `actions/attest-build-provenance` on the archives and `SHA256SUMS.txt`, and publishes the GitHub Release via `gh release create`.
+- `workflow_dispatch` runs `verify-and-package` in dry-run mode (uploading staged artifacts for inspection) and skips `publish-release`.
+
+Before cutting and pushing a release tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`), run the local release packaging and checksum verification check:
+
+```sh
+# 1. Verify release hygiene after building
+npm run build
+npm run verify:release
+
+# 2. Validate tag/package.json/CHANGELOG.md parity, build archives, and generate SHA256SUMS.txt
+npm run package:release
+
+# 3. Verify generated SHA256 checksums
+node scripts/package-release.mjs --verify-only --out-dir release-artifacts
+# Or on Linux / macOS:
+(cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+```
+
+To test metadata validation for a specific candidate tag without writing archives:
+
+```sh
+node scripts/package-release.mjs --check-only --tag v1.2.1
+```
+
 ## Full Local Verification Sequence
 
 Before opening or updating a pull request, run:
