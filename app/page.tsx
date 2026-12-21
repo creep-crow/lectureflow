@@ -92,6 +92,7 @@ export default function Home() {
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
+  const assistantCollapsedRef = useRef(assistantCollapsed);
   const programmaticScroll = useRef(false);
   const layoutShiftGuard = useRef(false);
   const layoutShiftFrames = useRef<[number | null, number | null]>([
@@ -103,6 +104,9 @@ export default function Home() {
   useEffect(() => {
     followRef.current = follow;
   }, [follow]);
+  useEffect(() => {
+    assistantCollapsedRef.current = assistantCollapsed;
+  }, [assistantCollapsed]);
   useEffect(() => {
     const frames = layoutShiftFrames.current;
     return () => {
@@ -174,12 +178,11 @@ export default function Home() {
       prev === decision.nextFollow ? prev : decision.nextFollow,
     );
   }
-  function toggleAssistantPanel() {
+  function startLayoutShiftGuard() {
     const [firstFrame, secondFrame] = layoutShiftFrames.current;
     if (firstFrame !== null) cancelAnimationFrame(firstFrame);
     if (secondFrame !== null) cancelAnimationFrame(secondFrame);
     layoutShiftGuard.current = true;
-    setAssistantCollapsed((v) => !v);
     layoutShiftFrames.current[0] = requestAnimationFrame(() => {
       layoutShiftFrames.current[0] = null;
       layoutShiftFrames.current[1] = requestAnimationFrame(() => {
@@ -195,6 +198,20 @@ export default function Home() {
         }
       });
     });
+  }
+  function toggleAssistantPanel() {
+    const next = !assistantCollapsedRef.current;
+    assistantCollapsedRef.current = next;
+    startLayoutShiftGuard();
+    setAssistantCollapsed(next);
+  }
+  function revealNotesPanel() {
+    if (assistantCollapsedRef.current) {
+      assistantCollapsedRef.current = false;
+      startLayoutShiftGuard();
+      setAssistantCollapsed(false);
+    }
+    setActiveTab("notes");
   }
   function jumpToLatest() {
     followRef.current = true;
@@ -247,8 +264,8 @@ export default function Home() {
   }
   async function create() {
     if (!(await c.flushNotes())) {
+      revealNotesPanel();
       setNewOpen(false);
-      setActiveTab("notes");
       return;
     }
     try {
@@ -256,13 +273,16 @@ export default function Home() {
       setNewOpen(false);
       setTitle("");
     } catch (e) {
+      if (c.hasPendingNotes()) {
+        revealNotesPanel();
+      }
       c.setError((e as Error).message);
     }
   }
   function beforeNavigate(): boolean | Promise<boolean> {
     if (!c.hasPendingNotes()) return true;
     return c.flushNotes().then((ok) => {
-      if (!ok) setActiveTab("notes");
+      if (!ok) revealNotesPanel();
       return ok;
     });
   }
@@ -270,26 +290,29 @@ export default function Home() {
     if (await c.flushNotes()) {
       router.push("/records");
     } else {
-      setActiveTab("notes");
+      revealNotesPanel();
     }
   }
   async function switchClassroom(id: string) {
     if (id === c.current?.id && !c.demo) return;
     if (!(await c.flushNotes())) {
-      setActiveTab("notes");
+      revealNotesPanel();
       return;
     }
     const switched = await c.loadClassroom(id);
     if (!switched && c.hasPendingNotes()) {
-      setActiveTab("notes");
+      revealNotesPanel();
     }
   }
   async function enterDemo() {
     if (!(await c.flushNotes())) {
-      setActiveTab("notes");
+      revealNotesPanel();
       return;
     }
-    await c.showDemo();
+    const entered = await c.showDemo();
+    if (!entered && c.hasPendingNotes()) {
+      revealNotesPanel();
+    }
   }
   function openMcp(value: boolean) {
     if (value) {
@@ -418,9 +441,26 @@ export default function Home() {
                 <PanelRightClose size={15} aria-hidden="true" />
               )}
               {assistantCollapsed ? "展开助手" : "收起助手"}
-              {assistantCollapsed && c.dirty && (
-                <span className="unsaved-dot" aria-label="有未保存笔记" />
-              )}
+              {assistantCollapsed &&
+                (c.dirty ||
+                  c.notesSaveState === "error" ||
+                  c.notesConflict) && (
+                  <span
+                    className="unsaved-dot"
+                    style={
+                      c.notesSaveState === "error" || c.notesConflict
+                        ? { background: "var(--destructive)" }
+                        : undefined
+                    }
+                    aria-label={
+                      c.notesConflict
+                        ? "笔记存在版本冲突"
+                        : c.notesSaveState === "error"
+                          ? "笔记保存失败"
+                          : "有未保存笔记"
+                    }
+                  />
+                )}
             </button>
           </div>
         </section>
