@@ -309,32 +309,6 @@ export function computeResumeBase(
   const last = segments.at(-1)?.offset_ms;
   return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
 }
-export function mergePendingSegments(
-  serverSegments: Segment[],
-  localSegments: Segment[],
-  pendingIds?: ReadonlySet<string>,
-): Segment[] {
-  if (!pendingIds?.size) return serverSegments;
-  const localById = new Map<string, Segment>();
-  for (const s of localSegments) {
-    if (pendingIds.has(s.id)) localById.set(s.id, s);
-  }
-  if (!localById.size) return serverSegments;
-  const seen = new Set<string>();
-  const merged = serverSegments.map((s) => {
-    const local = localById.get(s.id);
-    if (!local) return s;
-    seen.add(s.id);
-    return local;
-  });
-  for (const s of localSegments) {
-    if (pendingIds.has(s.id) && !seen.has(s.id)) {
-      seen.add(s.id);
-      merged.push(s);
-    }
-  }
-  return merged;
-}
 export async function refreshClassroomIfStale({
   classroom,
   segments,

@@ -1,9 +1,6 @@
-import type { Segment } from "./classroom-types";
-
 export const JOURNAL_DB_NAME = "lectureflow-journal";
 export const JOURNAL_DB_VERSION = 1;
 export const NOTES_STORE_NAME = "notes";
-export const SEGMENTS_STORE_NAME = "segments";
 
 export type JournalStorageState = "unknown" | "available" | "unavailable";
 
@@ -15,15 +12,6 @@ export type JournalNoteEntry = {
   writeId?: string;
 };
 
-export type JournalSegmentEntry = {
-  id: string;
-  classroomId: string;
-  segment: Segment;
-  enqueuedAt: number;
-  quarantined?: boolean;
-  quarantineReason?: string;
-};
-
 export type JournalBackend = {
   getNote(classroomId: string): Promise<JournalNoteEntry | null>;
   putNote(entry: JournalNoteEntry): Promise<void>;
@@ -31,9 +19,6 @@ export type JournalBackend = {
     classroomId: string,
     expectedWriteId?: string | null,
   ): Promise<void>;
-  listSegments(classroomId: string): Promise<JournalSegmentEntry[]>;
-  putSegment(entry: JournalSegmentEntry): Promise<void>;
-  deleteSegments(ids: string[]): Promise<void>;
 };
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
@@ -81,12 +66,6 @@ export function createIndexedDbBackend(
         const db = request.result;
         if (!db.objectStoreNames.contains(NOTES_STORE_NAME)) {
           db.createObjectStore(NOTES_STORE_NAME, { keyPath: "classroomId" });
-        }
-        if (!db.objectStoreNames.contains(SEGMENTS_STORE_NAME)) {
-          const store = db.createObjectStore(SEGMENTS_STORE_NAME, {
-            keyPath: "id",
-          });
-          store.createIndex("by_classroom", "classroomId", { unique: false });
         }
       };
       request.onsuccess = () => {
@@ -146,37 +125,6 @@ export function createIndexedDbBackend(
             store.delete(classroomId);
           }
         };
-      }
-      await transactionDone(tx);
-    },
-    async listSegments(classroomId) {
-      const db = await openDb();
-      const tx = db.transaction(SEGMENTS_STORE_NAME, "readonly");
-      const store = tx.objectStore(SEGMENTS_STORE_NAME);
-      const index = store.index("by_classroom");
-      const rows = await requestToPromise<JournalSegmentEntry[]>(
-        index.getAll(classroomId),
-      );
-      await transactionDone(tx);
-      return rows.sort(
-        (a, b) =>
-          a.segment.offset_ms - b.segment.offset_ms ||
-          a.enqueuedAt - b.enqueuedAt,
-      );
-    },
-    async putSegment(entry) {
-      const db = await openDb();
-      const tx = db.transaction(SEGMENTS_STORE_NAME, "readwrite");
-      tx.objectStore(SEGMENTS_STORE_NAME).put(entry);
-      await transactionDone(tx);
-    },
-    async deleteSegments(ids) {
-      if (!ids.length) return;
-      const db = await openDb();
-      const tx = db.transaction(SEGMENTS_STORE_NAME, "readwrite");
-      const store = tx.objectStore(SEGMENTS_STORE_NAME);
-      for (const id of ids) {
-        store.delete(id);
       }
       await transactionDone(tx);
     },
@@ -266,52 +214,6 @@ export class LocalJournal {
     return this.enqueueWrite(() =>
       this.backend.deleteNote(classroomId, expectedWriteId),
     );
-  }
-
-  async loadSegments(classroomId: string): Promise<JournalSegmentEntry[]> {
-    try {
-      const rows = await this.backend.listSegments(classroomId);
-      this.setStorageState("available");
-      return rows;
-    } catch {
-      this.setStorageState("unavailable");
-      return [];
-    }
-  }
-
-  putSegment(
-    classroomId: string,
-    segment: Segment,
-    options: { quarantined?: boolean; quarantineReason?: string } = {},
-  ): Promise<boolean> {
-    const cleanSegment: Segment = {
-      id: segment.id,
-      offset_ms: segment.offset_ms,
-      english: segment.english,
-      chinese: segment.chinese,
-      ...(segment.translation_group !== undefined
-        ? { translation_group: segment.translation_group }
-        : {}),
-    };
-    return this.enqueueWrite(() =>
-      this.backend.putSegment({
-        id: cleanSegment.id,
-        classroomId,
-        segment: cleanSegment,
-        enqueuedAt: Date.now(),
-        ...(options.quarantined
-          ? {
-              quarantined: true,
-              quarantineReason: options.quarantineReason ?? "服务器拒绝该分段。",
-            }
-          : {}),
-      }),
-    );
-  }
-
-  deleteSegments(ids: string[]): Promise<boolean> {
-    if (!ids.length) return Promise.resolve(true);
-    return this.enqueueWrite(() => this.backend.deleteSegments(ids));
   }
 }
 

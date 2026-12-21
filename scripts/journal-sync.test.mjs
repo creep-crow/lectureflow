@@ -72,24 +72,9 @@ const {
   normalizeSegmentForSave,
 } = await import(saveQueueUrl);
 
-const segmentSyncUrl = toDataUrl(
-  await compileTs("../lib/segment-sync.ts", [
-    [/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`],
-    [
-      /from\s+"\.\/semantic-translation"/g,
-      `from ${JSON.stringify(semanticTranslationUrl)}`,
-    ],
-  ]),
-);
-const {
-  MAX_SEGMENT_ENGLISH_LENGTH,
-  MAX_SEGMENT_BATCH_BYTES,
-  splitFinalizedUtterance,
-  buildSegmentBatch,
-  reconcileBatchSendResult,
-  sendBatchWithIsolation,
-  mergePendingSegments,
-} = await import(segmentSyncUrl);
+const segmentSyncUrl = toDataUrl(await compileTs("../lib/segment-sync.ts"));
+const { MAX_SEGMENT_ENGLISH_LENGTH, splitFinalizedUtterance } =
+  await import(segmentSyncUrl);
 
 const notesAutosaveUrl = toDataUrl(
   await compileTs("../lib/notes-autosave.ts", [
@@ -124,10 +109,8 @@ const { isAuthErrorMessage, reauthenticateInline } = await import(reauthUrl);
 
 function createMemoryBackend() {
   const notes = new Map();
-  const segments = new Map();
   return {
     notes,
-    segments,
     async getNote(classroomId) {
       return notes.get(classroomId) ?? null;
     },
@@ -148,21 +131,6 @@ function createMemoryBackend() {
       ) {
         notes.delete(classroomId);
       }
-    },
-    async listSegments(classroomId) {
-      return [...segments.values()]
-        .filter((item) => item.classroomId === classroomId)
-        .sort(
-          (a, b) =>
-            a.segment.offset_ms - b.segment.offset_ms ||
-            a.enqueuedAt - b.enqueuedAt,
-        );
-    },
-    async putSegment(entry) {
-      segments.set(entry.id, { ...entry, segment: { ...entry.segment } });
-    },
-    async deleteSegments(ids) {
-      for (const id of ids) segments.delete(id);
     },
   };
 }
@@ -192,17 +160,6 @@ test("LocalJournal persists, restores, clears entries, and degrades gracefully w
     { draft: "本地草稿", baseRevision: 2 },
   );
 
-  await journal.putSegment("cls-1", {
-    id: "seg-1",
-    offset_ms: 1000,
-    english: "Hello world",
-    chinese: "",
-  });
-  assert.equal((await journal.loadSegments("cls-1")).length, 1);
-
-  await journal.deleteSegments(["seg-1"]);
-  assert.equal((await journal.loadSegments("cls-1")).length, 0);
-
   await journal.clearNoteDraft("cls-1");
   assert.equal(await journal.loadNoteDraft("cls-1"), null);
 
@@ -217,15 +174,6 @@ test("LocalJournal persists, restores, clears entries, and degrades gracefully w
     async deleteNote() {
       throw new Error("QuotaExceededError");
     },
-    async listSegments() {
-      throw new Error("SecurityError");
-    },
-    async putSegment() {
-      throw new Error("QuotaExceededError");
-    },
-    async deleteSegments() {
-      throw new Error("QuotaExceededError");
-    },
   });
   const states = [];
   failingJournal.subscribe(() => states.push(failingJournal.getStorageState()));
@@ -233,7 +181,6 @@ test("LocalJournal persists, restores, clears entries, and degrades gracefully w
   assert.equal(failingJournal.getStorageState(), "unavailable");
   assert.deepEqual(states, ["unavailable"]);
   assert.equal(await failingJournal.loadNoteDraft("cls-1"), null);
-  assert.deepEqual(await failingJournal.loadSegments("cls-1"), []);
 });
 
 test("splitFinalizedUtterance splits a 15,000-char utterance into valid segments <= 12,000 chars with chronological offset_ms", () => {
@@ -254,392 +201,7 @@ test("splitFinalizedUtterance splits a 15,000-char utterance into valid segments
   assert.equal(parts.map((p) => p.english).join(" ").length > 14000, true);
 });
 
-test("buildSegmentBatch splits 60 large segments totaling > 1,000,000 UTF-8 bytes into byte-bounded batches under server cap", () => {
-  const queue = new Map();
-  // 60 segments * ~22,000 bytes each ≈ 1.32 MB (> 1,000,000 bytes)
-  const bigChinese = "中".repeat(7000); // 21,000 UTF-8 bytes
-  let totalBytes = 0;
-  for (let i = 0; i < 60; i++) {
-    const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
-    const segment = {
-      id,
-      offset_ms: i * 1000,
-      english: "A".repeat(1200),
-      chinese: bigChinese,
-    };
-    totalBytes += Buffer.byteLength(JSON.stringify(segment), "utf8");
-    queue.set(id, { classroomId: "cls-1", segment });
-  }
-  assert.ok(totalBytes > 1_000_000);
-
-  const batches = [];
-  while (queue.size > 0) {
-    const batch = buildSegmentBatch(queue);
-    assert.ok(batch && batch.items.length > 0);
-    assert.ok(batch.byteLength <= MAX_SEGMENT_BATCH_BYTES);
-    assert.ok(batch.byteLength < 1_000_000);
-    batches.push(batch);
-    for (const item of batch.items) {
-      queue.delete(item.segment.id);
-    }
-  }
-  assert.ok(batches.length >= 2);
-  assert.equal(
-    batches.reduce((sum, b) => sum + b.items.length, 0),
-    60,
-  );
-});
-
-test("buildSegmentBatch keeps translation_group source references valid and avoids livelock", () => {
-  const queue = new Map([
-    [
-      "anchor",
-      {
-        classroomId: "cls-1",
-        segment: {
-          id: "anchor",
-          offset_ms: 1000,
-          english: "Part 1",
-          chinese: "合译",
-          translation_group: ["anchor", "tail"],
-        },
-      },
-    ],
-    [
-      "tail",
-      {
-        classroomId: "cls-1",
-        segment: {
-          id: "tail",
-          offset_ms: 2000,
-          english: "Part 2",
-          chinese: "",
-        },
-      },
-    ],
-  ]);
-
-  // Even with maxItems = 1, tail is pulled before anchor so tail flushes first,
-  // then anchor flushes with its full translation_group on the next batch.
-  const firstBatch = buildSegmentBatch(queue, 1, MAX_SEGMENT_BATCH_BYTES);
-  assert.equal(firstBatch.items[0].segment.id, "tail");
-  assert.equal(firstBatch.deferredIds.size, 0);
-  queue.delete("tail");
-
-  const secondBatch = buildSegmentBatch(queue, 1, MAX_SEGMENT_BATCH_BYTES);
-  assert.equal(secondBatch.items[0].segment.id, "anchor");
-  assert.equal(secondBatch.deferredIds.size, 0);
-  assert.deepEqual(secondBatch.wireSegments[0].translation_group, [
-    "anchor",
-    "tail",
-  ]);
-});
-
-test("sendBatchWithIsolation quarantines HTTP 400/422 failing segment while valid segments still sync", async () => {
-  const items = [
-    {
-      classroomId: "cls-1",
-      segment: { id: "ok-1", offset_ms: 1000, english: "Valid one", chinese: "" },
-    },
-    {
-      classroomId: "cls-1",
-      segment: { id: "bad-422", offset_ms: 2000, english: "Bad segment", chinese: "" },
-    },
-    {
-      classroomId: "cls-1",
-      segment: { id: "ok-2", offset_ms: 3000, english: "Valid two", chinese: "" },
-    },
-  ];
-  const queue = new Map(items.map((item) => [item.segment.id, item]));
-  const persisted = [];
-
-  const result = await sendBatchWithIsolation(
-    items,
-    queue,
-    async (_classroomId, wireSegments) => {
-      if (wireSegments.some((s) => s.id === "bad-422")) {
-        throw new ApiError(422, "分段格式无效。");
-      }
-      persisted.push(...wireSegments.map((s) => s.id));
-    },
-  );
-
-  assert.equal(result.fatalError, null);
-  assert.deepEqual(
-    result.saved.map((i) => i.segment.id),
-    ["ok-1", "ok-2"],
-  );
-  assert.deepEqual(persisted, ["ok-1", "ok-2"]);
-  assert.equal(result.quarantined.length, 1);
-  assert.equal(result.quarantined[0].id, "bad-422");
-  assert.equal(result.quarantined[0].status, 422);
-  assert.equal(result.quarantined[0].item, items[1]);
-});
-
-test("stale delayed 400/422 failure does not delete, overwrite, or quarantine a newer queued version of the same segment (survives reload)", async () => {
-  const backend = createMemoryBackend();
-  const journal = new LocalJournal(backend);
-  const classroomId = "cls-1";
-  const queue = new Map();
-
-  const enqueue = (segment) => {
-    const item = { classroomId, segment };
-    queue.set(segment.id, item);
-    void journal.putSegment(classroomId, segment);
-    return item;
-  };
-
-  const okItem = enqueue({
-    id: "ok-1",
-    offset_ms: 1000,
-    english: "Valid segment",
-    chinese: "有效分段",
-  });
-  const segV1 = {
-    id: "seg-race",
-    offset_ms: 2000,
-    english: "Original v1 text",
-    chinese: "",
-  };
-  const itemV1 = enqueue(segV1);
-  await journal.awaitPendingWrites();
-
-  const batch = buildSegmentBatch(queue);
-  assert.ok(batch);
-
-  let releaseStaleFailure;
-  const staleFailureGate = new Promise((resolve) => {
-    releaseStaleFailure = resolve;
-  });
-
-  const persistedOnServer = [];
-  const flushPromise = sendBatchWithIsolation(
-    batch.items,
-    queue,
-    async (_classroomId, wireSegments) => {
-      if (wireSegments.some((s) => s.id === "seg-race")) {
-        await staleFailureGate;
-        throw new ApiError(422, "旧版分段校验失败");
-      }
-      persistedOnServer.push(...wireSegments);
-    },
-  );
-
-  // While v1 is still in flight, draft translation / user correction enqueues v2.
-  const segV2 = {
-    id: "seg-race",
-    offset_ms: 2000,
-    english: "Corrected v2 text",
-    chinese: "已完成的新初译",
-  };
-  const itemV2 = enqueue(segV2);
-  await journal.awaitPendingWrites();
-
-  // Now the delayed v1 request returns HTTP 422.
-  releaseStaleFailure();
-  const result = await flushPromise;
-
-  assert.equal(result.fatalError, null);
-  assert.deepEqual(result.saved, [okItem]);
-  assert.equal(result.quarantined.length, 1);
-  assert.equal(result.quarantined[0].item, itemV1);
-
-  const reconciled = reconcileBatchSendResult(result, queue);
-  assert.deepEqual(reconciled.confirmedIds, ["ok-1"]);
-  assert.deepEqual(reconciled.quarantined, []);
-  assert.deepEqual(reconciled.staleQuarantinedIds, ["seg-race"]);
-
-  if (reconciled.confirmedIds.length) {
-    await journal.deleteSegments(reconciled.confirmedIds);
-  }
-  for (const q of reconciled.quarantined) {
-    await journal.putSegment(q.classroomId, q.segment, {
-      quarantined: true,
-      quarantineReason: q.reason,
-    });
-  }
-  await journal.awaitPendingWrites();
-
-  // v2 must still be queued (not deleted by stale v1 failure).
-  assert.equal(queue.get("seg-race"), itemV2);
-  assert.equal(queue.has("ok-1"), false);
-
-  // Simulate page reload: restore from LocalJournal and merge with server segments.
-  const reloadedEntries = await journal.loadSegments(classroomId);
-  const reloadedQuarantined = reloadedEntries.filter((e) => e.quarantined);
-  const reloadedPending = reloadedEntries
-    .filter((e) => !e.quarantined)
-    .map((e) => e.segment);
-
-  assert.deepEqual(reloadedQuarantined, []);
-  assert.equal(reloadedPending.length, 1);
-  assert.deepEqual(reloadedPending[0], segV2);
-
-  const { merged, stillUnsynced } = mergePendingSegments(
-    persistedOnServer,
-    reloadedPending,
-  );
-  assert.deepEqual(stillUnsynced, [segV2]);
-  assert.deepEqual(
-    merged.map((s) => ({ id: s.id, english: s.english, chinese: s.chinese })),
-    [
-      { id: "ok-1", english: "Valid segment", chinese: "有效分段" },
-      { id: "seg-race", english: "Corrected v2 text", chinese: "已完成的新初译" },
-    ],
-  );
-
-  // If the current version itself fails with HTTP 400 (no newer version queued),
-  // reconcileBatchSendResult removes it from the queue and quarantines it.
-  const currentFailResult = await sendBatchWithIsolation(
-    [itemV2],
-    queue,
-    async () => {
-      throw new ApiError(400, "当前版本格式无效");
-    },
-  );
-  const currentReconciled = reconcileBatchSendResult(currentFailResult, queue);
-  assert.equal(currentReconciled.staleQuarantinedIds.length, 0);
-  assert.equal(currentReconciled.quarantined.length, 1);
-  assert.equal(currentReconciled.quarantined[0].id, "seg-race");
-  assert.equal(currentReconciled.quarantined[0].status, 400);
-  assert.equal(queue.has("seg-race"), false);
-});
-
-test("sendBatchWithIsolation does not quarantine HTTP 401 or network errors", async () => {
-  const items = [
-    {
-      classroomId: "cls-1",
-      segment: { id: "seg-1", offset_ms: 1000, english: "Hello", chinese: "" },
-    },
-  ];
-  const queue = new Map(items.map((item) => [item.segment.id, item]));
-
-  const result = await sendBatchWithIsolation(items, queue, async () => {
-    throw new ApiError(401, "请先打开本地课堂。");
-  });
-
-  assert.equal(result.quarantined.length, 0);
-  assert.equal(result.saved.length, 0);
-  assert.ok(result.fatalError instanceof ApiError);
-  assert.equal(result.fatalError.status, 401);
-});
-
-test("mergePendingSegments restores unsynced segments in chronological order and marks synced ones for cleanup", () => {
-  const server = [
-    { id: "s1", offset_ms: 1000, english: "First", chinese: "一" },
-    { id: "s2", offset_ms: 3000, english: "Third", chinese: "三" },
-  ];
-  const pending = [
-    { id: "s1", offset_ms: 1000, english: "First", chinese: "一" },
-    { id: "s-mid", offset_ms: 2000, english: "Second", chinese: "" },
-  ];
-  const { merged, stillUnsynced, alreadySyncedIds } = mergePendingSegments(
-    server,
-    pending,
-  );
-  assert.deepEqual(alreadySyncedIds, ["s1"]);
-  assert.deepEqual(
-    stillUnsynced.map((s) => s.id),
-    ["s-mid"],
-  );
-  assert.deepEqual(
-    merged.map((s) => s.id),
-    ["s1", "s-mid", "s2"],
-  );
-});
-
-test("mergePendingSegments with applyReloadTranslationErrors does not flag covered group followers and preserves quarantined and pending-retry states", async () => {
-  const backend = createMemoryBackend();
-  const journal = new LocalJournal(backend);
-  const classroomId = "cls-reload";
-
-  // Server already has group A anchor + follower (s1 covers s2) and follower s4 whose
-  // anchor s3 is still pending in the local journal.
-  const serverSegments = [
-    {
-      id: "s1",
-      offset_ms: 1000,
-      english: "Server anchor",
-      chinese: "服务端整句译文",
-      translation_group: ["s1", "s2"],
-    },
-    { id: "s2", offset_ms: 2000, english: "Server follower", chinese: "" },
-    { id: "s4", offset_ms: 4000, english: "Follower waiting for pending anchor", chinese: "" },
-  ];
-
-  // Local journal contains:
-  // - s3: pending anchor covering s4 (crosses server/pending boundary)
-  // - s5 + s6: complete translation group entirely in pending journal
-  // - s7: uncovered untranslated pending segment (should be flagged translationError: true)
-  // - s-bad: quarantined segment (must remain quarantined, not merged into pending retry queue)
-  await journal.putSegment(classroomId, {
-    id: "s3",
-    offset_ms: 3000,
-    english: "Pending anchor",
-    chinese: "本地待同步整句译文",
-    translation_group: ["s3", "s4"],
-  });
-  await journal.putSegment(classroomId, {
-    id: "s5",
-    offset_ms: 5000,
-    english: "Pending group head",
-    chinese: "待重试整组译文",
-    translation_group: ["s5", "s6"],
-  });
-  await journal.putSegment(classroomId, {
-    id: "s6",
-    offset_ms: 6000,
-    english: "Pending group tail",
-    chinese: "",
-  });
-  await journal.putSegment(classroomId, {
-    id: "s7",
-    offset_ms: 7000,
-    english: "Uncovered untranslated pending",
-    chinese: "",
-  });
-  await journal.putSegment(
-    classroomId,
-    {
-      id: "s-bad",
-      offset_ms: 8000,
-      english: "Quarantined segment",
-      chinese: "",
-    },
-    { quarantined: true, quarantineReason: "分段校验失败" },
-  );
-
-  const entries = await journal.loadSegments(classroomId);
-  const pending = entries.filter((e) => !e.quarantined).map((e) => e.segment);
-  const quarantined = entries.filter((e) => e.quarantined);
-
-  assert.deepEqual(
-    quarantined.map((q) => ({ id: q.id, reason: q.quarantineReason })),
-    [{ id: "s-bad", reason: "分段校验失败" }],
-  );
-
-  const { merged, stillUnsynced, alreadySyncedIds } = mergePendingSegments(
-    serverSegments,
-    pending,
-  );
-  assert.deepEqual(alreadySyncedIds, []);
-  assert.deepEqual(
-    stillUnsynced.map((s) => s.id),
-    ["s3", "s5", "s6", "s7"],
-  );
-  assert.deepEqual(
-    merged.map((s) => [s.id, s.translationError]),
-    [
-      ["s1", false],
-      ["s2", false],
-      ["s3", false],
-      ["s4", false],
-      ["s5", false],
-      ["s6", false],
-      ["s7", true],
-    ],
-  );
-
+test("hooks/use-classroom.ts and lib/segment-journal.ts preserve active reload merge and translation error wiring", async () => {
   const [hookSource, segmentJournalSource] = await Promise.all([
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/segment-journal.ts", import.meta.url), "utf8"),
