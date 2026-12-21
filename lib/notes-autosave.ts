@@ -1,4 +1,8 @@
-import { ApiError } from "./classroom-client";
+import {
+  ApiError,
+  toRecoveryError,
+  type RecoveryError,
+} from "./classroom-client";
 import type { Classroom, ClassroomData } from "./classroom-types";
 
 export const MAX_NOTES_LENGTH = 100000;
@@ -37,6 +41,7 @@ export type NotesAutosaveSnapshot = {
   saveState: NotesSaveState;
   localDraftState: NotesLocalDraftState;
   error: string;
+  errorInfo: RecoveryError | null;
   conflict: boolean;
 };
 
@@ -72,6 +77,7 @@ export class NotesAutosaveController {
   private saveState: NotesSaveState = "idle";
   private localDraftState: NotesLocalDraftState = "idle";
   private error = "";
+  private errorInfo: RecoveryError | null = null;
   private conflict = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<boolean> | null = null;
@@ -104,6 +110,7 @@ export class NotesAutosaveController {
       saveState: this.saveState,
       localDraftState: this.localDraftState,
       error: this.error,
+      errorInfo: this.errorInfo,
       conflict: this.conflict,
     };
   }
@@ -197,6 +204,7 @@ export class NotesAutosaveController {
     this.saveState = "idle";
     this.localDraftState = "idle";
     this.error = "";
+    this.errorInfo = null;
     this.conflict = false;
     this.emit();
 
@@ -234,11 +242,13 @@ export class NotesAutosaveController {
     if (this.draft.length > this.maxLength) {
       this.saveState = "error";
       this.error = lengthErrorMessage(this.draft.length, this.maxLength);
+      this.errorInfo = { message: this.error };
       this.emit();
       return;
     }
     this.saveState = "idle";
     this.error = "";
+    this.errorInfo = null;
     this.emit();
     void this.saveNow();
   }
@@ -264,6 +274,7 @@ export class NotesAutosaveController {
     if (this.saveState === "error") {
       this.saveState = "idle";
       this.error = "";
+      this.errorInfo = null;
     }
     this.emit();
     return true;
@@ -281,6 +292,7 @@ export class NotesAutosaveController {
     if (this.draft === this.savedNotes) {
       this.clearTimer();
       this.error = "";
+      this.errorInfo = null;
       this.conflict = false;
       this.clearDraftFromJournal(this.classroomId);
       if (!this.inFlight) {
@@ -296,6 +308,7 @@ export class NotesAutosaveController {
       this.clearTimer();
       this.saveState = "error";
       this.error = lengthErrorMessage(this.draft.length, this.maxLength);
+      this.errorInfo = { message: this.error };
       this.emit();
       return;
     }
@@ -303,6 +316,7 @@ export class NotesAutosaveController {
     // Clear previous error once the user resumes editing within bounds.
     if (this.saveState === "error" || this.error) {
       this.error = "";
+      this.errorInfo = null;
       if (!this.inFlight) {
         this.saveState = "idle";
       }
@@ -339,6 +353,7 @@ export class NotesAutosaveController {
       if (this.saveState === "error" || this.error || this.conflict) {
         this.saveState = "idle";
         this.error = "";
+        this.errorInfo = null;
         this.conflict = false;
         this.emit();
       }
@@ -348,6 +363,7 @@ export class NotesAutosaveController {
     if (this.draft.length > this.maxLength) {
       this.saveState = "error";
       this.error = lengthErrorMessage(this.draft.length, this.maxLength);
+      this.errorInfo = { message: this.error };
       this.emit();
       return Promise.resolve(false);
     }
@@ -366,6 +382,7 @@ export class NotesAutosaveController {
           if (this.draft.length > this.maxLength) {
             this.saveState = "error";
             this.error = lengthErrorMessage(this.draft.length, this.maxLength);
+            this.errorInfo = { message: this.error };
             this.emit();
             return false;
           }
@@ -374,6 +391,7 @@ export class NotesAutosaveController {
           const payloadRevision = this.revision;
           this.saveState = "saving";
           this.error = "";
+          this.errorInfo = null;
           this.emit();
 
           try {
@@ -399,6 +417,7 @@ export class NotesAutosaveController {
             if (this.draft === this.savedNotes) {
               this.saveState = "saved";
               this.error = "";
+              this.errorInfo = null;
               this.clearDraftFromJournal(activeId);
               this.emit();
               return true;
@@ -413,9 +432,10 @@ export class NotesAutosaveController {
             if (e instanceof ApiError && e.status === 409) {
               return await this.handleConflict(activeId);
             }
+            const info = toRecoveryError(e, "笔记保存失败，请重试。");
             this.saveState = "error";
-            this.error =
-              e instanceof Error ? e.message : "笔记保存失败，请重试。";
+            this.error = info.message;
+            this.errorInfo = info;
             this.emit();
             return false;
           }
@@ -423,6 +443,7 @@ export class NotesAutosaveController {
         if (this.classroomId === activeId && this.saveState === "saving") {
           this.saveState = "saved";
           this.error = "";
+          this.errorInfo = null;
           this.emit();
         }
         return true;
@@ -460,6 +481,7 @@ export class NotesAutosaveController {
         this.saveState = "error";
         this.error =
           "笔记已在其他窗口更新。已载入最新版本，并将本窗口草稿附在末尾，请整理后再次保存。";
+        this.errorInfo = { message: this.error, status: 409 };
         this.persistDraftToJournal(activeId, this.draft, this.revision);
         this.emit();
         return false;
@@ -469,6 +491,7 @@ export class NotesAutosaveController {
       this.conflict = false;
       this.saveState = "idle";
       this.error = "笔记已在其他窗口更新，已载入最新版本。";
+      this.errorInfo = { message: this.error };
       this.clearDraftFromJournal(activeId);
       this.emit();
       return true;
@@ -476,9 +499,10 @@ export class NotesAutosaveController {
       if (this.classroomId !== activeId) {
         return true;
       }
+      const info = toRecoveryError(inner, "笔记同步冲突，请重试。");
       this.saveState = "error";
-      this.error =
-        inner instanceof Error ? inner.message : "笔记同步冲突，请重试。";
+      this.error = info.message;
+      this.errorInfo = info;
       this.emit();
       return false;
     }
@@ -519,6 +543,7 @@ export class NotesAutosaveController {
     this.clearTimer();
     this.draft = this.savedNotes;
     this.error = "";
+    this.errorInfo = null;
     this.conflict = false;
     this.clearDraftFromJournal(this.classroomId);
     if (!this.inFlight) {

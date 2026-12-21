@@ -22,10 +22,21 @@ async function loadModule(relativePath, replacements = []) {
 // Inline minimal ApiError shim so lib/notes-autosave.ts loads standalone in Node tests.
 const clientStubSource = `
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, meta) {
     super(message);
     this.status = status;
+    this.code = typeof meta === "object" && meta ? meta.code : undefined;
   }
+}
+export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+  if (error && typeof error === "object") {
+    return {
+      message: typeof error.message === "string" && error.message ? error.message : fallback,
+      status: typeof error.status === "number" ? error.status : undefined,
+      code: typeof error.code === "string" && error.code.trim() ? error.code.trim() : undefined,
+    };
+  }
+  return { message: typeof error === "string" && error ? error : fallback };
 }
 `;
 const clientStubUrl =

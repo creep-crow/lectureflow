@@ -319,3 +319,23 @@ test("MCP protocol and workspace prompts request standard Markdown and [MM:SS] /
   assert.doesNotMatch(readOnlyPrompt, /save_classroom_analysis/);
   assert.match(readOnlyPrompt, /只在聊天中展示总结/);
 });
+
+test("Home and detail pages preserve 401 recovery alongside timestamp jump and guard smooth scroll against auto-follow snap-back", async () => {
+  const [homeSrc, detailSrc] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(homeSrc, /const notesAuthError =/);
+  assert.match(homeSrc, /dismissedNotesError/);
+  assert.match(homeSrc, /<RecoveryBanner/);
+  assert.match(homeSrc, /function handleTimestampJump/);
+  assert.match(homeSrc, /timestampScrollGuard\.current = true/);
+  assert.match(
+    homeSrc,
+    /ignoreProgrammatic:\s*\n?\s*programmaticScroll\.current \|\| timestampScrollGuard\.current/,
+  );
+  assert.match(homeSrc, /<McpSummaryDialog/);
+
+  assert.match(detailSrc, /onError=\{\(message\) => setError\(\{ message \}\)\}/);
+});

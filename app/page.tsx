@@ -43,6 +43,7 @@ import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
+import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import {
   TranscriptList,
@@ -62,7 +63,11 @@ import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import { formatTime } from "@/lib/classroom-types";
-import { isAuthErrorMessage } from "@/lib/reauth";
+import {
+  isAuthRecoveryError,
+  toRecoveryError,
+  type RecoveryError,
+} from "@/lib/classroom-client";
 
 export default function Home() {
   const router = useRouter();
@@ -94,7 +99,9 @@ export default function Home() {
     [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
       null,
     ),
-    [configured, setConfigured] = useState({ gemini: false, deepseek: false });
+    [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
+    [dismissedNotesError, setDismissedNotesError] =
+      useState<RecoveryError | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
   const assistantCollapsedRef = useRef(assistantCollapsed);
@@ -107,6 +114,10 @@ export default function Home() {
   const lastScrollMetrics = useRef<ScrollMetrics | null>(null);
   const scrollFrame = useRef<number | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timestampScrollGuard = useRef(false);
+  const timestampScrollTimer = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const scrollSeqRef = useRef(0);
   useEffect(() => {
     followRef.current = follow;
@@ -118,6 +129,9 @@ export default function Home() {
     const frames = layoutShiftFrames.current;
     return () => {
       if (highlightTimer.current) clearTimeout(highlightTimer.current);
+      if (timestampScrollTimer.current) {
+        clearTimeout(timestampScrollTimer.current);
+      }
       if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current);
       if (frames[0] !== null) cancelAnimationFrame(frames[0]);
       if (frames[1] !== null) cancelAnimationFrame(frames[1]);
@@ -173,7 +187,8 @@ export default function Home() {
       currentFollow: followRef.current,
       metrics,
       previousMetrics: lastScrollMetrics.current,
-      ignoreProgrammatic: programmaticScroll.current,
+      ignoreProgrammatic:
+        programmaticScroll.current || timestampScrollGuard.current,
       ignoreLayoutShift: layoutShiftGuard.current,
     });
     if (programmaticScroll.current) {
@@ -221,7 +236,15 @@ export default function Home() {
     }
     setActiveTab("notes");
   }
+  function clearTimestampScrollGuard() {
+    timestampScrollGuard.current = false;
+    if (timestampScrollTimer.current) {
+      clearTimeout(timestampScrollTimer.current);
+      timestampScrollTimer.current = null;
+    }
+  }
   function jumpToLatest() {
+    clearTimestampScrollGuard();
     followRef.current = true;
     setFollow(true);
     scrollToBottom();
@@ -244,7 +267,28 @@ export default function Home() {
               c.translationPending > 0 &&
               !canResumeDuringTranslation
             ? "正在等待翻译同步完成…"
+            : "",
+    navigationLockedReason = recording
+      ? "正在录音，请先停止听讲再离开当前页面。"
+      : c.busy
+        ? "正在加载课堂数据，请稍候再离开当前页面。"
+        : c.translationPending > 0
+          ? "正在等待翻译同步完成，请稍候再离开当前页面。"
+          : c.unsaved > 0
+            ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
             : "";
+  const notesAuthError =
+    c.notesErrorInfo &&
+    isAuthRecoveryError(c.notesErrorInfo) &&
+    c.notesErrorInfo !== dismissedNotesError
+      ? c.notesErrorInfo
+      : null;
+  const bannerError = c.errorInfo ?? notesAuthError;
+  const reconnectHref =
+    "/signin-with-chatgpt?return_to=" +
+    encodeURIComponent(
+      c.current && !c.demo ? `/?classroom=${c.current.id}` : "/",
+    );
   function handleTimestampJump(offsetMs: number) {
     const target = findNearestDisplaySegmentByTimestamp(
       c.rawSegments,
@@ -252,6 +296,19 @@ export default function Home() {
       offsetMs,
     );
     if (!target) return;
+    if (scrollFrame.current !== null) {
+      cancelAnimationFrame(scrollFrame.current);
+      scrollFrame.current = null;
+    }
+    clearTimestampScrollGuard();
+    timestampScrollGuard.current = true;
+    const el = scroll.current;
+    if (el) {
+      el.addEventListener("scrollend", clearTimestampScrollGuard, {
+        once: true,
+      });
+    }
+    timestampScrollTimer.current = setTimeout(clearTimestampScrollGuard, 700);
     followRef.current = false;
     setFollow(false);
     setActiveTimestampMs(offsetMs);
@@ -279,12 +336,13 @@ export default function Home() {
       if (c.hasPendingNotes()) {
         revealNotesPanel();
       }
-      c.setError((e as Error).message);
+      c.setErrorInfo(toRecoveryError(e));
     }
   }
   function beforeNavigate(): boolean | Promise<boolean> {
     return guardClassroomLeave({
       recording,
+      busy: c.busy,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -297,6 +355,7 @@ export default function Home() {
   async function openRecords() {
     const allowed = await guardClassroomLeave({
       recording,
+      busy: c.busy,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -363,6 +422,11 @@ export default function Home() {
         className="workspace-shell"
         mainClassName="workspace"
         onBeforeNavigate={beforeNavigate}
+        navigationLocked={locked}
+        navigationLockedReason={navigationLockedReason}
+        onLockedNavigate={() => {
+          if (navigationLockedReason) c.setError(navigationLockedReason);
+        }}
         headerContent={
           <>
             <span className="header-caption">全英课堂 · 听懂每一个知识点</span>
@@ -464,32 +528,19 @@ export default function Home() {
             </button>
           </div>
         </section>
-        {(c.error || (c.notesError && isAuthErrorMessage(c.notesError))) && (
-          <div className="error-banner" role="alert">
-            <span>
-              {c.error || c.notesError}
-              {isAuthErrorMessage(c.error || c.notesError) && (
-                <button
-                  type="button"
-                  className="login-link"
-                  disabled={c.reauthenticating}
-                  onClick={() => void c.reauthenticate()}
-                >
-                  {c.reauthenticating ? "正在重新连接…" : "重新连接登录 →"}
-                </button>
-              )}
-            </span>
-            {c.error && (
-              <button
-                className="icon-btn"
-                aria-label="关闭提示"
-                onClick={() => c.setError("")}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        )}
+        <RecoveryBanner
+          error={bannerError}
+          reconnectHref={reconnectHref}
+          reauthenticating={c.reauthenticating}
+          onReconnect={() => {
+            setDismissedNotesError(null);
+            void c.reauthenticate();
+          }}
+          onDismiss={() => {
+            if (c.errorInfo) c.setError("");
+            if (notesAuthError) setDismissedNotesError(notesAuthError);
+          }}
+        />
         {c.journalStorageState === "unavailable" && !c.demo && (
           <div className="storage-warning-banner" role="alert">
             <span>
