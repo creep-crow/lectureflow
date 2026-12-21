@@ -1,4 +1,18 @@
-import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
+import {
+  MicCapture,
+  bytesToBase64,
+  isAuthFailure,
+  isMicHardwareError,
+  mapMicError,
+  type BufferedPcmFrame,
+} from "./mic-capture";
+
+export type LiveFallbackHandoff = {
+  mic: MicCapture;
+  bufferedPcm: BufferedPcmFrame[];
+  reason: string;
+  error?: unknown;
+};
 
 type Callbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
@@ -7,57 +21,133 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onFallback?: (handoff: LiveFallbackHandoff) => void;
 };
+
 export class GeminiLive {
   private mic: MicCapture;
   private socket?: WebSocket;
   private active = false;
   private ready = false;
+  private detached = false;
   private reconnecting = false;
   private pending: string[] = [];
+  private pendingPcm: BufferedPcmFrame[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private connectingReject?: (e: Error) => void;
+
   constructor(private callbacks: Callbacks) {
     this.mic = new MicCapture(callbacks.onLevel);
   }
-  async start(deviceId = "") {
-    this.active = true;
-    this.callbacks.onState("connecting");
-    try {
-      const started = await this.mic.start(deviceId, {
-        onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
-        onFrame: (bytes, level) => {
-          if (!this.active) return;
-          const packet = JSON.stringify({
-            realtimeInput: {
-              audio: {
-                data: bytesToBase64(bytes),
-                mimeType: "audio/pcm;rate=16000",
-              },
+
+  private micCallbacks() {
+    return {
+      onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
+      onFrame: (bytes: Uint8Array, level: number, rawLevel: number) => {
+        if (!this.active) return;
+        const packet = JSON.stringify({
+          realtimeInput: {
+            audio: {
+              data: bytesToBase64(bytes),
+              mimeType: "audio/pcm;rate=16000",
             },
+          },
+        });
+        this.callbacks.onLevel(level);
+        if (this.ready && this.socket?.readyState === WebSocket.OPEN)
+          this.socket.send(packet);
+        else {
+          this.pending.push(packet);
+          this.pendingPcm.push({
+            bytes: new Uint8Array(bytes),
+            rawLevel,
+            at: Date.now(),
           });
-          this.callbacks.onLevel(level);
-          if (this.ready && this.socket?.readyState === WebSocket.OPEN)
-            this.socket.send(packet);
-          else {
-            this.pending.push(packet);
-            if (this.pending.length > 80)
+          if (this.pending.length > 80) {
+            if (
+              !this.tryFallback(
+                "实时连接中断超过 10 秒，已自动切换至分段转写。",
+              )
+            ) {
               this.fail(
                 "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
               );
+            }
           }
-        },
-      });
+        }
+      },
+    };
+  }
+
+  private tryFallback(reason: string, error?: unknown): boolean {
+    if (!this.callbacks.onFallback || this.detached || !this.active) {
+      return false;
+    }
+    if (
+      (error !== undefined &&
+        (isAuthFailure(error) || isMicHardwareError(error))) ||
+      isAuthFailure(reason) ||
+      isMicHardwareError(reason)
+    ) {
+      return false;
+    }
+    this.detached = true;
+    this.active = false;
+    this.ready = false;
+    clearTimeout(this.timer);
+    this.connectingReject = undefined;
+    if (this.socket) {
+      this.socket.onclose = null;
+      this.socket.close();
+      this.socket = undefined;
+    }
+    const bufferedPcm = this.pendingPcm;
+    this.pending = [];
+    this.pendingPcm = [];
+    this.callbacks.onFallback({
+      mic: this.mic,
+      bufferedPcm,
+      reason,
+      error,
+    });
+    return true;
+  }
+
+  async start(deviceId = "") {
+    this.active = true;
+    this.detached = false;
+    this.callbacks.onState("connecting");
+    try {
+      const started = await this.mic.start(deviceId, this.micCallbacks());
       if (!started || !this.active) {
         if (started) await this.mic.release();
         return;
       }
       await this.connect();
     } catch (e) {
+      const mapped = mapMicError(e);
+      if (
+        this.mic.isRunning() &&
+        this.tryFallback(mapped.message || "实时连接失败。", e)
+      ) {
+        return;
+      }
       await this.cleanup();
-      throw mapMicError(e);
+      throw mapped;
     }
   }
+
+  async connectOnly() {
+    this.active = true;
+    this.detached = false;
+    await this.connect();
+  }
+
+  attachMic(mic: MicCapture) {
+    this.mic = mic;
+    this.mic.setCallbacks(this.micCallbacks(), this.callbacks.onLevel);
+  }
+
   private async connect() {
     const session = await this.callbacks.token();
     if (!this.active) return;
@@ -107,7 +197,8 @@ export class GeminiLive {
                 "Gemini 拒绝了实时会话，请检查模型名称、密钥权限及额度。",
               );
               if (!settled) fail(error);
-              else this.fail(error.message);
+              else if (!this.tryFallback(error.message, error))
+                this.fail(error.message);
               return;
             }
             if (message.setupComplete) {
@@ -118,6 +209,7 @@ export class GeminiLive {
               this.callbacks.onState("live");
               for (const packet of this.pending) ws.send(packet);
               this.pending = [];
+              this.pendingPcm = [];
               resolve();
             }
             const content = message.serverContent;
@@ -133,7 +225,10 @@ export class GeminiLive {
               this.callbacks.onState("reconnecting");
             }
           })
-          .catch(() => this.fail("Gemini 返回了无法解析的数据，已停止采集。"));
+          .catch(() => {
+            const msg = "Gemini 返回了无法解析的数据，已停止采集。";
+            if (!this.tryFallback(msg)) this.fail(msg);
+          });
       };
       ws.onerror = () => {
         if (!settled)
@@ -151,6 +246,7 @@ export class GeminiLive {
       };
     });
   }
+
   private async reconnect() {
     if (this.reconnecting || !this.active) return;
     this.reconnecting = true;
@@ -167,18 +263,26 @@ export class GeminiLive {
           return;
         } catch (e) {
           last = e;
+          if (isAuthFailure(e)) break;
         }
       }
-      if (this.active)
-        this.fail(last instanceof Error ? last.message : "实时连接已断开。");
+      if (this.active) {
+        const message =
+          last instanceof Error ? last.message : "实时连接已断开。";
+        if (!this.tryFallback(message, last)) {
+          this.fail(message);
+        }
+      }
     } finally {
       this.reconnecting = false;
     }
   }
+
   private fail(message: string) {
     this.callbacks.onError(message);
     void this.cleanup();
   }
+
   async stop() {
     if (!this.active) return;
     await this.mic.flush();
@@ -192,6 +296,7 @@ export class GeminiLive {
     }
     await this.cleanup();
   }
+
   async cleanup() {
     this.active = false;
     this.ready = false;
@@ -203,8 +308,11 @@ export class GeminiLive {
       this.socket.close();
       this.socket = undefined;
     }
-    await this.mic.release();
     this.pending = [];
-    this.callbacks.onState("stopped");
+    this.pendingPcm = [];
+    if (!this.detached) {
+      await this.mic.release();
+      this.callbacks.onState("stopped");
+    }
   }
 }

@@ -495,9 +495,20 @@ export default function Home() {
           </div>
           <div className="session-badges">
             <span>EN → 中文</span>
-            <span>
+            <span
+              className={c.fallbackActive ? "badge-fallback" : undefined}
+              title={
+                c.fallbackActive
+                  ? "Live 连接异常，已自动降级为分段转写，正在后台检测恢复"
+                  : undefined
+              }
+            >
               <Radio size={13} aria-hidden="true" />{" "}
-              {c.settings.mode === "live" ? "Gemini Live" : "Gemini 分段"}
+              {c.fallbackActive
+                ? "自动降级 · 分段"
+                : c.activeMode === "live"
+                  ? "Gemini Live"
+                  : "Gemini 分段"}
             </span>
           </div>
           <button
@@ -548,13 +559,15 @@ export default function Home() {
                 />
                 {c.demo
                   ? "演示模式"
-                  : {
-                      idle: "等待开始",
-                      connecting: "连接麦克风与 Gemini…",
-                      live: "正在听讲",
-                      reconnecting: "正在重连 · 暂存音频",
-                      stopping: "正在收尾…",
-                    }[c.status]}
+                  : c.status === "live" && c.fallbackActive
+                    ? "自动降级 · 分段转写（后台恢复中）"
+                    : {
+                        idle: "等待开始",
+                        connecting: "连接麦克风与 Gemini…",
+                        live: "正在听讲",
+                        reconnecting: "正在重连 · 暂存音频",
+                        stopping: "正在收尾…",
+                      }[c.status]}
               </LiveStatusRegion>
               {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
                 <span className="follow-paused-label">已暂停自动跟随</span>
@@ -856,7 +869,8 @@ export default function Home() {
               missingKeys={startPrompt}
               onClear={c.clearSettings}
               devices={c.devices}
-              locked={recording || c.translationPending > 0}
+              locked={recording}
+              translationLocked={recording || c.translationPending > 0}
               onApply={(settings, shouldStart) => {
                 c.setSettings(settings);
                 setSettingsOpen(false);

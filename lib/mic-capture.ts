@@ -18,7 +18,116 @@ export function mapMicError(error: unknown): Error {
   );
 }
 
-type MicCaptureCallbacks = {
+export type BufferedPcmFrame = {
+  bytes: Uint8Array;
+  rawLevel: number;
+  at: number;
+};
+
+const AUTH_ERROR_PATTERN =
+  /密钥无效|没有模型访问权限|填写.*API Key|密钥格式不正确|（401）|（403）|\b401\b|\b403\b|invalid api key|api_key_invalid|unauthorized|forbidden|permission_denied/i;
+
+const MIC_ERROR_NAMES = new Set([
+  "NotAllowedError",
+  "NotFoundError",
+  "NotReadableError",
+]);
+
+const MIC_ERROR_PATTERN =
+  /麦克风权限被拒绝|未找到麦克风|麦克风被其他应用占用|浏览器无法使用麦克风|麦克风已断开/;
+
+export function isAuthFailure(error: unknown): boolean {
+  const err = error as { status?: unknown; message?: unknown } | null | undefined;
+  const status = typeof err?.status === "number" ? err.status : undefined;
+  const message =
+    typeof err?.message === "string"
+      ? err.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (status === 401 || status === 403) return true;
+  if (status === 400 && /API Key|密钥|invalid api key|api_key_invalid/i.test(message)) {
+    return true;
+  }
+  return AUTH_ERROR_PATTERN.test(message);
+}
+
+export function isMicHardwareError(error: unknown): boolean {
+  const err = error as { name?: unknown; message?: unknown } | null | undefined;
+  if (typeof err?.name === "string" && MIC_ERROR_NAMES.has(err.name)) {
+    return true;
+  }
+  const message =
+    typeof err?.message === "string"
+      ? err.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return MIC_ERROR_PATTERN.test(message);
+}
+
+export function isRetryableGeminiError(error: unknown): boolean {
+  if (isAuthFailure(error) || isMicHardwareError(error)) return false;
+  const err = error as { status?: unknown; name?: unknown } | null | undefined;
+  if (err?.name === "AbortError") return false;
+  const status = typeof err?.status === "number" ? err.status : undefined;
+  if (status !== undefined) {
+    return status === 0 || status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
+
+export function computeBackoffDelay(
+  attempt: number,
+  options: {
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    jitterRatio?: number;
+    random?: () => number;
+  } = {},
+): number {
+  const baseDelayMs = Math.max(1, options.baseDelayMs ?? 500);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 8000);
+  const jitterRatio = Math.max(0, Math.min(1, options.jitterRatio ?? 0.25));
+  const random = options.random ?? Math.random;
+  const exp = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt));
+  const jitter = Math.round(exp * jitterRatio * Math.max(0, Math.min(1, random())));
+  return Math.max(1, Math.min(maxDelayMs + Math.round(maxDelayMs * jitterRatio), exp + jitter));
+}
+
+function normalizeWord(word: string): string {
+  return word.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/gi, "");
+}
+
+export function dedupeOverlapTranscript(previous: string, next: string): string {
+  const prevTrimmed = previous.trim();
+  const nextTrimmed = next.trim();
+  if (!prevTrimmed || !nextTrimmed) return nextTrimmed;
+
+  const prevWords = prevTrimmed.split(/\s+/);
+  const nextWords = nextTrimmed.split(/\s+/);
+  const maxCheck = Math.min(prevWords.length, nextWords.length, 10);
+
+  for (let len = maxCheck; len >= 1; len--) {
+    let matched = true;
+    for (let i = 0; i < len; i++) {
+      const a = normalizeWord(prevWords[prevWords.length - len + i]);
+      const b = normalizeWord(nextWords[i]);
+      if (!a || a !== b) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      // Avoid stripping a single short stopword unless 2+ words overlap or the word is >= 3 chars.
+      if (len === 1 && normalizeWord(nextWords[0]).length < 3) continue;
+      return nextWords.slice(len).join(" ").trim();
+    }
+  }
+  return nextTrimmed;
+}
+
+export type MicCaptureCallbacks = {
   onFrame: (frame: Uint8Array, level: number, rawLevel: number) => void;
   onEnded: () => void;
 };
@@ -27,10 +136,20 @@ export class MicCapture {
   private stream?: MediaStream;
   private context?: AudioContext;
   private node?: AudioWorkletNode;
+  private callbacks?: MicCaptureCallbacks;
   private active = false;
   private session = 0;
 
   constructor(private onLevel: (level: number) => void) {}
+
+  isRunning(): boolean {
+    return this.active && Boolean(this.stream && this.node && this.context);
+  }
+
+  setCallbacks(callbacks: MicCaptureCallbacks, onLevel?: (level: number) => void) {
+    this.callbacks = callbacks;
+    if (onLevel) this.onLevel = onLevel;
+  }
 
   private isCurrent(session: number): boolean {
     return this.active && this.session === session;
@@ -66,6 +185,7 @@ export class MicCapture {
     this.stream = undefined;
     this.node = undefined;
     this.context = undefined;
+    this.callbacks = callbacks;
     this.active = true;
     const session = ++this.session;
     if (previous.stream || previous.node || previous.context) {
@@ -95,7 +215,7 @@ export class MicCapture {
       stream.getAudioTracks().forEach((t) => {
         t.onended = () => {
           if (!this.isCurrent(session)) return;
-          callbacks.onEnded();
+          this.callbacks?.onEnded();
         };
       });
       context = new AudioContext();
@@ -118,7 +238,7 @@ export class MicCapture {
         const bytes = new Uint8Array(event.data.buffer);
         const rawLevel = event.data.level;
         const level = Math.min(1, rawLevel * 5);
-        callbacks.onFrame(bytes, level, rawLevel);
+        this.callbacks?.onFrame(bytes, level, rawLevel);
       };
       await context.resume();
       if (!this.isCurrent(session)) {
@@ -153,6 +273,7 @@ export class MicCapture {
   async release() {
     this.active = false;
     this.session++;
+    this.callbacks = undefined;
     const resources = {
       stream: this.stream,
       node: this.node,
