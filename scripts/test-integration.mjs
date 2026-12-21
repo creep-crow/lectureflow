@@ -98,8 +98,27 @@ const tail = await request(
   "/api/classrooms/" + id + "?cursor=" + page.data.nextCursor,
 );
 check(
-  tail.data.segments.length === 3 && tail.data.nextCursor === null,
+  tail.data.segments.length === 3 &&
+    tail.data.nextCursor === null &&
+    !!tail.data.classroom &&
+    Array.isArray(tail.data.analyses),
   "transcript pagination tail",
+);
+const tailNoMeta = await request(
+  "/api/classrooms/" + id + "?cursor=" + page.data.nextCursor + "&meta=0",
+);
+check(
+  tailNoMeta.status === 200 &&
+    tailNoMeta.data.segments.length === 3 &&
+    tailNoMeta.data.nextCursor === null &&
+    !("classroom" in tailNoMeta.data) &&
+    !("analyses" in tailNoMeta.data),
+  "transcript pagination tail with meta=0 omits classroom and analyses",
+);
+check(
+  (await request("/api/classrooms/" + crypto.randomUUID() + "?cursor=0&meta=0"))
+    .status === 404,
+  "unknown classroom with meta=0 returns 404",
 );
 await request("/api/classrooms/" + id + "/segments", {
   segments: [{ ...rows[0], chinese: "修订翻译" }],
@@ -572,6 +591,10 @@ check(
 check(
   (await request("/api/classrooms/" + id)).status === 404,
   "trashed content cannot be read",
+);
+check(
+  (await request("/api/classrooms/" + id + "?cursor=0&meta=0")).status === 404,
+  "trashed content cannot be read with meta=0",
 );
 check(
   !(await request("/api/classrooms")).data.classrooms.some((c) => c.id === id),
