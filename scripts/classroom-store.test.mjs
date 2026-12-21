@@ -202,6 +202,168 @@ test("Drizzle migration 0003 backfills translation_anchor_id idempotently and cr
   sqlite.close();
 });
 
+test("Drizzle migration 0003 backfills a large 4,000-segment classroom in a single pass with classroom/owner isolation", async () => {
+  const files = await migrationFiles();
+  const preAnchor = files.filter((f) => !f.name.startsWith("0003_"));
+  const anchorMigration = files.find((f) => f.name.startsWith("0003_"));
+  assert.ok(anchorMigration, "Expected 0003 migration file");
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of preAnchor) await execMigration(sqlite, file.fullPath);
+
+  const now = new Date().toISOString();
+  const c1 = crypto.randomUUID();
+  const c2 = crypto.randomUUID();
+  const c3 = crypto.randomUUID();
+  const owner1 = "owner-large-1";
+  const owner2 = "owner-large-2";
+  const insertClassroom = sqlite.prepare(
+    "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+  );
+  insertClassroom.run(c1, owner1, "Large Classroom", now);
+  insertClassroom.run(c2, owner1, "Other Classroom Same Owner", now);
+  insertClassroom.run(c3, owner2, "Other Owner Classroom", now);
+
+  const insertSegment = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group) VALUES (?,?,?,?,?,?,?)",
+  );
+
+  const expectedAnchors = new Map();
+  const pairedCount = 4000;
+  const ungroupedCount = 20;
+
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < pairedCount; i += 2) {
+    const id1 = `large-seg-${i}`;
+    const id2 = `large-seg-${i + 1}`;
+    insertSegment.run(
+      id1,
+      c1,
+      owner1,
+      i * 1000,
+      `Sentence ${i}`,
+      `译文 ${i}`,
+      JSON.stringify([id1, id2]),
+    );
+    insertSegment.run(
+      id2,
+      c1,
+      owner1,
+      (i + 1) * 1000,
+      `Sentence ${i + 1}`,
+      "",
+      "[]",
+    );
+    expectedAnchors.set(id1, id1);
+    expectedAnchors.set(id2, id1);
+  }
+  for (let i = 0; i < ungroupedCount; i += 1) {
+    const id = `large-ungrouped-${i}`;
+    insertSegment.run(
+      id,
+      c1,
+      owner1,
+      (pairedCount + i) * 1000,
+      `Draft ${i}`,
+      `初译 ${i}`,
+      "[]",
+    );
+    expectedAnchors.set(id, null);
+  }
+
+  // Foreign classroom and foreign owner targets that must not be overwritten
+  // even if a malformed anchor in c1 references their IDs.
+  const otherClassroomSeg = "other-classroom-seg";
+  const otherOwnerSeg = "other-owner-seg";
+  const malformedAnchor = "malformed-anchor";
+  insertSegment.run(
+    otherClassroomSeg,
+    c2,
+    owner1,
+    0,
+    "Other classroom",
+    "其他课堂",
+    "[]",
+  );
+  insertSegment.run(
+    otherOwnerSeg,
+    c3,
+    owner2,
+    0,
+    "Other owner",
+    "其他用户",
+    "[]",
+  );
+  insertSegment.run(
+    malformedAnchor,
+    c1,
+    owner1,
+    (pairedCount + ungroupedCount) * 1000,
+    "Malformed",
+    "跨课堂引用",
+    JSON.stringify([malformedAnchor, otherClassroomSeg, otherOwnerSeg]),
+  );
+  expectedAnchors.set(otherClassroomSeg, null);
+  expectedAnchors.set(otherOwnerSeg, null);
+  expectedAnchors.set(malformedAnchor, malformedAnchor);
+  sqlite.exec("COMMIT");
+
+  const sql = await readFile(anchorMigration.fullPath, "utf8");
+  const stmts = sql
+    .split("--> statement-breakpoint")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const alterStmt = stmts.find((s) => /^ALTER\b/i.test(s));
+  const backfillStmt = stmts.find((s) => /^UPDATE\b/i.test(s));
+  const indexStmt = stmts.find((s) => /^CREATE\s+INDEX\b/i.test(s));
+  assert.ok(alterStmt && backfillStmt && indexStmt);
+
+  sqlite.exec(alterStmt);
+
+  // Verify the backfill expands member->anchor once and looks up target rows by unique id.
+  const plan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + backfillStmt)
+    .all()
+    .map((r) => r.detail);
+  assert.ok(
+    !plan.some((line) => /\bCORRELATED\b/i.test(line)),
+    `Backfill must not use a correlated subquery per segment:\n${plan.join("\n")}`,
+  );
+  assert.ok(
+    plan.some((line) => /SEARCH segments USING INDEX segments_id_unique \(id=\?\)/i.test(line)),
+    `Backfill must update segments via unique id index:\n${plan.join("\n")}`,
+  );
+
+  const startedAt = performance.now();
+  const info = sqlite.prepare(backfillStmt).run();
+  const elapsedMs = performance.now() - startedAt;
+  assert.equal(Number(info.changes), pairedCount + 1);
+  assert.ok(
+    elapsedMs < 1000,
+    `Expected single-pass backfill on ${pairedCount} segments to finish well under 1000ms, took ${elapsedMs.toFixed(1)}ms`,
+  );
+
+  sqlite.exec(indexStmt);
+
+  const rows = sqlite
+    .prepare("SELECT id, translation_anchor_id FROM segments")
+    .all();
+  assert.equal(rows.length, expectedAnchors.size);
+  for (const row of rows) {
+    assert.equal(
+      row.translation_anchor_id,
+      expectedAnchors.get(row.id),
+      `Unexpected translation_anchor_id for ${row.id}`,
+    );
+  }
+
+  // Re-running the backfill must be a no-op.
+  const rerunInfo = sqlite.prepare(backfillStmt).run();
+  assert.equal(Number(rerunInfo.changes), 0);
+
+  sqlite.close();
+});
+
 test("saveSegments and refineTranslations use zero json_each scans over segments and bounded query counts", async () => {
   const executed = [];
   const sqlite = await createMigratedDb((sql) => executed.push(sql));
