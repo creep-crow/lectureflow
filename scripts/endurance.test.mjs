@@ -150,7 +150,13 @@ async function loadModules() {
     { GeminiLive },
     { GeminiChunks },
     { displaySegments, validateGroups },
-    { FastTranslator, applyRefinement, snapshotMatches },
+    {
+      FastTranslator,
+      applyRefinement,
+      hasCompleteSentenceEnding,
+      isStandaloneSentence,
+      snapshotMatches,
+    },
     { drainSaves },
     store,
   ] = await Promise.all([
@@ -169,6 +175,8 @@ async function loadModules() {
     validateGroups,
     FastTranslator,
     applyRefinement,
+    hasCompleteSentenceEnding,
+    isStandaloneSentence,
     snapshotMatches,
     drainSaves,
     store,
@@ -564,7 +572,29 @@ const LECTURE_TOPICS = [
 
 function makeUtterance(index, rng) {
   const topic = LECTURE_TOPICS[(index + rng.int(0, 3)) % LECTURE_TOPICS.length];
-  return `Segment ${index + 1}: In this part of the lecture we examine ${topic}.`;
+  const phase = index % 4;
+  if (phase === 0) {
+    return {
+      kind: "standalone",
+      text: `Segment ${index + 1}: In this part of the lecture we examine ${topic}.`,
+    };
+  }
+  if (phase === 1) {
+    return {
+      kind: "standalone",
+      text: `Segment ${index + 1}: Notice how ${topic} stabilizes multi-step optimization.`,
+    };
+  }
+  if (phase === 2) {
+    return {
+      kind: "fragment_open",
+      text: `In segment ${index + 1} we derive ${topic} because`,
+    };
+  }
+  return {
+    kind: "fragment_close",
+    text: `the resulting bound governs convergence in segment ${index + 1}.`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -632,8 +662,14 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
   let saveSegmentsGroupedCommits = 0;
   let refineTranslationsCommits = 0;
 
-  // Track which segment IDs have already been assigned to a translation_group in SQLite
+  // Track which segment IDs have already been assigned to a translation_group in SQLite,
+  // and classify generated utterances into standalone complete sentences vs. split continuous pairs.
   const persistedGroupedIds = new Set();
+  const expectedStandaloneIds = new Set();
+  const expectedMergedIds = new Set();
+  const expectedMergedPairs = [];
+  const expectedEnglishById = new Map();
+  let pendingPairOpenId = null;
 
   // Deterministic transient save failure schedule (~5% of flush attempts, never failing twice in a row)
   let lastFlushFailed = false;
@@ -687,22 +723,30 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         return `初译：${fragment.text.slice(0, 48)}`;
       },
       refine: async (window) => {
-        // Group adjacent fragments in pairs when possible, otherwise singletons.
+        // Merge consecutive unfinished fragments with their continuation until a complete sentence ending.
         const groups = [];
-        for (let i = 0; i < window.fragments.length; ) {
-          if (i + 1 < window.fragments.length) {
+        let currentIds = [];
+        for (const fragment of window.fragments) {
+          currentIds.push(fragment.id);
+          if (modules.hasCompleteSentenceEnding(fragment.text)) {
             groups.push({
-              ids: [window.fragments[i].id, window.fragments[i + 1].id],
-              translation: `润色合并译文(${window.fragments[i].id}+${window.fragments[i + 1].id})`,
+              ids: currentIds,
+              translation:
+                currentIds.length > 1
+                  ? `润色合并译文(${currentIds.join("+")})`
+                  : `润色译文(${currentIds[0]})`,
             });
-            i += 2;
-          } else {
-            groups.push({
-              ids: [window.fragments[i].id],
-              translation: `润色译文(${window.fragments[i].id})`,
-            });
-            i += 1;
+            currentIds = [];
           }
+        }
+        if (currentIds.length > 0) {
+          groups.push({
+            ids: currentIds,
+            translation:
+              currentIds.length > 1
+                ? `润色合并译文(${currentIds.join("+")})`
+                : `润色译文(${currentIds[0]})`,
+          });
         }
         return groups;
       },
@@ -763,14 +807,20 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       },
       onPending: (drafts, refining) => {
         if (drafts > maxDraftBacklog) maxDraftBacklog = drafts;
-        const dirtyApprox = refining ? Math.max(1, draftCount - refinementRuns) : 0;
-        if (dirtyApprox > maxRefinementBacklog && refining) {
-          // Measure actual ungrouped-but-drafted backlog directly from segments
+        if (refining) {
+          // Measure drafted fragments awaiting refinement (excluding standalone complete sentences that skip refinement)
           let unrefined = 0;
           for (let i = segments.length - 1; i >= 0; i--) {
             const s = segments[i];
-            if (s.chinese && !s.translation_group?.length) unrefined++;
-            else if (s.translation_group?.length) break;
+            if (
+              expectedMergedIds.has(s.id) &&
+              s.chinese &&
+              !s.translation_group?.length
+            ) {
+              unrefined++;
+            } else if (s.translation_group?.length) {
+              break;
+            }
           }
           if (unrefined > maxRefinementBacklog) maxRefinementBacklog = unrefined;
         }
@@ -885,9 +935,34 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       // Emit finalized utterance from active WebSocket
       const ws = fake.activeSocket();
       assert.ok(ws && !ws.closed, `WebSocket must be open at segment ${i}`);
+      const utterance = makeUtterance(i, rng);
+      const nextSegId = `seg-${String(segSeq + 1).padStart(4, "0")}`;
+      expectedEnglishById.set(nextSegId, utterance.text);
+      if (utterance.kind === "standalone") {
+        assert.equal(
+          modules.isStandaloneSentence(utterance.text),
+          true,
+          `Standalone sample ${nextSegId} must satisfy isStandaloneSentence`,
+        );
+        expectedStandaloneIds.add(nextSegId);
+      } else {
+        assert.equal(
+          modules.isStandaloneSentence(utterance.text),
+          false,
+          `Split-fragment sample ${nextSegId} must trigger refinement`,
+        );
+        expectedMergedIds.add(nextSegId);
+        if (utterance.kind === "fragment_open") {
+          pendingPairOpenId = nextSegId;
+        } else if (utterance.kind === "fragment_close") {
+          assert.ok(pendingPairOpenId, `Missing opening fragment before ${nextSegId}`);
+          expectedMergedPairs.push([pendingPairOpenId, nextSegId]);
+          pendingPairOpenId = null;
+        }
+      }
       ws.receive({
         serverContent: {
-          inputTranscription: { text: makeUtterance(i, rng) },
+          inputTranscription: { text: utterance.text },
         },
       });
       await clock.flushMicrotasks();
@@ -999,7 +1074,10 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         if (heapDelta > maxHeapDeltaBytes) maxHeapDeltaBytes = heapDelta;
 
         const unrefinedNow = segments.filter(
-          (s) => s.chinese && !s.translation_group?.length,
+          (s) =>
+            expectedMergedIds.has(s.id) &&
+            s.chinese &&
+            !s.translation_group?.length,
         ).length;
         if (unrefinedNow > maxRefinementBacklog) {
           maxRefinementBacklog = unrefinedNow;
@@ -1092,10 +1170,18 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       if (!seenDbIds.has(id)) missingIdsCount++;
     }
 
-    // Validate grouped translation integrity across all 2,000 rows
+    // Validate both standalone complete sentences and grouped continuous fragments across all 2,000 rows
     const coveredByGroup = new Set();
+    const coveredMergedIds = new Set();
     let groupedAnchors = 0;
+    let standaloneSkippedCount = 0;
+
     for (const row of dbRows) {
+      assert.equal(
+        row.english,
+        expectedEnglishById.get(row.id),
+        `English text for ${row.id} must be persisted intact in SQLite`,
+      );
       const group = JSON.parse(row.translation_group || "[]");
       if (group.length > 0) {
         groupedAnchors++;
@@ -1128,6 +1214,11 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
               prevMemberIdx + 1,
               `Group members must be contiguous in SQLite seq order`,
             );
+            assert.equal(
+              member.translation_group,
+              "[]",
+              `Non-anchor group member ${memberId} must have empty translation_group`,
+            );
           }
           assert.equal(
             member.translation_anchor_id,
@@ -1140,18 +1231,107 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
             `Segment ${memberId} must not belong to multiple groups`,
           );
           coveredByGroup.add(memberId);
+          if (expectedMergedIds.has(memberId)) {
+            coveredMergedIds.add(memberId);
+          }
           prevMemberIdx = memberIdx;
         }
       }
     }
+
+    // 1. Standalone complete sentences: persisted completely with non-empty translation,
+    //    and those outside burst windows skip refinement cleanly (draft-only, no group).
     assert.equal(
-      coveredByGroup.size,
+      expectedStandaloneIds.size,
+      TOTAL_SEGMENTS / 2,
+      "Test fixture must include 1,000 standalone complete sentences",
+    );
+    for (const id of expectedStandaloneIds) {
+      const row = byId.get(id);
+      assert.ok(row, `Standalone sentence ${id} must exist in SQLite`);
+      assert.ok(
+        row.chinese.trim().length > 0,
+        `Standalone sentence ${id} must have non-empty persisted chinese translation`,
+      );
+      if (!coveredByGroup.has(id)) {
+        standaloneSkippedCount++;
+        assert.equal(
+          row.translation_group,
+          "[]",
+          `Skipped standalone sentence ${id} must have empty translation_group`,
+        );
+        assert.equal(
+          row.translation_anchor_id,
+          null,
+          `Skipped standalone sentence ${id} must have null translation_anchor_id`,
+        );
+        assert.ok(
+          row.chinese.startsWith("初译："),
+          `Skipped standalone sentence ${id} must retain its immediate draft translation`,
+        );
+      }
+    }
+    assert.ok(
+      standaloneSkippedCount >= expectedStandaloneIds.size / 2,
+      `Standalone complete sentences should skip refinement outside bursts (got ${standaloneSkippedCount}/${expectedStandaloneIds.size})`,
+    );
+
+    // 2. Split continuous fragments: every fragment covered contiguously and without duplicates,
+    //    and every expected (open, close) pair merged into a 2-segment group.
+    assert.equal(
+      expectedMergedIds.size,
+      TOTAL_SEGMENTS / 2,
+      "Test fixture must include 1,000 split continuous fragments",
+    );
+    assert.equal(
+      coveredMergedIds.size,
+      expectedMergedIds.size,
+      "Every split continuous fragment must be covered by a validated translation group",
+    );
+    let mergedPairGroups = 0;
+    for (const [openId, closeId] of expectedMergedPairs) {
+      const anchor = byId.get(openId);
+      const member = byId.get(closeId);
+      assert.ok(anchor && member, `Merged pair (${openId}, ${closeId}) must exist in SQLite`);
+      const group = JSON.parse(anchor.translation_group || "[]");
+      assert.deepEqual(
+        group,
+        [openId, closeId],
+        `Split continuous pair (${openId}, ${closeId}) must be merged into a contiguous 2-segment group`,
+      );
+      assert.equal(
+        member.translation_anchor_id,
+        openId,
+        `Closing fragment ${closeId} must point translation_anchor_id to ${openId}`,
+      );
+      mergedPairGroups++;
+    }
+    assert.equal(
+      mergedPairGroups,
+      expectedMergedPairs.length,
+      "All 500 split continuous pairs must be merged cleanly",
+    );
+    assert.equal(
+      coveredByGroup.size + standaloneSkippedCount,
       TOTAL_SEGMENTS,
-      "Every one of the 2,000 segments must be covered by a validated translation group",
+      "Every one of the 2,000 segments must be either in a validated translation group or a complete skipped standalone sentence",
+    );
+    assert.equal(
+      draftCount,
+      TOTAL_SEGMENTS,
+      "Every one of the 2,000 segments must receive an immediate draft translation",
+    );
+    assert.ok(
+      refinementRuns > 0,
+      "FastTranslator refinement path must be exercised",
     );
     assert.ok(
       saveSegmentsGroupedCommits > 0,
       "saveSegments grouped translation path must be exercised",
+    );
+    assert.ok(
+      refineTranslationsCommits > 0,
+      "refineTranslations path must be exercised when merging continuation fragments",
     );
 
     // Verify paginated readClassroom returns all 2,000 rows intact
@@ -1204,6 +1384,10 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       missingIdsCount,
       duplicateIdsCount,
       groupedAnchors,
+      draftCount,
+      standaloneSkippedCount,
+      mergedPairGroups,
+      refinementRuns,
       saveSegmentsGroupedCommits,
       refineTranslationsCommits,
       displayIdentityViolations,
@@ -1221,6 +1405,8 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
 
     console.log(
       `PASS endurance 2.5h (${report.sqliteTotalRows} segments, ${Math.round(report.virtualElapsedMs / 60000)} virtual min) in ${report.wallDurationMs}ms | ` +
+        `standaloneSkipped=${report.standaloneSkippedCount} mergedPairs=${report.mergedPairGroups} refineRuns=${report.refinementRuns} ` +
+        `saveGrouped=${report.saveSegmentsGroupedCommits} refineCommits=${report.refineTranslationsCommits} ` +
         `goAway=${report.goAwayReconnects} outages=${report.networkOutagesRecovered} sleepJumps=${report.sleepClockJumps} ` +
         `saveRetries=${report.transientSaveFailuresRecovered} heapDelta=${(report.maxHeapDeltaBytes / (1024 * 1024)).toFixed(2)}MiB ` +
         `maxSaveQ=${report.maxSaveBacklog} maxRefineQ=${report.maxRefinementBacklog} drift=${report.elapsedDriftMs}ms`,
