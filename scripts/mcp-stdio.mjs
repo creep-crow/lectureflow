@@ -4,8 +4,16 @@ const maxBytes = 1_000_000;
 export async function runStdioBridge(origin, { input = process.stdin, output = process.stdout, fetchImpl = fetch, readOnly = false, signal } = {}) {
   const target = new URL(origin);
   if (target.hostname !== '127.0.0.1' || target.protocol !== 'http:' || target.username || target.password) throw new Error('本地 MCP 只连接 127.0.0.1。');
+  if (signal?.aborted) return;
   const signSignal = signal ? AbortSignal.any([AbortSignal.timeout(5000), signal]) : AbortSignal.timeout(5000);
-  const sign = await fetchImpl(origin + '/signin-with-chatgpt?return_to=/', { redirect: 'manual', signal: signSignal });
+  let sign;
+  try {
+    sign = await fetchImpl(origin + '/signin-with-chatgpt?return_to=/', { redirect: 'manual', signal: signSignal });
+  } catch (error) {
+    if (signal?.aborted) return;
+    throw error;
+  }
+  if (signal?.aborted) return;
   const cookie = sign.headers.get('set-cookie')?.split(';')[0];
   if (sign.status !== 302 || !cookie) throw new Error('无法连接本地课堂，请先运行 start.cmd。');
   const lines = createInterface({ input, crlfDelay: Infinity });

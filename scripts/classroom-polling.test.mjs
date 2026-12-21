@@ -725,3 +725,121 @@ test("Export freshness and resume test: Tab B refreshes Tab A's new segment, com
     sqlite.close();
   }
 });
+
+test("Export/reload merge preserves unacknowledged local segment versions over server snapshot and computes applyReloadTranslationErrors after merging", async () => {
+  const realSemanticUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/semantic-translation.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
+  const journalCompiled = ts
+    .transpileModule(
+      await readFile(
+        new URL("../lib/segment-journal.ts", import.meta.url),
+        "utf8",
+      ),
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+        },
+      },
+    )
+    .outputText.replace(
+      /from\s+["']\.\/semantic-translation["']/g,
+      `from ${JSON.stringify(realSemanticUrl)}`,
+    );
+  const { journalKey, mergePendingSegments } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(journalCompiled).toString("base64"),
+  );
+
+  // Server snapshot has s1 and s2 persisted without translations yet, plus s3 from another tab.
+  const serverSegments = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "First part",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "Second part",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s3",
+      offset_ms: 3000,
+      english: "From another tab",
+      chinese: "来自另一标签页",
+      translation_group: [],
+    },
+  ];
+
+  // Local unacknowledged pending queue has updated s1 with a grouped translation covering [s1, s2],
+  // plus a new local-only untranslated segment s4.
+  const pending = [
+    {
+      key: journalKey("room-1", "s1"),
+      classroomId: "room-1",
+      segment: {
+        id: "s1",
+        offset_ms: 1000,
+        english: "First part",
+        chinese: "本地未确认合并译文",
+        translation_group: ["s1", "s2"],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("room-1", "s4"),
+      classroomId: "room-1",
+      segment: {
+        id: "s4",
+        offset_ms: 4000,
+        english: "Local unsaved only",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 200,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.equal(merged.length, 4);
+  // Server snapshot must NOT overwrite unacknowledged local translation on s1.
+  assert.equal(merged[0].chinese, "本地未确认合并译文");
+  assert.deepEqual(merged[0].translation_group, ["s1", "s2"]);
+  // Server-only s3 from another tab is preserved.
+  assert.equal(merged[2].id, "s3");
+  assert.equal(merged[2].chinese, "来自另一标签页");
+  // applyReloadTranslationErrors computed AFTER merge: s1 and covered follower s2 have translationError=false,
+  // while uncovered untranslated s4 has translationError=true.
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.translationError]),
+    [
+      ["s1", false],
+      ["s2", false],
+      ["s3", false],
+      ["s4", true],
+    ],
+  );
+});

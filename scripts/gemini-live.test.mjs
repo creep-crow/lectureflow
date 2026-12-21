@@ -551,7 +551,28 @@ async function mountUseClassroom({
   `);
 
   const saveQueueStubUrl = asModule(`
+    export function clampSegmentOffset(ms) { return Math.max(0, Math.min(86400000, Math.floor(ms))); }
     export async function drainSaves() { return true; }
+    export async function flushSegmentBatch() { return { ok: true, pauseSync: false, quarantined: [] }; }
+    export function normalizeSegmentForSave(s) { return s; }
+  `);
+
+  const segmentJournalStubUrl = asModule(`
+    export function journalKey(classroomId, segmentId) { return classroomId + ":" + segmentId; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function createSegmentJournal() {
+      return {
+        async putPending() {},
+        async ackPending() {},
+        async listAllPending() { return []; },
+        async listPendingForClassroom() { return []; },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        close() {},
+      };
+    }
   `);
 
   const translationConfigStubUrl = asModule(`
@@ -607,6 +628,10 @@ async function mountUseClassroom({
       `from ${JSON.stringify(translationClientStubUrl)}`,
     ],
     ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueStubUrl)}`],
+    [
+      'from "@/lib/segment-journal"',
+      `from ${JSON.stringify(segmentJournalStubUrl)}`,
+    ],
     [
       'from "@/lib/translation-config"',
       `from ${JSON.stringify(translationConfigStubUrl)}`,
