@@ -17,6 +17,8 @@ const {
   checkTranslationFidelity,
   validateTranslationFidelity,
   displaySegments,
+  joinEnglishFragments,
+  applyReloadTranslationErrors,
 } = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
 );
@@ -132,6 +134,80 @@ test("displaySegments preserves 100% object identity on 1,000 unchanged historic
   for (let i = 1; i < 1000; i++) {
     assert.equal(afterUpdate[i], after[i]);
   }
+});
+
+test("joinEnglishFragments and displaySegments join cleanly across hyphens, brackets, punctuation, and contractions", () => {
+  assert.equal(
+    joinEnglishFragments(["This is non-", "convex optimization", ", without", "constraints."]),
+    "This is non-convex optimization, without constraints.",
+  );
+  assert.equal(
+    joinEnglishFragments(["See (", "eq.", "1", ")", ";", "Newton", "'s law", "do", "n't fail", "!"]),
+    "See (eq. 1); Newton's law don't fail!",
+  );
+  assert.equal(
+    joinEnglishFragments(['He said "', "array[", "0", "]", ":", "ready", "?"]),
+    'He said "array[0]: ready?',
+  );
+
+  const raw = [
+    {
+      id: "p1",
+      english: "non-",
+      chinese: "非凸优化，无需约束。",
+      offset_ms: 1000,
+      translation_group: ["p1", "p2", "p3"],
+    },
+    { id: "p2", english: "convex optimization", chinese: "", offset_ms: 2000 },
+    { id: "p3", english: ", without constraints.", chinese: "", offset_ms: 3000 },
+  ];
+  const snapshot = JSON.stringify(raw);
+  const visible = displaySegments(raw);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].english, "non-convex optimization, without constraints.");
+  assert.equal(visible[0].chinese, "非凸优化，无需约束。");
+  assert.equal(JSON.stringify(raw), snapshot);
+});
+
+test("applyReloadTranslationErrors excludes covered group members and flags only uncovered untranslated rows", async () => {
+  const reloaded = applyReloadTranslationErrors([
+    {
+      id: "p1",
+      english: "Part 1",
+      chinese: "整句译文",
+      translation_group: ["p1", "p2", "p3"],
+    },
+    { id: "p2", english: "Part 2", chinese: "", translation_group: [] },
+    { id: "p3", english: "Part 3", chinese: "", translation_group: [] },
+    { id: "u1", english: "Untranslated", chinese: "", translation_group: [] },
+    { id: "t1", english: "Translated", chinese: "已译", translation_group: [] },
+    {
+      id: "e1",
+      english: "Empty anchor",
+      chinese: "",
+      translation_group: ["e1", "e2"],
+    },
+    { id: "e2", english: "Uncovered follower", chinese: "", translation_group: [] },
+  ]);
+
+  assert.deepEqual(
+    reloaded.map((r) => [r.id, r.translationError]),
+    [
+      ["p1", false],
+      ["p2", false],
+      ["p3", false],
+      ["u1", true],
+      ["t1", false],
+      ["e1", true],
+      ["e2", true],
+    ],
+  );
+
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
 });
 
 test("Fidelity validator catches all 4 synthetic corrupted outputs (S6a)", () => {
