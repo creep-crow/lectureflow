@@ -7,7 +7,11 @@ import { NotesEditor } from "@/components/notes-editor";
 import { RecordsShell } from "@/components/records-shell";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { TranscriptList } from "@/components/transcript-list";
-import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
+import {
+  readFullClassroom,
+  downloadClassroom,
+  refreshClassroomIfStale,
+} from "@/lib/classroom-client";
 import { isAuthErrorMessage, reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
@@ -23,12 +27,29 @@ export default function RecordDetail() {
   const notesLoadedIdRef = useRef<string | null>(null);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
-      setData((prev) => (prev ? { ...prev, classroom: saved } : prev));
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              classroom: {
+                ...saved,
+                segments_revision: prev.classroom.segments_revision ?? 0,
+              },
+            }
+          : prev,
+      );
     },
     onConflictLoaded: (latest) => {
       setData((prev) =>
         prev
-          ? { ...prev, classroom: latest.classroom, analyses: latest.analyses }
+          ? {
+              ...prev,
+              classroom: {
+                ...latest.classroom,
+                segments_revision: prev.classroom.segments_revision ?? 0,
+              },
+              analyses: latest.analyses,
+            }
           : prev,
       );
     },
@@ -73,6 +94,13 @@ export default function RecordDetail() {
             prev && prev.classroom.id === result.classroom.id
               ? {
                   ...prev,
+                  classroom: {
+                    ...prev.classroom,
+                    segments_revision:
+                      result.classroom.segments_revision ??
+                      prev.classroom.segments_revision ??
+                      0,
+                  },
                   segments: result.segments,
                   nextCursor: null,
                 }
@@ -133,16 +161,64 @@ export default function RecordDetail() {
       setReauthenticating(false);
     }
   }
-  const exportCurrent = () => {
-    if (!data) return;
-    downloadClassroom(
-      {
-        ...data,
-        classroom: { ...data.classroom, notes: notes.draft },
-      },
-      { partial: isIncomplete },
-    );
-  };
+  async function exportRecord() {
+    if (!data || loadingMore) return;
+    const snapshot = data;
+    const snapshotIncomplete = snapshot.nextCursor !== null;
+    try {
+      const refreshed = await refreshClassroomIfStale({
+        classroom: snapshot.classroom,
+        segments: snapshot.segments,
+        analyses: snapshot.analyses,
+      });
+      const nextCursor = refreshed.segmentsReloaded
+        ? null
+        : snapshot.nextCursor;
+      const partial = nextCursor !== null;
+      if (refreshed.changed) {
+        if (refreshed.segmentsReloaded) {
+          setError("");
+        }
+        setData((prev) =>
+          prev && prev.classroom.id === refreshed.classroom.id
+            ? {
+                ...prev,
+                classroom: {
+                  ...prev.classroom,
+                  title: refreshed.classroom.title,
+                  segments_revision: refreshed.segmentsReloaded
+                    ? (refreshed.classroom.segments_revision ?? 0)
+                    : (prev.classroom.segments_revision ?? 0),
+                },
+                segments: refreshed.segments,
+                analyses: refreshed.analyses,
+                nextCursor: refreshed.segmentsReloaded ? null : prev.nextCursor,
+              }
+            : prev,
+        );
+      }
+      downloadClassroom(
+        {
+          classroom: {
+            title: refreshed.classroom.title,
+            notes: notes.draft,
+          },
+          segments: refreshed.segments,
+          analyses: refreshed.analyses,
+          nextCursor,
+        },
+        { partial },
+      );
+    } catch {
+      downloadClassroom(
+        {
+          ...snapshot,
+          classroom: { ...snapshot.classroom, notes: notes.draft },
+        },
+        { partial: snapshotIncomplete },
+      );
+    }
+  }
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -210,15 +286,7 @@ export default function RecordDetail() {
                       ? "后续转写未加载完成，将导出当前已加载的部分内容"
                       : undefined
                 }
-                onClick={() =>
-                  downloadClassroom(
-                    {
-                      ...data,
-                      classroom: { ...data.classroom, notes: notes.draft },
-                    },
-                    { partial: isIncomplete },
-                  )
-                }
+                onClick={() => void exportRecord()}
               >
                 <Download size={16} aria-hidden="true" />
                 {loadingMore
@@ -288,7 +356,7 @@ export default function RecordDetail() {
                   conflict={notes.conflict}
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
-                  onExport={exportCurrent}
+                  onExport={() => void exportRecord()}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>

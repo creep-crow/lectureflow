@@ -4,6 +4,7 @@ export type Classroom = {
   created_at: string;
   notes: string;
   revision: number;
+  segments_revision?: number;
   deleted_at?: string | null;
 };
 export type ClassroomRecord = Classroom & {

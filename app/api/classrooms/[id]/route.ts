@@ -40,6 +40,9 @@ export const GET = (req: Request, ctx: Context) =>
     const url = new URL(req.url);
     const segmentsParam = url.searchParams.get("segments");
     const knownRevisionParam = url.searchParams.get("knownRevision");
+    const knownSegmentsRevisionParam = url.searchParams.get(
+      "knownSegmentsRevision",
+    );
     const knownAnalysisCountParam = url.searchParams.get("knownAnalysisCount");
     if (
       segmentsParam === "0" &&
@@ -50,11 +53,15 @@ export const GET = (req: Request, ctx: Context) =>
       const known = z
         .object({
           revision: nonNegativeIntString,
+          segmentsRevision: nonNegativeIntString.optional(),
           analysisCount: nonNegativeIntString,
           latestAnalysisId: z.string().max(256),
         })
         .parse({
           revision: knownRevisionParam,
+          ...(knownSegmentsRevisionParam !== null
+            ? { segmentsRevision: knownSegmentsRevisionParam }
+            : {}),
           analysisCount: knownAnalysisCountParam,
           latestAnalysisId: url.searchParams.get("knownLatestAnalysisId") ?? "",
         });

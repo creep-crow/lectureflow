@@ -29,6 +29,31 @@ test('empty database has no legacy migrations to baseline', () => {
 test('old manual schema is recognized without replaying destructive CREATE statements', () => {
   assert.deepEqual(inferLegacyMigrations(columns, indexes), ['0000_rapid_vulture.sql']);
   assert.deepEqual(inferLegacyMigrations({ ...columns, segments: [...columns.segments, 'translation_group'], classrooms: [...columns.classrooms, 'deleted_at'] }, indexes), ['0000_rapid_vulture.sql', '0001_colorful_changeling.sql', '0002_confused_shadowcat.sql']);
+  assert.deepEqual(
+    inferLegacyMigrations(
+      {
+        ...columns,
+        segments: [...columns.segments, 'translation_group', 'translation_anchor_id'],
+        classrooms: [...columns.classrooms, 'deleted_at', 'segments_revision'],
+      },
+      [
+        ...indexes,
+        'idx_segments_classroom_anchor',
+        'idx_analyses_owner_classroom_created',
+        'idx_classrooms_owner_active_created',
+        'idx_classrooms_owner_trash_deleted',
+        'idx_segments_owner_classroom_seq',
+      ],
+    ),
+    [
+      '0000_rapid_vulture.sql',
+      '0001_colorful_changeling.sql',
+      '0002_confused_shadowcat.sql',
+      '0003_warm_toad.sql',
+      '0004_perfect_obadiah_stane.sql',
+      '0005_easy_cobalt_man.sql',
+    ],
+  );
 });
 test('partial schema or missing unique index stops migration without deleting data', () => {
   assert.throws(() => inferLegacyMigrations({ ...columns, analyses: [] }, indexes), /结构不完整/);

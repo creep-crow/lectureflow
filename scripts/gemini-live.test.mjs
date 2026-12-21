@@ -252,7 +252,7 @@ test("Slow 12-second token and WebSocket setup completes before mic capture star
   }
 });
 
-test("Post-connect reconnect enforces 80-frame cap, aborts in-flight token fetch, and preserves the real error", async () => {
+test("Post-connect reconnect buffers >80 frames in ring buffer, and aborts in-flight token fetch while preserving the real error on terminal failure", async () => {
   const env = setupBrowserEnv();
   const states = [];
   const errors = [];
@@ -291,7 +291,7 @@ test("Post-connect reconnect enforces 80-frame cap, aborts in-flight token fetch
     assert.equal(tokenSignals.length, 2);
     assert.equal(tokenSignals[1]?.aborted, false);
 
-    // Emit 81 frames (> 80 pending cap) while reconnecting
+    // Emit 81 frames while reconnecting: 60s ring buffer absorbs them without aborting.
     for (let i = 0; i < 81; i++) {
       env.captures[0].port.onmessage({
         data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
@@ -299,10 +299,17 @@ test("Post-connect reconnect enforces 80-frame cap, aborts in-flight token fetch
     }
     await tick();
 
+    assert.equal(tokenSignals[1]?.aborted, false);
+    assert.deepEqual(errors, []);
+    assert.equal(states.at(-1), "reconnecting");
+    assert.equal(env.tracks[0].stopped, false);
+
+    // Terminal failure during the in-flight reconnect token fetch aborts the signal and preserves the real error.
+    env.tracks[0].onended?.();
+    await tick();
+
     assert.equal(tokenSignals[1]?.aborted, true);
-    assert.deepEqual(errors, [
-      "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
-    ]);
+    assert.deepEqual(errors, ["麦克风已断开，请重新选择设备。"]);
     assert.equal(states.at(-1), "stopped");
     assert.equal(env.tracks[0].stopped, true);
   } finally {
@@ -477,6 +484,19 @@ async function mountUseClassroom({
     }
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
+    export function computeResumeBase(segments, elapsedMs, fresh) {
+      const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
+      return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+    }
+    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
+      if (!pendingIds || pendingIds.size === 0) return serverSegments;
+      const seen = new Set(serverSegments.map((s) => s.id));
+      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
+      return extra.length ? [...serverSegments, ...extra] : serverSegments;
+    }
+    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+      return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
+    }
     export async function readFullClassroom() {
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }

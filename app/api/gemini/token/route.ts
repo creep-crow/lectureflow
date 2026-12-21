@@ -36,7 +36,7 @@ export const POST = (req: Request) =>
         headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
         body: JSON.stringify({
           uses: 1,
-          expireTime: new Date(Date.now() + 5 * 60000).toISOString(),
+          expireTime: new Date(Date.now() + 30 * 60000).toISOString(),
           newSessionExpireTime: new Date(Date.now() + 60000).toISOString(),
           // Lock the model; let the Live connection supply transcription settings.
           // Locking inputAudioTranscription in the token currently drops audio sessions.
@@ -45,7 +45,7 @@ export const POST = (req: Request) =>
             model: "models/" + model,
           },
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(10000),
       },
     );
     await upstream(response, "Gemini");
