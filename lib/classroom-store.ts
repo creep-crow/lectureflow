@@ -133,6 +133,42 @@ type RawSegment = Omit<Segment, "translation_group"> & {
   translation_group: string | string[];
 };
 const ANALYSES_LIMIT = 100;
+const MAX_TRANSLATION_GROUP_SIZE = 20;
+
+function parseSegmentRow(s: RawSegment): Segment {
+  return {
+    ...s,
+    translation_group:
+      typeof s.translation_group === "string"
+        ? (JSON.parse(s.translation_group) as string[])
+        : s.translation_group,
+  };
+}
+
+function trailingGroupRemainder(segments: Segment[]): string[] {
+  const minIndex = Math.max(0, segments.length - MAX_TRANSLATION_GROUP_SIZE);
+  for (let i = segments.length - 1; i >= minIndex; i--) {
+    const row = segments[i];
+    const ids = row.translation_group;
+    if (!ids?.length) continue;
+    const coveredCount = segments.length - i;
+    if (ids[0] === row.id && ids.length > coveredCount) {
+      let matches = true;
+      for (let k = 0; k < coveredCount; k++) {
+        if (segments[i + k].id !== ids[k]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        return ids.slice(coveredCount, MAX_TRANSLATION_GROUP_SIZE);
+      }
+    }
+    break;
+  }
+  return [];
+}
+
 export async function readClassroom(
   owner: string,
   id: string,
@@ -191,16 +227,33 @@ export async function readClassroom(
     }
   }
 
-  const more = limit > 0 && segRows.length > limit;
+  let more = limit > 0 && segRows.length > limit;
   const items = limit > 0 ? segRows.slice(0, limit) : [];
-  const segments: Segment[] = items.map((s) => ({
-    ...s,
-    translation_group:
-      typeof s.translation_group === "string"
-        ? (JSON.parse(s.translation_group) as string[])
-        : s.translation_group,
-  }));
-  const nextCursor = more ? items[items.length - 1].seq! : null;
+  const segments: Segment[] = items.map(parseSegmentRow);
+  if (more && segments.length > 0) {
+    const remainder = trailingGroupRemainder(segments);
+    if (remainder.length > 0) {
+      const lastSeq = segments[segments.length - 1].seq!;
+      const extraRows = (
+        await d1
+          .prepare(
+            "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE classroom_id=? AND owner=? AND seq>? ORDER BY seq LIMIT ?",
+          )
+          .bind(id, owner, lastSeq, remainder.length + 1)
+          .all<RawSegment>()
+      ).results;
+      let matched = 0;
+      while (
+        matched < remainder.length &&
+        extraRows[matched]?.id === remainder[matched]
+      ) {
+        segments.push(parseSegmentRow(extraRows[matched]));
+        matched++;
+      }
+      more = extraRows.length > matched;
+    }
+  }
+  const nextCursor = more ? segments[segments.length - 1].seq! : null;
 
   if (includeMeta) {
     return {

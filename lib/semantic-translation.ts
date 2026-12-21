@@ -26,6 +26,46 @@ export function validateGroups(
   return consumed;
 }
 
+const NO_SPACE_AFTER = /[-(["\s]$/;
+const NO_SPACE_BEFORE = /^(?:[,.;:?!)\]\s]|['’]s\b|n['’]t\b)/i;
+
+/** Join grouped English fragments cleanly across hyphens, brackets, punctuation, and contractions. */
+export function joinEnglishFragments(parts: string[]): string {
+  let out = "";
+  for (const part of parts) {
+    if (!part) continue;
+    if (!out) {
+      out = part;
+    } else if (NO_SPACE_AFTER.test(out) || NO_SPACE_BEFORE.test(part)) {
+      out += part;
+    } else {
+      out += " " + part;
+    }
+  }
+  return out;
+}
+
+/** Flag only uncovered untranslated rows when reloading persisted classroom segments. */
+export function applyReloadTranslationErrors<
+  T extends {
+    id: string;
+    chinese: string;
+    translation_group?: string[];
+  },
+>(rows: T[]): (T & { translationError: boolean })[] {
+  const covered = new Set<string>();
+  for (const row of rows) {
+    const ids = row.translation_group;
+    if (row.chinese && ids?.length && ids[0] === row.id) {
+      for (const id of ids.slice(1)) covered.add(id);
+    }
+  }
+  return rows.map((row) => ({
+    ...row,
+    translationError: !row.chinese && !covered.has(row.id),
+  }));
+}
+
 /** Group the display only. All original fragments remain stored unchanged. */
 export function displaySegments<
   T extends {
@@ -50,7 +90,7 @@ export function displaySegments<
         return row;
       return {
         ...row,
-        english: ids.map((id) => byId.get(id)!.english).join(" "),
+        english: joinEnglishFragments(ids.map((id) => byId.get(id)!.english)),
       };
     });
 }
