@@ -42,31 +42,36 @@ test("PCM worklet preserves samples, clips safely and flushes the final short bu
   assert.equal(packets[1].level, 0.25);
 });
 
-const source = await readFile(
-  new URL("../lib/gemini-live.ts", import.meta.url),
-  "utf8",
-);
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ES2022,
-  },
-}).outputText;
+const asModule = (code) =>
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+async function compile(path) {
+  return ts.transpileModule(
+    await readFile(new URL(path, import.meta.url), "utf8"),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ES2022,
+      },
+    },
+  ).outputText;
+}
+const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const { MicCapture } = await import(micUrl);
 const { GeminiLive } = await import(
-  "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
+  asModule(
+    (await compile("../lib/gemini-live.ts")).replace(
+      'from "./mic-capture"',
+      "from " + JSON.stringify(micUrl),
+    ),
+  )
 );
-const chunkSource = await readFile(
-  new URL("../lib/gemini-chunks.ts", import.meta.url),
-  "utf8",
-);
-const chunkJs = ts.transpileModule(chunkSource, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ES2022,
-  },
-}).outputText;
 const { GeminiChunks, wavBase64 } = await import(
-  "data:text/javascript;base64," + Buffer.from(chunkJs).toString("base64")
+  asModule(
+    (await compile("../lib/gemini-chunks.ts")).replace(
+      'from "./mic-capture"',
+      "from " + JSON.stringify(micUrl),
+    ),
+  )
 );
 function setup(rate = 16000) {
   const track = {
@@ -479,5 +484,412 @@ test("Chunk mode reports when speech began, not when transcription returned", as
   } finally {
     await recorder.cleanup();
     fake.restore();
+  }
+});
+
+test("Live and chunk modes share NotAllowedError, NotFoundError, and NotReadableError mapping", async () => {
+  const cases = [
+    ["NotAllowedError", /麦克风权限被拒绝，请在浏览器地址栏允许访问麦克风。/],
+    ["NotFoundError", /未找到麦克风，请连接设备后重试。/],
+    ["NotReadableError", /麦克风被其他应用占用或系统禁止访问。/],
+  ];
+  for (const [name, pattern] of cases) {
+    const fake = setup();
+    const statesLive = [];
+    const statesChunks = [];
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => {
+            const err = new Error("hardware failure");
+            err.name = name;
+            throw err;
+          },
+        },
+      },
+    });
+    const live = new GeminiLive({
+      token: async () => ({
+        token: "test",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => statesLive.push(s),
+      onLevel() {},
+      onError() {},
+    });
+    const chunks = new GeminiChunks({
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => statesChunks.push(s),
+      onLevel() {},
+      onError() {},
+    });
+    try {
+      await assert.rejects(() => live.start(), pattern);
+      await assert.rejects(() => chunks.start(), pattern);
+      assert.equal(statesLive.at(-1), "stopped");
+      assert.equal(statesChunks.at(-1), "stopped");
+    } finally {
+      await live.cleanup();
+      await chunks.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("Chunk mode awaits AudioContext.close, clears context reference, and handles close rejections", async () => {
+  const fake = setup();
+  let closeCalls = 0;
+  let closeFinished = false;
+  const levels = [];
+  const recorder = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel: (n) => levels.push(n),
+    onError() {},
+  });
+  try {
+    await recorder.start();
+    const audio = fake.audio;
+    audio.close = async () => {
+      closeCalls++;
+      await new Promise((r) => setTimeout(r, 20));
+      audio.state = "closed";
+      closeFinished = true;
+    };
+    await recorder.stop();
+    assert.equal(closeFinished, true, "stop() must await AudioContext.close()");
+    assert.equal(audio.state, "closed");
+    assert.equal(closeCalls, 1);
+    assert.equal(levels.at(-1), 0);
+
+    // Subsequent cleanup must not invoke close() again since context reference was cleared.
+    await recorder.cleanup();
+    assert.equal(closeCalls, 1);
+  } finally {
+    await recorder.cleanup();
+    fake.restore();
+  }
+
+  // Verify rejected AudioContext.close() does not fail teardown.
+  const fakeReject = setup();
+  const recorderReject = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+  });
+  try {
+    await recorderReject.start();
+    fakeReject.audio.close = async () => {
+      throw new Error("close failed");
+    };
+    await assert.doesNotReject(() => recorderReject.stop());
+    assert.ok(fakeReject.track.stopped);
+  } finally {
+    await recorderReject.cleanup();
+    fakeReject.restore();
+  }
+});
+
+test("Canceling during pending getUserMedia releases tracks immediately", async () => {
+  const fake = setup();
+  let resolveMedia;
+  const track = {
+    stopped: false,
+    onended: null,
+    stop() {
+      this.stopped = true;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise((resolve) => {
+            resolveMedia = () =>
+              resolve({ getTracks: () => [track], getAudioTracks: () => [track] });
+          }),
+      },
+    },
+  });
+  const states = [];
+  const chunks = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError() {},
+  });
+  try {
+    const startPromise = chunks.start();
+    await tick();
+    await chunks.cleanup();
+    resolveMedia();
+    await startPromise;
+    assert.equal(track.stopped, true);
+    assert.ok(!states.includes("live"));
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await chunks.cleanup();
+    fake.restore();
+  }
+});
+
+test("MicCapture restart during pending getUserMedia preserves the new session when the old stream resolves later", async () => {
+  const fake = setup();
+  const makeTrack = () => ({
+    stopped: false,
+    onended: null,
+    stop() {
+      this.stopped = true;
+    },
+  });
+  const trackA = makeTrack();
+  const trackB = makeTrack();
+  const deferredStreams = [];
+  const contexts = [];
+  const nodes = [];
+
+  class TrackingAudioContext {
+    constructor() {
+      this.state = "running";
+      this.destination = {};
+      this.audioWorklet = { addModule: async () => {} };
+      contexts.push(this);
+    }
+    createMediaStreamSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {} };
+    }
+    async resume() {}
+    async close() {
+      this.state = "closed";
+    }
+  }
+  class TrackingAudioWorkletNode {
+    constructor() {
+      this.disconnected = false;
+      this.port = { postMessage() {}, onmessage: null };
+      nodes.push(this);
+    }
+    connect() {}
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  globalThis.AudioContext = TrackingAudioContext;
+  globalThis.AudioWorkletNode = TrackingAudioWorkletNode;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise((resolve) => {
+            deferredStreams.push(resolve);
+          }),
+      },
+    },
+  });
+
+  const levels = [];
+  const framesA = [];
+  const framesB = [];
+  const mic = new MicCapture((n) => levels.push(n));
+  try {
+    const startA = mic.start("", {
+      onFrame: (b) => framesA.push(b),
+      onEnded() {},
+    });
+    await tick();
+    await mic.release();
+
+    const startB = mic.start("", {
+      onFrame: (b) => framesB.push(b),
+      onEnded() {},
+    });
+    await tick();
+
+    // New session B resolves first and becomes active.
+    deferredStreams[1]({
+      getTracks: () => [trackB],
+      getAudioTracks: () => [trackB],
+    });
+    assert.equal(await startB, true);
+    assert.equal(contexts.length, 1);
+    assert.equal(nodes.length, 1);
+
+    const levelsBeforeStaleA = levels.length;
+
+    // Stale session A resolves later and must only stop its own track.
+    deferredStreams[0]({
+      getTracks: () => [trackA],
+      getAudioTracks: () => [trackA],
+    });
+    assert.equal(await startA, false);
+
+    assert.equal(trackA.stopped, true);
+    assert.equal(trackB.stopped, false);
+    assert.equal(contexts[0].state, "running");
+    assert.equal(nodes[0].disconnected, false);
+    assert.equal(levels.length, levelsBeforeStaleA);
+
+    // Session B must still accept audio frames.
+    nodes[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(8), level: 0.05 },
+    });
+    assert.equal(framesA.length, 0);
+    assert.equal(framesB.length, 1);
+
+    // Releasing now must stop session B's track and close its context.
+    await mic.release();
+    assert.equal(trackB.stopped, true);
+    assert.equal(contexts[0].state, "closed");
+    assert.equal(nodes[0].disconnected, true);
+  } finally {
+    await mic.release();
+    fake.restore();
+  }
+});
+
+test("MicCapture restart during pending addModule or resume preserves the new session", async () => {
+  for (const stage of ["addModule", "resume"]) {
+    const fake = setup();
+    const makeTrack = () => ({
+      stopped: false,
+      onended: null,
+      stop() {
+        this.stopped = true;
+      },
+    });
+    const tracks = [makeTrack(), makeTrack()];
+    let streamIndex = 0;
+    const contexts = [];
+    const nodes = [];
+    let resolveStaleStage;
+
+    class StagedAudioContext {
+      constructor() {
+        const index = contexts.length;
+        this.state = "suspended";
+        this.destination = {};
+        this.audioWorklet = {
+          addModule: () => {
+            if (stage === "addModule" && index === 0) {
+              return new Promise((resolve) => {
+                resolveStaleStage = resolve;
+              });
+            }
+            return Promise.resolve();
+          },
+        };
+        this.index = index;
+        contexts.push(this);
+      }
+      createMediaStreamSource() {
+        return { connect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {} };
+      }
+      resume() {
+        if (stage === "resume" && this.index === 0) {
+          return new Promise((resolve) => {
+            resolveStaleStage = resolve;
+          });
+        }
+        this.state = "running";
+        return Promise.resolve();
+      }
+      async close() {
+        this.state = "closed";
+      }
+    }
+    class TrackingAudioWorkletNode {
+      constructor() {
+        this.disconnected = false;
+        this.port = { postMessage() {}, onmessage: null };
+        nodes.push(this);
+      }
+      connect() {}
+      disconnect() {
+        this.disconnected = true;
+      }
+    }
+
+    globalThis.AudioContext = StagedAudioContext;
+    globalThis.AudioWorkletNode = TrackingAudioWorkletNode;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => {
+            const track = tracks[streamIndex++];
+            return { getTracks: () => [track], getAudioTracks: () => [track] };
+          },
+        },
+      },
+    });
+
+    const framesA = [];
+    const framesB = [];
+    const mic = new MicCapture(() => {});
+    try {
+      const startA = mic.start("", {
+        onFrame: (b) => framesA.push(b),
+        onEnded() {},
+      });
+      await tick();
+      assert.equal(typeof resolveStaleStage, "function");
+
+      await mic.release();
+      assert.equal(tracks[0].stopped, true);
+      assert.equal(contexts[0].state, "closed");
+
+      const startB = mic.start("", {
+        onFrame: (b) => framesB.push(b),
+        onEnded() {},
+      });
+      assert.equal(await startB, true);
+
+      // Stale session A settles after B is already live.
+      resolveStaleStage();
+      assert.equal(await startA, false);
+
+      assert.equal(tracks[0].stopped, true);
+      assert.equal(contexts[0].state, "closed");
+      assert.equal(tracks[1].stopped, false);
+      assert.equal(contexts[1].state, "running");
+
+      const nodeB = nodes.at(-1);
+      assert.equal(nodeB.disconnected, false);
+      nodeB.port.onmessage({
+        data: { buffer: new ArrayBuffer(8), level: 0.05 },
+      });
+      assert.equal(framesA.length, 0);
+      assert.equal(framesB.length, 1);
+
+      await mic.release();
+      assert.equal(tracks[1].stopped, true);
+      assert.equal(contexts[1].state, "closed");
+      assert.equal(nodeB.disconnected, true);
+    } finally {
+      await mic.release();
+      fake.restore();
+    }
   }
 });

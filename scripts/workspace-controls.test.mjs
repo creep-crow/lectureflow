@@ -3,23 +3,39 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
-async function loadTsModule(relativePath) {
+const asModule = (code) =>
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+
+async function compileTsModule(relativePath) {
   const source = await readFile(new URL(relativePath, import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, {
+  return ts.transpileModule(source, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ES2022,
     },
   }).outputText;
-  return await import(
-    "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
-  );
 }
+
+async function loadTsModule(relativePath, replacements = {}) {
+  let compiled = await compileTsModule(relativePath);
+  for (const [from, to] of Object.entries(replacements)) {
+    compiled = compiled.replace(from, to);
+  }
+  return await import(asModule(compiled));
+}
+
+const micUrl = asModule(await compileTsModule("../lib/mic-capture.ts"));
+const micImport = {
+  'from "./mic-capture"': "from " + JSON.stringify(micUrl),
+};
 
 const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom, resolveFollowOnScroll } =
   await loadTsModule("../lib/transcript-scroll.ts");
-const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts");
-const { GeminiChunks } = await loadTsModule("../lib/gemini-chunks.ts");
+const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts", micImport);
+const { GeminiChunks } = await loadTsModule(
+  "../lib/gemini-chunks.ts",
+  micImport,
+);
 
 test("isNearBottom pauses follow above threshold and resumes at bottom", () => {
   assert.equal(BOTTOM_FOLLOW_THRESHOLD, 32);

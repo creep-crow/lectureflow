@@ -1,3 +1,5 @@
+import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
+
 type Callbacks = {
   transcribe: (audio: string) => Promise<string>;
   /** `at` is the Date.now() wall-clock time when speech in this chunk began. */
@@ -34,15 +36,10 @@ export function wavBase64(chunks: Uint8Array[], rate: number) {
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++)
-    binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
+  return bytesToBase64(bytes);
 }
 export class GeminiChunks {
-  private stream?: MediaStream;
-  private context?: AudioContext;
-  private node?: AudioWorkletNode;
+  private mic: MicCapture;
   private active = false;
   private chunks: Uint8Array[] = [];
   private size = 0;
@@ -52,84 +49,51 @@ export class GeminiChunks {
   private jobs: { audio: string; at: number }[] = [];
   private processing?: Promise<void>;
   private failed = false;
-  constructor(private callbacks: Callbacks) {}
+  constructor(private callbacks: Callbacks) {
+    this.mic = new MicCapture(callbacks.onLevel);
+  }
   async start(deviceId = "") {
     this.callbacks.onState("connecting");
     this.active = true;
     try {
-      if (!navigator.mediaDevices?.getUserMedia)
-        throw new Error("请使用 HTTPS 或 localhost 打开麦克风。");
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          deviceId: deviceId ? { exact: deviceId } : undefined,
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
+      const started = await this.mic.start(deviceId, {
+        onEnded: () => {
+          this.callbacks.onError("麦克风已断开。");
+          void this.stop();
         },
-        video: false,
+        onFrame: (chunk, level, rawLevel) => {
+          if (!this.active) return;
+          this.chunks.push(chunk);
+          this.size += chunk.length;
+          this.callbacks.onLevel(level);
+          const bytesPerSecond = 16000 * 2;
+          if (rawLevel > 0.004) {
+            if (!this.speech)
+              this.speechAt =
+                Date.now() - Math.round((this.size / bytesPerSecond) * 1000);
+            this.speech = true;
+            this.silence = 0;
+          } else this.silence += chunk.length;
+          if (!this.speech && this.chunks.length > 3) {
+            this.size -= this.chunks.shift()!.length;
+          }
+          if (
+            this.speech &&
+            (this.size >= bytesPerSecond * 6 ||
+              (this.silence >= bytesPerSecond * 0.7 &&
+                this.size >= bytesPerSecond))
+          )
+            this.flush();
+        },
       });
-      if (!this.active) {
-        this.releaseMic();
-        return;
-      }
-      this.stream.getAudioTracks().forEach(
-        (t) =>
-          (t.onended = () => {
-            this.callbacks.onError("麦克风已断开。");
-            void this.stop();
-          }),
-      );
-      this.context = new AudioContext();
-      await this.context.audioWorklet.addModule("/pcm-capture.js");
-      if (!this.active) {
-        this.releaseMic();
-        return;
-      }
-      this.node = new AudioWorkletNode(this.context, "pcm-capture");
-      const source = this.context.createMediaStreamSource(this.stream);
-      const mute = this.context.createGain();
-      mute.gain.value = 0;
-      source.connect(this.node);
-      this.node.connect(mute);
-      mute.connect(this.context.destination);
-      this.node.port.onmessage = (event) => {
-        if (!this.active) return;
-        const chunk = new Uint8Array(event.data.buffer);
-        this.chunks.push(chunk);
-        this.size += chunk.length;
-        this.callbacks.onLevel(Math.min(1, event.data.level * 5));
-        const bytesPerSecond = 16000 * 2;
-        if (event.data.level > 0.004) {
-          if (!this.speech)
-            this.speechAt =
-              Date.now() - Math.round((this.size / bytesPerSecond) * 1000);
-          this.speech = true;
-          this.silence = 0;
-        } else this.silence += chunk.length;
-        if (!this.speech && this.chunks.length > 3) {
-          this.size -= this.chunks.shift()!.length;
-        }
-        if (
-          this.speech &&
-          (this.size >= bytesPerSecond * 6 ||
-            (this.silence >= bytesPerSecond * 0.7 &&
-              this.size >= bytesPerSecond))
-        )
-          this.flush();
-      };
-      await this.context.resume();
-      if (!this.active) {
-        this.releaseMic();
+      if (!started || !this.active) {
+        if (started) await this.mic.release();
         return;
       }
       this.callbacks.onState("live");
     } catch (e) {
       await this.cleanup();
-      throw new Error(
-        (e as Error).name === "NotAllowedError"
-          ? "麦克风权限被拒绝，请在浏览器中允许访问。"
-          : (e as Error).message,
-      );
+      throw mapMicError(e);
     }
   }
   private flush() {
@@ -150,7 +114,7 @@ export class GeminiChunks {
         "转写速度落后于录音，已暂停采集并处理剩余音频。处理完成后可继续听讲。",
       );
       this.active = false;
-      this.releaseMic();
+      void this.mic.release();
     }
     this.pump();
   }
@@ -173,7 +137,7 @@ export class GeminiChunks {
         if (result === undefined) {
           this.failed = true;
           this.active = false;
-          this.releaseMic();
+          void this.mic.release();
           this.callbacks.onError(
             (error instanceof Error ? error.message : "转写失败") +
               " 采集已停止，本次未完成的音频未保存。",
@@ -190,23 +154,10 @@ export class GeminiChunks {
       if (!this.active) this.callbacks.onState("stopped");
     });
   }
-  private releaseMic() {
-    this.stream?.getTracks().forEach((t) => {
-      t.onended = null;
-      t.stop();
-    });
-    this.stream = undefined;
-    this.node?.disconnect();
-    this.node = undefined;
-    if (this.context && this.context.state !== "closed")
-      void this.context.close();
-    this.callbacks.onLevel(0);
-  }
   async stop() {
-    this.node?.port.postMessage("flush");
-    await new Promise((r) => setTimeout(r, 80));
+    await this.mic.flush();
     this.active = false;
-    this.releaseMic();
+    await this.mic.release();
     this.flush();
     await this.processing;
     this.callbacks.onState("stopped");
@@ -216,7 +167,7 @@ export class GeminiChunks {
     this.failed = true;
     this.jobs = [];
     this.chunks = [];
-    this.releaseMic();
+    await this.mic.release();
     this.callbacks.onState("stopped");
   }
 }
