@@ -231,21 +231,42 @@ export type ClassroomExportData = {
   classroom: Pick<Classroom, "title" | "notes">;
   segments: ClassroomData["segments"];
   analyses: ClassroomData["analyses"];
+  nextCursor?: number | null;
 };
-export function downloadClassroom(data: ClassroomExportData) {
-  const text =
+export type ClassroomExportOptions = {
+  partial?: boolean;
+};
+export function buildClassroomExport(
+  data: ClassroomExportData,
+  options: ClassroomExportOptions = {},
+) {
+  const partial = options.partial ?? data.nextCursor != null;
+  const notice = partial
+    ? `> 注意：课堂转写尚未完整读取，以下仅包含已加载的前 ${data.segments.length} 段原文。\n\n`
+    : "";
+  const content =
     `# ${data.classroom.title}\n\n` +
+    notice +
     displaySegments(data.segments)
       .map((s) => `[${formatTime(s.offset_ms)}] ${s.english}\n\n${s.chinese}`)
       .join("\n\n") +
     `\n\n## 我的笔记\n\n${data.classroom.notes}\n\n` +
     data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n");
+  const safeTitle = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-");
+  const filename = `${safeTitle}${partial ? "-部分" : ""}.md`;
+  return { filename, content, partial };
+}
+export function downloadClassroom(
+  data: ClassroomExportData,
+  options?: ClassroomExportOptions,
+) {
+  const { filename, content } = buildClassroomExport(data, options);
   const url = URL.createObjectURL(
-    new Blob([text], { type: "text/markdown;charset=utf-8" }),
+    new Blob([content], { type: "text/markdown;charset=utf-8" }),
   );
   const a = document.createElement("a");
   a.href = url;
-  a.download = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-") + ".md";
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

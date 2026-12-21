@@ -774,8 +774,15 @@ h1 > span {
   font-size: 12px;
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   line-height: 1.6;
+}
+.record-retry-btn {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 4px 10px;
 }
 .notes-editor {
   min-height: 290px;

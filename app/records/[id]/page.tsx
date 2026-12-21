@@ -15,8 +15,10 @@ export default function RecordDetail() {
   const [data, setData] = useState<ClassroomData | null>(null),
     [loadingMore, setLoadingMore] = useState(false),
     [error, setError] = useState(""),
+    [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
+  const notesLoadedIdRef = useRef<string | null>(null);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       setData((prev) => (prev ? { ...prev, classroom: saved } : prev));
@@ -32,32 +34,41 @@ export default function RecordDetail() {
   const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
   useEffect(() => {
     const abort = new AbortController();
-    let initialized = false;
     void readFullClassroom(id, abort.signal, {
       onProgress: (partial, { complete }) => {
         if (abort.signal.aborted) return;
-        if (!initialized) {
-          initialized = true;
-          setData(partial);
+        setError("");
+        const isFirstForClassroom = notesLoadedIdRef.current !== id;
+        if (isFirstForClassroom) {
+          notesLoadedIdRef.current = id;
           loadNotesForClassroom(partial.classroom);
-        } else {
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  segments: partial.segments,
-                  nextCursor: partial.nextCursor,
-                }
-              : partial,
-          );
         }
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== partial.classroom.id) {
+            return partial;
+          }
+          const segments =
+            complete || partial.segments.length >= prev.segments.length
+              ? partial.segments
+              : prev.segments;
+          return {
+            ...prev,
+            segments,
+            nextCursor: partial.nextCursor,
+          };
+        });
         setLoadingMore(!complete);
       },
     })
       .then((result) => {
         if (!abort.signal.aborted) {
+          setError("");
+          if (notesLoadedIdRef.current !== id) {
+            notesLoadedIdRef.current = id;
+            loadNotesForClassroom(result.classroom);
+          }
           setData((prev) =>
-            prev
+            prev && prev.classroom.id === result.classroom.id
               ? {
                   ...prev,
                   segments: result.segments,
@@ -65,7 +76,6 @@ export default function RecordDetail() {
                 }
               : result,
           );
-          if (!initialized) loadNotesForClassroom(result.classroom);
           setLoadingMore(false);
         }
       })
@@ -76,7 +86,12 @@ export default function RecordDetail() {
         }
       });
     return () => abort.abort();
-  }, [id, loadNotesForClassroom]);
+  }, [id, loadNotesForClassroom, reloadSeq]);
+  function retryLoad() {
+    setError("");
+    if (data) setLoadingMore(true);
+    setReloadSeq((n) => n + 1);
+  }
   useEffect(() => {
     document.title = data?.classroom.title
       ? `${data.classroom.title} · LectureFlow`
@@ -101,6 +116,8 @@ export default function RecordDetail() {
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
   );
+  const isIncomplete = data !== null && data.nextCursor !== null;
+  const exportDisabled = loadingMore;
   return (
     <RecordsShell onBeforeNavigate={beforeNavigate}>
       <Link href="/records" className="record-back">
@@ -108,7 +125,16 @@ export default function RecordDetail() {
       </Link>
       {error && (
         <div role="alert" className="error-banner">
-          {error}
+          <span>{error}</span>
+          {isIncomplete && !loadingMore && (
+            <button
+              type="button"
+              className="outline-btn record-retry-btn"
+              onClick={retryLoad}
+            >
+              重试加载完整内容
+            </button>
+          )}
           {error.includes("登录") && (
             <a
               className="login-link"
@@ -131,21 +157,41 @@ export default function RecordDetail() {
               <p>
                 {new Date(data.classroom.created_at).toLocaleString("zh-CN")} ·{" "}
                 {data.segments.length} 段原文 · {data.analyses.length} 份总结
-                {loadingMore ? " · 正在继续加载…" : ""}
+                {loadingMore
+                  ? " · 正在继续加载…"
+                  : isIncomplete
+                    ? " · 仅加载部分原文"
+                    : ""}
               </p>
             </div>
             <div className="record-detail-actions">
               <button
+                type="button"
                 className="outline-btn"
+                disabled={exportDisabled}
+                title={
+                  loadingMore
+                    ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
+                    : isIncomplete
+                      ? "后续转写未加载完成，将导出当前已加载的部分内容"
+                      : undefined
+                }
                 onClick={() =>
-                  downloadClassroom({
-                    ...data,
-                    classroom: { ...data.classroom, notes: notes.draft },
-                  })
+                  downloadClassroom(
+                    {
+                      ...data,
+                      classroom: { ...data.classroom, notes: notes.draft },
+                    },
+                    { partial: isIncomplete },
+                  )
                 }
               >
                 <Download size={16} aria-hidden="true" />
-                导出 Markdown
+                {loadingMore
+                  ? "导出 Markdown（读取中）"
+                  : isIncomplete
+                    ? "导出部分 Markdown"
+                    : "导出 Markdown"}
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />

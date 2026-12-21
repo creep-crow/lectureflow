@@ -804,10 +804,10 @@ test("Continuous speech spanning 7.5x maxWait executes multiple single-flight re
   );
 
   try {
-    // Emit continuous speech every 15ms for ~450ms (7.5x maxWait) so draft tasks stay active
+    // Emit continuous unfinished clauses every 15ms for ~450ms (7.5x maxWait) so draft tasks stay active
     const totalSegments = 30;
     for (let i = 0; i < totalSegments; i++) {
-      f.append(`c${i}`, `Continuous lecture clause number ${i}.`);
+      f.append(`c${i}`, `continuing lecture clause number ${i}`);
       await new Promise((r) => setTimeout(r, 15));
     }
 
