@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { copyFile, mkdir, open, readFile, rm, writeFile, access } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { root, runtime, log, validatePort, runNode, buildFingerprint, probeLocal, wait } from './local-core.mjs';
+import { root, runtime, log, validatePort, runNode, buildFingerprint, probeLocal, acquireSetupLock, waitForBackendExit } from './local-core.mjs';
 import { prepareDatabase } from './local-db.mjs';
 import { startLocalServer } from './local-server.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -41,13 +41,30 @@ const origin = `http://127.0.0.1:${port}`;
 const releaseProcess = await trackLocalProcess();
 let ownedServer;
 let lockHandle;
+let shuttingDown = false;
+let bridgeAbort;
+let cleanupPromise;
 const lockPath = path.join(runtime, 'local-setup.lock');
-const cleanup = async () => {
-  if (ownedServer) { await ownedServer.close(); ownedServer = undefined; }
-  if (lockHandle) { await lockHandle.close(); lockHandle = undefined; await rm(lockPath, { force: true }); }
-  await releaseProcess();
+const cleanup = () => {
+  cleanupPromise ??= (async () => {
+    shuttingDown = true;
+    bridgeAbort?.abort();
+    const serverToClose = ownedServer;
+    ownedServer = undefined;
+    const lockToRelease = lockHandle;
+    lockHandle = undefined;
+    const results = await Promise.allSettled([
+      serverToClose?.close(),
+      lockToRelease?.release(),
+      releaseProcess(),
+    ]);
+    for (const result of results) {
+      if (result.status === 'rejected') log(`清理失败：${result.reason?.message || result.reason}`);
+    }
+  })();
+  return cleanupPromise;
 };
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void cleanup().finally(() => process.exit(0)); });
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { shuttingDown = true; void cleanup().finally(() => process.exit(0)); });
 const openBrowser = () => {
   if (values['no-open'] || values.mcp || values['prepare-only']) return;
   const url = origin + '/signin-with-chatgpt?return_to=/';
@@ -57,20 +74,10 @@ const openBrowser = () => {
 try {
   if (!await probeLocal(port)) {
     // A filesystem lock prevents npm/build/migrations from racing across desktop clients.
-    for (let i = 0; i < 600 && !lockHandle; i++) {
-      try {
-        lockHandle = await open(lockPath, 'wx');
-        await lockHandle.writeFile(JSON.stringify({ pid: process.pid }));
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        let active = true;
-        try { const owner = JSON.parse(await readFile(lockPath, 'utf8')); process.kill(owner.pid, 0); } catch (error) { if (error.code === 'ESRCH') active = false; }
-        if (!active) { await rm(lockPath, { force: true }); continue; }
-        if (await probeLocal(port)) break;
-        if (i === 0) log('正在等待另一个启动窗口完成准备……');
-        await wait(1000);
-      }
-    }
+    lockHandle = await acquireSetupLock(lockPath, {
+      shouldStop: () => probeLocal(port),
+      onWait: () => log('正在等待另一个启动窗口完成准备……'),
+    });
     if (!lockHandle && !await probeLocal(port)) throw new Error('等待启动超时。关闭其他启动窗口后重试。');
     if (lockHandle && !await probeLocal(port)) {
       const npmCli = process.env.LECTUREFLOW_NPM_CLI || process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
@@ -108,16 +115,32 @@ try {
       await writeFile(preferencesPath, JSON.stringify({ port }));
       if (!values['prepare-only']) ownedServer = await startLocalServer(port, database);
     }
-    if (lockHandle) { await lockHandle.close(); lockHandle = undefined; await rm(lockPath, { force: true }); }
+    if (lockHandle) { await lockHandle.release(); lockHandle = undefined; }
   } else log('复用已运行的本地课堂。');
   if (values['prepare-only']) { log('依赖、构建和本地数据库已准备完成。'); await cleanup(); }
-  else if (values.mcp) { await runStdioBridge(origin, { readOnly: !!values['read-only'] }); await cleanup(); }
+  else if (values.mcp) {
+    if (ownedServer) {
+      bridgeAbort = new AbortController();
+      const backendExit = waitForBackendExit(ownedServer.backend, {
+        isShuttingDown: () => shuttingDown,
+        onUnexpectedExit: () => bridgeAbort.abort(),
+      });
+      await Promise.race([
+        runStdioBridge(origin, { readOnly: !!values['read-only'], signal: bridgeAbort.signal }),
+        backendExit,
+      ]);
+      bridgeAbort.abort();
+    } else {
+      await runStdioBridge(origin, { readOnly: !!values['read-only'] });
+    }
+    await cleanup();
+  }
   else {
     log(`课堂已就绪：${origin}` + (ownedServer
       ? '\n请保留此窗口；按 Ctrl+C 可停止本次启动的服务。'
       : '\n后台由原启动窗口继续运行，本次无需保留新窗口。'));
     openBrowser();
-    if (ownedServer) await new Promise((resolve, reject) => { ownedServer.backend.once('exit', code => code ? reject(new Error('本地后台已停止，请重新启动。')) : resolve()); });
+    if (ownedServer) await waitForBackendExit(ownedServer.backend, { isShuttingDown: () => shuttingDown });
   }
 } catch (error) {
   await cleanup();

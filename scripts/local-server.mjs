@@ -37,7 +37,7 @@ async function freePort() {
   return port;
 }
 
-export async function startLocalServer(port, { configPath }) {
+export async function startLocalServer(port, { configPath, workerScript = path.join(root, 'scripts/local-worker.mjs') }) {
   const secret = randomBytes(32).toString('hex');
   const backendPort = await freePort();
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
@@ -97,21 +97,25 @@ export async function startLocalServer(port, { configPath }) {
   });
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
-  const backend = startNode([path.join(root, 'scripts/local-worker.mjs'), configPath, String(backendPort)]);
+  const backend = startNode([workerScript, configPath, String(backendPort)]);
   backend.stdout.pipe(process.stderr, { end: false });
   backend.stderr.pipe(process.stderr, { end: false });
   let backendError;
   backend.once('error', error => { backendError = error; });
-  const close = async () => {
-    ready = false;
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    stopChild(backend);
+  let closePromise;
+  const close = () => {
+    closePromise ??= (async () => {
+      ready = false;
+      server.closeAllConnections();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      await stopChild(backend);
+    })();
+    return closePromise;
   };
   try {
     for (let i = 0; i < 120; i++) {
       if (backendError) throw backendError;
-      if (backend.exitCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
+      if (backend.exitCode !== null || backend.signalCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
       try {
         const result = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) });
         if (result.ok && (await result.json()).application === 'lectureflow') { ready = true; break; }
@@ -119,7 +123,11 @@ export async function startLocalServer(port, { configPath }) {
       await wait(500);
     }
     if (!ready) throw new Error('后台启动超过 60 秒，请查看日志并重试。');
-    backend.once('exit', () => { ready = false; server.close(); });
+    backend.once('exit', () => {
+      ready = false;
+      server.closeAllConnections();
+      if (server.listening) server.close();
+    });
     return { close, backend, server };
   } catch (error) { await close(); throw error; }
 }

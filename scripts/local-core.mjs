@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { link, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,13 +23,153 @@ export function runNode(args, { capture = false, env = {} } = {}) {
   return result.stdout;
 }
 export function startNode(args) {
-  return spawn(process.execPath, args, { cwd: root, env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawn(process.execPath, args, {
+    cwd: root,
+    env: process.env,
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 }
-export function stopChild(child) {
-  if (!child || child.exitCode !== null) return;
-  if (process.platform === 'win32') {
-    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  } else child.kill('SIGTERM');
+function isChildExited(child) {
+  return !child || !child.pid || child.exitCode !== null || child.signalCode !== null;
+}
+function killProcessGroupOrPid(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch (error) {
+    if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
+  }
+  try {
+    process.kill(pid, signal);
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
+  }
+}
+export function stopChild(child, { graceMs = 5000, killMs = 2000 } = {}) {
+  if (isChildExited(child)) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let graceTimer;
+    let killTimer;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
+      clearTimeout(killTimer);
+      child.off('exit', finish);
+      child.off('error', finish);
+      resolve();
+    };
+    child.once('exit', finish);
+    child.once('error', finish);
+    if (isChildExited(child)) { finish(); return; }
+    if (process.platform === 'win32') {
+      spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      if (isChildExited(child)) { finish(); return; }
+      killTimer = setTimeout(finish, killMs);
+      return;
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch (error) {
+      if (error.code === 'ESRCH') { finish(); return; }
+    }
+    if (isChildExited(child)) { finish(); return; }
+    graceTimer = setTimeout(() => {
+      if (settled || isChildExited(child)) { finish(); return; }
+      try { killProcessGroupOrPid(child.pid, 'SIGKILL'); } catch {}
+      if (isChildExited(child)) { finish(); return; }
+      killTimer = setTimeout(finish, killMs);
+    }, graceMs);
+  });
+}
+export function waitForBackendExit(backend, { isShuttingDown = () => false, onUnexpectedExit } = {}) {
+  return new Promise((resolve, reject) => {
+    const onExit = (code, signal) => {
+      if (!isShuttingDown() && (code !== 0 || signal !== null)) {
+        onUnexpectedExit?.(code, signal);
+        reject(new Error('本地后台已停止，请重新启动。'));
+        return;
+      }
+      resolve();
+    };
+    if (backend.exitCode !== null || backend.signalCode !== null) {
+      onExit(backend.exitCode, backend.signalCode);
+      return;
+    }
+    backend.once('exit', onExit);
+  });
+}
+export async function acquireSetupLock(lockPath, {
+  maxAttempts = 600,
+  pollMs = 1000,
+  staleCorruptGraceMs = 2000,
+  shouldStop,
+  onWait,
+} = {}) {
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  for (let i = 0; i < maxAttempts; i++) {
+    const tempPath = `${lockPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    let acquired = false;
+    try {
+      await writeFile(tempPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { flag: 'wx' });
+      await link(tempPath, lockPath);
+      acquired = true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    } finally {
+      await rm(tempPath, { force: true });
+    }
+    if (acquired) {
+      let released = false;
+      return {
+        path: lockPath,
+        async release() {
+          if (released) return;
+          released = true;
+          await rm(lockPath, { force: true });
+        },
+      };
+    }
+    let active = true;
+    let corrupt = false;
+    try {
+      const content = await readFile(lockPath, 'utf8');
+      const owner = JSON.parse(content);
+      if (Number.isInteger(owner?.pid) && owner.pid > 0) {
+        try {
+          process.kill(owner.pid, 0);
+        } catch (error) {
+          if (error.code === 'ESRCH') active = false;
+        }
+      } else {
+        corrupt = true;
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      if (error instanceof SyntaxError) corrupt = true;
+      else throw error;
+    }
+    if (corrupt) {
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs >= staleCorruptGraceMs) active = false;
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+    }
+    if (!active) {
+      await rm(lockPath, { force: true });
+      continue;
+    }
+    if (shouldStop && await shouldStop()) return null;
+    if (i === 0) onWait?.();
+    await wait(pollMs);
+  }
+  return null;
 }
 export async function buildFingerprint() {
   const hash = createHash('sha256').update(process.versions.node + process.platform + process.arch);

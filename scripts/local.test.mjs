@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { inferLegacyMigrations } from './local-db.mjs';
-import { allowedLocalRequest, safeReturn } from './local-server.mjs';
-import { root, validatePort } from './local-core.mjs';
+import { allowedLocalRequest, safeReturn, startLocalServer } from './local-server.mjs';
+import { acquireSetupLock, root, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
+import { trackLocalProcess } from './local-process.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
 
@@ -384,4 +388,275 @@ test('local worker keeps default official-host restriction when TRANSLATION_ALLO
       ]);
     },
   );
+});
+
+async function allocateTestPort() {
+  const server = createNetServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function waitForLine(stream, expected, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    const timer = setTimeout(() => {
+      stream.off('data', onData);
+      reject(new Error(`Timed out waiting for "${expected}" (got: ${buffer})`));
+    }, timeoutMs);
+    const onData = chunk => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      for (const line of lines) {
+        if (line.trim().startsWith(expected)) {
+          clearTimeout(timer);
+          stream.off('data', onData);
+          resolve(line.trim());
+          return;
+        }
+      }
+    };
+    stream.on('data', onData);
+  });
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+async function writeMockWorkerScript(dir) {
+  const workerPath = path.join(dir, 'mock-worker.mjs');
+  await writeFile(workerPath, `
+import http from 'node:http';
+const port = Number(process.argv[3]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ application: 'lectureflow' }));
+    return;
+  }
+  if (req.url === '/api/hold') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.write('open\\n');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true }));
+});
+server.listen(port, '127.0.0.1');
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.once(sig, () => {
+    setTimeout(() => {
+      server.closeAllConnections();
+      server.close(() => process.exit(0));
+    }, 80);
+  });
+}
+`, 'utf8');
+  return workerPath;
+}
+
+test('acquireSetupLock recovers truncated, corrupt, and invalid-PID locks after grace window without leftover temp files', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-lock-test-'));
+  const lockPath = path.join(tempDir, 'local-setup.lock');
+  try {
+    // 1. Fresh zero-byte lock waits for grace window, then reclaims atomically.
+    await writeFile(lockPath, '');
+    let waited = false;
+    const start = Date.now();
+    const lock1 = await acquireSetupLock(lockPath, {
+      maxAttempts: 20,
+      pollMs: 40,
+      staleCorruptGraceMs: 120,
+      onWait: () => { waited = true; },
+    });
+    const elapsed = Date.now() - start;
+    assert.ok(lock1, 'expected zero-byte lock to be reclaimed');
+    assert.equal(waited, true, 'expected fresh truncated lock to wait for grace window');
+    assert.ok(elapsed >= 80, `expected grace wait before reclaim, got ${elapsed}ms`);
+    const lockData = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(lockData.pid, process.pid);
+    const entries = await readdir(tempDir);
+    assert.deepEqual(entries, ['local-setup.lock']);
+    await lock1.release();
+    await assert.rejects(() => access(lockPath));
+
+    // 2. Aged corrupt JSON and invalid PID locks reclaim immediately.
+    for (const payload of ['{truncated', JSON.stringify({ pid: 'invalid' }), JSON.stringify({ pid: 0 })]) {
+      await writeFile(lockPath, payload);
+      const past = new Date(Date.now() - 10_000);
+      await utimes(lockPath, past, past);
+      const reclaimed = await acquireSetupLock(lockPath, {
+        maxAttempts: 5,
+        pollMs: 50,
+        staleCorruptGraceMs: 2000,
+      });
+      assert.ok(reclaimed, `expected corrupt lock (${payload}) to be reclaimed`);
+      assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, process.pid);
+      await reclaimed.release();
+    }
+
+    // 3. Dead PID lock reclaims immediately without waiting for corrupt grace window.
+    const shortChild = startNode(['-e', 'process.exit(0)']);
+    await once(shortChild, 'exit');
+    await writeFile(lockPath, JSON.stringify({ pid: shortChild.pid }));
+    const deadReclaimed = await acquireSetupLock(lockPath, {
+      maxAttempts: 5,
+      pollMs: 50,
+      staleCorruptGraceMs: 60_000,
+    });
+    assert.ok(deadReclaimed, 'expected dead PID lock to be reclaimed immediately');
+    await deadReclaimed.release();
+
+    // 4. Live PID lock is respected and short-circuits when shouldStop() returns true.
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid }));
+    const skipped = await acquireSetupLock(lockPath, {
+      maxAttempts: 5,
+      pollMs: 20,
+      shouldStop: async () => true,
+    });
+    assert.equal(skipped, null);
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, process.pid);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('stopChild awaits graceful SIGTERM exit and escalates trapped SIGTERM to process-group SIGKILL', async () => {
+  if (process.platform === 'win32') {
+    const child = startNode(['-e', 'console.log("ready"); setInterval(() => {}, 1000);']);
+    await waitForLine(child.stdout, 'ready');
+    await stopChild(child, { graceMs: 150, killMs: 2000 });
+    assert.ok(child.exitCode !== null || child.signalCode !== null);
+    return;
+  }
+
+  // 1. Graceful SIGTERM handler is given time to finish cleanly without SIGKILL.
+  const graceful = startNode(['-e', 'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 80)); console.log("ready"); setInterval(() => {}, 1000);']);
+  await waitForLine(graceful.stdout, 'ready');
+  await stopChild(graceful, { graceMs: 2000 });
+  assert.equal(graceful.exitCode, 0);
+  assert.equal(graceful.signalCode, null);
+  assert.equal(isPidAlive(graceful.pid), false);
+
+  // 2. Child that traps SIGTERM and spawns a grandchild is escalated to SIGKILL on its process group.
+  const stubborn = startNode([
+    '-e',
+    'const { spawn } = require("node:child_process"); process.on("SIGTERM", () => {}); const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); console.log("ready:" + gc.pid); setInterval(() => {}, 1000);',
+  ]);
+  const readyLine = await waitForLine(stubborn.stdout, 'ready:');
+  const grandchildPid = Number(readyLine.split(':')[1]);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+  const startedAt = Date.now();
+  await stopChild(stubborn, { graceMs: 150, killMs: 2000 });
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 100, `expected grace period before SIGKILL escalation, got ${elapsed}ms`);
+  assert.equal(stubborn.signalCode, 'SIGKILL');
+  assert.equal(isPidAlive(stubborn.pid), false);
+  // Allow a brief kernel reap window for the grandchild in the same process group.
+  for (let i = 0; i < 20 && isPidAlive(grandchildPid); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(isPidAlive(grandchildPid), false, 'expected grandchild in worker process group to be terminated');
+});
+
+test('startLocalServer awaits backend exit in close() and tears down active proxy connections on SIGKILL', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-server-test-'));
+  try {
+    const workerScript = await writeMockWorkerScript(tempDir);
+
+    // 1. close() awaits graceful backend exit before resolving.
+    const port1 = await allocateTestPort();
+    const owned1 = await startLocalServer(port1, { configPath: 'unused', workerScript });
+    await owned1.close();
+    assert.ok(owned1.backend.exitCode !== null || owned1.backend.signalCode !== null, 'backend must have exited before close() resolves');
+
+    // 2. SIGKILL on backend immediately closes active HTTP proxy connections and closes server.
+    const port2 = await allocateTestPort();
+    const owned2 = await startLocalServer(port2, { configPath: 'unused', workerScript });
+    const sign = await fetch(`http://127.0.0.1:${port2}/signin-with-chatgpt?return_to=/`, { redirect: 'manual' });
+    const cookie = sign.headers.get('set-cookie').split(';')[0];
+
+    const holdConnected = new Promise((resolve, reject) => {
+      const req = http.get(`http://127.0.0.1:${port2}/api/hold`, { headers: { Cookie: cookie } }, res => {
+        res.once('data', () => resolve({ req, res }));
+      });
+      req.once('error', reject);
+    });
+    const { req: holdReq, res: holdRes } = await holdConnected;
+    const clientClosed = new Promise(resolve => {
+      holdRes.once('close', resolve);
+      holdRes.once('end', resolve);
+      holdReq.once('error', resolve);
+    });
+    const serverClosed = once(owned2.server, 'close');
+
+    owned2.backend.kill('SIGKILL');
+    await Promise.race([
+      Promise.all([serverClosed, clientClosed]),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Proxy server hung with active connection after backend SIGKILL')), 3000)),
+    ]);
+    await owned2.close();
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('SIGKILL backend exit triggers cleanup, aborts stdio MCP bridge, and removes process lease', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-sigkill-test-'));
+  const leasePath = path.join(runtime, 'processes', `${process.pid}.json`);
+  let releaseProcess;
+  try {
+    const workerScript = await writeMockWorkerScript(tempDir);
+    const port = await allocateTestPort();
+    const origin = `http://127.0.0.1:${port}`;
+    releaseProcess = await trackLocalProcess();
+    await access(leasePath);
+
+    const owned = await startLocalServer(port, { configPath: 'unused', workerScript });
+    const input = new PassThrough();
+    const bridgeAbort = new AbortController();
+    let shuttingDown = false;
+    let cleanupRuns = 0;
+    let cleanupPromise;
+    const cleanup = () => {
+      cleanupPromise ??= (async () => {
+        cleanupRuns++;
+        shuttingDown = true;
+        bridgeAbort.abort();
+        await owned.close();
+        await releaseProcess();
+      })();
+      return cleanupPromise;
+    };
+
+    const backendExit = waitForBackendExit(owned.backend, {
+      isShuttingDown: () => shuttingDown,
+      onUnexpectedExit: () => bridgeAbort.abort(),
+    });
+    const bridgeRun = runStdioBridge(origin, {
+      input,
+      output: new Writable({ write(_chunk, _encoding, done) { done(); } }),
+      signal: bridgeAbort.signal,
+    });
+
+    // Kill backend with SIGKILL while stdin is still open (no EOF).
+    owned.backend.kill('SIGKILL');
+
+    await assert.rejects(() => Promise.race([bridgeRun, backendExit]), /本地后台已停止/);
+    await Promise.all([cleanup(), cleanup()]);
+    assert.equal(cleanupRuns, 1, 'concurrent cleanup calls must be single-flight');
+    await assert.rejects(() => access(leasePath), 'process lease must be removed after SIGKILL cleanup');
+    await bridgeRun;
+  } finally {
+    if (releaseProcess) await releaseProcess();
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
