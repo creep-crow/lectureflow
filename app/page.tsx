@@ -18,7 +18,6 @@ import {
   Square,
   Plus,
   Copy,
-  Save,
   X,
   History,
 } from "lucide-react";
@@ -39,6 +38,7 @@ import {
 } from "@/components/ui/select";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
+import { NotesEditor } from "@/components/notes-editor";
 import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import { translationKeys } from "@/lib/connection-preferences";
@@ -60,6 +60,7 @@ export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [newOpen, setNewOpen] = useState(false),
+    [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
     [title, setTitle] = useState(""),
@@ -98,7 +99,6 @@ export default function Home() {
     locked =
       recording ||
       c.busy ||
-      c.dirty ||
       c.unsaved > 0 ||
       c.translationPending > 0;
   const prompt = c.current
@@ -119,6 +119,11 @@ export default function Home() {
     }
   }
   async function create() {
+    if (!(await c.flushNotes())) {
+      setNewOpen(false);
+      setActiveTab("notes");
+      return;
+    }
     try {
       await c.newClassroom(title.trim());
       setNewOpen(false);
@@ -126,6 +131,28 @@ export default function Home() {
     } catch (e) {
       c.setError((e as Error).message);
     }
+  }
+  async function openRecords() {
+    if (await c.flushNotes()) {
+      router.push("/records");
+    } else {
+      setActiveTab("notes");
+    }
+  }
+  async function switchClassroom(id: string) {
+    if (id === c.current?.id && !c.demo) return;
+    if (!(await c.flushNotes())) {
+      setActiveTab("notes");
+      return;
+    }
+    await c.loadClassroom(id);
+  }
+  async function enterDemo() {
+    if (!(await c.flushNotes())) {
+      setActiveTab("notes");
+      return;
+    }
+    await c.showDemo();
   }
   function openMcp(value: boolean) {
     if (value) resetMcpConfig();
@@ -170,7 +197,7 @@ export default function Home() {
           <button
             className="outline-btn records-nav"
             disabled={locked}
-            onClick={() => router.push("/records")}
+            onClick={() => void openRecords()}
           >
             <History size={16} />
             课堂记录
@@ -243,7 +270,7 @@ export default function Home() {
             {c.classrooms.length > 0 ? (
               <Select
                 value={c.demo ? "demo" : c.current?.id || "none"}
-                onValueChange={(id) => void c.loadClassroom(id)}
+                onValueChange={(id) => void switchClassroom(id)}
                 disabled={locked}
               >
                 <SelectTrigger className="classroom-select">
@@ -373,7 +400,7 @@ export default function Home() {
                   <button
                     className="text-btn"
                     disabled={locked}
-                    onClick={c.showDemo}
+                    onClick={() => void enterDemo()}
                   >
                     <Play size={14} />
                     先体验示例课堂
@@ -475,11 +502,20 @@ export default function Home() {
               </h2>
               <span className="ai-label">Agent + MCP</span>
             </div>
-            <Tabs defaultValue="summary" className="assistant-tabs">
+            <Tabs
+              value={activeTab}
+              onValueChange={setActiveTab}
+              className="assistant-tabs"
+            >
               <TabsList className="study-tablist">
                 <TabsTrigger value="summary">课堂总结</TabsTrigger>
                 <TabsTrigger value="notes">
-                  我的笔记{c.dirty ? " ·" : ""}
+                  我的笔记
+                  {c.dirty ||
+                  c.notesSaveState === "saving" ||
+                  c.notesSaveState === "error"
+                    ? " ·"
+                    : ""}
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="summary">
@@ -539,32 +575,17 @@ export default function Home() {
               </TabsContent>
               <TabsContent value="notes">
                 {c.current && !c.demo ? (
-                  <>
-                    <textarea
-                      className="notes-editor"
-                      aria-label="我的课堂笔记"
-                      placeholder="记下疑问、关键词，或你的理解…"
-                      value={c.notes}
-                      onChange={(e) => c.setNotes(e.target.value)}
-                      disabled={c.busy}
-                    />
-                    <div className="notes-actions">
-                      <span className="saved-label">
-                        {c.dirty ? "有未保存的更改" : "已与课堂同步"}
-                      </span>
-                      <button
-                        className="outline-btn"
-                        disabled={!c.dirty || c.busy}
-                        onClick={() => void c.saveNotes()}
-                      >
-                        <Save size={14} />
-                        保存笔记
-                      </button>
-                    </div>
-                    <p className="help-text">
-                      AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。
-                    </p>
-                  </>
+                  <NotesEditor
+                    value={c.notes}
+                    onChange={c.setNotes}
+                    saveState={c.notesSaveState}
+                    dirty={c.dirty}
+                    error={c.notesError}
+                    conflict={c.notesConflict}
+                    onSave={c.saveNotes}
+                    onDiscard={c.discardNotes}
+                    helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
+                  />
                 ) : (
                   <div className="notes-placeholder">
                     <BookOpen size={30} />

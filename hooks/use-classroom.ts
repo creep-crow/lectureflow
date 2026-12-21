@@ -1,6 +1,7 @@
 "use client";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { api, ApiError, readFullClassroom } from "@/lib/classroom-client";
+import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { GeminiLive } from "@/lib/gemini-live";
 import { GeminiChunks } from "@/lib/gemini-chunks";
 import {
@@ -73,8 +74,6 @@ export function useClassroom() {
     [current, setCurrent] = useState<Classroom | null>(null),
     [segments, setSegments] = useState<Segment[]>([]),
     [analyses, setAnalyses] = useState<Analysis[]>([]),
-    [notes, setNotes] = useState(""),
-    [dirty, setDirtyState] = useState(false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(true),
     [status, setStatus] = useState<
@@ -95,7 +94,6 @@ export function useClassroom() {
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
-    dirtyRef = useRef(false),
     recorder = useRef<GeminiLive | GeminiChunks | null>(null),
     started = useRef(0),
     offset = useRef(0),
@@ -179,10 +177,35 @@ export function useClassroom() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
-  function setDirty(value: boolean) {
-    dirtyRef.current = value;
-    setDirtyState(value);
-  }
+  const notesAutosave = useNotesAutosave({
+    onSaved: (saved) => {
+      if (currentRef.current?.id === saved.id) {
+        currentRef.current = saved;
+        setCurrent(saved);
+      }
+    },
+    onConflictLoaded: (latest) => {
+      if (currentRef.current?.id === latest.classroom.id) {
+        currentRef.current = latest.classroom;
+        setCurrent(latest.classroom);
+        setAnalyses(latest.analyses);
+      }
+    },
+  });
+  const {
+    draft: notes,
+    dirty,
+    saveState: notesSaveState,
+    error: notesError,
+    conflict: notesConflict,
+    setDraft: setNotes,
+    saveNow: saveNotes,
+    flush: flushNotes,
+    discard: discardNotes,
+    loadClassroom: loadNotesForClassroom,
+    syncFromServer: syncNotesFromServer,
+    hasPendingWork: hasPendingNotes,
+  } = notesAutosave;
   function setDemo(value: boolean) {
     demoRef.current = value;
     setDemoState(value);
@@ -442,7 +465,7 @@ export function useClassroom() {
           updateSegments(() =>
             data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
           );
-          setNotes(data.classroom.notes);
+          loadNotesForClassroom(data.classroom);
           setAnalyses(data.analyses);
           setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
         }
@@ -457,7 +480,7 @@ export function useClassroom() {
     const unload = (e: BeforeUnloadEvent) => {
       if (
         queue.current.size ||
-        dirtyRef.current ||
+        hasPendingNotes() ||
         recorder.current ||
         pendingRef.current
       ) {
@@ -474,7 +497,14 @@ export function useClassroom() {
       void recorder.current?.cleanup();
       semantic.current?.dispose();
     };
-  }, [flush, report, setElapsedBoundary, updateSegments]);
+  }, [
+    flush,
+    hasPendingNotes,
+    loadNotesForClassroom,
+    report,
+    setElapsedBoundary,
+    updateSegments,
+  ]);
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
@@ -485,10 +515,10 @@ export function useClassroom() {
           if (currentRef.current?.id !== id || demoRef.current) return;
           setAnalyses(data.analyses);
           if (
-            !dirtyRef.current &&
+            !hasPendingNotes() &&
             data.classroom.revision >= (currentRef.current?.revision ?? 0)
           ) {
-            setNotes(data.classroom.notes);
+            syncNotesFromServer(data.classroom);
             setCurrent(data.classroom);
             currentRef.current = data.classroom;
           }
@@ -496,11 +526,15 @@ export function useClassroom() {
         .catch(() => {});
     }, 6000);
     return () => clearInterval(timer);
-  }, [currentId, demo]);
-  async function loadClassroom(id: string) {
-    if (status !== "idle" || dirty || unsaved || translationPending) {
-      setError("请先停止听讲、保存笔记，并等待转写与翻译同步完成。");
-      return;
+  }, [currentId, demo, hasPendingNotes, syncNotesFromServer]);
+  async function loadClassroom(id: string): Promise<boolean> {
+    if (status !== "idle" || unsaved || translationPending) {
+      setError("请先停止听讲，并等待转写与翻译同步完成。");
+      return false;
+    }
+    if (id === currentRef.current?.id && !demoRef.current) return true;
+    if (!(await flushNotes())) {
+      return false;
     }
     loadAbort.current?.abort();
     const abort = new AbortController();
@@ -510,20 +544,21 @@ export function useClassroom() {
     setError("");
     try {
       const data = await readFullClassroom(id, abort.signal);
-      if (abort.signal.aborted || version !== loading.current) return;
+      if (abort.signal.aborted || version !== loading.current) return false;
       currentRef.current = data.classroom;
       resetSemantic();
       setCurrent(data.classroom);
       updateSegments(() =>
         data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
       );
-      setNotes(data.classroom.notes);
+      loadNotesForClassroom(data.classroom);
       setAnalyses(data.analyses);
       setDemo(false);
-      setDirty(false);
       setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
+      return true;
     } catch (e) {
       if (!abort.signal.aborted && version === loading.current) report(e);
+      return false;
     } finally {
       if (version === loading.current) {
         if (loadAbort.current === abort) loadAbort.current = null;
@@ -532,8 +567,10 @@ export function useClassroom() {
     }
   }
   async function newClassroom(title: string) {
-    if (status !== "idle" || dirty || unsaved || translationPending)
-      throw new Error("请先停止听讲、保存笔记，并等待同步完成。");
+    if (status !== "idle" || unsaved || translationPending)
+      throw new Error("请先停止听讲，并等待同步完成。");
+    if (!(await flushNotes()))
+      throw new Error("当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。");
     const row = await api<Classroom>("/api/classrooms", {
       method: "POST",
       body: JSON.stringify({ title }),
@@ -543,11 +580,10 @@ export function useClassroom() {
     setCurrent(row);
     setClassrooms((c) => [row, ...c]);
     updateSegments(() => []);
-    setNotes("");
+    loadNotesForClassroom(row);
     setAnalyses([]);
     setElapsedBoundary(0);
     setDemo(false);
-    setDirty(false);
     return row;
   }
   async function start() {
@@ -670,60 +706,6 @@ export function useClassroom() {
       setInterim("");
     }
   }
-  async function saveNotes() {
-    if (!current || demo) return;
-    if (notes.length > 100000) {
-      setError(
-        "笔记超过 100,000 字符，草稿仍保留。请先导出备份，再精简 " +
-          (notes.length - 100000).toLocaleString("zh-CN") +
-          " 个字符后保存。",
-      );
-      return;
-    }
-    const id = current.id;
-    const draft = notes;
-    setBusy(true);
-    setError("");
-    try {
-      const saved = await api<Classroom>("/api/classrooms/" + id, {
-        method: "PATCH",
-        body: JSON.stringify({ notes: draft, revision: current.revision }),
-      });
-      currentRef.current = saved;
-      setCurrent(saved);
-      setDirty(false);
-    } catch (e) {
-      if (!(e instanceof ApiError && e.status === 409)) return report(e);
-      try {
-        const latest = await api<ClassroomData>(
-          "/api/classrooms/" + id + "?segments=0",
-        );
-        if (currentRef.current?.id !== id) return;
-        currentRef.current = latest.classroom;
-        setCurrent(latest.classroom);
-        setAnalyses(latest.analyses);
-        const server = latest.classroom.notes;
-        const merge = server !== draft && !!draft.trim();
-        setNotes(
-          merge
-            ? (server ? server + "\n\n" : "") +
-                "--- 本窗口未保存的草稿 ---\n" +
-                draft
-            : server,
-        );
-        setDirty(merge);
-        setError(
-          merge
-            ? "笔记已在其他窗口更新。已载入最新版本，并将本窗口草稿附在末尾，请整理后再次保存。"
-            : "笔记已在其他窗口更新，已载入最新版本。",
-        );
-      } catch (inner) {
-        report(inner);
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
   async function refreshDevices() {
     try {
       if (!navigator.mediaDevices)
@@ -762,17 +744,20 @@ export function useClassroom() {
     },
     [semanticFor, updateSegments],
   );
-  function showDemo() {
-    if (status !== "idle" || dirty || unsaved || translationPending) {
-      setError("请先保存当前课堂并等待同步完成。");
-      return;
+  async function showDemo(): Promise<boolean> {
+    if (status !== "idle" || unsaved || translationPending) {
+      setError("请先停止听讲并等待同步完成。");
+      return false;
+    }
+    if (!(await flushNotes())) {
+      return false;
     }
     setDemo(true);
     resetSemantic();
     setError("");
     currentRef.current = null;
     setCurrent(null);
-    setNotes("");
+    loadNotesForClassroom(null);
     setAnalyses([]);
     setElapsedBoundary(46000);
     updateSegments(() => [
@@ -800,6 +785,7 @@ export function useClassroom() {
           "目标不是记住训练数据，而是泛化——对模型从未见过的样本做出准确预测。",
       },
     ]);
+    return true;
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
   function exportClassroom() {
@@ -843,11 +829,11 @@ export function useClassroom() {
     rawSegments: segments,
     analyses,
     notes,
-    setNotes: (s: string) => {
-      setNotes(s);
-      setDirty(true);
-    },
+    setNotes,
     dirty,
+    notesSaveState,
+    notesError,
+    notesConflict,
     error,
     setError,
     busy,
@@ -871,6 +857,8 @@ export function useClassroom() {
     start,
     stop,
     saveNotes,
+    flushNotes,
+    discardNotes,
     showDemo,
     exportClassroom,
     retryTranslation,

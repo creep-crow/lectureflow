@@ -674,15 +674,52 @@ h1 > span {
   line-height: 1.8;
   margin: 12px 0;
 }
+.record-detail-panel .notes-editor {
+  min-height: 220px;
+  font-size: 15px;
+}
 .saved-label {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--text-muted);
+}
+.saved-label.is-saving {
+  color: var(--ring);
+}
+.saved-label.is-error {
+  color: #a74646;
 }
 .notes-actions {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.notes-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.notes-discard-btn {
+  color: #a74646;
+}
+.notes-feedback {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.notes-feedback.is-error {
+  background: #fdf3f2;
+  border: 1px solid #f0c9c6;
+  color: #8f3535;
+}
+.notes-feedback.is-warning {
+  background: #fcf8eb;
+  border: 1px solid #ead8a4;
+  color: #7c5c16;
 }
 .summary-text {
   white-space: pre-wrap;

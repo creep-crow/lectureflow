@@ -1,0 +1,342 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import ts from "typescript";
+
+async function loadModule(relativePath, replacements = []) {
+  let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  for (const [pattern, replacement] of replacements) {
+    source = source.replace(pattern, replacement);
+  }
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  return await import(
+    "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
+  );
+}
+
+// Inline minimal ApiError shim so lib/notes-autosave.ts loads standalone in Node tests.
+const clientStubSource = `
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+`;
+const clientStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(clientStubSource).toString("base64");
+const { ApiError } = await import(clientStubUrl);
+
+const { NotesAutosaveController, MAX_NOTES_LENGTH } = await loadModule(
+  "../lib/notes-autosave.ts",
+  [[/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`]],
+);
+
+function classroom(overrides = {}) {
+  return {
+    id: "cls-1",
+    title: "Algorithms",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Initial note",
+    revision: 1,
+    ...overrides,
+  };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("Reverting an edit restores synced state without sending a PATCH request", async () => {
+  let patchCalls = 0;
+  const controller = new NotesAutosaveController({
+    debounceMs: 20,
+    patchNotes: async () => {
+      patchCalls++;
+      return classroom();
+    },
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ notes: "hello", revision: 2 }));
+  assert.equal(controller.getSnapshot().dirty, false);
+
+  controller.setDraft("hello!");
+  assert.equal(controller.getSnapshot().dirty, true);
+  assert.equal(controller.hasPendingWork(), true);
+
+  controller.setDraft("hello");
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "idle");
+  assert.equal(controller.hasPendingWork(), false);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(patchCalls, 0);
+  controller.dispose();
+});
+
+test("Debounced auto-save fires after typing pauses and updates saved state and revision", async () => {
+  const patches = [];
+  const savedEvents = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 25,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    onSaved: (saved) => savedEvents.push(saved),
+  });
+
+  controller.loadClassroom(classroom({ notes: "v0", revision: 3 }));
+  controller.setDraft("v1");
+  controller.setDraft("v2");
+  assert.equal(patches.length, 0);
+
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.deepEqual(patches, [{ id: "cls-1", notes: "v2", revision: 3 }]);
+  assert.equal(savedEvents.length, 1);
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+  assert.equal(controller.getSnapshot().revision, 4);
+  assert.equal(controller.hasPendingWork(), false);
+  controller.dispose();
+});
+
+test("Typing during an in-flight PATCH queues exactly one serialized follow-up save with the returned revision", async () => {
+  const firstGate = deferred();
+  const secondGate = deferred();
+  const patches = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 1000,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (patches.length === 1) {
+        return await firstGate.promise;
+      }
+      return await secondGate.promise;
+    },
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ notes: "start", revision: 5 }));
+  controller.setDraft("first edit");
+  const savePromise = controller.saveNow();
+
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0], {
+    id: "cls-1",
+    notes: "first edit",
+    revision: 5,
+  });
+  assert.equal(controller.getSnapshot().saveState, "saving");
+
+  // Type multiple times while the first PATCH is still in flight.
+  controller.setDraft("first edit + a");
+  controller.setDraft("first edit + ab");
+  assert.equal(patches.length, 1);
+
+  // Flush awaits the in-flight + follow-up save.
+  const flushPromise = controller.flush();
+
+  firstGate.resolve(classroom({ notes: "first edit", revision: 6 }));
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[1], {
+    id: "cls-1",
+    notes: "first edit + ab",
+    revision: 6,
+  });
+
+  secondGate.resolve(classroom({ notes: "first edit + ab", revision: 7 }));
+  assert.equal(await savePromise, true);
+  assert.equal(await flushPromise, true);
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+  assert.equal(controller.getSnapshot().revision, 7);
+  controller.dispose();
+});
+
+test("409 conflict loads latest server notes, appends local draft, and pauses auto-save until review", async () => {
+  const patches = [];
+  let conflictPayload = null;
+  const controller = new NotesAutosaveController({
+    debounceMs: 20,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (revision === 1) {
+        throw new ApiError(409, "conflict");
+      }
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({ notes: "Server note", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    onConflictLoaded: (latest) => {
+      conflictPayload = latest;
+    },
+  });
+
+  controller.loadClassroom(classroom({ notes: "Old note", revision: 1 }));
+  controller.setDraft("My local draft");
+
+  const ok = await controller.flush();
+  assert.equal(ok, false);
+  assert.ok(conflictPayload);
+  const snap = controller.getSnapshot();
+  assert.equal(snap.conflict, true);
+  assert.equal(snap.saveState, "error");
+  assert.equal(snap.revision, 2);
+  assert.equal(snap.dirty, true);
+  assert.equal(
+    snap.draft,
+    "Server note\n\n--- 本窗口未保存的草稿 ---\nMy local draft",
+  );
+
+  // Waiting past debounceMs must NOT auto-save the unreviewed conflict merge.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(patches.length, 1);
+
+  // Explicit save after review succeeds with the updated revision 2.
+  const retryOk = await controller.saveNow();
+  assert.equal(retryOk, true);
+  assert.equal(patches.length, 2);
+  assert.equal(patches[1].revision, 2);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+  controller.dispose();
+});
+
+test("100,000-character limit blocks PATCH, preserves draft, and allows discard", async () => {
+  let patchCalls = 0;
+  const controller = new NotesAutosaveController({
+    debounceMs: 20,
+    patchNotes: async () => {
+      patchCalls++;
+      return classroom();
+    },
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ notes: "saved", revision: 1 }));
+  const oversized = "x".repeat(MAX_NOTES_LENGTH + 5);
+  controller.setDraft(oversized);
+
+  assert.equal(controller.getSnapshot().draft.length, MAX_NOTES_LENGTH + 5);
+  assert.equal(controller.getSnapshot().saveState, "error");
+  assert.match(controller.getSnapshot().error, /100,000/);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await controller.flush(), false);
+  assert.equal(patchCalls, 0);
+
+  controller.discard();
+  assert.equal(controller.getSnapshot().draft, "saved");
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "idle");
+  assert.equal(controller.getSnapshot().error, "");
+  controller.dispose();
+});
+
+test("6-second polling sync never overwrites local text while dirty or in-flight", async () => {
+  const gate = deferred();
+  const controller = new NotesAutosaveController({
+    debounceMs: 1000,
+    patchNotes: async () => await gate.promise,
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ notes: "base", revision: 1 }));
+  controller.setDraft("local typing");
+
+  // Dirty state blocks polled overwrite.
+  assert.equal(
+    controller.syncFromServer(classroom({ notes: "polled", revision: 2 })),
+    false,
+  );
+  assert.equal(controller.getSnapshot().draft, "local typing");
+
+  // In-flight save also blocks polled overwrite.
+  const saving = controller.saveNow();
+  assert.equal(
+    controller.syncFromServer(classroom({ notes: "polled 2", revision: 3 })),
+    false,
+  );
+  assert.equal(controller.getSnapshot().draft, "local typing");
+
+  gate.resolve(classroom({ notes: "local typing", revision: 2 }));
+  await saving;
+
+  // Once synced and idle, newer polled server revision applies cleanly.
+  assert.equal(
+    controller.syncFromServer(classroom({ notes: "polled 3", revision: 3 })),
+    true,
+  );
+  assert.equal(controller.getSnapshot().draft, "polled 3");
+  assert.equal(controller.getSnapshot().revision, 3);
+  controller.dispose();
+});
+
+test("Source wiring verifies dirty is removed from locked, NotesEditor is shared, and review export uses draft", async () => {
+  const [homeSource, hookSource, recordSource] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  const lockedMatch = homeSource.match(/locked\s*=\s*([^;]+);/);
+  assert.ok(lockedMatch, "locked expression should exist in app/page.tsx");
+  assert.doesNotMatch(lockedMatch[1], /\bc\.dirty\b/);
+  assert.match(lockedMatch[1], /\brecording\b/);
+  assert.match(lockedMatch[1], /\bc\.unsaved\b/);
+  assert.match(lockedMatch[1], /\bc\.translationPending\b/);
+
+  assert.match(homeSource, /<NotesEditor\b/);
+  assert.match(recordSource, /<NotesEditor\b/);
+  assert.match(recordSource, /notes:\s*notes\.draft/);
+  assert.match(hookSource, /useNotesAutosave\(/);
+  assert.match(hookSource, /!hasPendingNotes\(\)/);
+});

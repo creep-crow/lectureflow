@@ -1,9 +1,11 @@
 "use client";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, type MouseEvent } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
+import { NotesEditor } from "@/components/notes-editor";
 import { RecordsShell } from "@/components/records-shell";
+import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
 import { displaySegments } from "@/lib/semantic-translation";
 import { formatTime, type ClassroomData } from "@/lib/classroom-types";
@@ -12,17 +14,55 @@ export default function RecordDetail() {
   const [data, setData] = useState<ClassroomData | null>(null),
     [error, setError] = useState(""),
     [translation, setTranslation] = useState(true);
+  const notes = useNotesAutosave({
+    onSaved: (saved) => {
+      setData((prev) => (prev ? { ...prev, classroom: saved } : prev));
+    },
+    onConflictLoaded: (latest) => {
+      setData((prev) =>
+        prev
+          ? { ...prev, classroom: latest.classroom, analyses: latest.analyses }
+          : prev,
+      );
+    },
+  });
+  const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
   useEffect(() => {
     const abort = new AbortController();
     void readFullClassroom(id, abort.signal)
       .then((result) => {
-        if (!abort.signal.aborted) setData(result);
+        if (!abort.signal.aborted) {
+          setData(result);
+          loadNotesForClassroom(result.classroom);
+        }
       })
       .catch((e) => {
         if (!abort.signal.aborted) setError((e as Error).message);
       });
     return () => abort.abort();
-  }, [id]);
+  }, [id, loadNotesForClassroom]);
+  useEffect(() => {
+    const unload = (e: BeforeUnloadEvent) => {
+      if (hasPendingWork()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", unload);
+    return () => window.removeEventListener("beforeunload", unload);
+  }, [hasPendingWork]);
+  async function navigateWithFlush(
+    e: MouseEvent<HTMLAnchorElement>,
+    href: string,
+  ) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)
+      return;
+    if (!hasPendingWork()) return;
+    e.preventDefault();
+    if (await notes.flush()) {
+      window.location.assign(href);
+    }
+  }
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -30,7 +70,11 @@ export default function RecordDetail() {
   );
   return (
     <RecordsShell>
-      <Link href="/records" className="record-back">
+      <Link
+        href="/records"
+        className="record-back"
+        onClick={(e) => void navigateWithFlush(e, "/records")}
+      >
         返回课堂记录
       </Link>
       {error ? (
@@ -62,12 +106,21 @@ export default function RecordDetail() {
             <div className="record-detail-actions">
               <button
                 className="outline-btn"
-                onClick={() => downloadClassroom(data)}
+                onClick={() =>
+                  downloadClassroom({
+                    ...data,
+                    classroom: { ...data.classroom, notes: notes.draft },
+                  })
+                }
               >
                 <Download size={16} />
                 导出 Markdown
               </button>
-              <Link className="primary-btn" href={`/?classroom=${id}`}>
+              <Link
+                className="primary-btn"
+                href={`/?classroom=${id}`}
+                onClick={(e) => void navigateWithFlush(e, `/?classroom=${id}`)}
+              >
                 <Mic size={16} />
                 打开课堂
               </Link>
@@ -113,9 +166,17 @@ export default function RecordDetail() {
                   <BookOpen size={18} />
                   我的笔记
                 </h2>
-                <div className="record-notes">
-                  {data.classroom.notes || "还没有笔记。"}
-                </div>
+                <NotesEditor
+                  value={notes.draft}
+                  onChange={notes.setDraft}
+                  saveState={notes.saveState}
+                  dirty={notes.dirty}
+                  error={notes.error}
+                  conflict={notes.conflict}
+                  onSave={notes.saveNow}
+                  onDiscard={notes.discard}
+                  helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
+                />
               </section>
               <section className="record-detail-panel">
                 <h2>
