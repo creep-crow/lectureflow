@@ -18,7 +18,7 @@ async function compile(path) {
 const streamUrl = asModule(await compile("../lib/translation-stream.ts"));
 const { readEventStream, readCompletionStream } = await import(streamUrl);
 const serverUrl = asModule(
-  "export class HttpError extends Error {constructor(status,message){super(message);this.status=status}}",
+  "export class HttpError extends Error {constructor(status,message,meta){super(message);this.status=status;if(typeof meta==='string')this.retryAfter=meta;else if(meta){this.retryAfter=meta.retryAfter;this.upstreamCategory=meta.upstreamCategory;this.upstreamStatus=meta.upstreamStatus}}}",
 );
 const { HttpError } = await import(serverUrl);
 const { translationStreamResponse } = await import(
