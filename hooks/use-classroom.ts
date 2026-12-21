@@ -18,6 +18,10 @@ import {
 import { GeminiLive } from "@/lib/gemini-live";
 import { GeminiChunks } from "@/lib/gemini-chunks";
 import {
+  subscribeAudioDeviceChanges,
+  type CaptureHealthEvent,
+} from "@/lib/mic-capture";
+import {
   clearConnectionSettings,
   readConnectionSettings,
   saveConnectionSettings,
@@ -79,6 +83,12 @@ const initialSettings: Settings = {
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
 };
+export type CaptureAlert = {
+  kind: "stalled" | "fallback";
+  reason?: string;
+  message: string;
+  needsUserGesture?: boolean;
+};
 export { ApiError } from "@/lib/classroom-client";
 export function useClassroom() {
   const [settings, setSettingsState] = useState(initialSettings),
@@ -102,7 +112,9 @@ export function useClassroom() {
     [refining, setRefining] = useState(false),
     [streamCharacters, setStreamCharacters] = useState(0),
     [thinkingActive, setThinkingActive] = useState(false),
-    [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+    [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
+    [capturePaused, setCapturePaused] = useState(false),
+    [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null);
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -128,6 +140,10 @@ export function useClassroom() {
     connectAbortRef = useRef<AbortController | null>(null),
     startRunRef = useRef(0),
     previousElapsedRef = useRef(0),
+    capturePausedRef = useRef(false),
+    activeDeviceIdRef = useRef(""),
+    autoRebindCountRef = useRef(0),
+    rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null);
   const keyPool = useRef<{
     signature: string;
@@ -192,6 +208,55 @@ export function useClassroom() {
     setElapsedBase(total);
     setRecordingStartedAt(0);
   }, []);
+  const pauseCaptureTimer = useCallback(() => {
+    if (capturePausedRef.current) return;
+    capturePausedRef.current = true;
+    finalizeElapsed();
+    setCapturePaused(true);
+  }, [finalizeElapsed]);
+  const resumeCaptureTimer = useCallback(() => {
+    if (!capturePausedRef.current) return;
+    capturePausedRef.current = false;
+    const resumedAt = Date.now();
+    started.current = resumedAt;
+    setRecordingStartedAt(resumedAt);
+    setCapturePaused(false);
+  }, []);
+  const clearCaptureHealth = useCallback(() => {
+    capturePausedRef.current = false;
+    activeDeviceIdRef.current = "";
+    autoRebindCountRef.current = 0;
+    rebindingRef.current = false;
+    setCapturePaused(false);
+    setCaptureAlert(null);
+  }, []);
+  const handleCaptureHealth = useCallback(
+    (event: CaptureHealthEvent) => {
+      if (event.state === "stalled") {
+        pauseCaptureTimer();
+        publishLevel(0);
+        setCaptureAlert({
+          kind: "stalled",
+          reason: event.reason,
+          message: event.message,
+          needsUserGesture: event.needsUserGesture,
+        });
+      } else if (event.state === "recovered") {
+        resumeCaptureTimer();
+        autoRebindCountRef.current = 0;
+        setCaptureAlert(null);
+      } else if (event.state === "fallback") {
+        activeDeviceIdRef.current = "";
+        setCaptureAlert({
+          kind: "fallback",
+          reason: event.reason,
+          message: event.message,
+          needsUserGesture: false,
+        });
+      }
+    },
+    [pauseCaptureTimer, publishLevel, resumeCaptureTimer],
+  );
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
@@ -545,6 +610,85 @@ export function useClassroom() {
   }, [applyClassroomData, flush, hasPendingNotes, report]);
   const currentId = current?.id;
   useEffect(() => {
+    return subscribeAudioDeviceChanges((audioInputs) => {
+      setDevices(audioInputs);
+      const active = recorder.current;
+      if (!active || rebindingRef.current) return;
+      const activeId = activeDeviceIdRef.current || active.getActiveDeviceId();
+      const noMic = audioInputs.length === 0;
+      const activeMissing =
+        Boolean(activeId) &&
+        activeId !== "default" &&
+        !audioInputs.some((d) => d.deviceId === activeId);
+      if (!noMic && !activeMissing) return;
+      pauseCaptureTimer();
+      publishLevel(0);
+      if (noMic) {
+        setCaptureAlert({
+          kind: "stalled",
+          reason: "device-missing",
+          message: "未检测到可用麦克风，请连接麦克风后点击“恢复采集”。",
+          needsUserGesture: true,
+        });
+        return;
+      }
+      if (autoRebindCountRef.current >= 2) {
+        setCaptureAlert({
+          kind: "stalled",
+          reason: "device-missing",
+          message: "当前麦克风已断开，自动切换次数已达上限，请点击“恢复采集”。",
+          needsUserGesture: true,
+        });
+        return;
+      }
+      autoRebindCountRef.current++;
+      rebindingRef.current = true;
+      setCaptureAlert({
+        kind: "stalled",
+        reason: "device-rebinding",
+        message: "当前麦克风已断开，正在自动切换至系统默认麦克风…",
+        needsUserGesture: false,
+      });
+      void active
+        .rebindMic("")
+        .then((rebound) => {
+          if (recorder.current !== active) return;
+          if (rebound) {
+            activeDeviceIdRef.current = active.getActiveDeviceId();
+            resumeCaptureTimer();
+            setCaptureAlert({
+              kind: "fallback",
+              reason: "device-unavailable",
+              message: "原麦克风已断开，已自动切换至系统默认麦克风。",
+              needsUserGesture: false,
+            });
+          } else {
+            setCaptureAlert({
+              kind: "stalled",
+              reason: "device-missing",
+              message: "未能自动切换到默认麦克风，请点击“恢复采集”。",
+              needsUserGesture: true,
+            });
+          }
+        })
+        .catch((e) => {
+          if (recorder.current !== active) return;
+          setCaptureAlert({
+            kind: "stalled",
+            reason: "device-missing",
+            message:
+              e instanceof Error && e.message
+                ? e.message
+                : "原麦克风已断开且切换默认麦克风失败，请点击“恢复采集”。",
+            needsUserGesture: true,
+          });
+        })
+        .finally(() => {
+          rebindingRef.current = false;
+        });
+    });
+  }, [pauseCaptureTimer, publishLevel, resumeCaptureTimer]);
+  useEffect(() => {
     if (!currentId || demo) return;
     const id = currentId;
     return startClassroomPolling({
@@ -655,6 +799,7 @@ export function useClassroom() {
     if (busy || status !== "idle" || cancellingConnectRef.current) return;
     const runId = ++startRunRef.current;
     cancellingConnectRef.current = false;
+    clearCaptureHealth();
     setError("");
     setBusy(true);
     let previousElapsed = elapsedRef.current;
@@ -697,12 +842,14 @@ export function useClassroom() {
         onFinal: (text, at) => {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
+          const lastOffset = segmentsRef.current.at(-1)?.offset_ms ?? 0;
+          const rawOffset = started.current
+            ? offset.current +
+              Math.max(0, (at ?? Date.now()) - started.current)
+            : offset.current;
           const segment: Segment = {
             id: crypto.randomUUID(),
-            offset_ms: Math.round(
-              offset.current +
-                Math.max(0, (at ?? Date.now()) - started.current),
-            ),
+            offset_ms: Math.max(lastOffset, Math.round(rawOffset)),
             english: text.trim(),
             chinese: "",
           };
@@ -724,6 +871,11 @@ export function useClassroom() {
           reportedError = Boolean(message);
           setError(message);
         },
+        onCaptureHealth: (event) => {
+          if (startRunRef.current !== runId || cancellingConnectRef.current)
+            return;
+          handleCaptureHealth(event);
+        },
         onState: (s) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
@@ -731,6 +883,7 @@ export function useClassroom() {
           if (s === "stopped") {
             finalizeElapsed();
             publishLevel(0);
+            clearCaptureHealth();
             if (recorder.current === live) recorder.current = null;
             void translator.finish();
           }
@@ -781,6 +934,8 @@ export function useClassroom() {
             });
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
+      activeDeviceIdRef.current =
+        live.getActiveDeviceId() || settingsRef.current.deviceId;
       if (connectAbortRef.current === connectAbort)
         connectAbortRef.current = null;
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
@@ -788,6 +943,7 @@ export function useClassroom() {
         if (startRunRef.current === runId) {
           setElapsedBoundary(previousElapsed);
           publishLevel(0);
+          clearCaptureHealth();
           setStatus("idle");
           if (recorder.current === live) recorder.current = null;
         }
@@ -801,12 +957,14 @@ export function useClassroom() {
       if (cancellingConnectRef.current) {
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
+        clearCaptureHealth();
         setStatus("idle");
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
+        clearCaptureHealth();
         if (!reportedError) report(e);
         setStatus("idle");
         if (recorder.current === live) recorder.current = null;
@@ -832,6 +990,7 @@ export function useClassroom() {
     setInterim("");
     setElapsedBoundary(previousElapsedRef.current);
     publishLevel(0);
+    clearCaptureHealth();
     try {
       await active?.cleanup();
     } finally {
@@ -844,6 +1003,7 @@ export function useClassroom() {
     if (stopPromiseRef.current) return stopPromiseRef.current;
     const active = recorder.current;
     if (!active) {
+      clearCaptureHealth();
       setStatus("idle");
       return;
     }
@@ -855,6 +1015,7 @@ export function useClassroom() {
         if (recorder.current === active) recorder.current = null;
         finalizeElapsed();
         publishLevel(0);
+        clearCaptureHealth();
         setStatus("idle");
         setInterim("");
       }
@@ -866,6 +1027,41 @@ export function useClassroom() {
     stopPromiseRef.current = run;
     return run;
   }
+  async function resumeCapture(): Promise<boolean> {
+    const active = recorder.current;
+    if (!active) return false;
+    autoRebindCountRef.current = 0;
+    try {
+      const resumed = await active.resumeCapture();
+      if (resumed) {
+        resumeCaptureTimer();
+        setCaptureAlert(null);
+        return true;
+      }
+      const rebound = await active.rebindMic("");
+      if (rebound) {
+        activeDeviceIdRef.current = active.getActiveDeviceId();
+        resumeCaptureTimer();
+        setCaptureAlert(null);
+        await refreshDevices();
+      }
+      return rebound;
+    } catch (e) {
+      setCaptureAlert({
+        kind: "stalled",
+        reason: "resume-failed",
+        message:
+          e instanceof Error && e.message
+            ? e.message
+            : "恢复麦克风采集失败，请检查设备权限后重试。",
+        needsUserGesture: true,
+      });
+      return false;
+    }
+  }
+  const dismissCaptureAlert = useCallback(() => {
+    setCaptureAlert(null);
+  }, []);
   async function refreshDevices() {
     try {
       if (!navigator.mediaDevices)
@@ -994,11 +1190,15 @@ export function useClassroom() {
     streamCharacters,
     thinkingActive,
     devices,
+    capturePaused,
+    captureAlert,
     loadClassroom,
     newClassroom,
     start,
     cancelConnect,
     stop,
+    resumeCapture,
+    dismissCaptureAlert,
     saveNotes,
     flushNotes,
     discardNotes,
