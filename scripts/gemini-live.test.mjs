@@ -560,6 +560,9 @@ async function mountUseClassroom({
 
   const semanticStubUrl = asModule(`
     export function displaySegments(s) { return s; }
+    export function applyReloadTranslationErrors(s) {
+      return s.map((row) => ({ ...row, translationError: !row.chinese }));
+    }
   `);
 
   const fastTranslationStubUrl = asModule(`

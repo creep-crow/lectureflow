@@ -38,6 +38,7 @@ import {
   type TranslationProtocol,
 } from "@/lib/translation-config";
 import {
+  applyReloadTranslationErrors,
   displaySegments,
   type TranslationGroup,
 } from "@/lib/semantic-translation";
@@ -328,9 +329,7 @@ export function useClassroom() {
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
-      updateSegments(() =>
-        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-      );
+      updateSegments(() => applyReloadTranslationErrors(data.segments));
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
       setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
@@ -771,9 +770,7 @@ export function useClassroom() {
             !isIdleForSegmentSync()
           )
             return;
-          updateSegments(() =>
-            full.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-          );
+          updateSegments(() => applyReloadTranslationErrors(full.segments));
           applyAnalyses(full.analyses);
           setElapsedBoundary(
             Math.max(elapsedRef.current, full.segments.at(-1)?.offset_ms || 0),
@@ -920,10 +917,7 @@ export function useClassroom() {
               pendingRef.current === 0
             ) {
               updateSegments(() =>
-                refreshed.segments.map((s) => ({
-                  ...s,
-                  translationError: !s.chinese,
-                })),
+                applyReloadTranslationErrors(refreshed.segments),
               );
               const syncedElapsed = Math.max(
                 previousElapsed,
@@ -1327,10 +1321,7 @@ export function useClassroom() {
         applyAnalyses(refreshed.analyses);
         if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
           updateSegments(() =>
-            refreshed.segments.map((s) => ({
-              ...s,
-              translationError: !s.chinese,
-            })),
+            applyReloadTranslationErrors(refreshed.segments),
           );
           setElapsedBoundary(
             Math.max(

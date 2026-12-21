@@ -1,5 +1,6 @@
 import type { Segment } from "./classroom-types";
 import {
+  joinEnglishFragments,
   validateGroups,
   type Fragment,
   type TranslationGroup,
@@ -127,7 +128,7 @@ export function completedContext(rows: Segment[], beforeId: string) {
     const ids = row.translation_group;
     const english =
       ids?.length && ids[0] === row.id && ids.every((id) => visited.has(id))
-        ? ids.map((id) => visited.get(id)!.english).join(" ")
+        ? joinEnglishFragments(ids.map((id) => visited.get(id)!.english))
         : row.english;
     const item = { english, chinese: row.chinese };
     const length = JSON.stringify(item).length;
