@@ -35,6 +35,7 @@ import {
   type TranslationProtocol,
 } from "@/lib/translation-config";
 import {
+  applyReloadTranslationErrors,
   displaySegments,
   type TranslationGroup,
 } from "@/lib/semantic-translation";
@@ -311,9 +312,7 @@ export function useClassroom() {
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
-      updateSegments(() =>
-        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-      );
+      updateSegments(() => applyReloadTranslationErrors(data.segments));
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
       setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
