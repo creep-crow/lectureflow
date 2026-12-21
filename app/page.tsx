@@ -17,7 +17,6 @@ import {
   Square,
   Plus,
   Copy,
-  RefreshCw,
   Save,
   X,
   History,
@@ -39,11 +38,12 @@ import {
 } from "@/components/ui/select";
 import { AppShell } from "@/components/app-shell";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
+import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import { translationKeys } from "@/lib/connection-preferences";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
-import { formatTime } from "@/lib/classroom-types";
 
 export default function Home() {
   const router = useRouter();
@@ -370,41 +370,11 @@ export default function Home() {
               tabIndex={0}
             >
               {c.segments.length ? (
-                c.segments.map((s) => (
-                  <article className="transcript-row" key={s.id}>
-                    <span className="timestamp">{formatTime(s.offset_ms)}</span>
-                    <div>
-                      <p className="english">{s.english}</p>
-                      {translation &&
-                        (s.chinese ? (
-                          <>
-                            <p className="chinese">{s.chinese}</p>
-                            {s.refinementError && (
-                              <button
-                                className="translation-retry"
-                                onClick={() => c.retryTranslation(s)}
-                              >
-                                <RefreshCw size={11} aria-hidden="true" />
-                                初译已保留 · 重试整理译文
-                              </button>
-                            )}
-                          </>
-                        ) : s.translationError ? (
-                          <button
-                            className="translation-retry"
-                            onClick={() => c.retryTranslation(s)}
-                          >
-                            <RefreshCw size={11} aria-hidden="true" />
-                            翻译失败 · 重试此段
-                          </button>
-                        ) : (
-                          <p className="chinese pending">
-                            正在翻译，完成后立即显示…
-                          </p>
-                        ))}
-                    </div>
-                  </article>
-                ))
+                <TranscriptList
+                  segments={c.segments}
+                  showTranslation={translation}
+                  onRetryTranslation={c.retryTranslation}
+                />
               ) : (
                 <div className="empty-class">
                   <div className="empty-wave">
@@ -474,16 +444,21 @@ export default function Home() {
                 <div>
                   <strong>{recording ? "正在使用麦克风" : "系统麦克风"}</strong>
                   {recording ? (
-                    <div className="level-meter" aria-label="麦克风音量">
-                      <i style={{ width: c.level * 100 + "%" }} />
-                    </div>
+                    <LevelMeter
+                      subscribe={c.subscribeLevel}
+                      getLevel={c.getLevel}
+                    />
                   ) : (
                     <span>仅在开始听讲后采集声音</span>
                   )}
                 </div>
               </div>
               <div className="record-actions">
-                <span className="timer">{formatTime(c.elapsed)}</span>
+                <RecordingTimer
+                  running={recording}
+                  baseMs={c.elapsedBase}
+                  startedAt={c.recordingStartedAt}
+                />
                 {recording ? (
                   <button
                     className="primary-btn stop-btn"

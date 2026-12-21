@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
@@ -28,6 +28,11 @@ export default function RecordDetail() {
       ? `${data.classroom.title} · LectureFlow`
       : "课堂详情 · LectureFlow";
   }, [data?.classroom.title]);
+  const rawSegments = data?.segments;
+  const visibleSegments = useMemo(
+    () => (rawSegments ? displaySegments(rawSegments) : []),
+    [rawSegments],
+  );
   return (
     <RecordsShell>
       <Link href="/records" className="record-back">
@@ -90,7 +95,7 @@ export default function RecordDetail() {
                 </label>
               </div>
               {data.segments.length ? (
-                displaySegments(data.segments).map((segment) => (
+                visibleSegments.map((segment) => (
                   <article className="record-transcript" key={segment.id}>
                     <span>{formatTime(segment.offset_ms)}</span>
                     <div>
