@@ -162,6 +162,8 @@ async function buildTranslationWorkerModules() {
     ['lib/translation-stream.ts', 'lib/translation-stream.js'],
     ['lib/translation-stream-response.ts', 'lib/translation-stream-response.js'],
     ['lib/translation-provider.ts', 'lib/translation-provider.js'],
+    ['lib/provider-usage.ts', 'lib/provider-usage.js'],
+    ['lib/usage-store.ts', 'lib/usage-store.js'],
     ['app/api/translate/models/route.ts', 'app/api/translate/models/route.js'],
     ['app/api/translate/route.ts', 'app/api/translate/route.js'],
   ];

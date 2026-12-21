@@ -51,3 +51,28 @@ export const analyses = sqliteTable(
     index("idx_analyses_classroom_created").on(t.classroomId, t.createdAt),
   ],
 );
+export const providerUsage = sqliteTable(
+  "provider_usage",
+  {
+    id: text("id").primaryKey(),
+    classroomId: text("classroom_id").references(() => classrooms.id),
+    owner: text("owner").notNull(),
+    endpoint: text("endpoint").notNull(),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    promptTokens: integer("prompt_tokens"),
+    completionTokens: integer("completion_tokens"),
+    totalTokens: integer("total_tokens"),
+    reasoningTokens: integer("reasoning_tokens"),
+    audioTokens: integer("audio_tokens"),
+    latencyMs: integer("latency_ms"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_provider_usage_classroom_created").on(
+      t.classroomId,
+      t.createdAt,
+    ),
+    index("idx_provider_usage_owner_created").on(t.owner, t.createdAt),
+  ],
+);

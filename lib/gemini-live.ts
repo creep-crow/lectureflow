@@ -1,5 +1,17 @@
 import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
 
+export type LiveUsageReport = {
+  endpoint: "gemini_live";
+  provider: "gemini";
+  model: string;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  reasoningTokens: number | null;
+  audioTokens: number | null;
+  latencyMs: number | null;
+};
+
 type Callbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
   onFinal: (text: string, at?: number) => void;
@@ -7,7 +19,41 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onUsage?: (event: LiveUsageReport) => void | Promise<void>;
 };
+
+function toLiveTokenInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+    return null;
+  return Math.round(value);
+}
+
+function addLiveToken(a: number | null, b: number | null): number | null {
+  if (a === null && b === null) return null;
+  return (a ?? 0) + (b ?? 0);
+}
+
+function sumAudioTokens(details: unknown): number | null {
+  if (!Array.isArray(details)) return null;
+  let sum = 0;
+  let found = false;
+  for (const item of details) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      typeof entry.modality === "string" &&
+      entry.modality.toUpperCase() === "AUDIO"
+    ) {
+      const count = toLiveTokenInt(entry.tokenCount);
+      if (count !== null) {
+        sum += count;
+        found = true;
+      }
+    }
+  }
+  return found ? sum : null;
+}
+
 export class GeminiLive {
   private mic: MicCapture;
   private socket?: WebSocket;
@@ -16,9 +62,96 @@ export class GeminiLive {
   private reconnecting = false;
   private pending: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
+  private usageTimer?: ReturnType<typeof setInterval>;
   private connectingReject?: (e: Error) => void;
+  private model = "";
+  private usageWindowStart = 0;
+  private usageFrames = 0;
+  private usageTotals: {
+    promptTokens: number | null;
+    completionTokens: number | null;
+    totalTokens: number | null;
+    reasoningTokens: number | null;
+    audioTokens: number | null;
+  } = {
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    reasoningTokens: null,
+    audioTokens: null,
+  };
   constructor(private callbacks: Callbacks) {
     this.mic = new MicCapture(callbacks.onLevel);
+  }
+  private recordUsageMetadata(raw: unknown) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const meta = raw as Record<string, unknown>;
+    const promptTokens = toLiveTokenInt(meta.promptTokenCount);
+    const completionTokens =
+      toLiveTokenInt(meta.candidatesTokenCount) ??
+      toLiveTokenInt(meta.responseTokenCount);
+    const totalTokens = toLiveTokenInt(meta.totalTokenCount);
+    const reasoningTokens = toLiveTokenInt(meta.thoughtsTokenCount);
+    const audioTokens = addLiveToken(
+      sumAudioTokens(meta.promptTokensDetails),
+      sumAudioTokens(meta.candidatesTokensDetails) ??
+        sumAudioTokens(meta.responseTokensDetails),
+    );
+    if (
+      promptTokens === null &&
+      completionTokens === null &&
+      totalTokens === null &&
+      reasoningTokens === null &&
+      audioTokens === null
+    )
+      return;
+    if (!this.usageWindowStart) this.usageWindowStart = Date.now();
+    this.usageFrames++;
+    this.usageTotals = {
+      promptTokens: addLiveToken(this.usageTotals.promptTokens, promptTokens),
+      completionTokens: addLiveToken(
+        this.usageTotals.completionTokens,
+        completionTokens,
+      ),
+      totalTokens: addLiveToken(this.usageTotals.totalTokens, totalTokens),
+      reasoningTokens: addLiveToken(
+        this.usageTotals.reasoningTokens,
+        reasoningTokens,
+      ),
+      audioTokens: addLiveToken(this.usageTotals.audioTokens, audioTokens),
+    };
+  }
+  private flushUsage() {
+    if (!this.usageFrames || !this.model || !this.callbacks.onUsage) {
+      this.resetUsageAccumulator();
+      return;
+    }
+    const report: LiveUsageReport = {
+      endpoint: "gemini_live",
+      provider: "gemini",
+      model: this.model,
+      ...this.usageTotals,
+      latencyMs: this.usageWindowStart
+        ? Math.max(0, Date.now() - this.usageWindowStart)
+        : null,
+    };
+    this.resetUsageAccumulator();
+    try {
+      void Promise.resolve(this.callbacks.onUsage(report)).catch(() => {});
+    } catch {
+      // Telemetry failures must never disrupt live transcription.
+    }
+  }
+  private resetUsageAccumulator() {
+    this.usageFrames = 0;
+    this.usageWindowStart = 0;
+    this.usageTotals = {
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+      reasoningTokens: null,
+      audioTokens: null,
+    };
   }
   async start(deviceId = "") {
     this.active = true;
@@ -61,6 +194,7 @@ export class GeminiLive {
   private async connect() {
     const session = await this.callbacks.token();
     if (!this.active) return;
+    this.model = session.model;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
@@ -115,10 +249,16 @@ export class GeminiLive {
               clearTimeout(this.timer);
               this.connectingReject = undefined;
               this.ready = true;
+              if (!this.usageTimer && this.callbacks.onUsage) {
+                this.usageTimer = setInterval(() => this.flushUsage(), 30000);
+              }
               this.callbacks.onState("live");
               for (const packet of this.pending) ws.send(packet);
               this.pending = [];
               resolve();
+            }
+            if (message.usageMetadata) {
+              this.recordUsageMetadata(message.usageMetadata);
             }
             const content = message.serverContent;
             if (content?.interimInputTranscription?.text)
@@ -130,6 +270,7 @@ export class GeminiLive {
               this.callbacks.onInterim("");
             }
             if (message.goAway && this.active) {
+              this.flushUsage();
               this.callbacks.onState("reconnecting");
             }
           })
@@ -153,6 +294,7 @@ export class GeminiLive {
   }
   private async reconnect() {
     if (this.reconnecting || !this.active) return;
+    this.flushUsage();
     this.reconnecting = true;
     this.ready = false;
     this.callbacks.onState("reconnecting");
@@ -196,6 +338,11 @@ export class GeminiLive {
     this.active = false;
     this.ready = false;
     clearTimeout(this.timer);
+    if (this.usageTimer) {
+      clearInterval(this.usageTimer);
+      this.usageTimer = undefined;
+    }
+    this.flushUsage();
     this.connectingReject?.(new Error("连接已取消。"));
     this.connectingReject = undefined;
     if (this.socket) {
