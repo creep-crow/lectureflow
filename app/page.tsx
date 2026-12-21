@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AudioLines,
@@ -99,6 +99,7 @@ export default function Home() {
     null,
   ]);
   const lastScrollMetrics = useRef<ScrollMetrics | null>(null);
+  const scrollFrame = useRef<number | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     followRef.current = follow;
@@ -110,6 +111,7 @@ export default function Home() {
     const frames = layoutShiftFrames.current;
     return () => {
       if (copyTimer.current) clearTimeout(copyTimer.current);
+      if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current);
       if (frames[0] !== null) cancelAnimationFrame(frames[0]);
       if (frames[1] !== null) cancelAnimationFrame(frames[1]);
     };
@@ -132,13 +134,13 @@ export default function Home() {
       })
       .catch(() => {});
   }, []);
-  function scrollToBottom() {
+  const scrollToBottom = useCallback(() => {
     const el = scroll.current;
     if (!el) return;
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     if (Math.abs(el.scrollTop - maxScroll) > 1) {
       programmaticScroll.current = true;
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = maxScroll;
       lastScrollMetrics.current = {
         scrollTop: el.scrollTop,
         scrollHeight: el.scrollHeight,
@@ -148,10 +150,20 @@ export default function Home() {
         programmaticScroll.current = false;
       });
     }
-  }
+  }, []);
+  const scheduleScrollToBottom = useCallback(() => {
+    if (scrollFrame.current !== null) return;
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = null;
+      if (followRef.current) scrollToBottom();
+    });
+  }, [scrollToBottom]);
+  const handleTranscriptContentResize = useCallback(() => {
+    if (followRef.current) scheduleScrollToBottom();
+  }, [scheduleScrollToBottom]);
   useEffect(() => {
-    if (follow) scrollToBottom();
-  }, [c.segments, c.interim, follow]);
+    if (follow) scheduleScrollToBottom();
+  }, [c.segments, c.interim, follow, scheduleScrollToBottom]);
   function handleTranscriptScroll() {
     const el = scroll.current;
     if (!el) return;
@@ -635,6 +647,8 @@ export default function Home() {
                       segments={c.segments}
                       showTranslation={translation}
                       onRetryTranslation={c.retryTranslation}
+                      scrollContainerRef={scroll}
+                      onContentResize={handleTranscriptContentResize}
                     />
                   ) : (
                     <div className="empty-class">

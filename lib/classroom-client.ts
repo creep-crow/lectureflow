@@ -18,6 +18,7 @@ export type ApiErrorMeta = {
   retryAfter?: string;
   upstreamCategory?: UpstreamErrorCategory;
   upstreamStatus?: number;
+  partial?: ClassroomData;
 };
 export function parseUpstreamCategory(
   value: unknown,
@@ -40,6 +41,7 @@ export class ApiError extends Error {
   public retryAfter?: string;
   public upstreamCategory?: UpstreamErrorCategory;
   public upstreamStatus?: number;
+  public partial?: ClassroomData;
   constructor(
     public status: number,
     message: string,
@@ -52,6 +54,7 @@ export class ApiError extends Error {
       this.retryAfter = retryAfterOrMeta.retryAfter;
       this.upstreamCategory = retryAfterOrMeta.upstreamCategory;
       this.upstreamStatus = retryAfterOrMeta.upstreamStatus;
+      if (retryAfterOrMeta.partial) this.partial = retryAfterOrMeta.partial;
     }
   }
 }
@@ -102,7 +105,15 @@ export async function api<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
+  const createAbortError = () => {
+    const err = new Error("请求已取消。");
+    err.name = "AbortError";
+    return err;
+  };
   const performFetch = async (): Promise<Response> => {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
     try {
       return await fetch(path, {
         ...options,
@@ -111,6 +122,9 @@ export async function api<T>(
         signal: options.signal || AbortSignal.timeout(55000),
       });
     } catch (e) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
       throw new ApiError(
         0,
         (e as Error)?.name === "TimeoutError"
@@ -154,19 +168,107 @@ export async function api<T>(
     throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
   return data;
 }
+export type ReadFullClassroomOptions = {
+  onProgress?: (
+    partial: ClassroomData,
+    info: { pagesLoaded: number; complete: boolean },
+  ) => void;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+};
+function isRetryableClassroomError(error: unknown, signal?: AbortSignal) {
+  if (signal?.aborted) return false;
+  if (error instanceof ApiError) {
+    return error.status === 0 || error.status === 429 || error.status >= 500;
+  }
+  return false;
+}
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) {
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 export async function readFullClassroom(
   id: string,
   signal?: AbortSignal,
+  options: ReadFullClassroomOptions = {},
 ): Promise<ClassroomData> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 3);
+  const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 300);
+  const retryMaxDelayMs = Math.max(
+    retryBaseDelayMs,
+    options.retryMaxDelayMs ?? 3000,
+  );
   let classroom: ClassroomData["classroom"] | undefined,
     analyses: ClassroomData["analyses"] | undefined,
-    cursor: number | null = 0;
+    cursor: number | null = 0,
+    pagesLoaded = 0;
   const segments: ClassroomData["segments"] = [];
+  const makePartial = (): ClassroomData | undefined =>
+    classroom && analyses
+      ? {
+          classroom,
+          segments: segments.slice(),
+          analyses,
+          nextCursor: cursor,
+        }
+      : undefined;
   do {
-    const page: ClassroomPage = await api(
-      `/api/classrooms/${encodeURIComponent(id)}?cursor=${cursor}${cursor > 0 ? "&meta=0" : ""}`,
-      { signal },
-    );
+    const currentCursor: number = cursor;
+    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}${currentCursor > 0 ? "&meta=0" : ""}`;
+    let page: ClassroomPage | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        page = await api<ClassroomPage>(path, { signal });
+        break;
+      } catch (error) {
+        if (
+          attempt >= maxRetries ||
+          !isRetryableClassroomError(error, signal)
+        ) {
+          const partial = makePartial();
+          if (partial && error instanceof Error) {
+            (error as Error & { partial?: ClassroomData }).partial = partial;
+          }
+          throw error;
+        }
+        const delay = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
+        try {
+          await sleepWithAbort(delay, signal);
+        } catch (abortErr) {
+          const partial = makePartial();
+          if (partial && abortErr instanceof Error) {
+            (abortErr as Error & { partial?: ClassroomData }).partial = partial;
+          }
+          throw abortErr;
+        }
+      }
+    }
     if (classroom === undefined) {
       if (!page.classroom || !page.analyses)
         throw new ApiError(500, "服务返回了不完整的课堂数据，请重试。");
@@ -175,6 +277,16 @@ export async function readFullClassroom(
     }
     segments.push(...page.segments);
     cursor = page.nextCursor;
+    pagesLoaded++;
+    options.onProgress?.(
+      {
+        classroom,
+        segments: segments.slice(),
+        analyses: analyses!,
+        nextCursor: cursor,
+      },
+      { pagesLoaded, complete: cursor === null },
+    );
   } while (cursor !== null);
   return {
     classroom: classroom!,
@@ -187,6 +299,7 @@ export type ClassroomExportData = {
   classroom: Pick<Classroom, "title" | "notes">;
   segments: ClassroomData["segments"];
   analyses: ClassroomData["analyses"];
+  nextCursor?: number | null;
 };
 export function computeResumeBase(
   segments: readonly Pick<Segment, "offset_ms">[],
@@ -289,24 +402,46 @@ export async function refreshClassroomIfStale({
     analyses: polled.analyses,
   };
 }
-export function formatClassroomMarkdown(data: ClassroomExportData): string {
-  return (
+export type ClassroomExportOptions = {
+  partial?: boolean;
+};
+export function buildClassroomExport(
+  data: ClassroomExportData,
+  options: ClassroomExportOptions = {},
+) {
+  const partial = options.partial ?? data.nextCursor != null;
+  const notice = partial
+    ? `> 注意：课堂转写尚未完整读取，以下仅包含已加载的前 ${data.segments.length} 段原文。\n\n`
+    : "";
+  const content =
     `# ${data.classroom.title}\n\n` +
+    notice +
     displaySegments(data.segments)
       .map((s) => `[${formatTime(s.offset_ms)}] ${s.english}\n\n${s.chinese}`)
       .join("\n\n") +
     `\n\n## 我的笔记\n\n${data.classroom.notes}\n\n` +
-    data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n")
-  );
+    data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n");
+  const safeTitle = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-");
+  const filename = `${safeTitle}${partial ? "-部分" : ""}.md`;
+  return { filename, content, partial };
 }
-export function downloadClassroom(data: ClassroomExportData) {
-  const text = formatClassroomMarkdown(data);
+export function formatClassroomMarkdown(
+  data: ClassroomExportData,
+  options?: ClassroomExportOptions,
+): string {
+  return buildClassroomExport(data, options).content;
+}
+export function downloadClassroom(
+  data: ClassroomExportData,
+  options?: ClassroomExportOptions,
+) {
+  const { filename, content } = buildClassroomExport(data, options);
   const url = URL.createObjectURL(
-    new Blob([text], { type: "text/markdown;charset=utf-8" }),
+    new Blob([content], { type: "text/markdown;charset=utf-8" }),
   );
   const a = document.createElement("a");
   a.href = url;
-  a.download = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-") + ".md";
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

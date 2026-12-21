@@ -89,8 +89,8 @@ export function waitForBackendExit(backend, { isShuttingDown = () => false, onUn
   return new Promise((resolve, reject) => {
     const onExit = (code, signal) => {
       if (!isShuttingDown() && (code !== 0 || signal !== null)) {
-        onUnexpectedExit?.(code, signal);
         reject(new Error('本地后台已停止，请重新启动。'));
+        onUnexpectedExit?.(code, signal);
         return;
       }
       resolve();
