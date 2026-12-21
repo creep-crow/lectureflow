@@ -66,6 +66,20 @@ gh attestation verify lectureflow-vX.Y.Z.tar.gz -R creep-crow/lectureflow
 
 默认访问 `http://127.0.0.1:5173/`。更改端口会记录为下次默认值；浏览器设置按网址分别保存，换端口后可能需要重新填写。依赖和构建正常时重复启动会复用缓存；升级源码后自动检查新依赖、重建并执行未完成迁移。
 
+## 自定义翻译接口域名
+
+本地后台运行在 Cloudflare Workers 兼容运行时中，默认仅允许访问官方翻译接口域名（`api.deepseek.com`、`api.openai.com`）。如需在网页“连接设置”中使用自定义的 OpenAI 兼容中转站或自建网关，请按以下步骤配置：
+
+1. 在项目根目录打开 `.env`（首次启动时会自动从 `.env.example` 复制；也可手动复制一份），填写 `TRANSLATION_ALLOWED_HOSTS`，多个域名用英文逗号分隔，支持精确域名或通配子域名（`*.domain.tld`）：
+
+```sh
+TRANSLATION_ALLOWED_HOSTS=gateway.example.com,*.translator.example.com
+```
+
+   留空或删除该项将保持默认限制，仅允许官方翻译接口域名。
+2. **重启本地服务使配置生效**：在当前运行 LectureFlow 的启动窗口按 `Ctrl+C` 停止后台（如有自动拉起后台的 MCP 客户端，也请一并关闭），随后重新双击 `start.cmd`（macOS / Linux 运行 `bash start.sh`）。
+3. 重启后在网页“连接设置”中填写对应的 HTTPS 接口网址与 API Key，即可正常获取模型列表和翻译。
+
 ## 国内下载源
 
 | 下载内容 | 默认源 | 备用 / 校验 |
@@ -98,7 +112,7 @@ LECTUREFLOW_NPM_REGISTRY=https://registry.npmjs.org bash start.sh
 - `.sites-runtime/backups`：需要升级已有数据库时创建的 SQL 备份。
 - `.sites-runtime/toolchain`：下载的 Node.js；`.sites-runtime/backend` 为本地配置及密钥副本。
 - `.sites-runtime/npm-cache`：本项目的 npm 下载缓存，卸载时清理。
-- `.env`：可选服务器密钥，首次复制模板，重复启动不会覆盖。
+- `.env`：可选服务器密钥与自定义翻译域名允许列表（`TRANSLATION_ALLOWED_HOSTS`），首次复制模板，重复启动不会覆盖；修改后需重启本地服务生效。
 - 浏览器 localStorage：网页填写的连接参数与密钥；保留浏览器数据、相同网址和端口才能恢复。
 
 迁移只执行尚未完成的步骤。脚本可识别以前手工迁移的完整数据库并补记迁移记录；结构不完整时会报错停止，不会删除表重建。

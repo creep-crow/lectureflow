@@ -1,16 +1,240 @@
-import { HttpError, secret, upstream } from "./server";
+import { envVar, HttpError, secret, upstream } from "./server";
 import { z } from "zod";
 import {
   readCompletionStream,
   type TranslationProgress,
 } from "./translation-stream";
 import {
+  DEFAULT_TRANSLATION_ALLOWED_HOSTS,
+  isPublicIpAddress,
+  isTranslationHostAllowed,
   normalizeTranslationUrl,
+  parseTranslationAllowedHosts,
   translationEndpoint,
   type TranslationEndpoint,
   usesDefaultTranslationKey,
   type TranslationProtocol,
 } from "./translation-config";
+
+export interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+export type DnsLookupFn = (hostname: string) => Promise<ResolvedAddress[]>;
+export interface TranslationTransportOptions {
+  allowedHosts?: string | readonly string[] | null;
+  dnsLookup?: DnsLookupFn;
+  workersRuntime?: boolean;
+}
+
+const nativeFetch = globalThis.fetch;
+
+function isCloudflareWorkersRuntime(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    navigator.userAgent === "Cloudflare-Workers"
+  );
+}
+
+async function nodeDnsLookup(hostname: string): Promise<ResolvedAddress[]> {
+  const dns = await import("node:dns/promises");
+  const results = await dns.lookup(hostname, { all: true, verbatim: true });
+  return results.map((entry) => ({
+    address: entry.address,
+    family: entry.family === 6 ? 6 : 4,
+  }));
+}
+
+function resolveConfiguredAllowlist(
+  override?: string | readonly string[] | null,
+): readonly string[] | null {
+  if (override !== undefined) {
+    if (override === null) return null;
+    if (typeof override === "string") {
+      return override.trim() ? parseTranslationAllowedHosts(override) : null;
+    }
+    return override;
+  }
+  const raw = envVar("TRANSLATION_ALLOWED_HOSTS");
+  if (!raw || !raw.trim()) return null;
+  return parseTranslationAllowedHosts(raw);
+}
+
+async function validateTranslationDestination(
+  hostname: string,
+  transport?: TranslationTransportOptions,
+): Promise<ResolvedAddress | null> {
+  const isWorkers = transport?.workersRuntime ?? isCloudflareWorkersRuntime();
+  const configuredAllowlist = resolveConfiguredAllowlist(
+    transport?.allowedHosts,
+  );
+  if (configuredAllowlist !== null) {
+    if (
+      !isTranslationHostAllowed(hostname, configuredAllowlist, {
+        allowWildcardAll: !isWorkers,
+      })
+    )
+      throw new HttpError(
+        400,
+        "该翻译接口域名不在允许列表中，请使用官方接口或联系管理员配置 TRANSLATION_ALLOWED_HOSTS。",
+      );
+  } else if (isWorkers) {
+    // Cloudflare Workers cannot perform socket-level DNS pinning; default to known public providers.
+    if (!isTranslationHostAllowed(hostname, DEFAULT_TRANSLATION_ALLOWED_HOSTS))
+      throw new HttpError(
+        400,
+        "当前运行环境仅允许访问官方翻译接口，如需自定义域名请配置 TRANSLATION_ALLOWED_HOSTS。",
+      );
+  }
+  if (isWorkers) return null;
+
+  const lookup = transport?.dnsLookup ?? nodeDnsLookup;
+  let addresses: ResolvedAddress[];
+  try {
+    addresses = await lookup(hostname);
+  } catch {
+    throw new HttpError(400, "无法解析翻译接口域名，请检查网址后重试。");
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0)
+    throw new HttpError(400, "无法解析翻译接口域名，请检查网址后重试。");
+  for (const entry of addresses) {
+    if (!entry?.address || !isPublicIpAddress(entry.address))
+      throw new HttpError(
+        400,
+        "翻译接口域名解析到了非公开网络地址，已拒绝连接。",
+      );
+  }
+  return addresses[0];
+}
+
+export async function pinnedHttpsFetch(
+  targetUrl: URL,
+  pinned: ResolvedAddress,
+  init: {
+    method: "GET" | "POST";
+    headers: Record<string, string>;
+    body?: string;
+    signal: AbortSignal;
+  },
+): Promise<Response> {
+  const [{ request: httpsRequest }, { Readable }] = await Promise.all([
+    import("node:https"),
+    import("node:stream"),
+  ]);
+  return await new Promise<Response>((resolve, reject) => {
+    if (init.signal.aborted) {
+      reject(
+        init.signal.reason instanceof Error
+          ? init.signal.reason
+          : new Error("Aborted"),
+      );
+      return;
+    }
+    const headers: Record<string, string> = {
+      ...init.headers,
+      Host: targetUrl.host,
+      ...(init.body !== undefined
+        ? { "Content-Length": String(Buffer.byteLength(init.body)) }
+        : {}),
+    };
+    let settled = false;
+    const req = httpsRequest(
+      {
+        protocol: "https:",
+        hostname: targetUrl.hostname,
+        port: targetUrl.port ? Number(targetUrl.port) : 443,
+        path: targetUrl.pathname + targetUrl.search,
+        method: init.method,
+        headers,
+        servername: targetUrl.hostname,
+        agent: false,
+        lookup: (
+          _host: string,
+          options: unknown,
+          callback: (
+            err: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number,
+          ) => void,
+        ) => {
+          if (
+            typeof options === "object" &&
+            options !== null &&
+            "all" in options &&
+            (options as { all?: boolean }).all
+          ) {
+            callback(null, [{ address: pinned.address, family: pinned.family }]);
+            return;
+          }
+          callback(null, pinned.address, pinned.family);
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 502;
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(key, item);
+          } else if (value !== undefined) {
+            responseHeaders.set(key, value);
+          }
+        }
+        res.once("close", cleanup);
+        res.once("end", cleanup);
+        settled = true;
+        const hasNullBody =
+          status === 204 ||
+          status === 205 ||
+          status === 304 ||
+          (status >= 300 && status < 400);
+        if (hasNullBody) {
+          res.resume();
+          resolve(
+            new Response(null, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            }),
+          );
+          return;
+        }
+        const bodyStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+        resolve(
+          new Response(bodyStream, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: responseHeaders,
+          }),
+        );
+      },
+    );
+    const onAbort = () => {
+      const err =
+        init.signal.reason instanceof Error
+          ? init.signal.reason
+          : new Error("Aborted");
+      req.destroy(err);
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    };
+    const cleanup = () => {
+      init.signal.removeEventListener("abort", onAbort);
+    };
+    init.signal.addEventListener("abort", onAbort, { once: true });
+    req.once("error", (err) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    });
+    if (init.body !== undefined) req.write(init.body);
+    req.end();
+  });
+}
 
 export function translationConnection(
   req: Request,
@@ -47,6 +271,7 @@ export async function translationFetch(
   payload?: unknown,
   progress?: (event: TranslationProgress) => void,
   signal?: AbortSignal,
+  transport?: TranslationTransportOptions,
 ) {
   const options = payload as
     | {
@@ -62,23 +287,43 @@ export async function translationFetch(
         (options?.reasoning_effort && options.reasoning_effort !== "none")
       ? 180000
       : 45000;
+  const endpointUrl = translationEndpoint(
+    connection.baseUrl,
+    path,
+    connection.protocol,
+  );
+  const targetUrl = new URL(endpointUrl);
+  const pinned = await validateTranslationDestination(
+    targetUrl.hostname,
+    transport,
+  );
+  const method = payload ? "POST" : "GET";
+  const headers = {
+    Authorization: "Bearer " + connection.key,
+    "Content-Type": "application/json",
+  };
+  const body = payload ? JSON.stringify(payload) : undefined;
+  const combinedSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeout)])
+    : AbortSignal.timeout(timeout);
   let response: Response;
   try {
-    response = await fetch(
-      translationEndpoint(connection.baseUrl, path, connection.protocol),
-      {
-        method: payload ? "POST" : "GET",
-        headers: {
-          Authorization: "Bearer " + connection.key,
-          "Content-Type": "application/json",
-        },
-        ...(payload ? { body: JSON.stringify(payload) } : {}),
+    if (pinned && globalThis.fetch === nativeFetch) {
+      response = await pinnedHttpsFetch(targetUrl, pinned, {
+        method,
+        headers,
+        body,
+        signal: combinedSignal,
+      });
+    } else {
+      response = await fetch(endpointUrl, {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
         redirect: "manual",
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(timeout)])
-          : AbortSignal.timeout(timeout),
-      },
-    );
+        signal: combinedSignal,
+      });
+    }
   } catch {
     throw new HttpError(502, "无法连接翻译接口，请检查网址和网络后重试。");
   }

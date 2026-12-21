@@ -37,7 +37,7 @@ export async function prepareDatabase() {
     if (error.code === 'ENOENT') return {};
     throw error;
   });
-  const lines = ['GEMINI_API_KEY', 'DEEPSEEK_API_KEY'].filter(name => env[name]).map(name => `${name}=${JSON.stringify(env[name])}`);
+  const lines = ['GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'TRANSLATION_ALLOWED_HOSTS'].filter(name => env[name]?.trim()).map(name => `${name}=${JSON.stringify(env[name])}`);
   await writeFile(path.join(backendDir, '.dev.vars'), lines.join('\n') + '\n', { mode: 0o600 });
   const wranglerArgs = ['--import', pathToFileURL(path.join(root, 'scripts/sites-env.mjs')).href, path.join(root, 'node_modules/wrangler/bin/wrangler.js')];
   const common = ['DB', '--local', '--config', configPath, '--persist-to', path.join(root, '.wrangler/state')];

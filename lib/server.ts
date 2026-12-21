@@ -35,6 +35,13 @@ export function db() {
   if (!binding) throw new HttpError(503, "课堂存储尚未配置。");
   return binding;
 }
+export function envVar(name: string): string | undefined {
+  const fromWorker = (env as Record<string, unknown> | undefined)?.[name];
+  if (typeof fromWorker === "string") return fromWorker;
+  if (typeof process !== "undefined" && typeof process.env?.[name] === "string")
+    return process.env[name];
+  return undefined;
+}
 export function secret(
   request: Request,
   name: "GEMINI_API_KEY" | "DEEPSEEK_API_KEY",
