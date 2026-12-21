@@ -20,6 +20,10 @@ export type QuarantinedSegment = {
   status: number;
 };
 
+export type QuarantinedBatchItem = QuarantinedSegment & {
+  item: QueuedSegment;
+};
+
 export type BuiltSegmentBatch = {
   classroomId: string;
   items: QueuedSegment[];
@@ -219,9 +223,56 @@ export function buildSegmentBatch(
 export type BatchSendResult = {
   saved: QueuedSegment[];
   deferredSavedIds: Set<string>;
-  quarantined: QuarantinedSegment[];
+  quarantined: QuarantinedBatchItem[];
   fatalError: unknown | null;
 };
+
+export type ReconciledBatchResult = {
+  confirmedIds: string[];
+  quarantined: QuarantinedSegment[];
+  staleQuarantinedIds: string[];
+};
+
+/**
+ * Reconciles a completed `sendBatchWithIsolation` result against the live queue.
+ * Both saved and quarantined entries use the same `queue.get(id) === item` check
+ * so stale responses for superseded segment versions never delete, overwrite,
+ * or surface over a newer queued version.
+ */
+export function reconcileBatchSendResult(
+  result: BatchSendResult,
+  queue: Map<string, QueuedSegment>,
+): ReconciledBatchResult {
+  const confirmedIds: string[] = [];
+  for (const item of result.saved) {
+    if (
+      !result.deferredSavedIds.has(item.segment.id) &&
+      queue.get(item.segment.id) === item
+    ) {
+      queue.delete(item.segment.id);
+      confirmedIds.push(item.segment.id);
+    }
+  }
+
+  const quarantined: QuarantinedSegment[] = [];
+  const staleQuarantinedIds: string[] = [];
+  for (const q of result.quarantined) {
+    if (queue.get(q.id) !== q.item) {
+      staleQuarantinedIds.push(q.id);
+      continue;
+    }
+    queue.delete(q.id);
+    quarantined.push({
+      id: q.id,
+      classroomId: q.classroomId,
+      segment: q.segment,
+      reason: q.reason,
+      status: q.status,
+    });
+  }
+
+  return { confirmedIds, quarantined, staleQuarantinedIds };
+}
 
 export function isQuarantinableStatus(status: number): boolean {
   return status === 400 || status === 422;
@@ -287,6 +338,7 @@ export async function sendBatchWithIsolation(
             id: bad.segment.id,
             classroomId: bad.classroomId,
             segment: bad.segment,
+            item: bad,
             reason:
               error instanceof Error ? error.message : "分段校验失败，已隔离。",
             status,

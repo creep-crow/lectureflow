@@ -56,6 +56,7 @@ const {
   MAX_SEGMENT_BATCH_BYTES,
   splitFinalizedUtterance,
   buildSegmentBatch,
+  reconcileBatchSendResult,
   sendBatchWithIsolation,
   mergePendingSegments,
 } = await import(segmentSyncUrl);
@@ -330,6 +331,136 @@ test("sendBatchWithIsolation quarantines HTTP 400/422 failing segment while vali
   assert.equal(result.quarantined.length, 1);
   assert.equal(result.quarantined[0].id, "bad-422");
   assert.equal(result.quarantined[0].status, 422);
+  assert.equal(result.quarantined[0].item, items[1]);
+});
+
+test("stale delayed 400/422 failure does not delete, overwrite, or quarantine a newer queued version of the same segment (survives reload)", async () => {
+  const backend = createMemoryBackend();
+  const journal = new LocalJournal(backend);
+  const classroomId = "cls-1";
+  const queue = new Map();
+
+  const enqueue = (segment) => {
+    const item = { classroomId, segment };
+    queue.set(segment.id, item);
+    void journal.putSegment(classroomId, segment);
+    return item;
+  };
+
+  const okItem = enqueue({
+    id: "ok-1",
+    offset_ms: 1000,
+    english: "Valid segment",
+    chinese: "有效分段",
+  });
+  const segV1 = {
+    id: "seg-race",
+    offset_ms: 2000,
+    english: "Original v1 text",
+    chinese: "",
+  };
+  const itemV1 = enqueue(segV1);
+  await journal.awaitPendingWrites();
+
+  const batch = buildSegmentBatch(queue);
+  assert.ok(batch);
+
+  let releaseStaleFailure;
+  const staleFailureGate = new Promise((resolve) => {
+    releaseStaleFailure = resolve;
+  });
+
+  const persistedOnServer = [];
+  const flushPromise = sendBatchWithIsolation(
+    batch.items,
+    queue,
+    async (_classroomId, wireSegments) => {
+      if (wireSegments.some((s) => s.id === "seg-race")) {
+        await staleFailureGate;
+        throw new ApiError(422, "旧版分段校验失败");
+      }
+      persistedOnServer.push(...wireSegments);
+    },
+  );
+
+  // While v1 is still in flight, draft translation / user correction enqueues v2.
+  const segV2 = {
+    id: "seg-race",
+    offset_ms: 2000,
+    english: "Corrected v2 text",
+    chinese: "已完成的新初译",
+  };
+  const itemV2 = enqueue(segV2);
+  await journal.awaitPendingWrites();
+
+  // Now the delayed v1 request returns HTTP 422.
+  releaseStaleFailure();
+  const result = await flushPromise;
+
+  assert.equal(result.fatalError, null);
+  assert.deepEqual(result.saved, [okItem]);
+  assert.equal(result.quarantined.length, 1);
+  assert.equal(result.quarantined[0].item, itemV1);
+
+  const reconciled = reconcileBatchSendResult(result, queue);
+  assert.deepEqual(reconciled.confirmedIds, ["ok-1"]);
+  assert.deepEqual(reconciled.quarantined, []);
+  assert.deepEqual(reconciled.staleQuarantinedIds, ["seg-race"]);
+
+  if (reconciled.confirmedIds.length) {
+    await journal.deleteSegments(reconciled.confirmedIds);
+  }
+  for (const q of reconciled.quarantined) {
+    await journal.putSegment(q.classroomId, q.segment, {
+      quarantined: true,
+      quarantineReason: q.reason,
+    });
+  }
+  await journal.awaitPendingWrites();
+
+  // v2 must still be queued (not deleted by stale v1 failure).
+  assert.equal(queue.get("seg-race"), itemV2);
+  assert.equal(queue.has("ok-1"), false);
+
+  // Simulate page reload: restore from LocalJournal and merge with server segments.
+  const reloadedEntries = await journal.loadSegments(classroomId);
+  const reloadedQuarantined = reloadedEntries.filter((e) => e.quarantined);
+  const reloadedPending = reloadedEntries
+    .filter((e) => !e.quarantined)
+    .map((e) => e.segment);
+
+  assert.deepEqual(reloadedQuarantined, []);
+  assert.equal(reloadedPending.length, 1);
+  assert.deepEqual(reloadedPending[0], segV2);
+
+  const { merged, stillUnsynced } = mergePendingSegments(
+    persistedOnServer,
+    reloadedPending,
+  );
+  assert.deepEqual(stillUnsynced, [segV2]);
+  assert.deepEqual(
+    merged.map((s) => ({ id: s.id, english: s.english, chinese: s.chinese })),
+    [
+      { id: "ok-1", english: "Valid segment", chinese: "有效分段" },
+      { id: "seg-race", english: "Corrected v2 text", chinese: "已完成的新初译" },
+    ],
+  );
+
+  // If the current version itself fails with HTTP 400 (no newer version queued),
+  // reconcileBatchSendResult removes it from the queue and quarantines it.
+  const currentFailResult = await sendBatchWithIsolation(
+    [itemV2],
+    queue,
+    async () => {
+      throw new ApiError(400, "当前版本格式无效");
+    },
+  );
+  const currentReconciled = reconcileBatchSendResult(currentFailResult, queue);
+  assert.equal(currentReconciled.staleQuarantinedIds.length, 0);
+  assert.equal(currentReconciled.quarantined.length, 1);
+  assert.equal(currentReconciled.quarantined[0].id, "seg-race");
+  assert.equal(currentReconciled.quarantined[0].status, 400);
+  assert.equal(queue.has("seg-race"), false);
 });
 
 test("sendBatchWithIsolation does not quarantine HTTP 401 or network errors", async () => {

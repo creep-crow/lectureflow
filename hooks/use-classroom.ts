@@ -21,6 +21,7 @@ import {
 import {
   buildSegmentBatch,
   mergePendingSegments,
+  reconcileBatchSendResult,
   sendBatchWithIsolation,
   splitFinalizedUtterance,
   type QuarantinedSegment,
@@ -284,6 +285,11 @@ export function useClassroom() {
       classroomId,
       segment: cleanSegment,
     });
+    setQuarantinedSegments((prev) =>
+      prev.some((item) => item.id === id)
+        ? prev.filter((item) => item.id !== id)
+        : prev,
+    );
     setUnsaved(queue.current.size);
     void localJournal.putSegment(classroomId, cleanSegment);
   }, []);
@@ -308,30 +314,23 @@ export function useClassroom() {
           },
         );
 
-        const confirmedIds: string[] = [];
-        for (const item of result.saved) {
-          if (
-            !result.deferredSavedIds.has(item.segment.id) &&
-            queue.current.get(item.segment.id) === item
-          ) {
-            queue.current.delete(item.segment.id);
-            confirmedIds.push(item.segment.id);
-          }
-        }
+        const { confirmedIds, quarantined } = reconcileBatchSendResult(
+          result,
+          queue.current,
+        );
         if (confirmedIds.length) {
           void localJournal.deleteSegments(confirmedIds);
         }
 
-        if (result.quarantined.length) {
-          for (const q of result.quarantined) {
-            queue.current.delete(q.id);
+        if (quarantined.length) {
+          for (const q of quarantined) {
             void localJournal.putSegment(q.classroomId, q.segment, {
               quarantined: true,
               quarantineReason: q.reason,
             });
           }
           const activeId = currentRef.current?.id;
-          const activeQuarantined = result.quarantined.filter(
+          const activeQuarantined = quarantined.filter(
             (q) => q.classroomId === activeId,
           );
           if (activeQuarantined.length) {
@@ -344,7 +343,7 @@ export function useClassroom() {
             });
           }
           setError(
-            `有 ${result.quarantined.length} 段转写因格式校验失败已转入本地隔离列表，其余内容继续自动同步。`,
+            `有 ${quarantined.length} 段转写因格式校验失败已转入本地隔离列表，其余内容继续自动同步。`,
           );
         }
 
