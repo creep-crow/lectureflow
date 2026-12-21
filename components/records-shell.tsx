@@ -4,12 +4,20 @@ import { usePathname } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Mic, History } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
+import type { BeforeNavigateHandler } from "@/lib/navigation-guard";
 
-export function RecordsShell({ children }: { children: React.ReactNode }) {
+export function RecordsShell({
+  children,
+  onBeforeNavigate,
+}: {
+  children: React.ReactNode;
+  onBeforeNavigate?: BeforeNavigateHandler;
+}) {
   const pathname = usePathname();
   return (
     <AppShell
       mainClassName="records-workspace"
+      onBeforeNavigate={onBeforeNavigate}
       headerContent={
         <nav className="record-navigation" aria-label="课堂导航">
           <Link href="/" aria-current={pathname === "/" ? "page" : undefined}>

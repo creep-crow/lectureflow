@@ -1,3 +1,5 @@
+import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
+
 type Callbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
   onFinal: (text: string, at?: number) => void;
@@ -7,9 +9,7 @@ type Callbacks = {
   onError: (s: string) => void;
 };
 export class GeminiLive {
-  private stream?: MediaStream;
-  private context?: AudioContext;
-  private node?: AudioWorkletNode;
+  private mic: MicCapture;
   private socket?: WebSocket;
   private active = false;
   private ready = false;
@@ -17,85 +17,45 @@ export class GeminiLive {
   private pending: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private connectingReject?: (e: Error) => void;
-  constructor(private callbacks: Callbacks) {}
+  constructor(private callbacks: Callbacks) {
+    this.mic = new MicCapture(callbacks.onLevel);
+  }
   async start(deviceId = "") {
     this.active = true;
     this.callbacks.onState("connecting");
     try {
-      if (!navigator.mediaDevices?.getUserMedia)
-        throw new Error(
-          "浏览器无法使用麦克风，请使用 HTTPS 或 localhost 打开。",
-        );
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          deviceId: deviceId ? { exact: deviceId } : undefined,
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-        video: false,
-      });
-      if (!this.active) {
-        this.stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      this.stream
-        .getAudioTracks()
-        .forEach(
-          (t) =>
-            (t.onended = () => this.fail("麦克风已断开，请重新选择设备。")),
-        );
-      this.context = new AudioContext();
-      await this.context.audioWorklet.addModule("/pcm-capture.js");
-      if (!this.active) {
-        await this.cleanup();
-        return;
-      }
-      this.node = new AudioWorkletNode(this.context, "pcm-capture");
-      const source = this.context.createMediaStreamSource(this.stream);
-      const mute = this.context.createGain();
-      mute.gain.value = 0;
-      source.connect(this.node);
-      this.node.connect(mute);
-      mute.connect(this.context.destination);
-      this.node.port.onmessage = (event) => {
-        if (!this.active) return;
-        const bytes = new Uint8Array(event.data.buffer);
-        let binary = "";
-        for (const byte of bytes) binary += String.fromCharCode(byte);
-        const packet = JSON.stringify({
-          realtimeInput: {
-            audio: {
-              data: btoa(binary),
-              mimeType: "audio/pcm;rate=16000",
+      const started = await this.mic.start(deviceId, {
+        onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
+        onFrame: (bytes, level) => {
+          if (!this.active) return;
+          const packet = JSON.stringify({
+            realtimeInput: {
+              audio: {
+                data: bytesToBase64(bytes),
+                mimeType: "audio/pcm;rate=16000",
+              },
             },
-          },
-        });
-        this.callbacks.onLevel(Math.min(1, event.data.level * 5));
-        if (this.ready && this.socket?.readyState === WebSocket.OPEN)
-          this.socket.send(packet);
-        else {
-          this.pending.push(packet);
-          if (this.pending.length > 80)
-            this.fail(
-              "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
-            );
-        }
-      };
-      await this.context.resume();
+          });
+          this.callbacks.onLevel(level);
+          if (this.ready && this.socket?.readyState === WebSocket.OPEN)
+            this.socket.send(packet);
+          else {
+            this.pending.push(packet);
+            if (this.pending.length > 80)
+              this.fail(
+                "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
+              );
+          }
+        },
+      });
+      if (!started || !this.active) {
+        if (started) await this.mic.release();
+        return;
+      }
       await this.connect();
     } catch (e) {
       await this.cleanup();
-      const error = e as Error;
-      throw new Error(
-        error.name === "NotAllowedError"
-          ? "麦克风权限被拒绝，请在浏览器地址栏允许访问麦克风。"
-          : error.name === "NotFoundError"
-            ? "未找到麦克风，请连接设备后重试。"
-            : error.name === "NotReadableError"
-              ? "麦克风被其他应用占用或系统禁止访问。"
-              : error.message,
-      );
+      throw mapMicError(e);
     }
   }
   private async connect() {
@@ -221,12 +181,8 @@ export class GeminiLive {
   }
   async stop() {
     if (!this.active) return;
-    this.node?.port.postMessage("flush");
-    await new Promise((r) => setTimeout(r, 80));
-    this.stream?.getTracks().forEach((t) => {
-      t.onended = null;
-      t.stop();
-    });
+    await this.mic.flush();
+    this.mic.stopTracks();
     this.active = false;
     if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(
@@ -242,23 +198,13 @@ export class GeminiLive {
     clearTimeout(this.timer);
     this.connectingReject?.(new Error("连接已取消。"));
     this.connectingReject = undefined;
-    this.stream?.getTracks().forEach((t) => {
-      t.onended = null;
-      t.stop();
-    });
-    this.stream = undefined;
-    this.node?.disconnect();
-    this.node = undefined;
     if (this.socket) {
       this.socket.onclose = null;
       this.socket.close();
       this.socket = undefined;
     }
-    if (this.context && this.context.state !== "closed")
-      await this.context.close().catch(() => {});
-    this.context = undefined;
+    await this.mic.release();
     this.pending = [];
-    this.callbacks.onLevel(0);
     this.callbacks.onState("stopped");
   }
 }
