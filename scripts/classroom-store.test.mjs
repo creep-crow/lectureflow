@@ -1600,5 +1600,87 @@ test("interleaved concurrent saveSegments prevents partial inserts when group co
     .get(e);
   assert.equal(rawCountE.n, 0, "Segment e must not be inserted on tail conflict");
 
+  // Also test interleaved concurrent insertion when all group members are brand new at pre-check time:
+  // 1. Empty classroom: Request A prepares [a(0ms), b(1000ms)] with a.translation_group = [a, b].
+  // 2. Before A calls d1.batch, Request B commits ungrouped [a(0ms), x(500ms)].
+  // 3. Request A must reject with 409, preserve B's segments [a, x] and segments_revision=1, and not insert b.
+  const c3 = await store.createClassroom(owner, "Concurrent All-New Group Classroom");
+  const aNew = crypto.randomUUID();
+  const bNew = crypto.randomUUID();
+  const xMid = crypto.randomUUID();
+
+  let allNewInterleaved = false;
+  let allNewSnapshotAfterB = null;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!allNewInterleaved) {
+        allNewInterleaved = true;
+        await store.saveSegments(owner, c3.id, [
+          {
+            id: aNew,
+            offset_ms: 0,
+            english: "First concurrent sentence.",
+            chinese: "并发第一句。",
+            translation_group: [],
+          },
+          {
+            id: xMid,
+            offset_ms: 500,
+            english: "Interleaved middle sentence.",
+            chinese: "并发中间句。",
+            translation_group: [],
+          },
+        ]);
+        allNewSnapshotAfterB = await store.readClassroom(owner, c3.id, 0, 100);
+        assert.equal(allNewSnapshotAfterB.classroom.segments_revision, 1);
+        assert.deepEqual(
+          allNewSnapshotAfterB.segments.map((s) => s.id),
+          [aNew, xMid],
+        );
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveSegments(owner, c3.id, [
+      {
+        id: aNew,
+        offset_ms: 0,
+        english: "First concurrent sentence.",
+        chinese: "整组译文。",
+        translation_group: [aNew, bNew],
+      },
+      {
+        id: bNew,
+        offset_ms: 1000,
+        english: "Second concurrent sentence.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]),
+    (err) => err?.status === 409,
+  );
+  assert.equal(allNewInterleaved, true);
+  assert.ok(allNewSnapshotAfterB);
+
+  activeDb = baseAdapter;
+  const afterAllNewConflict = await store.readClassroom(owner, c3.id, 0, 100);
+  assert.equal(
+    afterAllNewConflict.classroom.segments_revision,
+    allNewSnapshotAfterB.classroom.segments_revision,
+  );
+  assert.equal(afterAllNewConflict.classroom.segments_revision, 1);
+  assert.deepEqual(afterAllNewConflict.segments, allNewSnapshotAfterB.segments);
+  const rawCountBNew = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM segments WHERE id=?")
+    .get(bNew);
+  assert.equal(
+    rawCountBNew.n,
+    0,
+    "Segment b must not be inserted when an expected-new group member already exists at batch time",
+  );
+
   sqlite.close();
 });

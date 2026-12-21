@@ -428,6 +428,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     id: string;
     anchor_id: string;
     is_anchor: number;
+    expected_new: number;
     chinese: string | null;
     translation_group: string | null;
   }[] = [];
@@ -472,6 +473,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       id: s.id,
       anchor_id: s.id,
       is_anchor: 1,
+      expected_new: existingById.has(s.id) ? 0 : 1,
       chinese: s.chinese,
       translation_group: groupJson,
     });
@@ -480,6 +482,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         id: memberId,
         anchor_id: s.id,
         is_anchor: 0,
+        expected_new: existingById.has(memberId) ? 0 : 1,
         chinese: null,
         translation_group: null,
       });
@@ -556,6 +559,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           json_extract(value,'$.id') AS id,
           json_extract(value,'$.anchor_id') AS anchor_id,
           json_extract(value,'$.is_anchor') AS is_anchor,
+          json_extract(value,'$.expected_new') AS expected_new,
           json_extract(value,'$.translation_group') AS translation_group
         FROM json_each(?)
       ),
@@ -565,6 +569,14 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           SELECT 1 FROM updates AS u LEFT JOIN segments AS s
           ON s.id=u.id
           WHERE (
+            u.expected_new=1
+            AND s.id IS NOT NULL
+          )
+          OR (
+            u.expected_new=0
+            AND s.id IS NULL
+          )
+          OR (
             s.id IS NULL
             AND NOT EXISTS (SELECT 1 FROM incoming AS inc WHERE inc.id=u.id)
           )
