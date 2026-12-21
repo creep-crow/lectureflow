@@ -774,8 +774,15 @@ h1 > span {
   font-size: 12px;
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   line-height: 1.6;
+}
+.record-retry-btn {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 4px 10px;
 }
 .notes-editor {
   min-height: 290px;
@@ -1784,6 +1791,28 @@ details summary {
   gap: 8px;
   align-items: center;
   font-size: 14px;
+}
+.record-loading-more {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.record-transcript-scroll {
+  max-height: clamp(420px, 72dvh, 860px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-right: 6px;
+}
+.record-transcript-scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.virtual-transcript-list {
+  width: 100%;
+}
+.virtual-transcript-spacer {
+  pointer-events: none;
 }
 .record-transcript {
   display: grid;

@@ -44,7 +44,7 @@ export class ApiError extends Error {
 const { ApiError } = await import(clientStubUrl);
 
 const localJournalUrl = toDataUrl(await compileTs("../lib/local-journal.ts"));
-const { LocalJournal } = await import(localJournalUrl);
+const { LocalJournal, createIndexedDbBackend } = await import(localJournalUrl);
 
 const semanticTranslationUrl = toDataUrl(
   await compileTs("../lib/semantic-translation.ts"),
@@ -134,8 +134,20 @@ function createMemoryBackend() {
     async putNote(entry) {
       notes.set(entry.classroomId, { ...entry });
     },
-    async deleteNote(classroomId) {
-      notes.delete(classroomId);
+    async deleteNote(classroomId, expectedWriteId) {
+      if (expectedWriteId === undefined) {
+        notes.delete(classroomId);
+        return;
+      }
+      const existing = notes.get(classroomId);
+      if (!existing) return;
+      if (
+        expectedWriteId === null
+          ? existing.writeId === undefined
+          : existing.writeId === expectedWriteId
+      ) {
+        notes.delete(classroomId);
+      }
     },
     async listSegments(classroomId) {
       return [...segments.values()]
@@ -1018,13 +1030,13 @@ test("NotesAutosaveController persists to journal before PATCH, preserves baseRe
     debounceMs: 20,
     journal: {
       loadDraft: (id) => journal.loadNoteDraft(id),
-      saveDraft: async (id, draft, rev) => {
+      saveDraft: async (id, draft, rev, writeId) => {
         events.push(`journal:save:${rev}`);
-        return journal.saveNoteDraft(id, draft, rev);
+        return journal.saveNoteDraft(id, draft, rev, writeId);
       },
-      clearDraft: async (id) => {
+      clearDraft: async (id, expectedWriteId) => {
         events.push("journal:clear");
-        return journal.clearNoteDraft(id);
+        return journal.clearNoteDraft(id, expectedWriteId);
       },
       awaitWrites: () => journal.awaitPendingWrites(),
     },
@@ -1061,8 +1073,10 @@ test("NotesAutosaveController persists to journal before PATCH, preserves baseRe
     debounceMs: 20,
     journal: {
       loadDraft: (id) => journal.loadNoteDraft(id),
-      saveDraft: (id, draft, rev) => journal.saveNoteDraft(id, draft, rev),
-      clearDraft: (id) => journal.clearNoteDraft(id),
+      saveDraft: (id, draft, rev, writeId) =>
+        journal.saveNoteDraft(id, draft, rev, writeId),
+      clearDraft: (id, expectedWriteId) =>
+        journal.clearNoteDraft(id, expectedWriteId),
       awaitWrites: () => journal.awaitPendingWrites(),
     },
     patchNotes: async (_id, _notes, revision) => {
@@ -1155,4 +1169,212 @@ test("reauthenticateInline refreshes local session silently without reloading", 
     },
   });
   assert.deepEqual(result, { ok: true, method: "silent" });
+});
+
+test("Cross-window note draft persistence: window A save confirmation does not delete window B newer journal draft", async () => {
+  const backend = createMemoryBackend();
+  const journalA = new LocalJournal(backend);
+  const journalB = new LocalJournal(backend);
+
+  const makeAdapter = (journal) => ({
+    loadDraft: (id) => journal.loadNoteDraft(id),
+    saveDraft: (id, draft, baseRevision, writeId) =>
+      journal.saveNoteDraft(id, draft, baseRevision, writeId),
+    clearDraft: (id, expectedWriteId) =>
+      journal.clearNoteDraft(id, expectedWriteId),
+    awaitWrites: () => journal.awaitPendingWrites(),
+  });
+
+  let resolvePatchA;
+  const patchAGate = new Promise((resolve) => {
+    resolvePatchA = resolve;
+  });
+
+  const controllerA = new NotesAutosaveController({
+    debounceMs: 5000,
+    journal: makeAdapter(journalA),
+    patchNotes: async (id, notes, revision) => {
+      await patchAGate;
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({ id: "cls-1", notes: "草稿 A", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  const controllerB = new NotesAutosaveController({
+    debounceMs: 5000,
+    journal: makeAdapter(journalB),
+    patchNotes: async (id, notes, revision) =>
+      classroom({ id, notes, revision: revision + 1 }),
+    fetchLatest: async () => ({
+      classroom: classroom({ id: "cls-1", notes: "草稿 A", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  // Both windows load the same classroom at revision 1.
+  const initial = classroom({ id: "cls-1", notes: "初始笔记", revision: 1 });
+  controllerA.loadClassroom(initial);
+  controllerB.loadClassroom(initial);
+  await Promise.all([
+    journalA.awaitPendingWrites(),
+    journalB.awaitPendingWrites(),
+  ]);
+
+  // Window A submits draft A while PATCH stays in-flight.
+  controllerA.setDraft("草稿 A");
+  const saveAPromise = controllerA.saveNow();
+  await journalA.awaitPendingWrites();
+
+  // Window B writes draft B and waits for local persistence.
+  controllerB.setDraft("草稿 B");
+  await journalB.awaitPendingWrites();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controllerB.getSnapshot().localDraftState, "persisted");
+  assert.equal((await journalB.loadNoteDraft("cls-1"))?.draft, "草稿 B");
+
+  // Window A's PATCH succeeds and drains its journal write queue.
+  resolvePatchA();
+  assert.equal(await saveAPromise, true);
+  await journalA.awaitPendingWrites();
+
+  // Window B's persisted draft must remain intact in the shared journal.
+  assert.equal(controllerA.getSnapshot().saveState, "saved");
+  assert.equal(controllerB.getSnapshot().localDraftState, "persisted");
+  const afterSaveA = await journalB.loadNoteDraft("cls-1");
+  assert.ok(afterSaveA, "window B draft must not be deleted by window A");
+  assert.equal(afterSaveA.draft, "草稿 B");
+  assert.equal(afterSaveA.baseRevision, 1);
+
+  controllerA.dispose();
+  controllerB.dispose();
+
+  // Reopening after closing window B restores draft B and triggers 409 conflict merge against revision 2.
+  const journalC = new LocalJournal(backend);
+  let recoveryRevision = null;
+  const controllerC = new NotesAutosaveController({
+    debounceMs: 5000,
+    journal: makeAdapter(journalC),
+    patchNotes: async (_id, _notes, revision) => {
+      recoveryRevision = revision;
+      throw new ApiError(409, "笔记已在其他窗口更新");
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({ id: "cls-1", notes: "草稿 A", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controllerC.loadClassroom(
+    classroom({ id: "cls-1", notes: "草稿 A", revision: 2 }),
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(recoveryRevision, 1);
+  assert.equal(controllerC.getSnapshot().conflict, true);
+  assert.match(controllerC.getSnapshot().draft, /草稿 A/);
+  assert.match(controllerC.getSnapshot().draft, /草稿 B/);
+  controllerC.dispose();
+});
+
+test("createIndexedDbBackend checks expectedWriteId and deletes within a single readwrite transaction", async () => {
+  const storeData = new Map();
+  const txLog = [];
+
+  const mockDb = {
+    objectStoreNames: { contains: () => true },
+    transaction(storeName, mode) {
+      const ops = [];
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore(name) {
+          assert.equal(name, storeName);
+          return {
+            put(value) {
+              ops.push("put");
+              storeData.set(value.classroomId, { ...value });
+            },
+            get(key) {
+              ops.push("get");
+              const req = { result: undefined, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                req.result = storeData.has(key)
+                  ? { ...storeData.get(key) }
+                  : undefined;
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            delete(key) {
+              ops.push("delete");
+              storeData.delete(key);
+            },
+          };
+        },
+      };
+      txLog.push({ storeName, mode, ops });
+      setTimeout(() => tx.oncomplete?.(), 0);
+      return tx;
+    },
+  };
+
+  const mockFactory = {
+    open() {
+      const req = {
+        result: mockDb,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+
+  const backend = createIndexedDbBackend(mockFactory, "test-journal");
+  await backend.putNote({
+    classroomId: "cls-1",
+    draft: "draft B",
+    baseRevision: 1,
+    updatedAt: 200,
+    writeId: "tab-b:1",
+  });
+
+  // Deleting with mismatched writeId must happen in a single readwrite tx and NOT delete draft B.
+  txLog.length = 0;
+  await backend.deleteNote("cls-1", "tab-a:1");
+  assert.equal(txLog.length, 1);
+  assert.equal(txLog[0].mode, "readwrite");
+  assert.deepEqual(txLog[0].ops, ["get"]);
+  assert.equal((await backend.getNote("cls-1"))?.draft, "draft B");
+
+  // Deleting with matching writeId must read and delete within the same readwrite transaction.
+  txLog.length = 0;
+  await backend.deleteNote("cls-1", "tab-b:1");
+  assert.equal(txLog.length, 1);
+  assert.equal(txLog[0].mode, "readwrite");
+  assert.deepEqual(txLog[0].ops, ["get", "delete"]);
+  assert.equal(await backend.getNote("cls-1"), null);
+
+  // Legacy entry without writeId: null matches legacy, but does not delete a newer entry with writeId.
+  await backend.putNote({
+    classroomId: "cls-1",
+    draft: "legacy draft",
+    baseRevision: 1,
+    updatedAt: 100,
+  });
+  await backend.deleteNote("cls-1", "tab-a:1");
+  assert.equal((await backend.getNote("cls-1"))?.draft, "legacy draft");
+  await backend.deleteNote("cls-1", null);
+  assert.equal(await backend.getNote("cls-1"), null);
 });

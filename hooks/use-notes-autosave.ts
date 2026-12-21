@@ -24,9 +24,10 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
         debounceMs,
         journal: {
           loadDraft: (id) => localJournal.loadNoteDraft(id),
-          saveDraft: (id, draft, baseRevision) =>
-            localJournal.saveNoteDraft(id, draft, baseRevision),
-          clearDraft: (id) => localJournal.clearNoteDraft(id),
+          saveDraft: (id, draft, baseRevision, writeId) =>
+            localJournal.saveNoteDraft(id, draft, baseRevision, writeId),
+          clearDraft: (id, expectedWriteId) =>
+            localJournal.clearNoteDraft(id, expectedWriteId),
           awaitWrites: () => localJournal.awaitPendingWrites(),
         },
         patchNotes: (id, notes, revision) =>

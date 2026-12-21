@@ -12,6 +12,7 @@ export type JournalNoteEntry = {
   draft: string;
   baseRevision: number;
   updatedAt: number;
+  writeId?: string;
 };
 
 export type JournalSegmentEntry = {
@@ -26,7 +27,10 @@ export type JournalSegmentEntry = {
 export type JournalBackend = {
   getNote(classroomId: string): Promise<JournalNoteEntry | null>;
   putNote(entry: JournalNoteEntry): Promise<void>;
-  deleteNote(classroomId: string): Promise<void>;
+  deleteNote(
+    classroomId: string,
+    expectedWriteId?: string | null,
+  ): Promise<void>;
   listSegments(classroomId: string): Promise<JournalSegmentEntry[]>;
   putSegment(entry: JournalSegmentEntry): Promise<void>;
   deleteSegments(ids: string[]): Promise<void>;
@@ -121,10 +125,28 @@ export function createIndexedDbBackend(
       tx.objectStore(NOTES_STORE_NAME).put(entry);
       await transactionDone(tx);
     },
-    async deleteNote(classroomId) {
+    async deleteNote(classroomId, expectedWriteId) {
       const db = await openDb();
       const tx = db.transaction(NOTES_STORE_NAME, "readwrite");
-      tx.objectStore(NOTES_STORE_NAME).delete(classroomId);
+      const store = tx.objectStore(NOTES_STORE_NAME);
+      if (expectedWriteId === undefined) {
+        store.delete(classroomId);
+      } else {
+        const getRequest = store.get(classroomId) as IDBRequest<
+          JournalNoteEntry | undefined
+        >;
+        getRequest.onsuccess = () => {
+          const existing = getRequest.result;
+          if (!existing) return;
+          if (
+            expectedWriteId === null
+              ? existing.writeId === undefined
+              : existing.writeId === expectedWriteId
+          ) {
+            store.delete(classroomId);
+          }
+        };
+      }
       await transactionDone(tx);
     },
     async listSegments(classroomId) {
@@ -224,6 +246,7 @@ export class LocalJournal {
     classroomId: string,
     draft: string,
     baseRevision: number,
+    writeId?: string,
   ): Promise<boolean> {
     return this.enqueueWrite(() =>
       this.backend.putNote({
@@ -231,12 +254,18 @@ export class LocalJournal {
         draft,
         baseRevision,
         updatedAt: Date.now(),
+        ...(writeId !== undefined ? { writeId } : {}),
       }),
     );
   }
 
-  clearNoteDraft(classroomId: string): Promise<boolean> {
-    return this.enqueueWrite(() => this.backend.deleteNote(classroomId));
+  clearNoteDraft(
+    classroomId: string,
+    expectedWriteId?: string | null,
+  ): Promise<boolean> {
+    return this.enqueueWrite(() =>
+      this.backend.deleteNote(classroomId, expectedWriteId),
+    );
   }
 
   async loadSegments(classroomId: string): Promise<JournalSegmentEntry[]> {

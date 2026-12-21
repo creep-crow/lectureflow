@@ -10,6 +10,7 @@ export type NotesLocalDraftState = "idle" | "persisted" | "unavailable";
 export type NotesJournalEntry = {
   draft: string;
   baseRevision: number;
+  writeId?: string;
 };
 
 export type NotesJournalAdapter = {
@@ -18,8 +19,12 @@ export type NotesJournalAdapter = {
     classroomId: string,
     draft: string,
     baseRevision: number,
+    writeId?: string,
   ) => Promise<boolean>;
-  clearDraft: (classroomId: string) => Promise<boolean>;
+  clearDraft: (
+    classroomId: string,
+    expectedWriteId?: string | null,
+  ) => Promise<boolean>;
   awaitWrites?: () => Promise<void>;
 };
 
@@ -76,6 +81,11 @@ export class NotesAutosaveController {
   private readonly maxLength: number;
   private loadSeq = 0;
   private journalWriteSeq = 0;
+  private readonly instanceId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  private activeJournalWriteId: string | null | undefined = undefined;
 
   constructor(private readonly options: NotesAutosaveOptions) {
     this.debounceMs = options.debounceMs ?? DEFAULT_NOTES_DEBOUNCE_MS;
@@ -106,22 +116,36 @@ export class NotesAutosaveController {
     const journal = this.options.journal;
     if (!journal) return;
     const seq = ++this.journalWriteSeq;
+    const writeId = `${this.instanceId}:${seq}`;
+    this.activeJournalWriteId = writeId;
     this.localDraftState = "idle";
-    void journal.saveDraft(classroomId, draft, baseRevision).then((ok) => {
-      if (this.classroomId !== classroomId || this.journalWriteSeq !== seq) {
-        return;
-      }
-      if (this.draft === this.savedNotes) return;
-      this.localDraftState = ok ? "persisted" : "unavailable";
-      this.emit();
-    });
+    void journal
+      .saveDraft(classroomId, draft, baseRevision, writeId)
+      .then((ok) => {
+        if (this.classroomId !== classroomId || this.journalWriteSeq !== seq) {
+          return;
+        }
+        if (this.draft === this.savedNotes) return;
+        this.localDraftState = ok ? "persisted" : "unavailable";
+        this.emit();
+      });
   }
 
-  private clearDraftFromJournal(classroomId: string | null) {
+  private clearDraftFromJournal(
+    classroomId: string | null,
+    expectedWriteId?: string | null,
+  ) {
+    const targetWriteId =
+      expectedWriteId !== undefined
+        ? expectedWriteId
+        : this.activeJournalWriteId;
+    this.activeJournalWriteId = undefined;
     this.journalWriteSeq++;
     this.localDraftState = "idle";
-    if (!classroomId || !this.options.journal) return;
-    void this.options.journal.clearDraft(classroomId);
+    if (!classroomId || !this.options.journal || targetWriteId === undefined) {
+      return;
+    }
+    void this.options.journal.clearDraft(classroomId, targetWriteId);
   }
 
   private emit() {
@@ -165,6 +189,7 @@ export class NotesAutosaveController {
     this.loadSeq++;
     const currentLoadSeq = this.loadSeq;
     this.journalWriteSeq++;
+    this.activeJournalWriteId = undefined;
     this.classroomId = classroom?.id ?? null;
     this.savedNotes = classroom?.notes ?? "";
     this.revision = classroom?.revision ?? 0;
@@ -197,12 +222,13 @@ export class NotesAutosaveController {
     // If user already started editing before restore finished, keep their newer input.
     if (this.draft !== this.savedNotes) return;
     if (entry.draft === classroom.notes) {
-      void journal.clearDraft(classroom.id);
+      void journal.clearDraft(classroom.id, entry.writeId ?? null);
       return;
     }
 
     this.draft = entry.draft;
     this.revision = entry.baseRevision;
+    this.activeJournalWriteId = entry.writeId ?? null;
     this.localDraftState = "persisted";
     this.conflict = false;
     if (this.draft.length > this.maxLength) {
