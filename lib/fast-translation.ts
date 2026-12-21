@@ -47,6 +47,47 @@ function findAnchorIndex(rows: Segment[], index: number) {
   return -1;
 }
 
+function previousDisplayUnit(rows: Segment[], targetId: string) {
+  let targetIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === targetId) {
+      targetIndex = i;
+      break;
+    }
+  }
+  if (targetIndex <= 0) return undefined;
+  const anchorIndex = findAnchorIndex(rows, targetIndex);
+  const currentStart = anchorIndex >= 0 ? anchorIndex : targetIndex;
+  if (currentStart <= 0) return undefined;
+  const prevIndex = currentStart - 1;
+  const prevAnchor = findAnchorIndex(rows, prevIndex);
+  if (prevAnchor < 0) {
+    const row = rows[prevIndex];
+    return {
+      english: row.english,
+      chinese: row.chinese,
+      ids: [row.id],
+    };
+  }
+  const anchor = rows[prevAnchor];
+  const ids = anchor.translation_group?.length
+    ? anchor.translation_group
+    : [anchor.id];
+  const byId = new Map<string, Segment>();
+  for (let i = prevAnchor; i <= prevIndex; i++) {
+    byId.set(rows[i].id, rows[i]);
+  }
+  const english =
+    ids[0] === anchor.id && ids.every((id) => byId.has(id))
+      ? ids.map((id) => byId.get(id)!.english).join(" ")
+      : anchor.english;
+  return {
+    english,
+    chinese: anchor.chinese,
+    ids,
+  };
+}
+
 function collectRefinementSlice(
   rows: Segment[],
   startAnchorIndex: number,
@@ -90,6 +131,7 @@ function collectRefinementSlice(
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
+    if (!unitHasDirty && unit.translation_group?.length) break;
     if (
       englishSize + nextEnglishSize > 12000 ||
       chineseSize + nextChineseSize > 32000
@@ -198,7 +240,29 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
   return { completed: completed.reverse(), lookback: lookback.reverse() };
 }
 
-/** Revisit whole existing groups, including the preceding thought, never half of a group. */
+const TRAILING_ABBREVIATION =
+  /(?:^|\s)(?:e\.g|i\.e|vs|etc|dr|mr|mrs|ms|prof|fig|eq|eqs|thm|sec|ch|no|vol|pp|st|jr|sr|inc|ltd|al)\.$/i;
+
+/** Returns true when a unit ends cleanly as a complete sentence rather than an unfinished tail. */
+export function hasCompleteSentenceEnding(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/(?:\.\.\.|…)\s*$/.test(trimmed)) return false;
+  if (TRAILING_ABBREVIATION.test(trimmed)) return false;
+  return /[.!?。！？]["')\]”’）]*$/.test(trimmed);
+}
+
+/** Returns true when a single fragment already forms a complete standalone sentence. */
+export function isStandaloneSentence(text: string): boolean {
+  const trimmed = text.trim();
+  if (!hasCompleteSentenceEnding(trimmed)) return false;
+  if (!/\s/.test(trimmed)) return false;
+  if (/^[a-z,;:—–-]/.test(trimmed)) return false;
+  if (/^\.{2,}|^…/.test(trimmed)) return false;
+  return true;
+}
+
+/** Refine dirty units only; keep already-refined preceding units in read-only context. */
 export function refinementWindow(
   rows: Segment[],
   dirty: Set<string>,
@@ -219,25 +283,11 @@ export function refinementWindow(
     }
   }
   if (firstAnchorIndex < 0) return;
-  let startAnchorIndex = firstAnchorIndex;
-  for (let step = 0; step < 2 && startAnchorIndex > 0; step++) {
-    const prevAnchor = findAnchorIndex(rows, startAnchorIndex - 1);
-    if (prevAnchor < 0) break;
-    startAnchorIndex = prevAnchor;
-  }
-  let { selected, hasDirty } = collectRefinementSlice(
+  const { selected, hasDirty } = collectRefinementSlice(
     rows,
-    startAnchorIndex,
+    firstAnchorIndex,
     dirty,
   );
-  // An older large group may consume the window. Retry from the dirty unit instead.
-  if (!hasDirty && startAnchorIndex < firstAnchorIndex) {
-    ({ selected, hasDirty } = collectRefinementSlice(
-      rows,
-      firstAnchorIndex,
-      dirty,
-    ));
-  }
   if (!selected.length || !hasDirty) return;
   return {
     fragments: selected.map((r) => ({ id: r.id, text: r.english })),
@@ -383,10 +433,27 @@ export class FastTranslator {
             throw new Error("初译内容为空或过长。");
           this.callbacks.onDraft(item.fragment, translation);
           this.pending.delete(item.fragment.id);
-          this.dirty.add(item.fragment.id);
-          this.dirtySince ||= Date.now();
-          this.refineFailed = false;
-          this.stalledRefines = 0;
+          const prev = previousDisplayUnit(
+            this.callbacks.snapshot(),
+            item.fragment.id,
+          );
+          const prevUnfinished = Boolean(
+            prev && !hasCompleteSentenceEnding(prev.english),
+          );
+          if (prevUnfinished) {
+            if (prev?.chinese) {
+              prev.ids.forEach((id) => this.dirty.add(id));
+            }
+            this.dirty.add(item.fragment.id);
+            this.dirtySince ||= Date.now();
+            this.refineFailed = false;
+            this.stalledRefines = 0;
+          } else if (!isStandaloneSentence(item.fragment.text)) {
+            this.dirty.add(item.fragment.id);
+            this.dirtySince ||= Date.now();
+            this.refineFailed = false;
+            this.stalledRefines = 0;
+          }
         } catch (error) {
           if (this.disposed) return;
           item.state = "failed";
