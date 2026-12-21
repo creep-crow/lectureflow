@@ -145,11 +145,24 @@ const CN_FRACTION_RE = new RegExp(
   "g",
 );
 
+const CN_METRIC_UNIT_PATTERN =
+  "(?:千兆(?:字节|比特|赫兹?|瓦时?|帕斯卡?|焦耳?|电子伏特?|欧姆?|伏安?|伏特?|安培?|牛顿?)|千(?:瓦时?|伏安?|伏特?|赫兹?|焦耳?|帕斯卡?|卡路里?|卡|字节|比特|牛顿?|欧姆?|安培?|电子伏特?|摩尔|米|克|升|吨)|百(?:帕斯卡?|帕|升|克))";
+
+const CN_METRIC_UNIT_START_RE = new RegExp(`^${CN_METRIC_UNIT_PATTERN}`);
+
+const ARABIC_WITH_CN_METRIC_UNIT_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)\\s*${CN_METRIC_UNIT_PATTERN}`,
+  "g",
+);
+
+const TRANSLATION_ENGLISH_SCALE_RE =
+  /(?<![a-zA-Z0-9_.])((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)\s+(hundred|thousand|million|billion|trillion)\b/gi;
+
 const MIXED_SCALE_RE =
-  /(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])/g;
+  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])/g;
 
 const ARABIC_NUMBER_RE =
-  /(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|(?<!\d)\.\d+/g;
+  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)|(?<![a-zA-Z0-9_])\.\d+(?!\.\d)(?![a-zA-Z]*[_\d])/g;
 
 const CN_NUMERAL_RE = new RegExp(
   `(?:[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)?|[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)`,
@@ -157,10 +170,10 @@ const CN_NUMERAL_RE = new RegExp(
 );
 
 const AMBIGUOUS_CN_NUMERIC_RE =
-  /(?:一半|半数|半个|个半|倍半|[一二两三四五六七八九十百千万]半|[零一二两三四五六七八九十百千万][个年天月周倍]半|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交])|[\d一二两三四五六七八九十百千万][兆京]|[廿卅])/;
+  /(?:一半|半数|半个|个半|倍半|[一二两三四五六七八九十百千万]半|[零一二两三四五六七八九十百千万][个年天月周倍]半|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交])|[\d一二两三四五六七八九十百千万](?:兆(?!(?:字节|比特|赫|瓦|帕|焦|电子伏|欧|伏|安|牛|吨|克))|京)|[廿卅])/;
 
 const SOURCE_NUMERIC_RE =
-  /(?<![a-zA-Z_])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
+  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
 
 function normalizeFullWidthDigits(text: string): string {
   return text
@@ -353,10 +366,10 @@ function extractSourceNumericExpectations(
     const baseVal = Number(numStr);
     if (!Number.isFinite(baseVal)) continue;
 
-    const acceptedValues = [baseVal];
-    if (scaleWord && scaleWord in ENGLISH_SCALE_MULTIPLIERS) {
-      acceptedValues.push(baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]);
-    }
+    const acceptedValues =
+      scaleWord && scaleWord in ENGLISH_SCALE_MULTIPLIERS
+        ? [baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]]
+        : [baseVal];
 
     const key = acceptedValues.join("|");
     if (!seen.has(key)) {
@@ -425,7 +438,31 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
     },
   );
 
-  // 3. Extract mixed Arabic + Chinese scale expressions (e.g. 1.2万 -> 12000, 200万 -> 2000000)
+  // 3a. Extract Arabic numbers followed by Chinese metric/SI units (e.g. 2千米 -> 2, 5千瓦 -> 5, 1013百帕 -> 1013)
+  // before MIXED_SCALE_RE so unit prefixes like 千/百 are not treated as numeric scale multipliers.
+  remaining = remaining.replace(
+    ARABIC_WITH_CN_METRIC_UNIT_RE,
+    (_full, numPart: string) => {
+      const val = Number(numPart.replace(/,/g, ""));
+      if (Number.isFinite(val)) values.push(val);
+      return " ";
+    },
+  );
+
+  // 3b. Extract Arabic numbers with explicit English scale words (e.g. 2 million -> 2000000)
+  remaining = remaining.replace(
+    TRANSLATION_ENGLISH_SCALE_RE,
+    (_full, numPart: string, scaleWord: string) => {
+      const base = Number(numPart.replace(/,/g, ""));
+      const mult = ENGLISH_SCALE_MULTIPLIERS[scaleWord.toLowerCase()];
+      if (Number.isFinite(base) && mult) {
+        values.push(base * mult);
+      }
+      return " ";
+    },
+  );
+
+  // 3c. Extract mixed Arabic + Chinese scale expressions (e.g. 1.2万 -> 12000, 200万 -> 2000000)
   remaining = remaining.replace(
     MIXED_SCALE_RE,
     (full, scaleUnit: string) => {
@@ -439,7 +476,7 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
     },
   );
 
-  // 4. Extract complete Arabic numeric values (exact tokens, never substring matches)
+  // 4. Extract complete Arabic numeric values (exact tokens, skipping embedded identifiers)
   remaining = remaining.replace(ARABIC_NUMBER_RE, (match) => {
     const val = Number(match.replace(/,/g, ""));
     if (Number.isFinite(val)) values.push(val);
@@ -448,7 +485,25 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
 
   // 5. Extract Chinese place-value and decimal numerals (e.g. 两百 -> 200, 一千二百 -> 1200, 零点五 -> 0.5)
   for (const match of remaining.matchAll(CN_NUMERAL_RE)) {
-    const parsed = parseChineseNumeral(match[0]);
+    const token = match[0];
+    const index = match.index ?? 0;
+    const tailFromLastChar = remaining.slice(index + token.length - 1);
+    if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) {
+      const prefix = token.slice(0, -1);
+      if (!prefix) {
+        continue;
+      }
+      const prefixVal = parseChineseNumeral(prefix);
+      const fullVal = parseChineseNumeral(token);
+      if (prefixVal !== null) values.push(prefixVal);
+      if (fullVal !== null) values.push(fullVal);
+      if (prefixVal === null && fullVal === null) {
+        hasAmbiguousChineseNumeric = true;
+      }
+      continue;
+    }
+
+    const parsed = parseChineseNumeral(token);
     if (parsed !== null) {
       values.push(parsed);
     } else {

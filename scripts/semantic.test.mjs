@@ -344,6 +344,42 @@ test("Numeric fidelity rejects wrong numeric values including substring matches"
       english: "Take 2 samples.",
       chinese: "取2万个样本。",
     },
+    {
+      english: "2 million samples",
+      chinese: "2 个样本",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有20万个样本。",
+    },
+    {
+      english: "The model has 3 billion parameters.",
+      chinese: "该模型有3个参数。",
+    },
+    {
+      english: "We ran 5 thousand iterations.",
+      chinese: "我们运行了5次迭代。",
+    },
+    {
+      english: "The distance is 2000 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The distance is 1000 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The power is 5000 kW.",
+      chinese: "功率为5千瓦。",
+    },
+    {
+      english: "The power is 5 MW.",
+      chinese: "功率为50兆瓦。",
+    },
+    {
+      english: "Take 12 samples with input x12.",
+      chinese: "使用输入 x12 取 20 个样本。",
+    },
   ];
 
   for (let i = 0; i < wrongCases.length; i++) {
@@ -356,6 +392,79 @@ test("Numeric fidelity rejects wrong numeric values including substring matches"
       `expected wrong numeric translation to be rejected: "${english}" -> "${chinese}"`,
     );
     assert.throws(() => validateTranslationFidelity(f, g));
+  }
+});
+
+test("Numeric fidelity distinguishes metric units and identifiers from standalone numbers", () => {
+  const validUnitAndIdCases = [
+    {
+      english: "The distance is 2 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The distance is 2 km.",
+      chinese: "距离为两千米。",
+    },
+    {
+      english: "The distance is 2,000 meters.",
+      chinese: "距离为两千米。",
+    },
+    {
+      english: "The power is 5 kW.",
+      chinese: "功率为5千瓦。",
+    },
+    {
+      english: "The power is 5 kW.",
+      chinese: "功率为五千瓦。",
+    },
+    {
+      english: "The distance is 2km and power is 5kW.",
+      chinese: "距离为2千米，功率为5千瓦。",
+    },
+    {
+      english: "The mass is 2.5 kg and pressure is 1013 hPa.",
+      chinese: "质量为2.5千克，气压为1013百帕。",
+    },
+    {
+      english: "The frequency is 2 GHz and output is 5 MW.",
+      chinese: "频率为2千兆赫，输出为5兆瓦。",
+    },
+    {
+      english: "Use input x12.",
+      chinese: "使用输入 x12。",
+    },
+    {
+      english: "Pass var_12, node2, SHA256, v1.2, and 0x12ff to the function.",
+      chinese: "将 var_12、node2、SHA256、v1.2 和 0x12ff 传入函数。",
+    },
+    {
+      english: "Take 12 samples with input x12.",
+      chinese: "使用输入 x12 取 12 个样本。",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有200万个样本。",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有2 million个样本。",
+    },
+    {
+      english: "The model has 1.5 billion parameters.",
+      chinese: "该模型有15亿个参数。",
+    },
+  ];
+
+  for (let i = 0; i < validUnitAndIdCases.length; i++) {
+    const { english, chinese } = validUnitAndIdCases[i];
+    const f = [{ id: `u${i}`, text: english }];
+    const g = [{ ids: [`u${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected unit/identifier translation to pass: "${english}" -> "${chinese}"`,
+    );
+    assert.doesNotThrow(() => validateTranslationFidelity(f, g));
   }
 });
 
