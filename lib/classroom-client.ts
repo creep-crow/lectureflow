@@ -50,29 +50,89 @@ export class ApiError extends Error {
     }
   }
 }
+
+export function isLocalOrigin(
+  loc: Pick<Location, "protocol" | "hostname"> | null | undefined = typeof location !==
+  "undefined"
+    ? location
+    : undefined,
+): boolean {
+  if (!loc) return false;
+  return (
+    loc.protocol === "http:" &&
+    (loc.hostname === "127.0.0.1" || loc.hostname === "localhost")
+  );
+}
+
+export function isSameOriginPath(path: string): boolean {
+  return path.startsWith("/") && !path.startsWith("//");
+}
+
+let localReauthPromise: Promise<boolean> | null = null;
+
+export async function refreshLocalSession(
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  if (!isLocalOrigin()) return false;
+  if (localReauthPromise) return localReauthPromise;
+  localReauthPromise = (async () => {
+    try {
+      const response = await fetchImpl("/signin-with-chatgpt?return_to=%2F", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
+      });
+      return response.ok || (response.status >= 300 && response.status < 400);
+    } catch {
+      return false;
+    } finally {
+      localReauthPromise = null;
+    }
+  })();
+  return localReauthPromise;
+}
+
 export async function api<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      ...options,
-      headers: { "Content-Type": "application/json", ...options.headers },
-      signal: options.signal || AbortSignal.timeout(55000),
-    });
-  } catch (e) {
+  const createAbortError = () => {
+    const err = new Error("请求已取消。");
+    err.name = "AbortError";
+    return err;
+  };
+  const performFetch = async (): Promise<Response> => {
     if (options.signal?.aborted) {
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      throw err;
+      throw createAbortError();
     }
-    throw new ApiError(
-      0,
-      (e as Error)?.name === "TimeoutError"
-        ? "请求超时，请检查网络后重试。"
-        : "网络连接失败，请检查网络后重试。",
-    );
+    try {
+      return await fetch(path, {
+        ...options,
+        credentials: options.credentials ?? "same-origin",
+        headers: { "Content-Type": "application/json", ...options.headers },
+        signal: options.signal || AbortSignal.timeout(55000),
+      });
+    } catch (e) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      throw new ApiError(
+        0,
+        (e as Error)?.name === "TimeoutError"
+          ? "请求超时，请检查网络后重试。"
+          : "网络连接失败，请检查网络后重试。",
+      );
+    }
+  };
+  let response = await performFetch();
+  if (
+    response.status === 401 &&
+    isSameOriginPath(path) &&
+    isLocalOrigin() &&
+    (await refreshLocalSession())
+  ) {
+    response = await performFetch();
   }
   let data:
     | (T & {

@@ -3,7 +3,7 @@ import { copyFile, mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { root, runtime, log, validatePort, runNode, buildFingerprint, probeLocal, acquireSetupLock, waitForBackendExit } from './local-core.mjs';
+import { root, runtime, log, validatePort, runNode, buildFingerprint, probeLocal, acquireSetupLock } from './local-core.mjs';
 import { prepareDatabase } from './local-db.mjs';
 import { startLocalServer } from './local-server.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -73,6 +73,21 @@ const openBrowser = () => {
   if (process.platform === 'win32') spawnSync('rundll32.exe', ['url.dll,FileProtocolHandler', url], { windowsHide: true, stdio: 'ignore' });
   else spawnSync(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore' });
 };
+const waitForServerClose = (server, { onUnexpectedClose } = {}) => new Promise((resolve, reject) => {
+  const onClose = () => {
+    if (!shuttingDown) {
+      onUnexpectedClose?.();
+      reject(new Error('本地后台已停止，请重新启动。'));
+      return;
+    }
+    resolve();
+  };
+  if (!server.listening) {
+    onClose();
+    return;
+  }
+  server.once('close', onClose);
+});
 try {
   if (!await probeLocal(port)) {
     // A filesystem lock prevents npm/build/migrations from racing across desktop clients.
@@ -139,13 +154,12 @@ try {
   else if (values.mcp) {
     if (ownedServer) {
       bridgeAbort = new AbortController();
-      const backendExit = waitForBackendExit(ownedServer.backend, {
-        isShuttingDown: () => shuttingDown,
-        onUnexpectedExit: () => bridgeAbort.abort(),
+      const serverClose = waitForServerClose(ownedServer.server, {
+        onUnexpectedClose: () => bridgeAbort.abort(),
       });
       await Promise.race([
         runStdioBridge(origin, { readOnly: !!values['read-only'], signal: bridgeAbort.signal }),
-        backendExit,
+        serverClose,
       ]);
       bridgeAbort.abort();
     } else {
@@ -158,7 +172,7 @@ try {
       ? '\n请保留此窗口；按 Ctrl+C 可停止本次启动的服务。'
       : '\n后台由原启动窗口继续运行，本次无需保留新窗口。'));
     openBrowser();
-    if (ownedServer) await waitForBackendExit(ownedServer.backend, { isShuttingDown: () => shuttingDown });
+    if (ownedServer) await waitForServerClose(ownedServer.server);
   }
 } catch (error) {
   await cleanup();

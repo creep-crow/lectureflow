@@ -220,6 +220,107 @@ test("readFullClassroom fails immediately on 4xx and preserves partial progress 
   }
 });
 
+test("api() and readFullClassroom() throw AbortError without retrying when caller aborts during initial fetch or after local 401 refresh", async () => {
+  const origFetch = globalThis.fetch;
+  const origLocation = globalThis.location;
+
+  globalThis.location = {
+    protocol: "http:",
+    hostname: "127.0.0.1",
+  };
+
+  try {
+    // 1. Caller aborts during initial page-2 fetch -> must throw AbortError and never retry.
+    const abortInitial = new AbortController();
+    let initialPage2Calls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("cursor=0")) {
+        return jsonResponse({
+          classroom: makeClassroom(),
+          analyses: [],
+          segments: [makeSegment(0)],
+          nextCursor: 1,
+        });
+      }
+      initialPage2Calls++;
+      abortInitial.abort();
+      throw new TypeError("fetch aborted");
+    };
+
+    let caughtInitial;
+    try {
+      await readFullClassroom("cls-1", abortInitial.signal, {
+        maxRetries: 3,
+        retryBaseDelayMs: 5,
+      });
+    } catch (err) {
+      caughtInitial = err;
+    }
+    assert.equal(caughtInitial?.name, "AbortError");
+    assert.equal(
+      initialPage2Calls,
+      1,
+      "initial abort must not be retried as a network failure",
+    );
+    assert.equal(caughtInitial?.partial?.segments.length, 1);
+
+    // 2. Caller aborts during retry fetch after local 401 session refresh -> must throw AbortError and never retry.
+    const abortAfterReauth = new AbortController();
+    let page2CallsAfter401 = 0;
+    let reauthCalls = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("cursor=0")) {
+        return jsonResponse({
+          classroom: makeClassroom(),
+          analyses: [],
+          segments: [makeSegment(0), makeSegment(1)],
+          nextCursor: 2,
+        });
+      }
+      if (u.startsWith("/signin-with-chatgpt")) {
+        reauthCalls++;
+        return new Response(null, { status: 200 });
+      }
+      if (u.includes("cursor=2")) {
+        page2CallsAfter401++;
+        if (page2CallsAfter401 === 1) {
+          return jsonResponse({ error: "请先登录" }, 401);
+        }
+        abortAfterReauth.abort();
+        throw new TypeError("fetch aborted on reauth retry");
+      }
+      throw new Error("unexpected url: " + u);
+    };
+
+    let caughtAfterReauth;
+    try {
+      await readFullClassroom("cls-1", abortAfterReauth.signal, {
+        maxRetries: 3,
+        retryBaseDelayMs: 5,
+      });
+    } catch (err) {
+      caughtAfterReauth = err;
+    }
+    assert.equal(reauthCalls, 1, "expected local 401 session refresh");
+    assert.equal(
+      page2CallsAfter401,
+      2,
+      "expected initial 401 + single post-refresh attempt, with no network retry after abort",
+    );
+    assert.equal(caughtAfterReauth?.name, "AbortError");
+    assert.equal(caughtAfterReauth?.partial?.segments.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origLocation === undefined) {
+      delete globalThis.location;
+    } else {
+      globalThis.location = origLocation;
+    }
+  }
+});
+
 test("buildClassroomExport distinguishes complete and partial exports in filename and body", () => {
   const base = {
     classroom: makeClassroom(),
