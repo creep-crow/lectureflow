@@ -6,8 +6,11 @@ import path from 'node:path';
 import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
+import { spawn } from 'node:child_process';
+import { createServer as createNetServer } from 'node:net';
+import { once } from 'node:events';
 import { inferLegacyMigrations } from './local-db.mjs';
-import { allowedLocalRequest, safeReturn } from './local-server.mjs';
+import { allowedLocalRequest, safeReturn, startLocalServer } from './local-server.mjs';
 import { root, validatePort } from './local-core.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -384,4 +387,104 @@ test('local worker keeps default official-host restriction when TRANSLATION_ALLO
       ]);
     },
   );
+});
+
+async function pickFreePort() {
+  const srv = createNetServer();
+  srv.listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const port = srv.address().port;
+  await new Promise(resolve => srv.close(resolve));
+  return port;
+}
+
+test('startLocalServer supervises worker exits with automatic restart, returns 503 while restarting, recovers stale 401 cookie, and stops on close()', async () => {
+  const port = await pickFreePort();
+  const stubScript = [
+    'const http = require("node:http");',
+    'const workerPort = Number(process.argv[1]);',
+    'const generation = Number(process.argv[2]);',
+    'const srv = http.createServer((req, res) => {',
+    '  res.writeHead(200, { "Content-Type": "application/json" });',
+    '  if (req.url === "/api/health") { res.end(JSON.stringify({ application: "lectureflow", generation })); return; }',
+    '  res.end(JSON.stringify({ ok: true, generation, user: req.headers["oai-authenticated-user-id"] || "" }));',
+    '});',
+    'srv.listen(workerPort, "127.0.0.1");',
+  ].join(' ');
+
+  let spawns = 0;
+  const started = await startLocalServer(port, {
+    configPath: 'unused',
+    baseBackoffMs: 60,
+    maxBackoffMs: 200,
+    healthPollMs: 25,
+    healthAttempts: 80,
+    spawnWorker: (workerPort) => {
+      spawns++;
+      return spawn(process.execPath, ['-e', stubScript, String(workerPort), String(spawns)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    },
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    assert.equal(spawns, 1);
+
+    // Stale cookie returns 401 -> fetching /signin-with-chatgpt?return_to=%2F recovers session cookie
+    const staleRes = await fetch(`${base}/api/ping`, {
+      headers: { cookie: '__lectureflow_local=stale-secret' },
+    });
+    assert.equal(staleRes.status, 401);
+
+    const signinRes = await fetch(`${base}/signin-with-chatgpt?return_to=%2F`, {
+      redirect: 'manual',
+    });
+    assert.equal(signinRes.status, 302);
+    const setCookie = signinRes.headers.get('set-cookie');
+    assert.ok(setCookie && setCookie.includes('__lectureflow_local='));
+    const cookie = setCookie.split(';')[0];
+
+    const authedRes = await fetch(`${base}/api/ping`, { headers: { cookie } });
+    assert.equal(authedRes.status, 200);
+    assert.deepEqual(await authedRes.json(), { ok: true, generation: 1, user: 'local_seedy' });
+
+    // Kill worker process abruptly and confirm HTTP listener stays open, returns 503, then restarts automatically
+    const firstWorker = started.backend;
+    const exited = once(firstWorker, 'exit');
+    firstWorker.kill('SIGKILL');
+    await exited;
+
+    const restartingHealth = await fetch(`${base}/api/health`);
+    assert.equal(restartingHealth.status, 503);
+    assert.equal((await restartingHealth.json()).ready, false);
+
+    // Wait for supervised restart to become ready
+    let recovered = false;
+    for (let i = 0; i < 60; i++) {
+      const h = await fetch(`${base}/api/health`);
+      if (h.status === 200) {
+        const body = await h.json();
+        if (body.ready === true) {
+          recovered = true;
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    assert.equal(recovered, true, 'Expected supervised worker to recover and restore ready=true');
+    assert.equal(spawns, 2);
+    assert.notEqual(started.backend, firstWorker);
+
+    const afterRestartRes = await fetch(`${base}/api/ping`, { headers: { cookie } });
+    assert.equal(afterRestartRes.status, 200);
+    assert.deepEqual(await afterRestartRes.json(), { ok: true, generation: 2, user: 'local_seedy' });
+  } finally {
+    await started.close();
+  }
+
+  // Confirm close() prevents any further restarts
+  const spawnsAtClose = spawns;
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(spawns, spawnsAtClose);
 });

@@ -117,7 +117,7 @@ try {
       ? '\n请保留此窗口；按 Ctrl+C 可停止本次启动的服务。'
       : '\n后台由原启动窗口继续运行，本次无需保留新窗口。'));
     openBrowser();
-    if (ownedServer) await new Promise((resolve, reject) => { ownedServer.backend.once('exit', code => code ? reject(new Error('本地后台已停止，请重新启动。')) : resolve()); });
+    if (ownedServer) await new Promise((resolve) => { ownedServer.server.once('close', resolve); });
   }
 } catch (error) {
   await cleanup();

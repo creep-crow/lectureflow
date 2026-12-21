@@ -37,11 +37,26 @@ async function freePort() {
   return port;
 }
 
-export async function startLocalServer(port, { configPath }) {
+export async function startLocalServer(port, {
+  configPath,
+  spawnWorker = (workerPort) => startNode([path.join(root, 'scripts/local-worker.mjs'), configPath, String(workerPort)]),
+  baseBackoffMs = 500,
+  maxBackoffMs = 15000,
+  maxRestarts = 10,
+  stabilityWindowMs = 30000,
+  healthPollMs = 500,
+  healthAttempts = 120,
+} = {}) {
   const secret = randomBytes(32).toString('hex');
-  const backendPort = await freePort();
-  const backendOrigin = `http://127.0.0.1:${backendPort}`;
+  let backendPort = await freePort();
+  let backendOrigin = `http://127.0.0.1:${backendPort}`;
   let ready = false;
+  let closing = false;
+  let backend = null;
+  let restartTimer = null;
+  let restartAttempts = 0;
+  let healthySince = 0;
+
   const json = (response, status, data) => {
     response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(JSON.stringify(data));
@@ -73,20 +88,21 @@ export async function startLocalServer(port, { configPath }) {
       } catch { json(response, 400, { error: '不支持的 MCP 客户端。' }); }
       return;
     }
+    const currentOrigin = backendOrigin;
     const headers = { ...request.headers, host: `127.0.0.1:${backendPort}` };
     for (const name of Object.keys(headers)) if (name.startsWith('oai-authenticated-user-') || name.startsWith('x-forwarded-')) delete headers[name];
     headers['oai-authenticated-user-id'] = 'local_seedy'; // Preserve classrooms from earlier local versions.
     headers['oai-authenticated-user-email'] = 'local@lectureflow.local';
     headers['oai-authenticated-user-full-name'] = encodeURIComponent('本地课堂');
     headers['oai-authenticated-user-full-name-encoding'] = 'percent-encoded-utf-8';
-    if (headers.origin) headers.origin = backendOrigin;
+    if (headers.origin) headers.origin = currentOrigin;
     const cookies = String(headers.cookie || '').split(';').map(value => value.trim()).filter(value => !value.startsWith(cookieName + '='));
     if (cookies.length) headers.cookie = cookies.join('; '); else delete headers.cookie;
     // workerd may close an idle keep-alive socket just as Node reuses it.
     // A fresh loopback connection avoids ECONNRESET without retrying a write.
-    const upstream = http.request(backendOrigin + url.pathname + url.search, { method: request.method, headers, agent: false }, incoming => {
+    const upstream = http.request(currentOrigin + url.pathname + url.search, { method: request.method, headers, agent: false }, incoming => {
       const outgoingHeaders = { ...incoming.headers };
-      if (outgoingHeaders.location?.startsWith(backendOrigin)) outgoingHeaders.location = outgoingHeaders.location.slice(backendOrigin.length) || '/';
+      if (outgoingHeaders.location?.startsWith(currentOrigin)) outgoingHeaders.location = outgoingHeaders.location.slice(currentOrigin.length) || '/';
       response.writeHead(incoming.statusCode || 502, outgoingHeaders);
       incoming.pipe(response);
     });
@@ -97,29 +113,95 @@ export async function startLocalServer(port, { configPath }) {
   });
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
-  const backend = startNode([path.join(root, 'scripts/local-worker.mjs'), configPath, String(backendPort)]);
-  backend.stdout.pipe(process.stderr, { end: false });
-  backend.stderr.pipe(process.stderr, { end: false });
-  let backendError;
-  backend.once('error', error => { backendError = error; });
-  const close = async () => {
+
+  const launchWorker = async (workerPort) => {
+    backendPort = workerPort;
+    backendOrigin = `http://127.0.0.1:${workerPort}`;
+    const child = spawnWorker(workerPort);
+    backend = child;
+    child.stdout?.pipe(process.stderr, { end: false });
+    child.stderr?.pipe(process.stderr, { end: false });
+    let childError;
+    child.once('error', error => { childError = error; });
+    for (let i = 0; i < healthAttempts; i++) {
+      if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
+      if (childError) return { ok: false, error: childError };
+      if (child.exitCode !== null) return { ok: false, error: new Error('本地后台启动失败，请查看上方日志。') };
+      try {
+        const result = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) });
+        if (result.ok && (await result.json()).application === 'lectureflow') {
+          if (closing || backend !== child) return { ok: false, error: new Error('本地服务已关闭。') };
+          ready = true;
+          healthySince = Date.now();
+          child.once('exit', () => handleUnexpectedExit(child));
+          return { ok: true };
+        }
+      } catch {}
+      await wait(healthPollMs);
+    }
+    stopChild(child);
+    return { ok: false, error: new Error('后台启动超过 60 秒，请查看日志并重试。') };
+  };
+
+  const scheduleRestart = () => {
+    if (closing || restartTimer) return;
+    if (restartAttempts >= maxRestarts) {
+      process.stderr.write(`[LectureFlow] 本地后台连续重启失败已达上限（${maxRestarts} 次），停止自动重启。\n`);
+      return;
+    }
+    restartAttempts++;
+    const delay = Math.min(maxBackoffMs, baseBackoffMs * 2 ** (restartAttempts - 1));
+    process.stderr.write(`[LectureFlow] 本地后台意外退出，将在 ${delay}ms 后尝试第 ${restartAttempts} 次重启。\n`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (closing) return;
+      void (async () => {
+        try {
+          const nextPort = await freePort();
+          if (closing) return;
+          const result = await launchWorker(nextPort);
+          if (!result.ok && !closing) {
+            ready = false;
+            scheduleRestart();
+          }
+        } catch {
+          if (!closing) {
+            ready = false;
+            scheduleRestart();
+          }
+        }
+      })();
+    }, delay);
+  };
+
+  const handleUnexpectedExit = (exitedChild) => {
+    if (closing || backend !== exitedChild) return;
     ready = false;
+    if (healthySince && Date.now() - healthySince >= stabilityWindowMs) {
+      restartAttempts = 0;
+    }
+    healthySince = 0;
+    scheduleRestart();
+  };
+
+  const close = async () => {
+    closing = true;
+    ready = false;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     stopChild(backend);
   };
   try {
-    for (let i = 0; i < 120; i++) {
-      if (backendError) throw backendError;
-      if (backend.exitCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
-      try {
-        const result = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) });
-        if (result.ok && (await result.json()).application === 'lectureflow') { ready = true; break; }
-      } catch {}
-      await wait(500);
-    }
-    if (!ready) throw new Error('后台启动超过 60 秒，请查看日志并重试。');
-    backend.once('exit', () => { ready = false; server.close(); });
-    return { close, backend, server };
+    const initial = await launchWorker(backendPort);
+    if (!initial.ok) throw initial.error;
+    return {
+      close,
+      get backend() { return backend; },
+      server,
+    };
   } catch (error) { await close(); throw error; }
 }

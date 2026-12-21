@@ -4,6 +4,15 @@ import {
   type TranslationProgress,
 } from "./translation-stream";
 
+function isLocalStreamReauthTarget(path: string): boolean {
+  if (!path.startsWith("/") || path.startsWith("//")) return false;
+  if (typeof location === "undefined") return false;
+  return (
+    location.protocol === "http:" &&
+    (location.hostname === "127.0.0.1" || location.hostname === "localhost")
+  );
+}
+
 export async function translationApi<T>(
   path: string,
   options: RequestInit,
@@ -11,17 +20,31 @@ export async function translationApi<T>(
   progress: (event: TranslationProgress) => void,
 ): Promise<T> {
   if (!streaming) return api<T>(path, options);
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      ...options,
-      headers: { "Content-Type": "application/json", ...options.headers },
-      signal: options.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(180000)])
-        : AbortSignal.timeout(180000),
-    });
-  } catch {
-    throw new ApiError(0, "流式连接失败，请检查网络后重试。");
+  const performFetch = async (): Promise<Response> => {
+    try {
+      return await fetch(path, {
+        ...options,
+        credentials: options.credentials ?? "same-origin",
+        headers: { "Content-Type": "application/json", ...options.headers },
+        signal: options.signal
+          ? AbortSignal.any([options.signal, AbortSignal.timeout(180000)])
+          : AbortSignal.timeout(180000),
+      });
+    } catch {
+      throw new ApiError(0, "流式连接失败，请检查网络后重试。");
+    }
+  };
+  let response = await performFetch();
+  if (response.status === 401 && isLocalStreamReauthTarget(path)) {
+    const authRes = await fetch("/signin-with-chatgpt?return_to=%2F", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (authRes && (authRes.ok || (authRes.status >= 300 && authRes.status < 400))) {
+      response = await performFetch();
+    }
   }
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
