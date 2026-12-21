@@ -363,10 +363,14 @@ export function useClassroom() {
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
-        translate: async (fragment, context) => {
+        translate: async (fragment, context, lookback) => {
           const result = await requestTranslation<{ translation: string }>(
             "/api/translate",
-            { text: fragment.text, context: JSON.stringify(context) },
+            {
+              text: fragment.text,
+              context: JSON.stringify(context),
+              ...(lookback.length ? { lookback } : {}),
+            },
           );
           return result.translation;
         },
