@@ -1078,6 +1078,51 @@ h1 > span {
   border: 0;
   color: inherit;
 }
+.capture-alert-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 20px;
+  font-size: 11px;
+  line-height: 1.5;
+  border-top: 1px solid #e8ede4;
+  flex-shrink: 0;
+}
+.capture-alert-bar.is-stalled {
+  background: #fdf4ea;
+  color: #8a4b14;
+  border-top-color: #f0d7b8;
+}
+.capture-alert-bar.is-info {
+  background: #f3f8f4;
+  color: #2f5c47;
+  border-top-color: #dce9df;
+}
+.capture-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.capture-resume-btn,
+.capture-dismiss-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.capture-resume-btn {
+  background: #9c5618;
+  color: #fff;
+  border: 1px solid #8a4b14;
+}
+.capture-dismiss-btn {
+  background: transparent;
+  color: inherit;
+  border: 1px solid currentColor;
+}
 .settings-dialog {
   max-height: 90vh;
   overflow: auto;

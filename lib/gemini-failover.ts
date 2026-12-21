@@ -1,6 +1,6 @@
 import { GeminiChunks, type GeminiChunksOptions } from "./gemini-chunks";
 import { GeminiLive, type LiveFallbackHandoff } from "./gemini-live";
-import { isAuthFailure } from "./mic-capture";
+import { isAuthFailure, type CaptureHealthEvent } from "./mic-capture";
 
 export type FailoverModeState = {
   activeMode: "live" | "chunks";
@@ -19,6 +19,7 @@ export type GeminiFailoverCallbacks = {
   onLevel: (n: number) => void;
   onError: (s: string) => void;
   onModeChange?: (state: FailoverModeState) => void;
+  onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
 
 export type GeminiFailoverOptions = {
@@ -141,6 +142,10 @@ export class GeminiFailoverController {
         if (this.disposed || this.activeLive !== live) return;
         this.callbacks.onError(msg);
       },
+      onCaptureHealth: (event) => {
+        if (this.disposed || this.activeLive !== live) return;
+        this.callbacks.onCaptureHealth?.(event);
+      },
       onFallback: (handoff) => {
         if (this.activeLive !== live) return;
         return this.enterFallback(handoff);
@@ -174,6 +179,10 @@ export class GeminiFailoverController {
           if (this.activeChunks === chunks || this.drainingChunks?.instance === chunks) {
             this.callbacks.onError(msg);
           }
+        },
+        onCaptureHealth: (event) => {
+          if (this.disposed || this.activeChunks !== chunks) return;
+          this.callbacks.onCaptureHealth?.(event);
         },
       },
       this.chunkOptions,
@@ -307,6 +316,27 @@ export class GeminiFailoverController {
     const probe = this.probingLive;
     this.probingLive = null;
     if (probe) void probe.cleanup();
+  }
+
+  getActiveDeviceId(): string {
+    return (
+      this.activeLive?.getActiveDeviceId() ||
+      this.activeChunks?.getActiveDeviceId() ||
+      ""
+    );
+  }
+
+  async resumeCapture(): Promise<boolean> {
+    if (this.activeLive) return this.activeLive.resumeCapture();
+    if (this.activeChunks) return this.activeChunks.resumeCapture();
+    return false;
+  }
+
+  async rebindMic(deviceId = ""): Promise<boolean> {
+    this.lastDeviceId = deviceId;
+    if (this.activeLive) return this.activeLive.rebindMic(deviceId);
+    if (this.activeChunks) return this.activeChunks.rebindMic(deviceId);
+    return false;
   }
 
   stop(): Promise<void> {

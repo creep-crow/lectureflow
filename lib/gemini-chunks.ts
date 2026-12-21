@@ -6,6 +6,7 @@ import {
   isRetryableGeminiError,
   mapMicError,
   type BufferedPcmFrame,
+  type CaptureHealthEvent,
 } from "./mic-capture";
 
 type Callbacks = {
@@ -16,6 +17,7 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
 
 export type GeminiChunksOptions = {
@@ -363,6 +365,10 @@ export class GeminiChunks {
         this.callbacks.onError("麦克风已断开。");
         void this.stop();
       },
+      onHealth: (event: CaptureHealthEvent) => {
+        if (!this.active) return;
+        this.callbacks.onCaptureHealth?.(event);
+      },
       onFrame: (chunk: Uint8Array, level: number, rawLevel: number) => {
         this.handleFrame(chunk, level, rawLevel, Date.now());
       },
@@ -671,6 +677,23 @@ export class GeminiChunks {
         if (!this.active) this.callbacks.onState("stopped");
       }
     });
+  }
+  getActiveDeviceId(): string {
+    return this.mic.getActiveDeviceId();
+  }
+
+  async resumeCapture(): Promise<boolean> {
+    if (!this.active) return false;
+    return this.mic.resume();
+  }
+
+  async rebindMic(deviceId = ""): Promise<boolean> {
+    if (!this.active) return false;
+    try {
+      return await this.mic.rebind(deviceId);
+    } catch (e) {
+      throw mapMicError(e);
+    }
   }
 
   stop(): Promise<void> {

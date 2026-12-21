@@ -5,6 +5,8 @@ import {
   isMicHardwareError,
   mapMicError,
   type BufferedPcmFrame,
+  type CaptureHealthEvent,
+  type MicCaptureOptions,
 } from "./mic-capture";
 
 export type LiveFallbackHandoff = {
@@ -24,6 +26,7 @@ type Callbacks = {
   onLevel: (n: number) => void;
   onError: (s: string) => void;
   onFallback?: (handoff: LiveFallbackHandoff) => void | Promise<void>;
+  onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
 export type GeminiLiveOptions = {
   silenceThreshold?: number;
@@ -37,6 +40,7 @@ export type GeminiLiveOptions = {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   random?: () => number;
+  mic?: MicCaptureOptions;
 };
 
 const PCM_BYTES_PER_SECOND = 16000 * 2;
@@ -91,7 +95,7 @@ export class GeminiLive {
     private callbacks: Callbacks,
     options: GeminiLiveOptions = {},
   ) {
-    this.mic = new MicCapture(callbacks.onLevel);
+    this.mic = new MicCapture(callbacks.onLevel, options.mic);
     this.silenceThreshold = options.silenceThreshold ?? 0.004;
     const hangoverMs = options.hangoverMs ?? 800;
     this.hangoverBytes = Math.max(
@@ -163,6 +167,13 @@ export class GeminiLive {
   private micCallbacks() {
     return {
       onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
+      onHealth: (event: CaptureHealthEvent) => {
+        if (!this.active) return;
+        if (event.state === "stalled") {
+          this.resetSilenceGate();
+        }
+        this.callbacks.onCaptureHealth?.(event);
+      },
       onFrame: (bytes: Uint8Array, level: number, rawLevel: number) => {
         if (!this.active) return;
         this.callbacks.onLevel(level);
@@ -535,6 +546,22 @@ export class GeminiLive {
       this.callbacks.onError(message);
     }
     void this.cleanup(message);
+  }
+  getActiveDeviceId(): string {
+    return this.mic.getActiveDeviceId();
+  }
+  async resumeCapture(): Promise<boolean> {
+    if (!this.active) return false;
+    return this.mic.resume();
+  }
+  async rebindMic(deviceId = ""): Promise<boolean> {
+    if (!this.active) return false;
+    this.resetSilenceGate();
+    try {
+      return await this.mic.rebind(deviceId);
+    } catch (e) {
+      throw mapMicError(e);
+    }
   }
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
