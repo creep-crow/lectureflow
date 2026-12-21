@@ -36,6 +36,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AppShell } from "@/components/app-shell";
+import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
@@ -148,6 +149,13 @@ export default function Home() {
       c.setError((e as Error).message);
     }
   }
+  function beforeNavigate(): boolean | Promise<boolean> {
+    if (!c.hasPendingNotes()) return true;
+    return c.flushNotes().then((ok) => {
+      if (!ok) setActiveTab("notes");
+      return ok;
+    });
+  }
   async function openRecords() {
     if (await c.flushNotes()) {
       router.push("/records");
@@ -210,6 +218,7 @@ export default function Home() {
     <>
       <AppShell
         mainClassName="workspace"
+        onBeforeNavigate={beforeNavigate}
         headerContent={
           <>
             <span className="header-caption">全英课堂 · 听懂每一个知识点</span>
@@ -236,14 +245,14 @@ export default function Home() {
               >
                 <Settings2 size={19} aria-hidden="true" />
               </button>
-              <a
+              <Link
                 className="avatar"
                 title="打开本地课堂"
                 aria-label="打开本地课堂"
                 href="/signin-with-chatgpt?return_to=/"
               >
                 L
-              </a>
+              </Link>
             </div>
           </>
         }

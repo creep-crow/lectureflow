@@ -347,6 +347,9 @@ export class NotesAutosaveController {
       const ok = await this.inFlight;
       if (!ok) return false;
     }
+    if (this.conflict) {
+      return false;
+    }
     if (this.classroomId !== null && this.draft !== this.savedNotes) {
       return await this.saveNow();
     }

@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useMemo, type MouseEvent } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
@@ -57,17 +57,9 @@ export default function RecordDetail() {
     window.addEventListener("beforeunload", unload);
     return () => window.removeEventListener("beforeunload", unload);
   }, [hasPendingWork]);
-  async function navigateWithFlush(
-    e: MouseEvent<HTMLAnchorElement>,
-    href: string,
-  ) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)
-      return;
-    if (!hasPendingWork()) return;
-    e.preventDefault();
-    if (await notes.flush()) {
-      window.location.assign(href);
-    }
+  function beforeNavigate(): boolean | Promise<boolean> {
+    if (!hasPendingWork()) return true;
+    return notes.flush();
   }
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
@@ -75,12 +67,8 @@ export default function RecordDetail() {
     [rawSegments],
   );
   return (
-    <RecordsShell>
-      <Link
-        href="/records"
-        className="record-back"
-        onClick={(e) => void navigateWithFlush(e, "/records")}
-      >
+    <RecordsShell onBeforeNavigate={beforeNavigate}>
+      <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
       {error ? (
@@ -122,11 +110,7 @@ export default function RecordDetail() {
                 <Download size={16} aria-hidden="true" />
                 导出 Markdown
               </button>
-              <Link
-                className="primary-btn"
-                href={`/?classroom=${id}`}
-                onClick={(e) => void navigateWithFlush(e, `/?classroom=${id}`)}
-              >
+              <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />
                 打开课堂
               </Link>

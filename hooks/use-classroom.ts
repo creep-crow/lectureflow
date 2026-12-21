@@ -859,6 +859,7 @@ export function useClassroom() {
     saveNotes,
     flushNotes,
     discardNotes,
+    hasPendingNotes,
     showDemo,
     exportClassroom,
     retryTranslation,

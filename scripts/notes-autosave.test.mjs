@@ -37,6 +37,9 @@ const { NotesAutosaveController, MAX_NOTES_LENGTH } = await loadModule(
   "../lib/notes-autosave.ts",
   [[/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`]],
 );
+const { handleGuardedNavigation } = await loadModule(
+  "../lib/navigation-guard.ts",
+);
 
 function classroom(overrides = {}) {
   return {
@@ -229,6 +232,11 @@ test("409 conflict loads latest server notes, appends local draft, and pauses au
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(patches.length, 1);
 
+  // Repeated navigation flush while conflict is unreviewed must NOT silently overwrite server.
+  assert.equal(await controller.flush(), false);
+  assert.equal(patches.length, 1);
+  assert.equal(controller.getSnapshot().conflict, true);
+
   // Explicit save after review succeeds with the updated revision 2.
   const retryOk = await controller.saveNow();
   assert.equal(retryOk, true);
@@ -320,11 +328,99 @@ test("6-second polling sync never overwrites local text while dirty or in-flight
   controller.dispose();
 });
 
-test("Source wiring verifies dirty is removed from locked, NotesEditor is shared, and review export uses draft", async () => {
-  const [homeSource, hookSource, recordSource] = await Promise.all([
+test("handleGuardedNavigation flushes pending edits before navigating and blocks navigation on failure or 409 conflict", async () => {
+  const makeEvent = (overrides = {}) => {
+    const event = {
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      button: 0,
+      preventDefault() {
+        event.defaultPrevented = true;
+      },
+      ...overrides,
+    };
+    return event;
+  };
+
+  // Synchronous fast-path when nothing is pending leaves native link navigation untouched.
+  const fastEvent = makeEvent();
+  const navigated = [];
+  const fastResult = await handleGuardedNavigation(
+    fastEvent,
+    "/",
+    () => true,
+    (target) => navigated.push(target),
+  );
+  assert.equal(fastResult, true);
+  assert.equal(fastEvent.defaultPrevented, false);
+  assert.deepEqual(navigated, []);
+
+  // Pending edit within 800ms debounce prevents default, awaits flush, then navigates on success.
+  const pendingEvent = makeEvent();
+  const flushResult = await handleGuardedNavigation(
+    pendingEvent,
+    "/",
+    async () => true,
+    (target) => navigated.push(target),
+  );
+  assert.equal(flushResult, true);
+  assert.equal(pendingEvent.defaultPrevented, true);
+  assert.deepEqual(navigated, ["/"]);
+
+  // Save failure or 409 conflict prevents default and blocks navigation so draft is not dropped.
+  const failEvent = makeEvent();
+  const failResult = await handleGuardedNavigation(
+    failEvent,
+    "/records",
+    async () => false,
+    (target) => navigated.push(target),
+  );
+  assert.equal(failResult, false);
+  assert.equal(failEvent.defaultPrevented, true);
+  assert.deepEqual(navigated, ["/"]);
+
+  // Modifier clicks (e.g. Cmd/Ctrl+click) are not intercepted.
+  const modEvent = makeEvent({ metaKey: true });
+  let guardCalled = false;
+  await handleGuardedNavigation(
+    modEvent,
+    "/",
+    () => {
+      guardCalled = true;
+      return false;
+    },
+    (target) => navigated.push(target),
+  );
+  assert.equal(guardCalled, false);
+  assert.equal(modEvent.defaultPrevented, false);
+});
+
+test("Source wiring verifies dirty is removed from locked, NotesEditor is shared, shell navigation is guarded, and package test entry keeps all suites", async () => {
+  const [
+    homeSource,
+    hookSource,
+    recordSource,
+    appShellSource,
+    recordsShellSource,
+    classroomLinkSource,
+    packageJsonSource,
+  ] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../components/app-shell.tsx", import.meta.url), "utf8"),
+    readFile(
+      new URL("../components/records-shell.tsx", import.meta.url),
+      "utf8",
+    ),
+    readFile(
+      new URL("../components/classroom-link.tsx", import.meta.url),
+      "utf8",
+    ),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
   ]);
 
   const lockedMatch = homeSource.match(/locked\s*=\s*([^;]+);/);
@@ -339,4 +435,22 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
   assert.match(recordSource, /notes:\s*notes\.draft/);
   assert.match(hookSource, /useNotesAutosave\(/);
   assert.match(hookSource, /!hasPendingNotes\(\)/);
+
+  // Shared AppShell / RecordsShell navigation guard wiring.
+  assert.match(appShellSource, /NavigationGuardProvider/);
+  assert.match(appShellSource, /onBeforeNavigate/);
+  assert.match(recordsShellSource, /onBeforeNavigate/);
+  assert.match(classroomLinkSource, /handleGuardedNavigation/);
+  assert.match(homeSource, /<AppShell[\s\S]*onBeforeNavigate=\{beforeNavigate\}/);
+  assert.match(
+    recordSource,
+    /<RecordsShell\s+onBeforeNavigate=\{beforeNavigate\}/,
+  );
+
+  // Ensure package.json test script retains store, rendering, a11y, and notes suites.
+  const pkg = JSON.parse(packageJsonSource);
+  assert.match(pkg.scripts.test, /scripts\/classroom-store\.test\.mjs/);
+  assert.match(pkg.scripts.test, /scripts\/telemetry-memo\.test\.mjs/);
+  assert.match(pkg.scripts.test, /scripts\/a11y-components\.test\.mjs/);
+  assert.match(pkg.scripts.test, /scripts\/notes-autosave\.test\.mjs/);
 });
