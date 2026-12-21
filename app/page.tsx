@@ -602,13 +602,15 @@ export default function Home() {
                 />
                 {c.demo
                   ? "演示模式"
-                  : {
-                      idle: "等待开始",
-                      connecting: "连接麦克风与 Gemini…",
-                      live: "正在听讲",
-                      reconnecting: "正在重连 · 暂存音频",
-                      stopping: "正在收尾…",
-                    }[c.status]}
+                  : c.capturePaused && recording
+                    ? "音频采集已暂停 · 等待恢复"
+                    : {
+                        idle: "等待开始",
+                        connecting: "连接麦克风与 Gemini…",
+                        live: "正在听讲",
+                        reconnecting: "正在重连 · 暂存音频",
+                        stopping: "正在收尾…",
+                      }[c.status]}
               </LiveStatusRegion>
               {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
                 <span className="follow-paused-label">已暂停自动跟随</span>
@@ -725,13 +727,50 @@ export default function Home() {
                 )}
               </div>
             )}
+            {c.captureAlert && (
+              <div
+                className={
+                  "capture-alert-bar " +
+                  (c.captureAlert.kind === "stalled" ? "is-stalled" : "is-info")
+                }
+                role={c.captureAlert.kind === "stalled" ? "alert" : "status"}
+              >
+                <span>{c.captureAlert.message}</span>
+                <div className="capture-alert-actions">
+                  {c.captureAlert.kind === "stalled" && (
+                    <button
+                      type="button"
+                      className="capture-resume-btn"
+                      onClick={() => void c.resumeCapture()}
+                    >
+                      恢复采集
+                    </button>
+                  )}
+                  {c.captureAlert.kind === "fallback" && (
+                    <button
+                      type="button"
+                      className="capture-dismiss-btn"
+                      onClick={c.dismissCaptureAlert}
+                    >
+                      知道了
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             <footer className={"record-bar " + (recording ? "recording" : "")}>
               <div className="record-state">
                 <span className="mic-bubble">
                   <Mic size={17} aria-hidden="true" />
                 </span>
                 <div>
-                  <strong>{recording ? "正在使用麦克风" : "系统麦克风"}</strong>
+                  <strong>
+                    {recording
+                      ? c.capturePaused
+                        ? "音频采集已暂停"
+                        : "正在使用麦克风"
+                      : "系统麦克风"}
+                  </strong>
                   {recording ? (
                     <LevelMeter
                       subscribe={c.subscribeLevel}
@@ -749,7 +788,7 @@ export default function Home() {
                   </span>
                 )}
                 <RecordingTimer
-                  running={recording}
+                  running={recording && !c.capturePaused}
                   baseMs={c.elapsedBase}
                   startedAt={c.recordingStartedAt}
                 />
