@@ -688,8 +688,9 @@ h1 > span {
 }
 .recording .mic-bubble {
   color: #298567;
-  border-color: #a4c4ad;
-  animation: pulse 2s infinite;
+  border-color: #298567;
+  box-shadow: 0 0 0 2px #eaf3e5;
+  animation: pulse 2s 2;
 }
 .level-meter {
   width: 45px;
@@ -706,6 +707,11 @@ h1 > span {
 @keyframes pulse {
   50% {
     box-shadow: 0 0 0 5px #eaf3e5;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recording .mic-bubble {
+    animation: none;
   }
 }
 @media (min-width: 1500px) {
