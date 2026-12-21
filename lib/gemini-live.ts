@@ -177,7 +177,12 @@ export class GeminiLive {
   private hasDrainingUnfinalized(): boolean {
     for (const ws of this.draining.keys()) {
       const state = this.socketState.get(ws);
-      if (state && (state.pendingInput.trim() || state.latestInterim.trim())) {
+      if (
+        state &&
+        (state.pendingInput.trim() ||
+          state.latestInterim.trim() ||
+          state.speechAt > 0)
+      ) {
         return true;
       }
     }
@@ -239,11 +244,14 @@ export class GeminiLive {
   private promoteAllUnfinalized() {
     for (const ws of this.draining.keys()) {
       this.promoteUnfinalized(ws, true);
+      const state = this.socketState.get(ws);
+      if (state) state.speechAt = 0;
     }
     this.flushDeferredFinals();
     if (this.socket) {
       this.promoteUnfinalized(this.socket, false);
     }
+    this.flushDeferredFinals();
   }
   private handleServerContent(
     ws: WebSocket,

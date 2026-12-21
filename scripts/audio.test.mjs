@@ -1570,3 +1570,169 @@ test("GeminiLive flushes draining old socket and deferred new socket finals in o
     fake.restore();
   }
 });
+
+test("GeminiLive defers new socket finals when draining old socket detected speech without interim text and finishes within 1.5s", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket receives a non-silent audio frame (recording speechAt) with NO interim text before goAway.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch atomically to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket starts and finishes a full sentence BEFORE old socket sends any text.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals,
+      [],
+      "new socket final must wait while draining old socket has detected speech awaiting text",
+    );
+
+    // Old socket returns its first full sentence within the 1.5s drain window.
+    first.message({
+      serverContent: {
+        inputTranscription: {
+          text: "The first topic ends.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends.", "Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Closing the old draining socket afterwards must not re-emit either sentence.
+    first.close();
+    await tick();
+    assert.equal(finals.length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive flushes deferred new socket finals on 1.5s timeout when draining old socket detected speech but never returns text", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket receives a non-silent audio frame with NO interim text before goAway.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket finishes a full sentence while old socket remains completely silent.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+
+    // Wait past the 1500ms HANDOFF_DRAIN_MS timeout so old socket closes and deferred final flushes.
+    await new Promise((r) => setTimeout(r, 1650));
+
+    assert.equal(
+      first.readyState,
+      3,
+      "draining old socket must close on timeout",
+    );
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeSecond,
+      `expected deferred second socket onset (${finals[0].at}) <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Stopping afterwards must not duplicate the sentence.
+    await live.stop();
+    assert.equal(finals.length, 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
