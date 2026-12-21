@@ -5,6 +5,23 @@ export const MAX_NOTES_LENGTH = 100000;
 export const DEFAULT_NOTES_DEBOUNCE_MS = 800;
 
 export type NotesSaveState = "idle" | "saving" | "saved" | "error";
+export type NotesLocalDraftState = "idle" | "persisted" | "unavailable";
+
+export type NotesJournalEntry = {
+  draft: string;
+  baseRevision: number;
+};
+
+export type NotesJournalAdapter = {
+  loadDraft: (classroomId: string) => Promise<NotesJournalEntry | null>;
+  saveDraft: (
+    classroomId: string,
+    draft: string,
+    baseRevision: number,
+  ) => Promise<boolean>;
+  clearDraft: (classroomId: string) => Promise<boolean>;
+  awaitWrites?: () => Promise<void>;
+};
 
 export type NotesAutosaveSnapshot = {
   classroomId: string | null;
@@ -13,6 +30,7 @@ export type NotesAutosaveSnapshot = {
   revision: number;
   dirty: boolean;
   saveState: NotesSaveState;
+  localDraftState: NotesLocalDraftState;
   error: string;
   conflict: boolean;
 };
@@ -20,6 +38,7 @@ export type NotesAutosaveSnapshot = {
 export type NotesAutosaveOptions = {
   debounceMs?: number;
   maxLength?: number;
+  journal?: NotesJournalAdapter;
   patchNotes: (
     classroomId: string,
     notes: string,
@@ -46,6 +65,7 @@ export class NotesAutosaveController {
   private savedNotes = "";
   private revision = 0;
   private saveState: NotesSaveState = "idle";
+  private localDraftState: NotesLocalDraftState = "idle";
   private error = "";
   private conflict = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -54,6 +74,8 @@ export class NotesAutosaveController {
   private snapshot: NotesAutosaveSnapshot;
   private readonly debounceMs: number;
   private readonly maxLength: number;
+  private loadSeq = 0;
+  private journalWriteSeq = 0;
 
   constructor(private readonly options: NotesAutosaveOptions) {
     this.debounceMs = options.debounceMs ?? DEFAULT_NOTES_DEBOUNCE_MS;
@@ -70,9 +92,36 @@ export class NotesAutosaveController {
       revision: this.revision,
       dirty,
       saveState: this.saveState,
+      localDraftState: this.localDraftState,
       error: this.error,
       conflict: this.conflict,
     };
+  }
+
+  private persistDraftToJournal(
+    classroomId: string,
+    draft: string,
+    baseRevision: number,
+  ) {
+    const journal = this.options.journal;
+    if (!journal) return;
+    const seq = ++this.journalWriteSeq;
+    this.localDraftState = "idle";
+    void journal.saveDraft(classroomId, draft, baseRevision).then((ok) => {
+      if (this.classroomId !== classroomId || this.journalWriteSeq !== seq) {
+        return;
+      }
+      if (this.draft === this.savedNotes) return;
+      this.localDraftState = ok ? "persisted" : "unavailable";
+      this.emit();
+    });
+  }
+
+  private clearDraftFromJournal(classroomId: string | null) {
+    this.journalWriteSeq++;
+    this.localDraftState = "idle";
+    if (!classroomId || !this.options.journal) return;
+    void this.options.journal.clearDraft(classroomId);
   }
 
   private emit() {
@@ -113,14 +162,59 @@ export class NotesAutosaveController {
 
   loadClassroom(classroom: Classroom | null) {
     this.clearTimer();
+    this.loadSeq++;
+    const currentLoadSeq = this.loadSeq;
+    this.journalWriteSeq++;
     this.classroomId = classroom?.id ?? null;
     this.savedNotes = classroom?.notes ?? "";
     this.revision = classroom?.revision ?? 0;
     this.draft = classroom?.notes ?? "";
     this.saveState = "idle";
+    this.localDraftState = "idle";
     this.error = "";
     this.conflict = false;
     this.emit();
+
+    if (classroom && this.options.journal) {
+      void this.restoreFromJournal(classroom, currentLoadSeq);
+    }
+  }
+
+  private async restoreFromJournal(
+    classroom: Classroom,
+    expectedLoadSeq: number,
+  ): Promise<void> {
+    const journal = this.options.journal;
+    if (!journal) return;
+    const entry = await journal.loadDraft(classroom.id);
+    if (
+      this.loadSeq !== expectedLoadSeq ||
+      this.classroomId !== classroom.id
+    ) {
+      return;
+    }
+    if (!entry) return;
+    // If user already started editing before restore finished, keep their newer input.
+    if (this.draft !== this.savedNotes) return;
+    if (entry.draft === classroom.notes) {
+      void journal.clearDraft(classroom.id);
+      return;
+    }
+
+    this.draft = entry.draft;
+    this.revision = entry.baseRevision;
+    this.localDraftState = "persisted";
+    this.conflict = false;
+    if (this.draft.length > this.maxLength) {
+      this.saveState = "error";
+      this.error = lengthErrorMessage(this.draft.length, this.maxLength);
+      this.emit();
+      return;
+    }
+    this.saveState = "idle";
+    this.error = "";
+    this.emit();
+    void this.saveNow();
   }
 
   async flushAndLoadClassroom(classroom: Classroom | null): Promise<boolean> {
@@ -162,12 +256,15 @@ export class NotesAutosaveController {
       this.clearTimer();
       this.error = "";
       this.conflict = false;
+      this.clearDraftFromJournal(this.classroomId);
       if (!this.inFlight) {
         this.saveState = "idle";
       }
       this.emit();
       return;
     }
+
+    this.persistDraftToJournal(this.classroomId, this.draft, this.revision);
 
     if (this.draft.length > this.maxLength) {
       this.clearTimer();
@@ -254,6 +351,12 @@ export class NotesAutosaveController {
           this.emit();
 
           try {
+            if (this.options.journal?.awaitWrites) {
+              await this.options.journal.awaitWrites();
+            }
+            if (this.classroomId !== activeId) {
+              return true;
+            }
             const saved = await this.options.patchNotes(
               activeId,
               payloadNotes,
@@ -270,11 +373,13 @@ export class NotesAutosaveController {
             if (this.draft === this.savedNotes) {
               this.saveState = "saved";
               this.error = "";
+              this.clearDraftFromJournal(activeId);
               this.emit();
               return true;
             }
-            // Draft changed while PATCH was in-flight: loop once more with the
-            // returned revision and latest draft (serialized, no false 409).
+            // Draft changed while PATCH was in-flight: update journal baseRevision
+            // and loop once more with the returned revision and latest draft.
+            this.persistDraftToJournal(activeId, this.draft, this.revision);
           } catch (e) {
             if (this.classroomId !== activeId) {
               return true;
@@ -329,6 +434,7 @@ export class NotesAutosaveController {
         this.saveState = "error";
         this.error =
           "笔记已在其他窗口更新。已载入最新版本，并将本窗口草稿附在末尾，请整理后再次保存。";
+        this.persistDraftToJournal(activeId, this.draft, this.revision);
         this.emit();
         return false;
       }
@@ -337,6 +443,7 @@ export class NotesAutosaveController {
       this.conflict = false;
       this.saveState = "idle";
       this.error = "笔记已在其他窗口更新，已载入最新版本。";
+      this.clearDraftFromJournal(activeId);
       this.emit();
       return true;
     } catch (inner) {
@@ -367,11 +474,27 @@ export class NotesAutosaveController {
     return true;
   }
 
+  retryPending(): Promise<boolean> {
+    if (
+      this.classroomId === null ||
+      this.draft === this.savedNotes ||
+      this.conflict ||
+      this.saveState !== "error" ||
+      this.draft.length > this.maxLength ||
+      this.inFlight !== null ||
+      this.timer !== null
+    ) {
+      return Promise.resolve(true);
+    }
+    return this.saveNow();
+  }
+
   discard() {
     this.clearTimer();
     this.draft = this.savedNotes;
     this.error = "";
     this.conflict = false;
+    this.clearDraftFromJournal(this.classroomId);
     if (!this.inFlight) {
       this.saveState = "idle";
     }

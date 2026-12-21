@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { inferLegacyMigrations } from './local-db.mjs';
-import { allowedLocalRequest, safeReturn } from './local-server.mjs';
+import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn } from './local-server.mjs';
 import { root, validatePort } from './local-core.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -42,6 +42,22 @@ test('local login return path cannot redirect to an external site or auth loop',
 test('port validation preserves explicit ports and rejects privileged or invalid values', () => {
   assert.equal(validatePort('5180'), 5180);
   for (const value of ['0', '80', '65536', '5173garbage', 'http://localhost']) assert.throws(() => validatePort(value));
+});
+test('loadOrCreateLocalSecret persists across restarts with 0600 POSIX permissions', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-secret-'));
+  try {
+    const secretFile = path.join(dir, '.sites-runtime', 'local-session-secret');
+    const first = await loadOrCreateLocalSecret(secretFile);
+    assert.match(first, /^[0-9a-f]{64}$/);
+    const second = await loadOrCreateLocalSecret(secretFile);
+    assert.equal(second, first);
+    if (process.platform !== 'win32') {
+      const info = await stat(secretFile);
+      assert.equal(info.mode & 0o777, 0o600);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function bridge(messages, fetchImpl) {

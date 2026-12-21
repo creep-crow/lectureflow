@@ -1,5 +1,12 @@
 "use client";
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import {
   api,
   ApiError,
@@ -7,6 +14,18 @@ import {
   readFullClassroom,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import {
+  localJournal,
+  type JournalStorageState,
+} from "@/lib/local-journal";
+import {
+  buildSegmentBatch,
+  mergePendingSegments,
+  sendBatchWithIsolation,
+  splitFinalizedUtterance,
+  type QuarantinedSegment,
+} from "@/lib/segment-sync";
+import { reauthenticateInline } from "@/lib/reauth";
 import {
   analysesChanged,
   buildClassroomPollPath,
@@ -97,6 +116,10 @@ export function useClassroom() {
     [demo, setDemoState] = useState(false),
     [unsaved, setUnsaved] = useState(0),
     [syncPaused, setSyncPaused] = useState(false),
+    [quarantinedSegments, setQuarantinedSegments] = useState<
+      QuarantinedSegment[]
+    >([]),
+    [reauthenticating, setReauthenticating] = useState(false),
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
     [refining, setRefining] = useState(false),
@@ -218,6 +241,7 @@ export function useClassroom() {
     draft: notes,
     dirty,
     saveState: notesSaveState,
+    localDraftState: notesLocalDraftState,
     error: notesError,
     conflict: notesConflict,
     setDraft: setNotes,
@@ -227,7 +251,13 @@ export function useClassroom() {
     loadClassroom: loadNotesForClassroom,
     syncFromServer: syncNotesFromServer,
     hasPendingWork: hasPendingNotes,
+    retryPending: retryPendingNotes,
   } = notesAutosave;
+  const journalStorageState = useSyncExternalStore(
+    localJournal.subscribe,
+    localJournal.getStorageState,
+    () => "unknown" as JournalStorageState,
+  );
   function setDemo(value: boolean) {
     demoRef.current = value;
     setDemoState(value);
@@ -241,26 +271,21 @@ export function useClassroom() {
     segmentsRef.current = fn(segmentsRef.current);
     setSegments(segmentsRef.current);
   }, []);
-  const applyClassroomData = useCallback(
-    (data: ClassroomData) => {
-      currentRef.current = data.classroom;
-      setCurrent(data.classroom);
-      updateSegments(() =>
-        data.segments.map((s) => ({ ...s, translationError: !s.chinese })),
-      );
-      loadNotesForClassroom(data.classroom);
-      applyAnalyses(data.analyses);
-      setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
-    },
-    [applyAnalyses, loadNotesForClassroom, setElapsedBoundary, updateSegments],
-  );
   const enqueue = useCallback((classroomId: string, segment: Segment) => {
     const { id, english, chinese, offset_ms, translation_group } = segment;
+    const cleanSegment: Segment = {
+      id,
+      english,
+      chinese,
+      offset_ms,
+      ...(translation_group !== undefined ? { translation_group } : {}),
+    };
     queue.current.set(id, {
       classroomId,
-      segment: { id, english, chinese, offset_ms, translation_group },
+      segment: cleanSegment,
     });
     setUnsaved(queue.current.size);
+    void localJournal.putSegment(classroomId, cleanSegment);
   }, []);
   const flush = useCallback(async () => {
     if (flushing.current) return flushing.current;
@@ -268,48 +293,82 @@ export function useClassroom() {
     if (!queue.current.size) return true;
     const task = (async () => {
       try {
-        const first = [...queue.current.values()][0];
-        const batch = [...queue.current.values()]
-          .filter((x) => x.classroomId === first.classroomId)
-          .slice(0, 50);
-        const included = new Set(batch.map((item) => item.segment.id));
-        const deferred = new Set(
-          batch
-            .filter((item) =>
-              item.segment.translation_group?.some(
-                (source) => queue.current.has(source) && !included.has(source),
-              ),
-            )
-            .map((item) => item.segment.id),
+        await localJournal.awaitPendingWrites();
+        const batch = buildSegmentBatch(queue.current);
+        if (!batch) return true;
+
+        const result = await sendBatchWithIsolation(
+          batch.items,
+          queue.current,
+          async (classroomId, wireSegments) => {
+            await api("/api/classrooms/" + classroomId + "/segments", {
+              method: "POST",
+              body: JSON.stringify({ segments: wireSegments }),
+            });
+          },
         );
-        await api("/api/classrooms/" + first.classroomId + "/segments", {
-          method: "POST",
-          body: JSON.stringify({
-            segments: batch.map((x) =>
-              deferred.has(x.segment.id)
-                ? { ...x.segment, chinese: "", translation_group: undefined }
-                : x.segment,
-            ),
-          }),
-        });
-        for (const item of batch) {
+
+        const confirmedIds: string[] = [];
+        for (const item of result.saved) {
           if (
-            !deferred.has(item.segment.id) &&
+            !result.deferredSavedIds.has(item.segment.id) &&
             queue.current.get(item.segment.id) === item
-          )
+          ) {
             queue.current.delete(item.segment.id);
+            confirmedIds.push(item.segment.id);
+          }
         }
+        if (confirmedIds.length) {
+          void localJournal.deleteSegments(confirmedIds);
+        }
+
+        if (result.quarantined.length) {
+          for (const q of result.quarantined) {
+            queue.current.delete(q.id);
+            void localJournal.putSegment(q.classroomId, q.segment, {
+              quarantined: true,
+              quarantineReason: q.reason,
+            });
+          }
+          const activeId = currentRef.current?.id;
+          const activeQuarantined = result.quarantined.filter(
+            (q) => q.classroomId === activeId,
+          );
+          if (activeQuarantined.length) {
+            setQuarantinedSegments((prev) => {
+              const map = new Map(prev.map((item) => [item.id, item]));
+              for (const item of activeQuarantined) {
+                map.set(item.id, item);
+              }
+              return [...map.values()];
+            });
+          }
+          setError(
+            `有 ${result.quarantined.length} 段转写因格式校验失败已转入本地隔离列表，其余内容继续自动同步。`,
+          );
+        }
+
         setUnsaved(queue.current.size);
+
+        if (result.fatalError) {
+          if (
+            result.fatalError instanceof ApiError &&
+            result.fatalError.status === 404
+          ) {
+            blockedSync.current = true;
+            setSyncPaused(true);
+            setError(
+              result.fatalError.message +
+                " 自动保存已暂停，内容仍保留在页面。请导出课堂备份，处理问题后点击重试同步。",
+            );
+          } else {
+            report(result.fatalError);
+          }
+          return false;
+        }
         return true;
       } catch (e) {
-        if (e instanceof ApiError && [400, 404, 413, 422].includes(e.status)) {
-          blockedSync.current = true;
-          setSyncPaused(true);
-          setError(
-            e.message +
-              " 自动保存已暂停，内容仍保留在页面。请导出课堂备份，处理问题后点击重试同步。",
-          );
-        } else report(e);
+        report(e);
         return false;
       } finally {
         flushing.current = null;
@@ -318,6 +377,69 @@ export function useClassroom() {
     flushing.current = task;
     return task;
   }, [report]);
+  const applyClassroomData = useCallback(
+    (data: ClassroomData) => {
+      currentRef.current = data.classroom;
+      setCurrent(data.classroom);
+      setQuarantinedSegments([]);
+      const serverSegments = data.segments.map((s) => ({
+        ...s,
+        translationError: !s.chinese,
+      }));
+      updateSegments(() => serverSegments);
+      loadNotesForClassroom(data.classroom);
+      applyAnalyses(data.analyses);
+      setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
+
+      const classroomId = data.classroom.id;
+      void localJournal.loadSegments(classroomId).then((entries) => {
+        if (currentRef.current?.id !== classroomId || demoRef.current) return;
+        if (!entries.length) return;
+
+        const pending = entries
+          .filter((entry) => !entry.quarantined)
+          .map((entry) => entry.segment);
+        const quarantined: QuarantinedSegment[] = entries
+          .filter((entry) => entry.quarantined)
+          .map((entry) => ({
+            id: entry.id,
+            classroomId: entry.classroomId,
+            segment: entry.segment,
+            reason: entry.quarantineReason ?? "服务器拒绝该分段。",
+            status: 400,
+          }));
+
+        if (quarantined.length) {
+          setQuarantinedSegments(quarantined);
+        }
+
+        const { merged, stillUnsynced, alreadySyncedIds } =
+          mergePendingSegments(segmentsRef.current, pending);
+        if (alreadySyncedIds.length) {
+          void localJournal.deleteSegments(alreadySyncedIds);
+        }
+        if (stillUnsynced.length) {
+          updateSegments(() => merged);
+          for (const seg of stillUnsynced) {
+            queue.current.set(seg.id, { classroomId, segment: seg });
+          }
+          setUnsaved(queue.current.size);
+          const lastOffset = merged.at(-1)?.offset_ms || 0;
+          if (lastOffset > elapsedRef.current) {
+            setElapsedBoundary(lastOffset);
+          }
+          void flush();
+        }
+      });
+    },
+    [
+      applyAnalyses,
+      flush,
+      loadNotesForClassroom,
+      setElapsedBoundary,
+      updateSegments,
+    ],
+  );
   const semanticFor = useCallback(
     (id: string) => {
       if (semantic.current && semanticId.current === id)
@@ -504,7 +626,14 @@ export function useClassroom() {
       .finally(() => {
         if (!abort.signal.aborted) setBusy(false);
       });
-    const timer = setInterval(() => void flush(), 4000);
+    const timer = setInterval(() => {
+      void flush();
+      void retryPendingNotes();
+    }, 4000);
+    const handleOnline = () => {
+      void flush();
+      void retryPendingNotes();
+    };
     const unload = (e: BeforeUnloadEvent) => {
       if (
         queue.current.size ||
@@ -516,17 +645,19 @@ export function useClassroom() {
         e.returnValue = "";
       }
     };
+    window.addEventListener("online", handleOnline);
     window.addEventListener("beforeunload", unload);
     return () => {
       abort.abort();
       loadAbort.current?.abort();
       connectAbortRef.current?.abort();
       clearInterval(timer);
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
       semantic.current?.dispose();
     };
-  }, [applyClassroomData, flush, hasPendingNotes, report]);
+  }, [applyClassroomData, flush, hasPendingNotes, report, retryPendingNotes]);
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
@@ -679,19 +810,18 @@ export function useClassroom() {
       > = {
         onFinal: (text, at) => {
           if (!text.trim()) return;
-          const segment: Segment = {
-            id: crypto.randomUUID(),
-            offset_ms: Math.round(
-              offset.current +
-                Math.max(0, (at ?? Date.now()) - started.current),
-            ),
-            english: text.trim(),
-            chinese: "",
-          };
-          updateSegments((rows) => [...rows, segment]);
-          enqueue(id, segment);
+          const baseOffset = Math.round(
+            offset.current +
+              Math.max(0, (at ?? Date.now()) - started.current),
+          );
+          const parts = splitFinalizedUtterance(text, baseOffset);
+          if (!parts.length) return;
+          updateSegments((rows) => [...rows, ...parts]);
+          for (const segment of parts) {
+            enqueue(id, segment);
+            translator.append({ id: segment.id, text: segment.english });
+          }
           void flush();
-          translator.append({ id: segment.id, text: segment.english });
         },
         onInterim: setInterim,
         onLevel: publishLevel,
@@ -901,14 +1031,72 @@ export function useClassroom() {
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
   function exportClassroom() {
+    const existingIds = new Set(segments.map((s) => s.id));
+    const extraQuarantined = quarantinedSegments
+      .map((q) => q.segment)
+      .filter((s) => !existingIds.has(s.id));
+    const allSegments = [...segments, ...extraQuarantined].sort(
+      (a, b) => a.offset_ms - b.offset_ms,
+    );
     downloadClassroom({
       classroom: {
         title: demo ? "示例课堂" : current?.title || "课堂",
         notes,
       },
-      segments,
+      segments: allSegments,
       analyses,
     });
+  }
+  async function retryQuarantinedSegment(segmentId: string) {
+    const target = quarantinedSegments.find((item) => item.id === segmentId);
+    if (!target) return;
+    setQuarantinedSegments((prev) =>
+      prev.filter((item) => item.id !== segmentId),
+    );
+    enqueue(target.classroomId, target.segment);
+    await flush();
+  }
+  async function dismissQuarantinedSegment(segmentId: string) {
+    setQuarantinedSegments((prev) =>
+      prev.filter((item) => item.id !== segmentId),
+    );
+    await localJournal.deleteSegments([segmentId]);
+  }
+  async function reauthenticate() {
+    if (reauthenticating) return false;
+    setReauthenticating(true);
+    try {
+      const returnTo =
+        typeof location !== "undefined"
+          ? location.pathname + location.search
+          : "/";
+      const result = await reauthenticateInline(returnTo);
+      if (!result.ok) {
+        setError(result.message);
+        return false;
+      }
+      setError("");
+      if (!classrooms.length) {
+        try {
+          const list = await api<{ classrooms: Classroom[] }>("/api/classrooms");
+          setClassrooms(list.classrooms);
+          if (!currentRef.current) {
+            const id = new URL(location.href).searchParams.get("classroom");
+            if (id) {
+              const data = await readFullClassroom(id);
+              applyClassroomData(data);
+            }
+          }
+        } catch (e) {
+          report(e);
+        }
+      }
+      void flush();
+      void retryPendingNotes();
+      return true;
+    } finally {
+      setReauthenticating(false);
+    }
   }
   return {
     settings,
@@ -924,8 +1112,15 @@ export function useClassroom() {
     setNotes,
     dirty,
     notesSaveState,
+    notesLocalDraftState,
     notesError,
     notesConflict,
+    journalStorageState,
+    quarantinedSegments,
+    retryQuarantinedSegment,
+    dismissQuarantinedSegment,
+    reauthenticate,
+    reauthenticating,
     error,
     setError,
     busy,

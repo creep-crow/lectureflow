@@ -1,0 +1,524 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { renderToStaticMarkup } from "react-dom/server";
+import React from "react";
+import ts from "typescript";
+
+const reactUrl = import.meta.resolve("react");
+const lucideUrl = import.meta.resolve("lucide-react");
+
+function toDataUrl(code) {
+  return "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+}
+
+async function compileTs(relativePath, replacements = [], isTsx = false) {
+  let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  source = source.replace(/^"use client";\s*/m, "");
+  for (const [pattern, replacement] of replacements) {
+    source =
+      typeof pattern === "string"
+        ? source.replaceAll(pattern, replacement)
+        : source.replace(pattern, replacement);
+  }
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
+  }).outputText;
+  return isTsx
+    ? `import React from ${JSON.stringify(reactUrl)};\n${compiled}`
+    : compiled;
+}
+
+const clientStubUrl = toDataUrl(`
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+`);
+const { ApiError } = await import(clientStubUrl);
+
+const localJournalUrl = toDataUrl(await compileTs("../lib/local-journal.ts"));
+const { LocalJournal } = await import(localJournalUrl);
+
+const segmentSyncUrl = toDataUrl(
+  await compileTs("../lib/segment-sync.ts", [
+    [/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`],
+  ]),
+);
+const {
+  MAX_SEGMENT_ENGLISH_LENGTH,
+  MAX_SEGMENT_BATCH_BYTES,
+  splitFinalizedUtterance,
+  buildSegmentBatch,
+  sendBatchWithIsolation,
+  mergePendingSegments,
+} = await import(segmentSyncUrl);
+
+const notesAutosaveUrl = toDataUrl(
+  await compileTs("../lib/notes-autosave.ts", [
+    [/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`],
+  ]),
+);
+const { NotesAutosaveController } = await import(notesAutosaveUrl);
+
+const liveStatusRegionUrl = toDataUrl(
+  await compileTs(
+    "../components/live-status-region.tsx",
+    [['"react"', JSON.stringify(reactUrl)]],
+    true,
+  ),
+);
+const notesEditorUrl = toDataUrl(
+  await compileTs(
+    "../components/notes-editor.tsx",
+    [
+      ['"react"', JSON.stringify(reactUrl)],
+      ['"lucide-react"', JSON.stringify(lucideUrl)],
+      ['"@/components/live-status-region"', JSON.stringify(liveStatusRegionUrl)],
+      ['"@/lib/notes-autosave"', JSON.stringify(notesAutosaveUrl)],
+    ],
+    true,
+  ),
+);
+const { NotesEditor } = await import(notesEditorUrl);
+
+const reauthUrl = toDataUrl(await compileTs("../lib/reauth.ts"));
+const { isAuthErrorMessage, reauthenticateInline } = await import(reauthUrl);
+
+function createMemoryBackend() {
+  const notes = new Map();
+  const segments = new Map();
+  return {
+    notes,
+    segments,
+    async getNote(classroomId) {
+      return notes.get(classroomId) ?? null;
+    },
+    async putNote(entry) {
+      notes.set(entry.classroomId, { ...entry });
+    },
+    async deleteNote(classroomId) {
+      notes.delete(classroomId);
+    },
+    async listSegments(classroomId) {
+      return [...segments.values()]
+        .filter((item) => item.classroomId === classroomId)
+        .sort(
+          (a, b) =>
+            a.segment.offset_ms - b.segment.offset_ms ||
+            a.enqueuedAt - b.enqueuedAt,
+        );
+    },
+    async putSegment(entry) {
+      segments.set(entry.id, { ...entry, segment: { ...entry.segment } });
+    },
+    async deleteSegments(ids) {
+      for (const id of ids) segments.delete(id);
+    },
+  };
+}
+
+function classroom(overrides = {}) {
+  return {
+    id: "cls-1",
+    title: "Algorithms",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Server note",
+    revision: 2,
+    ...overrides,
+  };
+}
+
+test("LocalJournal persists, restores, clears entries, and degrades gracefully when storage fails", async () => {
+  const backend = createMemoryBackend();
+  const journal = new LocalJournal(backend);
+
+  assert.equal(await journal.saveNoteDraft("cls-1", "本地草稿", 2), true);
+  assert.equal(journal.getStorageState(), "available");
+  assert.deepEqual(
+    {
+      draft: (await journal.loadNoteDraft("cls-1"))?.draft,
+      baseRevision: (await journal.loadNoteDraft("cls-1"))?.baseRevision,
+    },
+    { draft: "本地草稿", baseRevision: 2 },
+  );
+
+  await journal.putSegment("cls-1", {
+    id: "seg-1",
+    offset_ms: 1000,
+    english: "Hello world",
+    chinese: "",
+  });
+  assert.equal((await journal.loadSegments("cls-1")).length, 1);
+
+  await journal.deleteSegments(["seg-1"]);
+  assert.equal((await journal.loadSegments("cls-1")).length, 0);
+
+  await journal.clearNoteDraft("cls-1");
+  assert.equal(await journal.loadNoteDraft("cls-1"), null);
+
+  // Simulate private browsing / QuotaExceededError backend
+  const failingJournal = new LocalJournal({
+    async getNote() {
+      throw new Error("QuotaExceededError");
+    },
+    async putNote() {
+      throw new Error("QuotaExceededError");
+    },
+    async deleteNote() {
+      throw new Error("QuotaExceededError");
+    },
+    async listSegments() {
+      throw new Error("SecurityError");
+    },
+    async putSegment() {
+      throw new Error("QuotaExceededError");
+    },
+    async deleteSegments() {
+      throw new Error("QuotaExceededError");
+    },
+  });
+  const states = [];
+  failingJournal.subscribe(() => states.push(failingJournal.getStorageState()));
+  assert.equal(await failingJournal.saveNoteDraft("cls-1", "draft", 1), false);
+  assert.equal(failingJournal.getStorageState(), "unavailable");
+  assert.deepEqual(states, ["unavailable"]);
+  assert.equal(await failingJournal.loadNoteDraft("cls-1"), null);
+  assert.deepEqual(await failingJournal.loadSegments("cls-1"), []);
+});
+
+test("splitFinalizedUtterance splits a 15,000-char utterance into valid segments <= 12,000 chars with chronological offset_ms", () => {
+  const sentence = "Machine learning models generalize from training examples. ";
+  const longText = sentence.repeat(Math.ceil(15000 / sentence.length));
+  assert.ok(longText.length >= 15000);
+
+  let seq = 0;
+  const parts = splitFinalizedUtterance(longText, 12000, () => `seg-${++seq}`);
+  assert.ok(parts.length >= 2);
+  for (let i = 0; i < parts.length; i++) {
+    assert.ok(parts[i].english.length > 0);
+    assert.ok(parts[i].english.length <= MAX_SEGMENT_ENGLISH_LENGTH);
+    if (i > 0) {
+      assert.ok(parts[i].offset_ms >= parts[i - 1].offset_ms);
+    }
+  }
+  assert.equal(parts.map((p) => p.english).join(" ").length > 14000, true);
+});
+
+test("buildSegmentBatch splits 60 large segments totaling > 1,000,000 UTF-8 bytes into byte-bounded batches under server cap", () => {
+  const queue = new Map();
+  // 60 segments * ~22,000 bytes each ≈ 1.32 MB (> 1,000,000 bytes)
+  const bigChinese = "中".repeat(7000); // 21,000 UTF-8 bytes
+  let totalBytes = 0;
+  for (let i = 0; i < 60; i++) {
+    const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    const segment = {
+      id,
+      offset_ms: i * 1000,
+      english: "A".repeat(1200),
+      chinese: bigChinese,
+    };
+    totalBytes += Buffer.byteLength(JSON.stringify(segment), "utf8");
+    queue.set(id, { classroomId: "cls-1", segment });
+  }
+  assert.ok(totalBytes > 1_000_000);
+
+  const batches = [];
+  while (queue.size > 0) {
+    const batch = buildSegmentBatch(queue);
+    assert.ok(batch && batch.items.length > 0);
+    assert.ok(batch.byteLength <= MAX_SEGMENT_BATCH_BYTES);
+    assert.ok(batch.byteLength < 1_000_000);
+    batches.push(batch);
+    for (const item of batch.items) {
+      queue.delete(item.segment.id);
+    }
+  }
+  assert.ok(batches.length >= 2);
+  assert.equal(
+    batches.reduce((sum, b) => sum + b.items.length, 0),
+    60,
+  );
+});
+
+test("buildSegmentBatch keeps translation_group source references valid and avoids livelock", () => {
+  const queue = new Map([
+    [
+      "anchor",
+      {
+        classroomId: "cls-1",
+        segment: {
+          id: "anchor",
+          offset_ms: 1000,
+          english: "Part 1",
+          chinese: "合译",
+          translation_group: ["anchor", "tail"],
+        },
+      },
+    ],
+    [
+      "tail",
+      {
+        classroomId: "cls-1",
+        segment: {
+          id: "tail",
+          offset_ms: 2000,
+          english: "Part 2",
+          chinese: "",
+        },
+      },
+    ],
+  ]);
+
+  // Even with maxItems = 1, tail is pulled before anchor so tail flushes first,
+  // then anchor flushes with its full translation_group on the next batch.
+  const firstBatch = buildSegmentBatch(queue, 1, MAX_SEGMENT_BATCH_BYTES);
+  assert.equal(firstBatch.items[0].segment.id, "tail");
+  assert.equal(firstBatch.deferredIds.size, 0);
+  queue.delete("tail");
+
+  const secondBatch = buildSegmentBatch(queue, 1, MAX_SEGMENT_BATCH_BYTES);
+  assert.equal(secondBatch.items[0].segment.id, "anchor");
+  assert.equal(secondBatch.deferredIds.size, 0);
+  assert.deepEqual(secondBatch.wireSegments[0].translation_group, [
+    "anchor",
+    "tail",
+  ]);
+});
+
+test("sendBatchWithIsolation quarantines HTTP 400/422 failing segment while valid segments still sync", async () => {
+  const items = [
+    {
+      classroomId: "cls-1",
+      segment: { id: "ok-1", offset_ms: 1000, english: "Valid one", chinese: "" },
+    },
+    {
+      classroomId: "cls-1",
+      segment: { id: "bad-422", offset_ms: 2000, english: "Bad segment", chinese: "" },
+    },
+    {
+      classroomId: "cls-1",
+      segment: { id: "ok-2", offset_ms: 3000, english: "Valid two", chinese: "" },
+    },
+  ];
+  const queue = new Map(items.map((item) => [item.segment.id, item]));
+  const persisted = [];
+
+  const result = await sendBatchWithIsolation(
+    items,
+    queue,
+    async (_classroomId, wireSegments) => {
+      if (wireSegments.some((s) => s.id === "bad-422")) {
+        throw new ApiError(422, "分段格式无效。");
+      }
+      persisted.push(...wireSegments.map((s) => s.id));
+    },
+  );
+
+  assert.equal(result.fatalError, null);
+  assert.deepEqual(
+    result.saved.map((i) => i.segment.id),
+    ["ok-1", "ok-2"],
+  );
+  assert.deepEqual(persisted, ["ok-1", "ok-2"]);
+  assert.equal(result.quarantined.length, 1);
+  assert.equal(result.quarantined[0].id, "bad-422");
+  assert.equal(result.quarantined[0].status, 422);
+});
+
+test("sendBatchWithIsolation does not quarantine HTTP 401 or network errors", async () => {
+  const items = [
+    {
+      classroomId: "cls-1",
+      segment: { id: "seg-1", offset_ms: 1000, english: "Hello", chinese: "" },
+    },
+  ];
+  const queue = new Map(items.map((item) => [item.segment.id, item]));
+
+  const result = await sendBatchWithIsolation(items, queue, async () => {
+    throw new ApiError(401, "请先打开本地课堂。");
+  });
+
+  assert.equal(result.quarantined.length, 0);
+  assert.equal(result.saved.length, 0);
+  assert.ok(result.fatalError instanceof ApiError);
+  assert.equal(result.fatalError.status, 401);
+});
+
+test("mergePendingSegments restores unsynced segments in chronological order and marks synced ones for cleanup", () => {
+  const server = [
+    { id: "s1", offset_ms: 1000, english: "First", chinese: "一" },
+    { id: "s2", offset_ms: 3000, english: "Third", chinese: "三" },
+  ];
+  const pending = [
+    { id: "s1", offset_ms: 1000, english: "First", chinese: "一" },
+    { id: "s-mid", offset_ms: 2000, english: "Second", chinese: "" },
+  ];
+  const { merged, stillUnsynced, alreadySyncedIds } = mergePendingSegments(
+    server,
+    pending,
+  );
+  assert.deepEqual(alreadySyncedIds, ["s1"]);
+  assert.deepEqual(
+    stillUnsynced.map((s) => s.id),
+    ["s-mid"],
+  );
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ["s1", "s-mid", "s2"],
+  );
+});
+
+test("NotesAutosaveController persists to journal before PATCH, preserves baseRevision for 409 conflicts, and clears only after server confirms", async () => {
+  const backend = createMemoryBackend();
+  const journal = new LocalJournal(backend);
+  const events = [];
+
+  const controller = new NotesAutosaveController({
+    debounceMs: 20,
+    journal: {
+      loadDraft: (id) => journal.loadNoteDraft(id),
+      saveDraft: async (id, draft, rev) => {
+        events.push(`journal:save:${rev}`);
+        return journal.saveNoteDraft(id, draft, rev);
+      },
+      clearDraft: async (id) => {
+        events.push("journal:clear");
+        return journal.clearNoteDraft(id);
+      },
+      awaitWrites: () => journal.awaitPendingWrites(),
+    },
+    patchNotes: async (id, notes, revision) => {
+      events.push(`patch:${revision}`);
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({ notes: "Other tab edit", revision: 5 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "v0", revision: 2 }));
+  controller.setDraft("v1 local");
+  await journal.awaitPendingWrites();
+  assert.equal(controller.getSnapshot().localDraftState, "persisted");
+  assert.equal((await journal.loadNoteDraft("cls-1"))?.draft, "v1 local");
+
+  assert.equal(await controller.saveNow(), true);
+  assert.equal(events[0], "journal:save:2");
+  assert.equal(events[1], "patch:2");
+  assert.equal(events[2], "journal:clear");
+  await journal.awaitPendingWrites();
+  assert.equal(await journal.loadNoteDraft("cls-1"), null);
+  controller.dispose();
+
+  // Crash recovery with stale baseRevision (2) while server moved to revision 5 -> must trigger 409 conflict
+  await journal.saveNoteDraft("cls-1", "offline stale draft", 2);
+  let receivedRevision = null;
+  const recoveryController = new NotesAutosaveController({
+    debounceMs: 20,
+    journal: {
+      loadDraft: (id) => journal.loadNoteDraft(id),
+      saveDraft: (id, draft, rev) => journal.saveNoteDraft(id, draft, rev),
+      clearDraft: (id) => journal.clearNoteDraft(id),
+      awaitWrites: () => journal.awaitPendingWrites(),
+    },
+    patchNotes: async (_id, _notes, revision) => {
+      receivedRevision = revision;
+      throw new ApiError(409, "笔记已在其他窗口更新");
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({ notes: "Other tab edit", revision: 5 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  recoveryController.loadClassroom(
+    classroom({ id: "cls-1", notes: "Other tab edit", revision: 5 }),
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(receivedRevision, 2);
+  assert.equal(recoveryController.getSnapshot().conflict, true);
+  assert.match(recoveryController.getSnapshot().draft, /Other tab edit/);
+  assert.match(recoveryController.getSnapshot().draft, /offline stale draft/);
+  recoveryController.dispose();
+});
+
+test("NotesEditor claims local draft protection only when IndexedDB persistence succeeds and warns on unavailable storage", () => {
+  const persistedHtml = renderToStaticMarkup(
+    React.createElement(NotesEditor, {
+      value: "草稿内容",
+      onChange: () => {},
+      saveState: "error",
+      localDraftState: "persisted",
+      dirty: true,
+      error: "网络连接失败",
+      onSave: () => {},
+      onDiscard: () => {},
+      onExport: () => {},
+    }),
+  );
+  assert.match(persistedHtml, /草稿已存入本地浏览器/);
+
+  const memoryOnlyHtml = renderToStaticMarkup(
+    React.createElement(NotesEditor, {
+      value: "草稿内容",
+      onChange: () => {},
+      saveState: "error",
+      localDraftState: "idle",
+      dirty: true,
+      error: "网络连接失败",
+      onSave: () => {},
+      onDiscard: () => {},
+      onExport: () => {},
+    }),
+  );
+  assert.match(memoryOnlyHtml, /仅暂存于当前页面/);
+  assert.doesNotMatch(memoryOnlyHtml, /草稿已存入本地浏览器/);
+
+  const unavailableHtml = renderToStaticMarkup(
+    React.createElement(NotesEditor, {
+      value: "草稿内容",
+      onChange: () => {},
+      saveState: "error",
+      localDraftState: "unavailable",
+      dirty: true,
+      error: "网络连接失败",
+      onSave: () => {},
+      onDiscard: () => {},
+      onExport: () => {},
+    }),
+  );
+  assert.match(unavailableHtml, /本地存储不可用/);
+  assert.match(unavailableHtml, /导出 Markdown/);
+});
+
+test("reauthenticateInline refreshes local session silently without reloading", async () => {
+  assert.equal(isAuthErrorMessage("请先打开本地课堂。"), true);
+  assert.equal(isAuthErrorMessage("请先登录课堂空间。"), true);
+  assert.equal(isAuthErrorMessage("网络连接失败"), false);
+
+  let signedIn = false;
+  const result = await reauthenticateInline("/?classroom=abc", {
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("/signin-with-chatgpt")) {
+        signedIn = true;
+        return new Response(null, { status: 302 });
+      }
+      return new Response(JSON.stringify({ classrooms: [] }), {
+        status: signedIn ? 200 : 401,
+      });
+    },
+  });
+  assert.deepEqual(result, { ok: true, method: "silent" });
+});

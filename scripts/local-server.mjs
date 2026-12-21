@@ -1,10 +1,33 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
-import { root, instance, startNode, stopChild, wait } from './local-core.mjs';
+import { root, runtime, instance, startNode, stopChild, wait } from './local-core.mjs';
 import path from 'node:path';
 import { generateMcpConfig } from './mcp-config.mjs';
+
+const SECRET_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+export async function loadOrCreateLocalSecret(secretPath = path.join(runtime, 'local-session-secret')) {
+  await mkdir(path.dirname(secretPath), { recursive: true });
+  try {
+    const existing = (await readFile(secretPath, 'utf8')).trim();
+    if (SECRET_HEX_PATTERN.test(existing)) {
+      if (process.platform !== 'win32') await chmod(secretPath, 0o600);
+      return existing;
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const secret = randomBytes(32).toString('hex');
+  const tempPath = `${secretPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  await writeFile(tempPath, secret + '\n', { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') await chmod(tempPath, 0o600);
+  await rename(tempPath, secretPath);
+  if (process.platform !== 'win32') await chmod(secretPath, 0o600);
+  return secret;
+}
 
 export function safeReturn(value) {
   if (!value?.startsWith('/') || value.startsWith('//')) return '/';
@@ -37,8 +60,8 @@ async function freePort() {
   return port;
 }
 
-export async function startLocalServer(port, { configPath }) {
-  const secret = randomBytes(32).toString('hex');
+export async function startLocalServer(port, { configPath, secretPath } = {}) {
+  const secret = await loadOrCreateLocalSecret(secretPath);
   const backendPort = await freePort();
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
   let ready = false;

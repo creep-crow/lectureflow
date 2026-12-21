@@ -8,12 +8,14 @@ import { RecordsShell } from "@/components/records-shell";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
+import { isAuthErrorMessage, reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
     [error, setError] = useState(""),
+    [reauthenticating, setReauthenticating] = useState(false),
     [translation, setTranslation] = useState(true);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
@@ -61,6 +63,38 @@ export default function RecordDetail() {
     if (!hasPendingWork()) return true;
     return notes.flush();
   }
+  async function handleReauth() {
+    if (reauthenticating) return;
+    setReauthenticating(true);
+    try {
+      const result = await reauthenticateInline(`/records/${id}`);
+      if (!result.ok) {
+        setError(result.message);
+        return;
+      }
+      setError("");
+      if (!data) {
+        try {
+          const loaded = await readFullClassroom(id);
+          setData(loaded);
+          loadNotesForClassroom(loaded.classroom);
+        } catch (e) {
+          setError((e as Error).message);
+        }
+      } else {
+        void notes.retryPending();
+      }
+    } finally {
+      setReauthenticating(false);
+    }
+  }
+  const exportCurrent = () => {
+    if (!data) return;
+    downloadClassroom({
+      ...data,
+      classroom: { ...data.classroom, notes: notes.draft },
+    });
+  };
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -71,22 +105,29 @@ export default function RecordDetail() {
       <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
-      {error ? (
+      {error || (notes.error && isAuthErrorMessage(notes.error)) ? (
         <div role="alert" className="error-banner">
-          {error}
-          {error.includes("登录") && (
-            <a
-              className="login-link"
-              href={`/signin-with-chatgpt?return_to=${encodeURIComponent(`/records/${id}`)}`}
-            >
-              登录课堂空间
-            </a>
-          )}
+          <span>
+            {error || notes.error}
+            {isAuthErrorMessage(error || notes.error) && (
+              <button
+                type="button"
+                className="login-link"
+                disabled={reauthenticating}
+                onClick={() => void handleReauth()}
+              >
+                {reauthenticating ? "正在重新连接…" : "重新连接登录"}
+              </button>
+            )}
+          </span>
         </div>
-      ) : !data ? (
-        <div role="status" className="records-empty">
-          正在读取完整课堂…
-        </div>
+      ) : null}
+      {!data ? (
+        !error ? (
+          <div role="status" className="records-empty">
+            正在读取完整课堂…
+          </div>
+        ) : null
       ) : (
         <>
           <div className="records-heading">
@@ -155,11 +196,13 @@ export default function RecordDetail() {
                   value={notes.draft}
                   onChange={notes.setDraft}
                   saveState={notes.saveState}
+                  localDraftState={notes.localDraftState}
                   dirty={notes.dirty}
                   error={notes.error}
                   conflict={notes.conflict}
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
+                  onExport={exportCurrent}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>

@@ -2,6 +2,7 @@
 import { useEffect, useState, useSyncExternalStore, useCallback } from "react";
 import { api } from "@/lib/classroom-client";
 import type { Classroom, ClassroomData } from "@/lib/classroom-types";
+import { localJournal } from "@/lib/local-journal";
 import {
   DEFAULT_NOTES_DEBOUNCE_MS,
   NotesAutosaveController,
@@ -21,6 +22,13 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     () =>
       new NotesAutosaveController({
         debounceMs,
+        journal: {
+          loadDraft: (id) => localJournal.loadNoteDraft(id),
+          saveDraft: (id, draft, baseRevision) =>
+            localJournal.saveNoteDraft(id, draft, baseRevision),
+          clearDraft: (id) => localJournal.clearNoteDraft(id),
+          awaitWrites: () => localJournal.awaitPendingWrites(),
+        },
         patchNotes: (id, notes, revision) =>
           api<Classroom>(`/api/classrooms/${encodeURIComponent(id)}`, {
             method: "PATCH",
@@ -37,7 +45,19 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     controller.setCallbacks({ onSaved, onConflictLoaded });
   }, [controller, onSaved, onConflictLoaded]);
 
-  useEffect(() => () => controller.dispose(), [controller]);
+  useEffect(() => {
+    const handleOnline = () => {
+      const snap = controller.getSnapshot();
+      if (snap.dirty && !snap.conflict && snap.saveState === "error") {
+        void controller.saveNow();
+      }
+    };
+    window.addEventListener("online", handleOnline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      controller.dispose();
+    };
+  }, [controller]);
 
   const snapshot = useSyncExternalStore(
     controller.subscribe,
@@ -68,6 +88,10 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     () => controller.hasPendingWork(),
     [controller],
   );
+  const retryPending = useCallback(
+    () => controller.retryPending(),
+    [controller],
+  );
 
   return {
     ...snapshot,
@@ -79,5 +103,6 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     flushAndLoadClassroom,
     syncFromServer,
     hasPendingWork,
+    retryPending,
   };
 }
