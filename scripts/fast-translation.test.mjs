@@ -607,3 +607,73 @@ test("snapshotMatches matches linear scan semantics across tail, head, mutated, 
     );
   }
 });
+
+test("Segments completing draft translation during FastTranslator.finish() are rescheduled for refinement instead of stranded", async () => {
+  let releaseRefineA;
+  const refineAGate = new Promise((r) => {
+    releaseRefineA = r;
+  });
+  let releaseDraftB;
+  const draftBGate = new Promise((r) => {
+    releaseDraftB = r;
+  });
+  let refineCalls = 0;
+  const f = fixture(
+    {
+      translate: async (fragment) => {
+        if (fragment.id === "b") return await draftBGate;
+        return "初译" + fragment.id;
+      },
+      refine: async (window) => {
+        refineCalls++;
+        f.refines.push(window);
+        if (refineCalls === 1) {
+          await refineAGate;
+        }
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "润色" + window.fragments.map((r) => r.id).join("+"),
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 10 },
+  );
+  try {
+    // Session 1: segment "a" completes draft and enters finish() polishing.
+    f.append("a", "First sentence.");
+    await delay();
+    const finishing = f.translator.finish();
+    await delay();
+    assert.equal(refineCalls, 1);
+
+    // User resumes recording while finish() is polishing "a": segment "b" arrives.
+    f.append("b", "Second sentence.");
+    await delay();
+
+    // "a" finishes polishing (dirty becomes empty -> finish() loop exits).
+    // "b" completes its draft while finish() is winding down so scheduleRefinement()
+    // exits early on `this.finishing`, and finish().finally() must reschedule it.
+    releaseRefineA();
+    await Promise.resolve();
+    releaseDraftB("初译b");
+    await finishing;
+    assert.equal(
+      refineCalls,
+      1,
+      "finish() should have exited before segment b's scheduled refinement",
+    );
+
+    // Wait for rescheduled refinement timer (debounce=5ms) to run for "b".
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(refineCalls, 2, "segment b must be refined after finish() exits");
+    assert.equal(f.rows()[0].chinese, "润色a+b");
+    assert.deepEqual(f.rows()[0].translation_group, ["a", "b"]);
+  } finally {
+    releaseRefineA?.();
+    releaseDraftB?.("初译b");
+    f.translator.dispose();
+  }
+});

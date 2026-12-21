@@ -419,6 +419,7 @@ export class FastTranslator {
       }
     })().finally(() => {
       this.finishing = undefined;
+      if (!this.disposed) this.scheduleRefinement();
       this.notify();
     });
     return this.finishing;
