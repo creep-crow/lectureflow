@@ -10,6 +10,7 @@ export type NotesEditorProps = {
   dirty: boolean;
   error: string;
   conflict?: boolean;
+  disabled?: boolean;
   maxLength?: number;
   onSave: () => void | Promise<unknown>;
   onDiscard: () => void;
@@ -25,6 +26,7 @@ export function NotesEditor({
   dirty,
   error,
   conflict = false,
+  disabled = false,
   maxLength = MAX_NOTES_LENGTH,
   onSave,
   onDiscard,
@@ -51,7 +53,7 @@ export function NotesEditor({
     statusText = "已自动保存";
   }
 
-  const canSave = dirty && !saving && !overLimit;
+  const canSave = !disabled && dirty && !saving && !overLimit;
 
   return (
     <div className="notes-editor-wrap">
@@ -59,6 +61,7 @@ export function NotesEditor({
         className="notes-editor"
         aria-label={ariaLabel}
         placeholder={placeholder}
+        disabled={disabled}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
@@ -85,6 +88,7 @@ export function NotesEditor({
             <button
               type="button"
               className="outline-btn notes-discard-btn"
+              disabled={disabled}
               onClick={onDiscard}
             >
               <RotateCcw size={13} aria-hidden="true" />

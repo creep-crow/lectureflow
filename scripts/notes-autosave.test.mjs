@@ -398,7 +398,70 @@ test("handleGuardedNavigation flushes pending edits before navigating and blocks
   assert.equal(modEvent.defaultPrevented, false);
 });
 
-test("Source wiring verifies dirty is removed from locked, NotesEditor is shared, shell navigation is guarded, and package test entry keeps all suites", async () => {
+test("Editing classroom A during slow load of classroom B flushes A's new draft before switching, and preserves A on flush failure", async () => {
+  const patches = [];
+  let shouldFailPatch = false;
+  const controller = new NotesAutosaveController({
+    debounceMs: 800,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (shouldFailPatch) {
+        throw new ApiError(500, "save failed");
+      }
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async (id) => ({
+      classroom: classroom({ id, notes: "server", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  const classroomA = classroom({ id: "cls-a", notes: "A original", revision: 1 });
+  const classroomB = classroom({ id: "cls-b", notes: "B original", revision: 1 });
+
+  // 1. Load A, run pre-fetch flush, then edit A while B is loading (< 800ms).
+  controller.loadClassroom(classroomA);
+  assert.equal(await controller.flush(), true);
+  assert.equal(patches.length, 0);
+
+  controller.setDraft("A draft typed during B load");
+  assert.equal(controller.hasPendingWork(), true);
+
+  // 2. If saving A's new draft fails when B arrives, switch is aborted and A's draft is preserved.
+  shouldFailPatch = true;
+  const failedSwitch = await controller.flushAndLoadClassroom(classroomB);
+  assert.equal(failedSwitch, false);
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0], {
+    id: "cls-a",
+    notes: "A draft typed during B load",
+    revision: 1,
+  });
+  assert.equal(controller.getSnapshot().classroomId, "cls-a");
+  assert.equal(controller.getSnapshot().draft, "A draft typed during B load");
+  assert.equal(controller.getSnapshot().saveState, "error");
+  assert.equal(controller.hasPendingWork(), true);
+
+  // 3. Once saving succeeds, flushAndLoadClassroom saves A's draft and then switches cleanly to B.
+  shouldFailPatch = false;
+  const succeededSwitch = await controller.flushAndLoadClassroom(classroomB);
+  assert.equal(succeededSwitch, true);
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[1], {
+    id: "cls-a",
+    notes: "A draft typed during B load",
+    revision: 1,
+  });
+  assert.equal(controller.getSnapshot().classroomId, "cls-b");
+  assert.equal(controller.getSnapshot().draft, "B original");
+  assert.equal(controller.hasPendingWork(), false);
+
+  controller.dispose();
+});
+
+test("Source wiring verifies dirty is removed from locked, NotesEditor is shared, shell navigation is guarded, switch race is protected, and package test entry keeps all suites", async () => {
   const [
     homeSource,
     hookSource,
@@ -430,15 +493,20 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
   assert.match(lockedMatch[1], /\bc\.unsaved\b/);
   assert.match(lockedMatch[1], /\bc\.translationPending\b/);
 
-  assert.match(homeSource, /<NotesEditor\b/);
+  assert.match(homeSource, /<NotesEditor\b[\s\S]*disabled=\{c\.busy\}/);
   assert.match(recordSource, /<NotesEditor\b/);
   assert.match(recordSource, /notes:\s*notes\.draft/);
   assert.match(hookSource, /useNotesAutosave\(/);
   assert.match(hookSource, /!hasPendingNotes\(\)/);
+  assert.match(
+    hookSource,
+    /readFullClassroom\(id,\s*abort\.signal\)[\s\S]*while\s*\(hasPendingNotes\(\)\)\s*\{\s*if\s*\(!\(await flushNotes\(\)\)\)\s*\{\s*return false;/,
+  );
 
-  // Shared AppShell / RecordsShell navigation guard wiring.
+  // Shared AppShell / RecordsShell navigation guard wiring & #16 className preservation.
   assert.match(appShellSource, /NavigationGuardProvider/);
   assert.match(appShellSource, /onBeforeNavigate/);
+  assert.match(appShellSource, /app-shell \$\{className\}/);
   assert.match(recordsShellSource, /onBeforeNavigate/);
   assert.match(classroomLinkSource, /handleGuardedNavigation/);
   assert.match(homeSource, /<AppShell[\s\S]*onBeforeNavigate=\{beforeNavigate\}/);
@@ -447,10 +515,11 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
     /<RecordsShell\s+onBeforeNavigate=\{beforeNavigate\}/,
   );
 
-  // Ensure package.json test script retains store, rendering, a11y, and notes suites.
+  // Ensure package.json test script retains store, rendering, a11y, workspace-controls, and notes suites.
   const pkg = JSON.parse(packageJsonSource);
   assert.match(pkg.scripts.test, /scripts\/classroom-store\.test\.mjs/);
   assert.match(pkg.scripts.test, /scripts\/telemetry-memo\.test\.mjs/);
   assert.match(pkg.scripts.test, /scripts\/a11y-components\.test\.mjs/);
+  assert.match(pkg.scripts.test, /scripts\/workspace-controls\.test\.mjs/);
   assert.match(pkg.scripts.test, /scripts\/notes-autosave\.test\.mjs/);
 });

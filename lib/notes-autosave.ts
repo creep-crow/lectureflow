@@ -123,6 +123,17 @@ export class NotesAutosaveController {
     this.emit();
   }
 
+  async flushAndLoadClassroom(classroom: Classroom | null): Promise<boolean> {
+    while (this.hasPendingWork()) {
+      const ok = await this.flush();
+      if (!ok) {
+        return false;
+      }
+    }
+    this.loadClassroom(classroom);
+    return true;
+  }
+
   syncFromServer(classroom: Classroom): boolean {
     if (classroom.id !== this.classroomId) return false;
     if (this.hasPendingWork()) return false;

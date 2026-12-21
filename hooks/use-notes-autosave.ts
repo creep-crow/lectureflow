@@ -56,6 +56,10 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     (classroom: Classroom | null) => controller.loadClassroom(classroom),
     [controller],
   );
+  const flushAndLoadClassroom = useCallback(
+    (classroom: Classroom | null) => controller.flushAndLoadClassroom(classroom),
+    [controller],
+  );
   const syncFromServer = useCallback(
     (classroom: Classroom) => controller.syncFromServer(classroom),
     [controller],
@@ -72,6 +76,7 @@ export function useNotesAutosave(options: UseNotesAutosaveOptions = {}) {
     flush,
     discard,
     loadClassroom,
+    flushAndLoadClassroom,
     syncFromServer,
     hasPendingWork,
   };

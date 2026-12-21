@@ -7,12 +7,14 @@ import Link, { NavigationGuardProvider } from "@/components/classroom-link";
 import type { BeforeNavigateHandler } from "@/lib/navigation-guard";
 
 export function AppShell({
+  className,
   headerContent,
   mainClassName,
   children,
   footer,
   onBeforeNavigate,
 }: {
+  className?: string;
   headerContent?: ReactNode;
   mainClassName: string;
   children: ReactNode;
@@ -22,7 +24,7 @@ export function AppShell({
   const pathname = usePathname();
   return (
     <NavigationGuardProvider onBeforeNavigate={onBeforeNavigate}>
-      <div className="app-shell">
+      <div className={className ? `app-shell ${className}` : "app-shell"}>
         <header className="topbar">
           <Link
             className="brand"

@@ -13,12 +13,14 @@ import {
   Plug,
   Play,
   Check,
-  Languages,
   Square,
   Plus,
   Copy,
   X,
   History,
+  ArrowDown,
+  PanelRightClose,
+  PanelRightOpen,
 } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
@@ -47,6 +49,10 @@ import {
   missingConnectionKeys,
   type MissingConnectionKeys,
 } from "@/lib/connection-preferences";
+import {
+  resolveFollowOnScroll,
+  type ScrollMetrics,
+} from "@/lib/transcript-scroll";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 
@@ -71,6 +77,7 @@ export default function Home() {
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
+    [assistantCollapsed, setAssistantCollapsed] = useState(false),
     [title, setTitle] = useState(""),
     [copiedTarget, setCopiedTarget] = useState<"config" | "prompt" | null>(null),
     [copyAnnouncement, setCopyAnnouncement] = useState(""),
@@ -82,10 +89,24 @@ export default function Home() {
     [mcpLoading, setMcpLoading] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   const scroll = useRef<HTMLDivElement>(null);
+  const followRef = useRef(follow);
+  const programmaticScroll = useRef(false);
+  const layoutShiftGuard = useRef(false);
+  const layoutShiftFrames = useRef<[number | null, number | null]>([
+    null,
+    null,
+  ]);
+  const lastScrollMetrics = useRef<ScrollMetrics | null>(null);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
+    followRef.current = follow;
+  }, [follow]);
+  useEffect(() => {
+    const frames = layoutShiftFrames.current;
     return () => {
       if (copyTimer.current) clearTimeout(copyTimer.current);
+      if (frames[0] !== null) cancelAnimationFrame(frames[0]);
+      if (frames[1] !== null) cancelAnimationFrame(frames[1]);
     };
   }, []);
   useEffect(() => {
@@ -106,16 +127,97 @@ export default function Home() {
       })
       .catch(() => {});
   }, []);
+  function scrollToBottom() {
+    const el = scroll.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - maxScroll) > 1) {
+      programmaticScroll.current = true;
+      el.scrollTop = el.scrollHeight;
+      lastScrollMetrics.current = {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
+      requestAnimationFrame(() => {
+        programmaticScroll.current = false;
+      });
+    }
+  }
   useEffect(() => {
-    if (follow && scroll.current)
-      scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (follow) scrollToBottom();
   }, [c.segments, c.interim, follow]);
+  function handleTranscriptScroll() {
+    const el = scroll.current;
+    if (!el) return;
+    const metrics: ScrollMetrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+    const decision = resolveFollowOnScroll({
+      currentFollow: followRef.current,
+      metrics,
+      previousMetrics: lastScrollMetrics.current,
+      ignoreProgrammatic: programmaticScroll.current,
+      ignoreLayoutShift: layoutShiftGuard.current,
+    });
+    if (programmaticScroll.current) {
+      programmaticScroll.current = false;
+    }
+    lastScrollMetrics.current = metrics;
+    if (decision.ignored) return;
+    followRef.current = decision.nextFollow;
+    setFollow((prev) =>
+      prev === decision.nextFollow ? prev : decision.nextFollow,
+    );
+  }
+  function toggleAssistantPanel() {
+    const [firstFrame, secondFrame] = layoutShiftFrames.current;
+    if (firstFrame !== null) cancelAnimationFrame(firstFrame);
+    if (secondFrame !== null) cancelAnimationFrame(secondFrame);
+    layoutShiftGuard.current = true;
+    setAssistantCollapsed((v) => !v);
+    layoutShiftFrames.current[0] = requestAnimationFrame(() => {
+      layoutShiftFrames.current[0] = null;
+      layoutShiftFrames.current[1] = requestAnimationFrame(() => {
+        layoutShiftFrames.current[1] = null;
+        layoutShiftGuard.current = false;
+        const el = scroll.current;
+        if (el) {
+          lastScrollMetrics.current = {
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          };
+        }
+      });
+    });
+  }
+  function jumpToLatest() {
+    followRef.current = true;
+    setFollow(true);
+    scrollToBottom();
+  }
   const recording = c.status !== "idle",
     locked =
       recording ||
       c.busy ||
       c.unsaved > 0 ||
-      c.translationPending > 0;
+      c.translationPending > 0,
+    canResumeDuringTranslation = Boolean(c.current && !c.demo),
+    startDisabled =
+      c.busy || (c.translationPending > 0 && !canResumeDuringTranslation),
+    recordDisabledReason =
+      c.status === "stopping"
+        ? "正在收尾当前录音，请稍候…"
+        : !recording && c.busy
+          ? "正在加载课堂数据，请稍候…"
+          : !recording &&
+              c.translationPending > 0 &&
+              !canResumeDuringTranslation
+            ? "正在等待翻译同步完成…"
+            : "";
   const prompt = c.current
     ? "请使用 LectureFlow 工具读取课堂「" +
       c.current.title +
@@ -175,7 +277,10 @@ export default function Home() {
       setActiveTab("notes");
       return;
     }
-    await c.loadClassroom(id);
+    const switched = await c.loadClassroom(id);
+    if (!switched && c.hasPendingNotes()) {
+      setActiveTab("notes");
+    }
   }
   async function enterDemo() {
     if (!(await c.flushNotes())) {
@@ -230,6 +335,7 @@ export default function Home() {
   return (
     <>
       <AppShell
+        className="workspace-shell"
         mainClassName="workspace"
         onBeforeNavigate={beforeNavigate}
         headerContent={
@@ -285,20 +391,36 @@ export default function Home() {
         }
       >
         <section className="page-heading">
-          <div>
-            <div className="eyebrow" lang="en">
-              YOUR LEARNING SPACE
-            </div>
+          <div className="page-heading-copy">
             <h1>
               专注听讲，理解更多<span>。</span>
             </h1>
-            <p>让语言不再成为课堂的边界。</p>
+            <p>让语言不再成为课堂的边界</p>
           </div>
-          <button className="outline-btn" onClick={() => openMcp(true)}>
-            <Plug size={16} aria-hidden="true" />
-            连接总结助手
-            <ArrowUpRight size={15} aria-hidden="true" />
-          </button>
+          <div className="page-heading-actions">
+            <button className="outline-btn" onClick={() => openMcp(true)}>
+              <Plug size={15} aria-hidden="true" />
+              连接总结助手
+              <ArrowUpRight size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="outline-btn assistant-toggle-btn"
+              aria-expanded={!assistantCollapsed}
+              aria-controls="assistant-panel"
+              onClick={toggleAssistantPanel}
+            >
+              {assistantCollapsed ? (
+                <PanelRightOpen size={15} aria-hidden="true" />
+              ) : (
+                <PanelRightClose size={15} aria-hidden="true" />
+              )}
+              {assistantCollapsed ? "展开助手" : "收起助手"}
+              {assistantCollapsed && c.dirty && (
+                <span className="unsaved-dot" aria-label="有未保存笔记" />
+              )}
+            </button>
+          </div>
         </section>
         {c.error && (
           <div className="error-banner" role="alert">
@@ -397,7 +519,11 @@ export default function Home() {
             <Download size={18} aria-hidden="true" />
           </button>
         </section>
-        <div className="work-grid">
+        <div
+          className={
+            "work-grid" + (assistantCollapsed ? " assistant-collapsed" : "")
+          }
+        >
           <section className="transcript-panel">
             <div className="panel-heading">
               <h2>
@@ -430,76 +556,85 @@ export default function Home() {
                       stopping: "正在收尾…",
                     }[c.status]}
               </LiveStatusRegion>
-              <button
-                className="follow-btn"
-                aria-pressed={follow}
-                onClick={() => setFollow((v) => !v)}
-              >
-                {follow ? "自动跟随 ↓" : "已暂停跟随"}
-              </button>
+              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                <span className="follow-paused-label">已暂停自动跟随</span>
+              )}
             </div>
-            <div
-              className="transcript-scroll"
-              ref={scroll}
-              tabIndex={0}
-              aria-label="课堂转写"
-            >
+            <div className="transcript-body">
               <div
-                role="log"
+                className="transcript-scroll"
+                ref={scroll}
+                onScroll={handleTranscriptScroll}
+                tabIndex={0}
                 aria-label="课堂转写"
-                aria-live="polite"
-                aria-relevant="additions"
               >
-                {c.segments.length ? (
-                  <TranscriptList
-                    segments={c.segments}
-                    showTranslation={translation}
-                    onRetryTranslation={c.retryTranslation}
-                  />
-                ) : (
-                  <div className="empty-class">
-                    <div className="empty-wave">
-                      <AudioLines size={44} aria-hidden="true" />
+                <div
+                  role="log"
+                  aria-label="课堂转写"
+                  aria-live="polite"
+                  aria-relevant="additions"
+                >
+                  {c.segments.length ? (
+                    <TranscriptList
+                      segments={c.segments}
+                      showTranslation={translation}
+                      onRetryTranslation={c.retryTranslation}
+                    />
+                  ) : (
+                    <div className="empty-class">
+                      <div className="empty-wave">
+                        <AudioLines size={44} aria-hidden="true" />
+                      </div>
+                      <h3>准备好，开始听讲</h3>
+                      <p>
+                        连接 Gemini 与翻译接口，开启麦克风。
+                        <br />
+                        英文原文与中文翻译将在这里同步呈现。
+                      </p>
+                      <button
+                        className="text-btn"
+                        disabled={locked}
+                        onClick={() => void enterDemo()}
+                      >
+                        <Play size={14} aria-hidden="true" />
+                        先体验示例课堂
+                      </button>
+                      <div className="empty-steps">
+                        <span>
+                          <b>01</b> 连接模型
+                        </span>
+                        <span>
+                          <b>02</b> 开启麦克风
+                        </span>
+                        <span>
+                          <b>03</b> 专注课堂
+                        </span>
+                      </div>
                     </div>
-                    <h3>准备好，开始听讲</h3>
-                    <p>
-                      连接 Gemini 与翻译接口，开启麦克风。
-                      <br />
-                      英文原文与中文翻译将在这里同步呈现。
-                    </p>
-                    <button
-                      className="text-btn"
-                      disabled={locked}
-                      onClick={() => void enterDemo()}
-                    >
-                      <Play size={14} aria-hidden="true" />
-                      先体验示例课堂
-                    </button>
-                    <div className="empty-steps">
-                      <span>
-                        <b>01</b> 连接模型
+                  )}
+                </div>
+                {c.interim && (
+                  <div aria-live="off">
+                    <article className="transcript-row">
+                      <span className="timestamp" lang="en">
+                        LIVE
                       </span>
-                      <span>
-                        <b>02</b> 开启麦克风
-                      </span>
-                      <span>
-                        <b>03</b> 专注课堂
-                      </span>
-                    </div>
+                      <p className="english pending" lang="en">
+                        {c.interim}
+                      </p>
+                    </article>
                   </div>
                 )}
               </div>
-              {c.interim && (
-                <div aria-live="off">
-                  <article className="transcript-row">
-                    <span className="timestamp" lang="en">
-                      LIVE
-                    </span>
-                    <p className="english pending" lang="en">
-                      {c.interim}
-                    </p>
-                  </article>
-                </div>
+              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                <button
+                  type="button"
+                  className="jump-latest-btn"
+                  onClick={jumpToLatest}
+                >
+                  <ArrowDown size={14} aria-hidden="true" />
+                  回到最新
+                </button>
               )}
             </div>
             {(c.unsaved > 0 || c.translationPending > 0) && (
@@ -542,26 +677,40 @@ export default function Home() {
                 </div>
               </div>
               <div className="record-actions">
+                {recordDisabledReason && (
+                  <span className="record-status-hint" role="status">
+                    {recordDisabledReason}
+                  </span>
+                )}
                 <RecordingTimer
                   running={recording}
                   baseMs={c.elapsedBase}
                   startedAt={c.recordingStartedAt}
                 />
-                {recording ? (
+                {c.status === "connecting" ? (
                   <button
+                    type="button"
+                    className="primary-btn cancel-btn"
+                    onClick={() => void c.cancelConnect()}
+                  >
+                    <X size={15} aria-hidden="true" />
+                    取消连接
+                  </button>
+                ) : recording ? (
+                  <button
+                    type="button"
                     className="primary-btn stop-btn"
-                    disabled={
-                      c.status === "stopping" || c.status === "connecting"
-                    }
+                    disabled={c.status === "stopping"}
                     onClick={() => void c.stop()}
                   >
                     <Square size={14} aria-hidden="true" />
-                    停止听讲
+                    {c.status === "stopping" ? "正在停止…" : "停止听讲"}
                   </button>
                 ) : (
                   <button
+                    type="button"
                     className="primary-btn"
-                    disabled={c.busy || c.translationPending > 0}
+                    disabled={startDisabled}
                     onClick={begin}
                   >
                     <Mic size={16} aria-hidden="true" />
@@ -571,7 +720,8 @@ export default function Home() {
               </div>
             </footer>
           </section>
-          <aside className="assistant-panel">
+          {!assistantCollapsed && (
+          <aside id="assistant-panel" className="assistant-panel">
             <div className="panel-heading">
               <h2>
                 <Sparkles size={18} aria-hidden="true" />
@@ -664,6 +814,7 @@ export default function Home() {
                     dirty={c.dirty}
                     error={c.notesError}
                     conflict={c.notesConflict}
+                    disabled={c.busy}
                     onSave={c.saveNotes}
                     onDiscard={c.discardNotes}
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
@@ -686,17 +837,8 @@ export default function Home() {
                 )}
               </TabsContent>
             </Tabs>
-            <div className="tip-card">
-              <Languages size={19} aria-hidden="true" />
-              <div>
-                <strong>跟上课堂的节奏</strong>
-                <p>
-                  原文帮助理解语境，译文辅助快速掌握。遇到难点，课后交给 AI 助手
-                  深入解析。
-                </p>
-              </div>
-            </div>
           </aside>
+          )}
         </div>
       </AppShell>
       <Dialog
