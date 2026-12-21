@@ -1,3 +1,4 @@
+import { desc, sql } from "drizzle-orm";
 import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
 export const classrooms = sqliteTable(
   "classrooms",
@@ -10,7 +11,15 @@ export const classrooms = sqliteTable(
     revision: integer("revision").notNull().default(0),
     deletedAt: text("deleted_at"),
   },
-  (t) => [index("idx_classrooms_owner_created").on(t.owner, t.createdAt)],
+  (t) => [
+    index("idx_classrooms_owner_created").on(t.owner, t.createdAt),
+    index("idx_classrooms_owner_active_created")
+      .on(t.owner, desc(t.createdAt), desc(t.id))
+      .where(sql`${t.deletedAt} IS NULL`),
+    index("idx_classrooms_owner_trash_deleted")
+      .on(t.owner, desc(t.deletedAt), desc(t.id))
+      .where(sql`${t.deletedAt} IS NOT NULL`),
+  ],
 );
 export const segments = sqliteTable(
   "segments",
@@ -33,6 +42,11 @@ export const segments = sqliteTable(
       t.classroomId,
       t.translationAnchorId,
     ),
+    index("idx_segments_owner_classroom_seq").on(
+      t.owner,
+      t.classroomId,
+      t.seq,
+    ),
   ],
 );
 export const analyses = sqliteTable(
@@ -49,6 +63,11 @@ export const analyses = sqliteTable(
   },
   (t) => [
     index("idx_analyses_classroom_created").on(t.classroomId, t.createdAt),
+    index("idx_analyses_owner_classroom_created").on(
+      t.owner,
+      t.classroomId,
+      desc(t.createdAt),
+    ),
   ],
 );
 export const providerUsage = sqliteTable(

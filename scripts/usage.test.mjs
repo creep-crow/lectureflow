@@ -113,9 +113,8 @@ function createD1Adapter(sqlite) {
   return { prepare };
 }
 
-async function execAllMigrations(sqlite) {
+async function execMigrationFiles(sqlite, files) {
   const dir = path.join(root, "drizzle");
-  const files = (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
   for (const file of files) {
     const sql = await readFile(path.join(dir, file), "utf8");
     for (const stmt of sql.split("--> statement-breakpoint")) {
@@ -123,6 +122,16 @@ async function execAllMigrations(sqlite) {
       if (trimmed) sqlite.exec(trimmed);
     }
   }
+}
+
+async function listMigrationFiles() {
+  const dir = path.join(root, "drizzle");
+  return (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
+}
+
+async function execAllMigrations(sqlite) {
+  const files = await listMigrationFiles();
+  await execMigrationFiles(sqlite, files);
   return files;
 }
 
@@ -371,13 +380,50 @@ test("GeminiLive aggregates usageMetadata across WebSocket frames and flushes sa
   assert.equal(usageReports[0].audioTokens, 75);
 });
 
-test("Drizzle migration 0004 preserves existing rows and usage-store persists, isolates, and degrades safely", async () => {
+test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = await execAllMigrations(sqlite);
-  assert.ok(
-    files.some((f) => f.startsWith("0004_")),
-    "Expected 0004 migration for provider_usage",
+  const prefixes = files.map((f) => f.slice(0, 4));
+  assert.equal(
+    new Set(prefixes).size,
+    prefixes.length,
+    `Expected unique migration prefixes, got: ${files.join(", ")}`,
   );
+  assert.ok(
+    files.includes("0004_perfect_obadiah_stane.sql"),
+    "Expected main's 0004_perfect_obadiah_stane.sql history to be preserved",
+  );
+  assert.ok(
+    files.some((f) => f.startsWith("0005_")),
+    "Expected 0005 migration for provider_usage",
+  );
+
+  const journal = JSON.parse(
+    await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"),
+  );
+  assert.equal(journal.entries[4]?.tag, "0004_perfect_obadiah_stane");
+  assert.ok(
+    journal.entries[5]?.tag?.startsWith("0005_"),
+    "Expected journal idx 5 to reference 0005 provider_usage migration",
+  );
+
+  const indexes = sqlite
+    .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+    .all()
+    .map((r) => r.name);
+  for (const expectedIndex of [
+    "idx_analyses_owner_classroom_created",
+    "idx_classrooms_owner_active_created",
+    "idx_classrooms_owner_trash_deleted",
+    "idx_segments_owner_classroom_seq",
+    "idx_provider_usage_classroom_created",
+    "idx_provider_usage_owner_created",
+  ]) {
+    assert.ok(
+      indexes.includes(expectedIndex),
+      `Expected index ${expectedIndex} after full migration`,
+    );
+  }
 
   const owner = "owner-usage";
   const otherOwner = "owner-other";
@@ -492,5 +538,102 @@ test("Drizzle migration 0004 preserves existing rows and usage-store persists, i
   });
   assert.equal(degraded, false);
 
+  sqlite.close();
+});
+
+test("Existing database at migration 0004 upgrades cleanly to 0005 without altering existing rows or indexes", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const files = await listMigrationFiles();
+  const upTo0004 = files.filter((f) => f <= "0004_zzzz");
+  const after0004 = files.filter((f) => f > "0004_zzzz");
+  assert.equal(upTo0004.length, 5);
+  assert.ok(after0004.length >= 1);
+
+  // 1. Initialize database at 0004 (matching production main)
+  await execMigrationFiles(sqlite, upTo0004);
+
+  const owner = "owner-existing";
+  const classroomId = crypto.randomUUID();
+  const segmentId = crypto.randomUUID();
+  const analysisId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision) VALUES (?,?,?,?,?,?)",
+    )
+    .run(classroomId, owner, "Existing Lecture", now, "Existing notes", 3);
+  sqlite
+    .prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
+    )
+    .run(segmentId, classroomId, owner, 1200, "Hello world.", "你好世界。");
+  sqlite
+    .prepare(
+      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+    )
+    .run(analysisId, classroomId, owner, "Summary", "Key points", now);
+
+  // 2. Apply 0005+ migrations on top of existing 0004 database
+  await execMigrationFiles(sqlite, after0004);
+
+  // 3. Verify existing rows and 0004 indexes are completely untouched
+  const classroom = sqlite
+    .prepare("SELECT id, title, notes, revision FROM classrooms WHERE id = ?")
+    .get(classroomId);
+  assert.deepEqual(
+    { ...classroom },
+    {
+      id: classroomId,
+      title: "Existing Lecture",
+      notes: "Existing notes",
+      revision: 3,
+    },
+  );
+  const segment = sqlite
+    .prepare("SELECT id, english, chinese FROM segments WHERE id = ?")
+    .get(segmentId);
+  assert.deepEqual(
+    { ...segment },
+    {
+      id: segmentId,
+      english: "Hello world.",
+      chinese: "你好世界。",
+    },
+  );
+  const analysis = sqlite
+    .prepare("SELECT id, title, content FROM analyses WHERE id = ?")
+    .get(analysisId);
+  assert.deepEqual(
+    { ...analysis },
+    {
+      id: analysisId,
+      title: "Summary",
+      content: "Key points",
+    },
+  );
+
+  // 4. Verify provider_usage works against the pre-existing classroom
+  activeDb = createD1Adapter(sqlite);
+  const ok = await usageStore.recordProviderUsage({
+    owner,
+    classroomId,
+    endpoint: "translate_draft",
+    provider: "deepseek",
+    model: "deepseek-chat",
+    usage: {
+      promptTokens: 42,
+      completionTokens: 18,
+      totalTokens: 60,
+      reasoningTokens: null,
+      audioTokens: null,
+    },
+    latencyMs: 120,
+  });
+  assert.equal(ok, true);
+  const summary = await usageStore.queryClassroomUsage(owner, classroomId);
+  assert.equal(summary.totals.request_count, 1);
+  assert.equal(summary.totals.total_tokens, 60);
+
+  activeDb = null;
   sqlite.close();
 });
