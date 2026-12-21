@@ -613,6 +613,7 @@ async function mountUseClassroom({
     ['from "@/lib/classroom-polling"', `from ${JSON.stringify(pollingStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
+    ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
     [
       'from "@/lib/connection-preferences"',
       `from ${JSON.stringify(prefsStubUrl)}`,
@@ -1003,6 +1004,9 @@ test("useClassroom unmount while newClassroom() is pending never invokes live.st
           throw new Error("连接已取消。");
         }
         this.callbacks.onState("live");
+      }
+      getActiveDeviceId() {
+        return "";
       }
       async stop() {
         this.callbacks.onState("stopped");
