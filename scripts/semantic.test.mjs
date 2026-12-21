@@ -12,7 +12,12 @@ const compiled = ts.transpileModule(source, {
     module: ts.ModuleKind.ES2022,
   },
 }).outputText;
-const { validateGroups, displaySegments } = await import(
+const {
+  validateGroups,
+  checkTranslationFidelity,
+  validateTranslationFidelity,
+  displaySegments,
+} = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
 );
 const fragments = [
@@ -126,5 +131,402 @@ test("displaySegments preserves 100% object identity on 1,000 unchanged historic
   );
   for (let i = 1; i < 1000; i++) {
     assert.equal(afterUpdate[i], after[i]);
+  }
+});
+
+test("Fidelity validator catches all 4 synthetic corrupted outputs (S6a)", () => {
+  // 1. Untranslated English passthrough
+  const passthroughFragments = [
+    {
+      id: "p1",
+      text: "The natural numbers are contained in the integers, and the integers are contained in the rational numbers.",
+    },
+  ];
+  const passthroughGroups = [
+    {
+      ids: ["p1"],
+      translation:
+        "The natural numbers are contained in the integers, and the integers are contained in the rational numbers.",
+    },
+  ];
+  const passthroughIssues = checkTranslationFidelity(
+    passthroughFragments,
+    passthroughGroups,
+  );
+  assert.ok(
+    passthroughIssues.some((i) => i.code === "untranslated_passthrough"),
+    "should flag untranslated English passthrough",
+  );
+  assert.throws(() =>
+    validateTranslationFidelity(passthroughFragments, passthroughGroups),
+  );
+
+  // 2. Dropped numeric / equation tokens
+  const numericFragments = [
+    {
+      id: "n1",
+      text: "We train the model with learning rate 0.001, batch size 64, and 50 epochs to solve x^2 + 3x + 2 = 0.",
+    },
+  ];
+  const numericGroups = [
+    {
+      ids: ["n1"],
+      translation: "我们用较小的学习率、适中的批量大小和若干轮次来训练模型以求解多项式方程。",
+    },
+  ];
+  const numericIssues = checkTranslationFidelity(
+    numericFragments,
+    numericGroups,
+  );
+  assert.ok(
+    numericIssues.some((i) => i.code === "missing_numeric_token"),
+    "should flag dropped numeric/equation tokens",
+  );
+  assert.throws(() =>
+    validateTranslationFidelity(numericFragments, numericGroups),
+  );
+
+  // 3. Severe length-ratio truncation / omission
+  const truncatedFragments = [
+    {
+      id: "t1",
+      text: "First we define a complete metric space where every Cauchy sequence converges to a limit inside the space itself, and then we prove the Banach fixed-point theorem using contraction mappings.",
+    },
+  ];
+  const truncatedGroups = [
+    {
+      ids: ["t1"],
+      translation: "首先定义度量空间。",
+    },
+  ];
+  const truncatedIssues = checkTranslationFidelity(
+    truncatedFragments,
+    truncatedGroups,
+  );
+  assert.ok(
+    truncatedIssues.some((i) => i.code === "severe_truncation"),
+    "should flag severe length-ratio truncation",
+  );
+  assert.throws(() =>
+    validateTranslationFidelity(truncatedFragments, truncatedGroups),
+  );
+
+  // 4. Duplicated long passage across adjacent groups
+  const dupFragments = [
+    {
+      id: "d1",
+      text: "First let us examine eigenvalue decomposition for symmetric matrices.",
+    },
+    {
+      id: "d2",
+      text: "Next we will discuss singular value decomposition for rectangular matrices.",
+    },
+  ];
+  const dupGroups = [
+    {
+      ids: ["d1"],
+      translation:
+        "首先我们来研究对称矩阵的特征值分解方法，它可以把对称矩阵正交对角化。",
+    },
+    {
+      ids: ["d2"],
+      translation:
+        "首先我们来研究对称矩阵的特征值分解方法，它可以把对称矩阵正交对角化。接下来我们讨论矩形矩阵的奇异值分解。",
+    },
+  ];
+  const dupIssues = checkTranslationFidelity(dupFragments, dupGroups);
+  assert.ok(
+    dupIssues.some((i) => i.code === "duplicate_adjacent_passage"),
+    "should flag duplicated passage across adjacent groups",
+  );
+  assert.throws(() => validateTranslationFidelity(dupFragments, dupGroups));
+});
+
+test("Valid bilingual math and CS lectures with formulas, code, and acronyms pass with zero false positives", () => {
+  const lectureFragments = [
+    {
+      id: "m1",
+      text: "If f(x) = x^2 + 3x + 2 = (x + 1)(x + 2), then the roots are x = -1 and x = -2.",
+    },
+    {
+      id: "m2",
+      text: "Merge sort runs in O(n log n) time, whereas an HTTP 502 error from the REST API triggers a retry after 250 ms.",
+    },
+    {
+      id: "m3",
+      text: "There are 3 main cases, and we need 2 additional steps using `const x = await fetch(url)` in SQL or JSON workflows.",
+    },
+    {
+      id: "m4",
+      text: "And, you know, if you look at why these things were thought up, they were thought up to solve, you know, polynomial equations you couldn't solve in the number system before. Uh",
+    },
+  ];
+  const lectureGroups = [
+    {
+      ids: ["m1"],
+      translation:
+        "如果 f(x) = x² + 3x + 2 = (x + 1)(x + 2)，那么它的根是 x = -1 和 x = -2。",
+    },
+    {
+      ids: ["m2"],
+      translation:
+        "归并排序的时间复杂度是 O(n log n)，而来自 REST API 的 HTTP 502 错误会在 250 毫秒后触发重试。",
+    },
+    {
+      ids: ["m3"],
+      translation:
+        "这里有三种主要情况，我们需要在 SQL 或 JSON 工作流中使用 `const x = await fetch(url)` 完成另外两个步骤。",
+    },
+    {
+      ids: ["m4"],
+      translation:
+        "如果你看看为什么人们会想到这些概念，它们是为了解出以前数系中无法解出的多项式方程。",
+    },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(lectureFragments, lectureGroups),
+    [],
+  );
+  assert.doesNotThrow(() =>
+    validateTranslationFidelity(lectureFragments, lectureGroups),
+  );
+});
+
+test("Numeric fidelity accepts Chinese place-value, decimal, percentage, fraction, and mixed-scale translations", () => {
+  const validCases = [
+    {
+      english: "There are 200 students in this class.",
+      chinese: "这门课有两百名学生。",
+    },
+    {
+      english: "We observed 1,200 samples.",
+      chinese: "我们观察了一千二百个样本。",
+    },
+    {
+      english: "The error rate is 0.5 percent.",
+      chinese: "错误率是百分之零点五。",
+    },
+    {
+      english: "We observed 1,200 samples in total.",
+      chinese: "我们总共观察了一千二个样本。",
+    },
+    {
+      english: "There are 1,005 items and 12,345 records.",
+      chinese: "这里有一千零五个条目和一万两千三百四十五条记录。",
+    },
+    {
+      english: "We collected 12,000 samples in 2024.",
+      chinese: "我们在二零二四年收集了1.2万个样本。",
+    },
+    {
+      english: "The dataset has 2 million examples and 250,000,000 tokens.",
+      chinese: "这个数据集有两百万个样本和两亿五千万个词元。",
+    },
+    {
+      english: "Pi is approximately 3.14, and accuracy reached 100 percent.",
+      chinese: "圆周率大约是三点一四，准确率达到了百分之百。",
+    },
+    {
+      english: "The probability is 0.25.",
+      chinese: "概率是四分之一。",
+    },
+    {
+      english: "We need 12,000 points.",
+      chinese: "我们需要一点二万个点。",
+    },
+  ];
+
+  for (let i = 0; i < validCases.length; i++) {
+    const { english, chinese } = validCases[i];
+    const f = [{ id: `v${i}`, text: english }];
+    const g = [{ ids: [`v${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected valid numeric translation to pass: "${english}" -> "${chinese}"`,
+    );
+    assert.doesNotThrow(() => validateTranslationFidelity(f, g));
+  }
+});
+
+test("Numeric fidelity avoids false-positive batch failures on ambiguous idiomatic Chinese numeric phrasings", () => {
+  const idiomaticCases = [
+    {
+      english: "The probability is 0.5.",
+      chinese: "概率是一半。",
+    },
+    {
+      english: "About 30% of respondents agreed.",
+      chinese: "大约三成受访者同意。",
+    },
+    {
+      english: "We need 1.5 hours for this experiment.",
+      chinese: "这个实验需要一个半小时。",
+    },
+    {
+      english: "The market size is 2 trillion.",
+      chinese: "市场规模达到两兆。",
+    },
+  ];
+
+  for (let i = 0; i < idiomaticCases.length; i++) {
+    const { english, chinese } = idiomaticCases[i];
+    const f = [{ id: `a${i}`, text: english }];
+    const g = [{ ids: [`a${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected ambiguous Chinese numeric phrasing not to fail batch: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Numeric fidelity rejects wrong numeric values including substring matches", () => {
+  const wrongCases = [
+    {
+      english: "Take 2 samples.",
+      chinese: "取20个样本。",
+    },
+    {
+      english: "Take 12 samples.",
+      chinese: "取312个样本。",
+    },
+    {
+      english: "There are 200 students in this class.",
+      chinese: "这门课有两千名学生。",
+    },
+    {
+      english: "The error rate is 0.5 percent.",
+      chinese: "错误率是百分之五。",
+    },
+    {
+      english: "The error rate is 100 percent.",
+      chinese: "错误率是百分之零点五。",
+    },
+    {
+      english: "Take 2 samples.",
+      chinese: "取2万个样本。",
+    },
+    {
+      english: "2 million samples",
+      chinese: "2 个样本",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有20万个样本。",
+    },
+    {
+      english: "The model has 3 billion parameters.",
+      chinese: "该模型有3个参数。",
+    },
+    {
+      english: "We ran 5 thousand iterations.",
+      chinese: "我们运行了5次迭代。",
+    },
+    {
+      english: "The distance is 2000 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The distance is 1000 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The power is 5000 kW.",
+      chinese: "功率为5千瓦。",
+    },
+    {
+      english: "The power is 5 MW.",
+      chinese: "功率为50兆瓦。",
+    },
+    {
+      english: "Take 12 samples with input x12.",
+      chinese: "使用输入 x12 取 20 个样本。",
+    },
+  ];
+
+  for (let i = 0; i < wrongCases.length; i++) {
+    const { english, chinese } = wrongCases[i];
+    const f = [{ id: `w${i}`, text: english }];
+    const g = [{ ids: [`w${i}`], translation: chinese }];
+    const issues = checkTranslationFidelity(f, g);
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `expected wrong numeric translation to be rejected: "${english}" -> "${chinese}"`,
+    );
+    assert.throws(() => validateTranslationFidelity(f, g));
+  }
+});
+
+test("Numeric fidelity distinguishes metric units and identifiers from standalone numbers", () => {
+  const validUnitAndIdCases = [
+    {
+      english: "The distance is 2 km.",
+      chinese: "距离为2千米。",
+    },
+    {
+      english: "The distance is 2 km.",
+      chinese: "距离为两千米。",
+    },
+    {
+      english: "The distance is 2,000 meters.",
+      chinese: "距离为两千米。",
+    },
+    {
+      english: "The power is 5 kW.",
+      chinese: "功率为5千瓦。",
+    },
+    {
+      english: "The power is 5 kW.",
+      chinese: "功率为五千瓦。",
+    },
+    {
+      english: "The distance is 2km and power is 5kW.",
+      chinese: "距离为2千米，功率为5千瓦。",
+    },
+    {
+      english: "The mass is 2.5 kg and pressure is 1013 hPa.",
+      chinese: "质量为2.5千克，气压为1013百帕。",
+    },
+    {
+      english: "The frequency is 2 GHz and output is 5 MW.",
+      chinese: "频率为2千兆赫，输出为5兆瓦。",
+    },
+    {
+      english: "Use input x12.",
+      chinese: "使用输入 x12。",
+    },
+    {
+      english: "Pass var_12, node2, SHA256, v1.2, and 0x12ff to the function.",
+      chinese: "将 var_12、node2、SHA256、v1.2 和 0x12ff 传入函数。",
+    },
+    {
+      english: "Take 12 samples with input x12.",
+      chinese: "使用输入 x12 取 12 个样本。",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有200万个样本。",
+    },
+    {
+      english: "The dataset has 2 million samples.",
+      chinese: "这个数据集有2 million个样本。",
+    },
+    {
+      english: "The model has 1.5 billion parameters.",
+      chinese: "该模型有15亿个参数。",
+    },
+  ];
+
+  for (let i = 0; i < validUnitAndIdCases.length; i++) {
+    const { english, chinese } = validUnitAndIdCases[i];
+    const f = [{ id: `u${i}`, text: english }];
+    const g = [{ ids: [`u${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected unit/identifier translation to pass: "${english}" -> "${chinese}"`,
+    );
+    assert.doesNotThrow(() => validateTranslationFidelity(f, g));
   }
 });
