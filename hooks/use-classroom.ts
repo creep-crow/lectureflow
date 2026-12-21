@@ -14,7 +14,10 @@ import {
   startClassroomPolling,
   type ClassroomPollResponse,
 } from "@/lib/classroom-polling";
-import { GeminiFailoverController } from "@/lib/gemini-failover";
+import {
+  GeminiFailoverController,
+  type GeminiFailoverCallbacks,
+} from "@/lib/gemini-failover";
 import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
@@ -1019,7 +1022,7 @@ export function useClassroom() {
       setRecordingStartedAt(startTime);
       const connectAbort = new AbortController();
       connectAbortRef.current = connectAbort;
-      const callbacks = {
+      const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
         onFinal: (text: string, at?: number) => {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
@@ -1076,11 +1079,15 @@ export function useClassroom() {
             return;
           handleCaptureHealth(event);
         },
-        onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => {
+        onState: (s) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
           setStatus(s === "stopped" ? "idle" : s);
+          if (s === "reconnecting") {
+            setInterim("");
+          }
           if (s === "stopped") {
+            setInterim("");
             setFallbackActive(false);
             finalizeElapsed();
             publishLevel(0);
@@ -1142,6 +1149,7 @@ export function useClassroom() {
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
         await live.cleanup();
         if (startRunRef.current === runId) {
+          setInterim("");
           setElapsedBoundary(previousElapsed);
           publishLevel(0);
           setFallbackActive(false);
@@ -1157,6 +1165,7 @@ export function useClassroom() {
     } catch (e) {
       if (startRunRef.current !== runId) return;
       if (cancellingConnectRef.current) {
+        setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         setFallbackActive(false);
@@ -1165,6 +1174,7 @@ export function useClassroom() {
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
+        setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         setFallbackActive(false);
