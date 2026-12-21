@@ -893,3 +893,303 @@ test("MicCapture restart during pending addModule or resume preserves the new se
     }
   }
 });
+
+test("GeminiLive gates sustained silence after hangover, preserves pre-roll on onset, and keeps onLevel active", async () => {
+  const fake = setup();
+  const levels = [];
+  const makeFrame = (tag, size = 3200) => {
+    const buf = new ArrayBuffer(size);
+    new Uint8Array(buf).fill(tag);
+    return buf;
+  };
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "ephemeral-gate-test",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel: (n) => levels.push(n),
+      onError: (e) => {
+        throw new Error(e);
+      },
+    },
+    {
+      silenceThreshold: 0.004,
+      hangoverMs: 300, // 3 frames of 3200 bytes (100ms each at 16kHz 16-bit mono)
+      preRollFrames: 2,
+    },
+  );
+  try {
+    await live.start();
+    const audioPackets = () =>
+      fake.sockets[0].sent.filter((p) => p.realtimeInput?.audio);
+
+    // 4 initial silent frames: none should be transmitted, only last 2 kept as pre-roll.
+    for (let i = 1; i <= 4; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: makeFrame(i), rate: 16000, level: 0.001 },
+      });
+    }
+    assert.equal(audioPackets().length, 0);
+    assert.equal(levels.length, 4);
+
+    // Speech onset (frame 5): pre-roll frames 3 & 4 + speech frame 5 are transmitted in order.
+    fake.capture.port.onmessage({
+      data: { buffer: makeFrame(5), rate: 16000, level: 0.05 },
+    });
+    assert.equal(audioPackets().length, 3);
+    assert.deepEqual(
+      audioPackets().map(
+        (p) => Buffer.from(p.realtimeInput.audio.data, "base64")[0],
+      ),
+      [3, 4, 5],
+    );
+
+    // 6 silent frames after speech: first 3 sent during 300ms hangover, last 3 suppressed.
+    for (let i = 6; i <= 11; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: makeFrame(i), rate: 16000, level: 0.002 },
+      });
+    }
+    assert.equal(audioPackets().length, 6);
+    assert.deepEqual(
+      audioPackets().map(
+        (p) => Buffer.from(p.realtimeInput.audio.data, "base64")[0],
+      ),
+      [3, 4, 5, 6, 7, 8],
+    );
+    // onLevel must still have been called on every silent frame.
+    assert.equal(levels.length, 11);
+
+    // Speech resumes (frame 12): pre-roll frames 10 & 11 + frame 12 are transmitted immediately.
+    fake.capture.port.onmessage({
+      data: { buffer: makeFrame(12), rate: 16000, level: 0.04 },
+    });
+    assert.deepEqual(
+      audioPackets().map(
+        (p) => Buffer.from(p.realtimeInput.audio.data, "base64")[0],
+      ),
+      [3, 4, 5, 6, 7, 8, 10, 11, 12],
+    );
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive stops reconnecting and invokes onError once sliding-window or session-wide cap is reached", async () => {
+  // Case 1: Sliding-window rate limit triggers on rapid post-setup disconnects.
+  {
+    const fake = setup();
+    let tokens = 0;
+    const delays = [];
+    const errors = [];
+    const now = 10_000;
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxSessionReconnects: 10,
+        maxReconnectsPerWindow: 2,
+        reconnectWindowMs: 60_000,
+        reconnectBaseDelayMs: 500,
+        reconnectMaxDelayMs: 4_000,
+        now: () => now,
+        random: () => 1,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+      },
+    );
+    try {
+      await live.start();
+      assert.equal(tokens, 1);
+
+      // Post-setup disconnect #1: immediate reconnect (attempt 1 of window).
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 2);
+      assert.deepEqual(delays, []);
+
+      // Post-setup disconnect #2: backed-off reconnect (attempt 2 of window).
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 3);
+      assert.deepEqual(delays, [500]);
+
+      // Post-setup disconnect #3 within window: cap reached, no new token requested, onError invoked.
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 3);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /自动重连/);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Case 2: Session-wide reconnect cap triggers even when disconnects are spread beyond the sliding window.
+  {
+    const fake = setup();
+    let tokens = 0;
+    let clock = 0;
+    const errors = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "session-tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxSessionReconnects: 3,
+        maxReconnectsPerWindow: 2,
+        reconnectWindowMs: 60_000,
+        now: () => clock,
+        random: () => 1,
+        sleep: async () => {},
+      },
+    );
+    try {
+      await live.start();
+      assert.equal(tokens, 1);
+
+      for (let i = 0; i < 3; i++) {
+        clock += 120_000; // Outside sliding window each time
+        fake.sockets.at(-1).close();
+        await tick();
+      }
+      assert.equal(tokens, 4); // 1 initial + 3 reconnects
+      assert.equal(errors.length, 0);
+
+      // 4th disconnect hits session-wide cap (3): must stop without requesting another token.
+      clock += 120_000;
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 4);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /重连上限/);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("GeminiChunks.pump fails fast on 400/401/403/404 and backs off on 429/5xx/network errors", async () => {
+  // Non-retryable 4xx must make only 1 request with zero backoff delay.
+  for (const status of [400, 401, 403, 404]) {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const errors = [];
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async () => {
+          calls++;
+          throw Object.assign(new Error(`HTTP ${status}`), { status });
+        },
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxAttempts: 3,
+        retryBaseDelayMs: 200,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(calls, 1, `status ${status} must fail fast after 1 attempt`);
+      assert.deepEqual(delays, []);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], new RegExp(`HTTP ${status}`));
+    } finally {
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Retryable 429 and 5xx apply exponential backoff (and Retry-After on 429) and succeed on recovery.
+  {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const finals = [];
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async () => {
+          calls++;
+          if (calls === 1)
+            throw Object.assign(new Error("server error"), { status: 503 });
+          if (calls === 2)
+            throw Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfter: "1",
+            });
+          return "Recovered transcript";
+        },
+        onFinal: (text) => finals.push(text),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => {
+          throw new Error(e);
+        },
+      },
+      {
+        maxAttempts: 3,
+        retryBaseDelayMs: 200,
+        retryMaxDelayMs: 2_000,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(calls, 3);
+      assert.deepEqual(delays, [200, 1000]);
+      assert.deepEqual(finals, ["Recovered transcript"]);
+    } finally {
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+});

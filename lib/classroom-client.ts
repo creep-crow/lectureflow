@@ -9,6 +9,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public retryAfter?: string,
   ) {
     super(message);
   }
@@ -42,6 +43,7 @@ export async function api<T>(
     throw new ApiError(
       response.status,
       data?.error || `请求失败（${response.status}），请重试。`,
+      response.headers.get("retry-after") || undefined,
     );
   if (data === undefined)
     throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");

@@ -32,7 +32,11 @@ export async function translationApi<T>(
       typeof body.error === "string"
         ? body.error
         : "流式翻译请求失败。";
-    throw new ApiError(response.status, message);
+    throw new ApiError(
+      response.status,
+      message,
+      response.headers.get("retry-after") || undefined,
+    );
   }
   if (!response.headers.get("content-type")?.includes("text/event-stream"))
     throw new ApiError(502, "接口未返回流式内容，请关闭流式开关后重试。");
@@ -44,6 +48,7 @@ export async function translationApi<T>(
         throw new ApiError(
           event.status || 502,
           event.error || "流式翻译失败。",
+          typeof event.retryAfter === "string" ? event.retryAfter : undefined,
         );
       if (event.type === "result") result = event.data;
       if (

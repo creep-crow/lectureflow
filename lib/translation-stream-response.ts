@@ -28,6 +28,9 @@ export function translationStreamResponse<T>(
             error instanceof HttpError
               ? error.message
               : "流式翻译未完成，原文已保留，请重试。",
+          ...(error instanceof HttpError && error.retryAfter
+            ? { retryAfter: error.retryAfter }
+            : {}),
         });
       } finally {
         if (!canceled) controller.close();

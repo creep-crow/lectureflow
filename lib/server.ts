@@ -4,6 +4,7 @@ export class HttpError extends Error {
   constructor(
     public status: number,
     message: string,
+    public retryAfter?: string,
   ) {
     super(message);
   }
@@ -59,17 +60,26 @@ export function secret(
   if (value.length > 512) throw new HttpError(400, "密钥格式不正确。");
   return value.trim();
 }
-export function json(data: unknown, status = 200) {
+export function json(
+  data: unknown,
+  status = 200,
+  headers?: Record<string, string>,
+) {
   return Response.json(data, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: { "Cache-Control": "no-store", ...headers },
   });
 }
 export async function handle(action: () => Promise<Response>) {
   try {
     return await action();
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError)
+      return json(
+        { error: e.message },
+        e.status,
+        e.retryAfter ? { "Retry-After": e.retryAfter } : undefined,
+      );
     if (e instanceof z.ZodError)
       return json(
         {
@@ -94,9 +104,14 @@ export async function upstream(response: Response, provider: string) {
         : response.status === 404
           ? "模型不可用，请检查模型名称"
           : "服务暂时不可用";
+  const retryAfter =
+    response.status === 429
+      ? response.headers.get("retry-after") || undefined
+      : undefined;
   throw new HttpError(
     response.status === 429 ? 429 : 502,
     provider + "：" + message + "（" + response.status + "）。",
+    retryAfter,
   );
 }
 export const identifier = z.string().uuid();
