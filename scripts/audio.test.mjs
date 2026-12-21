@@ -494,7 +494,7 @@ test("Chunk mode reports when speech began, not when transcription returned", as
       await new Promise((r) => setTimeout(r, 150));
       return "Delayed sentence";
     },
-    onFinal: (_, at) => stamps.push({ at, now: Date.now() }),
+    onFinal: (_, at) => stamps.push({ at, now: performance.now() }),
     onInterim() {},
     onState() {},
     onLevel() {},
@@ -509,7 +509,7 @@ test("Chunk mode reports when speech began, not when transcription returned", as
       fake.capture.port.onmessage({
         data: { buffer: new ArrayBuffer(3200), level: 0 },
       });
-    const spoke = Date.now();
+    const spoke = performance.now();
     for (let i = 0; i < 20; i++)
       fake.capture.port.onmessage({
         data: { buffer: new ArrayBuffer(3200), level: 0.02 },
@@ -934,6 +934,61 @@ test("MicCapture restart during pending addModule or resume preserves the new se
   }
 });
 
+test("GeminiLive.stop resolves early on serverContent.turnComplete without waiting for fallback timeout", async () => {
+  const fake = setup();
+  const finals = [];
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "early-stop",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 2000 },
+  );
+  try {
+    await live.start();
+    const ws = fake.sockets[0];
+    const origSend = ws.send.bind(ws);
+    ws.send = (data) => {
+      origSend(data);
+      if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+        queueMicrotask(() => {
+          ws.message({
+            serverContent: {
+              inputTranscription: { text: "Trailing sentence." },
+              turnComplete: true,
+            },
+          });
+        });
+      }
+    };
+    const startedStop = performance.now();
+    await live.stop();
+    const stopElapsed = performance.now() - startedStop;
+    assert.ok(
+      stopElapsed < 500,
+      `Expected early turnComplete resolution, took ${stopElapsed}ms`,
+    );
+    assert.deepEqual(finals, ["Trailing sentence."]);
+    assert.equal(fake.track.stopped, true);
+    assert.equal(fake.audio.state, "closed");
+    assert.equal(states.at(-1), "stopped");
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
 test("MicCapture falls back to default microphone on OverconstrainedError and mapMicError localizes OverconstrainedError", async () => {
   const fake = setup();
   const requests = [];
@@ -984,6 +1039,87 @@ test("MicCapture falls back to default microphone on OverconstrainedError and ma
     assert.match(mapMicError(err).message, /所选麦克风不可用/);
   } finally {
     await mic.release();
+    fake.restore();
+  }
+});
+
+test("GeminiLive.stop buffers multi-packet unfinished inputTranscription until explicit completion and commits once", async () => {
+  const fake = setup();
+  const finals = [];
+  const partials = [];
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "multipacket-stop",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim: (t) => partials.push(t),
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 2000 },
+  );
+  try {
+    await live.start();
+    const ws = fake.sockets[0];
+    let stopResolved = false;
+    const origSend = ws.send.bind(ws);
+    let sawStreamEnd = false;
+    ws.send = (data) => {
+      origSend(data);
+      if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+        sawStreamEnd = true;
+      }
+    };
+
+    const startedStop = performance.now();
+    const stopPromise = live.stop().then(() => {
+      stopResolved = true;
+    });
+    // Wait for mic.flush() + audioStreamEnd to be sent.
+    for (let i = 0; i < 20 && !sawStreamEnd; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(sawStreamEnd, true);
+
+    // Packet 1: unfinished trailing transcription must NOT close socket or commit early.
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "First part", finished: false },
+      },
+    });
+    await tick();
+    assert.equal(stopResolved, false, "stop() must keep waiting after finished:false");
+    assert.equal(ws.readyState, 1, "socket must remain open for subsequent chunks");
+    assert.deepEqual(finals, [], "unfinished chunk must not be committed yet");
+    assert.equal(partials.at(-1), "First part");
+
+    // Packet 2: explicit completion finalizes the full utterance once.
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "finishes here.", finished: true },
+        turnComplete: true,
+      },
+    });
+    await stopPromise;
+    const stopElapsed = performance.now() - startedStop;
+    assert.ok(
+      stopElapsed < 1000,
+      `Expected prompt completion after finished:true, took ${stopElapsed}ms`,
+    );
+    assert.deepEqual(finals, ["First part finishes here."]);
+    assert.equal(partials.at(-1), "");
+    assert.equal(fake.track.stopped, true);
+    assert.equal(fake.audio.state, "closed");
+    assert.equal(states.at(-1), "stopped");
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
     fake.restore();
   }
 });
@@ -1103,6 +1239,144 @@ test("MicCapture recovers AudioContext suspension via onstatechange, visibilityc
   }
 });
 
+test("GeminiLive.stop flushes unfinished inputTranscription once on socket close or timeout ceiling", async () => {
+  // Case 1: socket closes after unfinished chunk
+  {
+    const fake = setup();
+    const finals = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "close-flush",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (t) => finals.push(t),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError() {},
+      },
+      { finalizationTimeoutMs: 2000 },
+    );
+    try {
+      await live.start();
+      const ws = fake.sockets[0];
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+          queueMicrotask(() => {
+            ws.message({
+              serverContent: {
+                inputTranscription: { text: "Cut off by close", finished: false },
+              },
+            });
+            ws.close();
+          });
+        }
+      };
+      const startedStop = performance.now();
+      await live.stop();
+      assert.ok(performance.now() - startedStop < 1000);
+      assert.deepEqual(finals, ["Cut off by close"]);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Case 2: timeout ceiling reached after unfinished chunk
+  {
+    const fake = setup();
+    const finals = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "timeout-flush",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (t) => finals.push(t),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError() {},
+      },
+      { finalizationTimeoutMs: 60 },
+    );
+    try {
+      await live.start();
+      const ws = fake.sockets[0];
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+          queueMicrotask(() => {
+            ws.message({
+              serverContent: {
+                inputTranscription: {
+                  text: "First part",
+                  finished: false,
+                },
+              },
+            });
+            ws.message({
+              serverContent: {
+                inputTranscription: {
+                  text: "second part",
+                  finished: false,
+                },
+              },
+            });
+          });
+        }
+      };
+      await live.stop();
+      assert.deepEqual(finals, ["First part second part"]);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("GeminiLive.stop falls back to bounded timeout when server sends neither turnComplete nor close", async () => {
+  const fake = setup();
+  const states = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "timeout-stop",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    { finalizationTimeoutMs: 60 },
+  );
+  try {
+    await live.start();
+    const startedStop = performance.now();
+    await live.stop();
+    const stopElapsed = performance.now() - startedStop;
+    assert.ok(
+      stopElapsed >= 50 && stopElapsed < 500,
+      `Expected bounded timeout fallback, took ${stopElapsed}ms`,
+    );
+    assert.equal(fake.track.stopped, true);
+    assert.equal(fake.audio.state, "closed");
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
 test("MicCapture emits stalled/recovered on track mute/unmute and forwards health events through GeminiLive and GeminiChunks", async () => {
   const fake = setup();
   const liveHealth = [];
@@ -1162,6 +1436,127 @@ test("MicCapture emits stalled/recovered on track mute/unmute and forwards healt
   }
 });
 
+test("GeminiLive.stop during reconnect waits for setupComplete to flush pending frames before audioStreamEnd", async () => {
+  const fake = setup();
+  let releaseToken;
+  let tokenCount = 0;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => {
+        tokenCount++;
+        if (tokenCount === 2) {
+          await new Promise((r) => {
+            releaseToken = r;
+          });
+        }
+        return {
+          token: "tok-" + tokenCount,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 100, reconnectFlushTimeoutMs: 1000 },
+  );
+  try {
+    await live.start();
+    // Drop first socket to trigger reconnect
+    fake.sockets[0].close();
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Buffer audio frame while reconnecting
+    fake.capture.port.onmessage({
+      data: { buffer: new Uint8Array([1, 2, 3, 4]).buffer, level: 0.05 },
+    });
+
+    const stopPromise = live.stop();
+    // Wait past mic.flush() so stop is awaiting reconnect flush
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(fake.track.stopped, true);
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Allow reconnect to complete
+    releaseToken();
+    await tick();
+    await tick();
+    const ws2 = fake.sockets[1];
+    assert.ok(ws2, "second WebSocket should be established");
+    ws2.message({ serverContent: { turnComplete: true } });
+
+    await stopPromise;
+    const audioPackets = ws2.sent.filter((p) => p.realtimeInput?.audio);
+    const endIdx = ws2.sent.findIndex((p) => p.realtimeInput?.audioStreamEnd);
+    assert.equal(audioPackets.length, 1, "pending frame must be flushed");
+    assert.ok(endIdx > 1, "audioStreamEnd must be sent after flushed frames");
+    assert.deepEqual(errors, []);
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    releaseToken?.();
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive.stop during reconnect releases microphone and reports error when reconnect times out", async () => {
+  const fake = setup();
+  let tokenCount = 0;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => {
+        tokenCount++;
+        if (tokenCount >= 2) {
+          // Hang forever during reconnect
+          await new Promise(() => {});
+        }
+        return {
+          token: "tok-" + tokenCount,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 50, reconnectFlushTimeoutMs: 80 },
+  );
+  try {
+    await live.start();
+    fake.sockets[0].close();
+    await tick();
+    fake.capture.port.onmessage({
+      data: { buffer: new Uint8Array([5, 6, 7, 8]).buffer, level: 0.05 },
+    });
+
+    const startedStop = performance.now();
+    await live.stop();
+    const elapsed = performance.now() - startedStop;
+    assert.ok(
+      elapsed < 600,
+      `Expected prompt stop on reconnect timeout, took ${elapsed}ms`,
+    );
+    assert.equal(fake.track.stopped, true);
+    assert.equal(fake.audio.state, "closed");
+    assert.equal(errors.length, 1);
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
 test("MicCapture frame-stall watchdog detects missing PCM frames, zeroes level, and recovers when frames resume", async () => {
   const fake = setup();
   const healthEvents = [];
@@ -1202,6 +1597,170 @@ test("MicCapture frame-stall watchdog detects missing PCM frames, zeroes level, 
   } finally {
     await mic.release();
     fake.restore();
+  }
+});
+
+test("GeminiLive.stop during reconnect backoff clears backoff timer and stops promptly", async () => {
+  // Case 1: Stop during reconnect backoff with no pending audio clears timer immediately.
+  {
+    const fake = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const backoffHandles = [];
+    const clearedHandles = new Set();
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const handle = origSetTimeout(fn, ms, ...args);
+      if (ms >= 30_000) backoffHandles.push(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      clearedHandles.add(handle);
+      return origClearTimeout(handle);
+    };
+
+    let tokens = 0;
+    const states = [];
+    const errors = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "backoff-tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        reconnectBaseDelayMs: 60_000,
+        reconnectMaxDelayMs: 60_000,
+        random: () => 1,
+      },
+    );
+    try {
+      await live.start();
+      assert.equal(tokens, 1);
+
+      // Disconnect #1 reconnects immediately and records a recent reconnect timestamp.
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 2);
+
+      // Disconnect #2 enters the 60s reconnect backoff timer.
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(backoffHandles.length, 1, "expected reconnect backoff timer to be scheduled");
+      assert.equal(tokens, 2);
+
+      // Silent frames during reconnect are gated out and must not block stop().
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.001 },
+      });
+
+      const startedStop = performance.now();
+      await live.stop();
+      const elapsed = performance.now() - startedStop;
+      assert.ok(
+        elapsed < 500,
+        `Expected stop() during backoff to resolve promptly, took ${elapsed}ms`,
+      );
+      assert.ok(
+        clearedHandles.has(backoffHandles[0]),
+        "stop() must clear the active reconnect backoff timer",
+      );
+      assert.equal(tokens, 2, "must not request another token after stop()");
+      assert.equal(fake.track.stopped, true);
+      assert.equal(fake.audio.state, "closed");
+      assert.equal(states.filter((s) => s === "stopped").length, 1);
+      assert.deepEqual(errors, []);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Case 2: Stop during reconnect backoff with buffered speech times out reconnectFlushTimeoutMs and clears timer.
+  {
+    const fake = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const backoffHandles = [];
+    const clearedHandles = new Set();
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const handle = origSetTimeout(fn, ms, ...args);
+      if (ms >= 30_000) backoffHandles.push(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      clearedHandles.add(handle);
+      return origClearTimeout(handle);
+    };
+
+    let tokens = 0;
+    const states = [];
+    const errors = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "backoff-pending-tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        reconnectBaseDelayMs: 60_000,
+        reconnectMaxDelayMs: 60_000,
+        reconnectFlushTimeoutMs: 80,
+        finalizationTimeoutMs: 50,
+        random: () => 1,
+      },
+    );
+    try {
+      await live.start();
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(tokens, 2);
+
+      // Disconnect #2 enters 60s reconnect backoff.
+      fake.sockets.at(-1).close();
+      await tick();
+      assert.equal(backoffHandles.length, 1);
+
+      // Speech frame buffers into pending while in backoff.
+      fake.capture.port.onmessage({
+        data: { buffer: new Uint8Array([9, 8, 7, 6]).buffer, rate: 16000, level: 0.05 },
+      });
+
+      const startedStop = performance.now();
+      await live.stop();
+      const elapsed = performance.now() - startedStop;
+      assert.ok(
+        elapsed < 600,
+        `Expected stop() with pending audio in backoff to bound wait, took ${elapsed}ms`,
+      );
+      assert.ok(
+        clearedHandles.has(backoffHandles[0]),
+        "stop() must clear the reconnect backoff timer after flush timeout",
+      );
+      assert.equal(tokens, 2);
+      assert.equal(errors.length, 1);
+      assert.equal(states.filter((s) => s === "stopped").length, 1);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      await live.cleanup();
+      fake.restore();
+    }
   }
 });
 
@@ -1288,6 +1847,56 @@ test("GeminiLive gates sustained silence after hangover, preserves pre-roll on o
     );
   } finally {
     await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiChunks.stop emits stopped exactly once and uses monotonic performance.now across Date.now jumps", async () => {
+  const fake = setup();
+  const states = [];
+  const stamps = [];
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now.bind(performance);
+  let fakeWall = 1_700_000_000_000;
+  let fakeMono = 10_000;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+
+  const recorder = new GeminiChunks({
+    transcribe: async () => "Hello monotonic",
+    onFinal: (_, at) => stamps.push(at),
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => {
+      throw new Error(e);
+    },
+  });
+  try {
+    await recorder.start();
+    // Simulate a huge backward NTP clock jump in Date.now
+    fakeWall -= 3_600_000;
+    fakeMono = 12_500;
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), level: 0.02 },
+    });
+    await recorder.stop();
+    // Calling stop() and cleanup() again must not emit duplicate stopped transitions
+    await recorder.stop();
+    await recorder.cleanup();
+
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      `Expected exactly one stopped transition, got ${JSON.stringify(states)}`,
+    );
+    assert.equal(stamps.length, 1);
+    // 12500 - 100ms (3200 bytes / 32000 B/s) = 12400
+    assert.equal(stamps[0], 12_400);
+  } finally {
+    Date.now = origDateNow;
+    performance.now = origPerfNow;
+    await recorder.cleanup();
     fake.restore();
   }
 });
@@ -2804,7 +3413,7 @@ test("GeminiLive reports speech-onset timestamp preceding final arrival time and
       model: "gemini-3.5-transcribe-live",
       config: {},
     }),
-    onFinal: (text, at) => stamps.push({ text, at, now: Date.now() }),
+    onFinal: (text, at) => stamps.push({ text, at, now: performance.now() }),
     onInterim() {},
     onState() {},
     onLevel() {},
@@ -2822,7 +3431,7 @@ test("GeminiLive reports speech-onset timestamp preceding final arrival time and
     await new Promise((r) => setTimeout(r, 40));
 
     // Non-silent frame (3200 bytes = 100 ms) marks speech onset.
-    const spoke = Date.now();
+    const spoke = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -2848,7 +3457,7 @@ test("GeminiLive reports speech-onset timestamp preceding final arrival time and
 
     // Speech onset must reset after finalization for the next utterance.
     await new Promise((r) => setTimeout(r, 50));
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -2898,7 +3507,7 @@ test("GeminiLive isolates pendingInput, interim display, and speechAt per socket
     const first = fake.sockets[0];
 
     // Speech onset on first socket before handoff.
-    const spokeFirst = Date.now();
+    const spokeFirst = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -2911,7 +3520,7 @@ test("GeminiLive isolates pendingInput, interim display, and speechAt per socket
     const second = fake.sockets[1];
 
     // Speech onset on second socket after handoff.
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3050,7 +3659,7 @@ test("GeminiLive defers new socket finals until draining old socket finishes its
     const first = fake.sockets[0];
 
     // Old socket starts an utterance and receives an unfinished partial before goAway.
-    const spokeFirst = Date.now();
+    const spokeFirst = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3069,7 +3678,7 @@ test("GeminiLive defers new socket finals until draining old socket finishes its
     const second = fake.sockets[1];
 
     // New socket starts and finishes a full sentence BEFORE the old socket finishes.
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3143,7 +3752,7 @@ test("GeminiLive flushes draining old socket and deferred new socket finals in o
     const first = fake.sockets[0];
 
     // Old socket starts an utterance and has unfinished text before goAway.
-    const spokeFirst = Date.now();
+    const spokeFirst = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3162,7 +3771,7 @@ test("GeminiLive flushes draining old socket and deferred new socket finals in o
     const second = fake.sockets[1];
 
     // New socket finishes a full sentence while old socket remains silent.
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3226,7 +3835,7 @@ test("GeminiLive defers new socket finals when draining old socket detected spee
     const first = fake.sockets[0];
 
     // Old socket receives a non-silent audio frame (recording speechAt) with NO interim text before goAway.
-    const spokeFirst = Date.now();
+    const spokeFirst = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3239,7 +3848,7 @@ test("GeminiLive defers new socket finals when draining old socket detected spee
     const second = fake.sockets[1];
 
     // New socket starts and finishes a full sentence BEFORE old socket sends any text.
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3328,7 +3937,7 @@ test("GeminiLive flushes deferred new socket finals on 1.5s timeout when drainin
     const second = fake.sockets[1];
 
     // New socket finishes a full sentence while old socket remains completely silent.
-    const spokeSecond = Date.now();
+    const spokeSecond = performance.now();
     fake.capture.port.onmessage({
       data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
     });
@@ -3367,5 +3976,185 @@ test("GeminiLive flushes deferred new socket finals on 1.5s timeout when drainin
   } finally {
     await live.cleanup();
     fake.restore();
+  }
+});
+
+test("GeminiLive.stop during active goAway drain preserves per-socket buffers and commits old socket tail before new socket", async () => {
+  // Case 1: New socket completes first during stop(), stop() waits for draining old socket and commits in order.
+  {
+    const fake = setup();
+    let tokens = 0;
+    const finals = [];
+    const errors = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (text, at) => finals.push({ text, at }),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      { finalizationTimeoutMs: 2000 },
+    );
+    try {
+      await live.start();
+      const first = fake.sockets[0];
+
+      const spokeFirst = performance.now();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+      });
+      first.message({
+        serverContent: {
+          inputTranscription: { text: "Old socket tail", finished: false },
+        },
+      });
+      await tick();
+      await new Promise((r) => setTimeout(r, 40));
+
+      first.message({ goAway: { timeLeft: "5s" } });
+      await tick();
+      assert.equal(fake.sockets.length, 2);
+      const second = fake.sockets[1];
+
+      const spokeSecond = performance.now();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+      });
+      second.message({
+        serverContent: {
+          inputTranscription: { text: "New socket", finished: false },
+        },
+      });
+      await tick();
+
+      let sawStreamEnd = false;
+      const origSend = second.send.bind(second);
+      second.send = (data) => {
+        origSend(data);
+        if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+          sawStreamEnd = true;
+        }
+      };
+
+      let stopResolved = false;
+      const startedStop = performance.now();
+      const stopPromise = live.stop().then(() => {
+        stopResolved = true;
+      });
+      for (let i = 0; i < 20 && !sawStreamEnd; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(sawStreamEnd, true);
+
+      // New socket finishes first during stop(), but stop() must keep waiting for the draining old socket.
+      second.message({
+        serverContent: {
+          inputTranscription: { text: "finishes first.", finished: true },
+          turnComplete: true,
+        },
+      });
+      await tick();
+      assert.equal(
+        stopResolved,
+        false,
+        "stop() must wait for draining old socket before resolving",
+      );
+      assert.deepEqual(
+        finals,
+        [],
+        "new socket final must remain deferred until draining old socket finishes",
+      );
+
+      // Old socket now sends its trailing completion -> both commit in chronological order and stop() resolves promptly.
+      first.message({
+        serverContent: {
+          inputTranscription: { text: "completes second.", finished: true },
+          turnComplete: true,
+        },
+      });
+      await stopPromise;
+      const elapsed = performance.now() - startedStop;
+      assert.ok(
+        elapsed < 1000,
+        `Expected prompt stop resolution after both sockets finalized, took ${elapsed}ms`,
+      );
+      assert.deepEqual(
+        finals.map((f) => f.text),
+        ["Old socket tail completes second.", "New socket finishes first."],
+      );
+      assert.ok(finals[0].at <= spokeFirst);
+      assert.ok(finals[1].at > finals[0].at && finals[1].at <= spokeSecond);
+      assert.deepEqual(errors, []);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Case 2: Both sockets remain unfinalized until stop() timeout -> promotes old socket before new socket in order.
+  {
+    const fake = setup();
+    let tokens = 0;
+    const finals = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "tok-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (text, at) => finals.push({ text, at }),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError() {},
+      },
+      { finalizationTimeoutMs: 60 },
+    );
+    try {
+      await live.start();
+      const first = fake.sockets[0];
+
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+      });
+      first.message({
+        serverContent: {
+          inputTranscription: { text: "Old buffered", finished: false },
+        },
+      });
+      await tick();
+      await new Promise((r) => setTimeout(r, 30));
+
+      first.message({ goAway: { timeLeft: "5s" } });
+      await tick();
+      const second = fake.sockets[1];
+
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+      });
+      second.message({
+        serverContent: {
+          inputTranscription: { text: "New buffered", finished: false },
+        },
+      });
+      await tick();
+
+      await live.stop();
+      assert.deepEqual(
+        finals.map((f) => f.text),
+        ["Old buffered", "New buffered"],
+      );
+      assert.ok(finals[1].at > finals[0].at);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
   }
 });

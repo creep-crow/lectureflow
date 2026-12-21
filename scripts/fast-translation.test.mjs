@@ -1187,6 +1187,67 @@ test("completedContext and refinementWindow stay bounded as transcript length gr
   );
 });
 
+test("Segments completing draft translation during FastTranslator.finish() are rescheduled for refinement instead of stranded", async () => {
+  let releaseRefineA;
+  const refineAGate = new Promise((r) => {
+    releaseRefineA = r;
+  });
+  let releaseDraftB;
+  const draftBGate = new Promise((r) => {
+    releaseDraftB = r;
+  });
+  let refineCalls = 0;
+  const f = fixture(
+    {
+      translate: async (fragment) => {
+        if (fragment.id === "b") return await draftBGate;
+        return "初译" + fragment.id;
+      },
+      refine: async (window) => {
+        refineCalls++;
+        f.refines.push(window);
+        if (refineCalls === 1) {
+          await refineAGate;
+        }
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "润色" + window.fragments.map((r) => r.id).join("+"),
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 25, maxWait: 50 },
+  );
+  try {
+    // Session 1: segment "a" completes draft and enters finish() polishing.
+    f.append("a", "This happens because");
+    await delay();
+    const finishing = f.translator.finish();
+    await delay();
+    assert.equal(refineCalls, 1);
+
+    // User resumes recording while finish() is polishing "a": segment "b" arrives.
+    f.append("b", "the radius changes.");
+    await delay();
+
+    // "a" finishes polishing while "b" completes its draft; "b" must be refined
+    // (either during finish() or via finish().finally() rescheduling) and never stranded.
+    releaseRefineA();
+    await Promise.resolve();
+    releaseDraftB("初译b");
+    await finishing;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(refineCalls, 2, "segment b must be refined and not stranded");
+    assert.equal(f.rows()[0].chinese, "润色a+b");
+    assert.deepEqual(f.rows()[0].translation_group, ["a", "b"]);
+  } finally {
+    releaseRefineA?.();
+    releaseDraftB?.("初译b");
+    f.translator.dispose();
+  }
+});
 test("Concurrent draft dispatch supplies in-flight English lookback in source order (S3a)", async () => {
   for (const concurrency of [2, 3, 4, 5, 6]) {
     const gates = new Map();
