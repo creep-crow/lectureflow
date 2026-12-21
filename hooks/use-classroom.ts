@@ -1,5 +1,5 @@
 "use client";
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { api, ApiError, readFullClassroom } from "@/lib/classroom-client";
 import {
   analysesChanged,
@@ -89,8 +89,8 @@ export function useClassroom() {
       "idle" | "connecting" | "live" | "reconnecting" | "stopping"
     >("idle"),
     [interim, setInterim] = useState(""),
-    [level, setLevel] = useState(0),
-    [elapsed, setElapsed] = useState(0),
+    [elapsedBase, setElapsedBase] = useState(0),
+    [recordingStartedAt, setRecordingStartedAt] = useState(0),
     [demo, setDemoState] = useState(false),
     [unsaved, setUnsaved] = useState(0),
     [syncPaused, setSyncPaused] = useState(false),
@@ -108,6 +108,9 @@ export function useClassroom() {
     recorder = useRef<GeminiLive | GeminiChunks | null>(null),
     started = useRef(0),
     offset = useRef(0),
+    elapsedRef = useRef(0),
+    levelRef = useRef(0),
+    levelListeners = useRef(new Set<() => void>()),
     loading = useRef(0),
     queue = useRef(
       new Map<string, { classroomId: string; segment: Segment }>(),
@@ -138,7 +141,7 @@ export function useClassroom() {
     setSettingsState(reset);
     return reset;
   }
-  function poolFor(config: Settings) {
+  const poolFor = useCallback((config: Settings) => {
     const keys = translationKeys(config);
     const signature = JSON.stringify([
       config.translationUrl,
@@ -152,7 +155,35 @@ export function useClassroom() {
         pool: new TranslationKeyPool(keys, config.translationConcurrency),
       };
     return keyPool.current.pool;
-  }
+  }, []);
+  const publishLevel = useCallback((next: number) => {
+    if (levelRef.current === next) return;
+    levelRef.current = next;
+    for (const listener of levelListeners.current) listener();
+  }, []);
+  const subscribeLevel = useCallback((listener: () => void) => {
+    levelListeners.current.add(listener);
+    return () => {
+      levelListeners.current.delete(listener);
+    };
+  }, []);
+  const getLevel = useCallback(() => levelRef.current, []);
+  const setElapsedBoundary = useCallback((ms: number) => {
+    started.current = 0;
+    offset.current = ms;
+    elapsedRef.current = ms;
+    setElapsedBase(ms);
+    setRecordingStartedAt(0);
+  }, []);
+  const finalizeElapsed = useCallback(() => {
+    if (!started.current) return;
+    const total = offset.current + Math.max(0, Date.now() - started.current);
+    started.current = 0;
+    offset.current = total;
+    elapsedRef.current = total;
+    setElapsedBase(total);
+    setRecordingStartedAt(0);
+  }, []);
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
@@ -242,147 +273,150 @@ export function useClassroom() {
     flushing.current = task;
     return task;
   }, [report]);
-  function semanticFor(id: string) {
-    if (semantic.current && semanticId.current === id) return semantic.current;
-    semantic.current?.dispose();
-    semanticId.current = id;
-    function requestTranslation<T>(
-      path: string,
-      payload: Record<string, unknown>,
-    ) {
-      const config = { ...settingsRef.current };
-      return poolFor(config).run((key) =>
-        translationApi<T>(
-          path,
-          {
-            method: "POST",
-            signal: AbortSignal.timeout(
-              config.translationStream || config.translationThinking
-                ? 180000
-                : 55000,
-            ),
-            headers: key ? { "x-translation-key": key } : {},
-            body: JSON.stringify({
-              ...payload,
-              model: config.translationModel,
-              baseUrl: config.translationUrl,
-              protocol: config.translationProtocol,
-              stream: config.translationStream,
-              thinking: config.translationThinking,
-              thinkingControl: config.translationThinkingControl,
-            }),
-          },
-          config.translationStream,
-          (event) => {
-            if (currentRef.current?.id !== id) return;
-            setThinkingActive(event.thinking);
-            if (event.characters)
-              setStreamCharacters((n) => n + event.characters);
-          },
-        ),
-      );
-    }
-    semantic.current = new FastTranslator({
-      concurrency: () => poolFor(settingsRef.current).concurrency,
-      snapshot: () => segmentsRef.current,
-      translate: async (fragment, context) => {
-        const result = await requestTranslation<{ translation: string }>(
-          "/api/translate",
-          { text: fragment.text, context: JSON.stringify(context) },
+  const semanticFor = useCallback(
+    (id: string) => {
+      if (semantic.current && semanticId.current === id)
+        return semantic.current;
+      semantic.current?.dispose();
+      semanticId.current = id;
+      function requestTranslation<T>(
+        path: string,
+        payload: Record<string, unknown>,
+      ) {
+        const config = { ...settingsRef.current };
+        return poolFor(config).run((key) =>
+          translationApi<T>(
+            path,
+            {
+              method: "POST",
+              signal: AbortSignal.timeout(
+                config.translationStream || config.translationThinking
+                  ? 180000
+                  : 55000,
+              ),
+              headers: key ? { "x-translation-key": key } : {},
+              body: JSON.stringify({
+                ...payload,
+                model: config.translationModel,
+                baseUrl: config.translationUrl,
+                protocol: config.translationProtocol,
+                stream: config.translationStream,
+                thinking: config.translationThinking,
+                thinkingControl: config.translationThinkingControl,
+              }),
+            },
+            config.translationStream,
+            (event) => {
+              if (currentRef.current?.id !== id) return;
+              setThinkingActive(event.thinking);
+              if (event.characters)
+                setStreamCharacters((n) => n + event.characters);
+            },
+          ),
         );
-        return result.translation;
-      },
-      refine: async (window) => {
-        const result = await requestTranslation<{ groups: TranslationGroup[] }>(
-          "/api/translate/segments",
-          {
+      }
+      semantic.current = new FastTranslator({
+        concurrency: () => poolFor(settingsRef.current).concurrency,
+        snapshot: () => segmentsRef.current,
+        translate: async (fragment, context) => {
+          const result = await requestTranslation<{ translation: string }>(
+            "/api/translate",
+            { text: fragment.text, context: JSON.stringify(context) },
+          );
+          return result.translation;
+        },
+        refine: async (window) => {
+          const result = await requestTranslation<{
+            groups: TranslationGroup[];
+          }>("/api/translate/segments", {
             fragments: window.fragments,
             drafts: window.drafts,
             context: JSON.stringify(window.context),
             force: true,
-          },
-        );
-        return result.groups;
-      },
-      onDraft: (fragment, translation) => {
-        if (currentRef.current?.id !== id) return;
-        let anchor: Segment | undefined;
-        updateSegments((rows) =>
-          rows.map((s) => {
-            if (s.id === fragment.id) {
-              anchor = {
-                ...s,
-                chinese: translation,
-                translation_group: [],
-                translationError: false,
-                refinementError: false,
-              };
-              return anchor;
-            }
-            return s;
-          }),
-        );
-        if (anchor) enqueue(id, anchor);
-        void flush();
-      },
-      onRefined: async (window, groups) => {
-        if (
-          currentRef.current?.id !== id ||
-          !snapshotMatches(segmentsRef.current, window.expected)
-        )
-          return;
-        const included = new Set(window.expected.map((r) => r.id));
-        // Wait for initial translations to be saved; never re-upload stale prior groups.
-        if (
-          !(await drainSaves(
-            () => queue.current,
-            flush,
-            () => !!flushing.current,
-            included,
-          ))
-        )
-          throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
-        if (!snapshotMatches(segmentsRef.current, window.expected)) return;
-        await api("/api/classrooms/" + id + "/refine", {
-          method: "POST",
-          body: JSON.stringify({ expected: window.expected, groups }),
-        });
-        if (currentRef.current?.id !== id) return;
-        updateSegments((rows) =>
-          applyRefinement(rows, window.expected, groups),
-        );
-      },
-      onPending: (count, polishing) => {
-        pendingRef.current = count + (polishing ? 1 : 0);
-        setTranslationPending(pendingRef.current);
-        setDraftPending(count);
-        setRefining(polishing);
-        if (!pendingRef.current) setThinkingActive(false);
-      },
-      onError: (message, ids, stage) => {
-        if (currentRef.current?.id !== id) return;
-        updateSegments((rows) =>
-          rows.map((s) =>
-            ids.includes(s.id)
-              ? {
+          });
+          return result.groups;
+        },
+        onDraft: (fragment, translation) => {
+          if (currentRef.current?.id !== id) return;
+          let anchor: Segment | undefined;
+          updateSegments((rows) =>
+            rows.map((s) => {
+              if (s.id === fragment.id) {
+                anchor = {
                   ...s,
-                  ...(stage === "draft"
-                    ? { translationError: true }
-                    : { refinementError: true }),
-                }
-              : s,
-          ),
-        );
-        setError(
-          message +
-            (stage === "draft"
-              ? " 原文仍保留，可重试翻译。"
-              : " 初译仍保留，可重试整理译文。"),
-        );
-      },
-    });
-    return semantic.current;
-  }
+                  chinese: translation,
+                  translation_group: [],
+                  translationError: false,
+                  refinementError: false,
+                };
+                return anchor;
+              }
+              return s;
+            }),
+          );
+          if (anchor) enqueue(id, anchor);
+          void flush();
+        },
+        onRefined: async (window, groups) => {
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return;
+          const included = new Set(window.expected.map((r) => r.id));
+          // Wait for initial translations to be saved; never re-upload stale prior groups.
+          if (
+            !(await drainSaves(
+              () => queue.current,
+              flush,
+              () => !!flushing.current,
+              included,
+            ))
+          )
+            throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
+          if (!snapshotMatches(segmentsRef.current, window.expected)) return;
+          await api("/api/classrooms/" + id + "/refine", {
+            method: "POST",
+            body: JSON.stringify({ expected: window.expected, groups }),
+          });
+          if (currentRef.current?.id !== id) return;
+          updateSegments((rows) =>
+            applyRefinement(rows, window.expected, groups),
+          );
+        },
+        onPending: (count, polishing) => {
+          pendingRef.current = count + (polishing ? 1 : 0);
+          setTranslationPending(pendingRef.current);
+          setDraftPending(count);
+          setRefining(polishing);
+          if (!pendingRef.current) setThinkingActive(false);
+        },
+        onError: (message, ids, stage) => {
+          if (currentRef.current?.id !== id) return;
+          updateSegments((rows) =>
+            rows.map((s) =>
+              ids.includes(s.id)
+                ? {
+                    ...s,
+                    ...(stage === "draft"
+                      ? { translationError: true }
+                      : { refinementError: true }),
+                  }
+                : s,
+            ),
+          );
+          setError(
+            message +
+              (stage === "draft"
+                ? " 原文仍保留，可重试翻译。"
+                : " 初译仍保留，可重试整理译文。"),
+          );
+        },
+      });
+      return semantic.current;
+    },
+    [enqueue, flush, poolFor, updateSegments],
+  );
   function resetSemantic() {
     semantic.current?.dispose();
     semantic.current = null;
@@ -423,7 +457,7 @@ export function useClassroom() {
           );
           setNotes(data.classroom.notes);
           applyAnalyses(data.analyses);
-          setElapsed(data.segments.at(-1)?.offset_ms || 0);
+          setElapsedBoundary(data.segments.at(-1)?.offset_ms || 0);
         }
       })
       .catch((e) => {
@@ -452,15 +486,7 @@ export function useClassroom() {
       void recorder.current?.cleanup();
       semantic.current?.dispose();
     };
-  }, [applyAnalyses, flush, report, updateSegments]);
-  useEffect(() => {
-    if (status === "idle") return;
-    const timer = setInterval(
-      () => setElapsed(offset.current + Date.now() - started.current),
-      500,
-    );
-    return () => clearInterval(timer);
-  }, [status]);
+  }, [applyAnalyses, flush, report, setElapsedBoundary, updateSegments]);
   const currentId = current?.id;
   useEffect(() => {
     if (!currentId || demo) return;
@@ -535,7 +561,7 @@ export function useClassroom() {
       applyAnalyses(first!.analyses);
       setDemo(false);
       setDirty(false);
-      setElapsed(all.at(-1)?.offset_ms || 0);
+      setElapsedBoundary(all.at(-1)?.offset_ms || 0);
     } catch (e) {
       report(e);
     } finally {
@@ -556,7 +582,7 @@ export function useClassroom() {
     updateSegments(() => []);
     setNotes("");
     applyAnalyses([]);
-    setElapsed(0);
+    setElapsedBoundary(0);
     setDemo(false);
     setDirty(false);
     return row;
@@ -565,6 +591,7 @@ export function useClassroom() {
     if (busy || status !== "idle") return;
     setError("");
     setBusy(true);
+    let previousElapsed = elapsedRef.current;
     try {
       let c = currentRef.current;
       let fresh = false;
@@ -573,15 +600,23 @@ export function useClassroom() {
           "英语课堂 · " + new Date().toLocaleString("zh-CN"),
         );
         fresh = true;
+        previousElapsed = 0;
       }
       const id = c.id;
       const translator = semanticFor(id);
       const last = segmentsRef.current.at(-1)?.offset_ms;
-      // `elapsed` holds the previous session's end time for this classroom
+      // `elapsedRef.current` holds the previous session's end time for this classroom
       // (or the last segment offset right after loadClassroom).
-      offset.current =
-        fresh || last === undefined ? 0 : Math.max(last + 1000, elapsed);
-      started.current = Date.now();
+      const resumeBase =
+        fresh || last === undefined
+          ? 0
+          : Math.max(last + 1000, elapsedRef.current);
+      const startTime = Date.now();
+      offset.current = resumeBase;
+      started.current = startTime;
+      elapsedRef.current = resumeBase;
+      setElapsedBase(resumeBase);
+      setRecordingStartedAt(startTime);
       const callbacks: Omit<
         ConstructorParameters<typeof GeminiLive>[0],
         "token"
@@ -603,11 +638,13 @@ export function useClassroom() {
           translator.append({ id: segment.id, text: segment.english });
         },
         onInterim: setInterim,
-        onLevel: setLevel,
+        onLevel: publishLevel,
         onError: setError,
         onState: (s) => {
           setStatus(s === "stopped" ? "idle" : s);
           if (s === "stopped") {
+            finalizeElapsed();
+            publishLevel(0);
             recorder.current = null;
             void translator.finish();
           }
@@ -647,6 +684,8 @@ export function useClassroom() {
       setDevices(list.filter((d) => d.kind === "audioinput"));
     } catch (e) {
       await recorder.current?.cleanup();
+      setElapsedBoundary(previousElapsed);
+      publishLevel(0);
       report(e);
       setStatus("idle");
       recorder.current = null;
@@ -661,6 +700,8 @@ export function useClassroom() {
       await semantic.current?.finish();
       await flush();
     } finally {
+      finalizeElapsed();
+      publishLevel(0);
       recorder.current = null;
       setStatus("idle");
       setInterim("");
@@ -730,28 +771,34 @@ export function useClassroom() {
       report(e);
     }
   }
-  function retryTranslation(segment: Segment) {
-    if (!current || demo) return;
-    const translator = semanticFor(current.id);
-    if (segment.chinese || segment.translation_group?.length) {
-      translator.retryRefinement(segment.id);
-      return;
-    }
-    if (!translator.has(segment.id)) {
-      const visible = displaySegments(segmentsRef.current);
-      const index = visible.findIndex((s) => s.id === segment.id);
-      for (const s of visible.slice(index, index + 20)) {
-        if (s.chinese || s.translation_group?.length) break;
-        translator.append({ id: s.id, text: s.english });
+  const retryTranslation = useCallback(
+    (segment: Segment) => {
+      const active = currentRef.current;
+      if (!active || demoRef.current) return;
+      const translator = semanticFor(active.id);
+      if (segment.chinese || segment.translation_group?.length) {
+        translator.retryRefinement(segment.id);
+        return;
       }
-    }
-    updateSegments((rows) =>
-      rows.map((s) =>
-        s.id === segment.id ? { ...s, translationError: false } : s,
-      ),
-    );
-    void translator.finish();
-  }
+      if (!translator.has(segment.id)) {
+        const visible = displaySegments(segmentsRef.current);
+        const index = visible.findIndex((s) => s.id === segment.id);
+        if (index !== -1) {
+          for (const s of visible.slice(index, index + 20)) {
+            if (s.chinese || s.translation_group?.length) break;
+            translator.append({ id: s.id, text: s.english });
+          }
+        }
+      }
+      updateSegments((rows) =>
+        rows.map((s) =>
+          s.id === segment.id ? { ...s, translationError: false } : s,
+        ),
+      );
+      void translator.finish();
+    },
+    [semanticFor, updateSegments],
+  );
   function showDemo() {
     if (status !== "idle" || dirty || unsaved || translationPending) {
       setError("请先保存当前课堂并等待同步完成。");
@@ -764,7 +811,7 @@ export function useClassroom() {
     setCurrent(null);
     setNotes("");
     applyAnalyses([]);
-    setElapsed(46000);
+    setElapsedBoundary(46000);
     updateSegments(() => [
       {
         id: "demo1",
@@ -791,13 +838,14 @@ export function useClassroom() {
       },
     ]);
   }
+  const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
   function exportClassroom() {
     const title = demo ? "示例课堂" : current?.title || "课堂";
     const text =
       "# " +
       title +
       "\n\n" +
-      displaySegments(segments)
+      visibleSegments
         .map(
           (s) =>
             "[" +
@@ -828,7 +876,7 @@ export function useClassroom() {
     clearSettings,
     classrooms,
     current,
-    segments: displaySegments(segments),
+    segments: visibleSegments,
     rawSegments: segments,
     analyses,
     notes,
@@ -842,8 +890,10 @@ export function useClassroom() {
     busy,
     status,
     interim,
-    level,
-    elapsed,
+    subscribeLevel,
+    getLevel,
+    elapsedBase,
+    recordingStartedAt,
     demo,
     unsaved,
     syncPaused,
