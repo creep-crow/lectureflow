@@ -668,6 +668,7 @@ export class GeminiLive {
       return { triggered: false };
     }
     this.promoteAllUnfinalized();
+    this.flushAllUsage(true);
     this.detached = true;
     this.active = false;
     this.ready = false;
@@ -680,7 +681,6 @@ export class GeminiLive {
       clearInterval(this.usageTimer);
       this.usageTimer = undefined;
     }
-    this.flushAllUsage(true);
     const fallbackError = new Error(reason);
     const tokenAbort = this.tokenAbort;
     this.tokenAbort = undefined;
@@ -709,6 +709,7 @@ export class GeminiLive {
     if (extraPcm) bufferedPcm.push(extraPcm);
     this.ringBuffer.clear();
     this.socketState.clear();
+    this.socketUsage.clear();
     this.deferredFinals = [];
     this.pendingSpeechAt = null;
     this.resumeHandle = undefined;
@@ -787,6 +788,7 @@ export class GeminiLive {
     this.stopping = false;
     this.stopSocketFinalized = false;
     this.socketState.clear();
+    this.socketUsage.clear();
     this.deferredFinals = [];
     this.pendingInterim = "";
     this.pendingSpeechAt = null;

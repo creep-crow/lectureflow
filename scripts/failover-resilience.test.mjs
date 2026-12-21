@@ -38,6 +38,44 @@ const failoverUrl = asModule(
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl)),
 );
 const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
+const cloudflareWorkersStubUrl = asModule("export const env = {};");
+const zodUrl = import.meta.resolve("zod");
+const serverUrl = asModule(
+  (await compile("../lib/server.ts"))
+    .replace(
+      'from "cloudflare:workers"',
+      "from " + JSON.stringify(cloudflareWorkersStubUrl),
+    )
+    .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
+);
+const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
+const usageStoreStubUrl = asModule(`
+  export const recordedUsage = [];
+  export async function recordProviderUsage(input) {
+    recordedUsage.push(input);
+    return true;
+  }
+`);
+const { recordedUsage } = await import(usageStoreStubUrl);
+const { POST: transcribePost } = await import(
+  asModule(
+    (await compile("../app/api/gemini/transcribe/route.ts"))
+      .replace('from "@/lib/server"', "from " + JSON.stringify(serverUrl))
+      .replace(
+        'from "@/lib/gemini-resilience"',
+        "from " + JSON.stringify(resilienceUrl),
+      )
+      .replace(
+        'from "@/lib/provider-usage"',
+        "from " + JSON.stringify(providerUsageUrl),
+      )
+      .replace(
+        'from "@/lib/usage-store"',
+        "from " + JSON.stringify(usageStoreStubUrl),
+      )
+      .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
+  )
+);
 
 const {
   computeBackoffDelay,
@@ -1582,7 +1620,335 @@ test("UI wiring decouples ConnectionSettings mode switching from translationPend
   // Session badge renders fallback state
   assert.match(pageSource, /badge-fallback/);
   assert.match(pageSource, /自动降级 · 分段/);
-  // useClassroom wires GeminiFailoverController and cancels probes on manual chunks selection
+  // useClassroom wires GeminiFailoverController, usage callbacks, classroomId, and cancels probes on manual chunks selection
   assert.match(hookSource, /new GeminiFailoverController\(/);
+  assert.match(hookSource, /onUsage:\s*\(usageEvent\)\s*=>/);
+  assert.match(hookSource, /classroomId:\s*id/);
   assert.match(hookSource, /cancelProbes\(\)/);
+});
+
+test("GeminiFailoverController attributes and deduplicates usage across Live -> Chunked failover -> Live recovery and transcribe route", async () => {
+  const fake = setupFakeBrowser();
+  const classroomId = "11111111-1111-4111-8111-111111111111";
+  const liveModelInitial = "gemini-live-initial";
+  const liveModelRecovered = "gemini-live-recovered";
+  const chunkModel = "gemini-2.5-flash-chunked";
+  const timeline = [];
+  const liveUsageReports = [];
+  const finals = [];
+  const modeEvents = [];
+  let tokenCalls = 0;
+  let releaseProbeSleep;
+  const probeSleepReady = new Promise((r) => {
+    releaseProbeSleep = r;
+  });
+  let continueProbe;
+  const probeGate = new Promise((r) => {
+    continueProbe = r;
+  });
+
+  recordedUsage.length = 0;
+  const originalFetch = globalThis.fetch;
+  let upstreamTranscribeCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    assert.match(urlStr, /generativelanguage\.googleapis\.com\/v1beta\/models\//);
+    upstreamTranscribeCalls++;
+    assert.ok(init?.body, "transcribe request must send upstream payload");
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ text: "Chunked fallback sentence." }] },
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 200,
+          candidatesTokenCount: 25,
+          totalTokenCount: 225,
+          promptTokensDetails: [{ modality: "AUDIO", tokenCount: 150 }],
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          return { token: "tok-live-1", model: liveModelInitial, config: {} };
+        }
+        return { token: "tok-live-2", model: liveModelRecovered, config: {} };
+      },
+      transcribe: async (audio, previousTranscript) => {
+        const req = new Request("http://127.0.0.1:5173/api/gemini/transcribe", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "http://127.0.0.1:5173",
+            "oai-authenticated-user-id": "test-user",
+            "x-gemini-key": "test-key-1234",
+          },
+          body: JSON.stringify({
+            audio,
+            model: chunkModel,
+            classroomId,
+            ...(previousTranscript ? { previousTranscript } : {}),
+          }),
+        });
+        const res = await transcribePost(req);
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        return body.text;
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: () => {},
+      onModeChange: (state) => {
+        modeEvents.push(state);
+        timeline.push(`mode:${state.activeMode}:${state.fallbackActive}`);
+      },
+      onUsage: (event) => {
+        liveUsageReports.push({ classroomId, ...event });
+        timeline.push(`usage:${event.model}:${event.promptTokens}`);
+      },
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [10],
+      maxProbes: 2,
+      liveOptions: { finalizationTimeoutMs: 40 },
+      chunkOptions: { maxRetries: 0, sleep: async () => {} },
+      sleep: async (_ms, signal) => {
+        releaseProbeSleep();
+        await Promise.race([
+          probeGate,
+          new Promise((resolve) =>
+            signal.addEventListener("abort", resolve, { once: true }),
+          ),
+        ]);
+      },
+    },
+  );
+
+  try {
+    // Phase 1: Initial Live connection accumulates unreported usage before failover.
+    await controller.start();
+    const initialSocket = fake.sockets[0];
+    assert.ok(initialSocket);
+
+    initialSocket.message({
+      usageMetadata: {
+        promptTokenCount: 100,
+        candidatesTokenCount: 20,
+        totalTokenCount: 120,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 80 }],
+      },
+    });
+    initialSocket.message({
+      usageMetadata: {
+        promptTokenCount: 60,
+        candidatesTokenCount: 10,
+        totalTokenCount: 70,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 50 }],
+      },
+    });
+    await tick();
+    assert.equal(
+      liveUsageReports.length,
+      0,
+      "unreported usage should stay buffered until flush/failover",
+    );
+
+    // Trigger direct failover via server error frame on active socket.
+    initialSocket.message({ error: { message: "transient backend error" } });
+    await tick();
+    await probeSleepReady;
+
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(
+      liveUsageReports.length,
+      1,
+      "failover must flush unreported usage from old Live connection once",
+    );
+    assert.equal(liveUsageReports[0].classroomId, classroomId);
+    assert.equal(liveUsageReports[0].endpoint, "gemini_live");
+    assert.equal(liveUsageReports[0].model, liveModelInitial);
+    assert.equal(liveUsageReports[0].promptTokens, 160);
+    assert.equal(liveUsageReports[0].completionTokens, 30);
+    assert.equal(liveUsageReports[0].totalTokens, 190);
+    assert.equal(liveUsageReports[0].audioTokens, 130);
+
+    // Verify usage was flushed BEFORE mode switched to chunks.
+    const flushIdx = timeline.indexOf(`usage:${liveModelInitial}:160`);
+    const fallbackModeIdx = timeline.indexOf("mode:chunks:true");
+    assert.ok(
+      flushIdx !== -1 && fallbackModeIdx !== -1 && flushIdx < fallbackModeIdx,
+      `expected old Live usage flush before fallback mode switch, got timeline=${JSON.stringify(timeline)}`,
+    );
+
+    // Phase 2: Chunked fallback transcribes speech and records gemini_transcribe usage with classroomId.
+    fake.sendSpeechFrames(5, 0x33);
+    fake.sendSilenceFrames(12);
+    for (let i = 0; i < 20 && recordedUsage.length === 0; i++) {
+      await tick();
+    }
+    assert.equal(upstreamTranscribeCalls, 1);
+    assert.equal(recordedUsage.length, 1);
+    assert.equal(recordedUsage[0].classroomId, classroomId);
+    assert.equal(recordedUsage[0].endpoint, "gemini_transcribe");
+    assert.equal(recordedUsage[0].provider, "gemini");
+    assert.equal(recordedUsage[0].model, chunkModel);
+    assert.deepEqual(recordedUsage[0].usage, {
+      promptTokens: 200,
+      completionTokens: 25,
+      totalTokens: 225,
+      reasoningTokens: null,
+      audioTokens: 150,
+    });
+    assert.deepEqual(finals, ["Chunked fallback sentence."]);
+
+    // Phase 3: Background probe succeeds and recovers Live mode.
+    continueProbe();
+    for (let i = 0; i < 30 && controller.isFallbackActive; i++) {
+      await tick();
+    }
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(
+      liveUsageReports.length,
+      1,
+      "recovery handoff must not duplicate old Live usage",
+    );
+
+    const recoveredSocket = fake.sockets[1];
+    assert.ok(recoveredSocket);
+    recoveredSocket.message({
+      usageMetadata: {
+        promptTokenCount: 90,
+        candidatesTokenCount: 15,
+        totalTokenCount: 105,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 70 }],
+      },
+    });
+    recoveredSocket.message({
+      usageMetadata: {
+        promptTokenCount: 40,
+        candidatesTokenCount: 5,
+        totalTokenCount: 45,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 30 }],
+      },
+    });
+    await tick();
+
+    // Stop and cleanup must flush recovered Live usage exactly once (no double-counting).
+    await controller.stop();
+    await controller.cleanup();
+
+    assert.equal(
+      liveUsageReports.length,
+      2,
+      "must record exactly two Live usage reports (pre-failover and post-recovery)",
+    );
+    assert.equal(liveUsageReports[1].classroomId, classroomId);
+    assert.equal(liveUsageReports[1].endpoint, "gemini_live");
+    assert.equal(liveUsageReports[1].model, liveModelRecovered);
+    assert.equal(liveUsageReports[1].promptTokens, 130);
+    assert.equal(liveUsageReports[1].completionTokens, 20);
+    assert.equal(liveUsageReports[1].totalTokens, 150);
+    assert.equal(liveUsageReports[1].audioTokens, 100);
+    assert.equal(
+      recordedUsage.length,
+      1,
+      "chunked transcribe usage must not be duplicated on recovery or stop",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("app/api/gemini/transcribe preserves parseTranscribeResponse and recordProviderUsage with classroomId on the same parsed response", async () => {
+  recordedUsage.length = 0;
+  const originalFetch = globalThis.fetch;
+  const validAudio = "A".repeat(128);
+  const classroomId = "22222222-2222-4222-8222-222222222222";
+
+  const makeReq = () =>
+    new Request("http://127.0.0.1:5173/api/gemini/transcribe", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://127.0.0.1:5173",
+        "oai-authenticated-user-id": "test-user",
+        "x-gemini-key": "test-key-1234",
+      },
+      body: JSON.stringify({
+        audio: validAudio,
+        model: "gemini-2.5-flash-chunked",
+        classroomId,
+      }),
+    });
+
+  try {
+    // 1. Blocked SAFETY response -> 422 from parseTranscribeResponse, no usage recorded.
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ finishReason: "SAFETY" }],
+          usageMetadata: { promptTokenCount: 50, totalTokenCount: 50 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const safetyRes = await transcribePost(makeReq());
+    assert.equal(safetyRes.status, 422);
+    assert.equal(recordedUsage.length, 0);
+
+    // 2. MAX_TOKENS response -> 502 retryable from parseTranscribeResponse, no usage recorded.
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "MAX_TOKENS",
+              content: { parts: [{ text: "truncated" }] },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 50, totalTokenCount: 50 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const maxTokRes = await transcribePost(makeReq());
+    assert.equal(maxTokRes.status, 502);
+    assert.equal(recordedUsage.length, 0);
+
+    // 3. Normal silence (finishReason STOP, empty text) -> 200 { text: "" } and records usage with classroomId.
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ finishReason: "STOP", content: { parts: [] } }],
+          usageMetadata: {
+            promptTokenCount: 40,
+            candidatesTokenCount: 0,
+            totalTokenCount: 40,
+            promptTokensDetails: [{ modality: "AUDIO", tokenCount: 32 }],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const silenceRes = await transcribePost(makeReq());
+    assert.equal(silenceRes.status, 200);
+    assert.deepEqual(await silenceRes.json(), { text: "" });
+    assert.equal(recordedUsage.length, 1);
+    assert.equal(recordedUsage[0].classroomId, classroomId);
+    assert.equal(recordedUsage[0].endpoint, "gemini_transcribe");
+    assert.equal(recordedUsage[0].usage.audioTokens, 32);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
