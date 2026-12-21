@@ -1,5 +1,12 @@
 "use client";
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import {
   api,
   computeResumeBase,
@@ -8,6 +15,12 @@ import {
   refreshClassroomIfStale,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import {
+  localJournal,
+  type JournalStorageState,
+} from "@/lib/local-journal";
+import { splitFinalizedUtterance } from "@/lib/segment-sync";
+import { reauthenticateInline } from "@/lib/reauth";
 import {
   analysesChanged,
   buildClassroomPollPath,
@@ -126,6 +139,7 @@ export function useClassroom() {
     [unsaved, setUnsaved] = useState(0),
     [quarantined, setQuarantined] = useState<QuarantinedSegment[]>([]),
     [syncPaused, setSyncPaused] = useState(false),
+    [reauthenticating, setReauthenticating] = useState(false),
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
     [refining, setRefining] = useState(false),
@@ -324,6 +338,7 @@ export function useClassroom() {
     draft: notes,
     dirty,
     saveState: notesSaveState,
+    localDraftState: notesLocalDraftState,
     error: notesError,
     conflict: notesConflict,
     setDraft: setNotes,
@@ -333,7 +348,13 @@ export function useClassroom() {
     loadClassroom: loadNotesForClassroom,
     syncFromServer: syncNotesFromServer,
     hasPendingWork: hasPendingNotes,
+    retryPending: retryPendingNotes,
   } = notesAutosave;
+  const journalStorageState = useSyncExternalStore(
+    localJournal.subscribe,
+    localJournal.getStorageState,
+    () => "unknown" as JournalStorageState,
+  );
   function setDemo(value: boolean) {
     demoRef.current = value;
     setDemoState(value);
@@ -430,16 +451,25 @@ export function useClassroom() {
       });
       const version = ++nextVersionRef.current;
       const seq = ++nextSeqRef.current;
+      const key = journalKey(classroomId, normalized.id);
       queue.current.set(normalized.id, {
         classroomId,
         segment: normalized,
         version,
         seq,
       });
+      if (quarantinedRef.current.some((item) => item.key === key)) {
+        syncQuarantinedState(
+          quarantinedRef.current.filter((item) => item.key !== key),
+        );
+        void getJournal()
+          .deleteQuarantined(classroomId, normalized.id)
+          .catch(() => undefined);
+      }
       setUnsaved(queue.current.size);
       void getJournal()
         .putPending({
-          key: journalKey(classroomId, normalized.id),
+          key,
           classroomId,
           segment: normalized,
           version,
@@ -448,7 +478,7 @@ export function useClassroom() {
         })
         .catch(() => undefined);
     },
-    [getJournal],
+    [getJournal, syncQuarantinedState],
   );
   const flush = useCallback(async () => {
     if (flushing.current) return flushing.current;
@@ -767,7 +797,14 @@ export function useClassroom() {
         if (!abort.signal.aborted) setBusy(false);
       }
     })();
-    const timer = setInterval(() => void flush(), 4000);
+    const timer = setInterval(() => {
+      void flush();
+      void retryPendingNotes();
+    }, 4000);
+    const handleOnline = () => {
+      void flush();
+      void retryPendingNotes();
+    };
     const unload = (e: BeforeUnloadEvent) => {
       if (
         queue.current.size ||
@@ -780,6 +817,7 @@ export function useClassroom() {
       }
     };
     const startRun = startRunRef;
+    window.addEventListener("online", handleOnline);
     window.addEventListener("beforeunload", unload);
     return () => {
       startRun.current++;
@@ -787,6 +825,7 @@ export function useClassroom() {
       loadAbort.current?.abort();
       connectAbortRef.current?.abort();
       clearInterval(timer);
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
       semantic.current?.dispose();
@@ -799,6 +838,7 @@ export function useClassroom() {
     hydrateJournal,
     pendingForClassroom,
     report,
+    retryPendingNotes,
     setElapsedBoundary,
     updateSegments,
   ]);
@@ -1185,17 +1225,15 @@ export function useClassroom() {
               Math.round(offset.current + deltaMs),
             ),
           );
-          elapsedRef.current = nextOffset;
-          const segment: Segment = {
-            id: crypto.randomUUID(),
-            offset_ms: nextOffset,
-            english: text.trim(),
-            chinese: "",
-          };
-          updateSegments((rows) => [...rows, segment]);
-          enqueue(id, segment);
+          const parts = splitFinalizedUtterance(text, nextOffset);
+          if (!parts.length) return;
+          elapsedRef.current = parts[parts.length - 1].offset_ms;
+          updateSegments((rows) => [...rows, ...parts]);
+          for (const segment of parts) {
+            enqueue(id, segment);
+            translator.append({ id: segment.id, text: segment.english });
+          }
           void flush();
-          translator.append({ id: segment.id, text: segment.english });
         },
         onInterim: (text) => {
           if (startRunRef.current !== runId) return;
@@ -1509,10 +1547,12 @@ export function useClassroom() {
     [segments],
   );
   const requeueQuarantined = useCallback(
-    async (classroomId?: string) => {
-      const targets = classroomId
-        ? quarantinedRef.current.filter((q) => q.classroomId === classroomId)
-        : quarantinedRef.current;
+    async (classroomId?: string, segmentId?: string) => {
+      const targets = quarantinedRef.current.filter(
+        (q) =>
+          (!classroomId || q.classroomId === classroomId) &&
+          (!segmentId || q.segment.id === segmentId),
+      );
       if (!targets.length) return true;
       const journal = getJournal();
       let allRestored = true;
@@ -1653,14 +1693,88 @@ export function useClassroom() {
         analyses: refreshed.analyses,
       });
     } catch {
+      const existingIds = new Set(segmentsRef.current.map((s) => s.id));
+      const extraQuarantined = quarantinedRef.current
+        .filter(
+          (item) =>
+            item.classroomId === active.id && !existingIds.has(item.segment.id),
+        )
+        .map((item) => item.segment);
+      const fallbackSegments = extraQuarantined.length
+        ? [...segmentsRef.current, ...extraQuarantined].sort(
+            (a, b) => a.offset_ms - b.offset_ms,
+          )
+        : segmentsRef.current;
       downloadClassroom({
         classroom: {
           title: active.title || "课堂",
           notes: draftNotes,
         },
-        segments: segmentsRef.current,
+        segments: fallbackSegments,
         analyses: analysesRef.current,
       });
+    }
+  }
+  async function retryQuarantinedSegment(segmentId: string) {
+    const classroomId = currentRef.current?.id;
+    blockedSync.current = false;
+    setSyncPaused(false);
+    setError("");
+    const restored = await requeueQuarantined(classroomId, segmentId);
+    const saved = await drainAllSaves();
+    return restored && saved;
+  }
+  async function dismissQuarantinedSegment(segmentId: string) {
+    const classroomId = currentRef.current?.id;
+    const targets = quarantinedRef.current.filter(
+      (item) =>
+        item.segment.id === segmentId &&
+        (!classroomId || item.classroomId === classroomId),
+    );
+    if (!targets.length) return;
+    const journal = getJournal();
+    for (const target of targets) {
+      await journal.deleteQuarantined(target.classroomId, target.segment.id);
+    }
+    const targetKeys = new Set(targets.map((item) => item.key));
+    syncQuarantinedState(
+      quarantinedRef.current.filter((item) => !targetKeys.has(item.key)),
+    );
+  }
+  async function reauthenticate() {
+    if (reauthenticating) return false;
+    setReauthenticating(true);
+    try {
+      const returnTo =
+        typeof location !== "undefined"
+          ? location.pathname + location.search
+          : "/";
+      const result = await reauthenticateInline(returnTo);
+      if (!result.ok) {
+        setError(result.message);
+        return false;
+      }
+      setError("");
+      if (!classrooms.length) {
+        try {
+          const list = await api<{ classrooms: Classroom[] }>("/api/classrooms");
+          setClassrooms(list.classrooms);
+          if (!currentRef.current) {
+            const id = new URL(location.href).searchParams.get("classroom");
+            if (id) {
+              const data = await readFullClassroom(id);
+              applyClassroomData(data);
+            }
+          }
+        } catch (e) {
+          report(e);
+        }
+      }
+      void flush();
+      void retryPendingNotes();
+      return true;
+    } finally {
+      setReauthenticating(false);
     }
   }
   const retrySync = async () => {
@@ -1712,8 +1826,14 @@ export function useClassroom() {
     setNotes,
     dirty,
     notesSaveState,
+    notesLocalDraftState,
     notesError,
     notesConflict,
+    journalStorageState,
+    retryQuarantinedSegment,
+    dismissQuarantinedSegment,
+    reauthenticate,
+    reauthenticating,
     error,
     setError,
     busy,

@@ -94,6 +94,6 @@ export const PATCH = (req: Request, ctx: Context) =>
         revision: z.number().int().nonnegative(),
       })
       .strict()
-      .parse(await body(req));
+      .parse(await body(req, 512000));
     return json(await saveNotes(owner, id, data.notes, data.revision));
   });

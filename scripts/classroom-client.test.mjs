@@ -624,6 +624,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       };
     }
   `);
+  const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList({ segments }) {
@@ -646,6 +647,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
 

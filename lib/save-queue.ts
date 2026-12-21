@@ -2,7 +2,16 @@ import type { PersistedSegment } from "./segment-journal";
 
 export const MAX_SEGMENT_OFFSET_MS = 86_400_000;
 export const MAX_SAVE_BATCH_SIZE = 50;
+// Keep serialized UTF-8 payload strictly below the 1,000,000-byte server cap.
+export const MAX_SAVE_BATCH_BYTES = 950_000;
 export const MAX_SINGLE_PROBES_PER_FLUSH = 8;
+
+const utf8Encoder = new TextEncoder();
+const BATCH_ENVELOPE_BYTES = utf8Encoder.encode('{"segments":[]}').length;
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
 
 const SPLITTABLE_STATUSES = new Set([400, 409, 413, 422]);
 const QUARANTINE_STATUSES = new Set([400, 413, 422]);
@@ -68,6 +77,7 @@ export async function flushSegmentBatch(options: {
     reason: string,
   ) => Promise<boolean | void> | boolean | void;
   maxBatchSize?: number;
+  maxBatchBytes?: number;
   maxSingleProbes?: number;
 }): Promise<FlushBatchResult> {
   const {
@@ -76,6 +86,7 @@ export async function flushSegmentBatch(options: {
     onAck,
     onQuarantine,
     maxBatchSize = MAX_SAVE_BATCH_SIZE,
+    maxBatchBytes = MAX_SAVE_BATCH_BYTES,
     maxSingleProbes = MAX_SINGLE_PROBES_PER_FLUSH,
   } = options;
   if (!queue.size) {
@@ -83,9 +94,22 @@ export async function flushSegmentBatch(options: {
   }
   const first = [...queue.values()][0];
   const classroomId = first.classroomId;
-  const batch = [...queue.values()]
-    .filter((item) => item.classroomId === classroomId)
-    .slice(0, maxBatchSize);
+  const candidates = [...queue.values()].filter(
+    (item) => item.classroomId === classroomId,
+  );
+  const batch: QueuedSegmentItem[] = [];
+  let runningBytes = BATCH_ENVELOPE_BYTES;
+  for (const item of candidates) {
+    if (batch.length >= maxBatchSize) break;
+    const itemBytes =
+      utf8ByteLength(JSON.stringify(normalizeSegmentForSave(item.segment))) +
+      (batch.length > 0 ? 1 : 0);
+    if (batch.length > 0 && runningBytes + itemBytes > maxBatchBytes) {
+      break;
+    }
+    batch.push(item);
+    runningBytes += itemBytes;
+  }
 
   let singleProbes = 0;
   let quarantinedCount = 0;

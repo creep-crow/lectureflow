@@ -1,12 +1,17 @@
 "use client";
-import { RotateCcw, Save } from "lucide-react";
+import { Download, RotateCcw, Save } from "lucide-react";
 import { LiveStatusRegion } from "@/components/live-status-region";
-import { MAX_NOTES_LENGTH, type NotesSaveState } from "@/lib/notes-autosave";
+import {
+  MAX_NOTES_LENGTH,
+  type NotesLocalDraftState,
+  type NotesSaveState,
+} from "@/lib/notes-autosave";
 
 export type NotesEditorProps = {
   value: string;
   onChange: (value: string) => void;
   saveState: NotesSaveState;
+  localDraftState?: NotesLocalDraftState;
   dirty: boolean;
   error: string;
   conflict?: boolean;
@@ -14,6 +19,7 @@ export type NotesEditorProps = {
   maxLength?: number;
   onSave: () => void | Promise<unknown>;
   onDiscard: () => void;
+  onExport?: () => void;
   helpText?: string;
   ariaLabel?: string;
   placeholder?: string;
@@ -23,6 +29,7 @@ export function NotesEditor({
   value,
   onChange,
   saveState,
+  localDraftState = "idle",
   dirty,
   error,
   conflict = false,
@@ -30,6 +37,7 @@ export function NotesEditor({
   maxLength = MAX_NOTES_LENGTH,
   onSave,
   onDiscard,
+  onExport,
   helpText,
   ariaLabel = "我的课堂笔记",
   placeholder = "记下疑问、关键词，或你的理解…",
@@ -37,6 +45,7 @@ export function NotesEditor({
   const overLimit = value.length > maxLength;
   const saving = saveState === "saving";
   const hasError = saveState === "error" || overLimit;
+  const storageUnavailable = localDraftState === "unavailable";
 
   let statusText = "已与课堂同步";
   if (overLimit) {
@@ -46,9 +55,19 @@ export function NotesEditor({
   } else if (saving) {
     statusText = "正在保存笔记…";
   } else if (saveState === "error") {
-    statusText = "保存未完成 · 草稿保留在本地";
+    statusText =
+      localDraftState === "persisted"
+        ? "保存未完成 · 草稿已存入本地浏览器"
+        : storageUnavailable
+          ? "保存未完成 · 本地存储不可用，请立即导出 Markdown"
+          : "保存未完成 · 仅暂存于当前页面";
   } else if (dirty) {
-    statusText = "等待自动保存…";
+    statusText =
+      localDraftState === "persisted"
+        ? "已写入本地草稿 · 等待自动保存…"
+        : storageUnavailable
+          ? "本地存储不可用 · 等待自动保存…"
+          : "等待自动保存…";
   } else if (saveState === "saved") {
     statusText = "已自动保存";
   }
@@ -78,7 +97,11 @@ export function NotesEditor({
           as="span"
           className={
             "saved-label" +
-            (hasError ? " is-error" : saving ? " is-saving" : "")
+            (hasError || storageUnavailable
+              ? " is-error"
+              : saving
+                ? " is-saving"
+                : "")
           }
         >
           {statusText}
@@ -110,6 +133,23 @@ export function NotesEditor({
           </button>
         </div>
       </div>
+      {storageUnavailable && (
+        <div className="notes-feedback is-warning storage-warning-inline" role="alert">
+          <span>
+            浏览器本地存储不可用（可能处于隐私模式或空间已满），刷新页面可能丢失未同步草稿，请立即导出 Markdown 备份。
+          </span>
+          {onExport && (
+            <button
+              type="button"
+              className="outline-btn"
+              onClick={onExport}
+            >
+              <Download size={13} aria-hidden="true" />
+              导出 Markdown
+            </button>
+          )}
+        </div>
+      )}
       {error && (
         <div
           className={

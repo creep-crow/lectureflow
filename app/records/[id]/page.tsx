@@ -12,6 +12,7 @@ import {
   downloadClassroom,
   refreshClassroomIfStale,
 } from "@/lib/classroom-client";
+import { isAuthErrorMessage, reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
@@ -19,6 +20,7 @@ export default function RecordDetail() {
   const [data, setData] = useState<ClassroomData | null>(null),
     [loadingMore, setLoadingMore] = useState(false),
     [error, setError] = useState(""),
+    [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
@@ -139,6 +141,26 @@ export default function RecordDetail() {
     if (!hasPendingWork()) return true;
     return notes.flush();
   }
+  async function handleReauth() {
+    if (reauthenticating) return;
+    setReauthenticating(true);
+    try {
+      const result = await reauthenticateInline(`/records/${id}`);
+      if (!result.ok) {
+        setError(result.message);
+        return;
+      }
+      setError("");
+      if (!data || isIncomplete) {
+        retryLoad();
+      }
+      if (data) {
+        void notes.retryPending();
+      }
+    } finally {
+      setReauthenticating(false);
+    }
+  }
   async function exportRecord() {
     if (!data || loadingMore) return;
     const snapshot = data;
@@ -209,10 +231,10 @@ export default function RecordDetail() {
       <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
-      {error && (
+      {error || (notes.error && isAuthErrorMessage(notes.error)) ? (
         <div role="alert" className="error-banner">
-          <span>{error}</span>
-          {isIncomplete && !loadingMore && (
+          <span>{error || notes.error}</span>
+          {error && isIncomplete && !loadingMore && (
             <button
               type="button"
               className="outline-btn record-retry-btn"
@@ -221,16 +243,18 @@ export default function RecordDetail() {
               重试加载完整内容
             </button>
           )}
-          {error.includes("登录") && (
-            <a
+          {isAuthErrorMessage(error || notes.error) && (
+            <button
+              type="button"
               className="login-link"
-              href={`/signin-with-chatgpt?return_to=${encodeURIComponent(`/records/${id}`)}`}
+              disabled={reauthenticating}
+              onClick={() => void handleReauth()}
             >
-              登录课堂空间
-            </a>
+              {reauthenticating ? "正在重新连接…" : "重新连接登录"}
+            </button>
           )}
         </div>
-      )}
+      ) : null}
       {!data && !error ? (
         <div role="status" className="records-empty">
           正在读取完整课堂…
@@ -326,11 +350,13 @@ export default function RecordDetail() {
                   value={notes.draft}
                   onChange={notes.setDraft}
                   saveState={notes.saveState}
+                  localDraftState={notes.localDraftState}
                   dirty={notes.dirty}
                   error={notes.error}
                   conflict={notes.conflict}
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
+                  onExport={() => void exportRecord()}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>
