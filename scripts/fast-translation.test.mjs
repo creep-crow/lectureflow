@@ -16,8 +16,13 @@ async function compile(path) {
   ).outputText;
 }
 const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
-const { FastTranslator, completedContext, refinementWindow, applyRefinement } =
-  await import(
+const {
+  FastTranslator,
+  completedContext,
+  refinementWindow,
+  snapshotMatches,
+  applyRefinement,
+} = await import(
     moduleUrl(
       (await compile("../lib/fast-translation.ts")).replace(
         'from "./semantic-translation"',
@@ -490,5 +495,268 @@ test("Continuous speech honors maxWait while draft tasks remain active", async (
     );
   } finally {
     f.translator.dispose();
+  }
+});
+
+function referenceCompletedContext(rows, beforeId) {
+  const before = rows.findIndex((r) => r.id === beforeId);
+  const result = [];
+  let size = 0;
+  for (const row of displaySegments(
+    rows.slice(0, Math.max(0, before)),
+  ).reverse()) {
+    if (!row.chinese) continue;
+    const item = { english: row.english, chinese: row.chinese };
+    const length = JSON.stringify(item).length;
+    if (size + length > 11000 || result.length === 8) break;
+    result.unshift(item);
+    size += length;
+  }
+  return result;
+}
+
+function referenceRefinementWindow(rows, dirty) {
+  const units = displaySegments(rows);
+  const first = units.findIndex(
+    (r) =>
+      r.chinese &&
+      (r.translation_group?.length ? r.translation_group : [r.id]).some((id) =>
+        dirty.has(id),
+      ),
+  );
+  if (first < 0) return;
+  let start = first;
+  while (start > Math.max(0, first - 2) && units[start - 1].chinese) start--;
+  let selected = [];
+  let size = 0;
+  for (const unit of units.slice(start)) {
+    if (!unit.chinese) break;
+    const ids = unit.translation_group?.length
+      ? unit.translation_group
+      : [unit.id];
+    const sources = ids.map((id) => rows.find((r) => r.id === id));
+    const nextSize = sources.reduce((n, r) => n + r.english.length, 0);
+    if (
+      selected.length + ids.length > 20 ||
+      size + nextSize > 12000 ||
+      selected.reduce((n, r) => n + r.chinese.length, 0) +
+        sources.reduce((n, r) => n + r.chinese.length, 0) >
+        32000
+    )
+      break;
+    selected = selected.concat(sources);
+    size += nextSize;
+    if (selected.some((r) => dirty.has(r.id)) && selected.length >= 12) break;
+  }
+  if (!selected.some((r) => dirty.has(r.id)) && start < first) {
+    const window = referenceRefinementWindow(
+      rows.slice(rows.findIndex((r) => r.id === units[first].id)),
+      dirty,
+    );
+    if (window)
+      window.context = referenceCompletedContext(rows, window.fragments[0].id);
+    return window;
+  }
+  if (!selected.length || !selected.some((r) => dirty.has(r.id))) return;
+  return {
+    fragments: selected.map((r) => ({ id: r.id, text: r.english })),
+    expected: selected.map((r) => ({
+      id: r.id,
+      chinese: r.chinese,
+      translation_group: r.translation_group || [],
+    })),
+    drafts: selected
+      .filter((r) => r.chinese)
+      .map((r) => ({
+        id: r.id,
+        ids: r.translation_group?.length ? r.translation_group : [r.id],
+        translation: r.chinese,
+      })),
+    context: referenceCompletedContext(rows, selected[0].id),
+  };
+}
+
+function referenceSnapshotMatches(rows, expected) {
+  return expected.every((prior) => {
+    const row = rows.find((r) => r.id === prior.id);
+    return (
+      !!row &&
+      row.chinese === prior.chinese &&
+      JSON.stringify(row.translation_group || []) ===
+        JSON.stringify(prior.translation_group || [])
+    );
+  });
+}
+
+test("completedContext matches full-history displaySegments across grouped rows, boundaries, and size limits", () => {
+  const rows = [
+    { id: "s0", english: "Zero", chinese: "零", translation_group: [] },
+    {
+      id: "s1",
+      english: "One",
+      chinese: "一和二",
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "Two", chinese: "", translation_group: [] },
+    { id: "s3", english: "Three", chinese: "", translation_group: [] },
+    {
+      id: "s4",
+      english: "Four",
+      chinese: "四五六",
+      translation_group: ["s4", "s5", "s6"],
+    },
+    { id: "s5", english: "Five", chinese: "", translation_group: [] },
+    { id: "s6", english: "Six", chinese: "", translation_group: [] },
+    { id: "s7", english: "Seven", chinese: "七", translation_group: [] },
+  ];
+  for (const beforeId of ["missing", "s0", "s1", "s2", "s3", "s5", "s7"]) {
+    assert.deepEqual(
+      completedContext(rows, beforeId),
+      referenceCompletedContext(rows, beforeId),
+      `mismatch for beforeId=${beforeId}`,
+    );
+  }
+  assert.deepEqual(completedContext(rows, "missing"), []);
+  assert.deepEqual(completedContext(rows, "s0"), []);
+  // Mid-group beforeId leaves the anchor English unjoined when a group member is outside the prefix.
+  assert.deepEqual(completedContext(rows, "s5").at(-1), {
+    english: "Four",
+    chinese: "四五六",
+  });
+
+  // 11000-character serialized limit stops before exceeding the budget.
+  const largeRows = Array.from({ length: 10 }, (_, i) => ({
+    id: "l" + i,
+    english: "E".repeat(1800) + i,
+    chinese: "中".repeat(1800) + i,
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    completedContext(largeRows, "l9"),
+    referenceCompletedContext(largeRows, "l9"),
+  );
+  assert.ok(completedContext(largeRows, "l9").length < 8);
+});
+
+test("refinementWindow matches full-history displaySegments for non-anchor dirty IDs, untranslated gaps, retry fallback, and size caps", () => {
+  // Grouped rows + untranslated gap + non-anchor dirty IDs.
+  const rows = [
+    { id: "r0", english: "E0", chinese: "C0", translation_group: ["r0", "r1"] },
+    { id: "r1", english: "E1", chinese: "", translation_group: [] },
+    { id: "r2", english: "E2", chinese: "C2", translation_group: ["r2", "r3"] },
+    { id: "r3", english: "E3", chinese: "", translation_group: [] },
+    { id: "r4", english: "E4", chinese: "", translation_group: [] },
+    { id: "r5", english: "E5", chinese: "C5", translation_group: ["r5", "r6"] },
+    { id: "r6", english: "E6", chinese: "", translation_group: [] },
+    { id: "r7", english: "E7", chinese: "C7", translation_group: [] },
+    { id: "r8", english: "E8", chinese: "C8", translation_group: [] },
+  ];
+  for (const dirtyIds of [
+    [],
+    ["missing"],
+    ["r4"],
+    ["r4", "r6"],
+    ["r1"],
+    ["r3"],
+    ["r6"],
+    ["r7"],
+    ["r8"],
+    ["r1", "r8"],
+  ]) {
+    const dirty = new Set(dirtyIds);
+    assert.deepEqual(
+      refinementWindow(rows, dirty),
+      referenceRefinementWindow(rows, dirty),
+      `mismatch for dirty=${dirtyIds.join(",")}`,
+    );
+  }
+
+  // Older large group consumes the 20-segment window -> retries from dirty unit with full context.
+  const largeGroupIds = Array.from({ length: 16 }, (_, i) => "g" + i);
+  const retryRows = [
+    { id: "ctx0", english: "Prior", chinese: "前文", translation_group: [] },
+    ...largeGroupIds.map((id, i) => ({
+      id,
+      english: "Old " + i,
+      chinese: i === 0 ? "旧大组" : "",
+      translation_group: i === 0 ? largeGroupIds : [],
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: "d" + i,
+      english: "Dirty " + i,
+      chinese: i === 0 ? "新组" : "",
+      translation_group: i === 0 ? ["d0", "d1", "d2", "d3", "d4", "d5"] : [],
+    })),
+    { id: "tail", english: "Tail", chinese: "尾部", translation_group: [] },
+  ];
+  const retryWin = refinementWindow(retryRows, new Set(["d3"]));
+  const expectedRetryWin = referenceRefinementWindow(
+    retryRows,
+    new Set(["d3"]),
+  );
+  assert.deepEqual(retryWin, expectedRetryWin);
+  assert.equal(retryWin.fragments[0].id, "d0");
+  assert.equal(retryWin.context.at(-1).chinese, "旧大组");
+
+  // English (12000) and Chinese (32000) character caps.
+  const engCapRows = Array.from({ length: 8 }, (_, i) => ({
+    id: "e" + i,
+    english: "A".repeat(4500),
+    chinese: "译" + i,
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    refinementWindow(engCapRows, new Set(["e5"])),
+    referenceRefinementWindow(engCapRows, new Set(["e5"])),
+  );
+
+  const zhCapRows = Array.from({ length: 8 }, (_, i) => ({
+    id: "z" + i,
+    english: "En " + i,
+    chinese: "中".repeat(12000),
+    translation_group: [],
+  }));
+  assert.deepEqual(
+    refinementWindow(zhCapRows, new Set(["z5"])),
+    referenceRefinementWindow(zhCapRows, new Set(["z5"])),
+  );
+});
+
+test("snapshotMatches matches linear scan semantics across tail, head, mutated, and missing rows", () => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    id: "m" + i,
+    english: "En " + i,
+    chinese: i % 3 === 0 ? "译" + i : "",
+    translation_group: i % 3 === 0 ? ["m" + i, "m" + (i + 1)] : [],
+  }));
+  const tailExpected = rows.slice(24).map((r) => ({
+    id: r.id,
+    chinese: r.chinese,
+    translation_group: r.translation_group,
+  }));
+  const headExpected = rows.slice(0, 3).map((r) => ({
+    id: r.id,
+    chinese: r.chinese,
+    translation_group: r.translation_group,
+  }));
+  const cases = [
+    [],
+    tailExpected,
+    headExpected,
+    [
+      ...tailExpected.slice(0, -1),
+      { ...tailExpected.at(-1), chinese: "changed" },
+    ],
+    [
+      { ...headExpected[0], translation_group: ["m0"] },
+      ...headExpected.slice(1),
+    ],
+    [...tailExpected, { id: "missing", chinese: "", translation_group: [] }],
+  ];
+  for (const expected of cases) {
+    assert.equal(
+      snapshotMatches(rows, expected),
+      referenceSnapshotMatches(rows, expected),
+    );
   }
 });
