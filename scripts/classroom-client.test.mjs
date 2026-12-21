@@ -808,3 +808,451 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
   }
 });
+
+test("RecordDetail inline re-auth retries pagination without resetting recovered note draft and keeps partial export notice when still incomplete", async () => {
+  const { act } = await import("react");
+  const { createElement: h } = await import("react");
+
+  class FakeText {
+    constructor(text) {
+      this.nodeType = 3;
+      this.data = String(text);
+      this.parentNode = null;
+      this.ownerDocument = null;
+    }
+    get nodeValue() {
+      return this.data;
+    }
+    set nodeValue(v) {
+      this.data = String(v);
+    }
+    get textContent() {
+      return this.data;
+    }
+  }
+
+  class FakeElement {
+    constructor(tagName) {
+      this.nodeType = 1;
+      this.tagName = tagName.toUpperCase();
+      this.nodeName = this.tagName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this.attributes = new Map();
+      this.style = {};
+      this.listeners = new Map();
+      this.disabled = false;
+      this.className = "";
+      this.title = "";
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i > 0 ? this.parentNode.childNodes[i - 1] : null;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v) {
+        const t = new FakeText(v);
+        t.parentNode = this;
+        t.ownerDocument = this.ownerDocument;
+        this.childNodes.push(t);
+      }
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const i = ref ? this.childNodes.indexOf(ref) : -1;
+      if (i < 0) this.childNodes.push(child);
+      else this.childNodes.splice(i, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "disabled") this.disabled = true;
+      if (k === "class") this.className = val;
+      if (k === "title") this.title = val;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      event.target = this;
+      event.currentTarget = this;
+      let cur = event.target;
+      while (cur) {
+        const set = cur.listeners?.get(event.type);
+        if (set) {
+          for (const fn of [...set]) fn(event);
+        }
+        cur = cur.parentNode;
+      }
+      return true;
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({
+        type: "click",
+        bubbles: true,
+        cancelable: true,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      });
+    }
+  }
+
+  function findAll(node, pred, out = []) {
+    if (pred(node)) out.push(node);
+    for (const c of node.childNodes || []) findAll(c, pred, out);
+    return out;
+  }
+
+  const fakeDoc = {
+    nodeType: 9,
+    title: "",
+    defaultView: null,
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = fakeDoc;
+      return el;
+    },
+    createTextNode(v) {
+      const t = new FakeText(v);
+      t.ownerDocument = fakeDoc;
+      return t;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  class FakeIFrameElement extends FakeElement {}
+  globalThis.window = {
+    document: fakeDoc,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const { createRoot } = await import("react-dom/client");
+
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+  const downloads = [];
+  let loadCalls = 0;
+  let reauthCalls = 0;
+  let loadNotesCalls = 0;
+  let retryPendingCalls = 0;
+  let currentReadImpl = null;
+  let currentPollImpl = async () => ({ unchanged: true });
+
+  globalThis.__testRecordDetailReauth = {
+    setReadImpl(fn) {
+      currentReadImpl = fn;
+    },
+    setPollImpl(fn) {
+      currentPollImpl = fn;
+    },
+    read(id, signal, options) {
+      loadCalls++;
+      return currentReadImpl(id, signal, options);
+    },
+    refresh(params) {
+      return refreshClassroomIfStale({
+        ...params,
+        pollFn: async (path, signal) => currentPollImpl(path, signal),
+        readFullFn: (id, signal) => currentReadImpl(id, signal),
+      });
+    },
+    recordDownload(data, options) {
+      downloads.push({ data, options, built: buildClassroomExport(data, options) });
+    },
+    onLoadNotes() {
+      loadNotesCalls++;
+      return loadNotesCalls === 1 ? "已恢复的本地草稿" : "被重置的服务端笔记";
+    },
+    onRetryPending() {
+      retryPendingCalls++;
+    },
+    async reauth() {
+      reauthCalls++;
+      return { ok: true, mode: "silent" };
+    },
+  };
+
+  const wiredClientShimUrl = asModule(`
+    export function readFullClassroom(id, signal, options) {
+      return globalThis.__testRecordDetailReauth.read(id, signal, options);
+    }
+    export function refreshClassroomIfStale(params) {
+      return globalThis.__testRecordDetailReauth.refresh(params);
+    }
+    export function downloadClassroom(data, options) {
+      return globalThis.__testRecordDetailReauth.recordDownload(data, options);
+    }
+  `);
+  const reauthShimUrl = asModule(`
+    export function isAuthErrorMessage(message) {
+      return /登录|认证|会话/.test(message || "");
+    }
+    export function reauthenticateInline() {
+      return globalThis.__testRecordDetailReauth.reauth();
+    }
+  `);
+  const nextNavShimUrl = asModule(`
+    export function useParams() { return { id: "cls-1" }; }
+  `);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, className }) {
+      return React.createElement("a", { href, className }, children);
+    }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) {
+      return React.createElement("div", { className: "shell" }, children);
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor({ value }) {
+      return React.createElement("div", { className: "notes-stub" }, value);
+    }
+  `);
+  const notesHookShimUrl = asModule(`
+    import { useCallback, useState } from ${JSON.stringify(reactUrl)};
+    export function useNotesAutosave() {
+      const [draft, setDraft] = useState("");
+      const loadClassroom = useCallback(() => {
+        setDraft(globalThis.__testRecordDetailReauth.onLoadNotes());
+      }, []);
+      const hasPendingWork = useCallback(() => false, []);
+      const flush = useCallback(async () => true, []);
+      const retryPending = useCallback(async () => {
+        globalThis.__testRecordDetailReauth.onRetryPending();
+      }, []);
+      return {
+        draft,
+        setDraft,
+        saveState: "saved",
+        localDraftState: "saved",
+        dirty: true,
+        error: "",
+        conflict: null,
+        saveNow: () => {},
+        discard: () => {},
+        loadClassroom,
+        hasPendingWork,
+        flush,
+        retryPending,
+      };
+    }
+  `);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList({ segments }) {
+      return React.createElement("div", { className: "transcript-stub" }, String(segments.length));
+    }
+  `);
+
+  let pageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  pageSource = pageSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
+    .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
+    .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthShimUrl))
+    .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const compiledPage = ts.transpileModule(pageSource, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const wrappedPage = `import React from ${JSON.stringify(reactUrl)};\n${compiledPage}`;
+  const { default: RecordDetail } = await import(asModule(wrappedPage));
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  try {
+    // Initial load: page 1 succeeds and restores local note draft; page 2 fails with 401.
+    globalThis.__testRecordDetailReauth.setReadImpl(async (_id, _signal, options) => {
+      const page1 = {
+        classroom: makeClassroom(),
+        analyses: [],
+        segments: [makeSegment(0), makeSegment(1)],
+        nextCursor: 2,
+      };
+      options?.onProgress?.(page1, { pagesLoaded: 1, complete: false });
+      throw new ApiError(401, "登录会话已失效，请重新登录。");
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(h(RecordDetail));
+    });
+
+    const findBtn = (label) =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes(label))[0];
+    const findNotesStub = () =>
+      findAll(container, (n) => n.className === "notes-stub")[0];
+
+    assert.equal(loadNotesCalls, 1, "initial page 1 should restore draft once");
+    assert.equal(findNotesStub()?.textContent, "已恢复的本地草稿");
+    const reauthBtn = findBtn("重新连接登录");
+    assert.ok(reauthBtn, "401 on page 2 should expose inline re-auth button");
+
+    // Re-auth succeeds, triggers pagination retry, but page 2 still fails (500) -> still incomplete.
+    globalThis.__testRecordDetailReauth.setReadImpl(async (_id, _signal, options) => {
+      const page1 = {
+        classroom: makeClassroom(),
+        analyses: [],
+        segments: [makeSegment(0), makeSegment(1)],
+        nextCursor: 2,
+      };
+      options?.onProgress?.(page1, { pagesLoaded: 1, complete: false });
+      throw new ApiError(500, "第二页仍加载失败");
+    });
+
+    await act(async () => {
+      reauthBtn.click();
+    });
+
+    assert.equal(reauthCalls, 1);
+    assert.equal(retryPendingCalls, 1, "re-auth should retry pending note saves");
+    assert.equal(loadCalls, 2, "re-auth should retry incomplete pagination");
+    assert.equal(
+      loadNotesCalls,
+      1,
+      "retrying pagination after re-auth must not reset recovered note draft",
+    );
+    assert.equal(findNotesStub()?.textContent, "已恢复的本地草稿");
+
+    // Export while pagination is still incomplete -> must retain partial notice and recovered draft.
+    const partialExportBtn = findBtn("导出部分 Markdown");
+    assert.ok(partialExportBtn, "partial export button must remain visible");
+    globalThis.__testRecordDetailReauth.setPollImpl(async () => ({ unchanged: true }));
+    await act(async () => {
+      partialExportBtn.click();
+    });
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].built.partial, true);
+    assert.equal(downloads[0].built.filename, "Algorithms 101-部分.md");
+    assert.match(downloads[0].built.content, /尚未完整读取/);
+    assert.match(downloads[0].built.content, /已恢复的本地草稿/);
+
+    // Subsequent retry succeeds completely -> draft still preserved and full export restored.
+    globalThis.__testRecordDetailReauth.setReadImpl(async (_id, _signal, options) => {
+      const full = {
+        classroom: makeClassroom(),
+        analyses: [],
+        segments: [makeSegment(0), makeSegment(1), makeSegment(2), makeSegment(3)],
+        nextCursor: null,
+      };
+      options?.onProgress?.(full, { pagesLoaded: 1, complete: true });
+      return full;
+    });
+    const retryBtn = findBtn("重试加载完整内容");
+    assert.ok(retryBtn);
+    await act(async () => {
+      retryBtn.click();
+    });
+    assert.equal(loadNotesCalls, 1, "full pagination recovery must still preserve recovered draft");
+    assert.equal(findNotesStub()?.textContent, "已恢复的本地草稿");
+
+    const fullExportBtn = findBtn("导出 Markdown");
+    await act(async () => {
+      fullExportBtn.click();
+    });
+    assert.equal(downloads.length, 2);
+    assert.equal(downloads[1].built.partial, false);
+    assert.equal(downloads[1].built.filename, "Algorithms 101.md");
+    assert.doesNotMatch(downloads[1].built.content, /尚未完整读取/);
+    assert.match(downloads[1].built.content, /已恢复的本地草稿/);
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    delete globalThis.__testRecordDetailReauth;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});

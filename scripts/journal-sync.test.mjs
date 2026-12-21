@@ -62,6 +62,7 @@ const {
   createSegmentJournal,
   journalKey,
   mergePendingSegments: mergeJournalPendingSegments,
+  mergeSegmentsForExport,
 } = await import(segmentJournalUrl);
 
 const saveQueueUrl = toDataUrl(await compileTs("../lib/save-queue.ts"));
@@ -1378,3 +1379,134 @@ test("createIndexedDbBackend checks expectedWriteId and deletes within a single 
   await backend.deleteNote("cls-1", null);
   assert.equal(await backend.getNote("cls-1"), null);
 });
+
+test("mergeSegmentsForExport merges pending and quarantined segments by ID and prefers unconfirmed newer pending versions", async () => {
+  const serverSegments = [
+    { id: "s1", offset_ms: 1000, english: "Server s1", chinese: "服务端一" },
+    { id: "s2", offset_ms: 2000, english: "Server s2", chinese: "服务端二" },
+    { id: "s3", offset_ms: 3000, english: "Server s3", chinese: "服务端三" },
+  ];
+  const quarantinedEntries = [
+    {
+      key: journalKey("cls-1", "s2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "s2",
+        offset_ms: 2000,
+        english: "Quarantined old s2",
+        chinese: "隔离旧版二",
+      },
+      status: 422,
+      reason: "格式校验失败",
+      quarantinedAt: 100,
+    },
+    {
+      key: journalKey("cls-1", "s3"),
+      classroomId: "cls-1",
+      segment: {
+        id: "s3",
+        offset_ms: 3000,
+        english: "Quarantined local s3",
+        chinese: "隔离本地三",
+      },
+      status: 400,
+      reason: "格式校验失败",
+      quarantinedAt: 200,
+    },
+    {
+      key: journalKey("cls-1", "s-q-only"),
+      classroomId: "cls-1",
+      segment: {
+        id: "s-q-only",
+        offset_ms: 1500,
+        english: "Quarantined only",
+        chinese: "仅隔离",
+      },
+      status: 422,
+      reason: "格式校验失败",
+      quarantinedAt: 300,
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-1", "s2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "s2",
+        offset_ms: 2000,
+        english: "Pending newer s2",
+        chinese: "待同步新版二",
+      },
+      version: 5,
+      seq: 5,
+      updatedAt: 500,
+    },
+    {
+      key: journalKey("cls-1", "s-p-only"),
+      classroomId: "cls-1",
+      segment: {
+        id: "s-p-only",
+        offset_ms: 2500,
+        english: "Pending only",
+        chinese: "仅待同步",
+      },
+      version: 6,
+      seq: 6,
+      updatedAt: 600,
+    },
+  ];
+
+  const merged = mergeSegmentsForExport(
+    serverSegments,
+    pendingEntries,
+    quarantinedEntries,
+  );
+  assert.deepEqual(
+    merged.map((s) => ({
+      id: s.id,
+      offset_ms: s.offset_ms,
+      english: s.english,
+      chinese: s.chinese,
+    })),
+    [
+      { id: "s1", offset_ms: 1000, english: "Server s1", chinese: "服务端一" },
+      {
+        id: "s-q-only",
+        offset_ms: 1500,
+        english: "Quarantined only",
+        chinese: "仅隔离",
+      },
+      {
+        id: "s2",
+        offset_ms: 2000,
+        english: "Pending newer s2",
+        chinese: "待同步新版二",
+      },
+      {
+        id: "s-p-only",
+        offset_ms: 2500,
+        english: "Pending only",
+        chinese: "仅待同步",
+      },
+      {
+        id: "s3",
+        offset_ms: 3000,
+        english: "Quarantined local s3",
+        chinese: "隔离本地三",
+      },
+    ],
+  );
+
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    (hookSource.match(/mergeSegmentsForExport\(/g) || []).length,
+    2,
+    "exportClassroom must use mergeSegmentsForExport in both refresh and offline fallback paths",
+  );
+  assert.match(hookSource, /refreshClassroomIfStale\(/);
+  assert.match(hookSource, /reauthenticateInline\(/);
+});
+

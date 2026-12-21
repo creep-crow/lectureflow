@@ -67,6 +67,76 @@ export function mergePendingSegments(
   return applyReloadTranslationErrors(merged);
 }
 
+export function mergeSegmentsForExport(
+  baseSegments: Segment[],
+  pendingEntries: PendingJournalEntry[],
+  quarantinedEntries: QuarantinedSegment[],
+): Segment[] {
+  if (!pendingEntries.length && !quarantinedEntries.length) {
+    return baseSegments;
+  }
+  const orderedPending = [...pendingEntries].sort((a, b) => a.seq - b.seq);
+  const pendingById = new Map<string, PendingJournalEntry>();
+  for (const entry of orderedPending) {
+    pendingById.set(entry.segment.id, entry);
+  }
+  const orderedQuarantined = [...quarantinedEntries].sort(
+    (a, b) => a.quarantinedAt - b.quarantinedAt,
+  );
+  const quarantinedById = new Map<string, QuarantinedSegment>();
+  for (const entry of orderedQuarantined) {
+    if (!pendingById.has(entry.segment.id)) {
+      quarantinedById.set(entry.segment.id, entry);
+    }
+  }
+  const seen = new Set<string>();
+  const merged = baseSegments.map((row) => {
+    const pending = pendingById.get(row.id);
+    if (pending) {
+      seen.add(row.id);
+      return {
+        ...row,
+        english: pending.segment.english,
+        chinese: pending.segment.chinese,
+        offset_ms: pending.segment.offset_ms,
+        translation_group: pending.segment.translation_group,
+      };
+    }
+    const quarantined = quarantinedById.get(row.id);
+    if (quarantined) {
+      seen.add(row.id);
+      return {
+        ...row,
+        english: quarantined.segment.english,
+        chinese: quarantined.segment.chinese,
+        offset_ms: quarantined.segment.offset_ms,
+        translation_group: quarantined.segment.translation_group,
+      };
+    }
+    return row;
+  });
+  const extras: Segment[] = [];
+  for (const entry of orderedQuarantined) {
+    if (pendingById.has(entry.segment.id) || seen.has(entry.segment.id)) {
+      continue;
+    }
+    seen.add(entry.segment.id);
+    extras.push({ ...entry.segment });
+  }
+  for (const entry of orderedPending) {
+    if (seen.has(entry.segment.id)) continue;
+    seen.add(entry.segment.id);
+    extras.push({ ...entry.segment });
+  }
+  if (!extras.length) {
+    return applyReloadTranslationErrors(merged);
+  }
+  const combined = [...merged, ...extras].sort(
+    (a, b) => a.offset_ms - b.offset_ms,
+  );
+  return applyReloadTranslationErrors(combined);
+}
+
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);

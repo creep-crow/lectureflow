@@ -54,6 +54,7 @@ import {
   createSegmentJournal,
   journalKey,
   mergePendingSegments,
+  mergeSegmentsForExport,
   type PendingJournalEntry,
   type QuarantinedSegment,
   type SegmentJournal,
@@ -1630,31 +1631,19 @@ export function useClassroom() {
       });
       return;
     }
+    const classroomQuarantined = () =>
+      quarantinedRef.current.filter((item) => item.classroomId === active.id);
     try {
       const refreshed = await refreshClassroomIfStale({
         classroom: active,
         segments: segmentsRef.current,
         analyses: analysesRef.current,
       });
-      const pending = pendingForClassroom(active.id);
-      const pendingIds = new Set(pending.map((item) => item.segment.id));
-      const quarantinedEntries: PendingJournalEntry[] = quarantinedRef.current
-        .filter(
-          (item) =>
-            item.classroomId === active.id && !pendingIds.has(item.segment.id),
-        )
-        .map((item, idx) => ({
-          key: item.key,
-          classroomId: item.classroomId,
-          segment: item.segment,
-          version: 0,
-          seq: -1000000 + idx,
-          updatedAt: item.quarantinedAt,
-        }));
-      const exportSegments = mergePendingSegments(refreshed.segments, [
-        ...quarantinedEntries,
-        ...pending,
-      ]);
+      const exportSegments = mergeSegmentsForExport(
+        refreshed.segments,
+        pendingForClassroom(active.id),
+        classroomQuarantined(),
+      );
       if (
         refreshed.changed &&
         currentRef.current?.id === active.id &&
@@ -1693,18 +1682,11 @@ export function useClassroom() {
         analyses: refreshed.analyses,
       });
     } catch {
-      const existingIds = new Set(segmentsRef.current.map((s) => s.id));
-      const extraQuarantined = quarantinedRef.current
-        .filter(
-          (item) =>
-            item.classroomId === active.id && !existingIds.has(item.segment.id),
-        )
-        .map((item) => item.segment);
-      const fallbackSegments = extraQuarantined.length
-        ? [...segmentsRef.current, ...extraQuarantined].sort(
-            (a, b) => a.offset_ms - b.offset_ms,
-          )
-        : segmentsRef.current;
+      const fallbackSegments = mergeSegmentsForExport(
+        segmentsRef.current,
+        pendingForClassroom(active.id),
+        classroomQuarantined(),
+      );
       downloadClassroom({
         classroom: {
           title: active.title || "课堂",

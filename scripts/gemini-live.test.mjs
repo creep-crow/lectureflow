@@ -570,6 +570,7 @@ async function mountUseClassroom({
   const segmentJournalStubUrl = asModule(`
     export function journalKey(classroomId, segmentId) { return classroomId + ":" + segmentId; }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function mergeSegmentsForExport(baseSegments) { return baseSegments; }
     export function createSegmentJournal() {
       return {
         async putPending() {},
