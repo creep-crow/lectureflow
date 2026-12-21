@@ -368,3 +368,20 @@ export function completionText(data: unknown) {
     );
   return result.data.choices[0].message.content!;
 }
+
+/** Parses a JSON object from model output, stripping optional leading/trailing markdown code fences. */
+export function parseJsonObject(content: string): Record<string, unknown> {
+  let trimmed = content.replace(/^\uFEFF/, "").trim();
+  const fenced = trimmed.match(
+    /^```(?:[a-zA-Z0-9_-]+)?(?:\s*\r?\n|\s*)([\s\S]*?)\s*```$/,
+  );
+  if (fenced) {
+    trimmed = fenced[1].trim();
+  }
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
