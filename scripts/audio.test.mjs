@@ -42,31 +42,35 @@ test("PCM worklet preserves samples, clips safely and flushes the final short bu
   assert.equal(packets[1].level, 0.25);
 });
 
-const source = await readFile(
-  new URL("../lib/gemini-live.ts", import.meta.url),
-  "utf8",
-);
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ES2022,
-  },
-}).outputText;
+const asModule = (code) =>
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+async function compile(path) {
+  return ts.transpileModule(
+    await readFile(new URL(path, import.meta.url), "utf8"),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ES2022,
+      },
+    },
+  ).outputText;
+}
+const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const { GeminiLive } = await import(
-  "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
+  asModule(
+    (await compile("../lib/gemini-live.ts")).replace(
+      'from "./mic-capture"',
+      "from " + JSON.stringify(micUrl),
+    ),
+  )
 );
-const chunkSource = await readFile(
-  new URL("../lib/gemini-chunks.ts", import.meta.url),
-  "utf8",
-);
-const chunkJs = ts.transpileModule(chunkSource, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ES2022,
-  },
-}).outputText;
 const { GeminiChunks, wavBase64 } = await import(
-  "data:text/javascript;base64," + Buffer.from(chunkJs).toString("base64")
+  asModule(
+    (await compile("../lib/gemini-chunks.ts")).replace(
+      'from "./mic-capture"',
+      "from " + JSON.stringify(micUrl),
+    ),
+  )
 );
 function setup(rate = 16000) {
   const track = {
@@ -478,6 +482,166 @@ test("Chunk mode reports when speech began, not when transcription returned", as
     assert.ok(now - at >= 150, "timestamp must precede transcription latency");
   } finally {
     await recorder.cleanup();
+    fake.restore();
+  }
+});
+
+test("Live and chunk modes share NotAllowedError, NotFoundError, and NotReadableError mapping", async () => {
+  const cases = [
+    ["NotAllowedError", /麦克风权限被拒绝，请在浏览器地址栏允许访问麦克风。/],
+    ["NotFoundError", /未找到麦克风，请连接设备后重试。/],
+    ["NotReadableError", /麦克风被其他应用占用或系统禁止访问。/],
+  ];
+  for (const [name, pattern] of cases) {
+    const fake = setup();
+    const statesLive = [];
+    const statesChunks = [];
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => {
+            const err = new Error("hardware failure");
+            err.name = name;
+            throw err;
+          },
+        },
+      },
+    });
+    const live = new GeminiLive({
+      token: async () => ({
+        token: "test",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => statesLive.push(s),
+      onLevel() {},
+      onError() {},
+    });
+    const chunks = new GeminiChunks({
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => statesChunks.push(s),
+      onLevel() {},
+      onError() {},
+    });
+    try {
+      await assert.rejects(() => live.start(), pattern);
+      await assert.rejects(() => chunks.start(), pattern);
+      assert.equal(statesLive.at(-1), "stopped");
+      assert.equal(statesChunks.at(-1), "stopped");
+    } finally {
+      await live.cleanup();
+      await chunks.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("Chunk mode awaits AudioContext.close, clears context reference, and handles close rejections", async () => {
+  const fake = setup();
+  let closeCalls = 0;
+  let closeFinished = false;
+  const levels = [];
+  const recorder = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel: (n) => levels.push(n),
+    onError() {},
+  });
+  try {
+    await recorder.start();
+    const audio = fake.audio;
+    audio.close = async () => {
+      closeCalls++;
+      await new Promise((r) => setTimeout(r, 20));
+      audio.state = "closed";
+      closeFinished = true;
+    };
+    await recorder.stop();
+    assert.equal(closeFinished, true, "stop() must await AudioContext.close()");
+    assert.equal(audio.state, "closed");
+    assert.equal(closeCalls, 1);
+    assert.equal(levels.at(-1), 0);
+
+    // Subsequent cleanup must not invoke close() again since context reference was cleared.
+    await recorder.cleanup();
+    assert.equal(closeCalls, 1);
+  } finally {
+    await recorder.cleanup();
+    fake.restore();
+  }
+
+  // Verify rejected AudioContext.close() does not fail teardown.
+  const fakeReject = setup();
+  const recorderReject = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+  });
+  try {
+    await recorderReject.start();
+    fakeReject.audio.close = async () => {
+      throw new Error("close failed");
+    };
+    await assert.doesNotReject(() => recorderReject.stop());
+    assert.ok(fakeReject.track.stopped);
+  } finally {
+    await recorderReject.cleanup();
+    fakeReject.restore();
+  }
+});
+
+test("Canceling during pending getUserMedia releases tracks immediately", async () => {
+  const fake = setup();
+  let resolveMedia;
+  const track = {
+    stopped: false,
+    onended: null,
+    stop() {
+      this.stopped = true;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise((resolve) => {
+            resolveMedia = () =>
+              resolve({ getTracks: () => [track], getAudioTracks: () => [track] });
+          }),
+      },
+    },
+  });
+  const states = [];
+  const chunks = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError() {},
+  });
+  try {
+    const startPromise = chunks.start();
+    await tick();
+    await chunks.cleanup();
+    resolveMedia();
+    await startPromise;
+    assert.equal(track.stopped, true);
+    assert.ok(!states.includes("live"));
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await chunks.cleanup();
     fake.restore();
   }
 });
