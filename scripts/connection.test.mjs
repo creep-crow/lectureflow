@@ -208,6 +208,76 @@ test("All-key failure is bounded and cooled keys fail promptly without losing th
     /密钥/,
   );
 });
+test("TranslationKeyPool applies bounded exponential backoff with jitter between failover attempts and respects Retry-After", async () => {
+  // Exponential backoff with deterministic jitter across 3 failing keys; no sleep after final attempt.
+  const delays = [];
+  const pool = new TranslationKeyPool(["k1", "k2", "k3"], 3, 30_000, {
+    backoffBaseMs: 200,
+    backoffMaxMs: 1_000,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    random: () => 0.5, // factor = 0.75 -> 150ms, 300ms
+  });
+  await assert.rejects(
+    pool.run(async () => {
+      throw Object.assign(new Error("unavailable"), { status: 503 });
+    }),
+    /unavailable/,
+  );
+  assert.deepEqual(delays, [150, 300]);
+
+  // 429 with numeric Retry-After header overrides shorter backoff and is bounded by retryAfterMaxMs.
+  const retryDelays = [];
+  let clock = 1_000_000;
+  const retryPool = new TranslationKeyPool(["r1", "r2", "r3"], 3, 1_000, {
+    backoffBaseMs: 100,
+    backoffMaxMs: 500,
+    retryAfterMaxMs: 5_000,
+    now: () => clock,
+    random: () => 1,
+    sleep: async (ms) => {
+      retryDelays.push(ms);
+    },
+  });
+  const seen = [];
+  const result = await retryPool.run(async (key) => {
+    seen.push(key);
+    if (key === "r1") {
+      throw Object.assign(new Error("limited"), {
+        status: 429,
+        headers: new Headers({ "Retry-After": "2" }),
+      });
+    }
+    if (key === "r2") {
+      throw Object.assign(new Error("limited date"), {
+        status: 429,
+        retryAfter: new Date(clock + 15_000).toUTCString(),
+      });
+    }
+    return "ok";
+  });
+  assert.equal(result, "ok");
+  assert.deepEqual(seen, ["r1", "r2", "r3"]);
+  // r1 requested 2s (2000ms); r2 requested 15s -> capped at retryAfterMaxMs (5000ms).
+  assert.deepEqual(retryDelays, [2000, 5000]);
+
+  // Permanent 4xx fails fast with zero backoff.
+  const fastDelays = [];
+  const fastPool = new TranslationKeyPool(["f1", "f2"], 2, 30_000, {
+    backoffBaseMs: 200,
+    sleep: async (ms) => {
+      fastDelays.push(ms);
+    },
+  });
+  await assert.rejects(
+    fastPool.run(async () => {
+      throw Object.assign(new Error("forbidden"), { status: 403 });
+    }),
+    /forbidden/,
+  );
+  assert.deepEqual(fastDelays, []);
+});
 test("missingConnectionKeys identifies missing Gemini and translation keys accurately", () => {
   assert.deepEqual(
     missingConnectionKeys(defaults, {

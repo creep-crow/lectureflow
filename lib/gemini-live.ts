@@ -13,7 +13,9 @@ export type LiveUsageReport = {
 };
 
 type Callbacks = {
-  token: () => Promise<{ token: string; model: string; config: unknown }>;
+  token: (
+    signal?: AbortSignal,
+  ) => Promise<{ token: string; model: string; config: unknown }>;
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
@@ -21,7 +23,6 @@ type Callbacks = {
   onError: (s: string) => void;
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
 };
-
 function toLiveTokenInt(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
     return null;
@@ -54,6 +55,34 @@ function sumAudioTokens(details: unknown): number | null {
   return found ? sum : null;
 }
 
+export type GeminiLiveOptions = {
+  silenceThreshold?: number;
+  hangoverMs?: number;
+  preRollFrames?: number;
+  maxSessionReconnects?: number;
+  reconnectWindowMs?: number;
+  maxReconnectsPerWindow?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  random?: () => number;
+};
+
+const PCM_BYTES_PER_SECOND = 16000 * 2;
+
+function isPermanentClientError(error: unknown): boolean {
+  const record = error as
+    | { status?: number; upstreamCategory?: string }
+    | null
+    | undefined;
+  if (record?.upstreamCategory === "permanent") return true;
+  const status = record?.status;
+  return (
+    status === 400 || status === 401 || status === 403 || status === 404
+  );
+}
+
 export class GeminiLive {
   private mic: MicCapture;
   private socket?: WebSocket;
@@ -63,6 +92,8 @@ export class GeminiLive {
   private pending: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private usageTimer?: ReturnType<typeof setInterval>;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private reconnectWake?: () => void;
   private connectingReject?: (e: Error) => void;
   private model = "";
   private usageWindowStart = 0;
@@ -80,8 +111,59 @@ export class GeminiLive {
     reasoningTokens: null,
     audioTokens: null,
   };
-  constructor(private callbacks: Callbacks) {
+  private speaking = false;
+  private silenceBytes = 0;
+  private preRoll: Uint8Array[] = [];
+  private sessionReconnects = 0;
+  private reconnectTimestamps: number[] = [];
+  private tokenAbort?: AbortController;
+  private terminalError?: string;
+  private stopPromise?: Promise<void>;
+  private cleanupPromise?: Promise<void>;
+  private readonly silenceThreshold: number;
+  private readonly hangoverBytes: number;
+  private readonly preRollFrames: number;
+  private readonly maxSessionReconnects: number;
+  private readonly reconnectWindowMs: number;
+  private readonly maxReconnectsPerWindow: number;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly customSleep?: (ms: number) => Promise<void>;
+  private readonly now: () => number;
+  private readonly random: () => number;
+
+  constructor(
+    private callbacks: Callbacks,
+    options: GeminiLiveOptions = {},
+  ) {
     this.mic = new MicCapture(callbacks.onLevel);
+    this.silenceThreshold = options.silenceThreshold ?? 0.004;
+    const hangoverMs = options.hangoverMs ?? 800;
+    this.hangoverBytes = Math.max(
+      0,
+      Math.round((PCM_BYTES_PER_SECOND * hangoverMs) / 1000),
+    );
+    this.preRollFrames = Math.max(0, options.preRollFrames ?? 3);
+    this.maxSessionReconnects = Math.max(
+      0,
+      options.maxSessionReconnects ?? 10,
+    );
+    this.reconnectWindowMs = Math.max(1, options.reconnectWindowMs ?? 60_000);
+    this.maxReconnectsPerWindow = Math.max(
+      0,
+      options.maxReconnectsPerWindow ?? 4,
+    );
+    this.reconnectBaseDelayMs = Math.max(
+      0,
+      options.reconnectBaseDelayMs ?? 500,
+    );
+    this.reconnectMaxDelayMs = Math.max(
+      this.reconnectBaseDelayMs,
+      options.reconnectMaxDelayMs ?? 4_000,
+    );
+    this.customSleep = options.sleep;
+    this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? (() => Math.random());
   }
   private recordUsageMetadata(raw: unknown) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
@@ -153,46 +235,150 @@ export class GeminiLive {
       audioTokens: null,
     };
   }
+
+  private resetSilenceGate() {
+    this.speaking = false;
+    this.silenceBytes = 0;
+    this.preRoll = [];
+  }
+
+  private sendAudioFrame(bytes: Uint8Array) {
+    if (!this.active) return;
+    const packet = JSON.stringify({
+      realtimeInput: {
+        audio: {
+          data: bytesToBase64(bytes),
+          mimeType: "audio/pcm;rate=16000",
+        },
+      },
+    });
+    if (this.ready && this.socket?.readyState === WebSocket.OPEN)
+      this.socket.send(packet);
+    else {
+      this.pending.push(packet);
+      if (this.pending.length > 80)
+        this.fail(
+          "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
+        );
+    }
+  }
+
+  private waitReconnect(ms: number): Promise<void> {
+    if (this.customSleep) return this.customSleep(ms);
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = undefined;
+        }
+        if (this.reconnectWake === done) this.reconnectWake = undefined;
+        resolve();
+      };
+      this.reconnectWake = done;
+      this.reconnectTimer = setTimeout(done, ms);
+    });
+  }
+
   async start(deviceId = "") {
+    this.terminalError = undefined;
     this.active = true;
+    this.resetSilenceGate();
+    this.sessionReconnects = 0;
+    this.reconnectTimestamps = [];
     this.callbacks.onState("connecting");
     try {
+      await this.connect(false);
+      if (!this.active) {
+        if (this.cleanupPromise) await this.cleanupPromise;
+        return;
+      }
       const started = await this.mic.start(deviceId, {
         onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
-        onFrame: (bytes, level) => {
+        onFrame: (bytes, level, rawLevel) => {
           if (!this.active) return;
-          const packet = JSON.stringify({
-            realtimeInput: {
-              audio: {
-                data: bytesToBase64(bytes),
-                mimeType: "audio/pcm;rate=16000",
-              },
-            },
-          });
           this.callbacks.onLevel(level);
-          if (this.ready && this.socket?.readyState === WebSocket.OPEN)
-            this.socket.send(packet);
-          else {
-            this.pending.push(packet);
-            if (this.pending.length > 80)
-              this.fail(
-                "连接中断超过 10 秒，已停止采集。请重试，避免遗漏课堂内容。",
-              );
+          if (rawLevel > this.silenceThreshold) {
+            if (!this.speaking) {
+              this.speaking = true;
+              const buffered = this.preRoll;
+              this.preRoll = [];
+              for (const frame of buffered) {
+                this.sendAudioFrame(frame);
+                if (!this.active) return;
+              }
+            }
+            this.silenceBytes = 0;
+            this.sendAudioFrame(bytes);
+            return;
+          }
+          if (this.speaking) {
+            if (this.hangoverBytes <= 0) {
+              this.speaking = false;
+              this.silenceBytes = 0;
+            } else {
+              this.sendAudioFrame(bytes);
+              this.silenceBytes += bytes.length;
+              if (this.silenceBytes >= this.hangoverBytes) {
+                this.speaking = false;
+                this.silenceBytes = 0;
+                this.preRoll = [];
+              }
+              return;
+            }
+          }
+          if (this.preRollFrames > 0) {
+            this.preRoll.push(bytes);
+            if (this.preRoll.length > this.preRollFrames) this.preRoll.shift();
           }
         },
       });
       if (!started || !this.active) {
         if (started) await this.mic.release();
+        if (this.cleanupPromise) await this.cleanupPromise;
+        else if (this.socket) await this.cleanup(this.terminalError);
         return;
       }
-      await this.connect();
+      if (this.ready && !this.reconnecting) {
+        this.callbacks.onState("live");
+      }
     } catch (e) {
-      await this.cleanup();
+      await this.cleanup(this.terminalError);
       throw mapMicError(e);
     }
   }
-  private async connect() {
-    const session = await this.callbacks.token();
+  private fetchToken(): Promise<{
+    token: string;
+    model: string;
+    config: unknown;
+  }> {
+    const controller = new AbortController();
+    this.tokenAbort = controller;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = (error: Error) => {
+        controller.abort(error);
+        finish(() => reject(error));
+      };
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (this.tokenAbort === controller) this.tokenAbort = undefined;
+        if (this.connectingReject === onAbort)
+          this.connectingReject = undefined;
+        fn();
+      };
+      this.connectingReject = onAbort;
+      Promise.resolve()
+        .then(() => this.callbacks.token(controller.signal))
+        .then(
+          (session) => finish(() => resolve(session)),
+          (error) => finish(() => reject(error)),
+        );
+    });
+  }
+  private async connect(emitLive = true) {
+    const session = await this.fetchToken();
     if (!this.active) return;
     this.model = session.model;
     await new Promise<void>((resolve, reject) => {
@@ -206,7 +392,8 @@ export class GeminiLive {
         if (settled) return;
         settled = true;
         clearTimeout(this.timer);
-        this.connectingReject = undefined;
+        this.timer = undefined;
+        if (this.connectingReject === fail) this.connectingReject = undefined;
         ws.onclose = null;
         ws.close();
         reject(error);
@@ -247,12 +434,14 @@ export class GeminiLive {
             if (message.setupComplete) {
               settled = true;
               clearTimeout(this.timer);
-              this.connectingReject = undefined;
+              this.timer = undefined;
+              if (this.connectingReject === fail)
+                this.connectingReject = undefined;
               this.ready = true;
               if (!this.usageTimer && this.callbacks.onUsage) {
                 this.usageTimer = setInterval(() => this.flushUsage(), 30000);
               }
-              this.callbacks.onState("live");
+              if (emitLive) this.callbacks.onState("live");
               for (const packet of this.pending) ws.send(packet);
               this.pending = [];
               resolve();
@@ -301,14 +490,42 @@ export class GeminiLive {
     try {
       let last: unknown;
       for (let i = 0; i < 3 && this.active; i++) {
-        // Leave the first recovery immediate; back off subsequent failures.
-        if (i > 0) await new Promise((r) => setTimeout(r, 500 * 2 ** i));
+        if (this.sessionReconnects >= this.maxSessionReconnects) {
+          this.fail(
+            "实时连接频繁断开，已达到本次会话重连上限，请检查网络或密钥后重试。",
+          );
+          return;
+        }
+        const currentTime = this.now();
+        this.reconnectTimestamps = this.reconnectTimestamps.filter(
+          (t) => currentTime - t < this.reconnectWindowMs,
+        );
+        if (this.reconnectTimestamps.length >= this.maxReconnectsPerWindow) {
+          this.fail(
+            "实时连接在短时间内多次断开，已停止自动重连，请稍后重试。",
+          );
+          return;
+        }
+        const recentCount = this.reconnectTimestamps.length;
+        // Leave an isolated first recovery immediate; back off subsequent or repeated disconnects.
+        if (i > 0 || recentCount > 0) {
+          const step = Math.max(i, recentCount) - 1;
+          const base = Math.min(
+            this.reconnectMaxDelayMs,
+            this.reconnectBaseDelayMs * 2 ** step,
+          );
+          const delay = Math.round(base * (0.5 + 0.5 * this.random()));
+          if (delay > 0) await this.waitReconnect(delay);
+        }
         if (!this.active) return;
+        this.sessionReconnects++;
+        this.reconnectTimestamps.push(this.now());
         try {
-          await this.connect();
+          await this.connect(true);
           return;
         } catch (e) {
           last = e;
+          if (isPermanentClientError(e)) break;
         }
       }
       if (this.active)
@@ -318,33 +535,67 @@ export class GeminiLive {
     }
   }
   private fail(message: string) {
-    this.callbacks.onError(message);
-    void this.cleanup();
-  }
-  async stop() {
-    if (!this.active) return;
-    await this.mic.flush();
-    this.mic.stopTracks();
-    this.active = false;
-    if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(
-        JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
-      );
-      await new Promise((r) => setTimeout(r, 1500));
+    if (this.terminalError === undefined) {
+      this.terminalError = message;
+      this.callbacks.onError(message);
     }
-    await this.cleanup();
+    void this.cleanup(message);
   }
-  async cleanup() {
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.cleanupPromise) return this.cleanupPromise;
+    if (!this.active) return Promise.resolve();
+    const run = (async () => {
+      await this.mic.flush();
+      this.mic.stopTracks();
+      this.active = false;
+      if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
+        this.socket.send(
+          JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
+        );
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      await this.cleanup();
+    })().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+    return run;
+  }
+  cleanup(reason?: string): Promise<void> {
+    if (this.cleanupPromise) return this.cleanupPromise;
+    const run = this.performCleanup(reason).finally(() => {
+      if (this.cleanupPromise === run) this.cleanupPromise = undefined;
+    });
+    this.cleanupPromise = run;
+    return run;
+  }
+  private async performCleanup(reason?: string) {
     this.active = false;
     this.ready = false;
     clearTimeout(this.timer);
+    this.timer = undefined;
     if (this.usageTimer) {
       clearInterval(this.usageTimer);
       this.usageTimer = undefined;
     }
     this.flushUsage();
-    this.connectingReject?.(new Error("连接已取消。"));
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const wake = this.reconnectWake;
+    this.reconnectWake = undefined;
+    wake?.();
+    const rejectError = new Error(
+      reason ?? this.terminalError ?? "连接已取消。",
+    );
+    const tokenAbort = this.tokenAbort;
+    this.tokenAbort = undefined;
+    tokenAbort?.abort(rejectError);
+    const rejectConnecting = this.connectingReject;
     this.connectingReject = undefined;
+    rejectConnecting?.(rejectError);
     if (this.socket) {
       this.socket.onclose = null;
       this.socket.close();
@@ -352,6 +603,7 @@ export class GeminiLive {
     }
     await this.mic.release();
     this.pending = [];
+    this.resetSilenceGate();
     this.callbacks.onState("stopped");
   }
 }
