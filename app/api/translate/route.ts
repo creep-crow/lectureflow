@@ -1,5 +1,13 @@
 import { z } from "zod";
-import { body, handle, HttpError, json, sameOrigin, user } from "@/lib/server";
+import {
+  body,
+  handle,
+  HttpError,
+  identifier,
+  json,
+  sameOrigin,
+  user,
+} from "@/lib/server";
 import { TRANSLATION_MODEL } from "@/lib/classroom-types";
 import {
   translationFields,
@@ -13,18 +21,20 @@ import {
 import {
   translationConnection,
   translationFetch,
-  completionText,
+  completionResult,
 } from "@/lib/translation-provider";
 import { translationStreamResponse } from "@/lib/translation-stream-response";
 import type { TranslationProgress } from "@/lib/translation-stream";
+import { recordProviderUsage } from "@/lib/usage-store";
 export const POST = (req: Request) =>
   handle(async () => {
     sameOrigin(req);
-    user(req);
+    const owner = user(req);
     const input = z
       .object({
         text: z.string().trim().min(1).max(12000),
         context: translationContext,
+        classroomId: identifier.optional(),
         lookback: z
           .array(z.string().trim().min(1).max(12000))
           .max(8)
@@ -54,6 +64,7 @@ export const POST = (req: Request) =>
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
     ) => {
+      const startedAt = Date.now();
       const data = await translationFetch(
         connection,
         "/chat/completions",
@@ -85,8 +96,17 @@ export const POST = (req: Request) =>
         progress,
         signal,
       );
-      const text = completionText(data);
+      const { text, usage } = completionResult(data);
       if (text.length > 16000) throw new Error("Translation too long");
+      await recordProviderUsage({
+        owner,
+        classroomId: input.classroomId,
+        endpoint: "translate_draft",
+        provider: input.protocol,
+        model: input.model,
+        usage,
+        latencyMs: Date.now() - startedAt,
+      });
       return { translation: text };
     };
     return input.stream ? translationStreamResponse(run) : json(await run());
