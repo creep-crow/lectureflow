@@ -6,11 +6,14 @@ import {
 } from "./classroom-types";
 import { displaySegments } from "./semantic-translation";
 export class ApiError extends Error {
+  public partial?: ClassroomData;
   constructor(
     public status: number,
     message: string,
+    partial?: ClassroomData,
   ) {
     super(message);
+    if (partial) this.partial = partial;
   }
 }
 export async function api<T>(
@@ -25,6 +28,11 @@ export async function api<T>(
       signal: options.signal || AbortSignal.timeout(55000),
     });
   } catch (e) {
+    if (options.signal?.aborted) {
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      throw err;
+    }
     throw new ApiError(
       0,
       (e as Error)?.name === "TimeoutError"
@@ -47,19 +55,107 @@ export async function api<T>(
     throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
   return data;
 }
+export type ReadFullClassroomOptions = {
+  onProgress?: (
+    partial: ClassroomData,
+    info: { pagesLoaded: number; complete: boolean },
+  ) => void;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+};
+function isRetryableClassroomError(error: unknown, signal?: AbortSignal) {
+  if (signal?.aborted) return false;
+  if (error instanceof ApiError) {
+    return error.status === 0 || error.status === 429 || error.status >= 500;
+  }
+  return false;
+}
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) {
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("请求已取消。");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 export async function readFullClassroom(
   id: string,
   signal?: AbortSignal,
+  options: ReadFullClassroomOptions = {},
 ): Promise<ClassroomData> {
+  const maxRetries = Math.max(0, options.maxRetries ?? 3);
+  const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 300);
+  const retryMaxDelayMs = Math.max(
+    retryBaseDelayMs,
+    options.retryMaxDelayMs ?? 3000,
+  );
   let classroom: ClassroomData["classroom"] | undefined,
     analyses: ClassroomData["analyses"] | undefined,
-    cursor: number | null = 0;
+    cursor: number | null = 0,
+    pagesLoaded = 0;
   const segments: ClassroomData["segments"] = [];
+  const makePartial = (): ClassroomData | undefined =>
+    classroom && analyses
+      ? {
+          classroom,
+          segments: segments.slice(),
+          analyses,
+          nextCursor: cursor,
+        }
+      : undefined;
   do {
-    const page: ClassroomPage = await api(
-      `/api/classrooms/${encodeURIComponent(id)}?cursor=${cursor}${cursor > 0 ? "&meta=0" : ""}`,
-      { signal },
-    );
+    const currentCursor: number = cursor;
+    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}${currentCursor > 0 ? "&meta=0" : ""}`;
+    let page: ClassroomPage | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        page = await api<ClassroomPage>(path, { signal });
+        break;
+      } catch (error) {
+        if (
+          attempt >= maxRetries ||
+          !isRetryableClassroomError(error, signal)
+        ) {
+          const partial = makePartial();
+          if (partial && error instanceof Error) {
+            (error as Error & { partial?: ClassroomData }).partial = partial;
+          }
+          throw error;
+        }
+        const delay = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
+        try {
+          await sleepWithAbort(delay, signal);
+        } catch (abortErr) {
+          const partial = makePartial();
+          if (partial && abortErr instanceof Error) {
+            (abortErr as Error & { partial?: ClassroomData }).partial = partial;
+          }
+          throw abortErr;
+        }
+      }
+    }
     if (classroom === undefined) {
       if (!page.classroom || !page.analyses)
         throw new ApiError(500, "服务返回了不完整的课堂数据，请重试。");
@@ -68,6 +164,16 @@ export async function readFullClassroom(
     }
     segments.push(...page.segments);
     cursor = page.nextCursor;
+    pagesLoaded++;
+    options.onProgress?.(
+      {
+        classroom,
+        segments: segments.slice(),
+        analyses: analyses!,
+        nextCursor: cursor,
+      },
+      { pagesLoaded, complete: cursor === null },
+    );
   } while (cursor !== null);
   return {
     classroom: classroom!,

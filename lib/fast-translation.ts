@@ -342,19 +342,22 @@ export class FastTranslator {
       this.finishing ||
       this.refineTask ||
       this.refineFailed ||
-      !this.dirty.size ||
-      this.tasks.size
+      !this.dirty.size
     )
       return;
+    const elapsed = Date.now() - this.dirtySince;
+    const maxWaitRemaining = this.timing.maxWait - elapsed;
+    if (this.tasks.size) {
+      if (maxWaitRemaining <= 0) {
+        void this.polish();
+        return;
+      }
+      this.timer = setTimeout(() => void this.polish(), maxWaitRemaining);
+      return;
+    }
     this.timer = setTimeout(
       () => void this.polish(),
-      Math.max(
-        0,
-        Math.min(
-          this.timing.debounce,
-          this.timing.maxWait - (Date.now() - this.dirtySince),
-        ),
-      ),
+      Math.max(0, Math.min(this.timing.debounce, maxWaitRemaining)),
     );
   }
   private polish() {

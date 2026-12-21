@@ -1,20 +1,22 @@
 "use client";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecordsShell } from "@/components/records-shell";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
-import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
+import { TranscriptList } from "@/components/transcript-list";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
+    [loadingMore, setLoadingMore] = useState(false),
     [error, setError] = useState(""),
     [translation, setTranslation] = useState(true);
+  const archiveScrollRef = useRef<HTMLDivElement>(null);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       setData((prev) => (prev ? { ...prev, classroom: saved } : prev));
@@ -30,15 +32,48 @@ export default function RecordDetail() {
   const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
   useEffect(() => {
     const abort = new AbortController();
-    void readFullClassroom(id, abort.signal)
+    let initialized = false;
+    void readFullClassroom(id, abort.signal, {
+      onProgress: (partial, { complete }) => {
+        if (abort.signal.aborted) return;
+        if (!initialized) {
+          initialized = true;
+          setData(partial);
+          loadNotesForClassroom(partial.classroom);
+        } else {
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  segments: partial.segments,
+                  nextCursor: partial.nextCursor,
+                }
+              : partial,
+          );
+        }
+        setLoadingMore(!complete);
+      },
+    })
       .then((result) => {
         if (!abort.signal.aborted) {
-          setData(result);
-          loadNotesForClassroom(result.classroom);
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  segments: result.segments,
+                  nextCursor: null,
+                }
+              : result,
+          );
+          if (!initialized) loadNotesForClassroom(result.classroom);
+          setLoadingMore(false);
         }
       })
       .catch((e) => {
-        if (!abort.signal.aborted) setError((e as Error).message);
+        if (!abort.signal.aborted) {
+          setLoadingMore(false);
+          setError((e as Error).message);
+        }
       });
     return () => abort.abort();
   }, [id, loadNotesForClassroom]);
@@ -71,7 +106,7 @@ export default function RecordDetail() {
       <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
-      {error ? (
+      {error && (
         <div role="alert" className="error-banner">
           {error}
           {error.includes("登录") && (
@@ -83,11 +118,12 @@ export default function RecordDetail() {
             </a>
           )}
         </div>
-      ) : !data ? (
+      )}
+      {!data && !error ? (
         <div role="status" className="records-empty">
           正在读取完整课堂…
         </div>
-      ) : (
+      ) : data ? (
         <>
           <div className="records-heading">
             <div>
@@ -95,6 +131,7 @@ export default function RecordDetail() {
               <p>
                 {new Date(data.classroom.created_at).toLocaleString("zh-CN")} ·{" "}
                 {data.segments.length} 段原文 · {data.analyses.length} 份总结
+                {loadingMore ? " · 正在继续加载…" : ""}
               </p>
             </div>
             <div className="record-detail-actions">
@@ -132,15 +169,25 @@ export default function RecordDetail() {
                   显示中文
                 </label>
               </div>
+              {loadingMore && (
+                <p role="status" className="record-loading-more">
+                  正在分页读取完整转写，已加载 {data.segments.length} 段…
+                </p>
+              )}
               {data.segments.length ? (
-                visibleSegments.map((segment) => (
-                  <BilingualTranscriptRow
-                    key={segment.id}
-                    segment={segment}
+                <div
+                  className="record-transcript-scroll"
+                  ref={archiveScrollRef}
+                  tabIndex={0}
+                  aria-label="课堂原文"
+                >
+                  <TranscriptList
+                    segments={visibleSegments}
                     showTranslation={translation}
                     variant="archive"
+                    scrollContainerRef={archiveScrollRef}
                   />
-                ))
+                </div>
               ) : (
                 <p className="record-placeholder">这堂课还没有转写内容。</p>
               )}
@@ -188,7 +235,7 @@ export default function RecordDetail() {
             </aside>
           </div>
         </>
-      )}
+      ) : null}
     </RecordsShell>
   );
 }

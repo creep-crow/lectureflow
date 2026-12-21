@@ -607,3 +607,136 @@ test("snapshotMatches matches linear scan semantics across tail, head, mutated, 
     );
   }
 });
+
+test("Continuous speech spanning 7.5x maxWait executes multiple single-flight refinement batches while drafts remain active", async () => {
+  let activeRefines = 0;
+  let peakActiveRefines = 0;
+  let activeDrafts = 0;
+  let refinesDuringActiveDrafts = 0;
+
+  const maxWait = 60;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        activeDrafts++;
+        try {
+          await new Promise((r) => setTimeout(r, 25));
+          return "初译" + fragment.id;
+        } finally {
+          activeDrafts--;
+        }
+      },
+      refine: async (window) => {
+        activeRefines++;
+        peakActiveRefines = Math.max(peakActiveRefines, activeRefines);
+        if (activeDrafts > 0) refinesDuringActiveDrafts++;
+        try {
+          await new Promise((r) => setTimeout(r, 15));
+          f.refines.push(window);
+          return [
+            {
+              ids: window.fragments.map((r) => r.id),
+              translation: "润色-" + window.fragments[0].id,
+            },
+          ];
+        } finally {
+          activeRefines--;
+        }
+      },
+    },
+    [],
+    { debounce: 30, maxWait },
+  );
+
+  try {
+    // Emit continuous speech every 15ms for ~450ms (7.5x maxWait) so draft tasks stay active
+    const totalSegments = 30;
+    for (let i = 0; i < totalSegments; i++) {
+      f.append(`c${i}`, `Continuous lecture clause number ${i}.`);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.ok(
+      f.refines.length >= 2,
+      `expected multiple refinement batches during continuous speech, got ${f.refines.length}`,
+    );
+    assert.equal(
+      peakActiveRefines,
+      1,
+      "refinement must remain strictly single-flight",
+    );
+    assert.ok(
+      refinesDuringActiveDrafts >= 1,
+      "expected at least one refinement batch to run while draft tasks were active",
+    );
+
+    await f.translator.finish();
+    assert.equal(f.errors.length, 0);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("completedContext and refinementWindow stay bounded as transcript length grows from 500 to 2,000 segments", () => {
+  function buildRows(n) {
+    const rows = [];
+    for (let i = 0; i < n; i += 2) {
+      rows.push(
+        {
+          id: `s${i}`,
+          english: `Lecture segment ${i} explaining mathematical structures.`,
+          chinese: `第 ${i} 段关于数学结构的讲解。`,
+          offset_ms: i * 2000,
+          translation_group: [`s${i}`, `s${i + 1}`],
+        },
+        {
+          id: `s${i + 1}`,
+          english: `Continuation of segment ${i}.`,
+          chinese: "",
+          offset_ms: (i + 1) * 2000,
+          translation_group: [],
+        },
+      );
+    }
+    return rows;
+  }
+
+  const rows500 = buildRows(500);
+  const rows2000 = buildRows(2000);
+  const dirty500 = new Set(["s498", "s499"]);
+  const dirty2000 = new Set(["s1998", "s1999"]);
+
+  // Warmup
+  for (let i = 0; i < 50; i++) {
+    completedContext(rows500, "s499");
+    refinementWindow(rows500, dirty500);
+    completedContext(rows2000, "s1999");
+    refinementWindow(rows2000, dirty2000);
+  }
+
+  const iterations = 500;
+  const start500 = performance.now();
+  for (let i = 0; i < iterations; i++) {
+    const ctx = completedContext(rows500, "s499");
+    const win = refinementWindow(rows500, dirty500);
+    assert.equal(ctx.length, 8);
+    assert.ok(win && win.fragments.length <= 20);
+  }
+  const elapsed500 = performance.now() - start500;
+
+  const start2000 = performance.now();
+  for (let i = 0; i < iterations; i++) {
+    const ctx = completedContext(rows2000, "s1999");
+    const win = refinementWindow(rows2000, dirty2000);
+    assert.equal(ctx.length, 8);
+    assert.ok(win && win.fragments.length <= 20);
+  }
+  const elapsed2000 = performance.now() - start2000;
+
+  // Constant-time tail lookups should remain well under 3x even across a 4x transcript size jump
+  assert.ok(
+    elapsed2000 < Math.max(elapsed500 * 3, 50),
+    `expected constant-time tail lookups: 500-seg=${elapsed500.toFixed(2)}ms, 2000-seg=${elapsed2000.toFixed(2)}ms`,
+  );
+});
