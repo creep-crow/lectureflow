@@ -366,7 +366,7 @@ export function useClassroom() {
         translate: async (fragment, context) => {
           const result = await requestTranslation<{ translation: string }>(
             "/api/translate",
-            { text: fragment.text, context: JSON.stringify(context) },
+            { text: fragment.text, context },
           );
           return result.translation;
         },
@@ -376,7 +376,7 @@ export function useClassroom() {
           }>("/api/translate/segments", {
             fragments: window.fragments,
             drafts: window.drafts,
-            context: JSON.stringify(window.context),
+            context: window.context,
             force: true,
           });
           return result.groups;
