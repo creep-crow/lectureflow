@@ -37,9 +37,18 @@ async function freePort() {
   return port;
 }
 
-export async function startLocalServer(port, { configPath }) {
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const error = new Error('本地课堂启动已取消。');
+  error.name = 'AbortError';
+  return error;
+}
+
+export async function startLocalServer(port, { configPath, workerScript = path.join(root, 'scripts/local-worker.mjs'), signal, onCreated }) {
+  if (signal?.aborted) throw createAbortError(signal);
   const secret = randomBytes(32).toString('hex');
   const backendPort = await freePort();
+  if (signal?.aborted) throw createAbortError(signal);
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
   let ready = false;
   const json = (response, status, data) => {
@@ -95,31 +104,56 @@ export async function startLocalServer(port, { configPath }) {
     response.on('close', () => { if (!response.writableEnded) upstream.destroy(); });
     request.pipe(upstream);
   });
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
-  const backend = startNode([path.join(root, 'scripts/local-worker.mjs'), configPath, String(backendPort)]);
-  backend.stdout.pipe(process.stderr, { end: false });
-  backend.stderr.pipe(process.stderr, { end: false });
-  let backendError;
-  backend.once('error', error => { backendError = error; });
-  const close = async () => {
-    ready = false;
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    stopChild(backend);
+  let backend;
+  let closePromise;
+  const close = () => {
+    closePromise ??= (async () => {
+      ready = false;
+      server.closeAllConnections();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      else {
+        try { server.close(); } catch {}
+      }
+      await stopChild(backend);
+    })();
+    return closePromise;
   };
   try {
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening', signal ? { signal } : undefined);
+    if (signal?.aborted) throw createAbortError(signal);
+    backend = startNode([workerScript, configPath, String(backendPort)]);
+    backend.stdout.pipe(process.stderr, { end: false });
+    backend.stderr.pipe(process.stderr, { end: false });
+    let backendError;
+    backend.once('error', error => { backendError = error; });
+    const handle = { close, backend, server };
+    onCreated?.(handle);
     for (let i = 0; i < 120; i++) {
+      if (signal?.aborted) throw createAbortError(signal);
       if (backendError) throw backendError;
-      if (backend.exitCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
+      if (backend.exitCode !== null || backend.signalCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
       try {
-        const result = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) });
-        if (result.ok && (await result.json()).application === 'lectureflow') { ready = true; break; }
-      } catch {}
-      await wait(500);
+        const fetchSignal = signal ? AbortSignal.any([AbortSignal.timeout(1000), signal]) : AbortSignal.timeout(1000);
+        const result = await fetch(backendOrigin + '/api/health', { signal: fetchSignal });
+        if (result.ok && (await result.json()).application === 'lectureflow') {
+          if (signal?.aborted) throw createAbortError(signal);
+          ready = true;
+          break;
+        }
+      } catch {
+        if (signal?.aborted) throw createAbortError(signal);
+      }
+      if (signal?.aborted) throw createAbortError(signal);
+      await wait(500, signal);
     }
+    if (signal?.aborted) throw createAbortError(signal);
     if (!ready) throw new Error('后台启动超过 60 秒，请查看日志并重试。');
-    backend.once('exit', () => { ready = false; server.close(); });
-    return { close, backend, server };
+    backend.once('exit', () => {
+      ready = false;
+      server.closeAllConnections();
+      if (server.listening) server.close();
+    });
+    return handle;
   } catch (error) { await close(); throw error; }
 }
