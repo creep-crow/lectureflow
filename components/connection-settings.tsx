@@ -1,5 +1,5 @@
 "use client";
-import { useState, useRef } from "react";
+import { useState, useRef, useId } from "react";
 import {
   AlertTriangle,
   Check,
@@ -27,6 +27,12 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button, buttonVariants } from "@/components/ui/button";
+import {
+  Field,
+  FieldLabel,
+  FieldDescription,
+  FieldError,
+} from "@/components/ui/field";
 import type { Settings } from "@/hooks/use-classroom";
 import {
   applyTranslationPreset,
@@ -49,11 +55,28 @@ const PRESET_URLS = {
   openai: OPENAI_URL,
 };
 
+type FieldErrorKey =
+  | "geminiKey"
+  | "translationUrl"
+  | "deepseekKey"
+  | "translationModel";
+
 function missingKeysMessage(missing: MissingConnectionKeys) {
   const items: string[] = [];
   if (missing.gemini) items.push("Google AI Studio API Key（Gemini 转写）");
   if (missing.translation) items.push("翻译 API Key");
   return `开始听讲前，请先填写 ${items.join(" 和 ")}。保存后将立即开始听讲。`;
+}
+
+function joinDescribedBy(...ids: Array<string | false | undefined>) {
+  const joined = ids.filter(Boolean).join(" ");
+  return joined || undefined;
+}
+
+function formatUrlError(err: unknown) {
+  return err instanceof Error && !(err instanceof TypeError) && err.message
+    ? err.message
+    : "请填写公开的 HTTPS 接口网址，不含查询参数或账号密码。";
 }
 
 export function ConnectionSettings({
@@ -73,6 +96,33 @@ export function ConnectionSettings({
   onApply: (settings: Settings, shouldStart?: boolean) => void;
   onClear: () => Settings;
 }) {
+  const idPrefix = useId();
+  const geminiKeyId = `${idPrefix}-gemini-key`;
+  const geminiKeyErrorId = `${idPrefix}-gemini-key-error`;
+  const modeId = `${idPrefix}-mode`;
+  const modeHelpId = `${idPrefix}-mode-help`;
+  const geminiModelId = `${idPrefix}-gemini-model`;
+  const protocolId = `${idPrefix}-protocol`;
+  const urlId = `${idPrefix}-url`;
+  const urlHelpId = `${idPrefix}-url-help`;
+  const urlErrorId = `${idPrefix}-url-error`;
+  const keysId = `${idPrefix}-keys`;
+  const keysErrorId = `${idPrefix}-keys-error`;
+  const thinkingId = `${idPrefix}-thinking`;
+  const thinkingHelpId = `${idPrefix}-thinking-help`;
+  const concurrencyId = `${idPrefix}-concurrency`;
+  const concurrencyHelpId = `${idPrefix}-concurrency-help`;
+  const availableModelsId = `${idPrefix}-available-models`;
+  const availableModelsHelpId = `${idPrefix}-available-models-help`;
+  const modelId = `${idPrefix}-model`;
+  const modelErrorId = `${idPrefix}-model-error`;
+  const deviceId = `${idPrefix}-device`;
+
+  const geminiKeyInputRef = useRef<HTMLInputElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const keyInputRef = useRef<HTMLTextAreaElement>(null);
+  const modelInputRef = useRef<HTMLInputElement>(null);
+
   const [draft, setDraft] = useState<Settings>(() => ({
       ...settings,
       deepseekKey: [settings.deepseekKey, ...settings.translationKeys]
@@ -83,6 +133,9 @@ export function ConnectionSettings({
     [models, setModels] = useState<string[]>([]),
     [fetching, setFetching] = useState(false),
     [error, setError] = useState(""),
+    [fieldErrors, setFieldErrors] = useState<
+      Partial<Record<FieldErrorKey, string>>
+    >({}),
     [showKeys, setShowKeys] = useState(false),
     [advancedOpen, setAdvancedOpen] = useState(false),
     [clearConfirmOpen, setClearConfirmOpen] = useState(false);
@@ -108,11 +161,21 @@ export function ConnectionSettings({
         ? "openai"
         : null;
 
+  function clearFieldError(field: FieldErrorKey) {
+    setFieldErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  }
+
   function updateConnection(next: Settings) {
     requestVersion.current++;
     setDraft(next);
     setModels([]);
     setError("");
+    setFieldErrors({});
     setFetching(false);
   }
 
@@ -124,11 +187,26 @@ export function ConnectionSettings({
     const version = ++requestVersion.current;
     setFetching(true);
     setError("");
+    let baseUrl = "";
     try {
-      const baseUrl = normalizeTranslationUrl(
+      baseUrl = normalizeTranslationUrl(
         draft.translationUrl,
         draft.translationProtocol,
       );
+      clearFieldError("translationUrl");
+    } catch (e) {
+      if (version === requestVersion.current) {
+        setFetching(false);
+        setAdvancedOpen(true);
+        setFieldErrors((prev) => ({
+          ...prev,
+          translationUrl: formatUrlError(e),
+        }));
+        requestAnimationFrame(() => urlInputRef.current?.focus());
+      }
+      return;
+    }
+    try {
       const pool = new TranslationKeyPool(
         translationKeys(draft),
         draft.translationConcurrency,
@@ -149,6 +227,7 @@ export function ConnectionSettings({
       );
       if (version !== requestVersion.current) return;
       setModels(data.models);
+      clearFieldError("translationModel");
       setDraft((d) => ({
         ...d,
         translationUrl: baseUrl,
@@ -178,74 +257,107 @@ export function ConnectionSettings({
       )}
       <form
         className="connection-form"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
+          const nextErrors: Partial<Record<FieldErrorKey, string>> = {};
+          const geminiKey = draft.geminiKey.trim();
+          if (missingKeys && !geminiKey && !configured.gemini) {
+            nextErrors.geminiKey = "请填写 Google AI Studio API Key（Gemini）。";
+          }
+
+          let translationUrl = "";
+          try {
+            translationUrl = normalizeTranslationUrl(
+              draft.translationUrl,
+              draft.translationProtocol,
+            );
+          } catch (err) {
+            nextErrors.translationUrl = formatUrlError(err);
+          }
+
+          const keys = translationKeys(draft);
+          if (
+            keys.length > 16 ||
+            keys.some((key) => key.length > 512 || /[\r\n]/.test(key))
+          ) {
+            nextErrors.deepseekKey =
+              "最多填写 16 个有效 API Key，每个不超过 512 字符。";
+          } else if (!serverKey && !keys.length) {
+            nextErrors.deepseekKey = "请为所选翻译接口填写 API Key。";
+          }
+
+          if (!draft.translationModel.trim()) {
+            nextErrors.translationModel = "请选择或填写翻译模型。";
+          }
+
+          if (Object.keys(nextErrors).length > 0) {
+            setFieldErrors(nextErrors);
+            setError("");
+            if (nextErrors.geminiKey) {
+              geminiKeyInputRef.current?.focus();
+            } else if (nextErrors.deepseekKey) {
+              keyInputRef.current?.focus();
+            } else if (nextErrors.translationModel) {
+              modelInputRef.current?.focus();
+            } else if (nextErrors.translationUrl) {
+              setAdvancedOpen(true);
+              requestAnimationFrame(() => urlInputRef.current?.focus());
+            }
+            return;
+          }
+
+          setFieldErrors({});
           setError("");
           try {
-            const geminiKey = draft.geminiKey.trim();
-            if (missingKeys && !geminiKey && !configured.gemini) {
-              throw new Error("请填写 Google AI Studio API Key（Gemini）。");
-            }
-            if (!draft.translationModel.trim()) {
-              throw new Error("请选择或填写翻译模型。");
-            }
-            let translationUrl: string;
-            try {
-              translationUrl = normalizeTranslationUrl(
-                draft.translationUrl,
-                draft.translationProtocol,
-              );
-            } catch (urlError) {
-              setAdvancedOpen(true);
-              throw urlError;
-            }
-            const keys = translationKeys(draft);
-            if (
-              keys.length > 16 ||
-              keys.some((key) => key.length > 512 || /[\r\n]/.test(key))
-            ) {
-              throw new Error(
-                "最多填写 16 个有效 API Key，每个不超过 512 字符。",
-              );
-            }
-            if (!serverKey && !keys.length) {
-              throw new Error("请为所选翻译接口填写 API Key。");
-            }
-            try {
-              onApply(
-                {
-                  ...draft,
-                  geminiKey,
-                  translationUrl,
-                  translationModel: draft.translationModel.trim(),
-                  deepseekKey: keys[0] || "",
-                  translationKeys: keys.slice(1),
-                },
-                Boolean(missingKeys),
-              );
-            } catch {
-              throw new Error(
-                "浏览器未允许保存设置，请检查浏览器存储权限。当前填写内容仍保留在页面。",
-              );
-            }
-          } catch (e) {
-            setError((e as Error).message);
+            onApply(
+              {
+                ...draft,
+                geminiKey,
+                translationUrl,
+                translationModel: draft.translationModel.trim(),
+                deepseekKey: keys[0] || "",
+                translationKeys: keys.slice(1),
+              },
+              Boolean(missingKeys),
+            );
+          } catch {
+            setError(
+              "浏览器未允许保存设置，请检查浏览器存储权限。当前填写内容仍保留在页面。",
+            );
           }
         }}
       >
-        <label className="field">
-          Google AI Studio API Key
+        <Field
+          className="field"
+          data-invalid={Boolean(fieldErrors.geminiKey) || undefined}
+        >
+          <FieldLabel htmlFor={geminiKeyId}>
+            Google AI Studio API Key
+          </FieldLabel>
           <input
+            ref={geminiKeyInputRef}
+            id={geminiKeyId}
             type={showKeys ? "text" : "password"}
             autoComplete="off"
             disabled={locked}
+            aria-invalid={Boolean(fieldErrors.geminiKey) || undefined}
+            aria-describedby={
+              fieldErrors.geminiKey ? geminiKeyErrorId : undefined
+            }
             placeholder={
               configured.gemini ? "服务端已配置，可留空" : "输入 Gemini API Key"
             }
             value={draft.geminiKey}
-            onChange={(e) => setDraft({ ...draft, geminiKey: e.target.value })}
+            onChange={(e) => {
+              clearFieldError("geminiKey");
+              setDraft({ ...draft, geminiKey: e.target.value });
+            }}
           />
-        </label>
+          <FieldError id={geminiKeyErrorId} className="form-error">
+            {fieldErrors.geminiKey}
+          </FieldError>
+        </Field>
         <fieldset className="translation-settings" disabled={locked}>
           <legend>翻译服务</legend>
           <div className="preset-row">
@@ -281,11 +393,14 @@ export function ConnectionSettings({
               </button>
             </div>
           </div>
-          <div className="field">
+          <Field
+            className="field"
+            data-invalid={Boolean(fieldErrors.deepseekKey) || undefined}
+          >
             <div className="field-header">
-              <label htmlFor="translation-api-keys">
+              <FieldLabel htmlFor={keysId}>
                 翻译 API Key（支持换行或逗号填写多个）
-              </label>
+              </FieldLabel>
               <label className="settings-toggle">
                 <input
                   type="checkbox"
@@ -296,11 +411,16 @@ export function ConnectionSettings({
               </label>
             </div>
             <textarea
-              id="translation-api-keys"
+              ref={keyInputRef}
+              id={keysId}
               rows={2}
               maxLength={16384}
               className={"key-list-input" + (showKeys ? "" : " masked")}
               autoComplete="off"
+              aria-invalid={Boolean(fieldErrors.deepseekKey) || undefined}
+              aria-describedby={
+                fieldErrors.deepseekKey ? keysErrorId : undefined
+              }
               value={draft.deepseekKey}
               placeholder={
                 serverKey
@@ -314,20 +434,38 @@ export function ConnectionSettings({
                 })
               }
             />
-          </div>
+            <FieldError id={keysErrorId} className="form-error">
+              {fieldErrors.deepseekKey}
+            </FieldError>
+          </Field>
           <div className="model-row">
-            <label className="field">
-              翻译模型名称
+            <Field
+              className="field"
+              data-invalid={Boolean(fieldErrors.translationModel) || undefined}
+            >
+              <FieldLabel htmlFor={modelId}>翻译模型名称</FieldLabel>
               <input
+                ref={modelInputRef}
+                id={modelId}
                 required
                 maxLength={200}
+                aria-invalid={
+                  Boolean(fieldErrors.translationModel) || undefined
+                }
+                aria-describedby={
+                  fieldErrors.translationModel ? modelErrorId : undefined
+                }
                 value={draft.translationModel}
                 placeholder="获取后选择，也可手动填写"
-                onChange={(e) =>
-                  setDraft({ ...draft, translationModel: e.target.value })
-                }
+                onChange={(e) => {
+                  clearFieldError("translationModel");
+                  setDraft({ ...draft, translationModel: e.target.value });
+                }}
               />
-            </label>
+              <FieldError id={modelErrorId} className="form-error">
+                {fieldErrors.translationModel}
+              </FieldError>
+            </Field>
             <button
               type="button"
               className="outline-btn"
@@ -336,22 +474,29 @@ export function ConnectionSettings({
               }
               onClick={() => void getModels()}
             >
-              <RefreshCw size={15} className={fetching ? "spin" : ""} />
+              <RefreshCw
+                size={15}
+                aria-hidden="true"
+                className={fetching ? "spin" : ""}
+              />
               {fetching ? "获取中…" : "获取模型列表"}
             </button>
           </div>
           {models.length > 0 && (
-            <label className="field">
-              可用模型
+            <Field className="field">
+              <FieldLabel htmlFor={availableModelsId}>可用模型</FieldLabel>
               <select
+                id={availableModelsId}
+                aria-describedby={availableModelsHelpId}
                 value={
                   models.includes(draft.translationModel)
                     ? draft.translationModel
                     : ""
                 }
-                onChange={(e) =>
-                  setDraft({ ...draft, translationModel: e.target.value })
-                }
+                onChange={(e) => {
+                  clearFieldError("translationModel");
+                  setDraft({ ...draft, translationModel: e.target.value });
+                }}
               >
                 <option value="" disabled>
                   请选择模型
@@ -362,16 +507,20 @@ export function ConnectionSettings({
                   </option>
                 ))}
               </select>
-              <span className="settings-help">
+              <FieldDescription
+                id={availableModelsHelpId}
+                className="settings-help"
+              >
                 已获取 {models.length} 个模型，请选择支持文本对话和 JSON
                 输出的模型。
-              </span>
-            </label>
+              </FieldDescription>
+            </Field>
           )}
         </fieldset>
-        <label className="field">
-          麦克风设备
+        <Field className="field">
+          <FieldLabel htmlFor={deviceId}>麦克风设备</FieldLabel>
           <select
+            id={deviceId}
             disabled={locked}
             value={draft.deviceId}
             onChange={(e) => setDraft({ ...draft, deviceId: e.target.value })}
@@ -385,7 +534,7 @@ export function ConnectionSettings({
                 </option>
               ))}
           </select>
-        </label>
+        </Field>
         <Collapsible
           open={advancedOpen}
           onOpenChange={setAdvancedOpen}
@@ -411,10 +560,12 @@ export function ConnectionSettings({
           </CollapsibleTrigger>
           <CollapsibleContent className="advanced-content">
             <div className="settings-grid">
-              <label className="field">
-                转写方式
+              <Field className="field">
+                <FieldLabel htmlFor={modeId}>转写方式</FieldLabel>
                 <select
+                  id={modeId}
                   disabled={locked}
+                  aria-describedby={modeHelpId}
                   value={draft.mode}
                   onChange={(e) =>
                     setDraft({
@@ -426,10 +577,11 @@ export function ConnectionSettings({
                   <option value="live">Live 实时流式（默认推荐）</option>
                   <option value="chunks">兼容分段（不推荐）· 最长约 6 秒</option>
                 </select>
-              </label>
-              <label className="field">
-                Gemini 转写模型
+              </Field>
+              <Field className="field">
+                <FieldLabel htmlFor={geminiModelId}>Gemini 转写模型</FieldLabel>
                 <input
+                  id={geminiModelId}
                   disabled={locked}
                   value={
                     draft.mode === "live" ? draft.liveModel : draft.chunkModel
@@ -443,10 +595,10 @@ export function ConnectionSettings({
                     })
                   }
                 />
-              </label>
+              </Field>
             </div>
             {draft.mode === "chunks" ? (
-              <p className="chunk-warning" role="note">
+              <p id={modeHelpId} className="chunk-warning" role="note">
                 <AlertTriangle size={14} aria-hidden="true" />
                 <span>
                   不推荐使用分段转写模式：gemini-3.5-transcribe 在 Google AI
@@ -454,14 +606,15 @@ export function ConnectionSettings({
                 </span>
               </p>
             ) : (
-              <p className="settings-help">
+              <FieldDescription id={modeHelpId} className="settings-help">
                 默认使用 gemini-3.5-transcribe-live 实时转写（AI Studio
                 免费层级无限额）；不推荐使用分段转写模式。
-              </p>
+              </FieldDescription>
             )}
-            <label className="field">
-              接口格式
+            <Field className="field">
+              <FieldLabel htmlFor={protocolId}>接口格式</FieldLabel>
               <select
+                id={protocolId}
                 disabled={locked}
                 value={draft.translationProtocol}
                 onChange={(e) => {
@@ -479,14 +632,27 @@ export function ConnectionSettings({
                 <option value="deepseek">DeepSeek 兼容</option>
                 <option value="openai">OpenAI 兼容</option>
               </select>
-            </label>
-            <label className="field">
-              {draft.translationProtocol === "openai"
-                ? "接口网址"
-                : "接口基础网址"}
+            </Field>
+            <Field
+              className="field"
+              data-invalid={Boolean(fieldErrors.translationUrl) || undefined}
+            >
+              <FieldLabel htmlFor={urlId}>
+                {draft.translationProtocol === "openai"
+                  ? "接口网址"
+                  : "接口基础网址"}
+              </FieldLabel>
               <input
+                ref={urlInputRef}
+                id={urlId}
                 type="url"
+                required
                 disabled={locked}
+                aria-invalid={Boolean(fieldErrors.translationUrl) || undefined}
+                aria-describedby={joinDescribedBy(
+                  draft.translationProtocol === "openai" && urlHelpId,
+                  fieldErrors.translationUrl ? urlErrorId : undefined,
+                )}
                 placeholder={
                   draft.translationProtocol === "openai"
                     ? "https://api.example.com/v1/chat/completions"
@@ -497,14 +663,17 @@ export function ConnectionSettings({
                   changeConnection({ translationUrl: e.target.value })
                 }
               />
-            </label>
-            {draft.translationProtocol === "openai" && (
-              <p className="settings-help">
-                可填写基础网址或完整 /v1/chat/completions
-                地址。完整聊天地址会直接用于翻译，不会移除或重复添加路径；模型列表使用同一路径下的
-                /models。
-              </p>
-            )}
+              {draft.translationProtocol === "openai" && (
+                <FieldDescription id={urlHelpId} className="settings-help">
+                  可填写基础网址或完整 /v1/chat/completions
+                  地址。完整聊天地址会直接用于翻译，不会移除或重复添加路径；模型列表使用同一路径下的
+                  /models。
+                </FieldDescription>
+              )}
+              <FieldError id={urlErrorId} className="form-error">
+                {fieldErrors.translationUrl}
+              </FieldError>
+            </Field>
             <label className="settings-toggle">
               <input
                 type="checkbox"
@@ -516,10 +685,12 @@ export function ConnectionSettings({
               />
               启用流式传输
             </label>
-            <label className="field">
-              思考模式
+            <Field className="field">
+              <FieldLabel htmlFor={thinkingId}>思考模式</FieldLabel>
               <select
+                id={thinkingId}
                 disabled={locked}
+                aria-describedby={thinkingHelpId}
                 value={
                   !draft.translationThinkingControl
                     ? "default"
@@ -539,17 +710,19 @@ export function ConnectionSettings({
                 <option value="disabled">关闭思考</option>
                 <option value="enabled">开启思考</option>
               </select>
-            </label>
-            <p className="settings-help">
-              原文收到后立即翻译，初译先显示；随后结合相邻已完成译文断句、拼接与润色。流式传输显示生成进度。默认兼容设置下
-              DeepSeek 关闭思考，OpenAI
-              兼容接口跟随模型默认；显式开关分别发送对应思考参数，需模型支持。中转站不支持
-              reasoning_effort 时请选默认兼容设置。
-            </p>
-            <label className="field">
-              翻译最大并发
+              <FieldDescription id={thinkingHelpId} className="settings-help">
+                原文收到后立即翻译，初译先显示；随后结合相邻已完成译文断句、拼接与润色。流式传输显示生成进度。默认兼容设置下
+                DeepSeek 关闭思考，OpenAI
+                兼容接口跟随模型默认；显式开关分别发送对应思考参数，需模型支持。中转站不支持
+                reasoning_effort 时请选默认兼容设置。
+              </FieldDescription>
+            </Field>
+            <Field className="field">
+              <FieldLabel htmlFor={concurrencyId}>翻译最大并发</FieldLabel>
               <select
+                id={concurrencyId}
                 disabled={locked}
+                aria-describedby={concurrencyHelpId}
                 value={draft.translationConcurrency}
                 onChange={(e) =>
                   setDraft({
@@ -564,14 +737,17 @@ export function ConnectionSettings({
                   </option>
                 ))}
               </select>
-            </label>
-            <p className="settings-help">
-              已填写 {translationKeys(draft).length} 个不同密钥；每个密钥同时最多
-              1
-              个请求，实际并发不超过密钥数。空闲密钥轮换使用，限流或网络失败后冷却
-              30 秒，每个请求最多尝试 3
-              个密钥。新片段立即请求初译，空闲时再整理已完成译文。
-            </p>
+              <FieldDescription
+                id={concurrencyHelpId}
+                className="settings-help"
+              >
+                已填写 {translationKeys(draft).length} 个不同密钥；每个密钥同时最多
+                1
+                个请求，实际并发不超过密钥数。空闲密钥轮换使用，限流或网络失败后冷却
+                30 秒，每个请求最多尝试 3
+                个密钥。新片段立即请求初译，空闲时再整理已完成译文。
+              </FieldDescription>
+            </Field>
           </CollapsibleContent>
         </Collapsible>
         <p className="settings-help">
@@ -581,18 +757,18 @@ export function ConnectionSettings({
         {locked && (
           <p className="settings-help">请停止听讲并等待翻译完成后更改连接。</p>
         )}
-        {error && (
-          <p role="alert" className="form-error">
-            {error}
-          </p>
-        )}
+        <FieldError className="form-error">{error}</FieldError>
         <div className="connection-actions">
           <button
             type="submit"
             className="primary-btn"
             disabled={locked || fetching}
           >
-            {missingKeys ? <Play size={15} /> : <Check size={15} />}
+            {missingKeys ? (
+              <Play size={15} aria-hidden="true" />
+            ) : (
+              <Check size={15} aria-hidden="true" />
+            )}
             {missingKeys ? "保存并开始听讲" : "保存并应用"}
           </button>
           <AlertDialog
@@ -606,7 +782,7 @@ export function ConnectionSettings({
                 className="clear-settings-btn"
                 disabled={locked || fetching}
               >
-                <Trash2 size={15} />
+                <Trash2 size={15} aria-hidden="true" />
                 清除已保存的设置与密钥
               </Button>
             </AlertDialogTrigger>
@@ -629,6 +805,7 @@ export function ConnectionSettings({
                       setDraft(reset);
                       setModels([]);
                       setError("");
+                      setFieldErrors({});
                     } catch {
                       setError("浏览器未允许清除设置，请检查存储权限后重试。");
                     }

@@ -197,6 +197,23 @@ const typesDataUrl =
   Buffer.from(typesCompiled).toString("base64");
 const reactUrl = import.meta.resolve("react");
 
+const micLevelMeterSource = await readFile(
+  new URL("../components/mic-level-meter.tsx", import.meta.url),
+  "utf8",
+);
+const micLevelMeterCompiled = ts.transpileModule(micLevelMeterSource, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+    jsx: ts.JsxEmit.React,
+  },
+}).outputText;
+const micLevelMeterDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    `import React from ${JSON.stringify(reactUrl)};\n${micLevelMeterCompiled}`,
+  ).toString("base64");
+
 const { displaySegments } = await loadTsModule("../lib/semantic-translation.ts");
 const { LevelMeter, RecordingTimer } = await loadTsModule(
   "../components/live-telemetry.tsx",
@@ -204,6 +221,7 @@ const { LevelMeter, RecordingTimer } = await loadTsModule(
     [/^"use client";\s*/m, `import React from ${JSON.stringify(reactUrl)};\n`],
     [/from\s+"react"/g, `from ${JSON.stringify(reactUrl)}`],
     [/"@\/lib\/classroom-types"/g, JSON.stringify(typesDataUrl)],
+    [/"@\/components\/mic-level-meter"/g, JSON.stringify(micLevelMeterDataUrl)],
   ],
 );
 
