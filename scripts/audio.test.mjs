@@ -73,6 +73,32 @@ const { GeminiChunks, wavBase64 } = await import(
     ),
   )
 );
+const cloudflareWorkersStubUrl = asModule("export const env = {};");
+const zodUrl = import.meta.resolve("zod");
+const { handle, json, upstream, user } = await import(
+  asModule(
+    (await compile("../lib/server.ts"))
+      .replace(
+        'from "cloudflare:workers"',
+        "from " + JSON.stringify(cloudflareWorkersStubUrl),
+      )
+      .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
+  )
+);
+const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const semanticTranslationUrl = asModule(
+  await compile("../lib/semantic-translation.ts"),
+);
+const { api, ApiError } = await import(
+  asModule(
+    (await compile("../lib/classroom-client.ts"))
+      .replace('from "./classroom-types"', "from " + JSON.stringify(classroomTypesUrl))
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticTranslationUrl),
+      ),
+  )
+);
 function setup(rate = 16000) {
   const track = {
     stopped: false,
@@ -1188,6 +1214,285 @@ test("GeminiChunks.pump fails fast on 400/401/403/404 and backs off on 429/5xx/n
       assert.deepEqual(delays, [200, 1000]);
       assert.deepEqual(finals, ["Recovered transcript"]);
     } finally {
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("End-to-end upstream() -> handle() -> api() -> GeminiChunks.pump classifies permanent vs local 401 vs transient/429 errors", async () => {
+  const originalFetch = globalThis.fetch;
+
+  // 1. Permanent upstream errors (400, 401, 403, 404) stay HTTP 502 with structured
+  //    upstreamCategory="permanent" + upstreamStatus, distinct from local 401, and fail fast in 1 request.
+  for (const upstreamStatus of [400, 401, 403, 404]) {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const errors = [];
+    const caught = [];
+    globalThis.fetch = async () => {
+      calls++;
+      return handle(async () => {
+        await upstream(new Response("", { status: upstreamStatus }), "Gemini");
+        return json({ text: "unreachable" });
+      });
+    };
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async (audio) => {
+          try {
+            const data = await api("/api/gemini/transcribe", {
+              method: "POST",
+              body: JSON.stringify({ audio }),
+            });
+            return data.text;
+          } catch (e) {
+            caught.push(e);
+            throw e;
+          }
+        },
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxAttempts: 3,
+        retryBaseDelayMs: 250,
+        retryMaxDelayMs: 600,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(
+        calls,
+        1,
+        `upstream ${upstreamStatus} must only make 1 request`,
+      );
+      assert.deepEqual(delays, []);
+      assert.equal(caught.length, 1);
+      assert.ok(caught[0] instanceof ApiError);
+      assert.equal(
+        caught[0].status,
+        502,
+        `upstream ${upstreamStatus} must not be conflated with local 401`,
+      );
+      assert.equal(caught[0].upstreamCategory, "permanent");
+      assert.equal(caught[0].upstreamStatus, upstreamStatus);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], new RegExp(`（${upstreamStatus}）`));
+    } finally {
+      globalThis.fetch = originalFetch;
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+
+  // 2. Local session-expired 401 from user() stays HTTP 401 with no upstream metadata,
+  //    distinguishing it cleanly from upstream 401, and also fails fast in 1 request.
+  {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const caught = [];
+    const errors = [];
+    globalThis.fetch = async () => {
+      calls++;
+      return handle(async () => {
+        user(new Request("https://example.test/api/gemini/transcribe"));
+        return json({ text: "unreachable" });
+      });
+    };
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async (audio) => {
+          try {
+            const data = await api("/api/gemini/transcribe", {
+              method: "POST",
+              body: JSON.stringify({ audio }),
+            });
+            return data.text;
+          } catch (e) {
+            caught.push(e);
+            throw e;
+          }
+        },
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxAttempts: 3,
+        retryBaseDelayMs: 250,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(calls, 1);
+      assert.deepEqual(delays, []);
+      assert.equal(caught.length, 1);
+      assert.ok(caught[0] instanceof ApiError);
+      assert.equal(caught[0].status, 401);
+      assert.equal(caught[0].upstreamCategory, undefined);
+      assert.equal(caught[0].upstreamStatus, undefined);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /请先登录课堂空间/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+
+  // 3. Upstream 429 (with capped Retry-After) and transient 5xx still retry with bounded backoff.
+  {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const caught = [];
+    const finals = [];
+    globalThis.fetch = async () => {
+      calls++;
+      return handle(async () => {
+        if (calls === 1) {
+          await upstream(
+            new Response("", { status: 429, headers: { "Retry-After": "30" } }),
+            "Gemini",
+          );
+        }
+        if (calls === 2) {
+          await upstream(new Response("", { status: 503 }), "Gemini");
+        }
+        return json({ text: "Recovered after transient errors" });
+      });
+    };
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async (audio) => {
+          try {
+            const data = await api("/api/gemini/transcribe", {
+              method: "POST",
+              body: JSON.stringify({ audio }),
+            });
+            return data.text;
+          } catch (e) {
+            caught.push(e);
+            throw e;
+          }
+        },
+        onFinal: (text) => finals.push(text),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => {
+          throw new Error(e);
+        },
+      },
+      {
+        maxAttempts: 3,
+        retryBaseDelayMs: 250,
+        retryMaxDelayMs: 600,
+        retryAfterMaxMs: 1_500,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(calls, 3);
+      assert.equal(caught.length, 2);
+      assert.equal(caught[0].status, 429);
+      assert.equal(caught[0].upstreamCategory, "rate_limit");
+      assert.equal(caught[0].upstreamStatus, 429);
+      assert.equal(caught[0].retryAfter, "30");
+      assert.equal(caught[1].status, 502);
+      assert.equal(caught[1].upstreamCategory, "transient");
+      assert.equal(caught[1].upstreamStatus, 503);
+      assert.deepEqual(delays, [1500, 500]);
+      assert.deepEqual(finals, ["Recovered after transient errors"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await recorder.cleanup();
+      fake.restore();
+    }
+  }
+
+  // 4. Persistent transient 5xx respects exponential backoff cap (retryMaxDelayMs) and stops at maxAttempts.
+  {
+    const fake = setup();
+    let calls = 0;
+    const delays = [];
+    const errors = [];
+    globalThis.fetch = async () => {
+      calls++;
+      return handle(async () => {
+        await upstream(new Response("", { status: 500 }), "Gemini");
+        return json({ text: "unreachable" });
+      });
+    };
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async (audio) => {
+          const data = await api("/api/gemini/transcribe", {
+            method: "POST",
+            body: JSON.stringify({ audio }),
+          });
+          return data.text;
+        },
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        maxAttempts: 4,
+        retryBaseDelayMs: 250,
+        retryMaxDelayMs: 600,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 1,
+      },
+    );
+    try {
+      await recorder.start();
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.05 },
+      });
+      await recorder.stop();
+      assert.equal(calls, 4);
+      assert.deepEqual(delays, [250, 500, 600]);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /（500）/);
+    } finally {
+      globalThis.fetch = originalFetch;
       await recorder.cleanup();
       fake.restore();
     }

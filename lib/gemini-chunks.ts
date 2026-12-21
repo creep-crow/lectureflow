@@ -49,7 +49,17 @@ export type GeminiChunksOptions = {
 };
 
 function isRetryableChunkError(error: unknown): boolean {
-  const status = (error as { status?: number } | null | undefined)?.status;
+  const record = error as
+    | { status?: number; upstreamCategory?: string }
+    | null
+    | undefined;
+  if (record?.upstreamCategory === "permanent") return false;
+  if (
+    record?.upstreamCategory === "rate_limit" ||
+    record?.upstreamCategory === "transient"
+  )
+    return true;
+  const status = record?.status;
   if (status === undefined || status === 0) return true;
   if (status === 400 || status === 401 || status === 403 || status === 404)
     return false;

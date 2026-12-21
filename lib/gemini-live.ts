@@ -25,7 +25,12 @@ export type GeminiLiveOptions = {
 const PCM_BYTES_PER_SECOND = 16000 * 2;
 
 function isPermanentClientError(error: unknown): boolean {
-  const status = (error as { status?: number } | null | undefined)?.status;
+  const record = error as
+    | { status?: number; upstreamCategory?: string }
+    | null
+    | undefined;
+  if (record?.upstreamCategory === "permanent") return true;
+  const status = record?.status;
   return (
     status === 400 || status === 401 || status === 403 || status === 404
   );
