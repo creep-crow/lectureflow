@@ -121,6 +121,7 @@ export async function createClassroom(owner: string, title: string) {
 type RawSegment = Omit<Segment, "translation_group"> & {
   translation_group: string | string[];
 };
+const ANALYSES_LIMIT = 100;
 export async function readClassroom(
   owner: string,
   id: string,
@@ -150,9 +151,9 @@ export async function readClassroom(
       .bind(id, owner);
     const analysesStmt = d1
       .prepare(
-        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC LIMIT 100",
+        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       )
-      .bind(id, owner);
+      .bind(id, owner, ANALYSES_LIMIT);
     const batch = segmentsStmt
       ? await d1.batch([classroomStmt, segmentsStmt, analysesStmt])
       : await d1.batch([classroomStmt, analysesStmt]);
@@ -203,6 +204,37 @@ export async function readClassroom(
     nextCursor,
   };
 }
+export async function readClassroomPoll(
+  owner: string,
+  id: string,
+  known: {
+    revision: number;
+    analysisCount: number;
+    latestAnalysisId: string;
+  },
+) {
+  const meta = await db()
+    .prepare(
+      `SELECT revision,
+        (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
+        (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
+      FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
+    )
+    .bind(id, owner, ANALYSES_LIMIT, id, owner)
+    .first<{
+      revision: number;
+      analysis_count: number;
+      latest_analysis_id: string | null;
+    }>();
+  if (!meta) throw new HttpError(404, "未找到课堂。");
+  if (
+    meta.revision === known.revision &&
+    meta.analysis_count === known.analysisCount &&
+    (meta.latest_analysis_id ?? "") === known.latestAnalysisId
+  )
+    return { unchanged: true as const };
+  return readClassroom(owner, id, 0, 0);
+}
 export async function readAnalyses(owner: string, id: string) {
   await classroom(owner, id);
   return analysesFor(owner, id);
@@ -211,9 +243,9 @@ async function analysesFor(owner: string, id: string) {
   return (
     await db()
       .prepare(
-        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC LIMIT 100",
+        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
       )
-      .bind(id, owner)
+      .bind(id, owner, ANALYSES_LIMIT)
       .all<Analysis>()
   ).results;
 }
