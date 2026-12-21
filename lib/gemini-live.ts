@@ -67,6 +67,7 @@ export class GeminiLive {
   private handoffReject?: (e: Error) => void;
   private stopResolve?: () => void;
   private socketState = new Map<WebSocket, SocketTranscriptState>();
+  private deferredFinals: { text: string; at: number }[] = [];
   private pendingSpeechAt = 0;
   private lastFinalText = "";
   private dedupeUntil = 0;
@@ -84,6 +85,7 @@ export class GeminiLive {
   async start(deviceId = "") {
     this.active = true;
     this.socketState.clear();
+    this.deferredFinals = [];
     this.pendingSpeechAt = 0;
     this.lastFinalText = "";
     this.dedupeUntil = 0;
@@ -172,6 +174,29 @@ export class GeminiLive {
     }
     return trimmed;
   }
+  private hasDrainingUnfinalized(): boolean {
+    for (const ws of this.draining.keys()) {
+      const state = this.socketState.get(ws);
+      if (state && (state.pendingInput.trim() || state.latestInterim.trim())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private commitFinal(trimmed: string, at: number) {
+    const emitted = this.deduplicateFinal(trimmed);
+    if (!emitted) return;
+    this.lastFinalText = trimmed;
+    this.callbacks.onFinal(emitted, at);
+  }
+  private flushDeferredFinals() {
+    if (this.deferredFinals.length === 0) return;
+    const pending = this.deferredFinals;
+    this.deferredFinals = [];
+    for (const item of pending) {
+      this.commitFinal(item.text, item.at);
+    }
+  }
   private emitFinal(ws: WebSocket, rawText: string, isDraining: boolean) {
     const state = this.getSocketState(ws);
     const hadInterim = Boolean(state.latestInterim || state.pendingInput);
@@ -189,11 +214,20 @@ export class GeminiLive {
     ) {
       this.callbacks.onInterim("");
     }
-    if (!trimmed) return;
-    const emitted = this.deduplicateFinal(trimmed);
-    if (!emitted) return;
-    this.lastFinalText = trimmed;
-    this.callbacks.onFinal(emitted, at);
+    if (!trimmed) {
+      if (isDraining && !this.hasDrainingUnfinalized()) {
+        this.flushDeferredFinals();
+      }
+      return;
+    }
+    if (!isDraining && this.hasDrainingUnfinalized()) {
+      this.deferredFinals.push({ text: trimmed, at });
+      return;
+    }
+    this.commitFinal(trimmed, at);
+    if (isDraining && !this.hasDrainingUnfinalized()) {
+      this.flushDeferredFinals();
+    }
   }
   private promoteUnfinalized(ws: WebSocket, isDraining: boolean) {
     const state = this.socketState.get(ws);
@@ -206,6 +240,7 @@ export class GeminiLive {
     for (const ws of this.draining.keys()) {
       this.promoteUnfinalized(ws, true);
     }
+    this.flushDeferredFinals();
     if (this.socket) {
       this.promoteUnfinalized(this.socket, false);
     }
@@ -260,6 +295,9 @@ export class GeminiLive {
     ws.onclose = null;
     this.promoteUnfinalized(ws, true);
     this.socketState.delete(ws);
+    if (!this.hasDrainingUnfinalized()) {
+      this.flushDeferredFinals();
+    }
     if (closeSocket && ws.readyState === WebSocket.OPEN) ws.close();
   }
   private drainSocket(ws: WebSocket) {
@@ -536,6 +574,7 @@ export class GeminiLive {
       this.socket = undefined;
     }
     this.socketState.clear();
+    this.deferredFinals = [];
     this.pendingSpeechAt = 0;
     this.lastFinalText = "";
     this.dedupeUntil = 0;
