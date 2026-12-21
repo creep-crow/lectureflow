@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { body, handle, json, sameOrigin, user } from "@/lib/server";
+import { body, handle, HttpError, json, sameOrigin, user } from "@/lib/server";
 import { TRANSLATION_MODEL } from "@/lib/classroom-types";
 import {
   translationFields,
@@ -24,11 +24,24 @@ export const POST = (req: Request) =>
       .object({
         text: z.string().trim().min(1).max(12000),
         context: translationContext,
+        lookback: z
+          .array(z.string().trim().min(1).max(12000))
+          .max(8)
+          .default([]),
         model: modelId.default(TRANSLATION_MODEL),
         ...translationFields,
       })
       .strict()
       .parse(await body(req));
+    const contextSize =
+      typeof input.context === "string"
+        ? input.context.length
+        : JSON.stringify(input.context).length;
+    const lookbackSize = input.lookback.length
+      ? JSON.stringify(input.lookback).length
+      : 0;
+    if (contextSize + lookbackSize > 12000)
+      throw new HttpError(400, "翻译上下文过长。");
     const connection = translationConnection(req, input);
     const normalizedContext = normalizeTranslationContext(input.context);
     const run = async (
@@ -49,6 +62,7 @@ export const POST = (req: Request) =>
               role: "user",
               content: JSON.stringify({
                 CONTEXT: normalizedContext,
+                ...(input.lookback.length ? { LOOKBACK: input.lookback } : {}),
                 CURRENT: input.text,
               }),
             },
