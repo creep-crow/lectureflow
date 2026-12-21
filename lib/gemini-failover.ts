@@ -9,7 +9,9 @@ export type FailoverModeState = {
 };
 
 export type GeminiFailoverCallbacks = {
-  token: () => Promise<{ token: string; model: string; config: unknown }>;
+  token: (
+    signal?: AbortSignal,
+  ) => Promise<{ token: string; model: string; config: unknown }>;
   transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
@@ -58,6 +60,9 @@ export class GeminiFailoverController {
   private fallbackActive = false;
   private stopping = false;
   private disposed = false;
+  private lastDeviceId = "";
+  private stopPromise?: Promise<void>;
+  private cleanupPromise?: Promise<void>;
 
   private readonly preferredMode: "live" | "chunks";
   private readonly probeIntervalsMs: number[];
@@ -87,6 +92,7 @@ export class GeminiFailoverController {
     this.disposed = false;
     this.stopping = false;
     this.fallbackActive = false;
+    this.lastDeviceId = deviceId;
 
     if (this.preferredMode === "chunks") {
       this.callbacks.onModeChange?.({
@@ -137,7 +143,7 @@ export class GeminiFailoverController {
       },
       onFallback: (handoff) => {
         if (this.activeLive !== live) return;
-        this.enterFallback(handoff);
+        return this.enterFallback(handoff);
       },
     });
     return live;
@@ -175,9 +181,9 @@ export class GeminiFailoverController {
     return chunks;
   }
 
-  private enterFallback(handoff: LiveFallbackHandoff) {
-    if (this.disposed || this.stopping) {
-      void handoff.mic.release();
+  private enterFallback(handoff: LiveFallbackHandoff): void | Promise<void> {
+    if (this.disposed || this.stopping || this.fallbackActive) {
+      if (handoff.mic) void handoff.mic.release();
       return;
     }
     this.activeLive = null;
@@ -192,8 +198,15 @@ export class GeminiFailoverController {
     );
     const chunks = this.createChunksInstance();
     this.activeChunks = chunks;
-    chunks.startWithMic(handoff.mic, handoff.bufferedPcm);
-    this.startProbeLoop();
+    if (handoff.mic && handoff.mic.isRunning()) {
+      chunks.startWithMic(handoff.mic, handoff.bufferedPcm);
+      this.startProbeLoop();
+      return;
+    }
+    return chunks.start(this.lastDeviceId).then(() => {
+      if (this.disposed || this.stopping || this.activeChunks !== chunks) return;
+      this.startProbeLoop();
+    });
   }
 
   private startProbeLoop() {
@@ -296,7 +309,17 @@ export class GeminiFailoverController {
     if (probe) void probe.cleanup();
   }
 
-  async stop() {
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.cleanupPromise) return this.cleanupPromise;
+    const run = this.performStop().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+    return run;
+  }
+
+  private async performStop() {
     this.stopping = true;
     this.cancelProbes();
     const live = this.activeLive;
@@ -322,15 +345,26 @@ export class GeminiFailoverController {
     } finally {
       this.drainingChunks = null;
       this.deferredLiveFinals = [];
-      this.callbacks.onModeChange?.({
-        activeMode: this.preferredMode,
-        fallbackActive: false,
-      });
-      this.callbacks.onState("stopped");
+      if (!this.disposed) {
+        this.callbacks.onModeChange?.({
+          activeMode: this.preferredMode,
+          fallbackActive: false,
+        });
+        this.callbacks.onState("stopped");
+      }
     }
   }
 
-  async cleanup() {
+  cleanup(reason?: string): Promise<void> {
+    if (this.cleanupPromise) return this.cleanupPromise;
+    const run = this.performCleanup(reason).finally(() => {
+      if (this.cleanupPromise === run) this.cleanupPromise = undefined;
+    });
+    this.cleanupPromise = run;
+    return run;
+  }
+
+  private async performCleanup(reason?: string) {
     this.disposed = true;
     this.stopping = true;
     this.cancelProbes();
@@ -343,7 +377,7 @@ export class GeminiFailoverController {
     this.deferredLiveFinals = [];
     this.fallbackActive = false;
     await Promise.all([
-      live?.cleanup(),
+      live?.cleanup(reason),
       chunks?.cleanup(),
       draining?.instance.cleanup(),
     ]);

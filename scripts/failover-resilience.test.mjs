@@ -581,7 +581,7 @@ test("GeminiFailoverController switches from Live to Chunked on token 503 withou
 
   try {
     await controller.start();
-    assert.equal(fake.getUserMediaCalls, 1, "mic should only be opened once");
+    assert.equal(fake.getUserMediaCalls, 1, "mic should only be opened once on startup failover");
     assert.equal(fake.track.stopped, false, "mic stays active across failover");
     assert.equal(controller.isFallbackActive, true);
     assert.equal(modeEvents.at(-1).activeMode, "chunks");
@@ -682,6 +682,7 @@ test("GeminiFailoverController fails over on Live reconnect exhaustion and prese
     }
 
     assert.equal(controller.isFallbackActive, true);
+    assert.equal(fake.getUserMediaCalls, 1, "switching to Chunked must not reopen microphone");
     assert.equal(fake.track.stopped, false, "mic must remain active on reconnect failover");
     assert.equal(modeEvents.at(-1).activeMode, "chunks");
 
@@ -731,7 +732,12 @@ test("GeminiFailoverController fails fast on Live auth error without fallback an
     assert.equal(authController.isFallbackActive, false);
     assert.equal(transcribeCalls, 0);
     assert.equal(probeSleeps, 0);
-    assert.equal(fake.track.stopped, true);
+    assert.equal(
+      fake.getUserMediaCalls,
+      0,
+      "mic must not be opened when initial token fails with auth error",
+    );
+    assert.equal(fake.audio, undefined);
   } finally {
     await authController.cleanup();
     fake.restore();
@@ -771,6 +777,99 @@ test("GeminiFailoverController fails fast on Live auth error without fallback an
   } finally {
     await manualController.cleanup();
     fakeManual.restore();
+  }
+});
+
+test("GeminiFailoverController aborts in-flight token on cleanup without fallback and deduplicates concurrent stop()", async (t) => {
+  // 1. Cleanup during slow token() aborts AbortSignal, does not open mic, and does not trigger fallback.
+  const fakeAbort = setupFakeBrowser();
+  let capturedSignal;
+  const modeEvents = [];
+  const abortController = new GeminiFailoverController(
+    {
+      token: (signal) => {
+        capturedSignal = signal;
+        return new Promise(() => {});
+      },
+      transcribe: async () => "should not run",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    { preferredMode: "live", maxProbes: 0 },
+  );
+  try {
+    const startPromise = abortController.start();
+    await tick();
+    assert.ok(capturedSignal instanceof AbortSignal);
+    assert.equal(capturedSignal.aborted, false);
+    assert.equal(fakeAbort.getUserMediaCalls, 0);
+
+    await abortController.cleanup();
+    await assert.rejects(startPromise, /连接已取消/);
+
+    assert.equal(capturedSignal.aborted, true);
+    assert.equal(abortController.isFallbackActive, false);
+    assert.equal(fakeAbort.getUserMediaCalls, 0);
+    assert.equal(modeEvents.at(-1).activeMode, "live");
+  } finally {
+    await abortController.cleanup();
+    fakeAbort.restore();
+  }
+
+  // 2. Concurrent stop() calls share a single in-flight stop promise and emit "stopped" once.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fakeStop = setupFakeBrowser();
+  const states = [];
+  const stopController = new GeminiFailoverController(
+    {
+      token: async () => ({
+        token: "concurrent-stop-token",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    { preferredMode: "live", maxProbes: 0 },
+  );
+  try {
+    await stopController.start();
+    let firstDone = false;
+    let secondDone = false;
+    const stop1 = stopController.stop().then(() => {
+      firstDone = true;
+    });
+    const stop2 = stopController.stop().then(() => {
+      secondDone = true;
+    });
+
+    t.mock.timers.tick(80);
+    await tick();
+    t.mock.timers.tick(1000);
+    await tick();
+    assert.equal(firstDone, false);
+    assert.equal(secondDone, false);
+
+    t.mock.timers.tick(500);
+    await Promise.all([stop1, stop2]);
+    assert.equal(firstDone, true);
+    assert.equal(secondDone, true);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "concurrent stop() must only emit stopped once",
+    );
+  } finally {
+    await stopController.cleanup();
+    fakeStop.restore();
   }
 });
 

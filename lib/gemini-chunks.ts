@@ -20,8 +20,12 @@ type Callbacks = {
 
 export type GeminiChunksOptions = {
   maxRetries?: number;
+  maxAttempts?: number;
   baseDelayMs?: number;
+  retryBaseDelayMs?: number;
   maxDelayMs?: number;
+  retryMaxDelayMs?: number;
+  retryAfterMaxMs?: number;
   jitterRatio?: number;
   maxQueuedChunks?: number;
   maxQueuedBytes?: number;
@@ -31,6 +35,7 @@ export type GeminiChunksOptions = {
   coalesce?: boolean;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
+  now?: () => number;
 };
 
 const BYTES_PER_SECOND = 16000 * 2;
@@ -173,6 +178,62 @@ export function wavBase64(chunks: Uint8Array[], rate: number) {
   }
   return bytesToBase64(bytes);
 }
+function isRetryableChunkError(error: unknown): boolean {
+  const record = error as
+    | { status?: number; upstreamCategory?: string }
+    | null
+    | undefined;
+  if (record?.upstreamCategory === "permanent") return false;
+  if (
+    record?.upstreamCategory === "rate_limit" ||
+    record?.upstreamCategory === "transient"
+  )
+    return true;
+  const status = record?.status;
+  if (status === undefined || status === 0) return true;
+  if (status === 400 || status === 401 || status === 403 || status === 404)
+    return false;
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function parseRetryAfterMs(error: unknown, now: number): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const record = error as {
+    retryAfterMs?: unknown;
+    retryAfter?: unknown;
+    headers?: Headers | Record<string, string | undefined>;
+  };
+  if (
+    typeof record.retryAfterMs === "number" &&
+    Number.isFinite(record.retryAfterMs) &&
+    record.retryAfterMs >= 0
+  )
+    return record.retryAfterMs;
+  let raw: unknown = record.retryAfter;
+  if (raw === undefined && record.headers) {
+    if (typeof (record.headers as Headers).get === "function") {
+      raw = (record.headers as Headers).get("retry-after") ?? undefined;
+    } else {
+      for (const [k, v] of Object.entries(record.headers)) {
+        if (k.toLowerCase() === "retry-after") {
+          raw = v;
+          break;
+        }
+      }
+    }
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0)
+    return Math.round(raw * 1000);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+(\.\d+)?$/.test(trimmed))
+      return Math.round(Number(trimmed) * 1000);
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return Math.max(0, parsed - now);
+  }
+  return undefined;
+}
 
 export class GeminiChunks {
   private mic: MicCapture;
@@ -191,10 +252,15 @@ export class GeminiChunks {
   private inFlightJob: PendingJob | null = null;
   private backpressurePaused = false;
   private processing?: Promise<void>;
+  private stopPromise?: Promise<void>;
 
-  private readonly maxRetries: number;
+  private readonly maxAttempts: number;
+  private readonly useCustomBackoff: boolean;
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly retryAfterMaxMs: number;
   private readonly jitterRatio: number;
   private readonly hasSoftBackpressure: boolean;
   private readonly maxQueuedChunks: number;
@@ -204,14 +270,20 @@ export class GeminiChunks {
   private readonly overlapBytes: number | undefined;
   private readonly coalesce: boolean;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
-  private readonly randomFn?: () => number;
+  private readonly randomFn: () => number;
+  private readonly nowFn: () => number;
 
   constructor(
     private callbacks: Callbacks,
     options: GeminiChunksOptions = {},
   ) {
     this.mic = new MicCapture(callbacks.onLevel);
-    this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.maxAttempts =
+      options.maxAttempts !== undefined
+        ? Math.max(1, options.maxAttempts)
+        : Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES) + 1;
+    this.useCustomBackoff =
+      options.baseDelayMs !== undefined || options.jitterRatio !== undefined;
     this.baseDelayMs = Math.max(
       1,
       options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
@@ -219,6 +291,18 @@ export class GeminiChunks {
     this.maxDelayMs = Math.max(
       this.baseDelayMs,
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+    );
+    this.retryBaseDelayMs = Math.max(
+      0,
+      options.retryBaseDelayMs ?? DEFAULT_BASE_DELAY_MS,
+    );
+    this.retryMaxDelayMs = Math.max(
+      this.retryBaseDelayMs,
+      options.retryMaxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+    );
+    this.retryAfterMaxMs = Math.max(
+      this.retryMaxDelayMs,
+      options.retryAfterMaxMs ?? 5_000,
     );
     this.jitterRatio = options.jitterRatio ?? DEFAULT_JITTER_RATIO;
     this.hasSoftBackpressure =
@@ -253,7 +337,8 @@ export class GeminiChunks {
     }
     this.coalesce = options.coalesce ?? true;
     this.sleepFn = options.sleep ?? defaultSleep;
-    this.randomFn = options.random;
+    this.randomFn = options.random ?? (() => Math.random());
+    this.nowFn = options.now ?? (() => Date.now());
   }
 
   get queuedCount(): number {
@@ -478,7 +563,7 @@ export class GeminiChunks {
         let result: string | undefined;
         let error: unknown;
         let authFailed = false;
-        for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+        for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
           try {
             result = await this.callbacks.transcribe(audio, previousTranscript);
             break;
@@ -492,16 +577,39 @@ export class GeminiChunks {
               authFailed = true;
               break;
             }
-            if (!isRetryableGeminiError(e) || attempt >= this.maxRetries) {
+            if (
+              !isRetryableChunkError(e) ||
+              !isRetryableGeminiError(e) ||
+              attempt + 1 >= this.maxAttempts
+            ) {
               break;
             }
-            const delay = computeBackoffDelay(attempt, {
-              baseDelayMs: this.baseDelayMs,
-              maxDelayMs: this.maxDelayMs,
-              jitterRatio: this.jitterRatio,
-              random: this.randomFn,
-            });
-            await this.sleepFn(delay, signal);
+            const jittered = this.useCustomBackoff
+              ? computeBackoffDelay(attempt, {
+                  baseDelayMs: this.baseDelayMs,
+                  maxDelayMs: this.maxDelayMs,
+                  jitterRatio: this.jitterRatio,
+                  random: this.randomFn,
+                })
+              : Math.round(
+                  Math.min(
+                    this.retryMaxDelayMs,
+                    this.retryBaseDelayMs * 2 ** attempt,
+                  ) *
+                    (0.5 + 0.5 * this.randomFn()),
+                );
+            const status = (e as { status?: number } | null | undefined)
+              ?.status;
+            const retryAfterMs =
+              status === 429 ? parseRetryAfterMs(e, this.nowFn()) : undefined;
+            const delay =
+              retryAfterMs !== undefined
+                ? Math.max(
+                    jittered,
+                    Math.min(this.retryAfterMaxMs, retryAfterMs),
+                  )
+                : jittered;
+            if (delay > 0) await this.sleepFn(delay, signal);
             if (this.aborted) {
               this.inFlightJob = null;
               return;
@@ -565,18 +673,25 @@ export class GeminiChunks {
     });
   }
 
-  async stop() {
-    if (!this.detached) {
-      await this.mic.flush();
-      this.active = false;
-      await this.mic.release();
-    } else {
-      this.active = false;
-    }
-    this.backpressurePaused = false;
-    this.flush({ keepOverlap: false });
-    await this.processing;
-    if (!this.detached) this.callbacks.onState("stopped");
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    const run = (async () => {
+      if (!this.detached) {
+        await this.mic.flush();
+        this.active = false;
+        await this.mic.release();
+      } else {
+        this.active = false;
+      }
+      this.backpressurePaused = false;
+      this.flush({ keepOverlap: false });
+      await this.processing;
+      if (!this.detached) this.callbacks.onState("stopped");
+    })().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+    return run;
   }
 
   async cleanup() {
