@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SHARP_IGNORE_GLOBAL_LIBVIPS: "1"
+
+jobs:
+  quality-and-build:
+    name: Quality & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify release hygiene
+        run: npm run verify:release
+
+  unit-tests:
+    name: Unit Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+  mcp-smoke:
+    name: Local MCP Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LECTUREFLOW_NPM_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Start local server and wait for health
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LECTUREFLOW_NPM_CLI="$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.argv[1]))' "$(command -v npm)")"
+          node scripts/local.mjs --no-open --port 5173 >/tmp/lectureflow-server.log 2>&1 </dev/null &
+          SERVER_PID=$!
+          echo "${SERVER_PID}" > /tmp/lectureflow-server.pid
+
+          for i in $(seq 1 180); do
+            if curl --silent --fail http://127.0.0.1:5173/api/health >/dev/null 2>&1; then
+              echo "Local server is ready on port 5173."
+              exit 0
+            fi
+            if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+              echo "Local server exited unexpectedly before becoming ready." >&2
+              cat /tmp/lectureflow-server.log >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          echo "Timed out waiting for http://127.0.0.1:5173/api/health." >&2
+          cat /tmp/lectureflow-server.log >&2 || true
+          exit 1
+
+      - name: Run local MCP integration smoke test
+        run: npm run test:local
+
+      - name: Print local server logs on failure
+        if: failure()
+        shell: bash
+        run: cat /tmp/lectureflow-server.log || true
+
+      - name: Stop local server
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f /tmp/lectureflow-server.pid ]]; then
+            SERVER_PID="$(cat /tmp/lectureflow-server.pid)"
+            if kill -0 "${SERVER_PID}" 2>/dev/null; then
+              kill -TERM "${SERVER_PID}" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+                  break
+                fi
+                sleep 0.5
+              done
+              if kill -0 "${SERVER_PID}" 2>/dev/null; then
+                kill -KILL "${SERVER_PID}" 2>/dev/null || true
+              fi
+            fi
+            rm -f /tmp/lectureflow-server.pid
+          fi
