@@ -1244,16 +1244,25 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
   const finals = [];
   const errors = [];
   const states = [];
+  const DEFAULT_MAX_ATTEMPTS = 3;
+  // Default exponential backoff for 3 attempts: attempt 0 <= 250ms, attempt 1 <= 500ms (750ms ceiling)
+  const MAX_RETRY_BACKOFF_MS = 250 + 500;
   let transcribeCalls = 0;
+  let transientFailures = 0;
+  let outageAttempts = 0;
   let forceOutage = false;
 
   const createChunkRecorder = () =>
     new modules.GeminiChunks({
       transcribe: async () => {
         transcribeCalls++;
-        if (forceOutage) throw new Error("Simulated 503 outage");
+        if (forceOutage) {
+          outageAttempts++;
+          throw new Error("Simulated 503 outage");
+        }
         // Fail every 4th call once so GeminiChunks' built-in retry recovers transparently
         if (transcribeCalls % 4 === 1 && transcribeCalls > 1) {
+          transientFailures++;
           throw new Error("Transient transcription timeout");
         }
         return `Chunk utterance ${transcribeCalls}`;
@@ -1280,18 +1289,48 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
         await clock.advance(128);
         fake.emitFrame(0.0001, 4096);
       }
+      // Advance past first-attempt retry backoff ceiling (250ms) so transient retries finish deterministically
+      await clock.advance(300);
       await clock.flushMicrotasks(12);
     }
     assert.equal(finals.length, 10, "All 10 chunks should transcribe via automatic retry");
+    assert.ok(
+      transientFailures >= 2,
+      `Expected multiple transient retry recoveries, got ${transientFailures}`,
+    );
+    assert.equal(
+      transcribeCalls,
+      10 + transientFailures,
+      "Total transcribe calls should match 10 successes plus transient failures",
+    );
     assert.equal(errors.length, 0, "Single-attempt transient errors should recover silently");
 
-    // Simulate prolonged outage where both attempts fail -> clean stop -> restart recovery
+    // Simulate prolonged outage where all 3 default attempts fail -> backoff -> clean stop -> restart recovery
     forceOutage = true;
     for (let f = 0; f < 47; f++) {
       await clock.advance(128);
       fake.emitFrame(0.3, 4096);
     }
     await clock.flushMicrotasks(12);
+    assert.equal(
+      outageAttempts,
+      1,
+      "First outage attempt should fail and wait for retry backoff before stopping",
+    );
+    assert.equal(
+      states.at(-1),
+      "live",
+      "Recorder should remain live while retry backoff timer is pending",
+    );
+
+    // Advance virtual time past the full 3-attempt backoff ceiling (250ms + 500ms = 750ms)
+    await clock.advance(MAX_RETRY_BACKOFF_MS + 250);
+    await clock.flushMicrotasks(12);
+    assert.equal(
+      outageAttempts,
+      DEFAULT_MAX_ATTEMPTS,
+      `Prolonged outage should exhaust all ${DEFAULT_MAX_ATTEMPTS} default retry attempts`,
+    );
     assert.equal(states.at(-1), "stopped");
     assert.ok(errors.length >= 1, "Prolonged outage should surface an error and stop cleanly");
 

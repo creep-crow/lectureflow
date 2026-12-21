@@ -108,5 +108,5 @@ node scripts/soak-browser.mjs \
 - **`summary.baselineHeapMiB` / `peakHeapMiB` / `heapDeltaMiB`**: Real Chromium `performance.memory.usedJSHeapSize` trend across the full stream.
 - **`summary.peakDomNodes` & `finalTranscriptRows`**: Total DOM node growth and rendered `.transcript-row` count.
 - **`summary.audioContext`**: Real Chromium `AudioContext` lifecycle (`state`, `sampleRate`, `currentTime`, `created`, `closed`, `resumeCalls`, `transitions`).
-- **`summary.stream` & `summary.api`**: WebSocket reconnect count, `goAway` cycles injected, audio frames transmitted, and mocked API save/translation totals.
+- **`summary.stream` & `summary.api`**: WebSocket reconnect count, `goAway` cycles injected, `autoReconnects`, `reconnectCapStops` / `reconnectCapRecoveries` (explicitly validating clean stop + `AudioContext` teardown + manual `继续听讲` recovery once `GeminiLive`'s 10/session or 4/min auto-reconnect cap is reached), audio frames transmitted, and mocked API save/translation totals.
 - **`samples[]`**: Periodic checkpoint snapshots across `baseline`, `stream`, and `stopped` phases.

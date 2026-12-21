@@ -459,6 +459,12 @@ async function run() {
 
   const startedAt = Date.now();
   const samples = [];
+  const capStats = {
+    autoReconnects: 0,
+    reconnectCapStops: 0,
+    reconnectCapRecoveries: 0,
+    capErrors: [],
+  };
 
   try {
     await page.goto(opts.url, { waitUntil: "networkidle" });
@@ -488,14 +494,70 @@ async function run() {
       );
 
       if (opts.goAwayEvery > 0 && i % opts.goAwayEvery === 0 && i < opts.segments) {
+        const before = await page.evaluate(() => ({
+          socketsCreated: window.__SOAK_METRICS__.socketsCreated,
+          audioContextsCreated: window.__SOAK_METRICS__.audioContextsCreated,
+          audioContextsClosed: window.__SOAK_METRICS__.audioContextsClosed,
+        }));
+
         await page.evaluate(() => window.__SOAK_DRIVER__.triggerGoAway());
-        // Wait for reconnect socket to open
-        await page.waitForFunction(
-          (expectedSockets) =>
-            window.__SOAK_METRICS__.socketsCreated >= expectedSockets,
-          Math.floor(i / opts.goAwayEvery) + 1,
-          { timeout: 10_000 },
+
+        // GeminiLive caps auto-reconnects (10/session, 4/minute). Wait for either
+        // an automatic reconnect socket OR a clean cap-induced stop with resume UI.
+        const outcomeHandle = await page.waitForFunction(
+          ({ socketsBefore, audioClosedBefore }) => {
+            const metrics = window.__SOAK_METRICS__;
+            if (metrics.socketsCreated >= socketsBefore + 1) {
+              return { status: "reconnected" };
+            }
+            const alertText =
+              document.querySelector('.error-banner[role="alert"]')?.textContent?.trim() ?? "";
+            const resumeBtn = Array.from(document.querySelectorAll("button")).find((btn) =>
+              /继续听讲|开始听讲/.test(btn.textContent ?? ""),
+            );
+            const capped =
+              /重连上限|已停止自动重连/.test(alertText) &&
+              resumeBtn &&
+              !resumeBtn.disabled &&
+              metrics.audioContextsClosed > audioClosedBefore;
+            if (capped) {
+              return { status: "capped", error: alertText };
+            }
+            return false;
+          },
+          {
+            socketsBefore: before.socketsCreated,
+            audioClosedBefore: before.audioContextsClosed,
+          },
+          { timeout: 15_000 },
         );
+        const outcome = await outcomeHandle.jsonValue();
+
+        if (outcome.status === "reconnected") {
+          capStats.autoReconnects++;
+        } else if (outcome.status === "capped") {
+          capStats.reconnectCapStops++;
+          if (outcome.error && !capStats.capErrors.includes(outcome.error)) {
+            capStats.capErrors.push(outcome.error);
+          }
+
+          // Explicitly verify user recovery after hitting the reconnect cap
+          const resumeButton = page.getByRole("button", { name: /继续听讲|开始听讲/ });
+          await resumeButton.waitFor({ state: "visible", timeout: 5_000 });
+          await resumeButton.click();
+
+          await page.waitForFunction(
+            ({ socketsBefore, audioCreatedBefore }) =>
+              window.__SOAK_METRICS__.socketsCreated >= socketsBefore + 1 &&
+              window.__SOAK_METRICS__.audioContextsCreated >= audioCreatedBefore + 1,
+            {
+              socketsBefore: before.socketsCreated,
+              audioCreatedBefore: before.audioContextsCreated,
+            },
+            { timeout: 15_000 },
+          );
+          capStats.reconnectCapRecoveries++;
+        }
       }
 
       if (opts.intervalMs > 0) {
@@ -543,6 +605,26 @@ async function run() {
     if (!baseline.audioContext || baseline.audioContext.created < 1) {
       budgetViolations.push("No real AudioContext was created during soak");
     }
+    if (
+      finalSample.audioContext &&
+      finalSample.audioContext.created !== finalSample.audioContext.closed
+    ) {
+      budgetViolations.push(
+        `AudioContext leak detected: created=${finalSample.audioContext.created}, closed=${finalSample.audioContext.closed}`,
+      );
+    }
+    if (capStats.reconnectCapRecoveries !== capStats.reconnectCapStops) {
+      budgetViolations.push(
+        `Reconnect-cap recovery mismatch: stops=${capStats.reconnectCapStops}, recoveries=${capStats.reconnectCapRecoveries}`,
+      );
+    }
+    const plannedGoAways =
+      opts.goAwayEvery > 0 ? Math.floor((opts.segments - 1) / opts.goAwayEvery) : 0;
+    if (plannedGoAways > 4 && capStats.reconnectCapRecoveries < 1) {
+      budgetViolations.push(
+        `Expected at least 1 reconnect-cap recovery across ${plannedGoAways} goAway cycles, observed ${capStats.reconnectCapRecoveries}`,
+      );
+    }
 
     const report = {
       url: opts.url,
@@ -564,7 +646,13 @@ async function run() {
         peakDomNodes,
         finalTranscriptRows: finalSample.transcriptRows,
         audioContext: finalSample.audioContext,
-        stream: finalSample.stream,
+        stream: {
+          ...finalSample.stream,
+          autoReconnects: capStats.autoReconnects,
+          reconnectCapStops: capStats.reconnectCapStops,
+          reconnectCapRecoveries: capStats.reconnectCapRecoveries,
+          capErrors: capStats.capErrors,
+        },
         api: {
           tokenRequests: apiStats.tokenRequests,
           draftTranslations: apiStats.draftTranslations,
@@ -581,7 +669,8 @@ async function run() {
       `${report.summary.pass ? "PASS" : "FAIL"} browser soak (${opts.segments} segments in ${report.durationMs}ms) | ` +
         `heapDelta=${report.summary.heapDeltaMiB}MiB peakDom=${peakDomNodes} ` +
         `audioState=${baseline.audioContext?.state ?? "none"}->${finalSample.audioContext?.state ?? "none"} ` +
-        `goAway=${finalSample.stream.goAwayInjected} report=${opts.out}`,
+        `goAway=${finalSample.stream.goAwayInjected} autoReconnects=${capStats.autoReconnects} ` +
+        `capRecoveries=${capStats.reconnectCapRecoveries}/${capStats.reconnectCapStops} report=${opts.out}`,
     );
 
     if (!report.summary.pass) {
