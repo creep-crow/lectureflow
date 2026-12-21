@@ -13,30 +13,41 @@ export async function managedClassrooms(
   query: string,
   offset: number,
 ) {
-  const filter = `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL AND title LIKE ? ESCAPE '\\'`;
-  const search = "%" + query.replace(/[\\%_]/g, "\\$&") + "%";
-  const total = await db()
+  const hasQuery = query.length > 0;
+  const filter = hasQuery
+    ? `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL AND title LIKE ? ESCAPE '\\'`
+    : `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL`;
+  const filterParams = hasQuery
+    ? [owner, "%" + query.replace(/[\\%_]/g, "\\$&") + "%"]
+    : [owner];
+  const d1 = db();
+  const countStmt = d1
     .prepare(`SELECT COUNT(*) AS n FROM classrooms WHERE ${filter}`)
-    .bind(owner, search)
-    .first<{ n: number }>();
-  const rows = await db()
+    .bind(...filterParams);
+  const pageStmt = d1
     .prepare(
-      `SELECT id,title,created_at,revision,deleted_at,
-    (length(notes)>0) AS has_notes,
-    (SELECT COUNT(*) FROM segments WHERE classroom_id=c.id AND owner=c.owner) AS segment_count,
-    (SELECT COUNT(*) FROM analyses WHERE classroom_id=c.id AND owner=c.owner) AS analysis_count,
-    (SELECT substr(english,1,220) FROM segments WHERE classroom_id=c.id AND owner=c.owner ORDER BY seq LIMIT 1) AS excerpt
-    FROM classrooms AS c WHERE ${filter} ORDER BY ${trash ? "deleted_at" : "created_at"} DESC,id DESC LIMIT 30 OFFSET ?`,
+      `WITH page AS (
+        SELECT id,owner,title,created_at,revision,deleted_at,(length(notes)>0) AS has_notes
+        FROM classrooms
+        WHERE ${filter}
+        ORDER BY ${trash ? "deleted_at" : "created_at"} DESC,id DESC
+        LIMIT 30 OFFSET ?
+      )
+      SELECT id,title,created_at,revision,deleted_at,has_notes,
+        (SELECT COUNT(*) FROM segments WHERE owner=page.owner AND classroom_id=page.id) AS segment_count,
+        (SELECT COUNT(*) FROM analyses WHERE owner=page.owner AND classroom_id=page.id) AS analysis_count,
+        (SELECT substr(english,1,220) FROM segments WHERE owner=page.owner AND classroom_id=page.id ORDER BY seq LIMIT 1) AS excerpt
+      FROM page`,
     )
-    .bind(owner, search, offset)
-    .all<ClassroomRecord>();
+    .bind(...filterParams, offset);
+  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+  const classrooms = rowsResult.results as ClassroomRecord[];
   return {
-    classrooms: rows.results,
-    total: total?.n || 0,
+    classrooms,
+    total,
     nextOffset:
-      offset + rows.results.length < (total?.n || 0)
-        ? offset + rows.results.length
-        : null,
+      offset + classrooms.length < total ? offset + classrooms.length : null,
   };
 }
 export async function renameClassroom(
