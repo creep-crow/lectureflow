@@ -62,31 +62,18 @@ const fastTranslationUrl = asModule(
 );
 const { FastTranslator } = await import(fastTranslationUrl);
 
-/** Minimal spec-compatible in-memory IDBFactory persisted across simulated page reloads. */
+/** Spec-compatible in-memory IDBFactory with atomic transaction rollback and fault injection. */
 function createFakeIndexedDB() {
   const databases = new Map();
+  const transactions = [];
+  const pendingFaults = [];
   const clone = (val) => structuredClone(val);
 
-  function makeRequest(run) {
-    const req = {
-      result: undefined,
-      error: null,
-      onsuccess: null,
-      onerror: null,
-    };
-    queueMicrotask(() => {
-      try {
-        req.result = run();
-        req.onsuccess?.({ target: req });
-      } catch (err) {
-        req.error = err;
-        req.onerror?.({ target: req });
-      }
-    });
-    return req;
-  }
-
   return {
+    transactions,
+    failNext(storeName, op, error) {
+      pendingFaults.push({ storeName, op, error });
+    },
     open(name, version = 1) {
       const req = {
         result: null,
@@ -121,35 +108,141 @@ function createFakeIndexedDB() {
               },
             };
           },
-          transaction() {
+          transaction(storeNames, mode = "readonly") {
+            const scope = Array.isArray(storeNames)
+              ? [...storeNames]
+              : [storeNames];
+            const scopeSet = new Set(scope);
+            const snapshots = new Map();
+            for (const storeName of scope) {
+              const s = state.stores.get(storeName);
+              if (!s) throw new Error(`Missing store ${storeName}`);
+              snapshots.set(
+                storeName,
+                new Map([...s.rows.entries()].map(([k, v]) => [k, clone(v)])),
+              );
+            }
+
+            const record = { storeNames: scope, mode, status: "active" };
+            transactions.push(record);
+
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+
+            const rollback = () => {
+              for (const [storeName, snap] of snapshots.entries()) {
+                state.stores.get(storeName).rows = snap;
+              }
+            };
+
+            const finalizeAbort = (err) => {
+              if (settled) return;
+              settled = true;
+              rollback();
+              record.status = "aborted";
+              tx.error = err ?? tx.error ?? new Error("Transaction aborted");
+              queueMicrotask(() => {
+                tx.onerror?.({ target: tx });
+                tx.onabort?.({ target: tx });
+              });
+            };
+
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  record.status = "committed";
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+
+            const takeFault = (storeName, op) => {
+              const idx = pendingFaults.findIndex(
+                (f) => f.storeName === storeName && f.op === op,
+              );
+              if (idx === -1) return null;
+              return pendingFaults.splice(idx, 1)[0].error;
+            };
+
+            const makeTxRequest = (storeName, op, run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                try {
+                  if (settled) return;
+                  const injected = takeFault(storeName, op);
+                  if (injected) throw injected;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } catch (err) {
+                  r.error = err;
+                  r.onerror?.({ target: r });
+                  finalizeAbort(err);
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              });
+              scheduleFinishCheck();
+              return r;
+            };
+
             const tx = {
               oncomplete: null,
               onerror: null,
               onabort: null,
               error: null,
+              abort() {
+                finalizeAbort(tx.error ?? new Error("Transaction aborted"));
+              },
               objectStore(targetName) {
+                if (!scopeSet.has(targetName)) {
+                  throw new Error(
+                    `Store ${targetName} is not in transaction scope [${scope.join(", ")}]`,
+                  );
+                }
                 const s = state.stores.get(targetName);
-                if (!s) throw new Error(`Missing store ${targetName}`);
                 return {
                   put(value) {
+                    if (mode !== "readwrite") {
+                      throw new Error("Transaction is readonly");
+                    }
                     const copy = clone(value);
-                    s.rows.set(copy[s.keyPath], copy);
-                    return makeRequest(() => copy[s.keyPath]);
+                    return makeTxRequest(targetName, "put", () => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
                   },
                   get(key) {
-                    return makeRequest(() => {
+                    return makeTxRequest(targetName, "get", () => {
                       const found = s.rows.get(key);
                       return found ? clone(found) : undefined;
                     });
                   },
                   delete(key) {
-                    return makeRequest(() => {
+                    if (mode !== "readwrite") {
+                      throw new Error("Transaction is readonly");
+                    }
+                    return makeTxRequest(targetName, "delete", () => {
                       s.rows.delete(key);
                       return undefined;
                     });
                   },
                   getAll() {
-                    return makeRequest(() =>
+                    return makeTxRequest(targetName, "getAll", () =>
                       [...s.rows.values()].map((r) => clone(r)),
                     );
                   },
@@ -157,7 +250,7 @@ function createFakeIndexedDB() {
                     const keyPath = s.indexes.get(indexName);
                     return {
                       getAll(query) {
-                        return makeRequest(() =>
+                        return makeTxRequest(targetName, "index.getAll", () =>
                           [...s.rows.values()]
                             .filter(
                               (r) =>
@@ -171,8 +264,7 @@ function createFakeIndexedDB() {
                 };
               },
             };
-            // Resolve tx.oncomplete after microtasks queued by requests finish
-            setTimeout(() => tx.oncomplete?.({ target: tx }), 0);
+            scheduleFinishCheck();
             return tx;
           },
           close() {},
@@ -705,9 +797,346 @@ test("Source wiring connects IndexedDB journal, stop() drainAllSaves, beforeNavi
   );
   assert.match(hookSource, /!s\.chinese && s\.translationError/);
   assert.match(hookSource, /requeueQuarantined/);
+  assert.match(hookSource, /journal\.quarantinePending\(/);
+  assert.match(hookSource, /journal\.restoreQuarantined\(/);
   assert.match(pageSource, /guardClassroomLeave\(/);
   assert.match(
     pageSource,
     /async function openRecords\(\)[\s\S]*?guardClassroomLeave\(/,
   );
+});
+
+test("Atomic quarantinePending rolls back on target quarantine write failure and preserves pending copy across reload", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal1 = createSegmentJournal(fakeIdb);
+
+  const seg = { id: "seg-1", offset_ms: 1000, english: "Bad row", chinese: "" };
+  const key = journalKey("cls-1", "seg-1");
+  await journal1.putPending({
+    key,
+    classroomId: "cls-1",
+    segment: seg,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  const queue = new Map([
+    ["seg-1", { classroomId: "cls-1", segment: seg, version: 1, seq: 1 }],
+  ]);
+  let quarantined = [];
+
+  // Inject target store write failure (e.g., storage quota exceeded)
+  const quotaErr = new Error("QuotaExceededError: storage full");
+  fakeIdb.failNext("quarantine", "put", quotaErr);
+  const txStart = fakeIdb.transactions.length;
+
+  await assert.rejects(
+    () =>
+      flushSegmentBatch({
+        queue,
+        postBatch: async () => {
+          throw new ApiError(400, "Invalid payload");
+        },
+        onAck: () => {},
+        onQuarantine: async (item, statusCode, reason) => {
+          if (queue.get(item.segment.id)?.version !== item.version) {
+            return false;
+          }
+          const entry = {
+            key: journalKey(item.classroomId, item.segment.id),
+            classroomId: item.classroomId,
+            segment: item.segment,
+            status: statusCode,
+            reason,
+            quarantinedAt: 200,
+          };
+          const moved = await journal1.quarantinePending(entry, item.version);
+          if (!moved) return false;
+          if (queue.get(item.segment.id)?.version === item.version) {
+            queue.delete(item.segment.id);
+          }
+          quarantined = [
+            ...quarantined.filter((q) => q.key !== entry.key),
+            entry,
+          ];
+          return true;
+        },
+      }),
+    /QuotaExceededError/,
+  );
+
+  // Must have attempted a single cross-store readwrite transaction that aborted
+  const quarantineTxs = fakeIdb.transactions.slice(txStart);
+  assert.equal(quarantineTxs.length, 1);
+  assert.deepEqual(quarantineTxs[0].storeNames, ["pending", "quarantine"]);
+  assert.equal(quarantineTxs[0].mode, "readwrite");
+  assert.equal(quarantineTxs[0].status, "aborted");
+
+  // In-memory state must NOT have been mutated because commit failed
+  assert.equal(queue.has("seg-1"), true);
+  assert.equal(quarantined.length, 0);
+  journal1.close();
+
+  // Simulated reload: pending store must still contain seg-1 (no data loss)
+  const journal2 = createSegmentJournal(fakeIdb);
+  const pendingAfterReload = await journal2.listPendingForClassroom("cls-1");
+  const quarantinedAfterReload =
+    await journal2.listQuarantinedForClassroom("cls-1");
+  assert.equal(pendingAfterReload.length, 1);
+  assert.equal(pendingAfterReload[0].segment.id, "seg-1");
+  assert.equal(quarantinedAfterReload.length, 0);
+
+  // Retry once storage is available: commits atomically in one cross-store tx
+  const txStart2 = fakeIdb.transactions.length;
+  const moved = await journal2.quarantinePending(
+    {
+      key,
+      classroomId: "cls-1",
+      segment: seg,
+      status: 400,
+      reason: "Invalid payload",
+      quarantinedAt: 300,
+    },
+    1,
+  );
+  assert.equal(moved, true);
+  const commitTxs = fakeIdb.transactions.slice(txStart2);
+  assert.equal(commitTxs.length, 1);
+  assert.deepEqual(commitTxs[0].storeNames, ["pending", "quarantine"]);
+  assert.equal(commitTxs[0].status, "committed");
+  journal2.close();
+
+  const journal3 = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await journal3.listPendingForClassroom("cls-1"), []);
+  const qRows = await journal3.listQuarantinedForClassroom("cls-1");
+  assert.equal(qRows.length, 1);
+  assert.equal(qRows[0].segment.id, "seg-1");
+  journal3.close();
+});
+
+test("Atomic restoreQuarantined rolls back on target pending write failure and preserves quarantined copy across reload", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal1 = createSegmentJournal(fakeIdb);
+
+  const seg = {
+    id: "seg-1",
+    offset_ms: 1500,
+    english: "Quarantined sentence",
+    chinese: "隔离句",
+  };
+  const key = journalKey("cls-1", "seg-1");
+  await journal1.putQuarantined({
+    key,
+    classroomId: "cls-1",
+    segment: seg,
+    status: 422,
+    reason: "Validation error",
+    quarantinedAt: 100,
+  });
+
+  // Inject failure when writing to pending store during restore
+  fakeIdb.failNext("pending", "put", new Error("QuotaExceededError: disk full"));
+  const txStart = fakeIdb.transactions.length;
+
+  await assert.rejects(
+    () =>
+      journal1.restoreQuarantined({
+        key,
+        classroomId: "cls-1",
+        segment: seg,
+        version: 2,
+        seq: 2,
+        updatedAt: 200,
+      }),
+    /QuotaExceededError/,
+  );
+
+  const restoreTxs = fakeIdb.transactions.slice(txStart);
+  assert.equal(restoreTxs.length, 1);
+  assert.deepEqual(restoreTxs[0].storeNames, ["quarantine", "pending"]);
+  assert.equal(restoreTxs[0].mode, "readwrite");
+  assert.equal(restoreTxs[0].status, "aborted");
+  journal1.close();
+
+  // Reload: quarantined record must still be intact because delete rolled back
+  const journal2 = createSegmentJournal(fakeIdb);
+  const qAfterFail = await journal2.listQuarantinedForClassroom("cls-1");
+  const pAfterFail = await journal2.listPendingForClassroom("cls-1");
+  assert.equal(qAfterFail.length, 1);
+  assert.equal(qAfterFail[0].segment.chinese, "隔离句");
+  assert.equal(pAfterFail.length, 0);
+
+  // Restore succeeds once target write is healthy
+  const txStart2 = fakeIdb.transactions.length;
+  const restored = await journal2.restoreQuarantined({
+    key,
+    classroomId: "cls-1",
+    segment: seg,
+    version: 3,
+    seq: 3,
+    updatedAt: 300,
+  });
+  assert.equal(restored.restored, true);
+  assert.equal(restored.pending?.version, 3);
+  const commitTxs = fakeIdb.transactions.slice(txStart2);
+  assert.equal(commitTxs.length, 1);
+  assert.deepEqual(commitTxs[0].storeNames, ["quarantine", "pending"]);
+  assert.equal(commitTxs[0].status, "committed");
+  journal2.close();
+
+  // Reload: seg-1 is now durably in pending and removed from quarantine
+  const journal3 = createSegmentJournal(fakeIdb);
+  const pAfterRestore = await journal3.listPendingForClassroom("cls-1");
+  const qAfterRestore = await journal3.listQuarantinedForClassroom("cls-1");
+  assert.equal(pAfterRestore.length, 1);
+  assert.equal(pAfterRestore[0].segment.chinese, "隔离句");
+  assert.equal(pAfterRestore[0].version, 3);
+  assert.equal(qAfterRestore.length, 0);
+  journal3.close();
+});
+
+test("Stale request failing after newer translation is enqueued does not quarantine or erase newer pending copy across reload", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal1 = createSegmentJournal(fakeIdb);
+  const key = journalKey("cls-1", "seg-1");
+
+  const v1Seg = {
+    id: "seg-1",
+    offset_ms: 1000,
+    english: "Hello world",
+    chinese: "",
+  };
+  const v2Seg = {
+    id: "seg-1",
+    offset_ms: 1000,
+    english: "Hello world",
+    chinese: "你好世界",
+  };
+
+  await journal1.putPending({
+    key,
+    classroomId: "cls-1",
+    segment: v1Seg,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  const queue = new Map([
+    ["seg-1", { classroomId: "cls-1", segment: v1Seg, version: 1, seq: 1 }],
+  ]);
+  let quarantined = [];
+
+  let rejectInFlight;
+  let resolveStarted;
+  const inFlightStarted = new Promise((resolve) => {
+    resolveStarted = resolve;
+  });
+  const flushPromise = flushSegmentBatch({
+    queue,
+    postBatch: () => {
+      resolveStarted();
+      return new Promise((_res, rej) => {
+        rejectInFlight = rej;
+      });
+    },
+    onAck: () => {},
+    onQuarantine: async (item, statusCode, reason) => {
+      if (queue.get(item.segment.id)?.version !== item.version) {
+        return false;
+      }
+      const entry = {
+        key: journalKey(item.classroomId, item.segment.id),
+        classroomId: item.classroomId,
+        segment: item.segment,
+        status: statusCode,
+        reason,
+        quarantinedAt: 250,
+      };
+      const moved = await journal1.quarantinePending(entry, item.version);
+      if (!moved) return false;
+      if (queue.get(item.segment.id)?.version === item.version) {
+        queue.delete(item.segment.id);
+      }
+      quarantined = [...quarantined, entry];
+      return true;
+    },
+  });
+
+  await inFlightStarted;
+
+  // Newer translation arrives while v1 save is still in flight
+  queue.set("seg-1", {
+    classroomId: "cls-1",
+    segment: v2Seg,
+    version: 2,
+    seq: 2,
+  });
+  await journal1.putPending({
+    key,
+    classroomId: "cls-1",
+    segment: v2Seg,
+    version: 2,
+    seq: 2,
+    updatedAt: 200,
+  });
+
+  // Old v1 request now fails with 400
+  rejectInFlight(new ApiError(400, "Stale v1 rejected"));
+  const result = await flushPromise;
+
+  assert.equal(result.ok, true);
+  assert.equal(result.quarantinedCount, 0);
+  assert.equal(queue.get("seg-1")?.version, 2);
+  assert.equal(queue.get("seg-1")?.segment.chinese, "你好世界");
+  assert.equal(quarantined.length, 0);
+
+  // Even calling journal.quarantinePending directly with stale version 1 must be a no-op
+  const directMoved = await journal1.quarantinePending(
+    {
+      key,
+      classroomId: "cls-1",
+      segment: v1Seg,
+      status: 400,
+      reason: "Stale v1 rejected",
+      quarantinedAt: 260,
+    },
+    1,
+  );
+  assert.equal(directMoved, false);
+
+  // Reverse stale-restore check: if an old copy exists in quarantine while v2 is already pending,
+  // restoreQuarantined must keep v2 in pending and only remove the superseded quarantine entry.
+  await journal1.putQuarantined({
+    key,
+    classroomId: "cls-1",
+    segment: v1Seg,
+    status: 400,
+    reason: "Old quarantined copy",
+    quarantinedAt: 50,
+  });
+  const restoreOutcome = await journal1.restoreQuarantined({
+    key,
+    classroomId: "cls-1",
+    segment: v1Seg,
+    version: 3,
+    seq: 3,
+    updatedAt: 300,
+  });
+  assert.equal(restoreOutcome.restored, false);
+  assert.equal(restoreOutcome.pending?.version, 2);
+  assert.equal(restoreOutcome.pending?.segment.chinese, "你好世界");
+  journal1.close();
+
+  // Reload: latest translated v2 copy is preserved in pending and quarantine is empty
+  const journal2 = createSegmentJournal(fakeIdb);
+  const pendingAfterReload = await journal2.listPendingForClassroom("cls-1");
+  const quarantinedAfterReload =
+    await journal2.listQuarantinedForClassroom("cls-1");
+  assert.equal(pendingAfterReload.length, 1);
+  assert.equal(pendingAfterReload[0].version, 2);
+  assert.equal(pendingAfterReload[0].segment.chinese, "你好世界");
+  assert.equal(quarantinedAfterReload.length, 0);
+  journal2.close();
 });

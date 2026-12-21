@@ -66,7 +66,7 @@ export async function flushSegmentBatch(options: {
     item: QueuedSegmentItem,
     status: number,
     reason: string,
-  ) => Promise<void> | void;
+  ) => Promise<boolean | void> | boolean | void;
   maxBatchSize?: number;
   maxSingleProbes?: number;
 }): Promise<FlushBatchResult> {
@@ -186,8 +186,14 @@ export async function flushSegmentBatch(options: {
               retryStatus !== undefined &&
               SPLITTABLE_STATUSES.has(retryStatus)
             ) {
-              await onQuarantine(item, retryStatus, errorMessage(retryError));
-              quarantinedCount++;
+              const quarantined = await onQuarantine(
+                item,
+                retryStatus,
+                errorMessage(retryError),
+              );
+              if (quarantined !== false) {
+                quarantinedCount++;
+              }
               return { ok: true, progressed: true, pauseSync: false };
             }
             return {
@@ -198,14 +204,26 @@ export async function flushSegmentBatch(options: {
             };
           }
         }
-        await onQuarantine(item, status, errorMessage(error));
-        quarantinedCount++;
+        const quarantined = await onQuarantine(
+          item,
+          status,
+          errorMessage(error),
+        );
+        if (quarantined !== false) {
+          quarantinedCount++;
+        }
         return { ok: true, progressed: true, pauseSync: false };
       }
 
       if (QUARANTINE_STATUSES.has(status)) {
-        await onQuarantine(item, status, errorMessage(error));
-        quarantinedCount++;
+        const quarantined = await onQuarantine(
+          item,
+          status,
+          errorMessage(error),
+        );
+        if (quarantined !== false) {
+          quarantinedCount++;
+        }
         return { ok: true, progressed: true, pauseSync: false };
       }
 

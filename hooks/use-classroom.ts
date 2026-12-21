@@ -348,14 +348,16 @@ export function useClassroom() {
         seq,
       });
       setUnsaved(queue.current.size);
-      void getJournal().putPending({
-        key: journalKey(classroomId, normalized.id),
-        classroomId,
-        segment: normalized,
-        version,
-        seq,
-        updatedAt: Date.now(),
-      });
+      void getJournal()
+        .putPending({
+          key: journalKey(classroomId, normalized.id),
+          classroomId,
+          segment: normalized,
+          version,
+          seq,
+          updatedAt: Date.now(),
+        })
+        .catch(() => undefined);
     },
     [getJournal],
   );
@@ -375,25 +377,20 @@ export function useClassroom() {
             });
           },
           onAck: async (item) => {
-            if (queue.current.get(item.segment.id)?.version === item.version) {
-              queue.current.delete(item.segment.id);
-            }
             await journal.ackPending(
               item.classroomId,
               item.segment.id,
               item.version,
             );
+            if (queue.current.get(item.segment.id)?.version === item.version) {
+              queue.current.delete(item.segment.id);
+            }
             setUnsaved(queue.current.size);
           },
           onQuarantine: async (item, statusCode, reason) => {
-            if (queue.current.get(item.segment.id)?.version === item.version) {
-              queue.current.delete(item.segment.id);
+            if (queue.current.get(item.segment.id)?.version !== item.version) {
+              return false;
             }
-            await journal.ackPending(
-              item.classroomId,
-              item.segment.id,
-              item.version,
-            );
             const entry: QuarantinedSegment = {
               key: journalKey(item.classroomId, item.segment.id),
               classroomId: item.classroomId,
@@ -402,13 +399,20 @@ export function useClassroom() {
               reason,
               quarantinedAt: Date.now(),
             };
-            await journal.putQuarantined(entry);
+            const moved = await journal.quarantinePending(entry, item.version);
+            if (!moved) {
+              return false;
+            }
+            if (queue.current.get(item.segment.id)?.version === item.version) {
+              queue.current.delete(item.segment.id);
+            }
             const nextQuarantined = [
               ...quarantinedRef.current.filter((q) => q.key !== entry.key),
               entry,
             ];
             syncQuarantinedState(nextQuarantined);
             setUnsaved(queue.current.size);
+            return true;
           },
         });
         if (result.pauseSync) {
@@ -1128,18 +1132,68 @@ export function useClassroom() {
       const targets = classroomId
         ? quarantinedRef.current.filter((q) => q.classroomId === classroomId)
         : quarantinedRef.current;
-      if (!targets.length) return;
+      if (!targets.length) return true;
       const journal = getJournal();
-      const targetKeys = new Set(targets.map((t) => t.key));
+      let allRestored = true;
       for (const item of targets) {
-        await journal.deleteQuarantined(item.classroomId, item.segment.id);
-        enqueue(item.classroomId, item.segment);
+        const normalized = normalizeSegmentForSave({
+          id: item.segment.id,
+          english: item.segment.english,
+          chinese: item.segment.chinese,
+          offset_ms: item.segment.offset_ms,
+          translation_group: item.segment.translation_group,
+        });
+        const version = ++nextVersionRef.current;
+        const seq = ++nextSeqRef.current;
+        const pendingEntry: PendingJournalEntry = {
+          key: journalKey(item.classroomId, normalized.id),
+          classroomId: item.classroomId,
+          segment: normalized,
+          version,
+          seq,
+          updatedAt: Date.now(),
+        };
+        try {
+          const result = await journal.restoreQuarantined(pendingEntry);
+          if (result.restored) {
+            if (!queue.current.has(normalized.id)) {
+              queue.current.set(normalized.id, {
+                classroomId: pendingEntry.classroomId,
+                segment: pendingEntry.segment,
+                version: pendingEntry.version,
+                seq: pendingEntry.seq,
+              });
+              setUnsaved(queue.current.size);
+            }
+          } else if (
+            result.pending &&
+            !queue.current.has(result.pending.segment.id)
+          ) {
+            if (result.pending.version > nextVersionRef.current) {
+              nextVersionRef.current = result.pending.version;
+            }
+            if (result.pending.seq > nextSeqRef.current) {
+              nextSeqRef.current = result.pending.seq;
+            }
+            queue.current.set(result.pending.segment.id, {
+              classroomId: result.pending.classroomId,
+              segment: normalizeSegmentForSave(result.pending.segment),
+              version: result.pending.version,
+              seq: result.pending.seq,
+            });
+            setUnsaved(queue.current.size);
+          }
+          syncQuarantinedState(
+            quarantinedRef.current.filter((q) => q.key !== item.key),
+          );
+        } catch (err) {
+          allRestored = false;
+          report(err);
+        }
       }
-      syncQuarantinedState(
-        quarantinedRef.current.filter((q) => !targetKeys.has(q.key)),
-      );
+      return allRestored;
     },
-    [enqueue, getJournal, syncQuarantinedState],
+    [getJournal, report, syncQuarantinedState],
   );
   function exportClassroom() {
     downloadClassroom({
@@ -1156,7 +1210,7 @@ export function useClassroom() {
     blockedSync.current = false;
     setSyncPaused(false);
     setError("");
-    await requeueQuarantined(id);
+    const restoredAll = await requeueQuarantined(id);
     const saved = await drainAllSaves();
     if (saved && id && currentRef.current?.id === id) {
       const failedDrafts = segmentsRef.current.filter(
@@ -1184,7 +1238,7 @@ export function useClassroom() {
         semanticFor(id).retryRefinements(failedRefinements);
       }
     }
-    return saved;
+    return restoredAll && saved;
   };
   return {
     settings,
