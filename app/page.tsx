@@ -42,7 +42,10 @@ import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
-import { translationKeys } from "@/lib/connection-preferences";
+import {
+  missingConnectionKeys,
+  type MissingConnectionKeys,
+} from "@/lib/connection-preferences";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 
@@ -59,6 +62,9 @@ export default function Home() {
     unsavedNotes: c.dirty,
   });
   const [settingsOpen, setSettingsOpen] = useState(false),
+    [startPrompt, setStartPrompt] = useState<MissingConnectionKeys | null>(
+      null,
+    ),
     [mcpOpen, setMcpOpen] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [translation, setTranslation] = useState(true),
@@ -163,18 +169,25 @@ export default function Home() {
     setMcpLoading(true);
   }
   function begin() {
-    if (
-      (!c.settings.geminiKey && !configured.gemini) ||
-      (!translationKeys(c.settings).length &&
-        !(
-          configured.deepseek &&
-          usesDefaultTranslationKey(
-            c.settings.translationProtocol,
-            c.settings.translationUrl,
-          )
-        ))
-    ) {
+    let hasServerTranslationKey = false;
+    if (configured.deepseek) {
+      try {
+        hasServerTranslationKey = usesDefaultTranslationKey(
+          c.settings.translationProtocol,
+          c.settings.translationUrl,
+        );
+      } catch {
+        hasServerTranslationKey = false;
+      }
+    }
+    const missing = missingConnectionKeys(c.settings, {
+      gemini: configured.gemini,
+      hasServerTranslationKey,
+    });
+    if (missing) {
+      setStartPrompt(missing);
       setSettingsOpen(true);
+      void c.refreshDevices();
       return;
     }
     void c.start();
@@ -203,6 +216,7 @@ export default function Home() {
                 className="icon-btn"
                 aria-label="连接设置"
                 onClick={() => {
+                  setStartPrompt(null);
                   setSettingsOpen(true);
                   void c.refreshDevices();
                 }}
@@ -655,19 +669,27 @@ export default function Home() {
           </aside>
         </div>
       </AppShell>
-      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+      <Dialog
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) setStartPrompt(null);
+        }}
+      >
         <DialogContent className="settings-dialog">
           {settingsOpen && (
             <ConnectionSettings
               settings={c.settings}
               configured={configured}
-              onPersist={c.persistSettings}
+              missingKeys={startPrompt}
               onClear={c.clearSettings}
               devices={c.devices}
               locked={recording || c.translationPending > 0}
-              onApply={(settings) => {
+              onApply={(settings, shouldStart) => {
                 c.setSettings(settings);
                 setSettingsOpen(false);
+                setStartPrompt(null);
+                if (shouldStart) void c.start();
               }}
             />
           )}
