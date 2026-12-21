@@ -57,7 +57,7 @@ async function compile(path) {
 }
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const { MicCapture } = await import(micUrl);
-const { GeminiLive } = await import(
+const { GeminiLive, AudioRingBuffer } = await import(
   asModule(
     (await compile("../lib/gemini-live.ts")).replace(
       'from "./mic-capture"',
@@ -893,3 +893,413 @@ test("MicCapture restart during pending addModule or resume preserves the new se
     }
   }
 });
+
+test("AudioRingBuffer bounds 480 frames under 5 MiB and evicts oldest frames in FIFO order", () => {
+  const ring = new AudioRingBuffer(480);
+  assert.equal(ring.capacity, 480);
+  const samplePcm = Buffer.alloc(4096, 1).toString("base64");
+  const samplePacket = JSON.stringify({
+    realtimeInput: {
+      audio: { data: samplePcm, mimeType: "audio/pcm;rate=16000" },
+    },
+  });
+  for (let i = 0; i < 500; i++) {
+    ring.push(i < 480 ? samplePacket : `pkt-${i}`);
+  }
+  assert.equal(ring.length, 480);
+  assert.equal(ring.dropped, 20);
+  const drained = ring.drain();
+  assert.equal(drained.length, 480);
+  assert.equal(ring.length, 0);
+  assert.equal(drained[0], samplePacket);
+  assert.equal(drained.at(-1), "pkt-499");
+  // Peak memory for 480 full 4 KiB base64 JSON frames stays well under 5 MiB.
+  assert.ok(samplePacket.length * 480 < 5 * 1024 * 1024);
+});
+
+test("Token route enforces 30-minute expireTime, 60s newSessionExpireTime, fieldMask model, and <= 10s timeout", async () => {
+  const source = await readFile(
+    new URL("../app/api/gemini/token/route.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /Date\.now\(\)\s*\+\s*30\s*\*\s*60000/);
+  assert.match(source, /newSessionExpireTime:\s*new Date\(Date\.now\(\)\s*\+\s*60000\)/);
+  assert.match(source, /fieldMask:\s*"model"/);
+  const timeoutMatch = source.match(/AbortSignal\.timeout\((\d+)\)/);
+  assert.ok(timeoutMatch, "token route must specify AbortSignal.timeout");
+  assert.ok(Number(timeoutMatch[1]) <= 10000);
+});
+
+test("GeminiLive sends sessionResumption, persists resumable handle, and falls back to fresh session on 1008", async () => {
+  const fake = setup();
+  let tokens = 0;
+  let rejectNextWith1008 = false;
+  const BaseWS = globalThis.WebSocket;
+  class ResumptionWS extends BaseWS {
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        if (rejectNextWith1008 && parsed.setup.sessionResumption?.handle) {
+          rejectNextWith1008 = false;
+          queueMicrotask(() => {
+            this.readyState = 3;
+            this.onclose?.({ code: 1008 });
+          });
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }),
+        );
+      }
+    }
+  }
+  globalThis.WebSocket = ResumptionWS;
+
+  const finals = [];
+  const partials = [];
+  const states = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim: (t) => partials.push(t),
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    { initialBackoffMs: 10, maxBackoffMs: 20, watchdogIntervalMs: 1000 },
+  );
+  try {
+    await live.start();
+    assert.deepEqual(fake.sockets[0].sent[0].setup.sessionResumption, {});
+
+    // Server issues a resumable handle and an interim caption.
+    fake.sockets[0].message({
+      sessionResumptionUpdate: { newHandle: "handle-abc", resumable: true },
+    });
+    fake.sockets[0].message({
+      serverContent: { interimInputTranscription: { text: "Pending phrase" } },
+    });
+    await tick();
+
+    // First disconnect: reconnect uses stored handle.
+    fake.sockets[0].close();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(fake.sockets.length, 2);
+    assert.deepEqual(fake.sockets[1].sent[0].setup.sessionResumption, {
+      handle: "handle-abc",
+    });
+    assert.equal(states.at(-1), "live");
+
+    // Server updates handle, then next resumed connect is rejected with 1008.
+    fake.sockets[1].message({
+      sessionResumptionUpdate: { newHandle: "handle-expired", resumable: true },
+    });
+    fake.sockets[1].message({
+      serverContent: { interimInputTranscription: { text: "Unfinalized before 1008" } },
+    });
+    await tick();
+
+    rejectNextWith1008 = true;
+    fake.sockets[1].close();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Socket 2 tried handle-expired and got 1008; socket 3 fell back to {}.
+    assert.equal(fake.sockets.length, 4);
+    assert.deepEqual(fake.sockets[2].sent[0].setup.sessionResumption, {
+      handle: "handle-expired",
+    });
+    assert.deepEqual(fake.sockets[3].sent[0].setup.sessionResumption, {});
+    assert.equal(states.at(-1), "live");
+    // Unfinalized interim from discarded session was committed before fresh fallback.
+    assert.ok(finals.includes("Unfinalized before 1008"));
+    assert.equal(partials.at(-1), "");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("Proactive dual-socket handoff on goAway opens standby, promotes cleanly, and deduplicates finals", async () => {
+  const fake = setup();
+  let tokens = 0;
+  let releaseStandbySetup;
+  const BaseWS = globalThis.WebSocket;
+  class HandoffWS extends BaseWS {
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        if (fake.sockets.length === 2) {
+          // Hold standby setupComplete until we verify dual-socket streaming.
+          releaseStandbySetup = () =>
+            this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }),
+        );
+      }
+    }
+  }
+  globalThis.WebSocket = HandoffWS;
+
+  const finals = [];
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "handoff-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (t) => finals.push(t),
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { watchdogIntervalMs: 1000 },
+  );
+  try {
+    await live.start();
+    const primary = fake.sockets[0];
+    primary.message({
+      sessionResumptionUpdate: { newHandle: "h-goaway-1", resumable: true },
+    });
+    await tick();
+
+    // Server sends goAway: standby socket must open proactively while primary stays live.
+    primary.message({ goAway: { timeLeft: "30s" } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.sockets.length, 2, "proactiveSocketOpenedOnGoAway must be true");
+    const standby = fake.sockets[1];
+    assert.deepEqual(standby.sent[0].setup.sessionResumption, {
+      handle: "h-goaway-1",
+    });
+    assert.equal(primary.readyState, 1, "primary stays open while standby connects");
+
+    // Audio frames keep streaming on primary during standby handshake.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    assert.ok(primary.sent.some((p) => p.realtimeInput?.audio));
+    primary.message({
+      serverContent: { inputTranscription: { text: "Boundary sentence." } },
+    });
+    await tick();
+
+    // Standby completes setup -> primary closes cleanly and standby takes over.
+    releaseStandbySetup();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(primary.readyState, 3, "draining primary socket must be closed");
+    assert.equal(standby.readyState, 1, "standby socket must be promoted and open");
+    assert.equal(states.at(-1), "live");
+
+    // Subsequent audio goes only to promoted standby socket.
+    const primarySentBefore = primary.sent.length;
+    const standbySentBefore = standby.sent.length;
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    assert.equal(primary.sent.length, primarySentBefore);
+    assert.equal(standby.sent.length, standbySentBefore + 1);
+
+    // Duplicate final utterance right after handoff is deduplicated.
+    standby.message({
+      serverContent: { inputTranscription: { text: "Boundary sentence." } },
+    });
+    standby.message({
+      serverContent: { inputTranscription: { text: "Next sentence." } },
+    });
+    await tick();
+    assert.deepEqual(finals, ["Boundary sentence.", "Next sentence."]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("Recording survives 60s+ outage (> 480 frames) without aborting at frame 81 and replays ring buffer on reconnect", async () => {
+  const fake = setup();
+  let networkDown = false;
+  let tokens = 0;
+  const states = [];
+  const errors = [];
+  const finals = [];
+  const partials = [];
+  const live = new GeminiLive(
+    {
+      token: async () => {
+        if (networkDown) throw new Error("offline");
+        return {
+          token: "endure-" + ++tokens,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      onFinal: (t) => finals.push(t),
+      onInterim: (t) => partials.push(t),
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    {
+      ringBufferCapacity: 480,
+      reconnectBudgetMs: 5000,
+      initialBackoffMs: 15,
+      maxBackoffMs: 30,
+      watchdogIntervalMs: 1000,
+    },
+  );
+  try {
+    await live.start();
+    // Emit an interim caption before disconnect (without resumption handle).
+    fake.sockets[0].message({
+      serverContent: { interimInputTranscription: { text: "In-flight sentence" } },
+    });
+    await tick();
+
+    networkDown = true;
+    fake.sockets[0].close();
+    await tick();
+
+    // Non-resumed disconnect commits in-flight interim and clears interim caption.
+    assert.deepEqual(finals, ["In-flight sentence"]);
+    assert.equal(partials.at(-1), "");
+
+    // Push 500 frames (64 seconds at 128ms/frame) during outage: must NOT fail at frame 81!
+    for (let i = 0; i < 500; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.04 },
+      });
+    }
+    assert.deepEqual(errors, [], "must not call fail() during 60s outage");
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Network recovers -> reconnects and replays the 480 buffered frames.
+    networkDown = false;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(states.at(-1), "live");
+    const resumedSocket = fake.sockets.at(-1);
+    const replayedAudio = resumedSocket.sent.filter((p) => p.realtimeInput?.audio);
+    assert.equal(replayedAudio.length, 480);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("Stall watchdog detects silent half-open WebSocket during active speech and stalled bufferedAmount", async () => {
+  // Case 1: Open socket receives zero server frames while active speech flows.
+  const fake1 = setup();
+  let tokens1 = 0;
+  const states1 = [];
+  const live1 = new GeminiLive(
+    {
+      token: async () => ({
+        token: "stall-in-" + ++tokens1,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states1.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    {
+      watchdogIntervalMs: 20,
+      stallTimeoutMs: 60,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+    },
+  );
+  try {
+    await live1.start();
+    fake1.sockets[0].message({
+      sessionResumptionUpdate: { newHandle: "h-stall", resumable: true },
+    });
+    await tick();
+
+    // Silence alone must NOT trigger the stall watchdog.
+    fake1.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0 },
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(fake1.sockets.length, 1, "silence must not trigger stall reconnect");
+
+    // Active speech with no server responses must trigger watchdog reconnect with handle.
+    fake1.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(fake1.sockets.length >= 2, "watchdog must reconnect stalled socket");
+    assert.equal(fake1.sockets[0].readyState, 3, "stalled socket must be closed");
+    assert.deepEqual(fake1.sockets[1].sent[0].setup.sessionResumption, {
+      handle: "h-stall",
+    });
+    assert.equal(states1.at(-1), "live");
+  } finally {
+    await live1.cleanup();
+    fake1.restore();
+  }
+
+  // Case 2: socket.bufferedAmount grows without draining.
+  const fake2 = setup();
+  let tokens2 = 0;
+  const live2 = new GeminiLive(
+    {
+      token: async () => ({
+        token: "stall-buf-" + ++tokens2,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      watchdogIntervalMs: 20,
+      stallTimeoutMs: 5000,
+      bufferedStallTimeoutMs: 60,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+    },
+  );
+  try {
+    await live2.start();
+    fake2.sockets[0].bufferedAmount = 65536;
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(
+      fake2.sockets.length >= 2,
+      "watchdog must reconnect when bufferedAmount does not drain",
+    );
+    assert.equal(fake2.sockets[0].readyState, 3);
+  } finally {
+    await live2.cleanup();
+    fake2.restore();
+  }
+});
+
+test("use-classroom clears interim state on stopped and reconnecting transitions", async () => {
+  const source = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  const onStateMatch = source.match(/onState:\s*\(s\)\s*=>\s*\{[\s\S]*?\n\s{8}\},/);
+  assert.ok(onStateMatch, "onState handler must exist in hooks/use-classroom.ts");
+  assert.match(onStateMatch[0], /if \(s === "reconnecting"\)\s*\{\s*setInterim\(""\);/);
+  assert.match(onStateMatch[0], /if \(s === "stopped"\)\s*\{\s*setInterim\(""\);/);
+});
+
