@@ -66,23 +66,107 @@ const SUPERSCRIPT_SUBSCRIPT_MAP: Record<string, string> = {
   "₉": "9",
 };
 
-const CHINESE_DIGIT_PATTERN: Record<number, string> = {
-  0: "[零〇]",
-  1: "[一壹]",
-  2: "[二两俩贰]",
-  3: "[三叁]",
-  4: "[四肆]",
-  5: "[五伍]",
-  6: "[六陆]",
-  7: "[七柒]",
-  8: "[八捌]",
-  9: "[九玖]",
+const CN_DIGIT_VALUES: Record<string, number> = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  壹: 1,
+  二: 2,
+  两: 2,
+  兩: 2,
+  俩: 2,
+  贰: 2,
+  貳: 2,
+  三: 3,
+  叁: 3,
+  參: 3,
+  四: 4,
+  肆: 4,
+  五: 5,
+  伍: 5,
+  六: 6,
+  陆: 6,
+  陸: 6,
+  七: 7,
+  柒: 7,
+  八: 8,
+  捌: 8,
+  九: 9,
+  玖: 9,
 };
 
-function normalizeDigitsForFidelity(text: string): string {
+const CN_SMALL_UNITS: Record<string, number> = {
+  十: 10,
+  拾: 10,
+  百: 100,
+  佰: 100,
+  千: 1000,
+  仟: 1000,
+};
+
+const CN_LARGE_UNITS: Record<string, number> = {
+  万: 1e4,
+  萬: 1e4,
+  亿: 1e8,
+  億: 1e8,
+};
+
+const MIXED_CN_SCALES: Record<string, number> = {
+  百: 100,
+  佰: 100,
+  千: 1000,
+  仟: 1000,
+  万: 1e4,
+  萬: 1e4,
+  百万: 1e6,
+  百萬: 1e6,
+  千万: 1e7,
+  千萬: 1e7,
+  亿: 1e8,
+  億: 1e8,
+  万亿: 1e12,
+  萬億: 1e12,
+};
+
+const ENGLISH_SCALE_MULTIPLIERS: Record<string, number> = {
+  hundred: 100,
+  thousand: 1e3,
+  million: 1e6,
+  billion: 1e9,
+  trillion: 1e12,
+};
+
+const CN_DIGIT_CLASS = "零〇一壹二两兩俩贰貳三叁參四肆五伍六陆陸七柒八捌九玖";
+const CN_UNIT_CLASS = "十拾百佰千仟万萬亿億";
+const CN_INT_CLASS = `${CN_DIGIT_CLASS}${CN_UNIT_CLASS}`;
+
+const CN_FRACTION_RE = new RegExp(
+  `([${CN_INT_CLASS}]+|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)分之([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
+  "g",
+);
+
+const MIXED_SCALE_RE =
+  /(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])/g;
+
+const ARABIC_NUMBER_RE =
+  /(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|(?<!\d)\.\d+/g;
+
+const CN_NUMERAL_RE = new RegExp(
+  `(?:[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)?|[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)`,
+  "g",
+);
+
+const AMBIGUOUS_CN_NUMERIC_RE =
+  /(?:一半|半数|半个|个半|倍半|[一二两三四五六七八九十百千万]半|[零一二两三四五六七八九十百千万][个年天月周倍]半|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交])|[\d一二两三四五六七八九十百千万][兆京]|[廿卅])/;
+
+const SOURCE_NUMERIC_RE =
+  /(?<![a-zA-Z_])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
+
+function normalizeFullWidthDigits(text: string): string {
   return text
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]/g, (ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch);
+    .replace(/(?<=\d)．(?=\d)/g, ".")
+    .replace(/(?<=\d)，(?=\d{3}(?!\d))/g, ",");
 }
 
 function stripFormulasAndCode(text: string): string {
@@ -98,42 +182,281 @@ function stripFormulasAndCode(text: string): string {
     .replace(/\b[A-Z]{2,6}\d*\b/g, " ");
 }
 
-function hasChineseNumeral(translation: string, rawToken: string): boolean {
-  if (!/^\d+$/.test(rawToken)) return false;
-  const n = Number(rawToken);
-  if (!Number.isSafeInteger(n) || n < 0) return false;
-  if (n <= 9) return new RegExp(CHINESE_DIGIT_PATTERN[n]).test(translation);
-  if (n === 10) return /[十拾]/.test(translation);
-  if (n < 20) {
-    return new RegExp(`[一壹]?[十拾]${CHINESE_DIGIT_PATTERN[n % 10]}`).test(
-      translation,
-    );
-  }
-  if (n < 100) {
-    const tens = Math.floor(n / 10);
-    const ones = n % 10;
-    const onesPattern = ones === 0 ? "" : CHINESE_DIGIT_PATTERN[ones];
-    return new RegExp(
-      `${CHINESE_DIGIT_PATTERN[tens]}[十拾]${onesPattern}`,
-    ).test(translation);
-  }
-  if (n === 100) return /[一壹]?百/.test(translation);
-  if (n === 1000) return /[一壹]?千/.test(translation);
-  if (n === 10000) return /[一壹]?万/.test(translation);
-  if (n === 1000000) return /(?:100|[一壹]?百)万/.test(translation);
-  if (n > 10000 && n % 10000 === 0) {
-    const wan = n / 10000;
-    if (translation.includes(`${wan}万`)) return true;
-    if (wan <= 99 && hasChineseNumeral(translation, String(wan)) && translation.includes("万"))
-      return true;
-  }
-  return false;
+function numbersEqual(a: number, b: number): boolean {
+  if (a === b) return true;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  if (a === 0 || b === 0) return false;
+  return Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
 }
 
-function extractNumericTokens(text: string): string[] {
-  const matches = text.match(/(?<![a-zA-Z_])\d+(?:,\d{3})*(?:\.\d+)?/g);
-  if (!matches) return [];
-  return [...new Set(matches.map((token) => token.replace(/,/g, "")))];
+function parseChineseInteger(expr: string): number | null {
+  if (!expr) return null;
+
+  const hasUnit = [...expr].some(
+    (ch) => ch in CN_SMALL_UNITS || ch in CN_LARGE_UNITS,
+  );
+  if (!hasUnit) {
+    if (expr.length === 1) {
+      return expr in CN_DIGIT_VALUES ? CN_DIGIT_VALUES[expr] : null;
+    }
+    // Pure digit-by-digit sequence (e.g. year 二零二四 -> 2024).
+    // Reject colloquial approximate pairs like 一两/两三/三五 so they are not treated as 12/23/35.
+    if (/[两兩俩]/.test(expr)) return null;
+    if (expr.length < 3 && !/[零〇]/.test(expr)) return null;
+    let digits = "";
+    for (const ch of expr) {
+      if (!(ch in CN_DIGIT_VALUES)) return null;
+      digits += String(CN_DIGIT_VALUES[ch]);
+    }
+    return Number(digits);
+  }
+
+  let total = 0;
+  let section = 0;
+  let currentDigit: number | null = null;
+  let lastSmallUnit = 0;
+  let lastLargeUnit = 0;
+  let hadZero = false;
+
+  for (const ch of expr) {
+    if (ch === "零" || ch === "〇") {
+      if (currentDigit !== null) return null;
+      hadZero = true;
+      continue;
+    }
+    if (ch in CN_DIGIT_VALUES) {
+      if (currentDigit !== null) return null;
+      currentDigit = CN_DIGIT_VALUES[ch];
+      continue;
+    }
+    if (ch in CN_SMALL_UNITS) {
+      const unit = CN_SMALL_UNITS[ch];
+      if (lastSmallUnit > 0 && unit >= lastSmallUnit) return null;
+      let digit: number;
+      if (currentDigit !== null) {
+        digit = currentDigit;
+      } else if (unit === 10 && section === 0 && !hadZero) {
+        digit = 1;
+      } else if ((unit === 100 || unit === 1000) && expr.length === 1) {
+        digit = 1;
+      } else {
+        return null;
+      }
+      section += digit * unit;
+      currentDigit = null;
+      lastSmallUnit = unit;
+      hadZero = false;
+      continue;
+    }
+    if (ch in CN_LARGE_UNITS) {
+      const unit = CN_LARGE_UNITS[ch];
+      if (currentDigit !== null) {
+        section += currentDigit;
+        currentDigit = null;
+      }
+      if (section === 0) {
+        if (total === 0 && !hadZero) {
+          section = 1;
+        } else if (unit === 1e8 && total > 0 && lastLargeUnit === 1e4) {
+          total *= unit;
+          lastSmallUnit = 0;
+          lastLargeUnit = unit;
+          hadZero = false;
+          continue;
+        } else {
+          return null;
+        }
+      }
+      total += section * unit;
+      section = 0;
+      lastSmallUnit = 0;
+      lastLargeUnit = unit;
+      hadZero = false;
+      continue;
+    }
+    return null;
+  }
+
+  if (currentDigit !== null) {
+    if (!hadZero && lastSmallUnit >= 100) {
+      section += currentDigit * (lastSmallUnit / 10);
+    } else if (
+      !hadZero &&
+      lastSmallUnit === 0 &&
+      section === 0 &&
+      lastLargeUnit >= 1e4
+    ) {
+      section += currentDigit * (lastLargeUnit / 10);
+    } else {
+      section += currentDigit;
+    }
+  }
+
+  return total + section;
+}
+
+function parseChineseNumeral(expr: string): number | null {
+  if (!expr) return null;
+  const parts = expr.split(/[点點]/);
+  if (parts.length > 2) return null;
+  if (parts.length === 1) return parseChineseInteger(parts[0]);
+
+  const [intPart, fracRaw] = parts;
+  let fracPart = fracRaw;
+  let scale = 1;
+  if (fracPart.length > 1) {
+    const tail = fracPart[fracPart.length - 1];
+    if (tail in CN_LARGE_UNITS) {
+      scale = CN_LARGE_UNITS[tail];
+      fracPart = fracPart.slice(0, -1);
+    }
+  }
+  if (!fracPart) return null;
+
+  let fracDigits = "";
+  for (const ch of fracPart) {
+    if (!(ch in CN_DIGIT_VALUES)) return null;
+    fracDigits += String(CN_DIGIT_VALUES[ch]);
+  }
+
+  const intVal = intPart ? parseChineseInteger(intPart) : 0;
+  if (intVal === null) return null;
+
+  const value = Number(`${intVal}.${fracDigits}`) * scale;
+  return Number.isFinite(value) ? value : null;
+}
+
+function parseArabicOrChineseToken(raw: string): number | null {
+  if (/^\d/.test(raw)) {
+    const value = Number(raw.replace(/,/g, ""));
+    return Number.isFinite(value) ? value : null;
+  }
+  return parseChineseNumeral(raw);
+}
+
+type SourceNumericExpectation = {
+  raw: string;
+  acceptedValues: number[];
+};
+
+function extractSourceNumericExpectations(
+  text: string,
+): SourceNumericExpectation[] {
+  const results: SourceNumericExpectation[] = [];
+  const seen = new Set<string>();
+  const normalized = normalizeFullWidthDigits(text);
+
+  for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
+    const full = match[0];
+    const scaleWord = match[1]?.toLowerCase();
+    const numStr = full.split(/\s+/)[0].replace(/,/g, "");
+    const baseVal = Number(numStr);
+    if (!Number.isFinite(baseVal)) continue;
+
+    const acceptedValues = [baseVal];
+    if (scaleWord && scaleWord in ENGLISH_SCALE_MULTIPLIERS) {
+      acceptedValues.push(baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]);
+    }
+
+    const key = acceptedValues.join("|");
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push({ raw: full, acceptedValues });
+    }
+  }
+
+  return results;
+}
+
+type TranslationNumericExtraction = {
+  values: number[];
+  hasAmbiguousChineseNumeric: boolean;
+};
+
+function extractTranslationNumbers(text: string): TranslationNumericExtraction {
+  const values: number[] = [];
+  let hasAmbiguousChineseNumeric = AMBIGUOUS_CN_NUMERIC_RE.test(text);
+
+  // 1. Extract Unicode superscript and subscript digit runs as standalone numbers (e.g. x² -> 2, a₁₂ -> 12)
+  let remaining = text
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (run) => {
+      const digits = [...run]
+        .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
+        .join("");
+      const val = Number(digits);
+      if (Number.isFinite(val)) values.push(val);
+      return " ";
+    })
+    .replace(/[₀₁₂₃₄₅₆₇₈₉]+/g, (run) => {
+      const digits = [...run]
+        .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
+        .join("");
+      const val = Number(digits);
+      if (Number.isFinite(val)) values.push(val);
+      return " ";
+    });
+
+  remaining = normalizeFullWidthDigits(remaining);
+
+  // 2. Extract Chinese fraction / percentage expressions (e.g. 百分之零点五 -> 0.5 & 0.005, 四分之一 -> 4, 1, 0.25)
+  remaining = remaining.replace(
+    CN_FRACTION_RE,
+    (_full, denomRaw: string, numerRaw: string) => {
+      const denom = parseArabicOrChineseToken(denomRaw);
+      const numer = parseArabicOrChineseToken(numerRaw);
+      if (denom === null || numer === null || denom === 0) {
+        hasAmbiguousChineseNumeric = true;
+        return " ";
+      }
+      values.push(numer);
+      values.push(numer / denom);
+      // For percentages/per-mille/per-myriad (百分之/千分之/万分之), avoid emitting the denominator itself as a standalone value.
+      const isScalePrefix =
+        denomRaw === "百" ||
+        denomRaw === "一百" ||
+        denomRaw === "千" ||
+        denomRaw === "一千" ||
+        denomRaw === "万" ||
+        denomRaw === "一万";
+      if (!isScalePrefix) {
+        values.push(denom);
+      }
+      return " ";
+    },
+  );
+
+  // 3. Extract mixed Arabic + Chinese scale expressions (e.g. 1.2万 -> 12000, 200万 -> 2000000)
+  remaining = remaining.replace(
+    MIXED_SCALE_RE,
+    (full, scaleUnit: string) => {
+      const numPart = full.slice(0, full.length - scaleUnit.length).trim();
+      const base = Number(numPart.replace(/,/g, ""));
+      const mult = MIXED_CN_SCALES[scaleUnit];
+      if (Number.isFinite(base) && mult) {
+        values.push(base * mult);
+      }
+      return " ";
+    },
+  );
+
+  // 4. Extract complete Arabic numeric values (exact tokens, never substring matches)
+  remaining = remaining.replace(ARABIC_NUMBER_RE, (match) => {
+    const val = Number(match.replace(/,/g, ""));
+    if (Number.isFinite(val)) values.push(val);
+    return " ";
+  });
+
+  // 5. Extract Chinese place-value and decimal numerals (e.g. 两百 -> 200, 一千二百 -> 1200, 零点五 -> 0.5)
+  for (const match of remaining.matchAll(CN_NUMERAL_RE)) {
+    const parsed = parseChineseNumeral(match[0]);
+    if (parsed !== null) {
+      values.push(parsed);
+    } else {
+      hasAmbiguousChineseNumeric = true;
+    }
+  }
+
+  return { values, hasAmbiguousChineseNumeric };
 }
 
 function hasCommonSubstring(a: string, b: string, minLen: number): string | null {
@@ -198,22 +521,23 @@ export function checkTranslationFidelity(
         }
       }
 
-      // 2. Missing numeric / equation tokens check
-      const numericTokens = extractNumericTokens(sourceEnglish);
-      if (numericTokens.length > 0) {
-        const normalizedTrans = normalizeDigitsForFidelity(translation);
-        const transNoCommas = normalizedTrans.replace(/(?<=\d),(?=\d{3})/g, "");
-        const missing = numericTokens.filter(
-          (token) =>
-            !transNoCommas.includes(token) &&
-            !hasChineseNumeral(normalizedTrans, token),
+      // 2. Missing numeric / equation tokens check (exact numeric value comparison)
+      const numericExpectations = extractSourceNumericExpectations(sourceEnglish);
+      if (numericExpectations.length > 0) {
+        const { values: transValues, hasAmbiguousChineseNumeric } =
+          extractTranslationNumbers(translation);
+        const missing = numericExpectations.filter(
+          (expected) =>
+            !expected.acceptedValues.some((target) =>
+              transValues.some((actual) => numbersEqual(actual, target)),
+            ),
         );
-        if (missing.length > 0) {
+        if (missing.length > 0 && !hasAmbiguousChineseNumeric) {
           issues.push({
             code: "missing_numeric_token",
             groupIndex: idx,
             ids: group.ids,
-            detail: `Missing numeric token(s): ${missing.join(", ")}`,
+            detail: `Missing numeric token(s): ${missing.map((m) => m.raw).join(", ")}`,
           });
         }
       }

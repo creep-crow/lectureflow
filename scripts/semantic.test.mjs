@@ -229,3 +229,133 @@ test("Valid bilingual math and CS lectures with formulas, code, and acronyms pas
   );
 });
 
+test("Numeric fidelity accepts Chinese place-value, decimal, percentage, fraction, and mixed-scale translations", () => {
+  const validCases = [
+    {
+      english: "There are 200 students in this class.",
+      chinese: "这门课有两百名学生。",
+    },
+    {
+      english: "We observed 1,200 samples.",
+      chinese: "我们观察了一千二百个样本。",
+    },
+    {
+      english: "The error rate is 0.5 percent.",
+      chinese: "错误率是百分之零点五。",
+    },
+    {
+      english: "We observed 1,200 samples in total.",
+      chinese: "我们总共观察了一千二个样本。",
+    },
+    {
+      english: "There are 1,005 items and 12,345 records.",
+      chinese: "这里有一千零五个条目和一万两千三百四十五条记录。",
+    },
+    {
+      english: "We collected 12,000 samples in 2024.",
+      chinese: "我们在二零二四年收集了1.2万个样本。",
+    },
+    {
+      english: "The dataset has 2 million examples and 250,000,000 tokens.",
+      chinese: "这个数据集有两百万个样本和两亿五千万个词元。",
+    },
+    {
+      english: "Pi is approximately 3.14, and accuracy reached 100 percent.",
+      chinese: "圆周率大约是三点一四，准确率达到了百分之百。",
+    },
+    {
+      english: "The probability is 0.25.",
+      chinese: "概率是四分之一。",
+    },
+    {
+      english: "We need 12,000 points.",
+      chinese: "我们需要一点二万个点。",
+    },
+  ];
+
+  for (let i = 0; i < validCases.length; i++) {
+    const { english, chinese } = validCases[i];
+    const f = [{ id: `v${i}`, text: english }];
+    const g = [{ ids: [`v${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected valid numeric translation to pass: "${english}" -> "${chinese}"`,
+    );
+    assert.doesNotThrow(() => validateTranslationFidelity(f, g));
+  }
+});
+
+test("Numeric fidelity avoids false-positive batch failures on ambiguous idiomatic Chinese numeric phrasings", () => {
+  const idiomaticCases = [
+    {
+      english: "The probability is 0.5.",
+      chinese: "概率是一半。",
+    },
+    {
+      english: "About 30% of respondents agreed.",
+      chinese: "大约三成受访者同意。",
+    },
+    {
+      english: "We need 1.5 hours for this experiment.",
+      chinese: "这个实验需要一个半小时。",
+    },
+    {
+      english: "The market size is 2 trillion.",
+      chinese: "市场规模达到两兆。",
+    },
+  ];
+
+  for (let i = 0; i < idiomaticCases.length; i++) {
+    const { english, chinese } = idiomaticCases[i];
+    const f = [{ id: `a${i}`, text: english }];
+    const g = [{ ids: [`a${i}`], translation: chinese }];
+    assert.deepEqual(
+      checkTranslationFidelity(f, g),
+      [],
+      `expected ambiguous Chinese numeric phrasing not to fail batch: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Numeric fidelity rejects wrong numeric values including substring matches", () => {
+  const wrongCases = [
+    {
+      english: "Take 2 samples.",
+      chinese: "取20个样本。",
+    },
+    {
+      english: "Take 12 samples.",
+      chinese: "取312个样本。",
+    },
+    {
+      english: "There are 200 students in this class.",
+      chinese: "这门课有两千名学生。",
+    },
+    {
+      english: "The error rate is 0.5 percent.",
+      chinese: "错误率是百分之五。",
+    },
+    {
+      english: "The error rate is 100 percent.",
+      chinese: "错误率是百分之零点五。",
+    },
+    {
+      english: "Take 2 samples.",
+      chinese: "取2万个样本。",
+    },
+  ];
+
+  for (let i = 0; i < wrongCases.length; i++) {
+    const { english, chinese } = wrongCases[i];
+    const f = [{ id: `w${i}`, text: english }];
+    const g = [{ ids: [`w${i}`], translation: chinese }];
+    const issues = checkTranslationFidelity(f, g);
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `expected wrong numeric translation to be rejected: "${english}" -> "${chinese}"`,
+    );
+    assert.throws(() => validateTranslationFidelity(f, g));
+  }
+});
+
