@@ -1,28 +1,56 @@
+import { Fragment } from "react";
 import { RefreshCw } from "lucide-react";
 import { formatTime, type Segment } from "@/lib/classroom-types";
+import { splitTextByQuery } from "@/lib/transcript-search";
 
 export type BilingualTranscriptRowProps = {
   segment: Segment;
   showTranslation: boolean;
   variant?: "live" | "archive";
   onRetryTranslation?: (segment: Segment) => void;
+  highlighted?: boolean;
+  searchQuery?: string;
 };
+
+function renderHighlightedText(text: string, query?: string) {
+  const trimmed = query?.trim();
+  if (!trimmed) return text;
+  const parts = splitTextByQuery(text, trimmed);
+  if (parts.length === 1 && !parts[0].match) return text;
+  return parts.map((part, idx) =>
+    part.match ? (
+      <mark key={idx} className="transcript-match">
+        {part.text}
+      </mark>
+    ) : (
+      <Fragment key={idx}>{part.text}</Fragment>
+    ),
+  );
+}
 
 export function BilingualTranscriptRow({
   segment,
   showTranslation,
   variant = "live",
   onRetryTranslation,
+  highlighted = false,
+  searchQuery,
 }: BilingualTranscriptRowProps) {
   if (variant === "archive") {
     return (
-      <article className="record-transcript">
+      <article
+        className={
+          highlighted ? "record-transcript is-highlighted" : "record-transcript"
+        }
+      >
         <span>{formatTime(segment.offset_ms)}</span>
         <div>
-          <p lang="en">{segment.english}</p>
+          <p lang="en">{renderHighlightedText(segment.english, searchQuery)}</p>
           {showTranslation && (
             <p className="record-chinese">
-              {segment.chinese || "这段尚未保存翻译。"}
+              {segment.chinese
+                ? renderHighlightedText(segment.chinese, searchQuery)
+                : "这段尚未保存翻译。"}
             </p>
           )}
         </div>
@@ -31,16 +59,22 @@ export function BilingualTranscriptRow({
   }
 
   return (
-    <article className="transcript-row">
+    <article
+      className={
+        highlighted ? "transcript-row is-highlighted" : "transcript-row"
+      }
+    >
       <span className="timestamp">{formatTime(segment.offset_ms)}</span>
       <div>
         <p className="english" lang="en">
-          {segment.english}
+          {renderHighlightedText(segment.english, searchQuery)}
         </p>
         {showTranslation &&
           (segment.chinese ? (
             <>
-              <p className="chinese">{segment.chinese}</p>
+              <p className="chinese">
+                {renderHighlightedText(segment.chinese, searchQuery)}
+              </p>
               {segment.refinementError && onRetryTranslation && (
                 <button
                   className="translation-retry"

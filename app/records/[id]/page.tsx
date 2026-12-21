@@ -2,12 +2,29 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
-import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
+import {
+  Download,
+  Mic,
+  BookOpen,
+  Sparkles,
+  Search,
+  ChevronUp,
+  ChevronDown,
+  X,
+  Plug,
+  ArrowUpRight,
+} from "lucide-react";
+import { Switch } from "@/components/ui/switch";
+import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { RecordsShell } from "@/components/records-shell";
+import { SummaryMarkdown } from "@/components/summary-markdown";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
-import { TranscriptList } from "@/components/transcript-list";
+import {
+  TranscriptList,
+  type TranscriptScrollTarget,
+} from "@/components/transcript-list";
 import {
   readFullClassroom,
   downloadClassroom,
@@ -18,6 +35,10 @@ import {
 } from "@/lib/classroom-client";
 import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
+import {
+  findMatchingSegmentIndices,
+  findNearestDisplaySegmentByTimestamp,
+} from "@/lib/transcript-search";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
@@ -29,9 +50,21 @@ export default function RecordDetail() {
       useState<RecoveryError | null>(null),
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
-    [translation, setTranslation] = useState(true);
+    [translation, setTranslation] = useState(true),
+    [searchQuery, setSearchQuery] = useState(""),
+    [matchIndex, setMatchIndex] = useState(0),
+    [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(
+      null,
+    ),
+    [activeTimestampMs, setActiveTimestampMs] = useState<number | null>(null),
+    [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
+      null,
+    ),
+    [mcpOpen, setMcpOpen] = useState(false);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
   const notesLoadedIdRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSeqRef = useRef(0);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       setData((prev) =>
@@ -239,6 +272,74 @@ export default function RecordDetail() {
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
   );
+  const trimmedSearch = searchQuery.trim();
+  const matchedIndices = useMemo(
+    () => findMatchingSegmentIndices(visibleSegments, trimmedSearch),
+    [visibleSegments, trimmedSearch],
+  );
+  const clampedMatchIndex = matchedIndices.length
+    ? Math.min(matchIndex, matchedIndices.length - 1)
+    : 0;
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+  function triggerRowHighlight(segmentId: string, timestampMs: number | null) {
+    setActiveTimestampMs(timestampMs);
+    setHighlightedSegmentId(segmentId);
+    scrollSeqRef.current += 1;
+    setScrollTarget({ segmentId, seq: scrollSeqRef.current });
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+      highlightTimerRef.current = null;
+    }, 3500);
+  }
+  function handleTimestampJump(offsetMs: number) {
+    const target = findNearestDisplaySegmentByTimestamp(
+      rawSegments ?? [],
+      visibleSegments,
+      offsetMs,
+    );
+    if (!target) return;
+    triggerRowHighlight(target.id, offsetMs);
+  }
+  function handleSearchChange(nextQuery: string) {
+    setSearchQuery(nextQuery);
+    setMatchIndex(0);
+    const nextTrimmed = nextQuery.trim();
+    if (!nextTrimmed) {
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+      return;
+    }
+    const nextMatches = findMatchingSegmentIndices(
+      visibleSegments,
+      nextTrimmed,
+    );
+    if (nextMatches.length > 0) {
+      const target = visibleSegments[nextMatches[0]];
+      if (target) {
+        triggerRowHighlight(target.id, null);
+      }
+    }
+  }
+  function stepSearchMatch(delta: number) {
+    if (!matchedIndices.length) return;
+    const nextPos =
+      (clampedMatchIndex + delta + matchedIndices.length) %
+      matchedIndices.length;
+    setMatchIndex(nextPos);
+    const target = visibleSegments[matchedIndices[nextPos]];
+    if (target) {
+      triggerRowHighlight(target.id, null);
+    }
+  }
   const isIncomplete = data !== null && data.nextCursor !== null;
   const exportDisabled = loadingMore;
   const notesAuthError =
@@ -330,15 +431,82 @@ export default function RecordDetail() {
                   <BookOpen size={18} aria-hidden="true" />
                   课堂原文
                 </h2>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={translation}
-                    onChange={(e) => setTranslation(e.target.checked)}
-                  />
+                <label className="toggle-label">
                   显示中文
+                  <Switch
+                    checked={translation}
+                    onCheckedChange={setTranslation}
+                  />
                 </label>
               </div>
+              {data.segments.length > 0 && (
+                <div className="record-transcript-search">
+                  <Search
+                    size={16}
+                    aria-hidden="true"
+                    className="record-search-icon"
+                  />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => handleSearchChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        stepSearchMatch(e.shiftKey ? -1 : 1);
+                      } else if (e.key === "Escape" && searchQuery) {
+                        handleSearchChange("");
+                      }
+                    }}
+                    placeholder="搜索原文或译文"
+                    aria-label="搜索课堂原文或译文"
+                  />
+                  {trimmedSearch && (
+                    <>
+                      <span
+                        className="record-search-count"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {matchedIndices.length
+                          ? `${clampedMatchIndex + 1}/${matchedIndices.length}`
+                          : "0/0"}
+                      </span>
+                      <button
+                        type="button"
+                        className="record-search-nav-btn"
+                        aria-label="清除搜索"
+                        title="清除搜索"
+                        onClick={() => handleSearchChange("")}
+                      >
+                        <X size={15} aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                  <div className="record-search-nav">
+                    <button
+                      type="button"
+                      className="record-search-nav-btn"
+                      aria-label="上一个匹配"
+                      title="上一个匹配"
+                      disabled={!matchedIndices.length}
+                      onClick={() => stepSearchMatch(-1)}
+                    >
+                      <ChevronUp size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="record-search-nav-btn"
+                      aria-label="下一个匹配"
+                      title="下一个匹配"
+                      disabled={!matchedIndices.length}
+                      onClick={() => stepSearchMatch(1)}
+                    >
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
               {loadingMore && (
                 <p role="status" className="record-loading-more">
                   正在分页读取完整转写，已加载 {data.segments.length} 段…
@@ -356,6 +524,9 @@ export default function RecordDetail() {
                     showTranslation={translation}
                     variant="archive"
                     scrollContainerRef={archiveScrollRef}
+                    highlightedSegmentId={highlightedSegmentId}
+                    searchQuery={trimmedSearch}
+                    scrollTarget={scrollTarget}
                   />
                 </div>
               ) : (
@@ -363,6 +534,55 @@ export default function RecordDetail() {
               )}
             </section>
             <aside className="record-review">
+              <section className="record-detail-panel">
+                <div className="record-summary-heading">
+                  <h2>
+                    <Sparkles size={18} aria-hidden="true" />
+                    课堂总结
+                  </h2>
+                  {data.analyses.length > 0 && (
+                    <button
+                      type="button"
+                      className="outline-btn record-summary-trigger"
+                      onClick={() => setMcpOpen(true)}
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                      继续深入分析
+                    </button>
+                  )}
+                </div>
+                {data.analyses.length ? (
+                  data.analyses.map((a) => (
+                    <article className="record-analysis" key={a.id}>
+                      <h3>{a.title}</h3>
+                      <p className="record-meta">
+                        AI 助手 ·{" "}
+                        {new Date(a.created_at).toLocaleString("zh-CN")}
+                      </p>
+                      <SummaryMarkdown
+                        content={a.content}
+                        onTimestampClick={handleTimestampJump}
+                        activeTimestampMs={activeTimestampMs}
+                      />
+                    </article>
+                  ))
+                ) : (
+                  <div className="record-summary-empty">
+                    <p className="record-placeholder">
+                      还没有保存的课堂总结。可通过支持本地 MCP 的 AI 助手读取本堂课转写与笔记并生成总结。
+                    </p>
+                    <button
+                      type="button"
+                      className="dark-btn record-summary-cta"
+                      onClick={() => setMcpOpen(true)}
+                    >
+                      <Plug size={15} aria-hidden="true" />
+                      通过 Agent 总结
+                      <ArrowUpRight size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </section>
               <section className="record-detail-panel">
                 <h2>
                   <BookOpen size={18} aria-hidden="true" />
@@ -382,30 +602,14 @@ export default function RecordDetail() {
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>
-              <section className="record-detail-panel">
-                <h2>
-                  <Sparkles size={18} aria-hidden="true" />
-                  课堂总结
-                </h2>
-                {data.analyses.length ? (
-                  data.analyses.map((a) => (
-                    <article className="record-analysis" key={a.id}>
-                      <h3>{a.title}</h3>
-                      <p className="record-meta">
-                        AI 助手 ·{" "}
-                        {new Date(a.created_at).toLocaleString("zh-CN")}
-                      </p>
-                      <div>{a.content}</div>
-                    </article>
-                  ))
-                ) : (
-                  <p className="record-placeholder">
-                    打开课堂后，可以通过支持 MCP 的 AI 助手生成总结。
-                  </p>
-                )}
-              </section>
             </aside>
           </div>
+          <McpSummaryDialog
+            open={mcpOpen}
+            onOpenChange={setMcpOpen}
+            classroom={data.classroom}
+            onError={(message) => setError({ message })}
+          />
         </>
       ) : null}
     </RecordsShell>

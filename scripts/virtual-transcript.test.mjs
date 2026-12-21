@@ -205,9 +205,15 @@ async function compileToDataUrl(relativePath, replacements = [], isTsx = false) 
 
 const typesDataUrl = await compileToDataUrl("../lib/classroom-types.ts");
 const virtualListDataUrl = await compileToDataUrl("../lib/virtual-list.ts");
+const transcriptSearchDataUrl = await compileToDataUrl(
+  "../lib/transcript-search.ts",
+);
 const bilingualRowDataUrl = await compileToDataUrl(
   "../components/bilingual-transcript-row.tsx",
-  [["@/lib/classroom-types", typesDataUrl]],
+  [
+    ["@/lib/classroom-types", typesDataUrl],
+    ["@/lib/transcript-search", transcriptSearchDataUrl],
+  ],
   true,
 );
 const transcriptListDataUrl = await compileToDataUrl(
@@ -411,6 +417,186 @@ test("TranscriptList mounts only visible rows plus overscan for 3,000 segments i
       0,
       "toggling showTranslation=false should hide archive Chinese paragraphs",
     );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});
+
+test("TranscriptList consumes scrollTarget once per seq without pulling back on segment updates, and re-scrolls on a new seq", async () => {
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  const pendingFrames = new Map();
+  let nextFrame = 1;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrame++;
+    pendingFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    pendingFrames.delete(id);
+  };
+  const flushFrames = async () => {
+    const cbs = [...pendingFrames.values()];
+    pendingFrames.clear();
+    await act(async () => {
+      for (const cb of cbs) cb(performance.now());
+    });
+  };
+
+  const segments = makeSegments(3000);
+  const scrollEl = doc.createElement("div");
+  scrollEl.clientHeight = 600;
+  scrollEl.clientWidth = 720;
+  scrollEl.scrollTop = 0;
+  const scrollRef = { current: scrollEl };
+
+  const container = doc.createElement("div");
+  const root = createRoot(container);
+
+  try {
+    // Initial jump to seg-20 (seq: 1)
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-20", seq: 1 },
+        }),
+      );
+    });
+    await flushFrames();
+
+    const jumpedTop = scrollEl.scrollTop;
+    assert.ok(
+      jumpedTop > 0,
+      `expected scrollTop to jump to seg-20, got ${jumpedTop}`,
+    );
+
+    // User scrolls elsewhere while parent still holds the same scrollTarget seq
+    scrollEl.scrollTop = 120_000;
+    await act(async () => {
+      scrollEl.dispatchEvent({ type: "scroll" });
+    });
+    await flushFrames();
+
+    // New transcript segment arrives & an existing translation updates
+    const updatedSegments = [
+      ...segments.map((seg, idx) =>
+        idx === 1 ? { ...seg, chinese: "重试后的中文译文。", translationError: false } : seg,
+      ),
+      {
+        id: "seg-3000",
+        offset_ms: 3000 * 2000,
+        english: "New live utterance appended after user scrolled away.",
+        chinese: "用户滚动后新增的实时转写。",
+      },
+    ];
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: updatedSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-20", seq: 1 },
+        }),
+      );
+    });
+    await flushFrames();
+
+    assert.equal(
+      scrollEl.scrollTop,
+      120_000,
+      "same scrollTarget seq must not pull scrollTop back when segments update",
+    );
+
+    // Clicking the same row again increments seq and should re-scroll to seg-20
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: updatedSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-20", seq: 2 },
+        }),
+      );
+    });
+    await flushFrames();
+
+    assert.equal(
+      scrollEl.scrollTop,
+      jumpedTop,
+      "clicking the same row with a new seq should scroll back to seg-20",
+    );
+
+    // Deferred scrollTarget (target not yet present) waits until segment arrives, then consumes once
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: updatedSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-3001", seq: 3 },
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(scrollEl.scrollTop, jumpedTop);
+
+    const paginatedSegments = [
+      ...updatedSegments,
+      {
+        id: "seg-3001",
+        offset_ms: 3001 * 2000,
+        english: "Deferred paginated segment.",
+        chinese: "后续分页加载的转写。",
+      },
+    ];
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: paginatedSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-3001", seq: 3 },
+        }),
+      );
+    });
+    await flushFrames();
+    const seg3001Top = scrollEl.scrollTop;
+    assert.ok(
+      seg3001Top > 200_000,
+      `expected scrollTop to jump to newly arrived seg-3001, got ${seg3001Top}`,
+    );
+
+    // After deferred target is consumed, user scrolling away is preserved on further updates
+    scrollEl.scrollTop = 50_000;
+    await act(async () => {
+      scrollEl.dispatchEvent({ type: "scroll" });
+    });
+    await flushFrames();
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: [...paginatedSegments],
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-3001", seq: 3 },
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(scrollEl.scrollTop, 50_000);
   } finally {
     await act(async () => {
       root.unmount();

@@ -48,12 +48,29 @@ const classroomTypesDataUrl =
   "data:text/javascript;base64," +
   Buffer.from(classroomTypesCompiled).toString("base64");
 
+const transcriptSearchSource = await readFile(
+  new URL("../lib/transcript-search.ts", import.meta.url),
+  "utf8",
+);
+const transcriptSearchCompiled = ts.transpileModule(transcriptSearchSource, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+  },
+}).outputText;
+const transcriptSearchDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(transcriptSearchCompiled).toString("base64");
+
 const micLevelMeterDataUrl = await compileTsxToDataUrl(
   "../components/mic-level-meter.tsx",
 );
 const bilingualRowDataUrl = await compileTsxToDataUrl(
   "../components/bilingual-transcript-row.tsx",
-  [["@/lib/classroom-types", classroomTypesDataUrl]],
+  [
+    ["@/lib/classroom-types", classroomTypesDataUrl],
+    ["@/lib/transcript-search", transcriptSearchDataUrl],
+  ],
 );
 
 const { LiveStatusRegion } = await loadTsxModule(

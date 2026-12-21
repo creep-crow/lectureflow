@@ -23,11 +23,15 @@ export const TranscriptRow = memo(function TranscriptRow({
   showTranslation,
   variant = "live",
   onRetryTranslation,
+  highlighted = false,
+  searchQuery,
 }: {
   segment: Segment;
   showTranslation: boolean;
   variant?: "live" | "archive";
   onRetryTranslation?: (segment: Segment) => void;
+  highlighted?: boolean;
+  searchQuery?: string;
 }) {
   return (
     <BilingualTranscriptRow
@@ -35,6 +39,8 @@ export const TranscriptRow = memo(function TranscriptRow({
       showTranslation={showTranslation}
       variant={variant}
       onRetryTranslation={onRetryTranslation}
+      highlighted={highlighted}
+      searchQuery={searchQuery}
     />
   );
 });
@@ -45,6 +51,8 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   showTranslation,
   variant,
   onRetryTranslation,
+  highlighted,
+  searchQuery,
   registerNode,
 }: {
   segment: Segment;
@@ -52,6 +60,8 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   showTranslation: boolean;
   variant: "live" | "archive";
   onRetryTranslation?: (segment: Segment) => void;
+  highlighted?: boolean;
+  searchQuery?: string;
   registerNode: (node: HTMLDivElement | null, key: string) => void;
 }) {
   const refCallback = useCallback(
@@ -67,10 +77,17 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         showTranslation={showTranslation}
         variant={variant}
         onRetryTranslation={onRetryTranslation}
+        highlighted={highlighted}
+        searchQuery={searchQuery}
       />
     </div>
   );
 });
+
+export type TranscriptScrollTarget = {
+  segmentId: string;
+  seq: number;
+};
 
 export const TranscriptList = memo(function TranscriptList({
   segments,
@@ -81,6 +98,9 @@ export const TranscriptList = memo(function TranscriptList({
   onContentResize,
   overscan = DEFAULT_OVERSCAN,
   fallbackCount = DEFAULT_FALLBACK_COUNT,
+  highlightedSegmentId = null,
+  searchQuery,
+  scrollTarget = null,
 }: {
   segments: Segment[];
   showTranslation: boolean;
@@ -90,6 +110,9 @@ export const TranscriptList = memo(function TranscriptList({
   onContentResize?: () => void;
   overscan?: number;
   fallbackCount?: number;
+  highlightedSegmentId?: string | null;
+  searchQuery?: string;
+  scrollTarget?: TranscriptScrollTarget | null;
 }) {
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   const [measuredHeights, setMeasuredHeights] = useState<
@@ -226,6 +249,64 @@ export const TranscriptList = memo(function TranscriptList({
       }),
     [segments, measuredHeights, modePrefix, showTranslation, variant],
   );
+  const offsetsRef = useRef(offsets);
+  useEffect(() => {
+    offsetsRef.current = offsets;
+  }, [offsets]);
+  const consumedScrollSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!scrollTarget) {
+      consumedScrollSeqRef.current = null;
+      return;
+    }
+    if (consumedScrollSeqRef.current === scrollTarget.seq) return;
+    const el = scrollContainerRef?.current;
+    if (!el) return;
+    const targetIndex = segments.findIndex(
+      (seg) => seg.id === scrollTarget.segmentId,
+    );
+    if (targetIndex < 0) return;
+
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior: ScrollBehavior = prefersReducedMotion ? "auto" : "smooth";
+
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(scrollTarget.segmentId)
+        : scrollTarget.segmentId.replace(/["\\]/g, "\\$&");
+    const existingNode =
+      typeof el.querySelector === "function"
+        ? el.querySelector<HTMLElement>(`[data-segment-id="${escapedId}"]`)
+        : null;
+    let desiredTop: number;
+    if (existingNode) {
+      const containerRect = el.getBoundingClientRect();
+      const rowRect = existingNode.getBoundingClientRect();
+      const relativeTop = rowRect.top - containerRect.top + el.scrollTop;
+      desiredTop = Math.max(
+        0,
+        relativeTop - Math.max(0, (el.clientHeight - rowRect.height) / 2),
+      );
+    } else {
+      const currentOffsets = offsetsRef.current;
+      const top = currentOffsets[targetIndex] ?? 0;
+      const rowHeight = (currentOffsets[targetIndex + 1] ?? top + 80) - top;
+      desiredTop = Math.max(
+        0,
+        top - Math.max(0, (el.clientHeight - rowHeight) / 2),
+      );
+    }
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: desiredTop, behavior });
+    } else {
+      el.scrollTop = desiredTop;
+    }
+    consumedScrollSeqRef.current = scrollTarget.seq;
+  }, [scrollTarget, segments, scrollContainerRef]);
 
   const range = useMemo(
     () =>
@@ -258,6 +339,8 @@ export const TranscriptList = memo(function TranscriptList({
         showTranslation={showTranslation}
         variant={variant}
         onRetryTranslation={onRetryTranslation}
+        highlighted={highlightedSegmentId === segment.id}
+        searchQuery={searchQuery}
         registerNode={registerNode}
       />,
     );
