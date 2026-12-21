@@ -1,6 +1,5 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
-import Link from "@/components/classroom-link";
 import { useRouter } from "next/navigation";
 import {
   AudioLines,
@@ -37,7 +36,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { AppShell } from "@/components/app-shell";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
@@ -63,7 +64,8 @@ export default function Home() {
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
     [title, setTitle] = useState(""),
-    [copied, setCopied] = useState(false),
+    [copiedTarget, setCopiedTarget] = useState<"config" | "prompt" | null>(null),
+    [copyAnnouncement, setCopyAnnouncement] = useState(""),
     [endpoint, setEndpoint] = useState(""),
     [mcpConfig, setMcpConfig] = useState(""),
     [mcpClient, setMcpClient] = useState("generic"),
@@ -72,6 +74,12 @@ export default function Home() {
     [mcpLoading, setMcpLoading] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   const scroll = useRef<HTMLDivElement>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+    };
+  }, []);
   useEffect(() => {
     if (!mcpOpen) return;
     const controller = new AbortController();
@@ -109,11 +117,19 @@ export default function Home() {
       "）的完整转写和已有笔记，按 nextCursor 读取所有分页。请用中文梳理核心概念、论证脉络、难点与复习问题，引用转写时间戳，区分课堂原文与补充解释，并调用 save_classroom_analysis 将总结保存到这堂课。不要修改转写或翻译。"
     : "请使用 LectureFlow 的 list_classrooms 找到最近一堂课，完整读取其转写与笔记，分析核心概念和难点，并调用 save_classroom_analysis 保存总结。";
   const displayedPrompt = mcpReadOnly ? prompt.replace(/并调用 save_classroom_analysis[^。]*。/g, "只在聊天中展示总结，不要保存分析。") : prompt;
-  async function copy(text: string) {
+  async function copy(text: string, target: "config" | "prompt") {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      setCopiedTarget(target);
+      setCopyAnnouncement(
+        target === "config" ? "已复制 MCP 配置" : "已复制总结请求",
+      );
+      copyTimer.current = setTimeout(() => {
+        setCopiedTarget(null);
+        setCopyAnnouncement("");
+        copyTimer.current = null;
+      }, 2000);
     } catch {
       c.setError("复制未成功，请手动选择并复制文字。");
     }
@@ -128,9 +144,16 @@ export default function Home() {
     }
   }
   function openMcp(value: boolean) {
-    if (value) resetMcpConfig();
     if (value) {
+      resetMcpConfig();
       setEndpoint(location.origin + "/mcp");
+    } else {
+      if (copyTimer.current) {
+        clearTimeout(copyTimer.current);
+        copyTimer.current = null;
+      }
+      setCopiedTarget(null);
+      setCopyAnnouncement("");
     }
     setMcpOpen(value);
   }
@@ -157,60 +180,74 @@ export default function Home() {
     void c.start();
   }
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <Link className="brand" href="/">
-          <span className="brand-mark">
-            <AudioLines size={23} />
-          </span>
-          Lecture<span className="brand-light">Flow</span>
-        </Link>
-        <span className="header-caption">全英课堂 · 听懂每一个知识点</span>
-        <div className="top-actions">
-          <button
-            className="outline-btn records-nav"
-            disabled={locked}
-            onClick={() => router.push("/records")}
-          >
-            <History size={16} />
-            课堂记录
-          </button>
-          <span className="private-label">
-            <span />
-            本地课堂空间
-          </span>
-          <button
-            className="icon-btn"
-            aria-label="连接设置"
-            onClick={() => {
-              setSettingsOpen(true);
-              void c.refreshDevices();
-            }}
-          >
-            <Settings2 size={19} />
-          </button>
-          <a
-            className="avatar"
-            title="打开本地课堂"
-            href="/signin-with-chatgpt?return_to=/"
-          >
-            L
-          </a>
-        </div>
-      </header>
-      <main className="workspace">
+    <>
+      <AppShell
+        mainClassName="workspace"
+        headerContent={
+          <>
+            <span className="header-caption">全英课堂 · 听懂每一个知识点</span>
+            <div className="top-actions">
+              <button
+                className="outline-btn records-nav"
+                disabled={locked}
+                onClick={() => router.push("/records")}
+              >
+                <History size={16} aria-hidden="true" />
+                课堂记录
+              </button>
+              <span className="private-label">
+                <span aria-hidden="true" />
+                本地课堂空间
+              </span>
+              <button
+                className="icon-btn"
+                aria-label="连接设置"
+                onClick={() => {
+                  setSettingsOpen(true);
+                  void c.refreshDevices();
+                }}
+              >
+                <Settings2 size={19} aria-hidden="true" />
+              </button>
+              <a
+                className="avatar"
+                title="打开本地课堂"
+                aria-label="打开本地课堂"
+                href="/signin-with-chatgpt?return_to=/"
+              >
+                L
+              </a>
+            </div>
+          </>
+        }
+        footer={
+          <footer className="page-footer">
+            <span>
+              <span className="status-dot active" aria-hidden="true" />
+              {c.demo
+                ? "当前显示预置示例"
+                : c.unsaved
+                  ? "课堂内容等待同步"
+                  : "课堂文本与笔记保存在私密空间"}
+            </span>
+            <span lang="en">Listen. Understand. Connect.</span>
+          </footer>
+        }
+      >
         <section className="page-heading">
           <div>
-            <div className="eyebrow">YOUR LEARNING SPACE</div>
+            <div className="eyebrow" lang="en">
+              YOUR LEARNING SPACE
+            </div>
             <h1>
               专注听讲，理解更多<span>。</span>
             </h1>
             <p>让语言不再成为课堂的边界。</p>
           </div>
           <button className="outline-btn" onClick={() => openMcp(true)}>
-            <Plug size={16} />
+            <Plug size={16} aria-hidden="true" />
             连接总结助手
-            <ArrowUpRight size={15} />
+            <ArrowUpRight size={15} aria-hidden="true" />
           </button>
         </section>
         {c.error && (
@@ -231,13 +268,13 @@ export default function Home() {
               aria-label="关闭提示"
               onClick={() => c.setError("")}
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         )}
         <section className="session-bar">
           <div className="session-icon">
-            <BookOpen size={21} />
+            <BookOpen size={21} aria-hidden="true" />
           </div>
           <div className="session-name">
             {c.classrooms.length > 0 ? (
@@ -246,7 +283,10 @@ export default function Home() {
                 onValueChange={(id) => void c.loadClassroom(id)}
                 disabled={locked}
               >
-                <SelectTrigger className="classroom-select">
+                <SelectTrigger
+                  className="classroom-select"
+                  aria-label="选择课堂"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -284,7 +324,7 @@ export default function Home() {
           <div className="session-badges">
             <span>EN → 中文</span>
             <span>
-              <Radio size={13} />{" "}
+              <Radio size={13} aria-hidden="true" />{" "}
               {c.settings.mode === "live" ? "Gemini Live" : "Gemini 分段"}
             </span>
           </div>
@@ -295,7 +335,7 @@ export default function Home() {
             disabled={locked}
             onClick={() => setNewOpen(true)}
           >
-            <Plus size={18} />
+            <Plus size={18} aria-hidden="true" />
           </button>
           <button
             className="icon-btn"
@@ -304,14 +344,14 @@ export default function Home() {
             disabled={!c.segments.length && !c.notes}
             onClick={c.exportClassroom}
           >
-            <Download size={18} />
+            <Download size={18} aria-hidden="true" />
           </button>
         </section>
         <div className="work-grid">
           <section className="transcript-panel">
             <div className="panel-heading">
               <h2>
-                <AudioLines size={18} />
+                <AudioLines size={18} aria-hidden="true" />
                 实时课堂
               </h2>
               <label className="toggle-label">
@@ -323,8 +363,9 @@ export default function Home() {
               </label>
             </div>
             <div className="transcript-toolbar">
-              <span>
+              <LiveStatusRegion as="span">
                 <span
+                  aria-hidden="true"
                   className={
                     recording || c.demo ? "status-dot active" : "status-dot"
                   }
@@ -338,7 +379,7 @@ export default function Home() {
                       reconnecting: "正在重连 · 暂存音频",
                       stopping: "正在收尾…",
                     }[c.status]}
-              </span>
+              </LiveStatusRegion>
               <button
                 className="follow-btn"
                 aria-pressed={follow}
@@ -350,52 +391,65 @@ export default function Home() {
             <div
               className="transcript-scroll"
               ref={scroll}
-              role="log"
+              tabIndex={0}
               aria-label="课堂转写"
             >
-              {c.segments.length ? (
-                <TranscriptList
-                  segments={c.segments}
-                  showTranslation={translation}
-                  onRetryTranslation={c.retryTranslation}
-                />
-              ) : (
-                <div className="empty-class">
-                  <div className="empty-wave">
-                    <AudioLines size={44} />
+              <div
+                role="log"
+                aria-label="课堂转写"
+                aria-live="polite"
+                aria-relevant="additions"
+              >
+                {c.segments.length ? (
+                  <TranscriptList
+                    segments={c.segments}
+                    showTranslation={translation}
+                    onRetryTranslation={c.retryTranslation}
+                  />
+                ) : (
+                  <div className="empty-class">
+                    <div className="empty-wave">
+                      <AudioLines size={44} aria-hidden="true" />
+                    </div>
+                    <h3>准备好，开始听讲</h3>
+                    <p>
+                      连接 Gemini 与翻译接口，开启麦克风。
+                      <br />
+                      英文原文与中文翻译将在这里同步呈现。
+                    </p>
+                    <button
+                      className="text-btn"
+                      disabled={locked}
+                      onClick={c.showDemo}
+                    >
+                      <Play size={14} aria-hidden="true" />
+                      先体验示例课堂
+                    </button>
+                    <div className="empty-steps">
+                      <span>
+                        <b>01</b> 连接模型
+                      </span>
+                      <span>
+                        <b>02</b> 开启麦克风
+                      </span>
+                      <span>
+                        <b>03</b> 专注课堂
+                      </span>
+                    </div>
                   </div>
-                  <h3>准备好，开始听讲</h3>
-                  <p>
-                    连接 Gemini 与翻译接口，开启麦克风。
-                    <br />
-                    英文原文与中文翻译将在这里同步呈现。
-                  </p>
-                  <button
-                    className="text-btn"
-                    disabled={locked}
-                    onClick={c.showDemo}
-                  >
-                    <Play size={14} />
-                    先体验示例课堂
-                  </button>
-                  <div className="empty-steps">
-                    <span>
-                      <b>01</b> 连接模型
-                    </span>
-                    <span>
-                      <b>02</b> 开启麦克风
-                    </span>
-                    <span>
-                      <b>03</b> 专注课堂
-                    </span>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
               {c.interim && (
-                <article className="transcript-row">
-                  <span className="timestamp">LIVE</span>
-                  <p className="english pending">{c.interim}</p>
-                </article>
+                <div aria-live="off">
+                  <article className="transcript-row">
+                    <span className="timestamp" lang="en">
+                      LIVE
+                    </span>
+                    <p className="english pending" lang="en">
+                      {c.interim}
+                    </p>
+                  </article>
+                </div>
               )}
             </div>
             {(c.unsaved > 0 || c.translationPending > 0) && (
@@ -423,7 +477,7 @@ export default function Home() {
             <footer className={"record-bar " + (recording ? "recording" : "")}>
               <div className="record-state">
                 <span className="mic-bubble">
-                  <Mic size={17} />
+                  <Mic size={17} aria-hidden="true" />
                 </span>
                 <div>
                   <strong>{recording ? "正在使用麦克风" : "系统麦克风"}</strong>
@@ -451,7 +505,7 @@ export default function Home() {
                     }
                     onClick={() => void c.stop()}
                   >
-                    <Square size={14} />
+                    <Square size={14} aria-hidden="true" />
                     停止听讲
                   </button>
                 ) : (
@@ -460,7 +514,7 @@ export default function Home() {
                     disabled={c.busy || c.translationPending > 0}
                     onClick={begin}
                   >
-                    <Mic size={16} />
+                    <Mic size={16} aria-hidden="true" />
                     {c.segments.length && !c.demo ? "继续听讲" : "开始听讲"}
                   </button>
                 )}
@@ -470,7 +524,7 @@ export default function Home() {
           <aside className="assistant-panel">
             <div className="panel-heading">
               <h2>
-                <Sparkles size={18} />
+                <Sparkles size={18} aria-hidden="true" />
                 学习助手
               </h2>
               <span className="ai-label">Agent + MCP</span>
@@ -484,11 +538,16 @@ export default function Home() {
               </TabsList>
               <TabsContent value="summary">
                 {c.analyses.length ? (
-                  <div className="analysis-list">
+                  <div
+                    className="analysis-list"
+                    role="region"
+                    aria-label="课堂总结列表"
+                    tabIndex={0}
+                  >
                     {c.analyses.map((a) => (
                       <article className="analysis-card" key={a.id}>
                         <div className="analysis-meta">
-                          <Sparkles size={13} />
+                          <Sparkles size={13} aria-hidden="true" />
                           AI 助手 ·{" "}
                           {new Date(a.created_at).toLocaleDateString("zh-CN")}
                         </div>
@@ -501,13 +560,13 @@ export default function Home() {
                       onClick={() => openMcp(true)}
                     >
                       继续深入分析
-                      <ArrowUpRight size={14} />
+                      <ArrowUpRight size={14} aria-hidden="true" />
                     </button>
                   </div>
                 ) : (
                   <div className="summary-content">
                     <div className="summary-icon">
-                      <Sparkles size={26} />
+                      <Sparkles size={26} aria-hidden="true" />
                     </div>
                     <h3>从听懂，到掌握</h3>
                     <p>
@@ -521,7 +580,7 @@ export default function Home() {
                       ["形成复习笔记", "分析结果直接回到课堂空间"],
                     ].map(([a, b]) => (
                       <div className="capability" key={a}>
-                        <Check size={16} />
+                        <Check size={16} aria-hidden="true" />
                         <div>
                           <strong>{a}</strong>
                           <span>{b}</span>
@@ -529,9 +588,9 @@ export default function Home() {
                       </div>
                     ))}
                     <button className="dark-btn" onClick={() => openMcp(true)}>
-                      <Plug size={16} />
+                      <Plug size={16} aria-hidden="true" />
                       通过 Agent 总结
-                      <ArrowUpRight size={15} />
+                      <ArrowUpRight size={15} aria-hidden="true" />
                     </button>
                     <small>Gemini 转写 · 所选模型翻译 · Agent 总结</small>
                   </div>
@@ -549,15 +608,15 @@ export default function Home() {
                       disabled={c.busy}
                     />
                     <div className="notes-actions">
-                      <span className="saved-label">
+                      <LiveStatusRegion as="span" className="saved-label">
                         {c.dirty ? "有未保存的更改" : "已与课堂同步"}
-                      </span>
+                      </LiveStatusRegion>
                       <button
                         className="outline-btn"
                         disabled={!c.dirty || c.busy}
                         onClick={() => void c.saveNotes()}
                       >
-                        <Save size={14} />
+                        <Save size={14} aria-hidden="true" />
                         保存笔记
                       </button>
                     </div>
@@ -567,7 +626,7 @@ export default function Home() {
                   </>
                 ) : (
                   <div className="notes-placeholder">
-                    <BookOpen size={30} />
+                    <BookOpen size={30} aria-hidden="true" />
                     <h3>留住重要的想法</h3>
                     <p>
                       新建或选择课堂后，即可记录笔记。示例课堂不会保存数据。
@@ -577,14 +636,14 @@ export default function Home() {
                       onClick={() => setNewOpen(true)}
                     >
                       新建课堂
-                      <Plus size={13} />
+                      <Plus size={13} aria-hidden="true" />
                     </button>
                   </div>
                 )}
               </TabsContent>
             </Tabs>
             <div className="tip-card">
-              <Languages size={19} />
+              <Languages size={19} aria-hidden="true" />
               <div>
                 <strong>跟上课堂的节奏</strong>
                 <p>
@@ -595,18 +654,7 @@ export default function Home() {
             </div>
           </aside>
         </div>
-        <footer className="page-footer">
-          <span>
-            <span className="status-dot active" />
-            {c.demo
-              ? "当前显示预置示例"
-              : c.unsaved
-                ? "课堂内容等待同步"
-                : "课堂文本与笔记保存在私密空间"}
-          </span>
-          <span>Listen. Understand. Connect.</span>
-        </footer>
-      </main>
+      </AppShell>
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <DialogContent className="settings-dialog">
           {settingsOpen && (
@@ -660,8 +708,12 @@ export default function Home() {
             <details open>
               <summary>查看本地 MCP 配置</summary>
               <pre className="mcp-code">{mcpConfig}</pre>
-              <button className="outline-btn" onClick={() => void copy(mcpConfig)}>
-                <Copy size={14} />复制 MCP 配置
+              <button
+                className="outline-btn"
+                onClick={() => void copy(mcpConfig, "config")}
+              >
+                <Copy size={14} aria-hidden="true" />
+                {copiedTarget === "config" ? "已复制 MCP 配置" : "复制 MCP 配置"}
               </button>
             </details>
           ) : (
@@ -671,11 +723,14 @@ export default function Home() {
           <button
             className="dark-btn"
             disabled={!!c.unsaved || c.demo}
-            onClick={() => void copy(displayedPrompt)}
+            onClick={() => void copy(displayedPrompt, "prompt")}
           >
-            <Copy size={14} />
-            {copied ? "已复制" : "复制总结请求"}
+            <Copy size={14} aria-hidden="true" />
+            {copiedTarget === "prompt" ? "已复制总结请求" : "复制总结请求"}
           </button>
+          <LiveStatusRegion as="div" className="sr-only">
+            {copyAnnouncement}
+          </LiveStatusRegion>
           {c.demo && (
             <p className="settings-help">
               示例未保存，无法由 MCP 读取。请先创建真实课堂。
@@ -722,12 +777,12 @@ export default function Home() {
               disabled={!title.trim() || locked}
               type="submit"
             >
-              <Plus size={15} />
+              <Plus size={15} aria-hidden="true" />
               创建课堂
             </button>
           </form>
         </DialogContent>
       </Dialog>
-    </div>
+    </>
   );
 }
