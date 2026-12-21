@@ -1,4 +1,4 @@
-import { ApiError, api } from "./classroom-client";
+import { ApiError, api, type UpstreamErrorCategory } from "./classroom-client";
 import {
   readEventStream,
   type TranslationProgress,
@@ -11,6 +11,25 @@ function isLocalStreamReauthTarget(path: string): boolean {
     location.protocol === "http:" &&
     (location.hostname === "127.0.0.1" || location.hostname === "localhost")
   );
+}
+
+function parseUpstreamCategory(
+  value: unknown,
+): UpstreamErrorCategory | undefined {
+  return value === "permanent" ||
+    value === "rate_limit" ||
+    value === "transient"
+    ? value
+    : undefined;
+}
+
+function parseUpstreamStatus(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+    ? value
+    : undefined;
 }
 
 export async function translationApi<T>(
@@ -42,20 +61,26 @@ export async function translationApi<T>(
       cache: "no-store",
       signal: AbortSignal.timeout(15000),
     }).catch(() => null);
-    if (authRes && (authRes.ok || (authRes.status >= 300 && authRes.status < 400))) {
+    if (
+      authRes &&
+      (authRes.ok || (authRes.status >= 300 && authRes.status < 400))
+    ) {
       response = await performFetch();
     }
   }
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
+    const record =
+      body && typeof body === "object"
+        ? (body as Record<string, unknown>)
+        : undefined;
     const message =
-      body &&
-      typeof body === "object" &&
-      "error" in body &&
-      typeof body.error === "string"
-        ? body.error
-        : "流式翻译请求失败。";
-    throw new ApiError(response.status, message);
+      typeof record?.error === "string" ? record.error : "流式翻译请求失败。";
+    throw new ApiError(response.status, message, {
+      retryAfter: response.headers.get("retry-after") || undefined,
+      upstreamCategory: parseUpstreamCategory(record?.upstreamCategory),
+      upstreamStatus: parseUpstreamStatus(record?.upstreamStatus),
+    });
   }
   if (!response.headers.get("content-type")?.includes("text/event-stream"))
     throw new ApiError(502, "接口未返回流式内容，请关闭流式开关后重试。");
@@ -64,10 +89,12 @@ export async function translationApi<T>(
     await readEventStream(response, (raw) => {
       const event = JSON.parse(raw);
       if (event.type === "error")
-        throw new ApiError(
-          event.status || 502,
-          event.error || "流式翻译失败。",
-        );
+        throw new ApiError(event.status || 502, event.error || "流式翻译失败。", {
+          retryAfter:
+            typeof event.retryAfter === "string" ? event.retryAfter : undefined,
+          upstreamCategory: parseUpstreamCategory(event.upstreamCategory),
+          upstreamStatus: parseUpstreamStatus(event.upstreamStatus),
+        });
       if (event.type === "result") result = event.data;
       if (
         event.type === "progress" &&

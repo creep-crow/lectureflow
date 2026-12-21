@@ -37,9 +37,19 @@ async function freePort() {
   return port;
 }
 
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const error = new Error('本地课堂启动已取消。');
+  error.name = 'AbortError';
+  return error;
+}
+
 export async function startLocalServer(port, {
   configPath,
-  spawnWorker = (workerPort) => startNode([path.join(root, 'scripts/local-worker.mjs'), configPath, String(workerPort)]),
+  workerScript = path.join(root, 'scripts/local-worker.mjs'),
+  spawnWorker = (workerPort) => startNode([workerScript, configPath, String(workerPort)]),
+  signal,
+  onCreated,
   baseBackoffMs = 500,
   maxBackoffMs = 15000,
   maxRestarts = 10,
@@ -47,8 +57,10 @@ export async function startLocalServer(port, {
   healthPollMs = 500,
   healthAttempts = 120,
 } = {}) {
+  if (signal?.aborted) throw createAbortError(signal);
   const secret = randomBytes(32).toString('hex');
   let backendPort = await freePort();
+  if (signal?.aborted) throw createAbortError(signal);
   let backendOrigin = `http://127.0.0.1:${backendPort}`;
   let ready = false;
   let closing = false;
@@ -111,42 +123,84 @@ export async function startLocalServer(port, {
     response.on('close', () => { if (!response.writableEnded) upstream.destroy(); });
     request.pipe(upstream);
   });
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
+  const closeAbort = new AbortController();
+  let closePromise;
+  const close = () => {
+    closePromise ??= (async () => {
+      closing = true;
+      ready = false;
+      closeAbort.abort();
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      server.closeAllConnections();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      else {
+        try { server.close(); } catch {}
+      }
+      await stopChild(backend);
+    })();
+    return closePromise;
+  };
 
-  const launchWorker = async (workerPort) => {
+  const handle = {
+    close,
+    get backend() { return backend; },
+    server,
+  };
+
+  const launchWorker = async (workerPort, { abortSignal, onSpawn } = {}) => {
+    if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+    if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
     backendPort = workerPort;
     backendOrigin = `http://127.0.0.1:${workerPort}`;
     const child = spawnWorker(workerPort);
     backend = child;
+    onSpawn?.();
     child.stdout?.pipe(process.stderr, { end: false });
     child.stderr?.pipe(process.stderr, { end: false });
     let childError;
     child.once('error', error => { childError = error; });
+    const combinedSignal = abortSignal
+      ? AbortSignal.any([abortSignal, closeAbort.signal])
+      : closeAbort.signal;
     for (let i = 0; i < healthAttempts; i++) {
+      if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
       if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
       if (childError) return { ok: false, error: childError };
-      if (child.exitCode !== null) return { ok: false, error: new Error('本地后台启动失败，请查看上方日志。') };
+      if (child.exitCode !== null || child.signalCode !== null) return { ok: false, error: new Error('本地后台启动失败，请查看上方日志。') };
       try {
-        const result = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) });
+        const fetchSignal = AbortSignal.any([AbortSignal.timeout(1000), combinedSignal]);
+        const result = await fetch(backendOrigin + '/api/health', { signal: fetchSignal });
         if (result.ok && (await result.json()).application === 'lectureflow') {
+          if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
           if (closing || backend !== child) return { ok: false, error: new Error('本地服务已关闭。') };
           ready = true;
           healthySince = Date.now();
           child.once('exit', () => handleUnexpectedExit(child));
           return { ok: true };
         }
-      } catch {}
-      await wait(healthPollMs);
+      } catch {
+        if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+      }
+      if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+      if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
+      await wait(healthPollMs, combinedSignal);
     }
-    stopChild(child);
+    if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+    await stopChild(child);
     return { ok: false, error: new Error('后台启动超过 60 秒，请查看日志并重试。') };
   };
 
   const scheduleRestart = () => {
     if (closing || restartTimer) return;
     if (restartAttempts >= maxRestarts) {
-      process.stderr.write(`[LectureFlow] 本地后台连续重启失败已达上限（${maxRestarts} 次），停止自动重启。\n`);
+      if (maxRestarts > 0) {
+        process.stderr.write(`[LectureFlow] 本地后台连续重启失败已达上限（${maxRestarts} 次），停止自动重启。\n`);
+      }
+      server.closeAllConnections();
+      if (server.listening) server.close();
       return;
     }
     restartAttempts++;
@@ -184,24 +238,15 @@ export async function startLocalServer(port, {
     scheduleRestart();
   };
 
-  const close = async () => {
-    closing = true;
-    ready = false;
-    if (restartTimer) {
-      clearTimeout(restartTimer);
-      restartTimer = null;
-    }
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    stopChild(backend);
-  };
   try {
-    const initial = await launchWorker(backendPort);
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening', signal ? { signal } : undefined);
+    if (signal?.aborted) throw createAbortError(signal);
+    const initial = await launchWorker(backendPort, {
+      abortSignal: signal,
+      onSpawn: () => onCreated?.(handle),
+    });
     if (!initial.ok) throw initial.error;
-    return {
-      close,
-      get backend() { return backend; },
-      server,
-    };
+    return handle;
   } catch (error) { await close(); throw error; }
 }
