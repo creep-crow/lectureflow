@@ -77,6 +77,29 @@ a {
   color: inherit;
   text-decoration: none;
 }
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 10px 16px;
+  background: #267c65;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: 8px;
+  text-decoration: none;
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  left: 12px;
+  top: 12px;
+  outline: 3px solid #89bfa8;
+  outline-offset: 2px;
+}
+main#main-content:focus {
+  outline: none;
+}
 .topbar {
   height: 82px;
   background: #fff;
@@ -320,6 +343,7 @@ h1 > span {
 .transcript-toolbar {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   padding: 15px 23px;
   color: #9ca49c;
   font-size: 10px;
@@ -346,6 +370,11 @@ h1 > span {
   max-height: 600px;
   padding: 8px 25px 22px;
   scrollbar-width: thin;
+}
+.transcript-scroll:focus-visible,
+.analysis-list:focus-visible {
+  outline: 3px solid #89bfa8;
+  outline-offset: -3px;
 }
 .transcript-row {
   display: grid;
@@ -527,10 +556,12 @@ h1 > span {
   margin: 6px 0 0;
 }
 .page-footer {
+  max-width: 1440px;
+  margin: 5px auto 0;
+  padding: 0 5% 18px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 23px;
   color: #a2aca0;
   font-size: 9px;
   letter-spacing: 0.5px;
@@ -619,8 +650,15 @@ h1 > span {
   width: 100%;
 }
 .field input:focus,
+.field textarea:focus,
+.field select:focus,
 .notes-editor:focus {
   border-color: #5a9d7c;
+}
+.field input[aria-invalid="true"],
+.field textarea[aria-invalid="true"],
+.field select[aria-invalid="true"] {
+  border-color: #b74646;
 }
 .error-banner {
   background: #fff3ee;
@@ -722,6 +760,9 @@ h1 > span {
 @media (max-width: 1050px) {
   .workspace {
     padding: 28px 3% 18px;
+  }
+  .page-footer {
+    padding: 0 3% 18px;
   }
   .topbar {
     padding: 0 3%;
@@ -832,6 +873,7 @@ h1 > span {
     min-height: 450px;
   }
   .page-footer {
+    padding: 0 4% 16px;
     font-size: 8px;
   }
 }
@@ -840,7 +882,8 @@ h1 > span {
   border: 0;
   box-shadow: none;
   padding: 0;
-  height: 22px !important;
+  height: auto !important;
+  min-height: 24px;
   max-width: 340px;
   font-size: 14px;
   min-width: 140px;
@@ -851,6 +894,12 @@ h1 > span {
   text-decoration: underline;
 }
 .follow-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0 4px;
   border: 0;
   background: none;
   color: #8c9e80;
@@ -1063,9 +1112,14 @@ details summary {
   font-size: 13px;
 }
 .provider-presets button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  min-width: 24px;
   background: none;
   border: 0;
-  padding: 0;
+  padding: 0 2px;
   color: #267c65;
   text-decoration: underline;
 }
