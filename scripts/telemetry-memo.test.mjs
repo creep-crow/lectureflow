@@ -288,14 +288,14 @@ test("2,000-segment live session: 10 level updates, 4 timer ticks, and 10 note k
     );
   });
 
-  // Intercept setInterval and Date.now to drive exact 500ms timer ticks deterministically.
+  // Intercept setInterval and performance.now to drive exact 500ms timer ticks deterministically.
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
-  const origDateNow = Date.now;
+  const origPerfNow = performance.now.bind(performance);
   let fakeNow = 100_000;
   const intervals = new Map();
   let nextTimerId = 1;
-  Date.now = () => fakeNow;
+  performance.now = () => fakeNow;
   globalThis.setInterval = (fn, ms) => {
     const id = nextTimerId++;
     intervals.set(id, { fn, ms });
@@ -420,7 +420,7 @@ test("2,000-segment live session: 10 level updates, 4 timer ticks, and 10 note k
     await act(async () => {
       root.unmount();
     });
-    Date.now = origDateNow;
+    performance.now = origPerfNow;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
@@ -429,11 +429,11 @@ test("2,000-segment live session: 10 level updates, 4 timer ticks, and 10 note k
 test("RecordingTimer resets tick delta cleanly across stop and resume without flashing prior duration", async () => {
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
-  const origDateNow = Date.now;
+  const origPerfNow = performance.now.bind(performance);
   let fakeNow = 50_000;
   const intervals = new Map();
   let nextTimerId = 1;
-  Date.now = () => fakeNow;
+  performance.now = () => fakeNow;
   globalThis.setInterval = (fn, ms) => {
     const id = nextTimerId++;
     intervals.set(id, { fn, ms });
@@ -488,7 +488,63 @@ test("RecordingTimer resets tick delta cleanly across stop and resume without fl
     await act(async () => {
       root.unmount();
     });
+    performance.now = origPerfNow;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
+});
+
+test("RecordingTimer ignores wall-clock Date.now jumps and stays monotonic", async () => {
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origDateNow = Date.now;
+  const origPerfNow = performance.now.bind(performance);
+  let fakeWall = 1_700_000_000_000;
+  let fakeMono = 10_000;
+  const intervals = new Map();
+  let nextTimerId = 1;
+  Date.now = () => fakeWall;
+  performance.now = () => fakeMono;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+
+  const container = doc.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        h(RecordingTimer, { running: true, baseMs: 5_000, startedAt: 10_000 }),
+      );
+    });
+    assert.equal(container.textContent, "00:05");
+
+    // Wall clock jumps forward by 1 hour; monotonic clock advances 3 seconds.
+    fakeWall += 3_600_000;
+    fakeMono += 3_000;
+    await act(async () => {
+      for (const { fn } of intervals.values()) fn();
+    });
+    assert.equal(container.textContent, "00:08");
+
+    // Wall clock jumps backward by 2 hours; monotonic clock advances 2 more seconds.
+    fakeWall -= 7_200_000;
+    fakeMono += 2_000;
+    await act(async () => {
+      for (const { fn } of intervals.values()) fn();
+    });
+    assert.equal(container.textContent, "00:10");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
     Date.now = origDateNow;
+    performance.now = origPerfNow;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
@@ -549,11 +605,11 @@ test("RecordDetail memoization avoids recomputing displaySegments when toggling 
 test("RecordingTimer pauses during capture stall and resumes cleanly from accumulated baseMs without flashing prior duration", async () => {
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
-  const origDateNow = Date.now;
+  const origPerfNow = performance.now.bind(performance);
   let fakeNow = 200_000;
   const intervals = new Map();
   let nextTimerId = 1;
-  Date.now = () => fakeNow;
+  performance.now = () => fakeNow;
   globalThis.setInterval = (fn, ms) => {
     const id = nextTimerId++;
     intervals.set(id, { fn, ms });
@@ -612,7 +668,7 @@ test("RecordingTimer pauses during capture stall and resumes cleanly from accumu
     await act(async () => {
       root.unmount();
     });
-    Date.now = origDateNow;
+    performance.now = origPerfNow;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
@@ -643,4 +699,11 @@ test("Source wiring preserves isolated telemetry, memoized displaySegments, and 
   assert.match(homeSource, /c\.resumeCapture\(\)/);
   assert.match(homeSource, /useWebMcp\(\{[\s\S]*rawFragments:\s*c\.rawSegments/);
   assert.match(recordSource, /useMemo\(/);
+  assert.doesNotMatch(
+    hookSource,
+    /const (?:startTime|resumedAt) = Date\.now\(\)|Date\.now\(\) - started\.current/,
+  );
+  assert.match(hookSource, /const startTime = performance\.now\(\)/);
+  assert.match(hookSource, /const resumedAt = performance\.now\(\)/);
+  assert.match(hookSource, /performance\.now\(\) - started\.current/);
 });

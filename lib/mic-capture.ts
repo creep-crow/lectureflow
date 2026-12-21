@@ -23,6 +23,7 @@ export function mapMicError(error: unknown): Error {
 export type BufferedPcmFrame = {
   bytes: Uint8Array;
   rawLevel: number;
+  /** Monotonic performance.now() timestamp when the frame was captured. */
   at: number;
 };
 

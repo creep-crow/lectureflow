@@ -11,7 +11,7 @@ import {
 
 type Callbacks = {
   transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
-  /** `at` is the Date.now() wall-clock time when speech in this chunk began. */
+  /** `at` is the performance.now() monotonic time when speech in this chunk began. */
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "stopped") => void;
@@ -242,12 +242,13 @@ export class GeminiChunks {
   private active = false;
   private detached = false;
   private aborted = false;
+  private stopped = true;
   private abortController = new AbortController();
   private chunks: Uint8Array[] = [];
   private size = 0;
   private speech = false;
   private silence = 0;
-  private speechAt = 0;
+  private speechAt: number | null = null;
   private overlapFrames = 0;
   private lastTranscript = "";
   private jobs: PendingJob[] = [];
@@ -342,7 +343,6 @@ export class GeminiChunks {
     this.randomFn = options.random ?? (() => Math.random());
     this.nowFn = options.now ?? (() => Date.now());
   }
-
   get queuedCount(): number {
     return this.jobs.length + (this.inFlightJob ? 1 : 0);
   }
@@ -359,6 +359,12 @@ export class GeminiChunks {
     return this.waitingBytes + (this.inFlightJob?.size ?? 0);
   }
 
+  private emitStopped() {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.callbacks.onState("stopped");
+  }
+
   private micCallbacks() {
     return {
       onEnded: () => {
@@ -370,7 +376,7 @@ export class GeminiChunks {
         this.callbacks.onCaptureHealth?.(event);
       },
       onFrame: (chunk: Uint8Array, level: number, rawLevel: number) => {
-        this.handleFrame(chunk, level, rawLevel, Date.now());
+        this.handleFrame(chunk, level, rawLevel, performance.now());
       },
     };
   }
@@ -410,6 +416,7 @@ export class GeminiChunks {
   }
 
   async start(deviceId = "") {
+    this.stopped = false;
     this.callbacks.onState("connecting");
     this.active = true;
     this.detached = false;
@@ -433,6 +440,7 @@ export class GeminiChunks {
 
   startWithMic(mic: MicCapture, bufferedPcm: BufferedPcmFrame[] = []) {
     this.mic = mic;
+    this.stopped = false;
     this.active = true;
     this.detached = false;
     this.aborted = false;
@@ -468,7 +476,7 @@ export class GeminiChunks {
     if (this.speech && this.size > 0) {
       const chunksToSend = this.chunks.slice();
       const sizeToSend = this.size;
-      const at = this.speechAt || Date.now();
+      const at = this.speechAt ?? performance.now();
       const overlapCount = this.overlapFrames;
       const hasOverlap = overlapCount > 0;
       const tail = this.coalesce ? this.jobs.at(-1) : undefined;
@@ -525,7 +533,7 @@ export class GeminiChunks {
     }
     this.speech = false;
     this.silence = 0;
-    this.speechAt = 0;
+    this.speechAt = null;
 
     if (this.hasSoftBackpressure) {
       if (
@@ -674,7 +682,7 @@ export class GeminiChunks {
       this.processing = undefined;
       if (!this.detached) {
         this.callbacks.onInterim("");
-        if (!this.active) this.callbacks.onState("stopped");
+        if (!this.active) this.emitStopped();
       }
     });
   }
@@ -695,21 +703,25 @@ export class GeminiChunks {
       throw mapMicError(e);
     }
   }
-
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
+    if (this.stopped) return Promise.resolve();
     const run = (async () => {
       if (!this.detached) {
-        await this.mic.flush();
-        this.active = false;
-        await this.mic.release();
+        if (this.active) {
+          await this.mic.flush();
+          this.active = false;
+          await this.mic.release();
+          this.backpressurePaused = false;
+          this.flush({ keepOverlap: false });
+        }
       } else {
         this.active = false;
+        this.backpressurePaused = false;
+        this.flush({ keepOverlap: false });
       }
-      this.backpressurePaused = false;
-      this.flush({ keepOverlap: false });
       await this.processing;
-      if (!this.detached) this.callbacks.onState("stopped");
+      if (!this.detached) this.emitStopped();
     })().finally(() => {
       if (this.stopPromise === run) this.stopPromise = undefined;
     });
@@ -728,12 +740,12 @@ export class GeminiChunks {
     this.size = 0;
     this.speech = false;
     this.silence = 0;
-    this.speechAt = 0;
+    this.speechAt = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
     if (!this.detached) {
       await this.mic.release();
-      this.callbacks.onState("stopped");
+      this.emitStopped();
     }
   }
 }

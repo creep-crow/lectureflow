@@ -226,7 +226,12 @@ export function useClassroom() {
   }, []);
   const finalizeElapsed = useCallback(() => {
     if (!started.current) return;
-    const total = offset.current + Math.max(0, Date.now() - started.current);
+    const total = Math.max(
+      elapsedRef.current,
+      Math.round(
+        offset.current + Math.max(0, performance.now() - started.current),
+      ),
+    );
     started.current = 0;
     offset.current = total;
     elapsedRef.current = total;
@@ -242,7 +247,7 @@ export function useClassroom() {
   const resumeCaptureTimer = useCallback(() => {
     if (!capturePausedRef.current) return;
     capturePausedRef.current = false;
-    const resumedAt = Date.now();
+    const resumedAt = performance.now();
     started.current = resumedAt;
     setRecordingStartedAt(resumedAt);
     setCapturePaused(false);
@@ -1006,7 +1011,7 @@ export function useClassroom() {
         fresh || last === undefined
           ? 0
           : Math.max(last + 1000, elapsedRef.current);
-      const startTime = Date.now();
+      const startTime = performance.now();
       offset.current = resumeBase;
       started.current = startTime;
       elapsedRef.current = resumeBase;
@@ -1019,15 +1024,20 @@ export function useClassroom() {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
           const lastOffset = segmentsRef.current.at(-1)?.offset_ms ?? 0;
-          const rawOffset = started.current
-            ? offset.current +
-              Math.max(0, (at ?? Date.now()) - started.current)
-            : offset.current;
+          const deltaMs = started.current
+            ? Math.max(0, (at ?? performance.now()) - started.current)
+            : 0;
+          const nextOffset = clampSegmentOffset(
+            Math.max(
+              elapsedRef.current,
+              lastOffset,
+              Math.round(offset.current + deltaMs),
+            ),
+          );
+          elapsedRef.current = nextOffset;
           const segment: Segment = {
             id: crypto.randomUUID(),
-            offset_ms: clampSegmentOffset(
-              Math.max(lastOffset, Math.round(rawOffset)),
-            ),
+            offset_ms: nextOffset,
             english: text.trim(),
             chinese: "",
           };
