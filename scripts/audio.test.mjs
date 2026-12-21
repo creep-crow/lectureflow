@@ -1241,3 +1241,156 @@ test("GeminiLive reports speech-onset timestamp preceding final arrival time and
     fake.restore();
   }
 });
+
+test("GeminiLive isolates pendingInput, interim display, and speechAt per socket during interleaved goAway handoff", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const partials = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim: (text) => partials.push(text),
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Speech onset on first socket before handoff.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and wait for replacement socket to switch atomically.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // Speech onset on second socket after handoff.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+
+    // 1. New socket sends an unfinished partial.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "Next we discuss", finished: false },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+    assert.deepEqual(partials, ["Next we discuss"]);
+
+    // 2. Old draining socket finishes its own trailing sentence without merging or clearing new socket's interim.
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "The first topic ends." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends."],
+    );
+    assert.deepEqual(
+      partials,
+      ["Next we discuss"],
+      "draining socket final must not clear active socket interim display",
+    );
+
+    // 3. New socket finishes its sentence with its own buffered partial and timestamp.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "matrices." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends.", "Next we discuss matrices."],
+    );
+    assert.deepEqual(partials, ["Next we discuss", ""]);
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive restores live state when goAway handoff token fails while old socket remains open", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => {
+      tokens++;
+      if (tokens === 2) throw new Error("Temporary token failure");
+      return {
+        token: "tok-" + tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      };
+    },
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+    assert.deepEqual(states, ["connecting", "live"]);
+
+    // goAway triggers handoff -> second token() rejects while first socket stays open.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+
+    assert.equal(tokens, 2);
+    assert.equal(fake.sockets.length, 1);
+    assert.equal(first.readyState, 1);
+    assert.deepEqual(states, ["connecting", "live", "reconnecting", "live"]);
+    assert.deepEqual(errors, []);
+
+    // Audio frames continue sending on the original open socket.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    assert.equal(
+      first.sent.filter((p) => p.realtimeInput?.audio).length,
+      1,
+    );
+
+    // If the old socket later closes, normal reconnect still works because handoff finished.
+    first.close();
+    await tick();
+    assert.equal(tokens, 3);
+    assert.equal(fake.sockets.length, 2);
+    assert.equal(states.at(-1), "live");
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
