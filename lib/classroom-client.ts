@@ -1,5 +1,6 @@
 import {
   formatTime,
+  type Classroom,
   type ClassroomData,
   type ClassroomPage,
 } from "./classroom-types";
@@ -75,7 +76,12 @@ export async function readFullClassroom(
     nextCursor: null,
   };
 }
-export function downloadClassroom(data: ClassroomData) {
+export type ClassroomExportData = {
+  classroom: Pick<Classroom, "title" | "notes">;
+  segments: ClassroomData["segments"];
+  analyses: ClassroomData["analyses"];
+};
+export function downloadClassroom(data: ClassroomExportData) {
   const text =
     `# ${data.classroom.title}\n\n` +
     displaySegments(data.segments)
