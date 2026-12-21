@@ -149,6 +149,12 @@ jobs:
       - name: Run local MCP integration smoke test
         run: npm run test:local
 
+      - name: Run HTTP integration test suite
+        run: npm run test:integration
+
+      - name: Run MCP SDK interoperability test suite
+        run: npm run test:mcp
+
       - name: Print local server logs on failure
         if: failure()
         shell: bash

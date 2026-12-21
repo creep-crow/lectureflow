@@ -59,7 +59,7 @@ npm test
 
 ### 3. Local MCP Smoke Test (`mcp-smoke` on `ubuntu-latest`)
 
-Verifies local server bootstrap, `/api/health`, stdio MCP JSON-RPC protocol, shared classroom reads, and idempotent analysis writeback via `scripts/test-local-integration.mjs`:
+Verifies local server bootstrap, `/api/health`, stdio MCP JSON-RPC protocol, HTTP API security and concurrency behavior, and official MCP SDK interoperability across `scripts/test-local-integration.mjs`, `scripts/test-integration.mjs`, and `scripts/test-mcp-sdk.mjs` (all offline without external API keys):
 
 ```sh
 # 1. Build the production bundle
@@ -74,8 +74,10 @@ SERVER_PID=$!
 # 3. Wait until /api/health returns HTTP 200
 until curl --silent --fail http://127.0.0.1:5173/api/health >/dev/null; do sleep 1; done
 
-# 4. Run the local MCP integration smoke test
+# 4. Run the local server, HTTP integration, and MCP SDK suites
 npm run test:local
+npm run test:integration
+npm run test:mcp
 
 # 5. Stop the local server cleanly
 kill -TERM "$SERVER_PID"
@@ -83,10 +85,8 @@ kill -TERM "$SERVER_PID"
 
 ## Optional Runtime Integration Checks
 
-When the local server is running (e.g., via `npm start` or `npm run dev`), you can also run:
+For additional non-CI checks, you can also run:
 
-- `npm run test:integration` — end-to-end HTTP integration checks against the running local server.
-- `npm run test:mcp` — verifies stdio and Streamable HTTP MCP endpoints using the official MCP SDK.
 - `npm run test:downloads` — verifies download/installer scripts.
 
 ## Pre-Commit Hook
@@ -140,4 +140,4 @@ npm run build
 npm run verify:release
 ```
 
-Then run the `mcp-smoke` sequence above to verify local server startup and stdio MCP integration end-to-end.
+Then run the `mcp-smoke` sequence above (`npm run test:local`, `npm run test:integration`, and `npm run test:mcp`) to verify local server startup, HTTP API integration checks, and stdio/Streamable HTTP MCP interoperability end-to-end.
