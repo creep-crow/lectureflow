@@ -11,6 +11,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
+import { LiveStatusRegion } from "@/components/live-status-region";
 import {
   Dialog,
   DialogContent,
@@ -168,12 +169,12 @@ export default function RecordsPage() {
           {notice}
         </p>
       )}
-      <div className="records-count">
+      <LiveStatusRegion as="div" className="records-count">
         {view === "trash" ? "回收站" : "课堂"} · {page.total} 条
         {view === "trash" && (
           <span>删除的课堂可恢复，原文、笔记和总结会一并保留。</span>
         )}
-      </div>
+      </LiveStatusRegion>
       {loading ? (
         <div className="records-empty" role="status">
           正在加载课堂记录…

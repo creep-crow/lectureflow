@@ -1,6 +1,7 @@
 "use client";
 import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import { formatTime } from "@/lib/classroom-types";
+import { MicLevelMeter } from "@/components/mic-level-meter";
 
 export const LevelMeter = memo(function LevelMeter({
   subscribe,
@@ -10,11 +11,7 @@ export const LevelMeter = memo(function LevelMeter({
   getLevel: () => number;
 }) {
   const level = useSyncExternalStore(subscribe, getLevel, () => 0);
-  return (
-    <div className="level-meter" aria-label="麦克风音量">
-      <i style={{ width: level * 100 + "%" }} />
-    </div>
-  );
+  return <MicLevelMeter level={level} />;
 });
 
 export const RecordingTimer = memo(function RecordingTimer({
