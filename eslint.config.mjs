@@ -7,10 +7,11 @@ const eslintConfig = defineConfig([
   ...nextTs,
   // Override default ignores of eslint-config-next.
   globalIgnores([
-    // Default ignores of eslint-config-next:
+    // Default ignores of eslint-config-next (excluding build/**, which holds active Vite/Worker sources):
     ".next/**",
     "out/**",
-    "build/**",
+    "!build/",
+    "!build/**",
     "next-env.d.ts",
     "dist/**",
     ".sites-runtime/**",

@@ -13,7 +13,8 @@
     "setup": "node scripts/local.mjs --prepare-only",
     "mcp": "node scripts/local.mjs --mcp",
     "mcp:config": "node scripts/local.mjs --mcp-config generic",
-    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
+    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --max-warnings=0",
+    "prepare": "husky || true",
     "db:generate": "drizzle-kit generate",
     "test": "node --test scripts/audio.test.mjs scripts/semantic.test.mjs scripts/translation.test.mjs scripts/connection.test.mjs scripts/stream.test.mjs scripts/fast-translation.test.mjs scripts/save-queue.test.mjs scripts/local.test.mjs scripts/mcp-config.test.mjs scripts/installers.test.mjs",
     "typecheck": "tsc --noEmit",
@@ -61,7 +62,9 @@
     "drizzle-kit": "0.31.10",
     "eslint": "9.39.4",
     "eslint-config-next": "16.3.4",
+    "husky": "^9.1.7",
     "json-rpc-2.0": "1.7.1",
+    "lint-staged": "^17.7.1",
     "raw-body": "3.0.2",
     "react-server-dom-webpack": "19.2.6",
     "tailwindcss": "4.2.1",
@@ -70,6 +73,9 @@
     "vinext": "1.0.0-beta.5",
     "vite": "8.0.13",
     "wrangler": "4.92.0"
+  },
+  "lint-staged": {
+    "*.{js,mjs,cjs,ts,tsx}": "eslint --max-warnings=0"
   },
   "type": "module",
   "allowScripts": {
