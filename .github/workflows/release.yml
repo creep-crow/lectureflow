@@ -127,6 +127,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.verify-and-package.outputs.tag }}
           RELEASE_TITLE: ${{ needs.verify-and-package.outputs.release_title }}
           ZIP_FILE: release-staging/${{ needs.verify-and-package.outputs.zip_name }}
@@ -139,6 +140,7 @@ jobs:
             "$ZIP_FILE" \
             "$TAR_FILE" \
             "$CHECKSUMS_FILE" \
+            --repo "$GH_REPO" \
             --title "$RELEASE_TITLE" \
             --notes-file "$NOTES_FILE" \
             --verify-tag

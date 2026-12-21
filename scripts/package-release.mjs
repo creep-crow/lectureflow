@@ -4,9 +4,13 @@ import { existsSync } from "node:fs";
 import {
   appendFile,
   chmod,
+  copyFile,
+  lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -337,6 +341,58 @@ export async function verifyChecksums(outDir) {
   return lines.length;
 }
 
+function isSameOrParentDir(candidateDir, targetDir) {
+  const rel = relative(resolve(candidateDir), resolve(targetDir));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function assertSafeOutputDir(repoRoot, resolvedOutDir, expectedFileNames) {
+  if (isSameOrParentDir(resolvedOutDir, repoRoot)) {
+    throw new Error(
+      `Refusing to write release artifacts to "${resolvedOutDir}" because it is the repository root or a parent directory.`,
+    );
+  }
+
+  let outStat;
+  try {
+    outStat = await lstat(resolvedOutDir);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+
+  if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+    throw new Error(
+      `Refusing to write release artifacts to "${resolvedOutDir}" because it exists and is not a regular directory.`,
+    );
+  }
+
+  const [realRoot, realOutDir] = await Promise.all([
+    realpath(repoRoot),
+    realpath(resolvedOutDir),
+  ]);
+  if (isSameOrParentDir(realOutDir, realRoot)) {
+    throw new Error(
+      `Refusing to write release artifacts to "${resolvedOutDir}" because it resolves to the repository root or a parent directory.`,
+    );
+  }
+
+  const expectedSet = new Set(expectedFileNames);
+  const entries = await readdir(resolvedOutDir, { withFileTypes: true });
+  const unexpectedEntries = entries
+    .filter((entry) => !expectedSet.has(entry.name) || !entry.isFile())
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  if (unexpectedEntries.length > 0) {
+    throw new Error(
+      `Refusing to write release artifacts into "${resolvedOutDir}" because it contains unrelated file(s) or directories: ${unexpectedEntries.join(", ")}.`,
+    );
+  }
+}
+
 export async function packageRelease({
   repoRoot = process.cwd(),
   outDir = "release-artifacts",
@@ -352,6 +408,14 @@ export async function packageRelease({
     version,
     requireLeadingV,
   });
+
+  const expectedFileNames = [
+    metadata.zipName,
+    metadata.tarName,
+    "SHA256SUMS.txt",
+    "RELEASE_NOTES.md",
+  ];
+  await assertSafeOutputDir(root, resolvedOutDir, expectedFileNames);
 
   const relOutDir = relative(root, resolvedOutDir);
   const extraExcluded =
@@ -371,9 +435,11 @@ export async function packageRelease({
   const rootFolderName = `lectureflow-${metadata.tag}`;
   const tempBase = await mkdtemp(join(tmpdir(), "lectureflow-release-"));
   const stagingRoot = join(tempBase, rootFolderName);
+  const stagedOutDir = join(tempBase, "out");
 
   try {
     await mkdir(stagingRoot, { recursive: true });
+    await mkdir(stagedOutDir, { recursive: true });
     for (const relPath of includedFiles) {
       const srcPath = join(root, relPath);
       const destPath = join(stagingRoot, relPath);
@@ -392,30 +458,41 @@ export async function packageRelease({
       }
     }
 
-    await rm(resolvedOutDir, { recursive: true, force: true });
-    await mkdir(resolvedOutDir, { recursive: true });
+    const stagedZipPath = join(stagedOutDir, metadata.zipName);
+    const stagedTarPath = join(stagedOutDir, metadata.tarName);
+    const stagedChecksumsPath = join(stagedOutDir, "SHA256SUMS.txt");
+    const stagedNotesPath = join(stagedOutDir, "RELEASE_NOTES.md");
 
-    const zipPath = join(resolvedOutDir, metadata.zipName);
-    const tarPath = join(resolvedOutDir, metadata.tarName);
-    const checksumsPath = join(resolvedOutDir, "SHA256SUMS.txt");
-    const notesPath = join(resolvedOutDir, "RELEASE_NOTES.md");
-
-    createZipArchive(tempBase, rootFolderName, zipPath);
-    createTarGzArchive(tempBase, rootFolderName, tarPath);
+    createZipArchive(tempBase, rootFolderName, stagedZipPath);
+    createTarGzArchive(tempBase, rootFolderName, stagedTarPath);
 
     const archiveNames = [metadata.tarName, metadata.zipName].sort((a, b) =>
       a.localeCompare(b),
     );
     const checksumLines = [];
     for (const fileName of archiveNames) {
-      const digest = await sha256File(join(resolvedOutDir, fileName));
+      const digest = await sha256File(join(stagedOutDir, fileName));
       checksumLines.push(`${digest}  ${fileName}`);
     }
 
-    await writeFile(checksumsPath, `${checksumLines.join("\n")}\n`, "utf8");
-    await writeFile(notesPath, metadata.notes, "utf8");
+    await writeFile(stagedChecksumsPath, `${checksumLines.join("\n")}\n`, "utf8");
+    await writeFile(stagedNotesPath, metadata.notes, "utf8");
+
+    await verifyChecksums(stagedOutDir);
+
+    await assertSafeOutputDir(root, resolvedOutDir, expectedFileNames);
+    await mkdir(resolvedOutDir, { recursive: true });
+
+    for (const fileName of expectedFileNames) {
+      await copyFile(join(stagedOutDir, fileName), join(resolvedOutDir, fileName));
+    }
 
     await verifyChecksums(resolvedOutDir);
+
+    const zipPath = join(resolvedOutDir, metadata.zipName);
+    const tarPath = join(resolvedOutDir, metadata.tarName);
+    const checksumsPath = join(resolvedOutDir, "SHA256SUMS.txt");
+    const notesPath = join(resolvedOutDir, "RELEASE_NOTES.md");
 
     return {
       ...metadata,

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -210,12 +219,16 @@ function assertValidReleaseWorkflow(rawContent) {
   assert.match(content, /^\s{2}publish-release:/m);
 
   // publish-release requests contents: write, id-token: write, attestations: write
+  // and publishes without checkout by passing GH_REPO / --repo explicitly
   const publishSection = content.split(/^\s{2}publish-release:/m)[1];
   assert.ok(publishSection, "publish-release job must exist");
   assert.match(publishSection, /needs:\s+verify-and-package/);
   assert.match(publishSection, /contents:\s+write/);
   assert.match(publishSection, /id-token:\s+write/);
   assert.match(publishSection, /attestations:\s+write/);
+  assert.doesNotMatch(publishSection, /actions\/checkout/);
+  assert.match(publishSection, /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
+  assert.match(publishSection, /--repo\s+"\$GH_REPO"/);
 
   // Every uses: line must be pinned to a 40-char commit SHA with a version comment
   const usesMatches = [...content.matchAll(/^\s*-?\s*uses:\s*(.+)$/gm)];
@@ -254,10 +267,186 @@ function assertValidReleaseWorkflow(rawContent) {
   }
 }
 
+test("packageRelease refuses repo root, parent dir, and directories with unrelated files without deleting existing files", async () => {
+  const fixtureBase = await mkdtemp(join(tmpdir(), "lectureflow-outdir-safety-"));
+  const fixtureRepo = join(fixtureBase, "repo");
+  const parentKeepFile = join(fixtureBase, "parent-keep.txt");
+  const repoSentinelFile = join(fixtureRepo, "sentinel.txt");
+  const dirtyOutDir = join(fixtureBase, "dirty-out");
+  const dirtyKeepFile = join(dirtyOutDir, "keep.txt");
+  const dirtyNestedDir = join(dirtyOutDir, "nested");
+  const dirtyNestedFile = join(dirtyNestedDir, "extra.txt");
+  const cleanOutDir = join(fixtureBase, "clean-out");
+
+  try {
+    await mkdir(fixtureRepo, { recursive: true });
+    await mkdir(dirtyNestedDir, { recursive: true });
+
+    await writeFile(parentKeepFile, "parent-file-content\n", "utf8");
+    await writeFile(dirtyKeepFile, "dirty-keep-content\n", "utf8");
+    await writeFile(dirtyNestedFile, "nested-keep-content\n", "utf8");
+    await writeFile(
+      join(fixtureRepo, "package.json"),
+      JSON.stringify({ name: "lectureflow", version: "1.0.0" }, null, 2),
+      "utf8",
+    );
+    await writeFile(
+      join(fixtureRepo, "CHANGELOG.md"),
+      "# 发布说明\n\n## 1.0.0 · 2026-12-21\n- Initial test release\n",
+      "utf8",
+    );
+    await writeFile(join(fixtureRepo, "start.cmd"), "echo ok\n", "utf8");
+    await writeFile(join(fixtureRepo, "start.sh"), "#!/usr/bin/env bash\necho ok\n", "utf8");
+    await writeFile(repoSentinelFile, "repo-sentinel-content\n", "utf8");
+
+    const gitInit = spawnSync("git", ["init"], { cwd: fixtureRepo, encoding: "utf8" });
+    assert.equal(gitInit.status, 0, gitInit.stderr);
+    const gitAdd = spawnSync("git", ["add", "."], { cwd: fixtureRepo, encoding: "utf8" });
+    assert.equal(gitAdd.status, 0, gitAdd.stderr);
+
+    // 1. Refuse repository root
+    await assert.rejects(
+      () => packageRelease({ repoRoot: fixtureRepo, outDir: "." }),
+      /repository root or a parent directory/,
+    );
+    assert.equal(await readFile(repoSentinelFile, "utf8"), "repo-sentinel-content\n");
+    assert.equal(await pathExists(join(fixtureRepo, "SHA256SUMS.txt")), false);
+
+    // 2. Refuse parent directory of repository
+    await assert.rejects(
+      () => packageRelease({ repoRoot: fixtureRepo, outDir: ".." }),
+      /repository root or a parent directory/,
+    );
+    assert.equal(await readFile(parentKeepFile, "utf8"), "parent-file-content\n");
+    assert.equal(await readFile(repoSentinelFile, "utf8"), "repo-sentinel-content\n");
+    assert.equal(await pathExists(join(fixtureBase, "SHA256SUMS.txt")), false);
+
+    // 3. Refuse directory containing unrelated files
+    await assert.rejects(
+      () => packageRelease({ repoRoot: fixtureRepo, outDir: dirtyOutDir }),
+      /unrelated file\(s\) or directories/,
+    );
+    assert.equal(await readFile(dirtyKeepFile, "utf8"), "dirty-keep-content\n");
+    assert.equal(await readFile(dirtyNestedFile, "utf8"), "nested-keep-content\n");
+    assert.deepEqual(
+      (await readdir(dirtyOutDir)).sort((a, b) => a.localeCompare(b)),
+      ["keep.txt", "nested"],
+    );
+
+    // 4. Succeed on a dedicated output directory and allow idempotent re-run
+    const first = await packageRelease({ repoRoot: fixtureRepo, outDir: cleanOutDir });
+    assert.equal(await verifyChecksums(cleanOutDir), 2);
+    assert.deepEqual(
+      (await readdir(cleanOutDir)).sort((a, b) => a.localeCompare(b)),
+      [
+        "RELEASE_NOTES.md",
+        "SHA256SUMS.txt",
+        first.tarName,
+        first.zipName,
+      ].sort((a, b) => a.localeCompare(b)),
+    );
+
+    await packageRelease({ repoRoot: fixtureRepo, outDir: cleanOutDir });
+    assert.equal(await verifyChecksums(cleanOutDir), 2);
+  } finally {
+    await rm(fixtureBase, { recursive: true, force: true });
+  }
+});
+
 test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split jobs, and safe env passing", async () => {
   const workflowPath = join(REPO_ROOT, ".github", "workflows", "release.yml");
   const rawContent = await readFile(workflowPath, "utf8");
   assertValidReleaseWorkflow(rawContent);
-  // Also verify CRLF checkouts (e.g. Windows runners with core.autocrlf=true)
+  // Explicitly cover both LF and CRLF line endings on every OS
+  assertValidReleaseWorkflow(rawContent.replace(/\r?\n/g, "\n"));
   assertValidReleaseWorkflow(rawContent.replace(/\r?\n/g, "\r\n"));
 });
+
+test(
+  "publish-release Create GitHub Release step passes explicit --repo and GH_REPO without a git checkout",
+  { skip: process.platform === "win32" },
+  async () => {
+    const workflowPath = join(REPO_ROOT, ".github", "workflows", "release.yml");
+    const content = (await readFile(workflowPath, "utf8")).replace(/\r\n/g, "\n");
+    const stepMatch =
+      /- name: Create GitHub Release[\s\S]*?run: \|\n((?:[ \t]+.*\n?)+)/.exec(content);
+    assert.ok(stepMatch, "Create GitHub Release run block must exist");
+
+    const scriptLines = stepMatch[1].split("\n").map((line) => line.replace(/^\s{10}/, ""));
+    const runScript = `${scriptLines.join("\n").trim()}\n`;
+
+    const tempDir = await mkdtemp(join(tmpdir(), "lectureflow-gh-mock-"));
+    const binDir = join(tempDir, "bin");
+    const workDir = join(tempDir, "no-git-workspace");
+    const stagingDir = join(workDir, "release-staging");
+    const capturePath = join(tempDir, "gh-capture.json");
+    const mockGhPath = join(binDir, "gh");
+
+    try {
+      await mkdir(binDir, { recursive: true });
+      await mkdir(stagingDir, { recursive: true });
+      await writeFile(join(stagingDir, "lectureflow-v1.2.1.zip"), "zip", "utf8");
+      await writeFile(join(stagingDir, "lectureflow-v1.2.1.tar.gz"), "tar", "utf8");
+      await writeFile(join(stagingDir, "SHA256SUMS.txt"), "sums", "utf8");
+      await writeFile(join(stagingDir, "RELEASE_NOTES.md"), "## 1.2.1\n- ok\n", "utf8");
+
+      await writeFile(
+        mockGhPath,
+        `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(
+  process.env.MOCK_GH_CAPTURE,
+  JSON.stringify({
+    args: process.argv.slice(2),
+    repoEnv: process.env.GH_REPO ?? null,
+    hasToken: Boolean(process.env.GH_TOKEN),
+  }),
+  "utf8",
+);
+`,
+        "utf8",
+      );
+      await chmod(mockGhPath, 0o755);
+
+      const res = spawnSync("bash", ["-c", runScript], {
+        cwd: workDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          MOCK_GH_CAPTURE: capturePath,
+          GH_TOKEN: "mock-token",
+          GH_REPO: "creep-crow/lectureflow",
+          RELEASE_TAG: "v1.2.1",
+          RELEASE_TITLE: "LectureFlow v1.2.1",
+          ZIP_FILE: "release-staging/lectureflow-v1.2.1.zip",
+          TAR_FILE: "release-staging/lectureflow-v1.2.1.tar.gz",
+          CHECKSUMS_FILE: "release-staging/SHA256SUMS.txt",
+          NOTES_FILE: "release-staging/RELEASE_NOTES.md",
+        },
+      });
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8"));
+      assert.equal(captured.repoEnv, "creep-crow/lectureflow");
+      assert.equal(captured.hasToken, true);
+      assert.deepEqual(captured.args, [
+        "release",
+        "create",
+        "v1.2.1",
+        "release-staging/lectureflow-v1.2.1.zip",
+        "release-staging/lectureflow-v1.2.1.tar.gz",
+        "release-staging/SHA256SUMS.txt",
+        "--repo",
+        "creep-crow/lectureflow",
+        "--title",
+        "LectureFlow v1.2.1",
+        "--notes-file",
+        "release-staging/RELEASE_NOTES.md",
+        "--verify-tag",
+      ]);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  },
+);
