@@ -934,6 +934,256 @@ test("GeminiLive stop with final transcription + usage Blob followed immediately
   assert.equal(usageReports[0].audioTokens, 28);
 });
 
+test("GeminiLive standby resumption rejection falls back to fresh session, attributes promoted first frame to new socket, counts draining final frame once, and sums both connections on stop", async (t) => {
+  const savedWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close(code) {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.(code !== undefined ? { code } : undefined);
+    }
+    emitMessage(payload) {
+      this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => {
+    globalThis.WebSocket = savedWebSocket;
+  });
+
+  const usageReports = [];
+  const finals = [];
+  const errors = [];
+  const models = [
+    "gemini-live-v1",
+    "gemini-live-v2-rejected",
+    "gemini-live-v2-fresh",
+  ];
+  let tokenCall = 0;
+  let nowMs = 1000;
+
+  const live = new geminiLiveMod.GeminiLive(
+    {
+      token: async () => {
+        const model = models[tokenCall] ?? `gemini-live-extra-${tokenCall}`;
+        tokenCall++;
+        return {
+          token: `ephemeral-resumption-token-${tokenCall}`,
+          model,
+          config: {},
+        };
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: (msg) => errors.push(msg),
+      onUsage: (report) => usageReports.push(report),
+    },
+    {
+      finalizationTimeoutMs: 5000,
+      handoffDrainMs: 2000,
+      now: () => nowMs,
+    },
+  );
+
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  const startPromise = live.start();
+  await tick();
+  const ws1 = sockets[0];
+  ws1.emitMessage({ setupComplete: {} });
+  await startPromise;
+
+  // Receive resumption handle + initial usage on ws1 (U1)
+  nowMs = 1200;
+  ws1.emitMessage({
+    sessionResumptionUpdate: { resumable: true, newHandle: "stale-handle-1" },
+    serverContent: { inputTranscription: { text: "Initial segment." } },
+    usageMetadata: {
+      promptTokenCount: 50,
+      responseTokenCount: 10,
+      totalTokenCount: 60,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 35 }],
+    },
+  });
+  await tick();
+
+  // goAway + usage on ws1 (U2) flushes ws1 pre-handoff usage and opens standby ws2 with stale handle
+  nowMs = 1500;
+  ws1.emitMessage({
+    goAway: { timeLeft: "5s" },
+    usageMetadata: {
+      promptTokenCount: 15,
+      responseTokenCount: 3,
+      totalTokenCount: 18,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 10 }],
+    },
+  });
+  await tick();
+
+  assert.equal(sockets.length, 2);
+  const ws2 = sockets[1];
+  assert.deepEqual(ws2.sent[0]?.setup?.sessionResumption, {
+    handle: "stale-handle-1",
+  });
+  assert.equal(usageReports.length, 1);
+  assert.equal(usageReports[0].model, "gemini-live-v1");
+  assert.equal(usageReports[0].totalTokens, 78);
+
+  // Server rejects resumption handle on ws2 (1008) -> openStandbySocket falls back to fresh ws3
+  nowMs = 1600;
+  ws2.close(1008);
+  await tick();
+
+  assert.equal(sockets.length, 3);
+  const ws3 = sockets[2];
+  assert.deepEqual(ws3.sent[0]?.setup?.sessionResumption, {});
+
+  // ws3 promotes on setupComplete carrying first-frame usageMetadata (U4); ws1 enters draining
+  nowMs = 1700;
+  ws3.emitMessage({
+    setupComplete: {},
+    usageMetadata: {
+      promptTokenCount: 20,
+      responseTokenCount: 4,
+      totalTokenCount: 24,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 14 }],
+    },
+  });
+  await tick();
+  assert.ok(
+    ws1.sent.some((m) => m.realtimeInput?.audioStreamEnd === true),
+    "Expected draining socket ws1 to receive audioStreamEnd after ws3 promotion",
+  );
+
+  // Subsequent frame on promoted ws3 (U5)
+  nowMs = 1850;
+  ws3.emitMessage({
+    serverContent: {
+      inputTranscription: { text: "Fresh standby line.", finished: true },
+    },
+    usageMetadata: {
+      promptTokenCount: 30,
+      responseTokenCount: 6,
+      totalTokenCount: 36,
+      thoughtsTokenCount: 3,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 22 }],
+    },
+  });
+  await tick();
+
+  // Final async Blob frame arrives on draining ws1 (U3) followed immediately by ws1.close()
+  let resolveDrainingBlob;
+  const drainingBlobPromise = new Promise((resolve) => {
+    resolveDrainingBlob = resolve;
+  });
+  ws1.onmessage({ data: { text: () => drainingBlobPromise } });
+  ws1.close();
+  await tick();
+  // Must not flush ws1 before the draining final frame resolves
+  assert.equal(usageReports.length, 1);
+
+  nowMs = 2000;
+  resolveDrainingBlob(
+    JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: "Old socket final line.", finished: true },
+        turnComplete: true,
+      },
+      usageMetadata: {
+        promptTokenCount: 25,
+        responseTokenCount: 5,
+        totalTokenCount: 30,
+        thoughtsTokenCount: 2,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 18 }],
+      },
+    }),
+  );
+  await tick();
+
+  // Draining ws1 final frame flushed exactly once
+  assert.equal(usageReports.length, 2);
+  assert.equal(usageReports[1].model, "gemini-live-v1");
+  assert.equal(usageReports[1].promptTokens, 25);
+  assert.equal(usageReports[1].completionTokens, 5);
+  assert.equal(usageReports[1].totalTokens, 30);
+  assert.equal(usageReports[1].reasoningTokens, 2);
+  assert.equal(usageReports[1].audioTokens, 18);
+
+  // Stop session: ws3 receives final frame (U6) and finalizes
+  const stopPromise = live.stop();
+  await tick();
+  assert.ok(
+    ws3.sent.some((m) => m.realtimeInput?.audioStreamEnd === true),
+    "Expected stop() to send audioStreamEnd on promoted ws3",
+  );
+
+  nowMs = 2200;
+  ws3.emitMessage({
+    serverContent: { turnComplete: true },
+    usageMetadata: {
+      promptTokenCount: 10,
+      responseTokenCount: 2,
+      totalTokenCount: 12,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 8 }],
+    },
+  });
+  await stopPromise;
+  await live.cleanup();
+
+  // Verify rejected ws2 produced no report, and both active connections sum accurately
+  assert.equal(usageReports.length, 3);
+  assert.ok(
+    usageReports.every((r) => r.model !== "gemini-live-v2-rejected"),
+    "Rejected standby socket must not emit usage reports",
+  );
+
+  const sumFor = (model, key) =>
+    usageReports
+      .filter((r) => !model || r.model === model)
+      .reduce((acc, r) => acc + (r[key] ?? 0), 0);
+
+  // Connection 1 (gemini-live-v1): U1 + U2 + U3
+  assert.equal(sumFor("gemini-live-v1", "promptTokens"), 90);
+  assert.equal(sumFor("gemini-live-v1", "completionTokens"), 18);
+  assert.equal(sumFor("gemini-live-v1", "totalTokens"), 108);
+  assert.equal(sumFor("gemini-live-v1", "reasoningTokens"), 2);
+  assert.equal(sumFor("gemini-live-v1", "audioTokens"), 63);
+
+  // Connection 2 (gemini-live-v2-fresh): U4 (first promoted frame) + U5 + U6
+  assert.equal(sumFor("gemini-live-v2-fresh", "promptTokens"), 60);
+  assert.equal(sumFor("gemini-live-v2-fresh", "completionTokens"), 12);
+  assert.equal(sumFor("gemini-live-v2-fresh", "totalTokens"), 72);
+  assert.equal(sumFor("gemini-live-v2-fresh", "reasoningTokens"), 3);
+  assert.equal(sumFor("gemini-live-v2-fresh", "audioTokens"), 44);
+
+  // Combined totals across both connections
+  assert.equal(sumFor(null, "promptTokens"), 150);
+  assert.equal(sumFor(null, "completionTokens"), 30);
+  assert.equal(sumFor(null, "totalTokens"), 180);
+  assert.equal(sumFor(null, "reasoningTokens"), 5);
+  assert.equal(sumFor(null, "audioTokens"), 107);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(finals, [
+    "Initial segment.",
+    "Fresh standby line.",
+    "Old socket final line.",
+  ]);
+});
+
 test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = await execAllMigrations(sqlite);
