@@ -43,6 +43,7 @@ import { ConnectionSettings } from "@/components/connection-settings";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { NotesEditor } from "@/components/notes-editor";
+import { RecoveryBanner } from "@/components/recovery-banner";
 import { TranscriptList } from "@/components/transcript-list";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import {
@@ -57,7 +58,11 @@ import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import { formatTime } from "@/lib/classroom-types";
-import { isAuthErrorMessage } from "@/lib/reauth";
+import {
+  isAuthRecoveryError,
+  toRecoveryError,
+  type RecoveryError,
+} from "@/lib/classroom-client";
 
 export default function Home() {
   const router = useRouter();
@@ -90,7 +95,9 @@ export default function Home() {
     [mcpReadOnly, setMcpReadOnly] = useState(false),
     [mcpPlacement, setMcpPlacement] = useState(""),
     [mcpLoading, setMcpLoading] = useState(false),
-    [configured, setConfigured] = useState({ gemini: false, deepseek: false });
+    [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
+    [dismissedNotesError, setDismissedNotesError] =
+      useState<RecoveryError | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
   const assistantCollapsedRef = useRef(assistantCollapsed);
@@ -249,7 +256,28 @@ export default function Home() {
               c.translationPending > 0 &&
               !canResumeDuringTranslation
             ? "正在等待翻译同步完成…"
+            : "",
+    navigationLockedReason = recording
+      ? "正在录音，请先停止听讲再离开当前页面。"
+      : c.busy
+        ? "正在加载课堂数据，请稍候再离开当前页面。"
+        : c.translationPending > 0
+          ? "正在等待翻译同步完成，请稍候再离开当前页面。"
+          : c.unsaved > 0
+            ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
             : "";
+  const notesAuthError =
+    c.notesErrorInfo &&
+    isAuthRecoveryError(c.notesErrorInfo) &&
+    c.notesErrorInfo !== dismissedNotesError
+      ? c.notesErrorInfo
+      : null;
+  const bannerError = c.errorInfo ?? notesAuthError;
+  const reconnectHref =
+    "/signin-with-chatgpt?return_to=" +
+    encodeURIComponent(
+      c.current && !c.demo ? `/?classroom=${c.current.id}` : "/",
+    );
   const prompt = c.current
     ? "请使用 LectureFlow 工具读取课堂「" +
       c.current.title +
@@ -289,12 +317,13 @@ export default function Home() {
       if (c.hasPendingNotes()) {
         revealNotesPanel();
       }
-      c.setError((e as Error).message);
+      c.setErrorInfo(toRecoveryError(e));
     }
   }
   function beforeNavigate(): boolean | Promise<boolean> {
     return guardClassroomLeave({
       recording,
+      busy: c.busy,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -307,6 +336,7 @@ export default function Home() {
   async function openRecords() {
     const allowed = await guardClassroomLeave({
       recording,
+      busy: c.busy,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -389,6 +419,11 @@ export default function Home() {
         className="workspace-shell"
         mainClassName="workspace"
         onBeforeNavigate={beforeNavigate}
+        navigationLocked={locked}
+        navigationLockedReason={navigationLockedReason}
+        onLockedNavigate={() => {
+          if (navigationLockedReason) c.setError(navigationLockedReason);
+        }}
         headerContent={
           <>
             <span className="header-caption">全英课堂 · 听懂每一个知识点</span>
@@ -490,32 +525,19 @@ export default function Home() {
             </button>
           </div>
         </section>
-        {(c.error || (c.notesError && isAuthErrorMessage(c.notesError))) && (
-          <div className="error-banner" role="alert">
-            <span>
-              {c.error || c.notesError}
-              {isAuthErrorMessage(c.error || c.notesError) && (
-                <button
-                  type="button"
-                  className="login-link"
-                  disabled={c.reauthenticating}
-                  onClick={() => void c.reauthenticate()}
-                >
-                  {c.reauthenticating ? "正在重新连接…" : "重新连接登录 →"}
-                </button>
-              )}
-            </span>
-            {c.error && (
-              <button
-                className="icon-btn"
-                aria-label="关闭提示"
-                onClick={() => c.setError("")}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        )}
+        <RecoveryBanner
+          error={bannerError}
+          reconnectHref={reconnectHref}
+          reauthenticating={c.reauthenticating}
+          onReconnect={() => {
+            setDismissedNotesError(null);
+            void c.reauthenticate();
+          }}
+          onDismiss={() => {
+            if (c.errorInfo) c.setError("");
+            if (notesAuthError) setDismissedNotesError(notesAuthError);
+          }}
+        />
         {c.journalStorageState === "unavailable" && !c.demo && (
           <div className="storage-warning-banner" role="alert">
             <span>

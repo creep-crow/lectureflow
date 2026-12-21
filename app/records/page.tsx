@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
+import { RecoveryBanner } from "@/components/recovery-banner";
 import {
   Dialog,
   DialogContent,
@@ -22,6 +23,8 @@ import {
   api,
   readFullClassroom,
   downloadClassroom,
+  toRecoveryError,
+  type RecoveryError,
 } from "@/lib/classroom-client";
 import type { ClassroomRecord } from "@/lib/classroom-types";
 type Page = {
@@ -41,7 +44,8 @@ export default function RecordsPage() {
     [offset, setOffset] = useState(0),
     [refresh, setRefresh] = useState(0),
     [loading, setLoading] = useState(true),
-    [error, setError] = useState(""),
+    [error, setError] = useState<RecoveryError | null>(null),
+    [dialogError, setDialogError] = useState<RecoveryError | null>(null),
     [action, setAction] = useState(false),
     [edit, setEdit] = useState<ClassroomRecord | null>(null),
     [title, setTitle] = useState(""),
@@ -50,6 +54,12 @@ export default function RecordsPage() {
   function reload() {
     setLoading(true);
     setRefresh((v) => v + 1);
+  }
+  function clearSearch() {
+    setQuery("");
+    setSearch("");
+    setOffset(0);
+    reload();
   }
   useEffect(() => {
     const abort = new AbortController();
@@ -60,32 +70,44 @@ export default function RecordsPage() {
       .then((data) => {
         if (!abort.signal.aborted) {
           setPage(data);
-          setError("");
+          setError(null);
           if (!data.classrooms.length && offset > 0 && data.total > 0)
             setOffset(Math.floor((data.total - 1) / 30) * 30);
         }
       })
       .catch((e) => {
-        if (!abort.signal.aborted) setError((e as Error).message);
+        if (!abort.signal.aborted) setError(toRecoveryError(e));
       })
       .finally(() => {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
   }, [view, offset, search, refresh]);
-  async function mutate(task: () => Promise<unknown>, message: string) {
+  async function mutate(
+    task: () => Promise<unknown>,
+    message: string,
+    options?: { inDialog?: boolean },
+  ) {
     setAction(true);
-    setError("");
+    if (options?.inDialog) {
+      setDialogError(null);
+    } else {
+      setError(null);
+    }
     try {
       await task();
       setEdit(null);
       setRemove(null);
+      setDialogError(null);
       setNotice(message);
-      await reload();
+      reload();
     } catch (e) {
-      setError((e as Error).message);
-      setEdit(null);
-      setRemove(null);
+      const err = toRecoveryError(e);
+      if (options?.inDialog) {
+        setDialogError(err);
+      } else {
+        setError(err);
+      }
     } finally {
       setAction(false);
     }
@@ -151,19 +173,11 @@ export default function RecordsPage() {
           <button type="submit">搜索</button>
         </form>
       </div>
-      {error && (
-        <div role="alert" className="error-banner">
-          {error}
-          {error.includes("登录") && (
-            <a
-              className="login-link"
-              href="/signin-with-chatgpt?return_to=/records"
-            >
-              登录课堂空间
-            </a>
-          )}
-        </div>
-      )}
+      <RecoveryBanner
+        error={error}
+        reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+        onDismiss={() => setError(null)}
+      />
       {notice && (
         <p className="record-notice" role="status">
           {notice}
@@ -196,11 +210,19 @@ export default function RecordsPage() {
                 ? "移入回收站的课堂会出现在这里。"
                 : "开始听讲后，课堂原文和翻译会自动保存。"}
           </p>
-          {view === "active" && !search && (
+          {search ? (
+            <button
+              type="button"
+              className="outline-btn"
+              onClick={clearSearch}
+            >
+              清空搜索
+            </button>
+          ) : view === "active" ? (
             <Link className="primary-btn" href="/">
               开始听讲
             </Link>
-          )}
+          ) : null}
         </div>
       ) : (
         <div className="records-list">
@@ -262,6 +284,7 @@ export default function RecordsPage() {
                       aria-label={`重命名 ${row.title}`}
                       disabled={action}
                       onClick={() => {
+                        setDialogError(null);
                         setEdit(row);
                         setTitle(row.title);
                       }}
@@ -277,7 +300,7 @@ export default function RecordsPage() {
                         try {
                           downloadClassroom(await readFullClassroom(row.id));
                         } catch (e) {
-                          setError((e as Error).message);
+                          setError(toRecoveryError(e));
                         } finally {
                           setAction(false);
                         }
@@ -289,7 +312,10 @@ export default function RecordsPage() {
                       className="icon-btn delete-record"
                       aria-label={`删除 ${row.title}`}
                       disabled={action}
-                      onClick={() => setRemove(row)}
+                      onClick={() => {
+                        setDialogError(null);
+                        setRemove(row);
+                      }}
                     >
                       <Trash2 size={17} aria-hidden="true" />
                     </button>
@@ -326,7 +352,10 @@ export default function RecordsPage() {
       <Dialog
         open={!!edit}
         onOpenChange={(open) => {
-          if (!open && !action) setEdit(null);
+          if (!open && !action) {
+            setEdit(null);
+            setDialogError(null);
+          }
         }}
       >
         <DialogContent>
@@ -334,6 +363,12 @@ export default function RecordsPage() {
           <DialogDescription>
             名称会同步显示在课堂和 Agent 的记录列表中。
           </DialogDescription>
+          <RecoveryBanner
+            error={dialogError}
+            className="dialog-error-banner"
+            reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+            onDismiss={() => setDialogError(null)}
+          />
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -348,6 +383,7 @@ export default function RecordsPage() {
                       }),
                     }),
                   "课堂名称已更新。",
+                  { inDialog: true },
                 );
             }}
           >
@@ -374,7 +410,10 @@ export default function RecordsPage() {
       <Dialog
         open={!!remove}
         onOpenChange={(open) => {
-          if (!open && !action) setRemove(null);
+          if (!open && !action) {
+            setRemove(null);
+            setDialogError(null);
+          }
         }}
       >
         <DialogContent>
@@ -383,11 +422,20 @@ export default function RecordsPage() {
             「{remove?.title}」将从课堂列表及 Agent
             可读取的记录中隐藏。原文、译文、笔记和总结仍保留，可以在回收站恢复。
           </DialogDescription>
+          <RecoveryBanner
+            error={dialogError}
+            className="dialog-error-banner"
+            reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+            onDismiss={() => setDialogError(null)}
+          />
           <div className="record-dialog-actions">
             <button
               className="outline-btn"
               disabled={action}
-              onClick={() => setRemove(null)}
+              onClick={() => {
+                setRemove(null);
+                setDialogError(null);
+              }}
             >
               取消
             </button>
@@ -403,6 +451,7 @@ export default function RecordsPage() {
                         body: JSON.stringify({ revision: remove.revision }),
                       }),
                     "课堂已移入回收站，可随时恢复。",
+                    { inDialog: true },
                   );
               }}
             >

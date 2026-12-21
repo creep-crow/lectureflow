@@ -449,6 +449,8 @@ test("GeminiLive.stop() and cleanup() are single-flight across concurrent caller
 // --- useClassroom hook test harness ---
 async function mountUseClassroom({
   apiImpl,
+  reauthImpl = async () => ({ ok: true, method: "silent" }),
+  onRetryPendingNotes,
   geminiLiveModuleUrl = geminiLiveUrl,
   geminiChunksModuleUrl,
   readFullClassroomImpl,
@@ -482,9 +484,12 @@ async function mountUseClassroom({
     export function __setApi(fn) { apiFn = fn; }
     export function __setReadFull(fn) { readFullFn = fn; }
     export class ApiError extends Error {
-      constructor(status, message) {
+      constructor(status, message, meta) {
         super(message);
         this.status = status;
+        if (meta && typeof meta === "object" && typeof meta.code === "string" && meta.code.trim()) {
+          this.code = meta.code.trim();
+        }
       }
     }
     export function api(path, options) { return apiFn(path, options); }
@@ -500,30 +505,63 @@ async function mountUseClassroom({
       if (readFullFn) return readFullFn(id, signal);
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
+    export const AUTH_ERROR_CODES = new Set([
+      "LOCAL_SESSION_EXPIRED",
+      "UNAUTHORIZED",
+      "AUTH_REQUIRED",
+      "SESSION_EXPIRED",
+    ]);
+    export function isAuthRecoveryError(error) {
+      if (!error) return false;
+      if (error.status === 401) return true;
+      if (error.code && AUTH_ERROR_CODES.has(error.code)) return true;
+      return false;
+    }
+    export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+      if (error && typeof error === "object") {
+        return {
+          message: typeof error.message === "string" && error.message ? error.message : fallback,
+          status: typeof error.status === "number" ? error.status : undefined,
+          code: typeof error.code === "string" && error.code.trim() ? error.code.trim() : undefined,
+        };
+      }
+      return { message: typeof error === "string" && error ? error : fallback };
+    }
   `);
 
   const notesStubUrl = asModule(`
+    import { useState } from ${JSON.stringify(reactStubUrl)};
+    let onRetryPending = null;
+    export function __setOnRetryPending(fn) { onRetryPending = fn; }
     const noop = () => {};
     const asyncTrue = async () => true;
     const returnFalse = () => false;
-    const stableNotes = {
-      draft: "",
-      dirty: false,
-      saveState: "saved",
-      localDraftState: "idle",
-      error: "",
-      conflict: false,
-      setDraft: noop,
-      saveNow: asyncTrue,
-      flush: asyncTrue,
-      discard: noop,
-      loadClassroom: noop,
-      syncFromServer: noop,
-      hasPendingWork: returnFalse,
-      retryPending: asyncTrue,
+    const retryPending = async () => {
+      onRetryPending?.();
+      return true;
     };
+    let setDraftRef = noop;
+    const setDraft = (next) => setDraftRef(next);
     export function useNotesAutosave() {
-      return stableNotes;
+      const [draft, setDraftState] = useState("");
+      setDraftRef = setDraftState;
+      return {
+        draft,
+        dirty: draft.length > 0,
+        saveState: "saved",
+        localDraftState: "idle",
+        error: "",
+        errorInfo: null,
+        conflict: false,
+        setDraft,
+        saveNow: asyncTrue,
+        flush: asyncTrue,
+        discard: noop,
+        loadClassroom: noop,
+        syncFromServer: noop,
+        hasPendingWork: returnFalse,
+        retryPending,
+      };
     }
   `);
 
@@ -672,7 +710,9 @@ async function mountUseClassroom({
   `);
 
   const reauthStubUrl = asModule(`
-    export async function reauthenticateInline() { return { ok: true }; }
+    let reauthFn = async () => ({ ok: true, method: "silent" });
+    export function __setReauth(fn) { reauthFn = fn; }
+    export function reauthenticateInline(returnTo) { return reauthFn(returnTo); }
   `);
 
   let hookCode = await compileTs("../hooks/use-classroom.ts");
@@ -725,9 +765,13 @@ async function mountUseClassroom({
 
   const reactMod = await import(reactStubUrl);
   const clientMod = await import(clientStubUrl);
+  const notesMod = await import(notesStubUrl);
+  const reauthMod = await import(reauthStubUrl);
   const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
   if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
+  notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
+  reauthMod.__setReauth(reauthImpl);
 
   const origWindow = globalThis.window;
   const origLocalStorage = globalThis.localStorage;
@@ -742,7 +786,11 @@ async function mountUseClassroom({
     setItem() {},
     removeItem() {},
   };
-  globalThis.location = { href: "http://localhost:3000/" };
+  globalThis.location = {
+    href: "http://localhost:3000/",
+    pathname: "/",
+    search: "",
+  };
 
   const { useClassroom: runClassroomHook } = await import(asModule(hookCode));
 
@@ -1148,6 +1196,99 @@ test("useClassroom unmount while newClassroom() is pending never invokes live.st
   } finally {
     mounted2.unmount();
     env2.restore();
+  }
+});
+
+test("useClassroom reauthenticate preserves structured auth state after popup-blocked failure and retries inline while keeping draft", async () => {
+  const clientSource = await compileTs("../lib/classroom-client.ts");
+  const typesSource = await compileTs("../lib/classroom-types.ts");
+  const pollingSource = await compileTs("../lib/classroom-polling.ts");
+  const semanticSource = await compileTs("../lib/semantic-translation.ts");
+  const realClientMod = await import(
+    asModule(
+      clientSource
+        .replaceAll('from "./classroom-types"', `from ${JSON.stringify(asModule(typesSource))}`)
+        .replaceAll('from "./classroom-polling"', `from ${JSON.stringify(asModule(pollingSource))}`)
+        .replaceAll('from "./semantic-translation"', `from ${JSON.stringify(asModule(semanticSource))}`),
+    )
+  );
+  const { isAuthRecoveryError } = realClientMod;
+
+  let loadCalls = 0;
+  let reauthCalls = 0;
+  let retryPendingCalls = 0;
+  const popupBlockedMessage =
+    "浏览器拦截了登录弹窗。请允许弹窗后重试，当前页面内容不会被清除。";
+
+  const mounted = await mountUseClassroom({
+    onRetryPendingNotes: () => {
+      retryPendingCalls++;
+    },
+    apiImpl: async (path) => {
+      if (path === "/api/classrooms") {
+        loadCalls++;
+        if (loadCalls === 1) {
+          const err = new Error("请先打开本地课堂。");
+          err.status = 401;
+          err.code = "LOCAL_SESSION_EXPIRED";
+          throw err;
+        }
+        return {
+          classrooms: [
+            {
+              id: "cls-recovered",
+              title: "微积分第 3 讲",
+              created_at: "2026-01-01T00:00:00.000Z",
+              notes: "",
+              revision: 1,
+            },
+          ],
+        };
+      }
+      return {};
+    },
+    reauthImpl: async () => {
+      reauthCalls++;
+      if (reauthCalls === 1) {
+        return { ok: false, message: popupBlockedMessage };
+      }
+      return { ok: true, method: "popup" };
+    },
+  });
+
+  try {
+    // Initial 401 load populates structured errorInfo
+    assert.equal(mounted.current.errorInfo?.status, 401);
+    assert.equal(mounted.current.errorInfo?.code, "LOCAL_SESSION_EXPIRED");
+    assert.equal(isAuthRecoveryError(mounted.current.errorInfo), true);
+
+    // User edits a local notes draft before reauthenticating
+    mounted.current.setNotes("待保存的课堂草稿：拉格朗日中值定理");
+    mounted.flushRender();
+    assert.equal(mounted.current.notes, "待保存的课堂草稿：拉格朗日中值定理");
+
+    // First reauth attempt is blocked by popup blocker -> structured auth state MUST remain intact
+    const firstResult = await mounted.current.reauthenticate();
+    mounted.flushRender();
+    assert.equal(firstResult, false);
+    assert.equal(mounted.current.errorInfo?.message, popupBlockedMessage);
+    assert.equal(mounted.current.errorInfo?.status, 401);
+    assert.equal(mounted.current.errorInfo?.code, "LOCAL_SESSION_EXPIRED");
+    assert.equal(isAuthRecoveryError(mounted.current.errorInfo), true);
+    assert.equal(mounted.current.notes, "待保存的课堂草稿：拉格朗日中值定理");
+
+    // Second inline retry succeeds -> error clears, classrooms reload, pending notes retry, draft preserved
+    const secondResult = await mounted.current.reauthenticate();
+    mounted.flushRender();
+    assert.equal(secondResult, true);
+    assert.equal(mounted.current.errorInfo, null);
+    assert.equal(mounted.current.error, "");
+    assert.equal(mounted.current.classrooms.length, 1);
+    assert.equal(mounted.current.classrooms[0].id, "cls-recovered");
+    assert.equal(retryPendingCalls, 1);
+    assert.equal(mounted.current.notes, "待保存的课堂草稿：拉格朗日中值定理");
+  } finally {
+    mounted.unmount();
   }
 });
 

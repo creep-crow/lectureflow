@@ -579,7 +579,43 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     export function downloadClassroom(data, options) {
       return globalThis.__testRecordDetail.recordDownload(data, options);
     }
+    export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+      if (error && typeof error === "object") {
+        return {
+          message: typeof error.message === "string" && error.message ? error.message : fallback,
+          status: typeof error.status === "number" ? error.status : undefined,
+          code: typeof error.code === "string" && error.code.trim() ? error.code.trim() : undefined,
+        };
+      }
+      return { message: typeof error === "string" && error ? error : fallback };
+    }
+    export function isAuthRecoveryError(error) {
+      if (!error) return false;
+      return error.status === 401 || ["LOCAL_SESSION_EXPIRED", "UNAUTHORIZED", "AUTH_REQUIRED", "SESSION_EXPIRED"].includes(error.code);
+    }
   `);
+
+  const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
+  let recoveryBannerSource = await readFile(
+    new URL("../components/recovery-banner.tsx", import.meta.url),
+    "utf8",
+  );
+  recoveryBannerSource = recoveryBannerSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/navigation-guard"', JSON.stringify(navGuardUrl));
+  const compiledBanner = ts.transpileModule(recoveryBannerSource, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const recoveryBannerUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n${compiledBanner}`,
+  );
 
   const nextNavShimUrl = asModule(`
     export function useParams() { return { id: "cls-1" }; }
@@ -643,6 +679,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
