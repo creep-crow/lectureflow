@@ -1,5 +1,6 @@
 "use client";
 import { RotateCcw, Save } from "lucide-react";
+import { LiveStatusRegion } from "@/components/live-status-region";
 import { MAX_NOTES_LENGTH, type NotesSaveState } from "@/lib/notes-autosave";
 
 export type NotesEditorProps = {
@@ -70,16 +71,15 @@ export function NotesEditor({
         }}
       />
       <div className="notes-actions">
-        <span
+        <LiveStatusRegion
+          as="span"
           className={
             "saved-label" +
             (hasError ? " is-error" : saving ? " is-saving" : "")
           }
-          role="status"
-          aria-live="polite"
         >
           {statusText}
-        </span>
+        </LiveStatusRegion>
         <div className="notes-btn-group">
           {dirty && hasError && (
             <button
@@ -87,7 +87,7 @@ export function NotesEditor({
               className="outline-btn notes-discard-btn"
               onClick={onDiscard}
             >
-              <RotateCcw size={13} />
+              <RotateCcw size={13} aria-hidden="true" />
               放弃更改
             </button>
           )}
@@ -97,7 +97,7 @@ export function NotesEditor({
             disabled={!canSave}
             onClick={() => void onSave()}
           >
-            <Save size={14} />
+            <Save size={14} aria-hidden="true" />
             {saving
               ? "保存中…"
               : saveState === "error" && !conflict && !overLimit
