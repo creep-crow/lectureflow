@@ -48,14 +48,14 @@ npm run verify:release
 
 ### 2. Multi-OS Unit Tests (`unit-tests` on `ubuntu-latest` and `windows-latest`)
 
-Runs the full `node --test` unit test suite:
+Runs the `node --test` unit test suite configured in `package.json` (covering audio, semantic processing, translation and streaming, connection handling, save queue, local runtime, MCP configuration, and installer/uninstaller behavior):
 
 ```sh
 npm test
 ```
 
-- On Linux/macOS, the 4 Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs` are skipped automatically (`process.platform !== 'win32'`).
-- On Windows (`windows-latest`), all unit tests execute, including the 4 Windows-only PowerShell uninstall tests.
+- On Linux/macOS, Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs` are skipped automatically (`process.platform !== 'win32'`).
+- On Windows (`windows-latest`), the full unit test suite executes, including the Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs`.
 
 ### 3. Local MCP Smoke Test (`mcp-smoke` on `ubuntu-latest`)
 

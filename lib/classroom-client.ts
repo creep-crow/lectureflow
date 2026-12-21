@@ -1,4 +1,8 @@
-import { formatTime, type ClassroomData } from "./classroom-types";
+import {
+  formatTime,
+  type ClassroomData,
+  type ClassroomPage,
+} from "./classroom-types";
 import { displaySegments } from "./semantic-translation";
 export class ApiError extends Error {
   constructor(
@@ -42,20 +46,34 @@ export async function api<T>(
     throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
   return data;
 }
-export async function readFullClassroom(id: string, signal?: AbortSignal) {
-  let first: ClassroomData | undefined,
+export async function readFullClassroom(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ClassroomData> {
+  let classroom: ClassroomData["classroom"] | undefined,
+    analyses: ClassroomData["analyses"] | undefined,
     cursor: number | null = 0;
   const segments: ClassroomData["segments"] = [];
   do {
-    const page: ClassroomData = await api(
-      `/api/classrooms/${encodeURIComponent(id)}?cursor=${cursor}`,
+    const page: ClassroomPage = await api(
+      `/api/classrooms/${encodeURIComponent(id)}?cursor=${cursor}${cursor > 0 ? "&meta=0" : ""}`,
       { signal },
     );
-    first ??= page;
+    if (classroom === undefined) {
+      if (!page.classroom || !page.analyses)
+        throw new ApiError(500, "服务返回了不完整的课堂数据，请重试。");
+      classroom = page.classroom;
+      analyses = page.analyses;
+    }
     segments.push(...page.segments);
     cursor = page.nextCursor;
   } while (cursor !== null);
-  return { ...first!, segments, nextCursor: null };
+  return {
+    classroom: classroom!,
+    segments,
+    analyses: analyses!,
+    nextCursor: null,
+  };
 }
 export function downloadClassroom(data: ClassroomData) {
   const text =

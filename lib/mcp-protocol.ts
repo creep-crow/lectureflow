@@ -4,7 +4,7 @@ export const MCP_BODY_LIMIT = 1_000_000;
 
 export const outputSchemas: Record<string, Record<string, unknown>> = {
   list_classrooms: { type: "object", properties: { classrooms: { type: "array", items: { type: "object" } } }, required: ["classrooms"] },
-  read_classroom: { type: "object", properties: { classroom: { type: "object" }, segments: { type: "array", items: { type: "object" } }, analyses: { type: "array", items: { type: "object" } }, nextCursor: { type: ["integer", "null"] } }, required: ["classroom", "segments", "analyses", "nextCursor"] },
+  read_classroom: { type: "object", properties: { classroom: { type: "object" }, segments: { type: "array", items: { type: "object" } }, analyses: { type: "array", items: { type: "object" } }, nextCursor: { type: ["integer", "null"] } }, required: ["segments", "nextCursor"] },
   read_notes: { type: "object", properties: { classroom_id: { type: "string" }, title: { type: "string" }, notes: { type: "string" }, analyses: { type: "array", items: { type: "object" } } }, required: ["classroom_id", "title", "notes", "analyses"] },
   save_classroom_analysis: { type: "object", properties: { id: { type: "string" }, classroom_id: { type: "string" }, title: { type: "string" }, content: { type: "string" }, created_at: { type: "string" } }, required: ["id", "classroom_id", "title", "content", "created_at"] },
 };
