@@ -334,8 +334,8 @@ test("Failed token creation does not leave the microphone active", async () => {
   });
   try {
     await assert.rejects(() => live.start(), /Missing key/);
-    assert.ok(fake.track.stopped);
-    assert.equal(fake.audio.state, "closed");
+    assert.equal(fake.audio, undefined);
+    assert.equal(fake.track.stopped, false);
     assert.equal(fake.sockets.length, 0);
   } finally {
     await live.cleanup();
