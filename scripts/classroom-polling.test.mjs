@@ -394,7 +394,8 @@ const migrationSql = await Promise.all(
     "../drizzle/0001_colorful_changeling.sql",
     "../drizzle/0002_confused_shadowcat.sql",
     "../drizzle/0003_warm_toad.sql",
-    "../drizzle/0004_first_jasper_sitwell.sql",
+    "../drizzle/0004_perfect_obadiah_stane.sql",
+    "../drizzle/0005_easy_cobalt_man.sql",
   ].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
 );
 

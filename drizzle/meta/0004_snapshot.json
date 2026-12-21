@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "49e88482-994c-47bb-90d8-4de006071087",
+  "id": "dc32c6c5-58ee-4b36-bfd6-93d241cb8b78",
   "prevId": "a08ab2a1-44f1-446f-9940-18731598d3ea",
   "tables": {
     "analyses": {
@@ -56,6 +56,15 @@
           "columns": [
             "classroom_id",
             "created_at"
+          ],
+          "isUnique": false
+        },
+        "idx_analyses_owner_classroom_created": {
+          "name": "idx_analyses_owner_classroom_created",
+          "columns": [
+            "owner",
+            "classroom_id",
+            "\"created_at\" desc"
           ],
           "isUnique": false
         }
@@ -126,14 +135,6 @@
           "autoincrement": false,
           "default": 0
         },
-        "segments_revision": {
-          "name": "segments_revision",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
-        },
         "deleted_at": {
           "name": "deleted_at",
           "type": "text",
@@ -150,6 +151,26 @@
             "created_at"
           ],
           "isUnique": false
+        },
+        "idx_classrooms_owner_active_created": {
+          "name": "idx_classrooms_owner_active_created",
+          "columns": [
+            "owner",
+            "\"created_at\" desc",
+            "\"id\" desc"
+          ],
+          "isUnique": false,
+          "where": "\"classrooms\".\"deleted_at\" IS NULL"
+        },
+        "idx_classrooms_owner_trash_deleted": {
+          "name": "idx_classrooms_owner_trash_deleted",
+          "columns": [
+            "owner",
+            "\"deleted_at\" desc",
+            "\"id\" desc"
+          ],
+          "isUnique": false,
+          "where": "\"classrooms\".\"deleted_at\" IS NOT NULL"
         }
       },
       "foreignKeys": {},
@@ -249,6 +270,15 @@
             "translation_anchor_id"
           ],
           "isUnique": false
+        },
+        "idx_segments_owner_classroom_seq": {
+          "name": "idx_segments_owner_classroom_seq",
+          "columns": [
+            "owner",
+            "classroom_id",
+            "seq"
+          ],
+          "isUnique": false
         }
       },
       "foreignKeys": {
@@ -279,6 +309,34 @@
     "columns": {}
   },
   "internal": {
-    "indexes": {}
+    "indexes": {
+      "idx_analyses_owner_classroom_created": {
+        "columns": {
+          "\"created_at\" desc": {
+            "isExpression": true
+          }
+        }
+      },
+      "idx_classrooms_owner_active_created": {
+        "columns": {
+          "\"created_at\" desc": {
+            "isExpression": true
+          },
+          "\"id\" desc": {
+            "isExpression": true
+          }
+        }
+      },
+      "idx_classrooms_owner_trash_deleted": {
+        "columns": {
+          "\"deleted_at\" desc": {
+            "isExpression": true
+          },
+          "\"id\" desc": {
+            "isExpression": true
+          }
+        }
+      }
+    }
   }
 }
