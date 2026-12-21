@@ -6,6 +6,10 @@ import {
 } from "./semantic-translation";
 
 export type CompletedTranslation = { english: string; chinese: string };
+export type DraftContext = {
+  completed: CompletedTranslation[];
+  lookback: string[];
+};
 export type TranslationSnapshot = Pick<
   Segment,
   "id" | "chinese" | "translation_group"
@@ -135,6 +139,64 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result.reverse();
 }
 
+/** Collect recent completed bilingual pairs and in-flight English lookback in source order within a shared budget. */
+export function draftContext(rows: Segment[], beforeId: string): DraftContext {
+  let before = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === beforeId) {
+      before = i;
+      break;
+    }
+  }
+  if (before <= 0) return { completed: [], lookback: [] };
+  const visited = new Map<string, Segment>();
+  const covered = new Set<string>();
+  const completed: CompletedTranslation[] = [];
+  const lookback: string[] = [];
+  let checkedDownTo = before;
+  let size = 4; // Reserve brackets for JSON.stringify(completed) + JSON.stringify(lookback).
+  for (let i = before - 1; i >= 0; i--) {
+    const row = rows[i];
+    visited.set(row.id, row);
+    if (!row.chinese) {
+      if (i < checkedDownTo) {
+        let k = i - 1;
+        while (k >= 0 && !rows[k].chinese) k--;
+        if (k >= 0) {
+          const ids = rows[k].translation_group;
+          if (ids?.length && ids[0] === rows[k].id) {
+            for (const id of ids) covered.add(id);
+          }
+        }
+        checkedDownTo = k;
+      }
+      if (covered.has(row.id)) continue;
+      const english = row.english.trim();
+      if (!english) continue;
+      const length = JSON.stringify(english).length + 1;
+      if (size + length > 11000 || completed.length + lookback.length === 8)
+        break;
+      lookback.push(english);
+      size += length;
+      if (completed.length + lookback.length === 8) break;
+      continue;
+    }
+    const ids = row.translation_group;
+    const english =
+      ids?.length && ids[0] === row.id && ids.every((id) => visited.has(id))
+        ? ids.map((id) => visited.get(id)!.english).join(" ")
+        : row.english;
+    const item = { english, chinese: row.chinese };
+    const length = JSON.stringify(item).length + 1;
+    if (size + length > 11000 || completed.length + lookback.length === 8)
+      break;
+    completed.push(item);
+    size += length;
+    if (completed.length + lookback.length === 8) break;
+  }
+  return { completed: completed.reverse(), lookback: lookback.reverse() };
+}
+
 /** Revisit whole existing groups, including the preceding thought, never half of a group. */
 export function refinementWindow(
   rows: Segment[],
@@ -246,18 +308,21 @@ type Callbacks = {
   translate: (
     fragment: Fragment,
     context: CompletedTranslation[],
+    lookback: string[],
   ) => Promise<string>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
   onRefined: (
     window: RefinementWindow,
     groups: TranslationGroup[],
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onPending: (drafts: number, refining: boolean) => void;
   onError: (message: string, ids: string[], stage: "draft" | "refine") => void;
 };
 
 /** Dispatch primary translation immediately. Polish only after drafts are visible. */
+const MAX_STALLED_REFINES = 3;
+
 export class FastTranslator {
   private pending = new Map<
     string,
@@ -265,10 +330,11 @@ export class FastTranslator {
   >();
   private tasks = new Set<Promise<void>>();
   private dirty = new Set<string>();
-  private refineTask?: Promise<void>;
+  private refineTask?: Promise<boolean>;
   private timer?: ReturnType<typeof setTimeout>;
   private dirtySince = 0;
   private refineFailed = false;
+  private stalledRefines = 0;
   private disposed = false;
   private finishing?: Promise<void>;
   constructor(
@@ -282,6 +348,7 @@ export class FastTranslator {
     if (this.disposed || this.has(fragment.id)) return;
     this.pending.set(fragment.id, { fragment, state: "queued" });
     this.pump();
+    if (this.dirty.size) this.scheduleRefinement();
   }
   private notify() {
     if (this.disposed) return;
@@ -297,12 +364,16 @@ export class FastTranslator {
       if (this.tasks.size >= limit) break;
       if (item.state !== "queued") continue;
       item.state = "active";
-      const context = completedContext(
+      const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
       );
       // Invocation precedes any segmentation timer, including for unfinished clauses.
-      const request = this.callbacks.translate(item.fragment, context);
+      const request = this.callbacks.translate(
+        item.fragment,
+        completed,
+        lookback,
+      );
       const task = (async () => {
         try {
           const translation = await request;
@@ -314,6 +385,7 @@ export class FastTranslator {
           this.dirty.add(item.fragment.id);
           this.dirtySince ||= Date.now();
           this.refineFailed = false;
+          this.stalledRefines = 0;
         } catch (error) {
           if (this.disposed) return;
           item.state = "failed";
@@ -337,6 +409,7 @@ export class FastTranslator {
   }
   private scheduleRefinement() {
     clearTimeout(this.timer);
+    this.timer = undefined;
     if (
       this.disposed ||
       this.finishing ||
@@ -360,30 +433,40 @@ export class FastTranslator {
       Math.max(0, Math.min(this.timing.debounce, maxWaitRemaining)),
     );
   }
-  private polish() {
+  private polish(): Promise<boolean> {
     if (this.refineTask) return this.refineTask;
-    if (this.disposed || !this.dirty.size) return Promise.resolve();
+    if (this.disposed || !this.dirty.size) return Promise.resolve(false);
     const window = refinementWindow(this.callbacks.snapshot(), this.dirty);
-    if (!window) return Promise.resolve(); // A failed initial translation separates windows.
+    if (!window) return Promise.resolve(false); // A failed initial translation separates windows.
     const ids = window.fragments.map((f) => f.id);
     const task = (async () => {
       try {
         const groups = await this.callbacks.refine(window);
-        if (this.disposed) return;
+        if (this.disposed) return false;
         validateGroups(window.fragments, groups, true);
-        if (!snapshotMatches(this.callbacks.snapshot(), window.expected))
-          return;
-        await this.callbacks.onRefined(window, groups);
+        if (!snapshotMatches(this.callbacks.snapshot(), window.expected)) {
+          this.handleStalledRefine(ids);
+          return false;
+        }
+        const applied = await this.callbacks.onRefined(window, groups);
+        if (this.disposed) return false;
+        if (!applied) {
+          this.handleStalledRefine(ids);
+          return false;
+        }
         ids.forEach((id) => this.dirty.delete(id));
         this.dirtySince = this.dirty.size ? Date.now() : 0;
+        this.stalledRefines = 0;
+        return true;
       } catch (error) {
-        if (this.disposed) return;
+        if (this.disposed) return false;
         this.refineFailed = true;
         this.callbacks.onError(
           error instanceof Error ? error.message : "译文整理失败。",
           ids,
           "refine",
         );
+        return false;
       }
     })().finally(() => {
       this.refineTask = undefined;
@@ -394,6 +477,16 @@ export class FastTranslator {
     this.notify();
     return task;
   }
+  private handleStalledRefine(ids: string[]) {
+    if (++this.stalledRefines >= MAX_STALLED_REFINES) {
+      this.refineFailed = true;
+      this.callbacks.onError(
+        "译文内容持续变化，暂未应用整理结果。",
+        ids,
+        "refine",
+      );
+    }
+  }
   retryRefinement(id: string) {
     this.retryRefinements([id]);
   }
@@ -402,6 +495,7 @@ export class FastTranslator {
     ids.forEach((id) => this.dirty.add(id));
     this.dirtySince ||= Date.now();
     this.refineFailed = false;
+    this.stalledRefines = 0;
     void this.polish();
   }
   finish() {
@@ -416,9 +510,8 @@ export class FastTranslator {
       await this.refineTask;
       // Failed initial translations and failed polishing are retried explicitly.
       while (this.dirty.size && !this.refineFailed && !this.disposed) {
-        const before = this.dirty.size;
+        if (!refinementWindow(this.callbacks.snapshot(), this.dirty)) break;
         await this.polish();
-        if (this.dirty.size === before) break;
       }
     })().finally(() => {
       this.finishing = undefined;
