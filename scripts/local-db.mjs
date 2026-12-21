@@ -18,6 +18,9 @@ export function inferLegacyMigrations(columns, indexes) {
   return ['0000_rapid_vulture.sql',
     ...(columns.segments.includes('translation_group') ? ['0001_colorful_changeling.sql'] : []),
     ...(columns.classrooms.includes('deleted_at') ? ['0002_confused_shadowcat.sql'] : []),
+    ...(columns.segments.includes('translation_anchor_id') && indexes.includes('idx_segments_classroom_anchor') ? ['0003_warm_toad.sql'] : []),
+    ...(indexes.includes('idx_analyses_owner_classroom_created') && indexes.includes('idx_classrooms_owner_active_created') && indexes.includes('idx_classrooms_owner_trash_deleted') && indexes.includes('idx_segments_owner_classroom_seq') ? ['0004_perfect_obadiah_stane.sql'] : []),
+    ...(columns.classrooms.includes('segments_revision') ? ['0005_easy_cobalt_man.sql'] : []),
   ];
 }
 

@@ -470,6 +470,7 @@ async function mountUseClassroom({
     export function useEffect(fn, deps) { return runtime.useEffect(fn, deps); }
     export function useCallback(fn, deps) { return runtime.useCallback(fn, deps); }
     export function useMemo(fn, deps) { return runtime.useMemo(fn, deps); }
+    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
   `);
 
   const clientStubUrl = asModule(`
@@ -483,6 +484,19 @@ async function mountUseClassroom({
     }
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
+    export function computeResumeBase(segments, elapsedMs, fresh) {
+      const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
+      return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+    }
+    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
+      if (!pendingIds || pendingIds.size === 0) return serverSegments;
+      const seen = new Set(serverSegments.map((s) => s.id));
+      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
+      return extra.length ? [...serverSegments, ...extra] : serverSegments;
+    }
+    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+      return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
+    }
     export async function readFullClassroom() {
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
@@ -496,6 +510,7 @@ async function mountUseClassroom({
       draft: "",
       dirty: false,
       saveState: "saved",
+      localDraftState: "idle",
       error: "",
       conflict: false,
       setDraft: noop,
@@ -505,6 +520,7 @@ async function mountUseClassroom({
       loadClassroom: noop,
       syncFromServer: noop,
       hasPendingWork: returnFalse,
+      retryPending: asyncTrue,
     };
     export function useNotesAutosave() {
       return stableNotes;
@@ -600,11 +616,47 @@ async function mountUseClassroom({
     export const TRANSLATION_MODEL = "deepseek-chat";
   `);
 
+  const localJournalStubUrl = asModule(`
+    export const localJournal = {
+      subscribe: () => () => {},
+      getStorageState: () => "unknown",
+      putSegment: async () => true,
+      awaitPendingWrites: async () => {},
+      deleteSegments: async () => true,
+      loadSegments: async () => [],
+    };
+  `);
+
+  const segmentSyncStubUrl = asModule(`
+    export function buildSegmentBatch() { return []; }
+    export function mergePendingSegments(serverSegments) {
+      return { merged: serverSegments, unsynced: [], alreadySyncedIds: [] };
+    }
+    export function reconcileBatchSendResult() {
+      return { confirmedIds: [], quarantined: [] };
+    }
+    export async function sendBatchWithIsolation() {
+      return { saved: [], quarantined: [] };
+    }
+    export function splitFinalizedUtterance(text, offsetMs) {
+      const trimmed = text.trim();
+      if (!trimmed) return [];
+      return [{ id: crypto.randomUUID(), offset_ms: offsetMs, english: trimmed, chinese: "" }];
+    }
+  `);
+
+  const reauthStubUrl = asModule(`
+    export async function reauthenticateInline() { return { ok: true }; }
+  `);
+
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
     ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(notesStubUrl)}`],
+    ['from "@/lib/local-journal"', `from ${JSON.stringify(localJournalStubUrl)}`],
+    ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
+    ['from "@/lib/reauth"', `from ${JSON.stringify(reauthStubUrl)}`],
     ['from "@/lib/classroom-polling"', `from ${JSON.stringify(pollingStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],

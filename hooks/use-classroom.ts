@@ -1,11 +1,26 @@
 "use client";
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import {
   api,
+  computeResumeBase,
   downloadClassroom,
   readFullClassroom,
+  refreshClassroomIfStale,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import {
+  localJournal,
+  type JournalStorageState,
+} from "@/lib/local-journal";
+import { splitFinalizedUtterance } from "@/lib/segment-sync";
+import { reauthenticateInline } from "@/lib/reauth";
 import {
   analysesChanged,
   buildClassroomPollPath,
@@ -124,6 +139,7 @@ export function useClassroom() {
     [unsaved, setUnsaved] = useState(0),
     [quarantined, setQuarantined] = useState<QuarantinedSegment[]>([]),
     [syncPaused, setSyncPaused] = useState(false),
+    [reauthenticating, setReauthenticating] = useState(false),
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
     [refining, setRefining] = useState(false),
@@ -136,6 +152,9 @@ export function useClassroom() {
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
     analysesRef = useRef<Analysis[]>([]),
+    statusRef = useRef<
+      "idle" | "connecting" | "live" | "reconnecting" | "stopping"
+    >("idle"),
     recorder = useRef<GeminiLive | GeminiChunks | null>(null),
     started = useRef(0),
     offset = useRef(0),
@@ -284,6 +303,9 @@ export function useClassroom() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
   const applyAnalyses = useCallback((next: Analysis[]) => {
     if (!analysesChanged(analysesRef.current, next)) return;
     analysesRef.current = next;
@@ -292,14 +314,22 @@ export function useClassroom() {
   const notesAutosave = useNotesAutosave({
     onSaved: (saved) => {
       if (currentRef.current?.id === saved.id) {
-        currentRef.current = saved;
-        setCurrent(saved);
+        const merged: Classroom = {
+          ...saved,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
+        currentRef.current = merged;
+        setCurrent(merged);
       }
     },
     onConflictLoaded: (latest) => {
       if (currentRef.current?.id === latest.classroom.id) {
-        currentRef.current = latest.classroom;
-        setCurrent(latest.classroom);
+        const merged: Classroom = {
+          ...latest.classroom,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
+        currentRef.current = merged;
+        setCurrent(merged);
         applyAnalyses(latest.analyses);
       }
     },
@@ -308,6 +338,7 @@ export function useClassroom() {
     draft: notes,
     dirty,
     saveState: notesSaveState,
+    localDraftState: notesLocalDraftState,
     error: notesError,
     conflict: notesConflict,
     setDraft: setNotes,
@@ -317,7 +348,13 @@ export function useClassroom() {
     loadClassroom: loadNotesForClassroom,
     syncFromServer: syncNotesFromServer,
     hasPendingWork: hasPendingNotes,
+    retryPending: retryPendingNotes,
   } = notesAutosave;
+  const journalStorageState = useSyncExternalStore(
+    localJournal.subscribe,
+    localJournal.getStorageState,
+    () => "unknown" as JournalStorageState,
+  );
   function setDemo(value: boolean) {
     demoRef.current = value;
     setDemoState(value);
@@ -414,16 +451,25 @@ export function useClassroom() {
       });
       const version = ++nextVersionRef.current;
       const seq = ++nextSeqRef.current;
+      const key = journalKey(classroomId, normalized.id);
       queue.current.set(normalized.id, {
         classroomId,
         segment: normalized,
         version,
         seq,
       });
+      if (quarantinedRef.current.some((item) => item.key === key)) {
+        syncQuarantinedState(
+          quarantinedRef.current.filter((item) => item.key !== key),
+        );
+        void getJournal()
+          .deleteQuarantined(classroomId, normalized.id)
+          .catch(() => undefined);
+      }
       setUnsaved(queue.current.size);
       void getJournal()
         .putPending({
-          key: journalKey(classroomId, normalized.id),
+          key,
           classroomId,
           segment: normalized,
           version,
@@ -432,7 +478,7 @@ export function useClassroom() {
         })
         .catch(() => undefined);
     },
-    [getJournal],
+    [getJournal, syncQuarantinedState],
   );
   const flush = useCallback(async () => {
     if (flushing.current) return flushing.current;
@@ -752,7 +798,14 @@ export function useClassroom() {
         if (!abort.signal.aborted) setBusy(false);
       }
     })();
-    const timer = setInterval(() => void flush(), 4000);
+    const timer = setInterval(() => {
+      void flush();
+      void retryPendingNotes();
+    }, 4000);
+    const handleOnline = () => {
+      void flush();
+      void retryPendingNotes();
+    };
     const unload = (e: BeforeUnloadEvent) => {
       if (
         queue.current.size ||
@@ -765,6 +818,7 @@ export function useClassroom() {
       }
     };
     const startRun = startRunRef;
+    window.addEventListener("online", handleOnline);
     window.addEventListener("beforeunload", unload);
     return () => {
       startRun.current++;
@@ -772,6 +826,7 @@ export function useClassroom() {
       loadAbort.current?.abort();
       connectAbortRef.current?.abort();
       clearInterval(timer);
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
       semantic.current?.dispose();
@@ -784,9 +839,22 @@ export function useClassroom() {
     hydrateJournal,
     pendingForClassroom,
     report,
+    retryPendingNotes,
     setElapsedBoundary,
     updateSegments,
   ]);
+  const isIdleForSegmentSync = useCallback(
+    () =>
+      statusRef.current === "idle" &&
+      !recorder.current &&
+      queue.current.size === 0 &&
+      !flushing.current &&
+      pendingRef.current === 0 &&
+      !quarantinedRef.current.some(
+        (q) => q.classroomId === currentRef.current?.id,
+      ),
+    [],
+  );
   const currentId = current?.id;
   useEffect(() => {
     return subscribeAudioDeviceChanges((audioInputs) => {
@@ -877,6 +945,7 @@ export function useClassroom() {
           currentRef.current?.id === id
             ? {
                 revision: currentRef.current.revision,
+                segmentsRevision: currentRef.current.segments_revision ?? 0,
                 analysisCount: analysesRef.current.length,
                 latestAnalysisId: analysesRef.current[0]?.id ?? "",
               }
@@ -898,17 +967,77 @@ export function useClassroom() {
         )
           return;
         applyAnalyses(data.analyses);
+        const segmentsChanged = hasNewerRevision(
+          currentRef.current?.segments_revision,
+          data.classroom.segments_revision ?? 0,
+        );
         if (
           !hasPendingNotes() &&
           hasNewerRevision(currentRef.current?.revision, data.classroom.revision)
         ) {
-          syncNotesFromServer(data.classroom);
-          setCurrent(data.classroom);
-          currentRef.current = data.classroom;
+          const merged: Classroom = {
+            ...data.classroom,
+            segments_revision: currentRef.current.segments_revision ?? 0,
+          };
+          syncNotesFromServer(merged);
+          setCurrent(merged);
+          currentRef.current = merged;
+        }
+        if (segmentsChanged && isIdleForSegmentSync()) {
+          const full = await readFullClassroom(id, requestSignal);
+          if (
+            signal.aborted ||
+            currentRef.current?.id !== id ||
+            demoRef.current ||
+            !isIdleForSegmentSync()
+          )
+            return;
+          const mergedSegments = mergePendingSegments(
+            full.segments,
+            pendingForClassroom(id),
+          );
+          updateSegments(() => mergedSegments);
+          applyAnalyses(full.analyses);
+          setElapsedBoundary(
+            clampSegmentOffset(
+              Math.max(
+                elapsedRef.current,
+                mergedSegments.at(-1)?.offset_ms || 0,
+              ),
+            ),
+          );
+          if (
+            !hasPendingNotes() &&
+            hasNewerRevision(
+              currentRef.current?.revision,
+              full.classroom.revision,
+            )
+          ) {
+            syncNotesFromServer(full.classroom);
+            setCurrent(full.classroom);
+            currentRef.current = full.classroom;
+          } else {
+            const merged: Classroom = {
+              ...currentRef.current,
+              segments_revision: full.classroom.segments_revision ?? 0,
+            };
+            setCurrent(merged);
+            currentRef.current = merged;
+          }
         }
       },
     });
-  }, [applyAnalyses, currentId, demo, hasPendingNotes, syncNotesFromServer]);
+  }, [
+    applyAnalyses,
+    currentId,
+    demo,
+    hasPendingNotes,
+    isIdleForSegmentSync,
+    pendingForClassroom,
+    setElapsedBoundary,
+    syncNotesFromServer,
+    updateSegments,
+  ]);
   async function loadClassroom(id: string): Promise<boolean> {
     if (status !== "idle" || unsaved || translationPending) {
       setError("请先停止听讲，并等待转写与翻译同步完成。");
@@ -998,14 +1127,79 @@ export function useClassroom() {
       }
       if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const id = c.id;
+      if (!fresh) {
+        const refreshed = await refreshClassroomIfStale({
+          classroom: c,
+          segments: segmentsRef.current,
+          analyses: analysesRef.current,
+        });
+        if (startRunRef.current !== runId || cancellingConnectRef.current)
+          return;
+        if (refreshed.changed && currentRef.current?.id === id) {
+          applyAnalyses(refreshed.analyses);
+          if (refreshed.segmentsReloaded) {
+            const pending = pendingForClassroom(id);
+            const hasQuarantined = quarantinedRef.current.some(
+              (q) => q.classroomId === id,
+            );
+            if (
+              pending.length === 0 &&
+              !hasQuarantined &&
+              !flushing.current &&
+              pendingRef.current === 0
+            ) {
+              const mergedSegments = mergePendingSegments(
+                refreshed.segments,
+                pending,
+              );
+              updateSegments(() => mergedSegments);
+              const syncedElapsed = clampSegmentOffset(
+                Math.max(
+                  previousElapsed,
+                  mergedSegments.at(-1)?.offset_ms || 0,
+                ),
+              );
+              previousElapsed = syncedElapsed;
+              previousElapsedRef.current = syncedElapsed;
+              elapsedRef.current = syncedElapsed;
+              if (
+                !hasPendingNotes() &&
+                hasNewerRevision(
+                  currentRef.current.revision,
+                  refreshed.classroom.revision,
+                )
+              ) {
+                syncNotesFromServer(refreshed.classroom);
+                currentRef.current = refreshed.classroom;
+                setCurrent(refreshed.classroom);
+              } else {
+                const merged: Classroom = {
+                  ...currentRef.current,
+                  segments_revision: refreshed.classroom.segments_revision ?? 0,
+                };
+                currentRef.current = merged;
+                setCurrent(merged);
+              }
+            } else {
+              const serverLast = refreshed.segments.at(-1)?.offset_ms;
+              if (serverLast !== undefined) {
+                elapsedRef.current = Math.max(
+                  elapsedRef.current,
+                  serverLast + 1000,
+                );
+              }
+            }
+          }
+        }
+      }
       const translator = semanticFor(id);
-      const last = segmentsRef.current.at(-1)?.offset_ms;
       // `elapsedRef.current` holds the previous session's end time for this classroom
-      // (or the last segment offset right after loadClassroom).
-      const resumeBase =
-        fresh || last === undefined
-          ? 0
-          : Math.max(last + 1000, elapsedRef.current);
+      // (or the last segment offset right after loadClassroom / resume refresh).
+      const resumeBase = computeResumeBase(
+        segmentsRef.current,
+        elapsedRef.current,
+        fresh,
+      );
       const startTime = performance.now();
       offset.current = resumeBase;
       started.current = startTime;
@@ -1032,17 +1226,15 @@ export function useClassroom() {
               Math.round(offset.current + deltaMs),
             ),
           );
-          elapsedRef.current = nextOffset;
-          const segment: Segment = {
-            id: crypto.randomUUID(),
-            offset_ms: nextOffset,
-            english: text.trim(),
-            chinese: "",
-          };
-          updateSegments((rows) => [...rows, segment]);
-          enqueue(id, segment);
+          const parts = splitFinalizedUtterance(text, nextOffset);
+          if (!parts.length) return;
+          elapsedRef.current = parts[parts.length - 1].offset_ms;
+          updateSegments((rows) => [...rows, ...parts]);
+          for (const segment of parts) {
+            enqueue(id, segment);
+            translator.append({ id: segment.id, text: segment.english });
+          }
           void flush();
-          translator.append({ id: segment.id, text: segment.english });
         },
         onInterim: (text) => {
           if (startRunRef.current !== runId) return;
@@ -1368,10 +1560,12 @@ export function useClassroom() {
     [segments],
   );
   const requeueQuarantined = useCallback(
-    async (classroomId?: string) => {
-      const targets = classroomId
-        ? quarantinedRef.current.filter((q) => q.classroomId === classroomId)
-        : quarantinedRef.current;
+    async (classroomId?: string, segmentId?: string) => {
+      const targets = quarantinedRef.current.filter(
+        (q) =>
+          (!classroomId || q.classroomId === classroomId) &&
+          (!segmentId || q.segment.id === segmentId),
+      );
       if (!targets.length) return true;
       const journal = getJournal();
       let allRestored = true;
@@ -1435,15 +1629,166 @@ export function useClassroom() {
     },
     [getJournal, report, syncQuarantinedState],
   );
-  function exportClassroom() {
-    downloadClassroom({
-      classroom: {
-        title: demo ? "示例课堂" : current?.title || "课堂",
-        notes,
-      },
-      segments,
-      analyses,
-    });
+  async function exportClassroom() {
+    const active = currentRef.current;
+    const draftNotes = notes;
+    if (demoRef.current || !active) {
+      downloadClassroom({
+        classroom: {
+          title: demoRef.current ? "示例课堂" : active?.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: segmentsRef.current,
+        analyses: analysesRef.current,
+      });
+      return;
+    }
+    try {
+      const refreshed = await refreshClassroomIfStale({
+        classroom: active,
+        segments: segmentsRef.current,
+        analyses: analysesRef.current,
+      });
+      const pending = pendingForClassroom(active.id);
+      const pendingIds = new Set(pending.map((item) => item.segment.id));
+      const quarantinedEntries: PendingJournalEntry[] = quarantinedRef.current
+        .filter(
+          (item) =>
+            item.classroomId === active.id && !pendingIds.has(item.segment.id),
+        )
+        .map((item, idx) => ({
+          key: item.key,
+          classroomId: item.classroomId,
+          segment: item.segment,
+          version: 0,
+          seq: -1000000 + idx,
+          updatedAt: item.quarantinedAt,
+        }));
+      const exportSegments = mergePendingSegments(refreshed.segments, [
+        ...quarantinedEntries,
+        ...pending,
+      ]);
+      if (
+        refreshed.changed &&
+        currentRef.current?.id === active.id &&
+        !demoRef.current
+      ) {
+        applyAnalyses(refreshed.analyses);
+        if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
+          const syncedSegments = mergePendingSegments(
+            refreshed.segments,
+            pendingForClassroom(active.id),
+          );
+          updateSegments(() => syncedSegments);
+          setElapsedBoundary(
+            clampSegmentOffset(
+              Math.max(
+                elapsedRef.current,
+                syncedSegments.at(-1)?.offset_ms || 0,
+              ),
+            ),
+          );
+          const merged: Classroom = {
+            ...currentRef.current,
+            title: refreshed.classroom.title,
+            segments_revision: refreshed.classroom.segments_revision ?? 0,
+          };
+          currentRef.current = merged;
+          setCurrent(merged);
+        }
+      }
+      downloadClassroom({
+        classroom: {
+          title: refreshed.classroom.title || active.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: exportSegments,
+        analyses: refreshed.analyses,
+      });
+    } catch {
+      const existingIds = new Set(segmentsRef.current.map((s) => s.id));
+      const extraQuarantined = quarantinedRef.current
+        .filter(
+          (item) =>
+            item.classroomId === active.id && !existingIds.has(item.segment.id),
+        )
+        .map((item) => item.segment);
+      const fallbackSegments = extraQuarantined.length
+        ? [...segmentsRef.current, ...extraQuarantined].sort(
+            (a, b) => a.offset_ms - b.offset_ms,
+          )
+        : segmentsRef.current;
+      downloadClassroom({
+        classroom: {
+          title: active.title || "课堂",
+          notes: draftNotes,
+        },
+        segments: fallbackSegments,
+        analyses: analysesRef.current,
+      });
+    }
+  }
+  async function retryQuarantinedSegment(segmentId: string) {
+    const classroomId = currentRef.current?.id;
+    blockedSync.current = false;
+    setSyncPaused(false);
+    setError("");
+    const restored = await requeueQuarantined(classroomId, segmentId);
+    const saved = await drainAllSaves();
+    return restored && saved;
+  }
+  async function dismissQuarantinedSegment(segmentId: string) {
+    const classroomId = currentRef.current?.id;
+    const targets = quarantinedRef.current.filter(
+      (item) =>
+        item.segment.id === segmentId &&
+        (!classroomId || item.classroomId === classroomId),
+    );
+    if (!targets.length) return;
+    const journal = getJournal();
+    for (const target of targets) {
+      await journal.deleteQuarantined(target.classroomId, target.segment.id);
+    }
+    const targetKeys = new Set(targets.map((item) => item.key));
+    syncQuarantinedState(
+      quarantinedRef.current.filter((item) => !targetKeys.has(item.key)),
+    );
+  }
+  async function reauthenticate() {
+    if (reauthenticating) return false;
+    setReauthenticating(true);
+    try {
+      const returnTo =
+        typeof location !== "undefined"
+          ? location.pathname + location.search
+          : "/";
+      const result = await reauthenticateInline(returnTo);
+      if (!result.ok) {
+        setError(result.message);
+        return false;
+      }
+      setError("");
+      if (!classrooms.length) {
+        try {
+          const list = await api<{ classrooms: Classroom[] }>("/api/classrooms");
+          setClassrooms(list.classrooms);
+          if (!currentRef.current) {
+            const id = new URL(location.href).searchParams.get("classroom");
+            if (id) {
+              const data = await readFullClassroom(id);
+              applyClassroomData(data);
+            }
+          }
+        } catch (e) {
+          report(e);
+        }
+      }
+      void flush();
+      void retryPendingNotes();
+      return true;
+    } finally {
+      setReauthenticating(false);
+    }
   }
   const retrySync = async () => {
     const id = currentRef.current?.id;
@@ -1494,8 +1839,14 @@ export function useClassroom() {
     setNotes,
     dirty,
     notesSaveState,
+    notesLocalDraftState,
     notesError,
     notesConflict,
+    journalStorageState,
+    retryQuarantinedSegment,
+    dismissQuarantinedSegment,
+    reauthenticate,
+    reauthenticating,
     error,
     setError,
     busy,

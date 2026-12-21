@@ -310,6 +310,15 @@ test("buildClassroomPollPath and isClassroomPollUnchanged handle lightweight pol
     }),
     "/api/classrooms/room-1?segments=0&knownRevision=7&knownAnalysisCount=2&knownLatestAnalysisId=req-2",
   );
+  assert.equal(
+    buildClassroomPollPath("room-1", {
+      revision: 7,
+      segmentsRevision: 4,
+      analysisCount: 2,
+      latestAnalysisId: "req-2",
+    }),
+    "/api/classrooms/room-1?segments=0&knownRevision=7&knownSegmentsRevision=4&knownAnalysisCount=2&knownLatestAnalysisId=req-2",
+  );
   assert.equal(buildClassroomPollPath("room-1"), "/api/classrooms/room-1?segments=0");
   assert.equal(isClassroomPollUnchanged({ unchanged: true }), true);
   assert.equal(
@@ -368,11 +377,16 @@ const storeCompiled = ts
     `from ${JSON.stringify(semanticStubUrl)}`,
   );
 
-const { createClassroom, readClassroom, readClassroomPoll, saveAnalysis } =
-  await import(
-    "data:text/javascript;base64," +
-      Buffer.from(storeCompiled).toString("base64"),
-  );
+const {
+  createClassroom,
+  readClassroom,
+  readClassroomPoll,
+  saveAnalysis,
+  saveSegments,
+} = await import(
+  "data:text/javascript;base64," +
+    Buffer.from(storeCompiled).toString("base64"),
+);
 
 const migrationSql = await Promise.all(
   [
@@ -380,6 +394,8 @@ const migrationSql = await Promise.all(
     "../drizzle/0001_colorful_changeling.sql",
     "../drizzle/0002_confused_shadowcat.sql",
     "../drizzle/0003_warm_toad.sql",
+    "../drizzle/0004_perfect_obadiah_stane.sql",
+    "../drizzle/0005_easy_cobalt_man.sql",
   ].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
 );
 
@@ -575,4 +591,255 @@ test("readClassroomPoll and analysesFor keep stable ordering for same-millisecon
     setTestDb(null);
     sqlite.close();
   }
+});
+
+test("Export freshness and resume test: Tab B refreshes Tab A's new segment, computes resumeBase >= 121000, and preserves unsaved note draft in Markdown", async () => {
+  const typesUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/classroom-types.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
+  const pollingUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(compiled).toString("base64");
+  const realSemanticUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/semantic-translation.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
+  const clientCompiled = ts
+    .transpileModule(
+      await readFile(
+        new URL("../lib/classroom-client.ts", import.meta.url),
+        "utf8",
+      ),
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+        },
+      },
+    )
+    .outputText.replace(
+      /from\s+["']\.\/classroom-types["']/g,
+      `from ${JSON.stringify(typesUrl)}`,
+    )
+    .replace(
+      /from\s+["']\.\/classroom-polling["']/g,
+      `from ${JSON.stringify(pollingUrl)}`,
+    )
+    .replace(
+      /from\s+["']\.\/semantic-translation["']/g,
+      `from ${JSON.stringify(realSemanticUrl)}`,
+    );
+  const { computeResumeBase, formatClassroomMarkdown, refreshClassroomIfStale } =
+    await import(
+      "data:text/javascript;base64," +
+        Buffer.from(clientCompiled).toString("base64"),
+    );
+
+  const { sqlite, d1 } = await createInMemoryD1();
+  setTestDb(d1);
+  try {
+    const owner = "owner-export";
+    const room = await createClassroom(owner, "Two-Tab Lecture");
+
+    // Both Tab A and Tab B open the classroom initially
+    const tabBInitial = await readClassroom(owner, room.id, 0, 100);
+    assert.equal(tabBInitial.classroom.segments_revision, 0);
+    assert.equal(tabBInitial.segments.length, 0);
+
+    // Tab A saves a new segment at offset_ms = 120000
+    await saveSegments(owner, room.id, [
+      {
+        id: crypto.randomUUID(),
+        offset_ms: 120000,
+        english: "New segment from Tab A.",
+        chinese: "来自标签页 A 的新片段。",
+        translation_group: [],
+      },
+    ]);
+
+    // Tab B has an unsaved local note draft and triggers export without manual page reload
+    const tabBUnsavedDraft = "Tab B unsaved local note draft";
+    const refreshed = await refreshClassroomIfStale({
+      classroom: tabBInitial.classroom,
+      segments: tabBInitial.segments,
+      analyses: tabBInitial.analyses,
+      pollFn: async (path) => {
+        const parsed = new URL(path, "http://localhost");
+        return readClassroomPoll(owner, room.id, {
+          revision: Number(parsed.searchParams.get("knownRevision")),
+          segmentsRevision: Number(
+            parsed.searchParams.get("knownSegmentsRevision"),
+          ),
+          analysisCount: Number(parsed.searchParams.get("knownAnalysisCount")),
+          latestAnalysisId:
+            parsed.searchParams.get("knownLatestAnalysisId") ?? "",
+        });
+      },
+      readFullFn: (id) => readClassroom(owner, id, 0, 100),
+    });
+
+    assert.equal(refreshed.changed, true);
+    assert.equal(refreshed.segmentsReloaded, true);
+    assert.equal(refreshed.classroom.segments_revision, 1);
+    assert.equal(refreshed.segments.length, 1);
+    assert.ok(computeResumeBase(refreshed.segments, 0, false) >= 121000);
+
+    const markdown = formatClassroomMarkdown({
+      classroom: {
+        title: refreshed.classroom.title,
+        notes: tabBUnsavedDraft,
+      },
+      segments: refreshed.segments,
+      analyses: refreshed.analyses,
+    });
+    assert.match(markdown, /New segment from Tab A\./);
+    assert.match(markdown, /来自标签页 A 的新片段。/);
+    assert.match(markdown, /Tab B unsaved local note draft/);
+  } finally {
+    setTestDb(null);
+    sqlite.close();
+  }
+});
+
+test("Export/reload merge preserves unacknowledged local segment versions over server snapshot and computes applyReloadTranslationErrors after merging", async () => {
+  const realSemanticUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/semantic-translation.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
+  const journalCompiled = ts
+    .transpileModule(
+      await readFile(
+        new URL("../lib/segment-journal.ts", import.meta.url),
+        "utf8",
+      ),
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+        },
+      },
+    )
+    .outputText.replace(
+      /from\s+["']\.\/semantic-translation["']/g,
+      `from ${JSON.stringify(realSemanticUrl)}`,
+    );
+  const { journalKey, mergePendingSegments } = await import(
+    "data:text/javascript;base64," +
+      Buffer.from(journalCompiled).toString("base64"),
+  );
+
+  // Server snapshot has s1 and s2 persisted without translations yet, plus s3 from another tab.
+  const serverSegments = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "First part",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "Second part",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s3",
+      offset_ms: 3000,
+      english: "From another tab",
+      chinese: "来自另一标签页",
+      translation_group: [],
+    },
+  ];
+
+  // Local unacknowledged pending queue has updated s1 with a grouped translation covering [s1, s2],
+  // plus a new local-only untranslated segment s4.
+  const pending = [
+    {
+      key: journalKey("room-1", "s1"),
+      classroomId: "room-1",
+      segment: {
+        id: "s1",
+        offset_ms: 1000,
+        english: "First part",
+        chinese: "本地未确认合并译文",
+        translation_group: ["s1", "s2"],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("room-1", "s4"),
+      classroomId: "room-1",
+      segment: {
+        id: "s4",
+        offset_ms: 4000,
+        english: "Local unsaved only",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 200,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.equal(merged.length, 4);
+  // Server snapshot must NOT overwrite unacknowledged local translation on s1.
+  assert.equal(merged[0].chinese, "本地未确认合并译文");
+  assert.deepEqual(merged[0].translation_group, ["s1", "s2"]);
+  // Server-only s3 from another tab is preserved.
+  assert.equal(merged[2].id, "s3");
+  assert.equal(merged[2].chinese, "来自另一标签页");
+  // applyReloadTranslationErrors computed AFTER merge: s1 and covered follower s2 have translationError=false,
+  // while uncovered untranslated s4 has translationError=true.
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.translationError]),
+    [
+      ["s1", false],
+      ["s2", false],
+      ["s3", false],
+      ["s4", true],
+    ],
+  );
 });

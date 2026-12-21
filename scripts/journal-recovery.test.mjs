@@ -47,9 +47,16 @@ const {
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
 const { guardClassroomLeave } = await import(navGuardUrl);
 
+const pollingUrl = asModule(
+  await compileTs("../lib/classroom-polling.ts", [
+    [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
+  ]),
+);
+
 const clientUrl = asModule(
   await compileTs("../lib/classroom-client.ts", [
     [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
+    [/from\s+"\.\/classroom-polling"/g, `from ${JSON.stringify(pollingUrl)}`],
     [
       /from\s+"\.\/semantic-translation"/g,
       `from ${JSON.stringify(semanticUrl)}`,

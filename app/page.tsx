@@ -56,6 +56,8 @@ import {
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
+import { formatTime } from "@/lib/classroom-types";
+import { isAuthErrorMessage } from "@/lib/reauth";
 
 export default function Home() {
   const router = useRouter();
@@ -488,25 +490,44 @@ export default function Home() {
             </button>
           </div>
         </section>
-        {c.error && (
+        {(c.error || (c.notesError && isAuthErrorMessage(c.notesError))) && (
           <div className="error-banner" role="alert">
             <span>
-              {c.error}
-              {c.error.includes("登录") && (
-                <a
+              {c.error || c.notesError}
+              {isAuthErrorMessage(c.error || c.notesError) && (
+                <button
+                  type="button"
                   className="login-link"
-                  href="/signin-with-chatgpt?return_to=/"
+                  disabled={c.reauthenticating}
+                  onClick={() => void c.reauthenticate()}
                 >
-                  登录课堂空间 →
-                </a>
+                  {c.reauthenticating ? "正在重新连接…" : "重新连接登录 →"}
+                </button>
               )}
             </span>
+            {c.error && (
+              <button
+                className="icon-btn"
+                aria-label="关闭提示"
+                onClick={() => c.setError("")}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+        {c.journalStorageState === "unavailable" && !c.demo && (
+          <div className="storage-warning-banner" role="alert">
+            <span>
+              浏览器本地存储不可用，离线或刷新页面可能丢失未同步内容，请及时导出 Markdown 备份。
+            </span>
             <button
-              className="icon-btn"
-              aria-label="关闭提示"
-              onClick={() => c.setError("")}
+              type="button"
+              className="outline-btn"
+              onClick={c.exportClassroom}
             >
-              <X size={14} aria-hidden="true" />
+              <Download size={14} aria-hidden="true" />
+              导出 Markdown
             </button>
           </div>
         )}
@@ -741,6 +762,55 @@ export default function Home() {
                 )}
               </div>
             )}
+            {c.quarantined.length > 0 && (
+              <div className="dead-letter-panel" role="region" aria-label="隔离的转写分段">
+                <div className="dead-letter-header">
+                  <strong>
+                    {c.quarantined.length} 段转写未能同步（已本地隔离，其余内容继续同步）
+                  </strong>
+                  <button
+                    type="button"
+                    className="outline-btn"
+                    onClick={c.exportClassroom}
+                  >
+                    <Download size={13} aria-hidden="true" />
+                    导出备份
+                  </button>
+                </div>
+                <ul className="dead-letter-list">
+                  {c.quarantined.map((item) => (
+                    <li key={item.key} className="dead-letter-item">
+                      <div className="dead-letter-copy">
+                        <span className="timestamp" lang="en">
+                          {formatTime(item.segment.offset_ms)}
+                        </span>
+                        <span className="dead-letter-reason">{item.reason}</span>
+                        <p className="dead-letter-preview" lang="en">
+                          {item.segment.english.slice(0, 140)}
+                          {item.segment.english.length > 140 ? "…" : ""}
+                        </p>
+                      </div>
+                      <div className="dead-letter-actions">
+                        <button
+                          type="button"
+                          className="outline-btn"
+                          onClick={() => void c.retryQuarantinedSegment(item.segment.id)}
+                        >
+                          重试同步
+                        </button>
+                        <button
+                          type="button"
+                          className="outline-btn"
+                          onClick={() => void c.dismissQuarantinedSegment(item.segment.id)}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {c.captureAlert && (
               <div
                 className={
@@ -930,12 +1000,14 @@ export default function Home() {
                     value={c.notes}
                     onChange={c.setNotes}
                     saveState={c.notesSaveState}
+                    localDraftState={c.notesLocalDraftState}
                     dirty={c.dirty}
                     error={c.notesError}
                     conflict={c.notesConflict}
                     disabled={c.busy}
                     onSave={c.saveNotes}
                     onDiscard={c.discardNotes}
+                    onExport={c.exportClassroom}
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (

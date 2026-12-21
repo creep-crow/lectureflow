@@ -112,6 +112,9 @@ const { POST: transcribePost } = await import(
   )
 );
 const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const classroomPollingUrl = asModule(
+  await compile("../lib/classroom-polling.ts"),
+);
 const semanticTranslationUrl = asModule(
   await compile("../lib/semantic-translation.ts"),
 );
@@ -119,6 +122,10 @@ const { api, ApiError } = await import(
   asModule(
     (await compile("../lib/classroom-client.ts"))
       .replace('from "./classroom-types"', "from " + JSON.stringify(classroomTypesUrl))
+      .replace(
+        'from "./classroom-polling"',
+        "from " + JSON.stringify(classroomPollingUrl),
+      )
       .replace(
         'from "./semantic-translation"',
         "from " + JSON.stringify(semanticTranslationUrl),

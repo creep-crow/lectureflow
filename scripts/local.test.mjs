@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
@@ -11,7 +11,7 @@ import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { spawn } from 'node:child_process';
 import { inferLegacyMigrations } from './local-db.mjs';
-import { allowedLocalRequest, safeReturn, startLocalServer } from './local-server.mjs';
+import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn, startLocalServer } from './local-server.mjs';
 import { acquireSetupLock, root, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
 import { trackLocalProcess } from './local-process.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
@@ -29,6 +29,31 @@ test('empty database has no legacy migrations to baseline', () => {
 test('old manual schema is recognized without replaying destructive CREATE statements', () => {
   assert.deepEqual(inferLegacyMigrations(columns, indexes), ['0000_rapid_vulture.sql']);
   assert.deepEqual(inferLegacyMigrations({ ...columns, segments: [...columns.segments, 'translation_group'], classrooms: [...columns.classrooms, 'deleted_at'] }, indexes), ['0000_rapid_vulture.sql', '0001_colorful_changeling.sql', '0002_confused_shadowcat.sql']);
+  assert.deepEqual(
+    inferLegacyMigrations(
+      {
+        ...columns,
+        segments: [...columns.segments, 'translation_group', 'translation_anchor_id'],
+        classrooms: [...columns.classrooms, 'deleted_at', 'segments_revision'],
+      },
+      [
+        ...indexes,
+        'idx_segments_classroom_anchor',
+        'idx_analyses_owner_classroom_created',
+        'idx_classrooms_owner_active_created',
+        'idx_classrooms_owner_trash_deleted',
+        'idx_segments_owner_classroom_seq',
+      ],
+    ),
+    [
+      '0000_rapid_vulture.sql',
+      '0001_colorful_changeling.sql',
+      '0002_confused_shadowcat.sql',
+      '0003_warm_toad.sql',
+      '0004_perfect_obadiah_stane.sql',
+      '0005_easy_cobalt_man.sql',
+    ],
+  );
 });
 test('partial schema or missing unique index stops migration without deleting data', () => {
   assert.throws(() => inferLegacyMigrations({ ...columns, analyses: [] }, indexes), /结构不完整/);
@@ -47,6 +72,22 @@ test('local login return path cannot redirect to an external site or auth loop',
 test('port validation preserves explicit ports and rejects privileged or invalid values', () => {
   assert.equal(validatePort('5180'), 5180);
   for (const value of ['0', '80', '65536', '5173garbage', 'http://localhost']) assert.throws(() => validatePort(value));
+});
+test('loadOrCreateLocalSecret persists across restarts with 0600 POSIX permissions', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-secret-'));
+  try {
+    const secretFile = path.join(dir, '.sites-runtime', 'local-session-secret');
+    const first = await loadOrCreateLocalSecret(secretFile);
+    assert.match(first, /^[0-9a-f]{64}$/);
+    const second = await loadOrCreateLocalSecret(secretFile);
+    assert.equal(second, first);
+    if (process.platform !== 'win32') {
+      const info = await stat(secretFile);
+      assert.equal(info.mode & 0o777, 0o600);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function bridge(messages, fetchImpl) {
@@ -878,6 +919,43 @@ test('startup cancellation between proxy listening and backend readiness release
   } finally {
     await ownedServer?.close();
     await lockHandle?.release();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('startLocalServer preserves session cookies across restarts when using secretPath alongside workerScript and onCreated', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-secret-restart-'));
+  let owned;
+  try {
+    const workerScript = await writeMockWorkerScript(tempDir);
+    const secretPath = path.join(tempDir, '.sites-runtime', 'local-session-secret');
+    const port1 = await allocateTestPort();
+    let createdHandle;
+    owned = await startLocalServer(port1, {
+      configPath: 'unused',
+      workerScript,
+      secretPath,
+      onCreated: handle => { createdHandle = handle; },
+    });
+    assert.equal(createdHandle, owned);
+
+    const sign = await fetch(`http://127.0.0.1:${port1}/signin-with-chatgpt?return_to=/`, { redirect: 'manual' });
+    assert.equal(sign.status, 302);
+    const cookie = sign.headers.get('set-cookie').split(';')[0];
+    await owned.close();
+    owned = undefined;
+
+    const port2 = await allocateTestPort();
+    owned = await startLocalServer(port2, {
+      configPath: 'unused',
+      workerScript,
+      secretPath,
+    });
+    const res = await fetch(`http://127.0.0.1:${port2}/api/classrooms`, { headers: { Cookie: cookie } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+  } finally {
+    await owned?.close();
     await rm(tempDir, { recursive: true, force: true });
   }
 });

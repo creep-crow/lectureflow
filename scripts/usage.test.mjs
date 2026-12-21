@@ -1184,7 +1184,7 @@ test("GeminiLive standby resumption rejection falls back to fresh session, attri
   ]);
 });
 
-test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {
+test("Drizzle migration 0006 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = await execAllMigrations(sqlite);
   const prefixes = files.map((f) => f.slice(0, 4));
@@ -1198,17 +1198,36 @@ test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store pers
     "Expected main's 0004_perfect_obadiah_stane.sql history to be preserved",
   );
   assert.ok(
-    files.some((f) => f.startsWith("0005_")),
-    "Expected 0005 migration for provider_usage",
+    files.includes("0005_easy_cobalt_man.sql"),
+    "Expected main's 0005_easy_cobalt_man.sql history to be preserved",
   );
+  assert.ok(
+    files.includes("0006_nappy_whizzer.sql"),
+    "Expected 0006_nappy_whizzer.sql migration for provider_usage",
+  );
+
+  const usageMigrationSql = await readFile(
+    path.join(root, "drizzle", "0006_nappy_whizzer.sql"),
+    "utf8",
+  );
+  assert.match(usageMigrationSql, /CREATE TABLE `provider_usage`/);
+  assert.match(usageMigrationSql, /idx_provider_usage_classroom_created/);
+  assert.match(usageMigrationSql, /idx_provider_usage_owner_created/);
 
   const journal = JSON.parse(
     await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"),
   );
   assert.equal(journal.entries[4]?.tag, "0004_perfect_obadiah_stane");
+  assert.equal(journal.entries[5]?.tag, "0005_easy_cobalt_man");
+  assert.equal(journal.entries[6]?.tag, "0006_nappy_whizzer");
+
+  const classroomColumns = sqlite
+    .prepare("PRAGMA table_info(classrooms)")
+    .all()
+    .map((r) => r.name);
   assert.ok(
-    journal.entries[5]?.tag?.startsWith("0005_"),
-    "Expected journal idx 5 to reference 0005 provider_usage migration",
+    classroomColumns.includes("segments_revision"),
+    "Expected classrooms.segments_revision column from 0005_easy_cobalt_man",
   );
 
   const indexes = sqlite
@@ -1345,16 +1364,16 @@ test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store pers
   sqlite.close();
 });
 
-test("Existing database at migration 0004 upgrades cleanly to 0005 without altering existing rows or indexes", async () => {
+test("Existing database at migration 0005 upgrades cleanly to 0006 without altering segments_revision, existing rows, or indexes", async () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = await listMigrationFiles();
-  const upTo0004 = files.filter((f) => f <= "0004_zzzz");
-  const after0004 = files.filter((f) => f > "0004_zzzz");
-  assert.equal(upTo0004.length, 5);
-  assert.ok(after0004.length >= 1);
+  const upTo0005 = files.filter((f) => f <= "0005_zzzz");
+  const after0005 = files.filter((f) => f > "0005_zzzz");
+  assert.equal(upTo0005.length, 6);
+  assert.deepEqual(after0005, ["0006_nappy_whizzer.sql"]);
 
-  // 1. Initialize database at 0004 (matching production main)
-  await execMigrationFiles(sqlite, upTo0004);
+  // 1. Initialize database at 0005 (matching production main with segments_revision)
+  await execMigrationFiles(sqlite, upTo0005);
 
   const owner = "owner-existing";
   const classroomId = crypto.randomUUID();
@@ -1363,9 +1382,9 @@ test("Existing database at migration 0004 upgrades cleanly to 0005 without alter
   const now = new Date().toISOString();
   sqlite
     .prepare(
-      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision) VALUES (?,?,?,?,?,?)",
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision) VALUES (?,?,?,?,?,?,?)",
     )
-    .run(classroomId, owner, "Existing Lecture", now, "Existing notes", 3);
+    .run(classroomId, owner, "Existing Lecture", now, "Existing notes", 3, 7);
   sqlite
     .prepare(
       "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
@@ -1377,12 +1396,14 @@ test("Existing database at migration 0004 upgrades cleanly to 0005 without alter
     )
     .run(analysisId, classroomId, owner, "Summary", "Key points", now);
 
-  // 2. Apply 0005+ migrations on top of existing 0004 database
-  await execMigrationFiles(sqlite, after0004);
+  // 2. Apply 0006 provider_usage migration on top of existing 0005 database
+  await execMigrationFiles(sqlite, after0005);
 
-  // 3. Verify existing rows and 0004 indexes are completely untouched
+  // 3. Verify existing rows (including segments_revision) and indexes are completely untouched
   const classroom = sqlite
-    .prepare("SELECT id, title, notes, revision FROM classrooms WHERE id = ?")
+    .prepare(
+      "SELECT id, title, notes, revision, segments_revision FROM classrooms WHERE id = ?",
+    )
     .get(classroomId);
   assert.deepEqual(
     { ...classroom },
@@ -1391,6 +1412,7 @@ test("Existing database at migration 0004 upgrades cleanly to 0005 without alter
       title: "Existing Lecture",
       notes: "Existing notes",
       revision: 3,
+      segments_revision: 7,
     },
   );
   const segment = sqlite
