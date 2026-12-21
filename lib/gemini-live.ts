@@ -1,7 +1,9 @@
 import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
 
 type Callbacks = {
-  token: () => Promise<{ token: string; model: string; config: unknown }>;
+  token: (
+    signal?: AbortSignal,
+  ) => Promise<{ token: string; model: string; config: unknown }>;
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
@@ -147,6 +149,11 @@ export class GeminiLive {
   private watchdogTimer?: ReturnType<typeof setInterval>;
   private connectingReject?: (e: Error) => void;
   private standbyReject?: (e: Error) => void;
+  private tokenAbort?: AbortController;
+  private standbyTokenAbort?: AbortController;
+  private terminalError?: string;
+  private stopPromise?: Promise<void>;
+  private cleanupPromise?: Promise<void>;
   private lastServerMessageAt = 0;
   private activeSpeechSince: number | null = null;
   private bufferedStallSince: number | null = null;
@@ -168,6 +175,7 @@ export class GeminiLive {
   }
 
   async start(deviceId = "") {
+    this.terminalError = undefined;
     this.active = true;
     this.socketState.clear();
     this.deferredFinals = [];
@@ -178,6 +186,11 @@ export class GeminiLive {
     this.handoffOverlap = [];
     this.callbacks.onState("connecting");
     try {
+      await this.connect(false);
+      if (!this.active) {
+        if (this.cleanupPromise) await this.cleanupPromise;
+        return;
+      }
       const started = await this.mic.start(deviceId, {
         onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
         onFrame: (bytes, level) => {
@@ -212,11 +225,16 @@ export class GeminiLive {
       });
       if (!started || !this.active) {
         if (started) await this.mic.release();
+        if (this.cleanupPromise) await this.cleanupPromise;
+        else if (this.socket || this.standbySocket)
+          await this.cleanup(this.terminalError);
         return;
       }
-      await this.connect();
+      if (this.ready && !this.reconnecting) {
+        this.callbacks.onState("live");
+      }
     } catch (e) {
-      await this.cleanup();
+      await this.cleanup(this.terminalError);
       throw mapMicError(e);
     }
   }
@@ -576,8 +594,39 @@ export class GeminiLive {
     }
   }
 
-  private async connect() {
-    const session = await this.callbacks.token();
+  private fetchToken(): Promise<{
+    token: string;
+    model: string;
+    config: unknown;
+  }> {
+    const controller = new AbortController();
+    this.tokenAbort = controller;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = (error: Error) => {
+        controller.abort(error);
+        finish(() => reject(error));
+      };
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (this.tokenAbort === controller) this.tokenAbort = undefined;
+        if (this.connectingReject === onAbort)
+          this.connectingReject = undefined;
+        fn();
+      };
+      this.connectingReject = onAbort;
+      Promise.resolve()
+        .then(() => this.callbacks.token(controller.signal))
+        .then(
+          (session) => finish(() => resolve(session)),
+          (error) => finish(() => reject(error)),
+        );
+    });
+  }
+
+  private async connect(emitLive = true) {
+    const session = await this.fetchToken();
     if (!this.active) return;
     const usedHandle = this.resumeHandle;
     await new Promise<void>((resolve, reject) => {
@@ -591,7 +640,9 @@ export class GeminiLive {
         if (settled) return;
         settled = true;
         clearTimeout(this.timer);
-        this.connectingReject = undefined;
+        this.timer = undefined;
+        if (this.connectingReject === onAbort)
+          this.connectingReject = undefined;
         if (this.socket === ws) this.socket = undefined;
         ws.onclose = null;
         ws.onmessage = null;
@@ -604,7 +655,8 @@ export class GeminiLive {
         }
         reject(error);
       };
-      this.connectingReject = (err) => failConnect(err);
+      const onAbort = (err: Error) => failConnect(err);
+      this.connectingReject = onAbort;
       this.timer = setTimeout(
         () =>
           failConnect(
@@ -640,10 +692,12 @@ export class GeminiLive {
             if (message.setupComplete && !settled && isCurrent) {
               settled = true;
               clearTimeout(this.timer);
-              this.connectingReject = undefined;
+              this.timer = undefined;
+              if (this.connectingReject === onAbort)
+                this.connectingReject = undefined;
               this.ready = true;
               this.startWatchdog();
-              this.callbacks.onState("live");
+              if (emitLive) this.callbacks.onState("live");
               const buffered = this.ringBuffer.drain();
               if (this.reconnecting || buffered.length > 0) {
                 this.armDedupBoundary();
@@ -659,12 +713,9 @@ export class GeminiLive {
           })
           .catch(() => {
             if (this.draining.has(ws)) return;
-            if (!settled)
-              failConnect(
-                new Error("Gemini 返回了无法解析的数据，已停止采集。"),
-              );
-            else if (this.socket === ws)
+            if (this.socket === ws) {
               this.fail("Gemini 返回了无法解析的数据，已停止采集。");
+            }
           });
       };
       ws.onerror = () => {
@@ -715,6 +766,9 @@ export class GeminiLive {
   private abortStandby(): void {
     clearTimeout(this.standbyTimer);
     this.standbyTimer = undefined;
+    const standbyAbort = this.standbyTokenAbort;
+    this.standbyTokenAbort = undefined;
+    standbyAbort?.abort(new Error("备用连接已取消。"));
     this.standbyReject?.(new Error("备用连接已取消。"));
     this.standbyReject = undefined;
     if (this.standbySocket) {
@@ -729,7 +783,16 @@ export class GeminiLive {
   }
 
   private async openStandbySocket(usedHandle?: string): Promise<void> {
-    const session = await this.callbacks.token();
+    const controller = new AbortController();
+    this.standbyTokenAbort = controller;
+    let session: { token: string; model: string; config: unknown };
+    try {
+      session = await this.callbacks.token(controller.signal);
+    } finally {
+      if (this.standbyTokenAbort === controller) {
+        this.standbyTokenAbort = undefined;
+      }
+    }
     if (!this.active || !this.handoffInProgress) return;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(
@@ -977,7 +1040,7 @@ export class GeminiLive {
         attempt++;
         const hadHandle = Boolean(this.resumeHandle);
         try {
-          await this.connect();
+          await this.connect(true);
           return;
         } catch (e) {
           last = e;
@@ -1002,31 +1065,51 @@ export class GeminiLive {
   }
 
   private fail(message: string) {
-    this.commitPendingInterim();
-    this.callbacks.onError(message);
-    void this.cleanup();
-  }
-
-  async stop() {
-    if (!this.active) return;
-    this.abortStandby();
-    this.cancelReconnectSleep();
-    await this.mic.flush();
-    this.mic.stopTracks();
-    this.active = false;
-    this.stopWatchdog();
-    if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
-      this.sendPacket(
-        this.socket,
-        JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
-      );
-      await new Promise((r) => setTimeout(r, 1500));
+    if (this.terminalError === undefined) {
+      this.terminalError = message;
+      this.commitPendingInterim();
+      this.callbacks.onError(message);
     }
-    this.commitPendingInterim();
-    await this.cleanup();
+    void this.cleanup(message);
   }
 
-  async cleanup() {
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.cleanupPromise) return this.cleanupPromise;
+    if (!this.active) return Promise.resolve();
+    const run = (async () => {
+      this.abortStandby();
+      this.cancelReconnectSleep();
+      await this.mic.flush();
+      this.mic.stopTracks();
+      this.active = false;
+      this.stopWatchdog();
+      if (this.ready && this.socket?.readyState === WebSocket.OPEN) {
+        this.sendPacket(
+          this.socket,
+          JSON.stringify({ realtimeInput: { audioStreamEnd: true } }),
+        );
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      this.commitPendingInterim();
+      await this.cleanup();
+    })().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+    return run;
+  }
+
+  cleanup(reason?: string): Promise<void> {
+    if (this.cleanupPromise) return this.cleanupPromise;
+    const run = this.performCleanup(reason).finally(() => {
+      if (this.cleanupPromise === run) this.cleanupPromise = undefined;
+    });
+    this.cleanupPromise = run;
+    return run;
+  }
+
+  private async performCleanup(reason?: string) {
     this.active = false;
     this.ready = false;
     this.stopWatchdog();
@@ -1034,8 +1117,15 @@ export class GeminiLive {
     this.cancelReconnectSleep();
     clearTimeout(this.timer);
     this.timer = undefined;
-    this.connectingReject?.(new Error("连接已取消。"));
+    const rejectError = new Error(
+      reason ?? this.terminalError ?? "连接已取消。",
+    );
+    const tokenAbort = this.tokenAbort;
+    this.tokenAbort = undefined;
+    tokenAbort?.abort(rejectError);
+    const rejectConnecting = this.connectingReject;
     this.connectingReject = undefined;
+    rejectConnecting?.(rejectError);
     for (const [ws, t] of this.draining) {
       clearTimeout(t);
       ws.onclose = null;
