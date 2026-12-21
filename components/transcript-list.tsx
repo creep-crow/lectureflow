@@ -1,7 +1,7 @@
 "use client";
 import { memo } from "react";
-import { RefreshCw } from "lucide-react";
-import { formatTime, type Segment } from "@/lib/classroom-types";
+import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
+import type { Segment } from "@/lib/classroom-types";
 
 export const TranscriptRow = memo(function TranscriptRow({
   segment,
@@ -13,37 +13,12 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryTranslation: (segment: Segment) => void;
 }) {
   return (
-    <article className="transcript-row">
-      <span className="timestamp">{formatTime(segment.offset_ms)}</span>
-      <div>
-        <p className="english">{segment.english}</p>
-        {showTranslation &&
-          (segment.chinese ? (
-            <>
-              <p className="chinese">{segment.chinese}</p>
-              {segment.refinementError && (
-                <button
-                  className="translation-retry"
-                  onClick={() => onRetryTranslation(segment)}
-                >
-                  <RefreshCw size={11} />
-                  初译已保留 · 重试整理译文
-                </button>
-              )}
-            </>
-          ) : segment.translationError ? (
-            <button
-              className="translation-retry"
-              onClick={() => onRetryTranslation(segment)}
-            >
-              <RefreshCw size={11} />
-              翻译失败 · 重试此段
-            </button>
-          ) : (
-            <p className="chinese pending">正在翻译，完成后立即显示…</p>
-          ))}
-      </div>
-    </article>
+    <BilingualTranscriptRow
+      segment={segment}
+      showTranslation={showTranslation}
+      variant="live"
+      onRetryTranslation={onRetryTranslation}
+    />
   );
 });
 

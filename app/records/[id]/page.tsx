@@ -4,9 +4,10 @@ import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
+import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
 import { displaySegments } from "@/lib/semantic-translation";
-import { formatTime, type ClassroomData } from "@/lib/classroom-types";
+import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
@@ -91,17 +92,12 @@ export default function RecordDetail() {
               </div>
               {data.segments.length ? (
                 visibleSegments.map((segment) => (
-                  <article className="record-transcript" key={segment.id}>
-                    <span>{formatTime(segment.offset_ms)}</span>
-                    <div>
-                      <p>{segment.english}</p>
-                      {translation && (
-                        <p className="record-chinese">
-                          {segment.chinese || "这段尚未保存翻译。"}
-                        </p>
-                      )}
-                    </div>
-                  </article>
+                  <BilingualTranscriptRow
+                    key={segment.id}
+                    segment={segment}
+                    showTranslation={translation}
+                    variant="archive"
+                  />
                 ))
               ) : (
                 <p className="record-placeholder">这堂课还没有转写内容。</p>
