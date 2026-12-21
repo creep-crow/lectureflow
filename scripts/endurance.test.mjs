@@ -730,7 +730,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
           included,
         );
         assert.equal(drained, true, "drainSaves must succeed before committing refinement");
-        if (!modules.snapshotMatches(segments, window.expected)) return;
+        if (!modules.snapshotMatches(segments, window.expected)) return false;
 
         const touchesExistingGroup = window.expected.some(
           (r) =>
@@ -759,6 +759,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         for (const r of window.expected) persistedGroupedIds.add(r.id);
         segments = nextRows;
         refinementRuns++;
+        return true;
       },
       onPending: (drafts, refining) => {
         if (drafts > maxDraftBacklog) maxDraftBacklog = drafts;
@@ -1268,12 +1269,16 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
   try {
     await recorder.start();
 
-    // Emit 10 normal speech chunks (~6s each) with transient single-attempt failures
+    // Emit 10 normal speech chunks (~5.9s each, ending with 0.77s silence pause) with transient single-attempt failures
     for (let c = 0; c < 10; c++) {
-      // 47 frames * 4096 bytes = 192,512 bytes >= 192,000 bytes (6s at 16kHz 16-bit)
-      for (let f = 0; f < 47; f++) {
+      // 40 speech frames + 6 silent frames = 188,416 bytes (< 6s forced cutoff) with 24,576 bytes silence (>= 0.7s)
+      for (let f = 0; f < 40; f++) {
         await clock.advance(128);
         fake.emitFrame(0.3, 4096);
+      }
+      for (let s = 0; s < 6; s++) {
+        await clock.advance(128);
+        fake.emitFrame(0.0001, 4096);
       }
       await clock.flushMicrotasks(12);
     }
