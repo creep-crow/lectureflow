@@ -85,6 +85,7 @@ export function ConnectionSettings({
   missingKeys,
   devices,
   locked,
+  translationLocked,
   onApply,
   onClear,
 }: {
@@ -93,9 +94,11 @@ export function ConnectionSettings({
   missingKeys?: MissingConnectionKeys | null;
   devices: MediaDeviceInfo[];
   locked: boolean;
+  translationLocked?: boolean;
   onApply: (settings: Settings, shouldStart?: boolean) => void;
   onClear: () => Settings;
 }) {
+  const translationDisabled = translationLocked ?? locked;
   const idPrefix = useId();
   const geminiKeyId = `${idPrefix}-gemini-key`;
   const geminiKeyErrorId = `${idPrefix}-gemini-key-error`;
@@ -376,7 +379,10 @@ export function ConnectionSettings({
             {fieldErrors.geminiKey}
           </FieldError>
         </Field>
-        <fieldset className="translation-settings" disabled={locked}>
+        <fieldset
+          className="translation-settings"
+          disabled={translationDisabled}
+        >
           <legend>翻译服务</legend>
           <div className="preset-row">
             <span className="preset-label">服务预设</span>
@@ -633,7 +639,7 @@ export function ConnectionSettings({
               <FieldLabel htmlFor={protocolId}>接口格式</FieldLabel>
               <select
                 id={protocolId}
-                disabled={locked}
+                disabled={translationDisabled}
                 value={draft.translationProtocol}
                 onChange={(e) => {
                   const translationProtocol = e.target
@@ -665,7 +671,7 @@ export function ConnectionSettings({
                 id={urlId}
                 type="url"
                 required
-                disabled={locked}
+                disabled={translationDisabled}
                 aria-invalid={Boolean(fieldErrors.translationUrl) || undefined}
                 aria-describedby={joinDescribedBy(
                   draft.translationProtocol === "openai" && urlHelpId,
@@ -695,7 +701,7 @@ export function ConnectionSettings({
             <label className="settings-toggle">
               <input
                 type="checkbox"
-                disabled={locked}
+                disabled={translationDisabled}
                 checked={draft.translationStream}
                 onChange={(e) =>
                   setDraft({ ...draft, translationStream: e.target.checked })
@@ -707,7 +713,7 @@ export function ConnectionSettings({
               <FieldLabel htmlFor={thinkingId}>思考模式</FieldLabel>
               <select
                 id={thinkingId}
-                disabled={locked}
+                disabled={translationDisabled}
                 aria-describedby={thinkingHelpId}
                 value={
                   !draft.translationThinkingControl
@@ -739,7 +745,7 @@ export function ConnectionSettings({
               <FieldLabel htmlFor={concurrencyId}>翻译最大并发</FieldLabel>
               <select
                 id={concurrencyId}
-                disabled={locked}
+                disabled={translationDisabled}
                 aria-describedby={concurrencyHelpId}
                 value={draft.translationConcurrency}
                 onChange={(e) =>
@@ -772,9 +778,13 @@ export function ConnectionSettings({
           点击“{missingKeys ? "保存并开始听讲" : "保存并应用"}
           ”后将同步保存到当前浏览器并立即生效；直接关闭不会修改已保存的设置。密钥仅保存在此浏览器本地存储，不写入课堂记录。
         </p>
-        {locked && (
-          <p className="settings-help">请停止听讲并等待翻译完成后更改连接。</p>
-        )}
+        {locked ? (
+          <p className="settings-help">请先停止听讲后再更改连接设置。</p>
+        ) : translationDisabled ? (
+          <p className="settings-help">
+            翻译队列仍在后台同步；当前可切换转写方式与录音设置，翻译服务参数需等待同步完成后修改。
+          </p>
+        ) : null}
         <FieldError className="form-error">{error}</FieldError>
         <div className="connection-actions">
           <button
@@ -798,7 +808,7 @@ export function ConnectionSettings({
                 type="button"
                 variant="destructive"
                 className="clear-settings-btn"
-                disabled={locked || fetching}
+                disabled={translationDisabled || fetching}
               >
                 <Trash2 size={15} aria-hidden="true" />
                 清除已保存的设置与密钥

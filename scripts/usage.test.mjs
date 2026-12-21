@@ -68,11 +68,14 @@ const micStubUrl = asModule(`
       globalThis.__TEST_LAST_MIC__ = this;
       return true;
     }
+    isRunning() { return true; }
     async flush() {}
     stopTracks() {}
     async release() {}
   }
   export function bytesToBase64(b) { return Buffer.from(b).toString("base64"); }
+  export function isAuthFailure() { return false; }
+  export function isMicHardwareError() { return false; }
   export function mapMicError(e) { return e; }
 `);
 

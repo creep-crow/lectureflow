@@ -1,10 +1,20 @@
 import {
   MicCapture,
   bytesToBase64,
+  isAuthFailure,
+  isMicHardwareError,
   mapMicError,
+  type BufferedPcmFrame,
   type CaptureHealthEvent,
   type MicCaptureOptions,
 } from "./mic-capture";
+
+export type LiveFallbackHandoff = {
+  mic?: MicCapture;
+  bufferedPcm: BufferedPcmFrame[];
+  reason: string;
+  error?: unknown;
+};
 
 const SPEECH_LEVEL_THRESHOLD = 0.004;
 const PCM_BYTES_PER_SECOND = 16000 * 2;
@@ -95,6 +105,7 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onFallback?: (handoff: LiveFallbackHandoff) => void | Promise<void>;
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
@@ -200,8 +211,13 @@ function isPermanentClientError(error: unknown): boolean {
   );
 }
 
-export class AudioRingBuffer {
-  private buffer: (string | undefined)[];
+type BufferedAudioFrame = {
+  packet: string;
+  pcm?: BufferedPcmFrame;
+};
+
+export class AudioRingBuffer<T = string> {
+  private buffer: (T | undefined)[];
   private head = 0;
   private tail = 0;
   private count = 0;
@@ -210,7 +226,7 @@ export class AudioRingBuffer {
   constructor(
     public readonly capacity: number = DEFAULT_OPTIONS.ringBufferCapacity,
   ) {
-    this.buffer = new Array<string | undefined>(Math.max(1, capacity));
+    this.buffer = new Array<T | undefined>(Math.max(1, capacity));
   }
 
   get length(): number {
@@ -221,7 +237,7 @@ export class AudioRingBuffer {
     return this.droppedFrames;
   }
 
-  push(packet: string): void {
+  push(packet: T): void {
     this.buffer[this.tail] = packet;
     this.tail = (this.tail + 1) % this.buffer.length;
     if (this.count === this.buffer.length) {
@@ -232,12 +248,12 @@ export class AudioRingBuffer {
     }
   }
 
-  drain(): string[] {
+  drain(): T[] {
     if (this.count === 0) return [];
-    const out = new Array<string>(this.count);
+    const out = new Array<T>(this.count);
     for (let i = 0; i < this.count; i++) {
       const idx = (this.head + i) % this.buffer.length;
-      out[i] = this.buffer[idx] as string;
+      out[i] = this.buffer[idx] as T;
       this.buffer[idx] = undefined;
     }
     this.head = 0;
@@ -273,12 +289,13 @@ export class GeminiLive {
   private active = false;
   private stopping = false;
   private ready = false;
+  private detached = false;
   private reconnecting = false;
   private reconnectPromise?: Promise<void>;
   private handoffInProgress = false;
   private handoffPromise?: Promise<void>;
-  private ringBuffer: AudioRingBuffer;
-  private handoffOverlap: string[] = [];
+  private ringBuffer: AudioRingBuffer<BufferedAudioFrame>;
+  private handoffOverlap: BufferedAudioFrame[] = [];
   private resumeHandle?: string;
   private pendingInterim = "";
   private pendingSpeechAt: number | null = null;
@@ -298,7 +315,7 @@ export class GeminiLive {
   private socketUsage = new Map<WebSocket, SocketUsageState>();
   private speaking = false;
   private silenceBytes = 0;
-  private preRoll: Uint8Array[] = [];
+  private preRoll: { bytes: Uint8Array; rawLevel: number }[] = [];
   private sessionReconnects = 0;
   private reconnectTimestamps: number[] = [];
   private tokenAbort?: AbortController;
@@ -349,7 +366,9 @@ export class GeminiLive {
       handoffDrainMs: options.handoffDrainMs ?? DEFAULT_OPTIONS.handoffDrainMs,
       dedupeWindowMs: options.dedupeWindowMs ?? DEFAULT_OPTIONS.dedupeWindowMs,
     };
-    this.ringBuffer = new AudioRingBuffer(this.options.ringBufferCapacity);
+    this.ringBuffer = new AudioRingBuffer<BufferedAudioFrame>(
+      this.options.ringBufferCapacity,
+    );
     this.mic = new MicCapture(callbacks.onLevel, options.mic);
     this.silenceThreshold = options.silenceThreshold ?? SPEECH_LEVEL_THRESHOLD;
     const hangoverMs = options.hangoverMs ?? 800;
@@ -473,7 +492,12 @@ export class GeminiLive {
     this.preRoll = [];
   }
 
-  private sendAudioFrame(bytes: Uint8Array, level = 0, isSpeech = false) {
+  private sendAudioFrame(
+    bytes: Uint8Array,
+    level = 0,
+    rawLevel = 0,
+    isSpeech = false,
+  ) {
     if (!this.active || this.stopping) return;
     const packet = JSON.stringify({
       realtimeInput: {
@@ -499,7 +523,7 @@ export class GeminiLive {
           this.activeSpeechSince = this.now();
         }
         if (this.handoffInProgress && this.options.handoffOverlapFrames > 0) {
-          this.handoffOverlap.push(packet);
+          this.handoffOverlap.push({ packet });
           if (this.handoffOverlap.length > this.options.handoffOverlapFrames) {
             this.handoffOverlap.shift();
           }
@@ -508,14 +532,91 @@ export class GeminiLive {
         if (isSpeech && this.pendingSpeechAt === null) {
           this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
         }
-        this.ringBuffer.push(packet);
+        this.bufferUnsentFrame(packet, bytes, rawLevel);
       }
     } else {
       if (isSpeech && this.pendingSpeechAt === null) {
         this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
       }
-      this.ringBuffer.push(packet);
+      this.bufferUnsentFrame(packet, bytes, rawLevel);
     }
+  }
+
+  private bufferUnsentFrame(
+    packet: string,
+    bytes: Uint8Array,
+    rawLevel: number,
+  ): void {
+    const pcm: BufferedPcmFrame = {
+      bytes: new Uint8Array(bytes),
+      rawLevel,
+      at: this.now(),
+    };
+    if (
+      this.callbacks.onFallback &&
+      this.ringBuffer.length >= this.options.ringBufferCapacity
+    ) {
+      if (
+        this.tryFallback(
+          "实时连接重连期间音频缓存已满，已自动切换至分段转写。",
+          undefined,
+          pcm,
+        ).triggered
+      ) {
+        return;
+      }
+    }
+    this.ringBuffer.push({ packet, pcm });
+  }
+
+  private micCallbacks() {
+    return {
+      onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
+      onHealth: (event: CaptureHealthEvent) => {
+        if (!this.active || this.stopping) return;
+        if (event.state === "stalled") {
+          this.resetSilenceGate();
+        }
+        this.callbacks.onCaptureHealth?.(event);
+      },
+      onFrame: (bytes: Uint8Array, level: number, rawLevel: number) => {
+        if (!this.active || this.stopping) return;
+        this.callbacks.onLevel(level);
+        if (rawLevel > this.silenceThreshold) {
+          if (!this.speaking) {
+            this.speaking = true;
+            const buffered = this.preRoll;
+            this.preRoll = [];
+            for (const frame of buffered) {
+              this.sendAudioFrame(frame.bytes, 0, frame.rawLevel, false);
+              if (!this.active || this.stopping) return;
+            }
+          }
+          this.silenceBytes = 0;
+          this.sendAudioFrame(bytes, level, rawLevel, true);
+          return;
+        }
+        if (this.speaking) {
+          if (this.hangoverBytes <= 0) {
+            this.speaking = false;
+            this.silenceBytes = 0;
+          } else {
+            this.sendAudioFrame(bytes, level, rawLevel, false);
+            this.silenceBytes += bytes.length;
+            if (this.silenceBytes >= this.hangoverBytes) {
+              this.speaking = false;
+              this.silenceBytes = 0;
+              this.preRoll = [];
+            }
+            return;
+          }
+        }
+        if (this.preRollFrames > 0) {
+          this.preRoll.push({ bytes, rawLevel });
+          if (this.preRoll.length > this.preRollFrames) this.preRoll.shift();
+        }
+      },
+    };
   }
 
   private waitReconnect(ms: number): Promise<void> {
@@ -545,9 +646,93 @@ export class GeminiLive {
     wake?.();
   }
 
+  private tryFallback(
+    reason: string,
+    error?: unknown,
+    extraPcm?: BufferedPcmFrame,
+  ): { triggered: boolean; done?: Promise<void> } {
+    if (
+      !this.callbacks.onFallback ||
+      this.detached ||
+      !this.active ||
+      this.stopping
+    ) {
+      return { triggered: false };
+    }
+    if (
+      (error !== undefined &&
+        (isAuthFailure(error) || isMicHardwareError(error))) ||
+      isAuthFailure(reason) ||
+      isMicHardwareError(reason)
+    ) {
+      return { triggered: false };
+    }
+    this.promoteAllUnfinalized();
+    this.flushAllUsage(true);
+    this.detached = true;
+    this.active = false;
+    this.ready = false;
+    this.stopWatchdog();
+    this.abortStandby();
+    this.cancelReconnectSleep();
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.usageTimer) {
+      clearInterval(this.usageTimer);
+      this.usageTimer = undefined;
+    }
+    const fallbackError = new Error(reason);
+    const tokenAbort = this.tokenAbort;
+    this.tokenAbort = undefined;
+    tokenAbort?.abort(fallbackError);
+    const rejectConnecting = this.connectingReject;
+    this.connectingReject = undefined;
+    rejectConnecting?.(fallbackError);
+    for (const [ws, t] of this.draining) {
+      clearTimeout(t);
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.close();
+    }
+    this.draining.clear();
+    if (this.socket) {
+      this.socket.onclose = null;
+      this.socket.onmessage = null;
+      this.socket.onerror = null;
+      this.socket.close();
+      this.socket = undefined;
+    }
+    const bufferedPcm = this.ringBuffer
+      .drain()
+      .flatMap((entry) => (entry.pcm ? [entry.pcm] : []));
+    if (extraPcm) bufferedPcm.push(extraPcm);
+    this.ringBuffer.clear();
+    this.socketState.clear();
+    this.socketUsage.clear();
+    this.deferredFinals = [];
+    this.pendingSpeechAt = null;
+    this.resumeHandle = undefined;
+    this.pendingInterim = "";
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
+    this.resetSilenceGate();
+    const result = this.callbacks.onFallback({
+      mic: this.mic.isRunning() ? this.mic : undefined,
+      bufferedPcm,
+      reason,
+      error,
+    });
+    return {
+      triggered: true,
+      done: result ? Promise.resolve(result) : undefined,
+    };
+  }
+
   async start(deviceId = "") {
     this.terminalError = undefined;
     this.active = true;
+    this.detached = false;
     this.stopping = false;
     this.stopSocketFinalized = false;
     this.socketState.clear();
@@ -569,53 +754,7 @@ export class GeminiLive {
         if (this.cleanupPromise) await this.cleanupPromise;
         return;
       }
-      const started = await this.mic.start(deviceId, {
-        onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
-        onHealth: (event) => {
-          if (!this.active || this.stopping) return;
-          if (event.state === "stalled") {
-            this.resetSilenceGate();
-          }
-          this.callbacks.onCaptureHealth?.(event);
-        },
-        onFrame: (bytes, level, rawLevel) => {
-          if (!this.active || this.stopping) return;
-          this.callbacks.onLevel(level);
-          if (rawLevel > this.silenceThreshold) {
-            if (!this.speaking) {
-              this.speaking = true;
-              const buffered = this.preRoll;
-              this.preRoll = [];
-              for (const frame of buffered) {
-                this.sendAudioFrame(frame, 0, false);
-                if (!this.active || this.stopping) return;
-              }
-            }
-            this.silenceBytes = 0;
-            this.sendAudioFrame(bytes, level, true);
-            return;
-          }
-          if (this.speaking) {
-            if (this.hangoverBytes <= 0) {
-              this.speaking = false;
-              this.silenceBytes = 0;
-            } else {
-              this.sendAudioFrame(bytes, level, false);
-              this.silenceBytes += bytes.length;
-              if (this.silenceBytes >= this.hangoverBytes) {
-                this.speaking = false;
-                this.silenceBytes = 0;
-                this.preRoll = [];
-              }
-              return;
-            }
-          }
-          if (this.preRollFrames > 0) {
-            this.preRoll.push(bytes);
-            if (this.preRoll.length > this.preRollFrames) this.preRoll.shift();
-          }
-        },
-      });
+      const started = await this.mic.start(deviceId, this.micCallbacks());
       if (!started || !this.active) {
         if (started) await this.mic.release();
         if (this.cleanupPromise) await this.cleanupPromise;
@@ -632,9 +771,42 @@ export class GeminiLive {
         this.callbacks.onState("live");
       }
     } catch (e) {
+      const mapped = mapMicError(e);
+      const fallback = this.tryFallback(mapped.message || "实时连接失败。", e);
+      if (fallback.triggered) {
+        await fallback.done;
+        return;
+      }
       await this.cleanup(this.terminalError);
-      throw mapMicError(e);
+      throw mapped;
     }
+  }
+  async connectOnly() {
+    this.terminalError = undefined;
+    this.active = true;
+    this.detached = false;
+    this.stopping = false;
+    this.stopSocketFinalized = false;
+    this.socketState.clear();
+    this.socketUsage.clear();
+    this.deferredFinals = [];
+    this.pendingInterim = "";
+    this.pendingSpeechAt = null;
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
+    this.handoffInProgress = false;
+    this.handoffOverlap = [];
+    this.ringBuffer.clear();
+    this.resetSilenceGate();
+    this.sessionReconnects = 0;
+    this.reconnectTimestamps = [];
+    await this.connect(false);
+  }
+
+  attachMic(mic: MicCapture) {
+    this.mic = mic;
+    this.resetSilenceGate();
+    this.mic.setCallbacks(this.micCallbacks(), this.callbacks.onLevel);
   }
 
   private sendPacket(ws: WebSocket, packet: string): boolean {
@@ -647,9 +819,9 @@ export class GeminiLive {
     }
   }
 
-  private flushPackets(ws: WebSocket, packets: string[]): void {
+  private flushPackets(ws: WebSocket, packets: BufferedAudioFrame[]): void {
     for (let i = 0; i < packets.length; i++) {
-      if (!this.sendPacket(ws, packets[i])) {
+      if (!this.sendPacket(ws, packets[i].packet)) {
         for (let j = i; j < packets.length; j++) {
           this.ringBuffer.push(packets[j]);
         }
@@ -1183,7 +1355,11 @@ export class GeminiLive {
                 "Gemini 拒绝了实时会话，请检查模型名称、密钥权限及额度。",
               );
               if (!settled) failConnect(error, Boolean(usedHandle));
-              else this.fail(error.message);
+              else if (isCurrent) {
+                if (!this.tryFallback(error.message, error).triggered) {
+                  this.fail(error.message);
+                }
+              }
               return;
             }
             if (message.setupComplete && !settled && isCurrent) {
@@ -1220,7 +1396,12 @@ export class GeminiLive {
           .catch(() => {
             if (this.draining.has(ws)) return;
             if (this.socket === ws) {
-              this.fail("Gemini 返回了无法解析的数据，已停止采集。");
+              const msg = "Gemini 返回了无法解析的数据，已停止采集。";
+              if (!settled && this.callbacks.onFallback) {
+                failConnect(new Error(msg));
+              } else if (!this.tryFallback(msg).triggered) {
+                this.fail(msg);
+              }
             }
           });
       };
@@ -1370,7 +1551,11 @@ export class GeminiLive {
                 "Gemini 拒绝了实时会话，请检查模型名称、密钥权限及额度。",
               );
               if (!settled) failStandby(error, Boolean(usedHandle));
-              else if (isCurrent) this.fail(error.message);
+              else if (isCurrent) {
+                if (!this.tryFallback(error.message, error).triggered) {
+                  this.fail(error.message);
+                }
+              }
               return;
             }
             if (!settled && message.setupComplete) {
@@ -1448,8 +1633,10 @@ export class GeminiLive {
               failStandby(
                 new Error("Gemini 返回了无法解析的数据，已停止采集。"),
               );
-            else if (this.socket === ws)
-              this.fail("Gemini 返回了无法解析的数据，已停止采集。");
+            else if (this.socket === ws) {
+              const msg = "Gemini 返回了无法解析的数据，已停止采集。";
+              if (!this.tryFallback(msg).triggered) this.fail(msg);
+            }
           });
       };
       ws.onerror = () => {
@@ -1570,7 +1757,12 @@ export class GeminiLive {
     const deadline = this.now() + this.options.reconnectBudgetMs;
     const task = (async () => {
       if (this.sessionReconnects >= this.maxSessionReconnects) {
-        if (!this.stopping) {
+        if (
+          !this.stopping &&
+          !this.tryFallback(
+            "实时连接频繁断开，已自动切换至分段转写。",
+          ).triggered
+        ) {
           this.fail(
             "实时连接频繁断开，已达到本次会话重连上限，请检查网络或密钥后重试。",
           );
@@ -1582,7 +1774,12 @@ export class GeminiLive {
         (t) => currentTime - t < this.reconnectWindowMs,
       );
       if (this.reconnectTimestamps.length >= this.maxReconnectsPerWindow) {
-        if (!this.stopping) {
+        if (
+          !this.stopping &&
+          !this.tryFallback(
+            "实时连接在短时间内多次断开，已自动切换至分段转写。",
+          ).triggered
+        ) {
           this.fail(
             "实时连接在短时间内多次断开，已停止自动重连，请稍后重试。",
           );
@@ -1590,11 +1787,12 @@ export class GeminiLive {
         return;
       }
       const recentCount = this.reconnectTimestamps.length;
+      const maxAttempts = this.callbacks.onFallback ? 3 : Infinity;
       let recordedEpisode = false;
       let last: unknown;
       let attempt = 0;
       let immediateFreshRetry = false;
-      while (this.active) {
+      while (this.active && attempt < maxAttempts) {
         if (!immediateFreshRetry && (attempt > 0 || recentCount > 0)) {
           const remaining = deadline - this.now();
           if (attempt > 0 && remaining <= 0) break;
@@ -1623,7 +1821,7 @@ export class GeminiLive {
           return;
         } catch (e) {
           last = e;
-          if (isPermanentClientError(e)) break;
+          if (isAuthFailure(e) || isPermanentClientError(e)) break;
           if (hadHandle && e instanceof ResumptionRejectedError) {
             // Clear rejected handle, commit any pending interim before discarding
             // the old session, and immediately retry with a fresh session.
@@ -1637,7 +1835,11 @@ export class GeminiLive {
         }
       }
       if (this.active && !this.stopping) {
-        this.fail(last instanceof Error ? last.message : "实时连接已断开。");
+        const message =
+          last instanceof Error ? last.message : "实时连接已断开。";
+        if (!this.tryFallback(message, last).triggered) {
+          this.fail(message);
+        }
       }
     })().finally(() => {
       this.reconnecting = false;
@@ -1836,7 +2038,9 @@ export class GeminiLive {
       this.socket.close();
       this.socket = undefined;
     }
-    await this.mic.release();
+    if (!this.detached) {
+      await this.mic.release();
+    }
     this.ringBuffer.clear();
     this.socketState.clear();
     this.deferredFinals = [];
@@ -1846,7 +2050,9 @@ export class GeminiLive {
     this.lastFinalText = "";
     this.dedupeUntil = 0;
     this.resetSilenceGate();
-    this.callbacks.onInterim("");
-    this.callbacks.onState("stopped");
+    if (!this.detached) {
+      this.callbacks.onInterim("");
+      this.callbacks.onState("stopped");
+    }
   }
 }
