@@ -1,6 +1,5 @@
 import type { Segment } from "./classroom-types";
 import {
-  displaySegments,
   validateGroups,
   type Fragment,
   type TranslationGroup,
@@ -18,22 +17,122 @@ export type RefinementWindow = {
   context: CompletedTranslation[];
 };
 
+function sameGroup(a?: string[], b?: string[]) {
+  const left = a || [];
+  const right = b || [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function findAnchorIndex(rows: Segment[], index: number) {
+  const row = rows[index];
+  if (!row) return -1;
+  if (row.chinese) return index;
+  for (let k = index - 1; k >= 0; k--) {
+    const candidate = rows[k];
+    if (!candidate.chinese) continue;
+    const ids = candidate.translation_group;
+    if (ids?.length && ids[0] === candidate.id && ids.includes(row.id))
+      return k;
+    return -1;
+  }
+  return -1;
+}
+
+function collectRefinementSlice(
+  rows: Segment[],
+  startAnchorIndex: number,
+  dirty: Set<string>,
+) {
+  const sliceEnd = Math.min(rows.length, startAnchorIndex + 20);
+  const byId = new Map<string, Segment>();
+  for (let i = startAnchorIndex; i < sliceEnd; i++) {
+    byId.set(rows[i].id, rows[i]);
+  }
+  const covered = new Set<string>();
+  const selected: Segment[] = [];
+  let englishSize = 0;
+  let chineseSize = 0;
+  let hasDirty = false;
+  for (let pos = startAnchorIndex; pos < rows.length; ) {
+    const unit = rows[pos];
+    if (covered.has(unit.id)) {
+      pos++;
+      continue;
+    }
+    if (!unit.chinese) break;
+    const ids = unit.translation_group?.length
+      ? unit.translation_group
+      : [unit.id];
+    if (selected.length + ids.length > 20) break;
+    const sources: Segment[] = [];
+    let nextEnglishSize = 0;
+    let nextChineseSize = 0;
+    let unitHasDirty = false;
+    let complete = true;
+    for (const id of ids) {
+      const src = byId.get(id);
+      if (!src) {
+        complete = false;
+        break;
+      }
+      sources.push(src);
+      nextEnglishSize += src.english.length;
+      nextChineseSize += src.chinese.length;
+      if (dirty.has(src.id)) unitHasDirty = true;
+    }
+    if (!complete) break;
+    if (
+      englishSize + nextEnglishSize > 12000 ||
+      chineseSize + nextChineseSize > 32000
+    )
+      break;
+    for (const src of sources) selected.push(src);
+    englishSize += nextEnglishSize;
+    chineseSize += nextChineseSize;
+    hasDirty = hasDirty || unitHasDirty;
+    if (ids[0] === unit.id && ids.length > 1) {
+      for (let k = 1; k < ids.length; k++) covered.add(ids[k]);
+    }
+    pos++;
+    if (hasDirty && selected.length >= 12) break;
+  }
+  return { selected, hasDirty };
+}
+
 /** Only completed nearby translations are sent; never notes, credentials or another classroom. */
 export function completedContext(rows: Segment[], beforeId: string) {
-  const before = rows.findIndex((r) => r.id === beforeId);
+  let before = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === beforeId) {
+      before = i;
+      break;
+    }
+  }
+  if (before <= 0) return [];
+  const visited = new Map<string, Segment>();
   const result: CompletedTranslation[] = [];
   let size = 0;
-  for (const row of displaySegments(
-    rows.slice(0, Math.max(0, before)),
-  ).reverse()) {
+  for (let i = before - 1; i >= 0; i--) {
+    const row = rows[i];
+    visited.set(row.id, row);
     if (!row.chinese) continue;
-    const item = { english: row.english, chinese: row.chinese };
+    const ids = row.translation_group;
+    const english =
+      ids?.length && ids[0] === row.id && ids.every((id) => visited.has(id))
+        ? ids.map((id) => visited.get(id)!.english).join(" ")
+        : row.english;
+    const item = { english, chinese: row.chinese };
     const length = JSON.stringify(item).length;
     if (size + length > 11000 || result.length === 8) break;
-    result.unshift(item);
+    result.push(item);
     size += length;
+    if (result.length === 8) break;
   }
-  return result;
+  return result.reverse();
 }
 
 /** Revisit whole existing groups, including the preceding thought, never half of a group. */
@@ -41,48 +140,42 @@ export function refinementWindow(
   rows: Segment[],
   dirty: Set<string>,
 ): RefinementWindow | undefined {
-  const units = displaySegments(rows);
-  const first = units.findIndex(
-    (r) =>
-      r.chinese &&
-      (r.translation_group?.length ? r.translation_group : [r.id]).some((id) =>
-        dirty.has(id),
-      ),
-  );
-  if (first < 0) return;
-  let start = first;
-  while (start > Math.max(0, first - 2) && units[start - 1].chinese) start--;
-  let selected: Segment[] = [];
-  let size = 0;
-  for (const unit of units.slice(start)) {
-    if (!unit.chinese) break;
-    const ids = unit.translation_group?.length
-      ? unit.translation_group
-      : [unit.id];
-    const sources = ids.map((id) => rows.find((r) => r.id === id)!);
-    const nextSize = sources.reduce((n, r) => n + r.english.length, 0);
-    if (
-      selected.length + ids.length > 20 ||
-      size + nextSize > 12000 ||
-      selected.reduce((n, r) => n + r.chinese.length, 0) +
-        sources.reduce((n, r) => n + r.chinese.length, 0) >
-        32000
-    )
+  if (!dirty.size || !rows.length) return;
+  const dirtyIndices: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && dirtyIndices.length < dirty.size; i--) {
+    if (dirty.has(rows[i].id)) dirtyIndices.push(i);
+  }
+  if (!dirtyIndices.length) return;
+  dirtyIndices.reverse();
+  let firstAnchorIndex = -1;
+  for (const idx of dirtyIndices) {
+    const anchor = findAnchorIndex(rows, idx);
+    if (anchor >= 0) {
+      firstAnchorIndex = anchor;
       break;
-    selected = selected.concat(sources);
-    size += nextSize;
-    if (selected.some((r) => dirty.has(r.id)) && selected.length >= 12) break;
+    }
   }
+  if (firstAnchorIndex < 0) return;
+  let startAnchorIndex = firstAnchorIndex;
+  for (let step = 0; step < 2 && startAnchorIndex > 0; step++) {
+    const prevAnchor = findAnchorIndex(rows, startAnchorIndex - 1);
+    if (prevAnchor < 0) break;
+    startAnchorIndex = prevAnchor;
+  }
+  let { selected, hasDirty } = collectRefinementSlice(
+    rows,
+    startAnchorIndex,
+    dirty,
+  );
   // An older large group may consume the window. Retry from the dirty unit instead.
-  if (!selected.some((r) => dirty.has(r.id)) && start < first) {
-    const window = refinementWindow(
-      rows.slice(rows.findIndex((r) => r.id === units[first].id)),
+  if (!hasDirty && startAnchorIndex < firstAnchorIndex) {
+    ({ selected, hasDirty } = collectRefinementSlice(
+      rows,
+      firstAnchorIndex,
       dirty,
-    );
-    if (window) window.context = completedContext(rows, window.fragments[0].id);
-    return window;
+    ));
   }
-  if (!selected.length || !selected.some((r) => dirty.has(r.id))) return;
+  if (!selected.length || !hasDirty) return;
   return {
     fragments: selected.map((r) => ({ id: r.id, text: r.english })),
     expected: selected.map((r) => ({
@@ -104,13 +197,20 @@ export function snapshotMatches(
   rows: Segment[],
   expected: TranslationSnapshot[],
 ) {
+  if (!expected.length) return true;
+  const needed = new Set(expected.map((prior) => prior.id));
+  const byId = new Map<string, Segment>();
+  for (let i = rows.length - 1; i >= 0 && byId.size < needed.size; i--) {
+    const row = rows[i];
+    if (needed.has(row.id) && !byId.has(row.id)) byId.set(row.id, row);
+  }
+  if (byId.size < needed.size) return false;
   return expected.every((prior) => {
-    const row = rows.find((r) => r.id === prior.id);
+    const row = byId.get(prior.id);
     return (
-      row &&
+      !!row &&
       row.chinese === prior.chinese &&
-      JSON.stringify(row.translation_group || []) ===
-        JSON.stringify(prior.translation_group || [])
+      sameGroup(row.translation_group, prior.translation_group)
     );
   });
 }
