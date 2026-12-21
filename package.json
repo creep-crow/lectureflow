@@ -1,6 +1,6 @@
 {
   "name": "lectureflow",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -17,7 +17,7 @@
     "prepare": "husky || true",
     "db:generate": "drizzle-kit generate",
     "eval": "node scripts/eval-harness.mjs",
-    "test": "node --test scripts/audio.test.mjs scripts/gemini-live.test.mjs scripts/semantic.test.mjs scripts/translation.test.mjs scripts/connection.test.mjs scripts/stream.test.mjs scripts/fast-translation.test.mjs scripts/save-queue.test.mjs scripts/journal-recovery.test.mjs scripts/journal-sync.test.mjs scripts/notes-autosave.test.mjs scripts/classroom-store.test.mjs scripts/classroom-polling.test.mjs scripts/classroom-client.test.mjs scripts/virtual-transcript.test.mjs scripts/local.test.mjs scripts/mcp-config.test.mjs scripts/installers.test.mjs scripts/telemetry-memo.test.mjs scripts/a11y-components.test.mjs scripts/workspace-controls.test.mjs scripts/summary-markdown.test.mjs scripts/release.test.mjs scripts/usage.test.mjs scripts/eval-harness.test.mjs",
+    "test": "node --test scripts/audio.test.mjs scripts/gemini-live.test.mjs scripts/failover-resilience.test.mjs scripts/semantic.test.mjs scripts/translation.test.mjs scripts/connection.test.mjs scripts/stream.test.mjs scripts/fast-translation.test.mjs scripts/save-queue.test.mjs scripts/journal-recovery.test.mjs scripts/journal-sync.test.mjs scripts/notes-autosave.test.mjs scripts/classroom-store.test.mjs scripts/classroom-polling.test.mjs scripts/classroom-client.test.mjs scripts/virtual-transcript.test.mjs scripts/local.test.mjs scripts/mcp-config.test.mjs scripts/installers.test.mjs scripts/telemetry-memo.test.mjs scripts/a11y-components.test.mjs scripts/workspace-controls.test.mjs scripts/summary-markdown.test.mjs scripts/release.test.mjs scripts/usage.test.mjs scripts/eval-harness.test.mjs",
     "test:endurance": "node --test scripts/endurance.test.mjs",
     "typecheck": "tsc --noEmit",
     "test:integration": "node scripts/test-integration.mjs",

@@ -10,6 +10,10 @@ import {
   upstream,
   HttpError,
 } from "@/lib/server";
+import {
+  parseTranscribeResponse,
+  type TranscribeApiResponse,
+} from "@/lib/gemini-resilience";
 import { extractGeminiUsage } from "@/lib/provider-usage";
 import { recordProviderUsage } from "@/lib/usage-store";
 
@@ -29,7 +33,6 @@ function buildTranscribePrompt(previousTranscript?: string): string {
     "</previous_transcript>",
   ].join("\n");
 }
-
 export const POST = (req: Request) =>
   handle(async () => {
     sameOrigin(req);
@@ -78,28 +81,9 @@ export const POST = (req: Request) =>
       },
     );
     await upstream(response, "Gemini");
-    const data = (await response.json()) as {
-      candidates?: {
-        finishReason?: string;
-        content?: {
-          parts?: { text?: string; audioTranscription?: { text?: string } }[];
-        };
-      }[];
-      usageMetadata?: unknown;
-    };
-    const result = data.candidates?.[0];
-    if (!result || result.finishReason === "MAX_TOKENS")
-      throw new HttpError(502, "音频未能完整转写，请重试。");
-    const parts = result.content?.parts || [];
-    const transcript =
-      parts
-        .map((p) => p.audioTranscription?.text)
-        .filter(Boolean)
-        .join(" ") ||
-      parts
-        .map((p) => p.text)
-        .filter(Boolean)
-        .join(" ");
+    const data = (await response.json()) as TranscribeApiResponse;
+    const parsed = parseTranscribeResponse(data);
+    if (!parsed.ok) throw new HttpError(parsed.status, parsed.message);
     await recordProviderUsage({
       owner,
       classroomId,
@@ -109,5 +93,5 @@ export const POST = (req: Request) =>
       usage: extractGeminiUsage(data.usageMetadata),
       latencyMs: Date.now() - startedAt,
     });
-    return json({ text: transcript.trim() });
+    return json({ text: parsed.text });
   });
