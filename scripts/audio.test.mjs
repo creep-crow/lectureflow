@@ -4847,3 +4847,166 @@ test("GeminiLive.stop during active goAway drain preserves per-socket buffers an
     }
   }
 });
+
+test("GeminiLive.stop during goAway handoff with offline primary waits for standby to flush buffered audio", async () => {
+  const fake = setup();
+  let releaseToken;
+  let tokenCount = 0;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => {
+        tokenCount++;
+        if (tokenCount === 2) {
+          await new Promise((r) => {
+            releaseToken = r;
+          });
+        }
+        return {
+          token: "tok-" + tokenCount,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 100, reconnectFlushTimeoutMs: 1000 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Trigger goAway handoff while second token() stays pending, then close primary.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    first.close();
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Feed 5 x 3,200-byte 16 kHz speech frames while primary is offline and standby is pending.
+    for (let i = 0; i < 5; i++) {
+      const pcm = new Uint8Array(3200);
+      pcm[0] = i + 1;
+      fake.capture.port.onmessage({
+        data: { buffer: pcm.buffer, rate: 16000, level: 0.05 },
+      });
+    }
+
+    const stopPromise = live.stop();
+    // Wait past mic.flush() so stop() is awaiting standby handoff flush.
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(fake.track.stopped, true);
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Allow standby token & WebSocket setup to complete in time.
+    releaseToken();
+    await tick();
+    await tick();
+    const second = fake.sockets[1];
+    assert.ok(second, "standby WebSocket should be established");
+    second.message({ serverContent: { turnComplete: true } });
+
+    await stopPromise;
+    const audioPackets = second.sent.filter((p) => p.realtimeInput?.audio);
+    const lastAudioIdx = second.sent.findLastIndex(
+      (p) => p.realtimeInput?.audio,
+    );
+    const endIdx = second.sent.findIndex(
+      (p) => p.realtimeInput?.audioStreamEnd,
+    );
+    assert.equal(
+      audioPackets.length,
+      5,
+      "all 5 buffered speech frames must flush to standby before stop",
+    );
+    assert.ok(
+      endIdx > lastAudioIdx,
+      "audioStreamEnd must be sent after all flushed audio frames",
+    );
+    assert.deepEqual(errors, []);
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    releaseToken?.();
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive.stop during goAway handoff with offline primary aborts standby and reports error on timeout", async () => {
+  const fake = setup();
+  let tokenCount = 0;
+  let standbySignal;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async (signal) => {
+        tokenCount++;
+        if (tokenCount >= 2) {
+          standbySignal = signal;
+          await new Promise(() => {});
+        }
+        return {
+          token: "tok-" + tokenCount,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { finalizationTimeoutMs: 50, reconnectFlushTimeoutMs: 80 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    first.close();
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+
+    for (let i = 0; i < 5; i++) {
+      const pcm = new Uint8Array(3200);
+      pcm[0] = i + 1;
+      fake.capture.port.onmessage({
+        data: { buffer: pcm.buffer, rate: 16000, level: 0.05 },
+      });
+    }
+
+    const startedStop = performance.now();
+    await live.stop();
+    const elapsed = performance.now() - startedStop;
+    assert.ok(
+      elapsed < 600,
+      `Expected prompt stop on standby flush timeout, took ${elapsed}ms`,
+    );
+    assert.equal(
+      standbySignal?.aborted,
+      true,
+      "standby token fetch must be aborted on flush timeout",
+    );
+    assert.equal(fake.track.stopped, true);
+    assert.equal(fake.audio.state, "closed");
+    assert.equal(
+      errors.length,
+      1,
+      "must notify user via onError when buffered speech cannot be uploaded",
+    );
+    assert.match(errors[0], /语音/);
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+

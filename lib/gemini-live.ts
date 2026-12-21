@@ -207,6 +207,7 @@ export class GeminiLive {
   private reconnecting = false;
   private reconnectPromise?: Promise<void>;
   private handoffInProgress = false;
+  private handoffPromise?: Promise<void>;
   private ringBuffer: AudioRingBuffer;
   private handoffOverlap: string[] = [];
   private resumeHandle?: string;
@@ -1331,46 +1332,52 @@ export class GeminiLive {
     });
   }
 
-  private async startProactiveHandoff(): Promise<void> {
+  private startProactiveHandoff(): Promise<void> {
     if (
       !this.active ||
       this.stopping ||
       this.handoffInProgress ||
       this.reconnecting
     )
-      return;
+      return Promise.resolve();
     this.handoffInProgress = true;
     this.handoffOverlap = [];
     this.armDedupBoundary();
     this.callbacks.onState("reconnecting");
-    try {
-      const handle = this.resumeHandle;
+    const task = (async () => {
       try {
-        await this.openStandbySocket(handle);
-        return;
-      } catch (err) {
-        if (!this.active || !this.handoffInProgress) return;
-        if (handle && err instanceof ResumptionRejectedError) {
-          // Resumed standby rejected: fall back immediately to a fresh standby session.
-          this.resumeHandle = undefined;
-          await this.openStandbySocket(undefined);
+        const handle = this.resumeHandle;
+        try {
+          await this.openStandbySocket(handle);
+          return;
+        } catch (err) {
+          if (!this.active || !this.handoffInProgress) return;
+          if (handle && err instanceof ResumptionRejectedError) {
+            // Resumed standby rejected: fall back immediately to a fresh standby session.
+            this.resumeHandle = undefined;
+            await this.openStandbySocket(undefined);
+            return;
+          }
+          throw err;
+        }
+      } catch {
+        this.handoffInProgress = false;
+        this.handoffOverlap = [];
+        if (!this.active || this.stopping) return;
+        // If the primary socket already closed during the failed handoff, enter reconnect.
+        if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
+          void this.reconnect();
           return;
         }
-        throw err;
+        if (!this.reconnecting) {
+          this.callbacks.onState("live");
+        }
       }
-    } catch {
-      this.handoffInProgress = false;
-      this.handoffOverlap = [];
-      if (!this.active || this.stopping) return;
-      // If the primary socket already closed during the failed handoff, enter reconnect.
-      if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
-        void this.reconnect();
-        return;
-      }
-      if (!this.reconnecting) {
-        this.callbacks.onState("live");
-      }
-    }
+    })().finally(() => {
+      if (this.handoffPromise === task) this.handoffPromise = undefined;
+    });
+    this.handoffPromise = task;
+    return task;
   }
   private reconnect() {
     if (this.reconnecting || !this.active) return;
@@ -1459,31 +1466,39 @@ export class GeminiLive {
     return task;
   }
 
-  private async waitForReconnectFlush(): Promise<boolean> {
-    const pending = this.reconnectPromise;
-    if (!pending)
-      return (
+  private async waitForPendingFlush(): Promise<boolean> {
+    const deadline = this.now() + this.reconnectFlushTimeoutMs;
+    while (true) {
+      if (
         this.ready &&
         this.socket?.readyState === WebSocket.OPEN &&
         this.ringBuffer.length === 0
-      );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = await Promise.race([
-      pending.then(() => false),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(
-          () => resolve(true),
-          this.reconnectFlushTimeoutMs,
-        );
-      }),
-    ]);
-    clearTimeout(timer);
-    if (timedOut) return false;
-    return (
-      this.ready &&
-      this.socket?.readyState === WebSocket.OPEN &&
-      this.ringBuffer.length === 0
-    );
+      ) {
+        return true;
+      }
+      const pending = this.reconnectPromise ?? this.handoffPromise;
+      if (!pending) return false;
+      const remaining = Math.max(0, deadline - this.now());
+      if (remaining <= 0) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = await Promise.race([
+        pending.then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), remaining);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut) return false;
+      if (
+        this.ready &&
+        this.socket?.readyState === WebSocket.OPEN &&
+        this.ringBuffer.length === 0
+      ) {
+        return true;
+      }
+      const nextPending = this.reconnectPromise ?? this.handoffPromise;
+      if (!nextPending || nextPending === pending) return false;
+    }
   }
 
   private maybeResolveFinalization() {
@@ -1543,13 +1558,12 @@ export class GeminiLive {
       this.mic.stopTracks();
       if (!this.active) return;
       this.stopping = true;
-      this.abortStandby();
-      if (
-        this.reconnecting &&
+      const hasBufferedWhileOffline =
         this.ringBuffer.length > 0 &&
-        this.reconnectPromise
-      ) {
-        const flushed = await this.waitForReconnectFlush();
+        (!this.ready || this.socket?.readyState !== WebSocket.OPEN);
+      if (hasBufferedWhileOffline) {
+        const flushed = await this.waitForPendingFlush();
+        this.abortStandby();
         if (!flushed) {
           if (!this.active) {
             if (this.cleanupPromise) await this.cleanupPromise;
@@ -1564,6 +1578,8 @@ export class GeminiLive {
           await this.cleanup(message);
           return;
         }
+      } else {
+        this.abortStandby();
       }
       this.active = false;
       this.stopWatchdog();
