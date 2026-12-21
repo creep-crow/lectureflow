@@ -1,36 +1,16 @@
-import { ApiError, api, type UpstreamErrorCategory } from "./classroom-client";
+import {
+  ApiError,
+  api,
+  isLocalOrigin,
+  isSameOriginPath,
+  parseUpstreamCategory,
+  parseUpstreamStatus,
+  refreshLocalSession,
+} from "./classroom-client";
 import {
   readEventStream,
   type TranslationProgress,
 } from "./translation-stream";
-
-function isLocalStreamReauthTarget(path: string): boolean {
-  if (!path.startsWith("/") || path.startsWith("//")) return false;
-  if (typeof location === "undefined") return false;
-  return (
-    location.protocol === "http:" &&
-    (location.hostname === "127.0.0.1" || location.hostname === "localhost")
-  );
-}
-
-function parseUpstreamCategory(
-  value: unknown,
-): UpstreamErrorCategory | undefined {
-  return value === "permanent" ||
-    value === "rate_limit" ||
-    value === "transient"
-    ? value
-    : undefined;
-}
-
-function parseUpstreamStatus(value: unknown): number | undefined {
-  return typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 100 &&
-    value <= 599
-    ? value
-    : undefined;
-}
 
 export async function translationApi<T>(
   path: string,
@@ -54,19 +34,13 @@ export async function translationApi<T>(
     }
   };
   let response = await performFetch();
-  if (response.status === 401 && isLocalStreamReauthTarget(path)) {
-    const authRes = await fetch("/signin-with-chatgpt?return_to=%2F", {
-      method: "GET",
-      credentials: "same-origin",
-      cache: "no-store",
-      signal: AbortSignal.timeout(15000),
-    }).catch(() => null);
-    if (
-      authRes &&
-      (authRes.ok || (authRes.status >= 300 && authRes.status < 400))
-    ) {
-      response = await performFetch();
-    }
+  if (
+    response.status === 401 &&
+    isSameOriginPath(path) &&
+    isLocalOrigin() &&
+    (await refreshLocalSession())
+  ) {
+    response = await performFetch();
   }
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);

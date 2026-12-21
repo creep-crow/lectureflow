@@ -452,6 +452,9 @@ async function mountUseClassroom({
   reauthImpl = async () => ({ ok: true, method: "silent" }),
   onRetryPendingNotes,
   geminiLiveModuleUrl = geminiLiveUrl,
+  geminiChunksModuleUrl,
+  readFullClassroomImpl,
+  enablePollingControl = false,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -477,7 +480,9 @@ async function mountUseClassroom({
 
   const clientStubUrl = asModule(`
     let apiFn;
+    let readFullFn;
     export function __setApi(fn) { apiFn = fn; }
+    export function __setReadFull(fn) { readFullFn = fn; }
     export class ApiError extends Error {
       constructor(status, message, meta) {
         super(message);
@@ -493,16 +498,11 @@ async function mountUseClassroom({
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
     }
-    export function mergePendingSegments(serverSegments, localSegments, pendingIds) {
-      if (!pendingIds || pendingIds.size === 0) return serverSegments;
-      const seen = new Set(serverSegments.map((s) => s.id));
-      const extra = localSegments.filter((s) => pendingIds.has(s.id) && !seen.has(s.id));
-      return extra.length ? [...serverSegments, ...extra] : serverSegments;
-    }
     export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
       return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
     }
-    export async function readFullClassroom() {
+    export async function readFullClassroom(id, signal) {
+      if (readFullFn) return readFullFn(id, signal);
       return { classroom: null, segments: [], analyses: [], nextCursor: null };
     }
     export const AUTH_ERROR_CODES = new Set([
@@ -566,14 +566,33 @@ async function mountUseClassroom({
   `);
 
   const pollingStubUrl = asModule(`
+    let activePoll = null;
+    const controlled = ${JSON.stringify(Boolean(enablePollingControl))};
     export function analysesChanged() { return false; }
     export function buildClassroomPollPath(id) { return "/api/classrooms/" + id; }
-    export function hasNewerRevision() { return false; }
-    export function isClassroomPollUnchanged() { return true; }
-    export function startClassroomPolling() { return () => {}; }
+    export function hasNewerRevision(known, next) {
+      if (!controlled) return false;
+      return typeof next === "number" && next > (known ?? 0);
+    }
+    export function isClassroomPollUnchanged(data) {
+      if (!controlled) return true;
+      return Boolean(data?.unchanged);
+    }
+    export function startClassroomPolling({ poll }) {
+      activePoll = poll;
+      return () => {
+        if (activePoll === poll) activePoll = null;
+      };
+    }
+    export async function __triggerPoll() {
+      if (!activePoll) return;
+      await activePoll(new AbortController().signal);
+    }
   `);
 
-  const chunksStubUrl = asModule(`
+  const chunksStubUrl =
+    geminiChunksModuleUrl ??
+    asModule(`
     export class GeminiChunks {
       async start() {}
       async stop() {}
@@ -600,8 +619,18 @@ async function mountUseClassroom({
 
   const saveQueueStubUrl = asModule(`
     export function clampSegmentOffset(ms) { return Math.max(0, Math.min(86400000, Math.floor(ms))); }
-    export async function drainSaves() { return true; }
-    export async function flushSegmentBatch() { return { ok: true, pauseSync: false, quarantined: [] }; }
+    export async function drainSaves(getQueue, flushFn) {
+      if (getQueue && flushFn && getQueue().size > 0) await flushFn();
+      return true;
+    }
+    export async function flushSegmentBatch(opts) {
+      if (opts?.queue && opts?.onAck) {
+        for (const item of [...opts.queue.values()]) {
+          await opts.onAck(item);
+        }
+      }
+      return { ok: true, pauseSync: false, quarantinedCount: 0 };
+    }
     export function normalizeSegmentForSave(s) { return s; }
   `);
 
@@ -654,28 +683,25 @@ async function mountUseClassroom({
     export const TRANSLATION_MODEL = "deepseek-chat";
   `);
 
+  const failoverStubUrl = asModule(
+    (await compileTs("../lib/gemini-failover.ts"))
+      .replace('from "./gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`)
+      .replace(
+        'from "./gemini-live"',
+        `from ${JSON.stringify(geminiLiveModuleUrl)}`,
+      )
+      .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`),
+  );
+
   const localJournalStubUrl = asModule(`
     export const localJournal = {
       subscribe: () => () => {},
       getStorageState: () => "unknown",
-      putSegment: async () => true,
       awaitPendingWrites: async () => {},
-      deleteSegments: async () => true,
-      loadSegments: async () => [],
     };
   `);
 
   const segmentSyncStubUrl = asModule(`
-    export function buildSegmentBatch() { return []; }
-    export function mergePendingSegments(serverSegments) {
-      return { merged: serverSegments, unsynced: [], alreadySyncedIds: [] };
-    }
-    export function reconcileBatchSendResult() {
-      return { confirmedIds: [], quarantined: [] };
-    }
-    export async function sendBatchWithIsolation() {
-      return { saved: [], quarantined: [] };
-    }
     export function splitFinalizedUtterance(text, offsetMs) {
       const trimmed = text.trim();
       if (!trimmed) return [];
@@ -698,6 +724,7 @@ async function mountUseClassroom({
     ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
     ['from "@/lib/reauth"', `from ${JSON.stringify(reauthStubUrl)}`],
     ['from "@/lib/classroom-polling"', `from ${JSON.stringify(pollingStubUrl)}`],
+    ['from "@/lib/gemini-failover"', `from ${JSON.stringify(failoverStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
     ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
@@ -740,7 +767,9 @@ async function mountUseClassroom({
   const clientMod = await import(clientStubUrl);
   const notesMod = await import(notesStubUrl);
   const reauthMod = await import(reauthStubUrl);
+  const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
+  if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -858,6 +887,10 @@ async function mountUseClassroom({
       return latestHook;
     },
     flushRender() {
+      if (renderScheduled) render();
+    },
+    async triggerPoll() {
+      await pollingMod.__triggerPoll();
       if (renderScheduled) render();
     },
     unmount() {
@@ -1256,5 +1289,165 @@ test("useClassroom reauthenticate preserves structured auth state after popup-bl
     assert.equal(mounted.current.notes, "待保存的课堂草稿：拉格朗日中值定理");
   } finally {
     mounted.unmount();
+  }
+});
+
+test("useClassroom isIdleForSegmentSync blocks segment reload during connecting, failover, and stopping", async () => {
+  const env = setupBrowserEnv();
+  const tokenGate = deferred();
+  const stopGate = deferred();
+  let readFullCalls = 0;
+  let serverSegmentsRevision = 2;
+
+  const mockChunksUrl = asModule(`
+    export const instances = [];
+    export class GeminiChunks {
+      constructor(callbacks) {
+        this.callbacks = callbacks;
+        instances.push(this);
+      }
+      async start() {
+        this.callbacks.onState("live");
+      }
+      async startWithMic() {
+        this.callbacks.onState("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        await globalThis.__testStopGate.promise;
+        this.callbacks.onState("stopped");
+      }
+      async cleanup() {
+        this.callbacks.onState("stopped");
+      }
+    }
+  `);
+  globalThis.__testStopGate = stopGate;
+  const mockChunksMod = await import(mockChunksUrl);
+
+  const classroomBase = {
+    id: "cls-sync-guard",
+    title: "Sync Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+
+  const mounted = await mountUseClassroom({
+    geminiChunksModuleUrl: mockChunksUrl,
+    enablePollingControl: true,
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [
+          {
+            id: "server-seg",
+            english: "Server synced segment",
+            chinese: "",
+            offset_ms: 500,
+          },
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomBase;
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        return tokenGate.promise;
+      }
+      if (path === "/api/classrooms/cls-sync-guard") {
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: serverSegmentsRevision,
+          },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    // 1. Connecting: token fetch is in flight -> polling must NOT reload segments.
+    const startPromise = mounted.current.start();
+    await tick();
+    await tick();
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "connecting");
+
+    await mounted.triggerPoll();
+    assert.equal(readFullCalls, 0);
+
+    // 2. Failover: Live token returns retryable 503 -> GeminiFailoverController switches to chunked mode.
+    tokenGate.reject(new Error("503 Service Unavailable"));
+    await startPromise;
+    mounted.flushRender();
+
+    assert.equal(mounted.current.status, "live");
+    assert.equal(mounted.current.activeMode, "chunks");
+    assert.equal(mounted.current.fallbackActive, true);
+    assert.equal(mockChunksMod.instances.length, 1);
+
+    // Emit a local segment while in automatic fallback mode, then poll -> must NOT reload or overwrite.
+    mockChunksMod.instances[0].callbacks.onFinal("Local fallback utterance");
+    mounted.flushRender();
+    assert.deepEqual(
+      mounted.current.segments.map((s) => s.english),
+      ["Local fallback utterance"],
+    );
+
+    await mounted.triggerPoll();
+    assert.equal(readFullCalls, 0);
+    assert.deepEqual(
+      mounted.current.segments.map((s) => s.english),
+      ["Local fallback utterance"],
+    );
+
+    // 3. Stopping: stop() is in flight -> polling must NOT reload or overwrite.
+    const stopPromise = mounted.current.stop();
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "stopping");
+
+    await mounted.triggerPoll();
+    assert.equal(readFullCalls, 0);
+    assert.deepEqual(
+      mounted.current.segments.map((s) => s.english),
+      ["Local fallback utterance"],
+    );
+
+    // 4. Idle: finish stopping -> polling can now reload segments when revision advances.
+    stopGate.resolve();
+    await stopPromise;
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "idle");
+
+    await mounted.triggerPoll();
+    assert.equal(readFullCalls, 1);
+    assert.deepEqual(
+      mounted.current.segments.map((s) => s.english),
+      ["Server synced segment"],
+    );
+  } finally {
+    tokenGate.resolve({
+      token: "unused",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    });
+    stopGate.resolve();
+    delete globalThis.__testStopGate;
+    mounted.unmount();
+    env.restore();
   }
 });

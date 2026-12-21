@@ -129,23 +129,60 @@ test("Canceling an application stream aborts its upstream operation", async () =
   assert.equal(signal.aborted, true);
 });
 
-test("Browser stream client delivers the final result, rejects interrupted streams, and preserves key-failover status", async (t) => {
-  const clientUrl = asModule(
-    "export class ApiError extends Error {constructor(status,message){super(message);this.status=status}};export async function api(){return {normal:true}}",
-  );
-  const { translationApi } = await import(
-    asModule(
-      (await compile("../lib/translation-client.ts"))
-        .replace(
-          'from "./classroom-client"',
-          "from " + JSON.stringify(clientUrl),
-        )
-        .replace(
-          'from "./translation-stream"',
-          "from " + JSON.stringify(streamUrl),
-        ),
+const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const classroomPollingUrl = asModule(
+  await compile("../lib/classroom-polling.ts"),
+);
+const semanticTranslationUrl = asModule(
+  await compile("../lib/semantic-translation.ts"),
+);
+const classroomClientUrl = asModule(
+  (await compile("../lib/classroom-client.ts"))
+    .replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(classroomTypesUrl),
     )
-  );
+    .replace(
+      'from "./classroom-polling"',
+      "from " + JSON.stringify(classroomPollingUrl),
+    )
+    .replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(semanticTranslationUrl),
+    ),
+);
+const { ApiError, api } = await import(classroomClientUrl);
+const { translationApi } = await import(
+  asModule(
+    (await compile("../lib/translation-client.ts"))
+      .replace(
+        'from "./classroom-client"',
+        "from " + JSON.stringify(classroomClientUrl),
+      )
+      .replace(
+        'from "./translation-stream"',
+        "from " + JSON.stringify(streamUrl),
+      ),
+  )
+);
+
+function withMockLocation(t, mockLocation) {
+  const savedLocation = globalThis.location;
+  t.after(() => {
+    if (savedLocation === undefined) {
+      delete globalThis.location;
+    } else {
+      globalThis.location = savedLocation;
+    }
+  });
+  if (mockLocation === undefined) {
+    delete globalThis.location;
+  } else {
+    globalThis.location = mockLocation;
+  }
+}
+
+test("Browser stream client delivers the final result, rejects interrupted streams, and preserves key-failover status", async (t) => {
   const savedFetch = globalThis.fetch;
   t.after(() => {
     globalThis.fetch = savedFetch;
@@ -162,6 +199,7 @@ test("Browser stream client delivers the final result, rejects interrupted strea
     final,
   );
   assert.equal(progress.length, 1);
+  globalThis.fetch = async () => Response.json({ normal: true });
   assert.deepEqual(await translationApi("/translate", {}, false, () => {}), {
     normal: true,
   });
@@ -169,18 +207,268 @@ test("Browser stream client delivers the final result, rejects interrupted strea
     packets(event({ type: "progress", characters: 2, thinking: false }));
   await assert.rejects(
     translationApi("/translate", {}, true, () => {}),
-    (e) => e.status === 502,
+    (e) => e instanceof ApiError && e.status === 502,
   );
   globalThis.fetch = async () =>
     packets(event({ type: "error", status: 429, error: "limited" }));
   await assert.rejects(
     translationApi("/translate", {}, true, () => {}),
-    (e) => e.status === 429,
+    (e) => e instanceof ApiError && e.status === 429,
   );
   globalThis.fetch = async () =>
     Response.json({ error: "sign in" }, { status: 401 });
   await assert.rejects(
     translationApi("/translate", {}, true, () => {}),
-    (e) => e.status === 401,
+    (e) => e instanceof ApiError && e.status === 401,
   );
+});
+
+test("Browser stream client parses valid upstream error metadata and drops invalid values for HTTP and SSE errors", async (t) => {
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  // HTTP non-OK response with valid metadata and Retry-After header
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: "upstream rate limited",
+        upstreamCategory: "rate_limit",
+        upstreamStatus: 429,
+      }),
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "12",
+        },
+      },
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 429 &&
+      e.message === "upstream rate limited" &&
+      e.retryAfter === "12" &&
+      e.upstreamCategory === "rate_limit" &&
+      e.upstreamStatus === 429,
+  );
+
+  // HTTP non-OK response with invalid metadata values
+  globalThis.fetch = async () =>
+    Response.json(
+      {
+        error: "bad metadata",
+        upstreamCategory: "unknown_category",
+        upstreamStatus: 600,
+      },
+      { status: 503 },
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 503 &&
+      e.upstreamCategory === undefined &&
+      e.upstreamStatus === undefined,
+  );
+
+  // SSE error event with valid metadata
+  globalThis.fetch = async () =>
+    packets(
+      event({
+        type: "error",
+        status: 503,
+        error: "transient failure",
+        retryAfter: "5",
+        upstreamCategory: "transient",
+        upstreamStatus: 502,
+      }),
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 503 &&
+      e.retryAfter === "5" &&
+      e.upstreamCategory === "transient" &&
+      e.upstreamStatus === 502,
+  );
+
+  // SSE error event with invalid metadata
+  globalThis.fetch = async () =>
+    packets(
+      event({
+        type: "error",
+        status: 500,
+        error: "bad sse metadata",
+        upstreamCategory: "bogus",
+        upstreamStatus: 99,
+      }),
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 500 &&
+      e.upstreamCategory === undefined &&
+      e.upstreamStatus === undefined,
+  );
+});
+
+test("Browser stream client refreshes local session on 401 and skips reauth for non-local origins, protocol-relative paths, and failed refreshes", async (t) => {
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  // 1. Local origin + same-origin path -> refreshes session once and retries
+  withMockLocation(t, { protocol: "http:", hostname: "127.0.0.1" });
+  const final = { groups: [{ ids: ["a"], translation: "译文" }] };
+  let translateCalls = 0;
+  let reauthCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url) === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      return new Response(null, { status: 302 });
+    }
+    translateCalls++;
+    if (translateCalls === 1) {
+      return Response.json({ error: "sign in" }, { status: 401 });
+    }
+    return packets(event({ type: "result", data: final }));
+  };
+  assert.deepEqual(
+    await translationApi("/api/translate", {}, true, () => {}),
+    final,
+  );
+  assert.equal(reauthCalls, 1);
+  assert.equal(translateCalls, 2);
+
+  // 2. Failed refresh (500 or network error) -> does not retry performFetch()
+  translateCalls = 0;
+  reauthCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url) === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      return new Response(null, { status: 500 });
+    }
+    translateCalls++;
+    return Response.json({ error: "sign in" }, { status: 401 });
+  };
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) => e instanceof ApiError && e.status === 401,
+  );
+  assert.equal(reauthCalls, 1);
+  assert.equal(translateCalls, 1);
+
+  translateCalls = 0;
+  reauthCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url) === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      throw new DOMException("timed out", "TimeoutError");
+    }
+    translateCalls++;
+    return Response.json({ error: "sign in" }, { status: 401 });
+  };
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) => e instanceof ApiError && e.status === 401,
+  );
+  assert.equal(reauthCalls, 1);
+  assert.equal(translateCalls, 1);
+
+  // 3. Protocol-relative path -> skips reauth and returns 401 directly
+  translateCalls = 0;
+  reauthCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url) === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      return new Response(null, { status: 200 });
+    }
+    translateCalls++;
+    return Response.json({ error: "sign in" }, { status: 401 });
+  };
+  await assert.rejects(
+    translationApi("//evil.example/translate", {}, true, () => {}),
+    (e) => e instanceof ApiError && e.status === 401,
+  );
+  assert.equal(reauthCalls, 0);
+  assert.equal(translateCalls, 1);
+
+  // 4. Non-local origin -> skips reauth and returns 401 directly
+  globalThis.location = { protocol: "https:", hostname: "lectureflow.example" };
+  translateCalls = 0;
+  reauthCalls = 0;
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) => e instanceof ApiError && e.status === 401,
+  );
+  assert.equal(reauthCalls, 0);
+  assert.equal(translateCalls, 1);
+});
+
+test("Concurrent 401 responses across api() and translationApi() share single-flight local session refresh", async (t) => {
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+  });
+  withMockLocation(t, { protocol: "http:", hostname: "localhost" });
+
+  let reauthCalls = 0;
+  let releaseReauth;
+  const reauthGate = new Promise((resolve) => {
+    releaseReauth = resolve;
+  });
+  const callCounts = { api: 0, stream: 0 };
+  const streamResult = { groups: [{ ids: ["b"], translation: "共享登录" }] };
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      await reauthGate;
+      return new Response(null, { status: 200 });
+    }
+    if (u === "/api/classrooms") {
+      callCounts.api++;
+      if (callCounts.api === 1) {
+        return Response.json({ error: "sign in" }, { status: 401 });
+      }
+      return Response.json({ ok: true });
+    }
+    if (u === "/api/translate") {
+      callCounts.stream++;
+      if (callCounts.stream === 1) {
+        return Response.json({ error: "sign in" }, { status: 401 });
+      }
+      return packets(event({ type: "result", data: streamResult }));
+    }
+    throw new Error("unexpected url: " + u);
+  };
+
+  const apiPromise = api("/api/classrooms");
+  const streamPromise = translationApi("/api/translate", {}, true, () => {});
+
+  // Let both initial 401s resolve and enter refreshLocalSession()
+  for (let i = 0; i < 10 && reauthCalls === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(
+    reauthCalls,
+    1,
+    "expected a single shared /signin-with-chatgpt refresh request",
+  );
+
+  releaseReauth();
+  const [apiRes, streamRes] = await Promise.all([apiPromise, streamPromise]);
+  assert.deepEqual(apiRes, { ok: true });
+  assert.deepEqual(streamRes, streamResult);
+  assert.equal(reauthCalls, 1);
+  assert.equal(callCounts.api, 2);
+  assert.equal(callCounts.stream, 2);
 });

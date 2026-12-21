@@ -132,14 +132,22 @@ async function loadModules() {
   const micUrl = asDataUrl(await compileTs("lib/mic-capture.ts"));
   const semanticUrl = asDataUrl(await compileTs("lib/semantic-translation.ts"));
 
-  const geminiLiveCode = (await compileTs("lib/gemini-live.ts")).replaceAll(
-    '"./mic-capture"',
-    JSON.stringify(micUrl),
+  const geminiLiveUrl = asDataUrl(
+    (await compileTs("lib/gemini-live.ts")).replaceAll(
+      '"./mic-capture"',
+      JSON.stringify(micUrl),
+    ),
   );
-  const geminiChunksCode = (await compileTs("lib/gemini-chunks.ts")).replaceAll(
-    '"./mic-capture"',
-    JSON.stringify(micUrl),
+  const geminiChunksUrl = asDataUrl(
+    (await compileTs("lib/gemini-chunks.ts")).replaceAll(
+      '"./mic-capture"',
+      JSON.stringify(micUrl),
+    ),
   );
+  const geminiFailoverCode = (await compileTs("lib/gemini-failover.ts"))
+    .replaceAll('"./gemini-chunks"', JSON.stringify(geminiChunksUrl))
+    .replaceAll('"./gemini-live"', JSON.stringify(geminiLiveUrl))
+    .replaceAll('"./mic-capture"', JSON.stringify(micUrl));
   const fastTranslationCode = (
     await compileTs("lib/fast-translation.ts")
   ).replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl));
@@ -161,6 +169,7 @@ async function loadModules() {
   const [
     { GeminiLive },
     { GeminiChunks },
+    { GeminiFailoverController },
     { displaySegments, validateGroups },
     {
       FastTranslator,
@@ -169,11 +178,12 @@ async function loadModules() {
       isStandaloneSentence,
       snapshotMatches,
     },
-    { drainSaves },
+    { clampSegmentOffset, drainSaves },
     store,
   ] = await Promise.all([
-    import(asDataUrl(geminiLiveCode)),
-    import(asDataUrl(geminiChunksCode)),
+    import(geminiLiveUrl),
+    import(geminiChunksUrl),
+    import(asDataUrl(geminiFailoverCode)),
     import(semanticUrl),
     import(asDataUrl(fastTranslationCode)),
     import(asDataUrl(saveQueueCode)),
@@ -183,6 +193,7 @@ async function loadModules() {
   return {
     GeminiLive,
     GeminiChunks,
+    GeminiFailoverController,
     displaySegments,
     validateGroups,
     FastTranslator,
@@ -190,6 +201,7 @@ async function loadModules() {
     hasCompleteSentenceEnding,
     isStandaloneSentence,
     snapshotMatches,
+    clampSegmentOffset,
     drainSaves,
     store,
   };
@@ -1462,9 +1474,9 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
   const finals = [];
   const errors = [];
   const states = [];
-  const DEFAULT_MAX_ATTEMPTS = 3;
-  // Default exponential backoff for 3 attempts: attempt 0 <= 250ms, attempt 1 <= 500ms (750ms ceiling)
-  const MAX_RETRY_BACKOFF_MS = 250 + 500;
+  const DEFAULT_MAX_ATTEMPTS = 4;
+  // Default exponential backoff for 4 attempts (3 retries): 500ms + 1000ms + 2000ms = 3500ms ceiling
+  const MAX_RETRY_BACKOFF_MS = 500 + 1000 + 2000;
   let transcribeCalls = 0;
   let transientFailures = 0;
   let outageAttempts = 0;
@@ -1492,7 +1504,7 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
       onError: (msg) => errors.push(msg),
     });
 
-  let recorder = createChunkRecorder();
+  const recorder = createChunkRecorder();
   try {
     await recorder.start();
 
@@ -1507,8 +1519,8 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
         await clock.advance(128);
         fake.emitFrame(0.0001, 4096);
       }
-      // Advance past first-attempt retry backoff ceiling (250ms) so transient retries finish deterministically
-      await clock.advance(300);
+      // Advance past first-attempt retry backoff ceiling (500ms) so transient retries finish deterministically
+      await clock.advance(600);
       await clock.flushMicrotasks(12);
     }
     assert.equal(finals.length, 10, "All 10 chunks should transcribe via automatic retry");
@@ -1523,7 +1535,7 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
     );
     assert.equal(errors.length, 0, "Single-attempt transient errors should recover silently");
 
-    // Simulate prolonged outage where all 3 default attempts fail -> backoff -> clean stop -> restart recovery
+    // Simulate prolonged outage where all 4 default attempts fail -> backoff -> isolate failed chunk while staying live
     forceOutage = true;
     for (let f = 0; f < 47; f++) {
       await clock.advance(128);
@@ -1533,7 +1545,7 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
     assert.equal(
       outageAttempts,
       1,
-      "First outage attempt should fail and wait for retry backoff before stopping",
+      "First outage attempt should fail and wait for retry backoff before exhausting retries",
     );
     assert.equal(
       states.at(-1),
@@ -1541,18 +1553,22 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
       "Recorder should remain live while retry backoff timer is pending",
     );
 
-    // Advance virtual time past the full 3-attempt backoff ceiling (250ms + 500ms = 750ms)
-    await clock.advance(MAX_RETRY_BACKOFF_MS + 250);
+    // Advance virtual time past the full 4-attempt backoff ceiling (500ms + 1000ms + 2000ms = 3500ms)
+    await clock.advance(MAX_RETRY_BACKOFF_MS + 500);
     await clock.flushMicrotasks(12);
     assert.equal(
       outageAttempts,
       DEFAULT_MAX_ATTEMPTS,
       `Prolonged outage should exhaust all ${DEFAULT_MAX_ATTEMPTS} default retry attempts`,
     );
-    assert.equal(states.at(-1), "stopped");
-    assert.ok(errors.length >= 1, "Prolonged outage should surface an error and stop cleanly");
+    assert.equal(
+      states.at(-1),
+      "live",
+      "Per-chunk failure isolation should keep the recorder live after skipping the failed chunk",
+    );
+    assert.ok(errors.length >= 1, "Prolonged outage should surface an error when skipping a failed chunk");
 
-    // Simulate 15-minute OS sleep wall-clock jump during outage, then recover on a fresh recorder
+    // Simulate 15-minute OS sleep wall-clock jump during outage, then recover on the same live recorder without halting
     const preSleepWall = Date.now();
     const preSleepMonotonic = performance.now();
     const preSleepLastAt = finals.at(-1).at;
@@ -1560,8 +1576,6 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
     assert.equal(Date.now() - preSleepWall, 15 * 60 * 1000);
     assert.equal(performance.now(), preSleepMonotonic);
     forceOutage = false;
-    recorder = createChunkRecorder();
-    await recorder.start();
     const postSleepStart = performance.now();
     for (let f = 0; f < 47; f++) {
       await clock.advance(128);
@@ -1572,7 +1586,9 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
     await clock.advance(500);
     await stopping;
 
-    assert.equal(finals.length, 11);
+    assert.equal(states.at(-1), "stopped");
+    // 10 pre-outage chunks + 1 forced 6s post-sleep chunk (with overlap carry-over) + 1 trailing chunk flushed on stop()
+    assert.equal(finals.length, 12);
     assert.ok(
       finals.at(-1).at > preSleepLastAt &&
         finals.at(-1).at >= postSleepStart - 500 &&
@@ -1665,4 +1681,197 @@ test("Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs
   assert.ok(
     multiBreach.violations.some((v) => v.includes("displayIdentityViolations")),
   );
+});
+
+// ---------------------------------------------------------------------------
+// TEST 4: Same-recorder Live-to-Chunked failover across wall-clock jumps
+// ---------------------------------------------------------------------------
+test("Same-recorder Live-to-Chunked failover keeps continuous monotonic segment offsets across wall-clock jumps and preserves Retry-After wall clock", async () => {
+  const MAX_SEGMENT_OFFSET_MS = 86_400_000;
+  const clock = installVirtualClock(1_760_000_000_000, 10_000);
+  let networkDown = false;
+  const fake = installFakeMediaAndWebSocket({
+    shouldFailConnect: () => networkDown,
+  });
+
+  const startedAt = performance.now();
+  let elapsedRef = 0;
+  const recorded = [];
+  const modeTransitions = [];
+  const retrySleeps = [];
+  let tokenCalls = 0;
+  let transcribeCalls = 0;
+  let injectedRetryAfter429 = false;
+
+  const controller = new modules.GeminiFailoverController(
+    {
+      token: async () => {
+        if (networkDown) {
+          throw new Error("Simulated Live outage");
+        }
+        return {
+          token: `tok-failover-${++tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => {
+        transcribeCalls++;
+        if (!injectedRetryAfter429) {
+          injectedRetryAfter429 = true;
+          const retryDate = new Date(Date.now() + 2_000).toUTCString();
+          const err = new Error("Rate limited");
+          err.status = 429;
+          err.headers = { "Retry-After": retryDate };
+          throw err;
+        }
+        return transcribeCalls === 2
+          ? "Buffered PCM segment after failover."
+          : `New chunked frame #${transcribeCalls}.`;
+      },
+      onFinal: (text, at) => {
+        if (!text.trim()) return;
+        const lastOffset = recorded.at(-1)?.offset_ms ?? 0;
+        const deltaMs = Math.max(0, (at ?? performance.now()) - startedAt);
+        const nextOffset = modules.clampSegmentOffset(
+          Math.max(elapsedRef, lastOffset, Math.round(deltaMs)),
+        );
+        elapsedRef = nextOffset;
+        recorded.push({ text: text.trim(), at, offset_ms: nextOffset });
+      },
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: () => {},
+      onModeChange: (state) => modeTransitions.push(state),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      chunkOptions: {
+        maxRetries: 2,
+        retryBaseDelayMs: 100,
+        retryMaxDelayMs: 500,
+        retryAfterMaxMs: 10_000,
+        random: () => 0,
+        sleep: (ms, signal) => {
+          retrySleeps.push(ms);
+          if (signal.aborted) return Promise.resolve();
+          return new Promise((resolve) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve();
+            }, ms);
+            signal.addEventListener("abort", onAbort, { once: true });
+          });
+        },
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    await clock.flushMicrotasks(12);
+
+    // 1. Live mode utterance before failover
+    await clock.advance(2_000);
+    fake.emitFrame(0.35, 4096);
+    fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: { text: "Live segment before failover." },
+      },
+    });
+    await clock.flushMicrotasks(12);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].text, "Live segment before failover.");
+    assert.ok(
+      recorded[0].offset_ms >= 1_500 && recorded[0].offset_ms <= 2_500,
+      `Live offset should track monotonic elapsed (~2s), got ${recorded[0].offset_ms}`,
+    );
+
+    // 2. Jump wall clock +3 hours forward, drop Live connection, and buffer >80 PCM frames to trigger failover
+    clock.jumpClock(3 * 3_600_000);
+    networkDown = true;
+    fake.activeSocket().close();
+    for (let f = 0; f < 85; f++) {
+      await clock.advance(128);
+      fake.emitFrame(0.3, 4096);
+    }
+    await clock.flushMicrotasks(16);
+    assert.equal(
+      controller.isFallbackActive,
+      true,
+      "Controller must fail over to chunked mode on the same recorder",
+    );
+
+    // Advance past the 2s HTTP-date Retry-After backoff so the buffered PCM chunk finishes transcribing
+    await clock.advance(2_500);
+    await clock.flushMicrotasks(16);
+    assert.ok(
+      retrySleeps.length >= 1 && retrySleeps[0] >= 1_500 && retrySleeps[0] <= 2_500,
+      `Retry-After HTTP-date must use wall-clock Date.now() (~2000ms), got ${JSON.stringify(retrySleeps)}`,
+    );
+    assert.ok(
+      recorded.some((r) => r.text === "Buffered PCM segment after failover."),
+      "Buffered PCM from Live reconnect window must be transcribed after failover",
+    );
+
+    // 3. Jump wall clock -5 hours backward on the same recorder, then emit fresh chunked speech frames
+    clock.jumpClock(-5 * 3_600_000);
+    await clock.advance(3_000);
+    for (let f = 0; f < 20; f++) {
+      await clock.advance(128);
+      fake.emitFrame(0.3, 4096);
+    }
+    for (let s = 0; s < 6; s++) {
+      await clock.advance(128);
+      fake.emitFrame(0.0001, 4096);
+    }
+    await clock.advance(500);
+    await clock.flushMicrotasks(16);
+
+    const stopping = controller.stop();
+    await clock.advance(1_000);
+    await stopping;
+
+    assert.ok(
+      recorded.length >= 3,
+      `Expected at least 3 segments across Live -> buffered PCM -> new chunked frames, got ${recorded.length}`,
+    );
+    assert.ok(
+      recorded.some((r) => r.text.startsWith("New chunked frame #")),
+      "New frames captured after failover and clock jump must transcribe",
+    );
+
+    const totalMonotonicMs = performance.now() - startedAt;
+    for (let i = 0; i < recorded.length; i++) {
+      const seg = recorded[i];
+      assert.ok(
+        seg.offset_ms < MAX_SEGMENT_OFFSET_MS,
+        `Segment ${i} offset_ms=${seg.offset_ms} must not hit 86,400,000ms ceiling`,
+      );
+      assert.ok(
+        seg.offset_ms <= totalMonotonicMs + 500,
+        `Segment ${i} offset_ms=${seg.offset_ms} must stay within monotonic elapsed ${totalMonotonicMs}ms`,
+      );
+      if (i > 0) {
+        assert.ok(
+          seg.offset_ms >= recorded[i - 1].offset_ms,
+          `Segment offsets must remain continuous/non-decreasing (${recorded[i - 1].offset_ms} -> ${seg.offset_ms})`,
+        );
+      }
+    }
+    assert.ok(
+      modeTransitions.some((m) => m.activeMode === "chunks" && m.fallbackActive),
+      "Mode transition to automatic chunked fallback must be recorded",
+    );
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+    clock.restore();
+  }
 });

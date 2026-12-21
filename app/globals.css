@@ -363,6 +363,12 @@ h1 > span {
   gap: 6px;
   white-space: nowrap;
 }
+.session-badges > span.badge-fallback {
+  border-color: #f3d19e;
+  background: #fff8eb;
+  color: #8a4f08;
+  font-weight: 500;
+}
 .work-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 350px;

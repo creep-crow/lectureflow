@@ -32,8 +32,10 @@ import {
   startClassroomPolling,
   type ClassroomPollResponse,
 } from "@/lib/classroom-polling";
-import { GeminiLive } from "@/lib/gemini-live";
-import { GeminiChunks } from "@/lib/gemini-chunks";
+import {
+  GeminiFailoverController,
+  type GeminiFailoverCallbacks,
+} from "@/lib/gemini-failover";
 import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
@@ -135,6 +137,10 @@ export function useClassroom() {
     [status, setStatus] = useState<
       "idle" | "connecting" | "live" | "reconnecting" | "stopping"
     >("idle"),
+    [activeMode, setActiveMode] = useState<"chunks" | "live">(
+      initialSettings.mode,
+    ),
+    [fallbackActive, setFallbackActive] = useState(false),
     [interim, setInterim] = useState(""),
     [elapsedBase, setElapsedBase] = useState(0),
     [recordingStartedAt, setRecordingStartedAt] = useState(0),
@@ -158,7 +164,7 @@ export function useClassroom() {
     statusRef = useRef<
       "idle" | "connecting" | "live" | "reconnecting" | "stopping"
     >("idle"),
-    recorder = useRef<GeminiLive | GeminiChunks | null>(null),
+    recorder = useRef<GeminiFailoverController | null>(null),
     started = useRef(0),
     offset = useRef(0),
     elapsedRef = useRef(0),
@@ -198,6 +204,9 @@ export function useClassroom() {
     persistSettings(value);
     settingsRef.current = value;
     setSettingsState(value);
+    if (value.mode === "chunks") {
+      recorder.current?.cancelProbes();
+    }
   }
   function clearSettings() {
     clearConnectionSettings(localStorage);
@@ -306,6 +315,13 @@ export function useClassroom() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+  const updateStatus = useCallback(
+    (next: "idle" | "connecting" | "live" | "reconnecting" | "stopping") => {
+      statusRef.current = next;
+      setStatus(next);
+    },
+    [],
+  );
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
@@ -1118,7 +1134,7 @@ export function useClassroom() {
     setBusy(true);
     let previousElapsed = elapsedRef.current;
     previousElapsedRef.current = previousElapsed;
-    let live: GeminiLive | GeminiChunks | null = null;
+    let live: GeminiFailoverController | null = null;
     let reportedError = false;
     try {
       let c = currentRef.current;
@@ -1214,11 +1230,8 @@ export function useClassroom() {
       setRecordingStartedAt(startTime);
       const connectAbort = new AbortController();
       connectAbortRef.current = connectAbort;
-      const callbacks: Omit<
-        ConstructorParameters<typeof GeminiLive>[0],
-        "token"
-      > = {
-        onFinal: (text, at) => {
+      const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
+        onFinal: (text: string, at?: number) => {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
           const lastOffset = segmentsRef.current.at(-1)?.offset_ms ?? 0;
@@ -1242,20 +1255,32 @@ export function useClassroom() {
           }
           void flush();
         },
-        onInterim: (text) => {
+        onInterim: (text: string) => {
           if (startRunRef.current !== runId) return;
           setInterim(text);
         },
-        onLevel: (level) => {
+        onLevel: (level: number) => {
           if (startRunRef.current !== runId) return;
           publishLevel(level);
         },
-        onError: (message) => {
+        onError: (message: string) => {
           if (startRunRef.current !== runId) return;
           reportedError = Boolean(message);
           setError(message);
         },
-        onCaptureHealth: (event) => {
+        onModeChange: ({
+          activeMode: nextMode,
+          fallbackActive: nextFallback,
+        }: {
+          activeMode: "live" | "chunks";
+          fallbackActive: boolean;
+        }) => {
+          if (startRunRef.current !== runId || cancellingConnectRef.current)
+            return;
+          setActiveMode(nextMode);
+          setFallbackActive(nextFallback);
+        },
+        onCaptureHealth: (event: CaptureHealthEvent) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
           handleCaptureHealth(event);
@@ -1263,12 +1288,13 @@ export function useClassroom() {
         onState: (s) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
-          setStatus(s === "stopped" ? "idle" : s);
+          updateStatus(s === "stopped" ? "idle" : s);
           if (s === "reconnecting") {
             setInterim("");
           }
           if (s === "stopped") {
             setInterim("");
+            setFallbackActive(false);
             finalizeElapsed();
             publishLevel(0);
             clearCaptureHealth();
@@ -1277,61 +1303,61 @@ export function useClassroom() {
           }
         },
       };
-      live =
-        settingsRef.current.mode === "live"
-          ? new GeminiLive({
-              ...callbacks,
-              onUsage: (usageEvent) => {
-                void fetch("/api/usage", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    classroomId: id,
-                    ...usageEvent,
-                  }),
-                  keepalive: true,
-                }).catch(() => {});
-              },
-              token: (tokenSignal) => {
-                const s = settingsRef.current;
-                const externalSignal =
-                  connectAbortRef.current === connectAbort
-                    ? connectAbort.signal
-                    : undefined;
-                const signal =
-                  tokenSignal && externalSignal
-                    ? typeof AbortSignal.any === "function"
-                      ? AbortSignal.any([tokenSignal, externalSignal])
-                      : tokenSignal
-                    : (tokenSignal ?? externalSignal);
-                return api("/api/gemini/token", {
-                  method: "POST",
-                  signal,
-                  headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                  body: JSON.stringify({ model: s.liveModel }),
-                });
-              },
-            })
-          : new GeminiChunks({
-              ...callbacks,
-              transcribe: async (audio, previousTranscript) => {
-                const s = settingsRef.current;
-                const result = await api<{ text: string }>(
-                  "/api/gemini/transcribe",
-                  {
-                    method: "POST",
-                    headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                    body: JSON.stringify({
-                      audio,
-                      model: s.chunkModel,
-                      classroomId: id,
-                      ...(previousTranscript ? { previousTranscript } : {}),
-                    }),
-                  },
-                );
-                return result.text;
-              },
+      setActiveMode(settingsRef.current.mode);
+      setFallbackActive(false);
+      live = new GeminiFailoverController(
+        {
+          ...callbacks,
+          onUsage: (usageEvent) => {
+            void fetch("/api/usage", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                classroomId: id,
+                ...usageEvent,
+              }),
+              keepalive: true,
+            }).catch(() => {});
+          },
+          token: (tokenSignal) => {
+            const s = settingsRef.current;
+            const externalSignal =
+              connectAbortRef.current === connectAbort
+                ? connectAbort.signal
+                : undefined;
+            const signal =
+              tokenSignal && externalSignal
+                ? typeof AbortSignal.any === "function"
+                  ? AbortSignal.any([tokenSignal, externalSignal])
+                  : tokenSignal
+                : (tokenSignal ?? externalSignal);
+            return api("/api/gemini/token", {
+              method: "POST",
+              signal,
+              headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
+              body: JSON.stringify({ model: s.liveModel }),
             });
+          },
+          transcribe: async (audio, previousTranscript) => {
+            const s = settingsRef.current;
+            const result = await api<{ text: string }>(
+              "/api/gemini/transcribe",
+              {
+                method: "POST",
+                headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
+                body: JSON.stringify({
+                  audio,
+                  model: s.chunkModel,
+                  classroomId: id,
+                  ...(previousTranscript ? { previousTranscript } : {}),
+                }),
+              },
+            );
+            return result.text;
+          },
+        },
+        { preferredMode: settingsRef.current.mode },
+      );
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
       activeDeviceIdRef.current =
@@ -1344,8 +1370,9 @@ export function useClassroom() {
           setInterim("");
           setElapsedBoundary(previousElapsed);
           publishLevel(0);
+          setFallbackActive(false);
           clearCaptureHealth();
-          setStatus("idle");
+          updateStatus("idle");
           if (recorder.current === live) recorder.current = null;
         }
         return;
@@ -1359,17 +1386,19 @@ export function useClassroom() {
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
+        setFallbackActive(false);
         clearCaptureHealth();
-        setStatus("idle");
+        updateStatus("idle");
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
+        setFallbackActive(false);
         clearCaptureHealth();
         if (!reportedError) report(e);
-        setStatus("idle");
+        updateStatus("idle");
         if (recorder.current === live) recorder.current = null;
       }
     } finally {
@@ -1393,12 +1422,13 @@ export function useClassroom() {
     setInterim("");
     setElapsedBoundary(previousElapsedRef.current);
     publishLevel(0);
+    setFallbackActive(false);
     clearCaptureHealth();
     try {
       await active?.cleanup();
     } finally {
       cancellingConnectRef.current = false;
-      setStatus("idle");
+      updateStatus("idle");
       setBusy(false);
     }
   }
@@ -1406,11 +1436,13 @@ export function useClassroom() {
     if (stopPromiseRef.current) return stopPromiseRef.current;
     const active = recorder.current;
     if (!active) {
+      setInterim("");
+      setFallbackActive(false);
       clearCaptureHealth();
-      setStatus("idle");
+      updateStatus("idle");
       return;
     }
-    setStatus("stopping");
+    updateStatus("stopping");
     const run = (async () => {
       try {
         await active.stop();
@@ -1418,8 +1450,9 @@ export function useClassroom() {
         if (recorder.current === active) recorder.current = null;
         finalizeElapsed();
         publishLevel(0);
+        setFallbackActive(false);
         clearCaptureHealth();
-        setStatus("idle");
+        updateStatus("idle");
         setInterim("");
       }
       await drainAllSaves();
@@ -1874,6 +1907,8 @@ export function useClassroom() {
     setErrorInfo,
     busy,
     status,
+    activeMode: status === "idle" ? settings.mode : activeMode,
+    fallbackActive,
     interim,
     subscribeLevel,
     getLevel,
