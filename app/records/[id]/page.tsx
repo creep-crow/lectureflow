@@ -24,6 +24,11 @@ export default function RecordDetail() {
       });
     return () => abort.abort();
   }, [id]);
+  useEffect(() => {
+    document.title = data?.classroom.title
+      ? `${data.classroom.title} · LectureFlow`
+      : "课堂详情 · LectureFlow";
+  }, [data?.classroom.title]);
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -65,11 +70,11 @@ export default function RecordDetail() {
                 className="outline-btn"
                 onClick={() => downloadClassroom(data)}
               >
-                <Download size={16} />
+                <Download size={16} aria-hidden="true" />
                 导出 Markdown
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
-                <Mic size={16} />
+                <Mic size={16} aria-hidden="true" />
                 打开课堂
               </Link>
             </div>
@@ -78,7 +83,7 @@ export default function RecordDetail() {
             <section className="record-detail-panel">
               <div className="record-panel-heading">
                 <h2>
-                  <BookOpen size={18} />
+                  <BookOpen size={18} aria-hidden="true" />
                   课堂原文
                 </h2>
                 <label>
@@ -106,7 +111,7 @@ export default function RecordDetail() {
             <aside className="record-review">
               <section className="record-detail-panel">
                 <h2>
-                  <BookOpen size={18} />
+                  <BookOpen size={18} aria-hidden="true" />
                   我的笔记
                 </h2>
                 <div className="record-notes">
@@ -115,7 +120,7 @@ export default function RecordDetail() {
               </section>
               <section className="record-detail-panel">
                 <h2>
-                  <Sparkles size={18} />
+                  <Sparkles size={18} aria-hidden="true" />
                   课堂总结
                 </h2>
                 {data.analyses.length ? (

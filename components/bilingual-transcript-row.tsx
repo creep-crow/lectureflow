@@ -46,7 +46,7 @@ export function BilingualTranscriptRow({
                   className="translation-retry"
                   onClick={() => onRetryTranslation(segment)}
                 >
-                  <RefreshCw size={11} />
+                  <RefreshCw size={11} aria-hidden="true" />
                   初译已保留 · 重试整理译文
                 </button>
               )}
@@ -56,7 +56,7 @@ export function BilingualTranscriptRow({
               className="translation-retry"
               onClick={() => onRetryTranslation(segment)}
             >
-              <RefreshCw size={11} />
+              <RefreshCw size={11} aria-hidden="true" />
               翻译失败 · 重试此段
             </button>
           ) : (

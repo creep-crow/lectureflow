@@ -1,27 +1,32 @@
+"use client";
+
+import { usePathname } from "next/navigation";
 import Link from "@/components/classroom-link";
-import { AudioLines, Mic, History } from "lucide-react";
+import { Mic, History } from "lucide-react";
+import { AppShell } from "@/components/app-shell";
+
 export function RecordsShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <Link className="brand" href="/">
-          <span className="brand-mark">
-            <AudioLines size={23} />
-          </span>
-          Lecture<span className="brand-light">Flow</span>
-        </Link>
+    <AppShell
+      mainClassName="records-workspace"
+      headerContent={
         <nav className="record-navigation" aria-label="课堂导航">
-          <Link href="/">
-            <Mic size={16} />
+          <Link href="/" aria-current={pathname === "/" ? "page" : undefined}>
+            <Mic size={16} aria-hidden="true" />
             实时课堂
           </Link>
-          <Link href="/records">
-            <History size={16} />
+          <Link
+            href="/records"
+            aria-current={pathname === "/records" ? "page" : undefined}
+          >
+            <History size={16} aria-hidden="true" />
             课堂记录
           </Link>
         </nav>
-      </header>
-      <main className="records-workspace">{children}</main>
-    </div>
+      }
+    >
+      {children}
+    </AppShell>
   );
 }
