@@ -218,7 +218,11 @@ function createD1Adapter(sqlite) {
       sqlite.exec("BEGIN");
       try {
         for (const s of stmts) {
-          if (/^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+          const isWrite =
+            /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+              s._sql,
+            );
+          if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
             results.push(await s.all());
           } else {
             results.push(await s.run());
@@ -782,10 +786,14 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
             persistedGroupedIds.has(r.id),
         );
 
-        const nextRows = modules.applyRefinement(segments, window.expected, groups);
+        const previewRows = modules.applyRefinement(
+          segments,
+          window.expected,
+          groups,
+        );
         if (!touchesExistingGroup) {
           // Exercise saveSegments grouped-translation validation & persistence path directly
-          const byId = new Map(nextRows.map((r) => [r.id, r]));
+          const byId = new Map(previewRows.map((r) => [r.id, r]));
           const anchorRows = groups.map((g) => byId.get(g.ids[0]));
           await modules.store.saveSegments(owner, classroom.id, anchorRows);
           saveSegmentsGroupedCommits++;
@@ -801,7 +809,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         }
 
         for (const r of window.expected) persistedGroupedIds.add(r.id);
-        segments = nextRows;
+        segments = modules.applyRefinement(segments, window.expected, groups);
         refinementRuns++;
         return true;
       },

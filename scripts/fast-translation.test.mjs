@@ -1250,3 +1250,66 @@ test("draftContext excludes merged non-anchor rows from lookback, strips private
   assert.ok(combinedSerialized <= 11000);
   assert.ok(boundedChars.completed.length + boundedChars.lookback.length < 8);
 });
+test("Re-marking an unfinished fragment dirty while polish() is in flight preserves dirty state for continuation merge", async () => {
+  let releaseFirstOnRefined;
+  const firstOnRefinedStarted = new Promise((resolve) => {
+    releaseFirstOnRefined = resolve;
+  });
+  let unblockFirstOnRefined;
+  const firstOnRefinedGate = new Promise((resolve) => {
+    unblockFirstOnRefined = resolve;
+  });
+  let onRefinedCalls = 0;
+
+  const f = fixture(
+    {
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: `润色(${window.fragments.map((r) => r.id).join("+")})`,
+          },
+        ];
+      },
+      onRefined: async (window, groups) => {
+        onRefinedCalls++;
+        if (onRefinedCalls === 1) {
+          releaseFirstOnRefined();
+          await firstOnRefinedGate;
+        }
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.append("a", "In this proof we derive the bound because");
+    await firstOnRefinedStarted;
+
+    // While polish(["a"]) is suspended inside onRefined, the continuation arrives and finishes drafting.
+    f.append("b", "the resulting inequality governs convergence.");
+    await delay(10);
+
+    // Now let polish(["a"]) finish; "a" must remain dirty so a subsequent polish merges ["a", "b"].
+    unblockFirstOnRefined();
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["a"], ["a", "b"]],
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["a", "b"]);
+    assert.equal(f.rows()[0].chinese, "润色(a+b)");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[1].translation_group, []);
+  } finally {
+    f.translator.dispose();
+  }
+});
