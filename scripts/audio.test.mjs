@@ -56,7 +56,8 @@ async function compile(path) {
   ).outputText;
 }
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
-const { MicCapture } = await import(micUrl);
+const { MicCapture, mapMicError, subscribeAudioDeviceChanges } =
+  await import(micUrl);
 const { GeminiLive } = await import(
   asModule(
     (await compile("../lib/gemini-live.ts")).replace(
@@ -891,5 +892,335 @@ test("MicCapture restart during pending addModule or resume preserves the new se
       await mic.release();
       fake.restore();
     }
+  }
+});
+
+test("MicCapture falls back to default microphone on OverconstrainedError and mapMicError localizes OverconstrainedError", async () => {
+  const fake = setup();
+  const requests = [];
+  const track = {
+    stopped: false,
+    onended: null,
+    onmute: null,
+    onunmute: null,
+    stop() {
+      this.stopped = true;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async (constraints) => {
+          requests.push(constraints);
+          if (constraints.audio?.deviceId?.exact === "missing-usb-mic") {
+            const err = new Error("Requested device not found");
+            err.name = "OverconstrainedError";
+            throw err;
+          }
+          return { getTracks: () => [track], getAudioTracks: () => [track] };
+        },
+      },
+    },
+  });
+  const healthEvents = [];
+  const mic = new MicCapture(() => {});
+  try {
+    const started = await mic.start("missing-usb-mic", {
+      onFrame() {},
+      onEnded() {},
+      onHealth: (e) => healthEvents.push(e),
+    });
+    assert.equal(started, true);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0].audio.deviceId, { exact: "missing-usb-mic" });
+    assert.equal(requests[1].audio.deviceId, undefined);
+    assert.equal(healthEvents.length, 1);
+    assert.equal(healthEvents[0].state, "fallback");
+    assert.equal(healthEvents[0].reason, "device-unavailable");
+    assert.match(healthEvents[0].message, /系统默认麦克风/);
+
+    const err = new Error("Cannot satisfy constraints");
+    err.name = "OverconstrainedError";
+    assert.match(mapMicError(err).message, /所选麦克风不可用/);
+  } finally {
+    await mic.release();
+    fake.restore();
+  }
+});
+
+test("MicCapture recovers AudioContext suspension via onstatechange, visibilitychange, and focus, and caps blocked retries", async () => {
+  const fake = setup();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const fakeDocument = {
+    visibilityState: "hidden",
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of docListeners.get(type) ?? []) fn();
+    },
+  };
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatch(type) {
+      for (const fn of winListeners.get(type) ?? []) fn();
+    },
+  };
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  globalThis.document = fakeDocument;
+  globalThis.window = fakeWindow;
+
+  const healthEvents = [];
+  const levels = [];
+  const mic = new MicCapture((n) => levels.push(n), {
+    stallThresholdMs: 60_000,
+    maxAutoRetries: 2,
+  });
+  try {
+    await mic.start("", {
+      onFrame() {},
+      onEnded() {},
+      onHealth: (e) => healthEvents.push(e),
+    });
+
+    let resumeCalls = 0;
+    let allowResume = true;
+    fake.audio.resume = async () => {
+      resumeCalls++;
+      if (!allowResume) throw new Error("NotAllowedError");
+      fake.audio.state = "running";
+    };
+
+    // 1. onstatechange -> suspended triggers automatic context.resume() and recovery
+    fake.audio.state = "suspended";
+    fake.audio.onstatechange();
+    await tick();
+    assert.equal(resumeCalls, 1);
+    assert.equal(fake.audio.state, "running");
+    assert.equal(healthEvents[0].state, "stalled");
+    assert.equal(healthEvents[0].reason, "context-suspended");
+    assert.equal(healthEvents[1].state, "recovered");
+    assert.equal(healthEvents[1].reason, "context-resumed");
+
+    // 2. visibilitychange -> visible triggers resume when suspended
+    fake.audio.state = "suspended";
+    fakeDocument.visibilityState = "visible";
+    fakeDocument.dispatch("visibilitychange");
+    await tick();
+    assert.equal(resumeCalls, 2);
+    assert.equal(fake.audio.state, "running");
+
+    // 3. window focus triggers resume when suspended
+    fake.audio.state = "suspended";
+    fakeWindow.dispatch("focus");
+    await tick();
+    assert.equal(resumeCalls, 3);
+    assert.equal(fake.audio.state, "running");
+
+    // 4. Blocked resume caps retries and surfaces needsUserGesture
+    allowResume = false;
+    fake.audio.state = "suspended";
+    fake.audio.onstatechange();
+    await tick();
+    fakeWindow.dispatch("focus");
+    await tick();
+    fakeWindow.dispatch("focus");
+    await tick();
+    const blockedEvent = healthEvents.find(
+      (e) => e.state === "stalled" && e.needsUserGesture === true,
+    );
+    assert.ok(blockedEvent, "must emit needsUserGesture when resume is blocked");
+    assert.equal(resumeCalls, 5, "must cap automatic resume attempts");
+
+    // 5. Manual resume succeeds once gesture allows it
+    allowResume = true;
+    const manualResumed = await mic.resume();
+    assert.equal(manualResumed, true);
+    assert.equal(healthEvents.at(-1).state, "recovered");
+
+    // 6. release() removes all document/window listeners and onstatechange
+    await mic.release();
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+    assert.equal(fake.audio.onstatechange, null);
+  } finally {
+    await mic.release();
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+    fake.restore();
+  }
+});
+
+test("MicCapture emits stalled/recovered on track mute/unmute and forwards health events through GeminiLive and GeminiChunks", async () => {
+  const fake = setup();
+  const liveHealth = [];
+  const levels = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "test",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel: (n) => levels.push(n),
+    onError() {},
+    onCaptureHealth: (e) => liveHealth.push(e),
+  });
+  try {
+    await live.start();
+    fake.track.onmute();
+    assert.equal(levels.at(-1), 0);
+    assert.equal(liveHealth.at(-1).state, "stalled");
+    assert.equal(liveHealth.at(-1).reason, "track-muted");
+
+    fake.track.onunmute();
+    assert.equal(liveHealth.at(-1).state, "recovered");
+    assert.equal(liveHealth.at(-1).reason, "track-unmuted");
+
+    await live.cleanup();
+    assert.equal(fake.track.onmute, null);
+    assert.equal(fake.track.onunmute, null);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+
+  const fakeChunks = setup();
+  const chunksHealth = [];
+  const chunks = new GeminiChunks({
+    transcribe: async () => "",
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+    onCaptureHealth: (e) => chunksHealth.push(e),
+  });
+  try {
+    await chunks.start();
+    fakeChunks.track.onmute();
+    assert.equal(chunksHealth.at(-1).state, "stalled");
+    fakeChunks.track.onunmute();
+    assert.equal(chunksHealth.at(-1).state, "recovered");
+  } finally {
+    await chunks.cleanup();
+    fakeChunks.restore();
+  }
+});
+
+test("MicCapture frame-stall watchdog detects missing PCM frames, zeroes level, and recovers when frames resume", async () => {
+  const fake = setup();
+  const healthEvents = [];
+  const levels = [];
+  const mic = new MicCapture((n) => levels.push(n), {
+    stallThresholdMs: 50,
+    stallCheckIntervalMs: 20,
+    maxAutoRetries: 1,
+  });
+  try {
+    await mic.start("", {
+      onFrame: (_, level) => levels.push(level),
+      onEnded() {},
+      onHealth: (e) => healthEvents.push(e),
+    });
+
+    // Deliver an initial active frame with non-zero level
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(8), level: 0.1 },
+    });
+    assert.ok(levels.at(-1) > 0);
+
+    // Wait past stallThresholdMs without delivering frames
+    await new Promise((r) => setTimeout(r, 120));
+    const stallEvent = healthEvents.find(
+      (e) => e.state === "stalled" && e.reason === "frame-stall",
+    );
+    assert.ok(stallEvent, "watchdog must emit frame-stall");
+    assert.equal(levels.at(-1), 0, "watchdog must reset LevelMeter to zero");
+
+    // Once a new PCM frame arrives, capture recovers automatically
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(8), level: 0.08 },
+    });
+    assert.equal(healthEvents.at(-1).state, "recovered");
+    assert.equal(healthEvents.at(-1).reason, "frames-resumed");
+    assert.ok(levels.at(-1) > 0);
+  } finally {
+    await mic.release();
+    fake.restore();
+  }
+});
+
+test("subscribeAudioDeviceChanges refreshes audioinput devices on devicechange and cleans up listener", async () => {
+  const origNavigator = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "navigator",
+  );
+  const listeners = new Set();
+  let currentDevices = [
+    { kind: "audioinput", deviceId: "mic-1", label: "USB Mic" },
+    { kind: "videoinput", deviceId: "cam-1", label: "Webcam" },
+  ];
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        addEventListener(type, fn) {
+          if (type === "devicechange") listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+          if (type === "devicechange") listeners.delete(fn);
+        },
+        enumerateDevices: async () => currentDevices,
+      },
+    },
+  });
+
+  const updates = [];
+  const unsubscribe = subscribeAudioDeviceChanges((list) => updates.push(list));
+  try {
+    assert.equal(listeners.size, 1);
+    for (const fn of listeners) fn();
+    await tick();
+    assert.equal(updates.length, 1);
+    assert.deepEqual(
+      updates[0].map((d) => d.deviceId),
+      ["mic-1"],
+    );
+
+    // Unplug mic-1 and plug mic-2
+    currentDevices = [
+      { kind: "audioinput", deviceId: "mic-2", label: "Built-in Mic" },
+    ];
+    for (const fn of listeners) fn();
+    await tick();
+    assert.equal(updates.length, 2);
+    assert.deepEqual(
+      updates[1].map((d) => d.deviceId),
+      ["mic-2"],
+    );
+
+    unsubscribe();
+    assert.equal(listeners.size, 0);
+  } finally {
+    unsubscribe();
+    if (origNavigator)
+      Object.defineProperty(globalThis, "navigator", origNavigator);
+    else delete globalThis.navigator;
   }
 });

@@ -1,4 +1,9 @@
-import { MicCapture, bytesToBase64, mapMicError } from "./mic-capture";
+import {
+  MicCapture,
+  bytesToBase64,
+  mapMicError,
+  type CaptureHealthEvent,
+} from "./mic-capture";
 
 type Callbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
@@ -7,6 +12,7 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
 export class GeminiLive {
   private mic: MicCapture;
@@ -26,6 +32,10 @@ export class GeminiLive {
     try {
       const started = await this.mic.start(deviceId, {
         onEnded: () => this.fail("麦克风已断开，请重新选择设备。"),
+        onHealth: (event) => {
+          if (!this.active) return;
+          this.callbacks.onCaptureHealth?.(event);
+        },
         onFrame: (bytes, level) => {
           if (!this.active) return;
           const packet = JSON.stringify({
@@ -178,6 +188,21 @@ export class GeminiLive {
   private fail(message: string) {
     this.callbacks.onError(message);
     void this.cleanup();
+  }
+  getActiveDeviceId(): string {
+    return this.mic.getActiveDeviceId();
+  }
+  async resumeCapture(): Promise<boolean> {
+    if (!this.active) return false;
+    return this.mic.resume();
+  }
+  async rebindMic(deviceId = ""): Promise<boolean> {
+    if (!this.active) return false;
+    try {
+      return await this.mic.rebind(deviceId);
+    } catch (e) {
+      throw mapMicError(e);
+    }
   }
   async stop() {
     if (!this.active) return;
