@@ -379,6 +379,7 @@ const migrationSql = await Promise.all(
     "../drizzle/0000_rapid_vulture.sql",
     "../drizzle/0001_colorful_changeling.sql",
     "../drizzle/0002_confused_shadowcat.sql",
+    "../drizzle/0003_warm_toad.sql",
   ].map((file) => readFile(new URL(file, import.meta.url), "utf8")),
 );
 
@@ -396,6 +397,7 @@ async function createInMemoryD1() {
     prepare(sql) {
       let params = [];
       const stmt = {
+        _sql: sql,
         bind(...args) {
           params = args;
           return stmt;
@@ -418,7 +420,11 @@ async function createInMemoryD1() {
     },
     async batch(statements) {
       const results = [];
-      for (const s of statements) results.push(await s.run());
+      for (const s of statements) {
+        results.push(
+          /^\s*SELECT\b/i.test(s._sql) ? await s.all() : await s.run(),
+        );
+      }
       return results;
     },
   };
