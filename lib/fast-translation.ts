@@ -486,14 +486,20 @@ export class FastTranslator {
       !this.dirty.size
     )
       return;
-    const remaining = Math.max(
-      0,
-      this.timing.maxWait - (Date.now() - this.dirtySince),
+    const elapsed = Date.now() - this.dirtySince;
+    const maxWaitRemaining = this.timing.maxWait - elapsed;
+    if (this.tasks.size) {
+      if (maxWaitRemaining <= 0) {
+        void this.polish();
+        return;
+      }
+      this.timer = setTimeout(() => void this.polish(), maxWaitRemaining);
+      return;
+    }
+    this.timer = setTimeout(
+      () => void this.polish(),
+      Math.max(0, Math.min(this.timing.debounce, maxWaitRemaining)),
     );
-    const delay = this.tasks.size
-      ? remaining
-      : Math.min(this.timing.debounce, remaining);
-    this.timer = setTimeout(() => void this.polish(), delay);
   }
   private polish(): Promise<boolean> {
     if (this.refineTask) return this.refineTask;

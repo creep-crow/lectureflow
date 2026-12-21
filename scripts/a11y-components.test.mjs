@@ -68,11 +68,26 @@ const { LevelMeter } = await loadTsxModule(
     ["@/components/mic-level-meter", micLevelMeterDataUrl],
   ],
 );
+const virtualListSource = await readFile(
+  new URL("../lib/virtual-list.ts", import.meta.url),
+  "utf8",
+);
+const virtualListCompiled = ts.transpileModule(virtualListSource, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+  },
+}).outputText;
+const virtualListDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(virtualListCompiled).toString("base64");
+
 const { TranscriptList } = await loadTsxModule(
   "../components/transcript-list.tsx",
   [
     ["@/lib/classroom-types", classroomTypesDataUrl],
     ["@/components/bilingual-transcript-row", bilingualRowDataUrl],
+    ["@/lib/virtual-list", virtualListDataUrl],
   ],
 );
 
