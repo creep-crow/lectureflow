@@ -19,7 +19,20 @@ async function compileTs(relativePath, replacements = []) {
   }).outputText;
 }
 
-const journalUrl = asModule(await compileTs("../lib/segment-journal.ts"));
+const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+const semanticUrl = asModule(
+  await compileTs("../lib/semantic-translation.ts", [
+    [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
+  ]),
+);
+const journalUrl = asModule(
+  await compileTs("../lib/segment-journal.ts", [
+    [
+      /from\s+"\.\/semantic-translation"/g,
+      `from ${JSON.stringify(semanticUrl)}`,
+    ],
+  ]),
+);
 const { createSegmentJournal, journalKey, mergePendingSegments } =
   await import(journalUrl);
 
@@ -34,12 +47,6 @@ const {
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
 const { guardClassroomLeave } = await import(navGuardUrl);
 
-const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
-const semanticUrl = asModule(
-  await compileTs("../lib/semantic-translation.ts", [
-    [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
-  ]),
-);
 const clientUrl = asModule(
   await compileTs("../lib/classroom-client.ts", [
     [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
@@ -790,6 +797,8 @@ test("Source wiring connects IndexedDB journal, stop() drainAllSaves, beforeNavi
   assert.match(hookSource, /createSegmentJournal\(/);
   assert.match(hookSource, /flushSegmentBatch\(/);
   assert.match(hookSource, /mergePendingSegments\(/);
+  assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
+  assert.match(hookSource, /translationStageOptions\(/);
   assert.match(hookSource, /await drainAllSaves\(\);/);
   assert.match(
     hookSource,
@@ -1140,3 +1149,116 @@ test("Stale request failing after newer translation is enqueued does not quarant
   assert.equal(quarantinedAfterReload.length, 0);
   journal2.close();
 });
+
+test("mergePendingSegments aligns with applyReloadTranslationErrors and does not flag grouped non-head rows", () => {
+  const serverSegments = [
+    {
+      id: "g1",
+      offset_ms: 1000,
+      english: "Part one",
+      chinese: "第一和第二部分",
+      translation_group: ["g1", "g2"],
+    },
+    {
+      id: "g2",
+      offset_ms: 2000,
+      english: "Part two",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  // Empty pending still applies reload error rules without flagging covered g2
+  const withoutPending = mergePendingSegments(serverSegments, []);
+  assert.deepEqual(
+    withoutPending.map((s) => [s.id, s.translationError]),
+    [
+      ["g1", false],
+      ["g2", false],
+    ],
+  );
+
+  // Pending includes non-head follower g2, a new grouped pair p1/p2, and an uncovered untranslated u1
+  const pending = [
+    {
+      key: journalKey("cls-1", "g2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "g2",
+        offset_ms: 2000,
+        english: "Part two",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("cls-1", "p1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "p1",
+        offset_ms: 3000,
+        english: "Pending head",
+        chinese: "待同步合并译文",
+        translation_group: ["p1", "p2"],
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    },
+    {
+      key: journalKey("cls-1", "p2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "p2",
+        offset_ms: 4000,
+        english: "Pending follower",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 3,
+      updatedAt: 300,
+    },
+    {
+      key: journalKey("cls-1", "u1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "u1",
+        offset_ms: 5000,
+        english: "Uncovered pending",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 4,
+      seq: 4,
+      updatedAt: 400,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.translationError]),
+    [
+      ["g1", false],
+      ["g2", false],
+      ["p1", false],
+      ["p2", false],
+      ["u1", true],
+    ],
+  );
+
+  // Offline recovery (no server segments) also avoids flagging covered pending follower p2
+  const offline = mergePendingSegments([], pending.slice(1));
+  assert.deepEqual(
+    offline.map((s) => [s.id, s.translationError]),
+    [
+      ["p1", false],
+      ["p2", false],
+      ["u1", true],
+    ],
+  );
+});
+

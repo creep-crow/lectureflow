@@ -1,4 +1,5 @@
 import type { Segment } from "./classroom-types";
+import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export type PersistedSegment = Pick<
   Segment,
@@ -37,7 +38,9 @@ export function mergePendingSegments(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
 ): Segment[] {
-  if (!pendingEntries.length) return serverSegments;
+  if (!pendingEntries.length) {
+    return applyReloadTranslationErrors(serverSegments);
+  }
   const orderedPending = [...pendingEntries].sort((a, b) => a.seq - b.seq);
   const byId = new Map<string, PendingJournalEntry>();
   for (const entry of orderedPending) {
@@ -54,18 +57,14 @@ export function mergePendingSegments(
       chinese: pending.segment.chinese,
       offset_ms: pending.segment.offset_ms,
       translation_group: pending.segment.translation_group,
-      translationError: !pending.segment.chinese,
     };
   });
   for (const entry of orderedPending) {
     if (seen.has(entry.segment.id)) continue;
     seen.add(entry.segment.id);
-    merged.push({
-      ...entry.segment,
-      translationError: !entry.segment.chinese,
-    });
+    merged.push({ ...entry.segment });
   }
-  return merged;
+  return applyReloadTranslationErrors(merged);
 }
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {

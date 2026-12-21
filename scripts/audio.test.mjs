@@ -2526,3 +2526,846 @@ test("Exceeding the 180-second safety ceiling pauses capture with warning and dr
     fake.restore();
   }
 });
+
+test("GeminiLive goAway proactively opens replacement socket before old closes, avoids 80-frame abort, drains finals, and switches atomically", async () => {
+  const fake = setup();
+  let holdSecondSetup = true;
+  let completeSecondSetup;
+  const OrigWebSocket = globalThis.WebSocket;
+  class ControlledWebSocket extends OrigWebSocket {
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        if (fake.sockets.length === 2 && holdSecondSetup) {
+          completeSecondSetup = () =>
+            this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+          return;
+        }
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }),
+        );
+      }
+    }
+  }
+  globalThis.WebSocket = ControlledWebSocket;
+
+  let tokens = 0;
+  const finals = [];
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    assert.equal(fake.sockets.length, 1);
+    const first = fake.sockets[0];
+
+    // Trigger goAway while first socket is still open.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+
+    assert.equal(
+      fake.sockets.length,
+      2,
+      "goAway must open replacement socket before old socket closes",
+    );
+    assert.equal(
+      first.readyState,
+      1,
+      "old socket must remain open while replacement socket connects",
+    );
+    const second = fake.sockets[1];
+
+    // Send 90 audio frames (> 80-frame abort limit) while second socket is still connecting.
+    for (let i = 0; i < 90; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+      });
+    }
+    assert.deepEqual(
+      errors,
+      [],
+      "goAway rotation must not trigger the 80-frame buffer abort",
+    );
+    const firstAudioCountBeforeSwitch = first.sent.filter(
+      (p) => p.realtimeInput?.audio,
+    ).length;
+    assert.equal(firstAudioCountBeforeSwitch, 90);
+    assert.equal(
+      second.sent.filter((p) => p.realtimeInput?.audio).length,
+      0,
+    );
+
+    // Complete replacement socket setup -> atomic handoff.
+    holdSecondSetup = false;
+    completeSecondSetup();
+    await tick();
+
+    assert.equal(states.at(-1), "live");
+    assert.ok(
+      first.sent.some((p) => p.realtimeInput?.audioStreamEnd),
+      "old socket should receive audioStreamEnd to drain remaining finals",
+    );
+
+    // New audio frames now route atomically to the second socket.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    assert.equal(
+      first.sent.filter((p) => p.realtimeInput?.audio).length,
+      90,
+    );
+    assert.equal(
+      second.sent.filter((p) => p.realtimeInput?.audio).length,
+      1,
+    );
+
+    // Old socket drains a trailing final; new socket sends an overlapping final.
+    first.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Today we cover gradient descent",
+          finished: true,
+        },
+      },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "gradient descent and backpropagation.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["Today we cover gradient descent", "and backpropagation."],
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive buffers inputTranscription when finished is false and emits once finished", async () => {
+  const fake = setup();
+  const finals = [];
+  const partials = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "test",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (t) => finals.push(t),
+    onInterim: (t) => partials.push(t),
+    onState() {},
+    onLevel() {},
+    onError(e) {
+      throw new Error(e);
+    },
+  });
+  try {
+    await live.start();
+    fake.sockets[0].message({
+      serverContent: {
+        inputTranscription: { text: "Gradient", finished: false },
+      },
+    });
+    fake.sockets[0].message({
+      serverContent: {
+        inputTranscription: { text: "descent", finished: false },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+    assert.equal(partials.at(-1), "Gradient descent");
+
+    fake.sockets[0].message({
+      serverContent: {
+        inputTranscription: { text: "converges.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["Gradient descent converges."]);
+    assert.equal(partials.at(-1), "");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive promotes unfinalized interim text on stop timeout and deduplicates reconnect finals without suppressing normal repeats", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError(e) {
+      throw new Error(e);
+    },
+  });
+  try {
+    await live.start();
+
+    // Legitimate repeated phrases during normal live speech must NOT be suppressed.
+    fake.sockets[0].message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    fake.sockets[0].message({
+      serverContent: { inputTranscription: { text: "Pay attention." } },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["Pay attention.", "Pay attention."],
+    );
+
+    // Unexpected close promotes unfinalized interim text and deduplicates reconnect overlap.
+    fake.sockets[0].message({
+      serverContent: {
+        interimInputTranscription: { text: "Backpropagation computes gradients" },
+      },
+    });
+    await tick();
+    fake.sockets[0].close();
+    await tick();
+
+    assert.equal(fake.sockets.length, 2);
+    assert.equal(finals.at(-1).text, "Backpropagation computes gradients");
+
+    // Exact duplicate across reconnect boundary is suppressed.
+    fake.sockets[1].message({
+      serverContent: {
+        inputTranscription: { text: "Backpropagation computes gradients." },
+      },
+    });
+    // Suffix-prefix overlap across reconnect boundary trims the overlapping prefix.
+    fake.sockets[1].message({
+      serverContent: {
+        inputTranscription: { text: "computes gradients efficiently." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      [
+        "Pay attention.",
+        "Pay attention.",
+        "Backpropagation computes gradients",
+        "efficiently.",
+      ],
+    );
+
+    // Unfinalized interim text is promoted when stop() times out without a final packet.
+    fake.sockets[1].message({
+      serverContent: {
+        interimInputTranscription: { text: "See you next lecture." },
+      },
+    });
+    await tick();
+    await live.stop();
+    assert.equal(finals.at(-1).text, "See you next lecture.");
+    assert.equal(typeof finals.at(-1).at, "number");
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive reports speech-onset timestamp preceding final arrival time and resets after finalization", async () => {
+  const fake = setup();
+  const stamps = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "test",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => stamps.push({ text, at, now: Date.now() }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError(e) {
+      throw new Error(e);
+    },
+  });
+  try {
+    await live.start();
+
+    // Silent frame should not set speech onset.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Non-silent frame (3200 bytes = 100 ms) marks speech onset.
+    const spoke = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    fake.sockets[0].message({
+      serverContent: {
+        inputTranscription: { text: "First utterance." },
+      },
+    });
+    await tick();
+
+    assert.equal(stamps.length, 1);
+    assert.equal(typeof stamps[0].at, "number");
+    assert.ok(
+      stamps[0].at <= spoke,
+      `expected speech-onset at (${stamps[0].at}) <= spoke (${spoke})`,
+    );
+    assert.ok(
+      stamps[0].now - stamps[0].at >= 150,
+      `expected timestamp to precede arrival time by >=150ms, got ${stamps[0].now - stamps[0].at}ms`,
+    );
+
+    // Speech onset must reset after finalization for the next utterance.
+    await new Promise((r) => setTimeout(r, 50));
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    fake.sockets[0].message({
+      serverContent: {
+        inputTranscription: { text: "Second utterance." },
+      },
+    });
+    await tick();
+
+    assert.equal(stamps.length, 2);
+    assert.ok(
+      stamps[1].at > stamps[0].at,
+      `expected second onset (${stamps[1].at}) > first onset (${stamps[0].at})`,
+    );
+    assert.ok(
+      stamps[1].at <= spokeSecond,
+      `expected second onset (${stamps[1].at}) <= spokeSecond (${spokeSecond})`,
+    );
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive isolates pendingInput, interim display, and speechAt per socket during interleaved goAway handoff", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const partials = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim: (text) => partials.push(text),
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Speech onset on first socket before handoff.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and wait for replacement socket to switch atomically.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // Speech onset on second socket after handoff.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+
+    // 1. New socket sends an unfinished partial.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "Next we discuss", finished: false },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+    assert.deepEqual(partials, ["Next we discuss"]);
+
+    // 2. Old draining socket finishes its own trailing sentence without merging or clearing new socket's interim.
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "The first topic ends." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends."],
+    );
+    assert.deepEqual(
+      partials,
+      ["Next we discuss"],
+      "draining socket final must not clear active socket interim display",
+    );
+
+    // 3. New socket finishes its sentence with its own buffered partial and timestamp.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "matrices." },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends.", "Next we discuss matrices."],
+    );
+    assert.deepEqual(partials, ["Next we discuss", ""]);
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive restores live state when goAway handoff token fails while old socket remains open", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const states = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => {
+      tokens++;
+      if (tokens === 2) throw new Error("Temporary token failure");
+      return {
+        token: "tok-" + tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      };
+    },
+    onFinal() {},
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+    assert.deepEqual(states, ["connecting", "live"]);
+
+    // goAway triggers handoff -> second token() rejects while first socket stays open.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+
+    assert.equal(tokens, 2);
+    assert.equal(fake.sockets.length, 1);
+    assert.equal(first.readyState, 1);
+    assert.deepEqual(states, ["connecting", "live", "reconnecting", "live"]);
+    assert.deepEqual(errors, []);
+
+    // Audio frames continue sending on the original open socket.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    assert.equal(
+      first.sent.filter((p) => p.realtimeInput?.audio).length,
+      1,
+    );
+
+    // If the old socket later closes, normal reconnect still works because handoff finished.
+    first.close();
+    await tick();
+    assert.equal(tokens, 3);
+    assert.equal(fake.sockets.length, 2);
+    assert.equal(states.at(-1), "live");
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive defers new socket finals until draining old socket finishes its pending utterance", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket starts an utterance and receives an unfinished partial before goAway.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "The first topic", finished: false },
+      },
+    });
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch atomically to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket starts and finishes a full sentence BEFORE the old socket finishes.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals,
+      [],
+      "new socket final must wait while draining old socket still has unfinalized text",
+    );
+
+    // Old socket sends its trailing completion -> both commit in chronological order.
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "ends.", finished: true },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends.", "Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Closing the old draining socket afterwards must not re-emit either sentence.
+    first.close();
+    await tick();
+    assert.equal(finals.length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive flushes draining old socket and deferred new socket finals in order exactly once on 1.5s drain timeout", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket starts an utterance and has unfinished text before goAway.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "The first topic", finished: false },
+      },
+    });
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket finishes a full sentence while old socket remains silent.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+
+    // Wait past the 1500ms HANDOFF_DRAIN_MS timeout so old socket promotes and closes.
+    await new Promise((r) => setTimeout(r, 1650));
+
+    assert.equal(first.readyState, 3, "draining old socket must close on timeout");
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic", "Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Stopping afterwards must not duplicate either sentence.
+    await live.stop();
+    assert.equal(finals.length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive defers new socket finals when draining old socket detected speech without interim text and finishes within 1.5s", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket receives a non-silent audio frame (recording speechAt) with NO interim text before goAway.
+    const spokeFirst = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch atomically to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket starts and finishes a full sentence BEFORE old socket sends any text.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals,
+      [],
+      "new socket final must wait while draining old socket has detected speech awaiting text",
+    );
+
+    // Old socket returns its first full sentence within the 1.5s drain window.
+    first.message({
+      serverContent: {
+        inputTranscription: {
+          text: "The first topic ends.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["The first topic ends.", "Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeFirst,
+      `expected first socket onset (${finals[0].at}) <= spokeFirst (${spokeFirst})`,
+    );
+    assert.ok(
+      finals[1].at > finals[0].at && finals[1].at <= spokeSecond,
+      `expected second socket onset (${finals[1].at}) > first (${finals[0].at}) and <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Closing the old draining socket afterwards must not re-emit either sentence.
+    first.close();
+    await tick();
+    assert.equal(finals.length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive flushes deferred new socket finals on 1.5s timeout when draining old socket detected speech but never returns text", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "tok-" + ++tokens,
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text, at) => finals.push({ text, at }),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    // Old socket receives a non-silent audio frame with NO interim text before goAway.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Trigger goAway and switch to the new socket.
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // New socket finishes a full sentence while old socket remains completely silent.
+    const spokeSecond = Date.now();
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), rate: 16000, level: 0.02 },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Next we discuss matrices.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+
+    // Wait past the 1500ms HANDOFF_DRAIN_MS timeout so old socket closes and deferred final flushes.
+    await new Promise((r) => setTimeout(r, 1650));
+
+    assert.equal(
+      first.readyState,
+      3,
+      "draining old socket must close on timeout",
+    );
+    assert.deepEqual(
+      finals.map((f) => f.text),
+      ["Next we discuss matrices."],
+    );
+    assert.ok(
+      finals[0].at <= spokeSecond,
+      `expected deferred second socket onset (${finals[0].at}) <= spokeSecond (${spokeSecond})`,
+    );
+
+    // Stopping afterwards must not duplicate the sentence.
+    await live.stop();
+    assert.equal(finals.length, 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
