@@ -122,7 +122,7 @@ test("GeminiLive.cleanup cancels an in-flight WebSocket connection immediately a
   const origAudioWorkletNode = globalThis.AudioWorkletNode;
   const origWebSocket = globalThis.WebSocket;
 
-  let trackStopped = false;
+  let getUserMediaCalls = 0;
   let socketClosed = false;
   const states = [];
   const errors = [];
@@ -170,24 +170,13 @@ test("GeminiLive.cleanup cancels an in-flight WebSocket connection immediately a
     configurable: true,
     value: {
       mediaDevices: {
-        getUserMedia: async () => ({
-          getTracks: () => [
-            {
-              onended: null,
-              stop() {
-                trackStopped = true;
-              },
-            },
-          ],
-          getAudioTracks: () => [
-            {
-              onended: null,
-              stop() {
-                trackStopped = true;
-              },
-            },
-          ],
-        }),
+        getUserMedia: async () => {
+          getUserMediaCalls++;
+          return {
+            getTracks: () => [{ onended: null, stop() {} }],
+            getAudioTracks: () => [{ onended: null, stop() {} }],
+          };
+        },
       },
     },
   });
@@ -224,7 +213,7 @@ test("GeminiLive.cleanup cancels an in-flight WebSocket connection immediately a
       elapsedMs < 2000,
       `Expected immediate cancellation, took ${elapsedMs}ms`,
     );
-    assert.equal(trackStopped, true);
+    assert.equal(getUserMediaCalls, 0);
     assert.equal(socketClosed, true);
     assert.equal(states.at(-1), "stopped");
     assert.deepEqual(errors, []);
