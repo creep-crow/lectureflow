@@ -1,0 +1,252 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { renderToStaticMarkup } from "react-dom/server";
+import React from "react";
+import ts from "typescript";
+
+const reactUrl = import.meta.resolve("react");
+const lucideUrl = import.meta.resolve("lucide-react");
+
+async function compileModule(relativePath, replacements = [], isTsx = false) {
+  let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  source = source.replace(/^"use client";\s*/m, "");
+  if (isTsx) {
+    source = source.replaceAll('"react"', JSON.stringify(reactUrl));
+    source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  }
+  for (const [from, to] of replacements) {
+    source = source.replaceAll(from, to);
+  }
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
+  }).outputText;
+  const wrapped = isTsx
+    ? `import React from ${JSON.stringify(reactUrl)};\n${compiled}`
+    : compiled;
+  return (
+    "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64")
+  );
+}
+
+const markdownLibUrl = await compileModule("../lib/summary-markdown.ts");
+const searchLibUrl = await compileModule("../lib/transcript-search.ts");
+const promptLibUrl = await compileModule("../lib/mcp-prompt.ts");
+const protocolLibUrl = await compileModule("../lib/mcp-protocol.ts");
+const classroomTypesUrl = await compileModule("../lib/classroom-types.ts");
+const summaryComponentUrl = await compileModule(
+  "../components/summary-markdown.tsx",
+  [["@/lib/summary-markdown", markdownLibUrl]],
+  true,
+);
+const bilingualRowUrl = await compileModule(
+  "../components/bilingual-transcript-row.tsx",
+  [
+    ["@/lib/classroom-types", classroomTypesUrl],
+    ["@/lib/transcript-search", searchLibUrl],
+  ],
+  true,
+);
+
+const { parseSummaryMarkdown, parseTimestampToMs } = await import(
+  markdownLibUrl
+);
+const {
+  findNearestSegmentByTimestamp,
+  findMatchingSegmentIndices,
+  splitTextByQuery,
+} = await import(searchLibUrl);
+const { buildWorkspaceSummaryPrompt } = await import(promptLibUrl);
+const { summaryMessages } = await import(protocolLibUrl);
+const { SummaryMarkdown } = await import(summaryComponentUrl);
+const { BilingualTranscriptRow } = await import(bilingualRowUrl);
+
+test("parseTimestampToMs parses [MM:SS] and [HH:MM:SS] and rejects invalid times", () => {
+  assert.equal(parseTimestampToMs("[04:38]"), (4 * 60 + 38) * 1000);
+  assert.equal(parseTimestampToMs("12:15"), (12 * 60 + 15) * 1000);
+  assert.equal(parseTimestampToMs("[1:02:05]"), (3600 + 2 * 60 + 5) * 1000);
+  assert.equal(parseTimestampToMs("[01:02:05]"), (3600 + 2 * 60 + 5) * 1000);
+  assert.equal(parseTimestampToMs("[12:60]"), null);
+  assert.equal(parseTimestampToMs("[99:99]"), null);
+  assert.equal(parseTimestampToMs("[01:60:00]"), null);
+  assert.equal(parseTimestampToMs("not-a-time"), null);
+});
+
+test("parseSummaryMarkdown handles headings, lists, emphasis, blockquotes, code blocks, and timestamps", () => {
+  const md = [
+    "## 核心概念 [04:38]",
+    "",
+    "普通段落包含 **加粗**、*斜体*、`save_classroom_analysis` 和时间戳 [12:15]。",
+    "",
+    "- 第一点：参考 [01:02:05]",
+    "- 第二点：保留 `code [00:10]` 内的字面量",
+    "",
+    "1. 有序一",
+    "2. 有序二",
+    "",
+    "> 引用提示：梯度消失与 Sigmoid 导数有关。",
+    "",
+    "```math",
+    "∂L/∂W1 = ∂L/∂y * ∂y/∂h",
+    "```",
+    "",
+    "---",
+  ].join("\n");
+
+  const blocks = parseSummaryMarkdown(md);
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[1].type, "paragraph");
+  assert.equal(blocks[2].type, "unordered-list");
+  assert.equal(blocks[3].type, "ordered-list");
+  assert.equal(blocks[4].type, "blockquote");
+  assert.equal(blocks[5].type, "code-block");
+  assert.equal(blocks[5].language, "math");
+  assert.equal(blocks[5].code, "∂L/∂W1 = ∂L/∂y * ∂y/∂h");
+  assert.equal(blocks[6].type, "hr");
+
+  // Timestamp inside inline code stays literal code
+  const secondBullet = blocks[2].items[1];
+  assert.ok(
+    secondBullet.some((n) => n.type === "code" && n.value === "code [00:10]"),
+  );
+  assert.ok(!secondBullet.some((n) => n.type === "timestamp"));
+});
+
+test("SummaryMarkdown renders safe HTML-escaped React elements with clickable timestamp buttons", () => {
+  const md = [
+    "### 难点解析 [12:15]",
+    "",
+    "- **梯度消失**：当导数连乘时出现 *vanishing gradient* [04:38]",
+    "- 不安全输入：<script>alert(1)</script> 和 `save_classroom_analysis`",
+    "",
+    "```",
+    "∂L/∂W₁ = ∂L/∂y · ∂y/∂hₙ",
+    "```",
+  ].join("\n");
+
+  const html = renderToStaticMarkup(
+    React.createElement(SummaryMarkdown, {
+      content: md,
+      onTimestampClick: () => {},
+      activeTimestampMs: (12 * 60 + 15) * 1000,
+    }),
+  );
+
+  // Headings, lists, emphasis, code blocks rendered cleanly without raw markers
+  assert.match(html, /<h5 class="summary-heading summary-h3">难点解析/);
+  assert.match(html, /<ul>/);
+  assert.match(html, /<strong>梯度消失<\/strong>/);
+  assert.match(html, /<em>vanishing gradient<\/em>/);
+  assert.match(html, /<code class="summary-inline-code">save_classroom_analysis<\/code>/);
+  assert.match(html, /<pre class="summary-code-block">/);
+  assert.doesNotMatch(html, /###/);
+  assert.doesNotMatch(html, /\*\*梯度消失\*\*/);
+
+  // Clickable timestamp chips with active state
+  assert.match(
+    html,
+    /<button type="button" class="summary-timestamp-chip is-active" aria-label="跳转到 12:15"/,
+  );
+  assert.match(
+    html,
+    /<button type="button" class="summary-timestamp-chip" aria-label="跳转到 04:38"/,
+  );
+
+  // Raw HTML is escaped (no dangerouslySetInnerHTML)
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test("transcript search helpers find nearest timestamp, bilingual matches, and safe highlight splits", () => {
+  const segments = [
+    {
+      id: "s1",
+      offset_ms: 4 * 60 * 1000 + 38 * 1000,
+      english: "Backpropagation applies the chain rule.",
+      chinese: "反向传播应用链式法则。",
+    },
+    {
+      id: "s2",
+      offset_ms: 12 * 60 * 1000 + 15 * 1000,
+      english: "This causes the vanishing gradient problem.",
+      chinese: "这就是经典的梯度消失问题。",
+    },
+    {
+      id: "s3",
+      offset_ms: 13 * 60 * 1000 + 2 * 1000,
+      english: "ReLU helps mitigate vanishing gradient issues.",
+      chinese: "ReLU 能够缓解梯度消失。",
+    },
+  ];
+
+  assert.equal(
+    findNearestSegmentByTimestamp(segments, 12 * 60 * 1000 + 10 * 1000)?.id,
+    "s2",
+  );
+  assert.equal(findNearestSegmentByTimestamp([], 1000), null);
+
+  assert.deepEqual(
+    findMatchingSegmentIndices(segments, "Vanishing Gradient"),
+    [1, 2],
+  );
+  assert.deepEqual(findMatchingSegmentIndices(segments, "梯度消失"), [1, 2]);
+  assert.deepEqual(findMatchingSegmentIndices(segments, "链式法则"), [0]);
+  assert.deepEqual(findMatchingSegmentIndices(segments, "   "), []);
+
+  assert.deepEqual(splitTextByQuery("Hello Gradient World", "gradient"), [
+    { text: "Hello ", match: false },
+    { text: "Gradient", match: true },
+    { text: " World", match: false },
+  ]);
+});
+
+test("BilingualTranscriptRow renders highlighted state and <mark> search matches", () => {
+  const segment = {
+    id: "s2",
+    offset_ms: 12 * 60 * 1000 + 15 * 1000,
+    english: "This causes the vanishing gradient problem.",
+    chinese: "这就是经典的梯度消失问题。",
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "archive",
+      highlighted: true,
+      searchQuery: "vanishing gradient",
+    }),
+  );
+
+  assert.match(html, /<article class="record-transcript is-highlighted">/);
+  assert.match(
+    html,
+    /<mark class="transcript-match">vanishing gradient<\/mark>/,
+  );
+});
+
+test("MCP protocol and workspace prompts request standard Markdown and [MM:SS] / [HH:MM:SS] timestamps", () => {
+  const mcpPrompt = summaryMessages({ classroom_id: "cls-1", language: "zh-CN" })
+    .messages[0].content.text;
+  assert.match(mcpPrompt, /standard Markdown/);
+  assert.match(mcpPrompt, /\[MM:SS\] or \[HH:MM:SS\]/);
+
+  const writePrompt = buildWorkspaceSummaryPrompt(
+    { id: "cls-1", title: "机器学习" },
+    false,
+  );
+  assert.match(writePrompt, /标准 Markdown/);
+  assert.match(writePrompt, /\[MM:SS\] 或 \[HH:MM:SS\]/);
+  assert.match(writePrompt, /save_classroom_analysis/);
+
+  const readOnlyPrompt = buildWorkspaceSummaryPrompt(
+    { id: "cls-1", title: "机器学习" },
+    true,
+  );
+  assert.doesNotMatch(readOnlyPrompt, /save_classroom_analysis/);
+  assert.match(readOnlyPrompt, /只在聊天中展示总结/);
+});

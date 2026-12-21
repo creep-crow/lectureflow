@@ -625,6 +625,33 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     }
   `);
   const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
+  const transcriptSearchUrl = asModule(
+    await compileTs("../lib/transcript-search.ts"),
+  );
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch({ checked, onCheckedChange, ...props }) {
+      return React.createElement("button", {
+        type: "button",
+        role: "switch",
+        "aria-checked": String(Boolean(checked)),
+        onClick: () => onCheckedChange?.(!checked),
+        ...props,
+      });
+    }
+  `);
+  const summaryMarkdownShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) {
+      return React.createElement("div", { className: "summary-markdown" }, content);
+    }
+  `);
+  const mcpDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function McpSummaryDialog() {
+      return null;
+    }
+  `);
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList({ segments }) {
@@ -642,6 +669,9 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
+    .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
@@ -649,6 +679,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
 
   const compiledPage = ts.transpileModule(pageSource, {

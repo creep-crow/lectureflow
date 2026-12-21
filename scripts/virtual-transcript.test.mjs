@@ -205,9 +205,15 @@ async function compileToDataUrl(relativePath, replacements = [], isTsx = false) 
 
 const typesDataUrl = await compileToDataUrl("../lib/classroom-types.ts");
 const virtualListDataUrl = await compileToDataUrl("../lib/virtual-list.ts");
+const transcriptSearchDataUrl = await compileToDataUrl(
+  "../lib/transcript-search.ts",
+);
 const bilingualRowDataUrl = await compileToDataUrl(
   "../components/bilingual-transcript-row.tsx",
-  [["@/lib/classroom-types", typesDataUrl]],
+  [
+    ["@/lib/classroom-types", typesDataUrl],
+    ["@/lib/transcript-search", transcriptSearchDataUrl],
+  ],
   true,
 );
 const transcriptListDataUrl = await compileToDataUrl(

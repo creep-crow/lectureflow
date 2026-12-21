@@ -15,7 +15,6 @@ import {
   Check,
   Square,
   Plus,
-  Copy,
   X,
   History,
   ArrowDown,
@@ -42,8 +41,14 @@ import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
+import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
-import { TranscriptList } from "@/components/transcript-list";
+import { SummaryMarkdown } from "@/components/summary-markdown";
+import {
+  TranscriptList,
+  type TranscriptScrollTarget,
+} from "@/components/transcript-list";
+import { findNearestSegmentByTimestamp } from "@/lib/transcript-search";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import {
   missingConnectionKeys,
@@ -82,14 +87,13 @@ export default function Home() {
     [follow, setFollow] = useState(true),
     [assistantCollapsed, setAssistantCollapsed] = useState(false),
     [title, setTitle] = useState(""),
-    [copiedTarget, setCopiedTarget] = useState<"config" | "prompt" | null>(null),
-    [copyAnnouncement, setCopyAnnouncement] = useState(""),
-    [endpoint, setEndpoint] = useState(""),
-    [mcpConfig, setMcpConfig] = useState(""),
-    [mcpClient, setMcpClient] = useState("generic"),
-    [mcpReadOnly, setMcpReadOnly] = useState(false),
-    [mcpPlacement, setMcpPlacement] = useState(""),
-    [mcpLoading, setMcpLoading] = useState(false),
+    [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(
+      null,
+    ),
+    [activeTimestampMs, setActiveTimestampMs] = useState<number | null>(null),
+    [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
+      null,
+    ),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
@@ -102,7 +106,8 @@ export default function Home() {
   ]);
   const lastScrollMetrics = useRef<ScrollMetrics | null>(null);
   const scrollFrame = useRef<number | null>(null);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollSeqRef = useRef(0);
   useEffect(() => {
     followRef.current = follow;
   }, [follow]);
@@ -112,22 +117,12 @@ export default function Home() {
   useEffect(() => {
     const frames = layoutShiftFrames.current;
     return () => {
-      if (copyTimer.current) clearTimeout(copyTimer.current);
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
       if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current);
       if (frames[0] !== null) cancelAnimationFrame(frames[0]);
       if (frames[1] !== null) cancelAnimationFrame(frames[1]);
     };
   }, []);
-  useEffect(() => {
-    if (!mcpOpen) return;
-    const controller = new AbortController();
-    void fetch(`/api/local/mcp-config?client=${encodeURIComponent(mcpClient)}&readOnly=${mcpReadOnly ? "1" : "0"}`, { signal: controller.signal })
-      .then(async response => response.ok ? await response.json() as { content?: string; placement?: string } : null)
-      .then(data => { if (!controller.signal.aborted) { setMcpConfig(data?.content || ""); setMcpPlacement(data?.placement || ""); } })
-      .catch(() => {})
-      .finally(() => { if (!controller.signal.aborted) setMcpLoading(false); });
-    return () => controller.abort();
-  }, [mcpOpen, mcpClient, mcpReadOnly]);
   useEffect(() => {
     void fetch("/api/config")
       .then((r) => (r.ok ? r.json() : null))
@@ -250,30 +245,21 @@ export default function Home() {
               !canResumeDuringTranslation
             ? "正在等待翻译同步完成…"
             : "";
-  const prompt = c.current
-    ? "请使用 LectureFlow 工具读取课堂「" +
-      c.current.title +
-      "」（classroom_id: " +
-      c.current.id +
-      "）的完整转写和已有笔记，按 nextCursor 读取所有分页。请用中文梳理核心概念、论证脉络、难点与复习问题，引用转写时间戳，区分课堂原文与补充解释，并调用 save_classroom_analysis 将总结保存到这堂课。不要修改转写或翻译。"
-    : "请使用 LectureFlow 的 list_classrooms 找到最近一堂课，完整读取其转写与笔记，分析核心概念和难点，并调用 save_classroom_analysis 保存总结。";
-  const displayedPrompt = mcpReadOnly ? prompt.replace(/并调用 save_classroom_analysis[^。]*。/g, "只在聊天中展示总结，不要保存分析。") : prompt;
-  async function copy(text: string, target: "config" | "prompt") {
-    try {
-      await navigator.clipboard.writeText(text);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      setCopiedTarget(target);
-      setCopyAnnouncement(
-        target === "config" ? "已复制 MCP 配置" : "已复制总结请求",
-      );
-      copyTimer.current = setTimeout(() => {
-        setCopiedTarget(null);
-        setCopyAnnouncement("");
-        copyTimer.current = null;
-      }, 2000);
-    } catch {
-      c.setError("复制未成功，请手动选择并复制文字。");
-    }
+  function handleTimestampJump(offsetMs: number) {
+    const target = findNearestSegmentByTimestamp(c.segments, offsetMs);
+    if (!target) return;
+    followRef.current = false;
+    setFollow(false);
+    setActiveTimestampMs(offsetMs);
+    setHighlightedSegmentId(target.id);
+    scrollSeqRef.current += 1;
+    setScrollTarget({ segmentId: target.id, seq: scrollSeqRef.current });
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => {
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+      highlightTimer.current = null;
+    }, 3500);
   }
   async function create() {
     if (!(await c.flushNotes())) {
@@ -341,23 +327,7 @@ export default function Home() {
     }
   }
   function openMcp(value: boolean) {
-    if (value) {
-      resetMcpConfig();
-      setEndpoint(location.origin + "/mcp");
-    } else {
-      if (copyTimer.current) {
-        clearTimeout(copyTimer.current);
-        copyTimer.current = null;
-      }
-      setCopiedTarget(null);
-      setCopyAnnouncement("");
-    }
     setMcpOpen(value);
-  }
-  function resetMcpConfig() {
-    setMcpConfig("");
-    setMcpPlacement("");
-    setMcpLoading(true);
   }
   function begin() {
     let hasServerTranslationKey = false;
@@ -670,6 +640,8 @@ export default function Home() {
                       onRetryTranslation={c.retryTranslation}
                       scrollContainerRef={scroll}
                       onContentResize={handleTranscriptContentResize}
+                      highlightedSegmentId={highlightedSegmentId}
+                      scrollTarget={scrollTarget}
                     />
                   ) : (
                     <div className="empty-class">
@@ -950,7 +922,12 @@ export default function Home() {
                           {new Date(a.created_at).toLocaleDateString("zh-CN")}
                         </div>
                         <h3>{a.title}</h3>
-                        <div className="summary-text">{a.content}</div>
+                        <SummaryMarkdown
+                          content={a.content}
+                          className="summary-text"
+                          onTimestampClick={handleTimestampJump}
+                          activeTimestampMs={activeTimestampMs}
+                        />
                       </article>
                     ))}
                     <button
@@ -1058,82 +1035,14 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
-      <Dialog open={mcpOpen} onOpenChange={openMcp}>
-        <DialogContent className="mcp-dialog">
-          <DialogTitle>连接本地课堂与总结助手</DialogTitle>
-          <DialogDescription>
-            支持本地 MCP 的桌面助手可以读取课堂和笔记，将总结分析保存回来。
-            它不参与转写或翻译。
-          </DialogDescription>
-          <ol className="mcp-steps">
-            <li>
-              选择你使用的客户端，将下方 LectureFlow 配置合并进去，保留其他服务。
-              配置已填写这台电脑的程序位置。
-            </li>
-            <li>启用 LectureFlow，发送下方的总结请求。</li>
-            <li>完成后回到此处；“课堂总结”会自动同步。</li>
-          </ol>
-          <label className="field">
-            Agent 客户端
-            <select aria-label="Agent 客户端" value={mcpClient} onChange={event => { resetMcpConfig(); setMcpClient(event.target.value); }}>
-              <option value="generic">通用 MCP / Agent SDK</option>
-              <option value="codex">Codex</option>
-              <option value="claude-desktop">Claude Desktop</option>
-              <option value="claude-code">Claude Code</option>
-              <option value="cursor">Cursor</option>
-              <option value="vscode">VS Code / Copilot</option>
-            </select>
-          </label>
-          <label className="mcp-access-option">
-            <input type="checkbox" checked={mcpReadOnly} onChange={event => { resetMcpConfig(); setMcpReadOnly(event.target.checked); }} />
-            只读接入（可总结，不能保存分析）
-          </label>
-          {mcpPlacement && <p className="settings-help">{mcpPlacement}</p>}
-          {mcpConfig ? (
-            <details open>
-              <summary>查看本地 MCP 配置</summary>
-              <pre className="mcp-code">{mcpConfig}</pre>
-              <button
-                className="outline-btn"
-                onClick={() => void copy(mcpConfig, "config")}
-              >
-                <Copy size={14} aria-hidden="true" />
-                {copiedTarget === "config" ? "已复制 MCP 配置" : "复制 MCP 配置"}
-              </button>
-            </details>
-          ) : (
-            <p className="settings-help">{mcpLoading ? "正在生成当前电脑的配置…" : "请通过 start.cmd 或 bash start.sh 启动，以获取本地 MCP 配置。"}</p>
-          )}
-          <div className="mcp-code">{displayedPrompt}</div>
-          <button
-            className="dark-btn"
-            disabled={!!c.unsaved || c.demo}
-            onClick={() => void copy(displayedPrompt, "prompt")}
-          >
-            <Copy size={14} aria-hidden="true" />
-            {copiedTarget === "prompt" ? "已复制总结请求" : "复制总结请求"}
-          </button>
-          <LiveStatusRegion as="div" className="sr-only">
-            {copyAnnouncement}
-          </LiveStatusRegion>
-          {c.demo && (
-            <p className="settings-help">
-              示例未保存，无法由 MCP 读取。请先创建真实课堂。
-            </p>
-          )}
-          <details>
-            <summary>查看 MCP 地址与工具</summary>
-            <code className="endpoint">{endpoint}</code>
-            <p className="settings-help">
-              list_classrooms · read_classroom · read_notes
-              {!mcpReadOnly && " · save_classroom_analysis"}
-              <br />
-              本地桌面客户端使用 stdio 入口。ChatGPT 网页版无法直接执行本机脚本；
-              使用网页版时可导出课堂分析，远程 MCP 需另行配置。
-            </p>
-          </details>
-        </DialogContent>
-      </Dialog>
+      <McpSummaryDialog
+        open={mcpOpen}
+        onOpenChange={openMcp}
+        classroom={c.current}
+        demo={c.demo}
+        unsaved={c.unsaved}
+        onError={c.setError}
+      />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent>
           <DialogTitle>新建课堂</DialogTitle>
