@@ -369,10 +369,14 @@ export function useClassroom() {
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
-        translate: async (fragment, context) => {
+        translate: async (fragment, context, lookback) => {
           const result = await requestTranslation<{ translation: string }>(
             "/api/translate",
-            { text: fragment.text, context: JSON.stringify(context) },
+            {
+              text: fragment.text,
+              context: JSON.stringify(context),
+              ...(lookback.length ? { lookback } : {}),
+            },
           );
           return result.translation;
         },
@@ -413,7 +417,7 @@ export function useClassroom() {
             currentRef.current?.id !== id ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
-            return;
+            return false;
           const included = new Set(window.expected.map((r) => r.id));
           // Wait for initial translations to be saved; never re-upload stale prior groups.
           if (
@@ -425,15 +429,24 @@ export function useClassroom() {
             ))
           )
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
-          if (!snapshotMatches(segmentsRef.current, window.expected)) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           await api("/api/classrooms/" + id + "/refine", {
             method: "POST",
             body: JSON.stringify({ expected: window.expected, groups }),
           });
-          if (currentRef.current?.id !== id) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           updateSegments((rows) =>
             applyRefinement(rows, window.expected, groups),
           );
+          return true;
         },
         onPending: (count, polishing) => {
           pendingRef.current = count + (polishing ? 1 : 0);
@@ -742,14 +755,18 @@ export function useClassroom() {
               body: JSON.stringify({ model: s.liveModel }),
             });
           },
-          transcribe: async (audio) => {
+          transcribe: async (audio, previousTranscript) => {
             const s = settingsRef.current;
             const result = await api<{ text: string }>(
               "/api/gemini/transcribe",
               {
                 method: "POST",
                 headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                body: JSON.stringify({ audio, model: s.chunkModel }),
+                body: JSON.stringify({
+                  audio,
+                  model: s.chunkModel,
+                  ...(previousTranscript ? { previousTranscript } : {}),
+                }),
               },
             );
             return result.text;

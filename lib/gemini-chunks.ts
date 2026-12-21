@@ -2,7 +2,6 @@ import {
   MicCapture,
   bytesToBase64,
   computeBackoffDelay,
-  dedupeOverlapTranscript,
   isAuthFailure,
   isRetryableGeminiError,
   mapMicError,
@@ -10,7 +9,7 @@ import {
 } from "./mic-capture";
 
 type Callbacks = {
-  transcribe: (audio: string) => Promise<string>;
+  transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
   /** `at` is the Date.now() wall-clock time when speech in this chunk began. */
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
@@ -29,25 +28,34 @@ export type GeminiChunksOptions = {
   resumeLowWaterChunks?: number;
   resumeLowWaterBytes?: number;
   overlapMs?: number;
+  coalesce?: boolean;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   random?: () => number;
 };
 
-type ChunkJob = {
-  audio: string;
-  at: number;
-  bytes: number;
-  hasOverlap: boolean;
-};
-
 const BYTES_PER_SECOND = 16000 * 2;
+export const OVERLAP_FRAMES = 6;
+/** Max raw PCM bytes whose 44-byte WAV + base64 encoding stays <= 800,000 bytes. */
+export const MAX_JOB_PCM_BYTES = Math.floor(800000 / 4) * 3 - 44;
+/** High safety ceiling (seconds) before pausing capture under prolonged backpressure. */
+export const MAX_BUFFERED_SECONDS = 180;
+const MAX_BUFFERED_BYTES = BYTES_PER_SECOND * MAX_BUFFERED_SECONDS;
+const MAX_CONTEXT_CHARS = 500;
+const MAX_OVERLAP_WORDS = 12;
+
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BASE_DELAY_MS = 500;
 const DEFAULT_MAX_DELAY_MS = 8000;
 const DEFAULT_JITTER_RATIO = 0.25;
 const DEFAULT_MAX_QUEUED_CHUNKS = 12;
 const DEFAULT_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
-const DEFAULT_OVERLAP_MS = 400;
+
+type PendingJob = {
+  chunks: Uint8Array[];
+  size: number;
+  at: number;
+  hasOverlap: boolean;
+};
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
@@ -85,6 +93,55 @@ function tailPcmBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
     }
   }
   return out;
+}
+
+function normalizeWord(token: string): string {
+  return token.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+}
+
+export function trimOverlap(previous: string, current: string): string {
+  const prevTokens = previous.trim().split(/\s+/).filter(Boolean);
+  const currTokens = current.trim().split(/\s+/).filter(Boolean);
+  if (!prevTokens.length || !currTokens.length) return current.trim();
+  const maxLen = Math.min(
+    prevTokens.length,
+    currTokens.length,
+    MAX_OVERLAP_WORDS,
+  );
+  for (let k = maxLen; k >= 1; k--) {
+    let match = true;
+    for (let i = 0; i < k; i++) {
+      const a = normalizeWord(prevTokens[prevTokens.length - k + i]);
+      const b = normalizeWord(currTokens[i]);
+      if (!a || a !== b) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return currTokens.slice(k).join(" ");
+  }
+  return current.trim();
+}
+
+export function formatPreviousTranscript(
+  text: string,
+  maxChars = MAX_CONTEXT_CHARS,
+): string {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned || cleaned.length <= maxChars) return cleaned;
+  const sentences = cleaned.split(/(?<=[.!?])\s+/).filter(Boolean);
+  let tail = "";
+  for (let i = sentences.length - 1; i >= 0; i--) {
+    const candidate = tail ? sentences[i] + " " + tail : sentences[i];
+    if (candidate.length <= maxChars) tail = candidate;
+    else break;
+  }
+  if (tail) return tail;
+  const sliced = cleaned.slice(-maxChars);
+  const firstSpace = sliced.indexOf(" ");
+  return firstSpace > 0 && firstSpace < 50
+    ? sliced.slice(firstSpace + 1).trim()
+    : sliced.trim();
 }
 
 export function wavBase64(chunks: Uint8Array[], rate: number) {
@@ -128,10 +185,10 @@ export class GeminiChunks {
   private speech = false;
   private silence = 0;
   private speechAt = 0;
-  private nextHasOverlap = false;
-  private lastEmittedFinal = "";
-  private jobs: ChunkJob[] = [];
-  private queuedBytes = 0;
+  private overlapFrames = 0;
+  private lastTranscript = "";
+  private jobs: PendingJob[] = [];
+  private inFlightJob: PendingJob | null = null;
   private backpressurePaused = false;
   private processing?: Promise<void>;
 
@@ -139,11 +196,13 @@ export class GeminiChunks {
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly jitterRatio: number;
+  private readonly hasSoftBackpressure: boolean;
   private readonly maxQueuedChunks: number;
   private readonly maxQueuedBytes: number;
   private readonly resumeLowWaterChunks: number;
   private readonly resumeLowWaterBytes: number;
-  private readonly overlapBytes: number;
+  private readonly overlapBytes: number | undefined;
+  private readonly coalesce: boolean;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly randomFn?: () => number;
 
@@ -153,12 +212,18 @@ export class GeminiChunks {
   ) {
     this.mic = new MicCapture(callbacks.onLevel);
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
-    this.baseDelayMs = Math.max(1, options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS);
+    this.baseDelayMs = Math.max(
+      1,
+      options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
+    );
     this.maxDelayMs = Math.max(
       this.baseDelayMs,
       options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
     );
     this.jitterRatio = options.jitterRatio ?? DEFAULT_JITTER_RATIO;
+    this.hasSoftBackpressure =
+      options.maxQueuedChunks !== undefined ||
+      options.maxQueuedBytes !== undefined;
     this.maxQueuedChunks = Math.max(
       2,
       options.maxQueuedChunks ?? DEFAULT_MAX_QUEUED_CHUNKS,
@@ -181,19 +246,30 @@ export class GeminiChunks {
         options.resumeLowWaterBytes ?? Math.floor(this.maxQueuedBytes / 2),
       ),
     );
-    const overlapMs = Math.max(0, Math.min(2000, options.overlapMs ?? DEFAULT_OVERLAP_MS));
-    const rawOverlapBytes = Math.round((BYTES_PER_SECOND * overlapMs) / 1000);
-    this.overlapBytes = rawOverlapBytes - (rawOverlapBytes % 2);
+    if (options.overlapMs !== undefined) {
+      const overlapMs = Math.max(0, Math.min(2000, options.overlapMs));
+      const rawOverlapBytes = Math.round((BYTES_PER_SECOND * overlapMs) / 1000);
+      this.overlapBytes = rawOverlapBytes - (rawOverlapBytes % 2);
+    }
+    this.coalesce = options.coalesce ?? true;
     this.sleepFn = options.sleep ?? defaultSleep;
     this.randomFn = options.random;
   }
 
   get queuedCount(): number {
-    return this.jobs.length;
+    return this.jobs.length + (this.inFlightJob ? 1 : 0);
   }
 
   get isBackpressurePaused(): boolean {
     return this.backpressurePaused;
+  }
+
+  private get waitingBytes(): number {
+    return this.jobs.reduce((n, j) => n + j.size, 0);
+  }
+
+  private get totalQueuedBytes(): number {
+    return this.waitingBytes + (this.inFlightJob?.size ?? 0);
   }
 
   private micCallbacks() {
@@ -227,16 +303,18 @@ export class GeminiChunks {
     } else this.silence += chunk.length;
     if (!this.speech && this.chunks.length > 3) {
       this.size -= this.chunks.shift()!.length;
+      if (this.overlapFrames > 0) this.overlapFrames--;
     }
-    if (this.speech) {
-      if (this.size >= BYTES_PER_SECOND * 6) {
-        this.flush({ keepOverlap: true });
-      } else if (
-        this.silence >= BYTES_PER_SECOND * 0.7 &&
-        this.size >= BYTES_PER_SECOND
-      ) {
-        this.flush({ keepOverlap: false });
-      }
+    if (
+      this.speech &&
+      (this.size >= BYTES_PER_SECOND * 6 ||
+        (this.silence >= BYTES_PER_SECOND * 0.7 &&
+          this.size >= BYTES_PER_SECOND))
+    ) {
+      const forced =
+        this.size >= BYTES_PER_SECOND * 6 &&
+        this.silence < BYTES_PER_SECOND * 0.7;
+      this.flush({ keepOverlap: forced });
     }
   }
 
@@ -245,6 +323,9 @@ export class GeminiChunks {
     this.active = true;
     this.detached = false;
     this.aborted = false;
+    this.backpressurePaused = false;
+    this.overlapFrames = 0;
+    this.lastTranscript = "";
     this.abortController = new AbortController();
     try {
       const started = await this.mic.start(deviceId, this.micCallbacks());
@@ -264,6 +345,9 @@ export class GeminiChunks {
     this.active = true;
     this.detached = false;
     this.aborted = false;
+    this.backpressurePaused = false;
+    this.overlapFrames = 0;
+    this.lastTranscript = "";
     this.abortController = new AbortController();
     for (const frame of bufferedPcm) {
       this.handleFrame(
@@ -290,50 +374,92 @@ export class GeminiChunks {
 
   private flush(options: { keepOverlap?: boolean } = {}) {
     const keepOverlap = Boolean(options.keepOverlap);
-    let overlap: Uint8Array = new Uint8Array(0);
     if (this.speech && this.size > 0) {
-      if (keepOverlap && this.active && this.overlapBytes > 0) {
-        overlap = tailPcmBytes(this.chunks, this.overlapBytes);
+      const chunksToSend = this.chunks.slice();
+      const sizeToSend = this.size;
+      const at = this.speechAt || Date.now();
+      const overlapCount = this.overlapFrames;
+      const hasOverlap = overlapCount > 0;
+      const tail = this.coalesce ? this.jobs.at(-1) : undefined;
+      if (tail) {
+        const appendChunks =
+          overlapCount > 0 ? chunksToSend.slice(overlapCount) : chunksToSend;
+        const appendSize = appendChunks.reduce((n, c) => n + c.length, 0);
+        if (tail.size + appendSize <= MAX_JOB_PCM_BYTES) {
+          tail.chunks.push(...appendChunks);
+          tail.size += appendSize;
+        } else {
+          this.jobs.push({
+            chunks: chunksToSend,
+            size: sizeToSend,
+            at,
+            hasOverlap,
+          });
+        }
+      } else {
+        this.jobs.push({
+          chunks: chunksToSend,
+          size: sizeToSend,
+          at,
+          hasOverlap,
+        });
       }
-      const audio = wavBase64(this.chunks, 16000);
-      const bytes = audio.length;
-      this.jobs.push({
-        audio,
-        at: this.speechAt || Date.now(),
-        bytes,
-        hasOverlap: this.nextHasOverlap,
-      });
-      this.queuedBytes += bytes;
       this.callbacks.onInterim("正在识别这一段课堂语音…");
     }
-    if (overlap.length > 0) {
-      this.chunks = [overlap];
-      this.size = overlap.length;
-      this.nextHasOverlap = true;
+    if (keepOverlap && this.active && this.chunks.length > 0) {
+      if (this.overlapBytes !== undefined) {
+        const overlap =
+          this.overlapBytes > 0
+            ? tailPcmBytes(this.chunks, this.overlapBytes)
+            : new Uint8Array(0);
+        if (overlap.length > 0) {
+          this.chunks = [overlap];
+          this.size = overlap.length;
+          this.overlapFrames = 1;
+        } else {
+          this.chunks = [];
+          this.size = 0;
+          this.overlapFrames = 0;
+        }
+      } else {
+        const overlap = this.chunks.slice(-OVERLAP_FRAMES);
+        this.chunks = overlap;
+        this.size = overlap.reduce((n, c) => n + c.length, 0);
+        this.overlapFrames = overlap.length;
+      }
     } else {
       this.chunks = [];
       this.size = 0;
-      this.nextHasOverlap = false;
+      this.overlapFrames = 0;
     }
     this.speech = false;
     this.silence = 0;
     this.speechAt = 0;
-    if (
-      this.active &&
-      !this.backpressurePaused &&
-      (this.jobs.length >= this.maxQueuedChunks ||
-        this.queuedBytes >= this.maxQueuedBytes)
-    ) {
-      this.backpressurePaused = true;
-      this.chunks = [];
-      this.size = 0;
-      this.nextHasOverlap = false;
-      this.callbacks.onInterim(
-        "转写队列已满，暂缓采集新音频，队列消化后将自动恢复…",
-      );
+
+    if (this.hasSoftBackpressure) {
+      if (
+        this.active &&
+        !this.backpressurePaused &&
+        (this.queuedCount >= this.maxQueuedChunks ||
+          this.totalQueuedBytes >= this.maxQueuedBytes)
+      ) {
+        this.backpressurePaused = true;
+        this.chunks = [];
+        this.size = 0;
+        this.overlapFrames = 0;
+        this.callbacks.onInterim(
+          "转写队列已满，暂缓采集新音频，队列消化后将自动恢复…",
+        );
+        this.callbacks.onError(
+          "转写速度暂时落后，已暂缓新音频入队以控制内存占用，队列处理后将自动恢复采集。",
+        );
+      }
+    } else if (this.active && this.waitingBytes > MAX_BUFFERED_BYTES) {
       this.callbacks.onError(
-        "转写速度暂时落后，已暂缓新音频入队以控制内存占用，队列处理后将自动恢复采集。",
+        "转写速度落后于录音，已暂停采集并处理剩余音频。处理完成后可继续听讲。",
       );
+      this.active = false;
+      void this.mic.release();
     }
     this.pump();
   }
@@ -343,17 +469,25 @@ export class GeminiChunks {
     const signal = this.abortController.signal;
     this.processing = (async () => {
       while (this.jobs.length && !this.aborted) {
-        const job = this.jobs[0];
+        const job = this.jobs.shift()!;
+        this.inFlightJob = job;
+        const audio = wavBase64(job.chunks, 16000);
+        const previousTranscript = this.lastTranscript
+          ? formatPreviousTranscript(this.lastTranscript)
+          : undefined;
         let result: string | undefined;
         let error: unknown;
         let authFailed = false;
         for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
           try {
-            result = await this.callbacks.transcribe(job.audio);
+            result = await this.callbacks.transcribe(audio, previousTranscript);
             break;
           } catch (e) {
             error = e;
-            if (this.aborted) return;
+            if (this.aborted) {
+              this.inFlightJob = null;
+              return;
+            }
             if (isAuthFailure(e)) {
               authFailed = true;
               break;
@@ -368,15 +502,21 @@ export class GeminiChunks {
               random: this.randomFn,
             });
             await this.sleepFn(delay, signal);
-            if (this.aborted) return;
+            if (this.aborted) {
+              this.inFlightJob = null;
+              return;
+            }
           }
         }
-        if (this.aborted) return;
+        if (this.aborted) {
+          this.inFlightJob = null;
+          return;
+        }
         if (authFailed) {
+          this.inFlightJob = null;
           this.aborted = true;
           this.active = false;
           this.jobs = [];
-          this.queuedBytes = 0;
           this.backpressurePaused = false;
           if (!this.detached) void this.mic.release();
           this.callbacks.onError(
@@ -386,34 +526,37 @@ export class GeminiChunks {
           );
           break;
         }
-        this.jobs.shift();
-        this.queuedBytes = Math.max(0, this.queuedBytes - job.bytes);
+        this.inFlightJob = null;
         if (
           this.backpressurePaused &&
-          this.jobs.length <= this.resumeLowWaterChunks &&
-          this.queuedBytes <= this.resumeLowWaterBytes
+          this.queuedCount <= this.resumeLowWaterChunks &&
+          this.totalQueuedBytes <= this.resumeLowWaterBytes
         ) {
           this.backpressurePaused = false;
           this.callbacks.onError("");
         }
         if (result === undefined) {
-          this.lastEmittedFinal = "";
+          this.lastTranscript = "";
           this.callbacks.onError(
             (error instanceof Error ? error.message : "转写失败") +
               " 已跳过该片段，继续处理后续音频。",
           );
           continue;
         }
-        let text = result.trim();
-        if (text && job.hasOverlap && this.lastEmittedFinal) {
-          text = dedupeOverlapTranscript(this.lastEmittedFinal, text);
-        }
-        if (text) {
-          this.lastEmittedFinal = text;
-          this.callbacks.onFinal(text, job.at);
+        const raw = result.trim();
+        if (raw) {
+          const emitted =
+            job.hasOverlap && this.lastTranscript
+              ? trimOverlap(this.lastTranscript, raw)
+              : raw;
+          if (emitted) {
+            this.lastTranscript = raw;
+            this.callbacks.onFinal(emitted, job.at);
+          }
         }
       }
     })().finally(() => {
+      this.inFlightJob = null;
       this.processing = undefined;
       if (!this.detached) {
         this.callbacks.onInterim("");
@@ -442,10 +585,14 @@ export class GeminiChunks {
     this.backpressurePaused = false;
     this.abortController.abort();
     this.jobs = [];
-    this.queuedBytes = 0;
+    this.inFlightJob = null;
     this.chunks = [];
     this.size = 0;
-    this.nextHasOverlap = false;
+    this.speech = false;
+    this.silence = 0;
+    this.speechAt = 0;
+    this.overlapFrames = 0;
+    this.lastTranscript = "";
     if (!this.detached) {
       await this.mic.release();
       this.callbacks.onState("stopped");

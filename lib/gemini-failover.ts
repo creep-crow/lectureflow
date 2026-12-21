@@ -10,7 +10,7 @@ export type FailoverModeState = {
 
 export type GeminiFailoverCallbacks = {
   token: () => Promise<{ token: string; model: string; config: unknown }>;
-  transcribe: (audio: string) => Promise<string>;
+  transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;

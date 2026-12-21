@@ -228,6 +228,7 @@ test("Synthetic 503 endurance probe: GeminiChunks retries with non-zero exponent
       maxDelayMs: 1000,
       jitterRatio: 0.25,
       overlapMs: 0,
+      coalesce: false,
       random: () => 0.5,
       sleep: async (ms) => {
         delays.push(ms);
@@ -337,6 +338,8 @@ test("Bounded queue backpressure allows > 5 queued chunks temporarily, pauses at
     {
       maxQueuedChunks: 8,
       resumeLowWaterChunks: 4,
+      overlapMs: 0,
+      coalesce: false,
     },
   );
 
