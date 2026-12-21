@@ -8,7 +8,7 @@
 
 ## 翻译设置
 
-选择 DeepSeek / OpenAI 兼容协议，填写公共 HTTPS 网址、对应密钥与模型。OpenAI 模式支持基础网址或完整端点如 `https://api.example.com/v1/chat/completions`，DeepSeek 使用基础网址。获取列表失败时可手填模型 ID。
+选择 DeepSeek / OpenAI 兼容协议，填写公共 HTTPS 网址、对应密钥与模型。OpenAI 模式支持基础网址或完整端点如 `https://api.example.com/v1/chat/completions`，DeepSeek 使用基础网址。获取列表失败时可手填模型 ID。本地版默认仅允许官方域名（`api.deepseek.com`、`api.openai.com`）；如需使用自定义 OpenAI 兼容域名，请先在项目根目录 `.env` 中配置 `TRANSLATION_ALLOWED_HOSTS` 并重启本地服务，详见[自定义翻译接口域名](LOCAL.md#自定义翻译接口域名)。
 
 多密钥以换行、逗号、中文逗号或分号分隔，自动去重，最多 16 枚，需支持同一接口和模型。并发 1–6，实际不超过密钥数。流式显示进度，思考需提供方支持；OAI 默认兼容设置不传思考控制参数，中转站拒绝显式参数时可恢复默认。
 

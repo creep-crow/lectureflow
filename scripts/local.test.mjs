@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable, Writable, PassThrough } from 'node:stream';
+import { Miniflare, Log, LogLevel } from 'miniflare';
+import ts from 'typescript';
 import { inferLegacyMigrations } from './local-db.mjs';
 import { allowedLocalRequest, safeReturn } from './local-server.mjs';
-import { validatePort } from './local-core.mjs';
+import { root, validatePort } from './local-core.mjs';
+import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
 
 const columns = {
@@ -124,4 +130,258 @@ test('stdio orders summary writes and forwards large Chinese payloads with read-
   });
   assert.equal(replies, 2);
   assert.equal(peak, 1);
+});
+
+function transpileForWorker(source, relativeModulePath) {
+  const depth = relativeModulePath.split('/').length - 1;
+  const prefix = depth ? '../'.repeat(depth) : './';
+  const js = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  return js.replace(/from\s+(["'])([^"']+)\1/g, (match, quote, specifier) => {
+    if (specifier === 'zod') return `from ${quote}${prefix}zod/index.js${quote}`;
+    if (specifier.startsWith('@/')) {
+      const target = specifier.slice(2);
+      return `from ${quote}${prefix}${target}.js${quote}`;
+    }
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
+      if (!/\.(m?js|json)$/.test(specifier)) return `from ${quote}${specifier}.js${quote}`;
+    }
+    return match;
+  });
+}
+
+async function buildTranslationWorkerModules() {
+  const tsFiles = [
+    ['lib/server.ts', 'lib/server.js'],
+    ['lib/classroom-types.ts', 'lib/classroom-types.js'],
+    ['lib/translation-config.ts', 'lib/translation-config.js'],
+    ['lib/translation-stream.ts', 'lib/translation-stream.js'],
+    ['lib/translation-stream-response.ts', 'lib/translation-stream-response.js'],
+    ['lib/translation-provider.ts', 'lib/translation-provider.js'],
+    ['app/api/translate/models/route.ts', 'app/api/translate/models/route.js'],
+    ['app/api/translate/route.ts', 'app/api/translate/route.js'],
+  ];
+  const modules = [
+    {
+      type: 'ESModule',
+      path: 'worker.js',
+      contents: [
+        'import { envVar } from "./lib/server.js";',
+        'import { POST as modelsPost } from "./app/api/translate/models/route.js";',
+        'import { POST as translatePost } from "./app/api/translate/route.js";',
+        'export default {',
+        '  async fetch(request) {',
+        '    const url = new URL(request.url);',
+        '    if (url.pathname === "/__runtime") {',
+        '      return Response.json({',
+        '        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,',
+        '        allowedHosts: envVar("TRANSLATION_ALLOWED_HOSTS") ?? null,',
+        '      });',
+        '    }',
+        '    if (url.pathname === "/api/translate/models") return modelsPost(request);',
+        '    if (url.pathname === "/api/translate") return translatePost(request);',
+        '    return new Response("not found", { status: 404 });',
+        '  },',
+        '};',
+      ].join('\n'),
+    },
+  ];
+  for (const [srcRelative, outRelative] of tsFiles) {
+    const source = await readFile(path.join(root, srcRelative), 'utf8');
+    modules.push({
+      type: 'ESModule',
+      path: outRelative,
+      contents: transpileForWorker(source, outRelative),
+    });
+  }
+  const zodRoot = path.join(root, 'node_modules/zod');
+  modules.push({
+    type: 'ESModule',
+    path: 'zod/index.js',
+    contents: await readFile(path.join(zodRoot, 'index.js'), 'utf8'),
+  });
+  async function collectZod(relativeDir) {
+    const dir = path.join(zodRoot, relativeDir);
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const childRel = `${relativeDir}/${entry.name}`;
+      if (entry.isDirectory()) await collectZod(childRel);
+      else if (entry.name.endsWith('.js')) {
+        modules.push({
+          type: 'ESModule',
+          path: `zod/${childRel}`,
+          contents: await readFile(path.join(zodRoot, childRel), 'utf8'),
+        });
+      }
+    }
+  }
+  await collectZod('v3');
+  return modules;
+}
+
+async function withOfflineLocalWorker(envText, fn) {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-worker-env-'));
+  const envPath = path.join(tempDir, '.env');
+  await writeFile(envPath, envText, 'utf8');
+  const bindings = await loadLocalWorkerBindings({}, envPath);
+  const modules = await buildTranslationWorkerModules();
+  const outboundCalls = [];
+  const worker = new Miniflare({
+    modules,
+    compatibilityDate: '2026-05-15',
+    compatibilityFlags: ['nodejs_compat'],
+    bindings,
+    cf: false,
+    log: new Log(LogLevel.ERROR),
+    logRequests: false,
+    telemetry: { enabled: false },
+    async outboundService(request) {
+      outboundCalls.push({ method: request.method, url: request.url });
+      if (request.url.endsWith('/models')) {
+        return Response.json({ data: [{ id: 'custom-translate-model' }] });
+      }
+      if (request.url.endsWith('/chat/completions')) {
+        return Response.json({
+          choices: [{ message: { content: '你好，世界。' }, finish_reason: 'stop' }],
+        });
+      }
+      return new Response('unexpected outbound route', { status: 404 });
+    },
+  });
+  try {
+    await worker.ready;
+    await fn({ worker, bindings, outboundCalls });
+  } finally {
+    await worker.dispose();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+function localWorkerTranslationRequest(pathname, payload) {
+  return {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      origin: 'http://127.0.0.1',
+      'oai-authenticated-user-id': 'local_seedy',
+      'x-translation-key': 'sk-test-custom-key',
+    },
+    body: JSON.stringify(payload),
+  };
+}
+
+test('local worker forwards TRANSLATION_ALLOWED_HOSTS from .env for models and translation while rejecting unlisted hosts', async () => {
+  await withOfflineLocalWorker(
+    'GEMINI_API_KEY=gemini-local-test\nDEEPSEEK_API_KEY=deepseek-local-test\nTRANSLATION_ALLOWED_HOSTS=gateway.example.com\n',
+    async ({ worker, bindings, outboundCalls }) => {
+      assert.equal(bindings.TRANSLATION_ALLOWED_HOSTS, 'gateway.example.com');
+      const runtimeRes = await worker.dispatchFetch('http://127.0.0.1/__runtime');
+      const runtimeInfo = await runtimeRes.json();
+      assert.equal(runtimeInfo.userAgent, 'Cloudflare-Workers');
+      assert.equal(runtimeInfo.allowedHosts, 'gateway.example.com');
+
+      const modelsRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate/models',
+        localWorkerTranslationRequest('/api/translate/models', {
+          protocol: 'openai',
+          baseUrl: 'https://gateway.example.com/v1',
+        }),
+      );
+      assert.equal(modelsRes.status, 200);
+      assert.deepEqual(await modelsRes.json(), { models: ['custom-translate-model'] });
+
+      const translateRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate',
+        localWorkerTranslationRequest('/api/translate', {
+          protocol: 'openai',
+          baseUrl: 'https://gateway.example.com/v1',
+          model: 'custom-translate-model',
+          text: 'Hello world.',
+          stream: false,
+        }),
+      );
+      assert.equal(translateRes.status, 200);
+      assert.deepEqual(await translateRes.json(), { translation: '你好，世界。' });
+      assert.deepEqual(outboundCalls, [
+        { method: 'GET', url: 'https://gateway.example.com/v1/models' },
+        { method: 'POST', url: 'https://gateway.example.com/v1/chat/completions' },
+      ]);
+
+      outboundCalls.length = 0;
+      const blockedModelsRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate/models',
+        localWorkerTranslationRequest('/api/translate/models', {
+          protocol: 'openai',
+          baseUrl: 'https://unlisted.example.com/v1',
+        }),
+      );
+      assert.equal(blockedModelsRes.status, 400);
+      assert.match((await blockedModelsRes.json()).error, /TRANSLATION_ALLOWED_HOSTS/);
+
+      const blockedTranslateRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate',
+        localWorkerTranslationRequest('/api/translate', {
+          protocol: 'openai',
+          baseUrl: 'https://unlisted.example.com/v1',
+          model: 'custom-translate-model',
+          text: 'Hello world.',
+          stream: false,
+        }),
+      );
+      assert.equal(blockedTranslateRes.status, 400);
+      assert.match((await blockedTranslateRes.json()).error, /TRANSLATION_ALLOWED_HOSTS/);
+      assert.equal(outboundCalls.length, 0);
+    },
+  );
+});
+
+test('local worker keeps default official-host restriction when TRANSLATION_ALLOWED_HOSTS is empty or unset in .env', async () => {
+  await withOfflineLocalWorker(
+    'DEEPSEEK_API_KEY=deepseek-local-test\nTRANSLATION_ALLOWED_HOSTS=\n',
+    async ({ worker, bindings, outboundCalls }) => {
+      assert.equal(bindings.TRANSLATION_ALLOWED_HOSTS, undefined);
+      const runtimeInfo = await (await worker.dispatchFetch('http://127.0.0.1/__runtime')).json();
+      assert.equal(runtimeInfo.userAgent, 'Cloudflare-Workers');
+      assert.equal(runtimeInfo.allowedHosts, null);
+
+      const blockedModelsRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate/models',
+        localWorkerTranslationRequest('/api/translate/models', {
+          protocol: 'openai',
+          baseUrl: 'https://gateway.example.com/v1',
+        }),
+      );
+      assert.equal(blockedModelsRes.status, 400);
+      assert.match((await blockedModelsRes.json()).error, /仅允许访问官方翻译接口/);
+
+      const blockedTranslateRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate',
+        localWorkerTranslationRequest('/api/translate', {
+          protocol: 'openai',
+          baseUrl: 'https://gateway.example.com/v1',
+          model: 'custom-translate-model',
+          text: 'Hello world.',
+          stream: false,
+        }),
+      );
+      assert.equal(blockedTranslateRes.status, 400);
+      assert.match((await blockedTranslateRes.json()).error, /仅允许访问官方翻译接口/);
+      assert.equal(outboundCalls.length, 0);
+
+      const officialModelsRes = await worker.dispatchFetch(
+        'http://127.0.0.1/api/translate/models',
+        localWorkerTranslationRequest('/api/translate/models', {
+          protocol: 'deepseek',
+          baseUrl: 'https://api.deepseek.com/v1',
+        }),
+      );
+      assert.equal(officialModelsRes.status, 200);
+      assert.deepEqual(outboundCalls, [
+        { method: 'GET', url: 'https://api.deepseek.com/v1/models' },
+      ]);
+    },
+  );
 });
