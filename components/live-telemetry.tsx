@@ -27,7 +27,14 @@ export const RecordingTimer = memo(function RecordingTimer({
   useEffect(() => {
     if (!running || !startedAt) return;
     const timer = setInterval(() => {
-      setTick({ startedAt, deltaMs: Math.max(0, Date.now() - startedAt) });
+      setTick((prev) => {
+        const next = Math.max(0, performance.now() - startedAt);
+        return {
+          startedAt,
+          deltaMs:
+            prev.startedAt === startedAt ? Math.max(prev.deltaMs, next) : next,
+        };
+      });
     }, 500);
     return () => clearInterval(timer);
   }, [running, startedAt]);

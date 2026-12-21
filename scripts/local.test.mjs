@@ -771,11 +771,20 @@ test('SIGKILL backend exit triggers cleanup, aborts stdio MCP bridge, and remove
       isShuttingDown: () => shuttingDown,
       onUnexpectedExit: () => bridgeAbort.abort(),
     });
+    let markSignedIn;
+    const signedIn = new Promise(resolve => { markSignedIn = resolve; });
     const bridgeRun = runStdioBridge(origin, {
       input,
       output: new Writable({ write(_chunk, _encoding, done) { done(); } }),
+      fetchImpl: async (...args) => {
+        const response = await fetch(...args);
+        markSignedIn();
+        return response;
+      },
       signal: bridgeAbort.signal,
     });
+    await Promise.race([signedIn, bridgeRun]);
+    await new Promise(resolve => setImmediate(resolve));
 
     // Kill backend with SIGKILL while stdin is still open (no EOF).
     owned.backend.kill('SIGKILL');
