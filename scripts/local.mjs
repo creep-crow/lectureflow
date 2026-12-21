@@ -44,10 +44,12 @@ let lockHandle;
 let shuttingDown = false;
 let bridgeAbort;
 let cleanupPromise;
+const startupAbort = new AbortController();
 const lockPath = path.join(runtime, 'local-setup.lock');
 const cleanup = () => {
   cleanupPromise ??= (async () => {
     shuttingDown = true;
+    startupAbort.abort();
     bridgeAbort?.abort();
     const serverToClose = ownedServer;
     ownedServer = undefined;
@@ -64,7 +66,7 @@ const cleanup = () => {
   })();
   return cleanupPromise;
 };
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { shuttingDown = true; void cleanup().finally(() => process.exit(0)); });
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { shuttingDown = true; startupAbort.abort(); void cleanup().finally(() => process.exit(0)); });
 const openBrowser = () => {
   if (values['no-open'] || values.mcp || values['prepare-only']) return;
   const url = origin + '/signin-with-chatgpt?return_to=/';
@@ -77,47 +79,63 @@ try {
     lockHandle = await acquireSetupLock(lockPath, {
       shouldStop: () => probeLocal(port),
       onWait: () => log('正在等待另一个启动窗口完成准备……'),
+      signal: startupAbort.signal,
     });
-    if (!lockHandle && !await probeLocal(port)) throw new Error('等待启动超时。关闭其他启动窗口后重试。');
-    if (lockHandle && !await probeLocal(port)) {
-      const npmCli = process.env.LECTUREFLOW_NPM_CLI || process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
-      const dependencyHash = createHash('sha256').update(await readFile(path.join(root, 'package-lock.json'))).update(await readFile(path.join(root, 'package.json'))).update(`${major}:${process.platform}:${process.arch}`).digest('hex');
-      const stampPath = path.join(runtime, 'dependencies.json');
-      let stamp;
-      try { stamp = JSON.parse(await readFile(stampPath, 'utf8')); } catch {}
-      const dependencyPaths = ['vinext/dist/cli.js', 'wrangler/bin/wrangler.js', 'typescript/bin/tsc', '@cloudflare/vite-plugin/package.json', 'miniflare/package.json'];
-      let complete = stamp?.hash === dependencyHash;
-      for (const dependency of dependencyPaths) try { await access(path.join(root, 'node_modules', dependency)); } catch { complete = false; }
-      if (complete) {
-        const check = spawnSync(process.execPath, [npmCli, 'ls', '--depth=0', '--omit=optional', '--json'], { cwd: root, windowsHide: true, stdio: 'pipe' });
-        complete = check.status === 0;
+    if (shuttingDown) {
+      await cleanup();
+    } else {
+      if (!lockHandle && !await probeLocal(port)) throw new Error('等待启动超时。关闭其他启动窗口后重试。');
+      if (lockHandle && !await probeLocal(port)) {
+        const npmCli = process.env.LECTUREFLOW_NPM_CLI || process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+        const dependencyHash = createHash('sha256').update(await readFile(path.join(root, 'package-lock.json'))).update(await readFile(path.join(root, 'package.json'))).update(`${major}:${process.platform}:${process.arch}`).digest('hex');
+        const stampPath = path.join(runtime, 'dependencies.json');
+        let stamp;
+        try { stamp = JSON.parse(await readFile(stampPath, 'utf8')); } catch {}
+        const dependencyPaths = ['vinext/dist/cli.js', 'wrangler/bin/wrangler.js', 'typescript/bin/tsc', '@cloudflare/vite-plugin/package.json', 'miniflare/package.json'];
+        let complete = stamp?.hash === dependencyHash;
+        for (const dependency of dependencyPaths) try { await access(path.join(root, 'node_modules', dependency)); } catch { complete = false; }
+        if (complete) {
+          const check = spawnSync(process.execPath, [npmCli, 'ls', '--depth=0', '--omit=optional', '--json'], { cwd: root, windowsHide: true, stdio: 'pipe' });
+          complete = check.status === 0;
+        }
+        if (!complete || values.repair) {
+          await access(npmCli).catch(() => { throw new Error('npm 不可用，请通过 start.cmd / bash start.sh 启动。'); });
+          log('正在通过配置的 npm 镜像安装锁定版本依赖，首次运行需要联网。');
+          runNode([npmCli, 'ci', '--include=dev', '--include=optional', '--no-audit', '--no-fund', ...npmInstallOptions()], { env: { SHARP_IGNORE_GLOBAL_LIBVIPS: '1' } });
+          await writeFile(stampPath, JSON.stringify({ hash: dependencyHash }));
+        } else log('依赖已就绪。');
+        try { await copyFile(path.join(root, '.env.example'), path.join(root, '.env'), 1); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        const fingerprint = await buildFingerprint();
+        const buildStampPath = path.join(runtime, 'local-build.json');
+        let buildStamp;
+        try { buildStamp = JSON.parse(await readFile(buildStampPath, 'utf8')); } catch {}
+        let built = buildStamp?.hash === fingerprint;
+        for (const file of ['dist/server/index.js', 'dist/server/wrangler.json', 'dist/client']) try { await access(path.join(root, file)); } catch { built = false; }
+        if (!built || values.repair) {
+          log('正在构建本地课堂……');
+          runNode([path.join(root, 'node_modules/vinext/dist/cli.js'), 'build']);
+          runNode([path.join(root, 'scripts/verify-release.mjs')]);
+          await writeFile(buildStampPath, JSON.stringify({ hash: fingerprint }));
+        } else log('使用已完成的本地构建。');
+        const database = await prepareDatabase();
+        if (shuttingDown) {
+          await cleanup();
+        } else {
+          await writeFile(preferencesPath, JSON.stringify({ port }));
+          if (!values['prepare-only']) {
+            ownedServer = await startLocalServer(port, {
+              ...database,
+              signal: startupAbort.signal,
+              onCreated: handle => { ownedServer = handle; },
+            });
+          }
+        }
       }
-      if (!complete || values.repair) {
-        await access(npmCli).catch(() => { throw new Error('npm 不可用，请通过 start.cmd / bash start.sh 启动。'); });
-        log('正在通过配置的 npm 镜像安装锁定版本依赖，首次运行需要联网。');
-        runNode([npmCli, 'ci', '--include=dev', '--include=optional', '--no-audit', '--no-fund', ...npmInstallOptions()], { env: { SHARP_IGNORE_GLOBAL_LIBVIPS: '1' } });
-        await writeFile(stampPath, JSON.stringify({ hash: dependencyHash }));
-      } else log('依赖已就绪。');
-      try { await copyFile(path.join(root, '.env.example'), path.join(root, '.env'), 1); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      const fingerprint = await buildFingerprint();
-      const buildStampPath = path.join(runtime, 'local-build.json');
-      let buildStamp;
-      try { buildStamp = JSON.parse(await readFile(buildStampPath, 'utf8')); } catch {}
-      let built = buildStamp?.hash === fingerprint;
-      for (const file of ['dist/server/index.js', 'dist/server/wrangler.json', 'dist/client']) try { await access(path.join(root, file)); } catch { built = false; }
-      if (!built || values.repair) {
-        log('正在构建本地课堂……');
-        runNode([path.join(root, 'node_modules/vinext/dist/cli.js'), 'build']);
-        runNode([path.join(root, 'scripts/verify-release.mjs')]);
-        await writeFile(buildStampPath, JSON.stringify({ hash: fingerprint }));
-      } else log('使用已完成的本地构建。');
-      const database = await prepareDatabase();
-      await writeFile(preferencesPath, JSON.stringify({ port }));
-      if (!values['prepare-only']) ownedServer = await startLocalServer(port, database);
+      if (lockHandle) { await lockHandle.release(); lockHandle = undefined; }
     }
-    if (lockHandle) { await lockHandle.release(); lockHandle = undefined; }
   } else log('复用已运行的本地课堂。');
-  if (values['prepare-only']) { log('依赖、构建和本地数据库已准备完成。'); await cleanup(); }
+  if (shuttingDown) { await cleanup(); }
+  else if (values['prepare-only']) { log('依赖、构建和本地数据库已准备完成。'); await cleanup(); }
   else if (values.mcp) {
     if (ownedServer) {
       bridgeAbort = new AbortController();
@@ -144,8 +162,10 @@ try {
   }
 } catch (error) {
   await cleanup();
-  log(error.code === 'EADDRINUSE' ? `端口 ${port} 已被其他程序占用。关闭该程序，或使用 start.cmd --port 5180。` : error.message);
-  process.exitCode = 1;
+  if (!shuttingDown) {
+    log(error.code === 'EADDRINUSE' ? `端口 ${port} 已被其他程序占用。关闭该程序，或使用 start.cmd --port 5180。` : error.message);
+    process.exitCode = 1;
+  }
 } finally {
   await releaseProcess();
 }

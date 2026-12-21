@@ -524,6 +524,19 @@ test('acquireSetupLock recovers truncated, corrupt, and invalid-PID locks after 
     });
     assert.equal(skipped, null);
     assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, process.pid);
+
+    // 5. Waiting on a live PID lock stops promptly when aborted via signal.
+    const lockAbort = new AbortController();
+    const waitStart = Date.now();
+    const waitTimer = setTimeout(() => lockAbort.abort(), 50);
+    const aborted = await acquireSetupLock(lockPath, {
+      maxAttempts: 5,
+      pollMs: 5000,
+      signal: lockAbort.signal,
+    });
+    clearTimeout(waitTimer);
+    assert.equal(aborted, null);
+    assert.ok(Date.now() - waitStart < 1500, 'expected acquireSetupLock to stop promptly on abort');
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
@@ -657,6 +670,111 @@ test('SIGKILL backend exit triggers cleanup, aborts stdio MCP bridge, and remove
     await bridgeRun;
   } finally {
     if (releaseProcess) await releaseProcess();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+async function writeDelayedHealthWorkerScript(dir) {
+  const workerPath = path.join(dir, 'delayed-health-worker.mjs');
+  await writeFile(workerPath, `
+import http from 'node:http';
+const port = Number(process.argv[3]);
+const server = http.createServer((req, res) => {
+  if (req.url === '/api/health') {
+    setTimeout(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ application: 'lectureflow' }));
+    }, 10000);
+    return;
+  }
+  res.writeHead(503, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ready: false }));
+});
+server.listen(port, '127.0.0.1');
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.once(sig, () => {
+    server.closeAllConnections();
+    server.close(() => process.exit(0));
+  });
+}
+`, 'utf8');
+  return workerPath;
+}
+
+test('startup cancellation between proxy listening and backend readiness releases backend process, port, and setup lock', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-startup-cancel-'));
+  const lockPath = path.join(tempDir, 'local-setup.lock');
+  let lockHandle;
+  let ownedServer;
+  try {
+    const workerScript = await writeDelayedHealthWorkerScript(tempDir);
+    const port = await allocateTestPort();
+    lockHandle = await acquireSetupLock(lockPath);
+    assert.ok(lockHandle, 'expected setup lock to be acquired');
+
+    const startupAbort = new AbortController();
+    let createdResolve;
+    const created = new Promise(resolve => { createdResolve = resolve; });
+    let cleanupPromise;
+    const cleanup = () => {
+      cleanupPromise ??= (async () => {
+        startupAbort.abort();
+        const serverToClose = ownedServer;
+        ownedServer = undefined;
+        const lockToRelease = lockHandle;
+        lockHandle = undefined;
+        await Promise.allSettled([
+          serverToClose?.close(),
+          lockToRelease?.release(),
+        ]);
+      })();
+      return cleanupPromise;
+    };
+
+    const startPromise = startLocalServer(port, {
+      configPath: 'unused',
+      workerScript,
+      signal: startupAbort.signal,
+      onCreated: handle => {
+        ownedServer = handle;
+        createdResolve(handle);
+      },
+    });
+
+    // Wait until backend process is spawned and proxy is listening (503 ready: false).
+    const handle = await created;
+    const backendPid = handle.backend.pid;
+    assert.ok(Number.isInteger(backendPid) && backendPid > 0, 'expected backend process PID');
+    assert.equal(isPidAlive(backendPid), true, 'expected backend process to be alive before cancellation');
+
+    const healthResponse = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(healthResponse.status, 503);
+    assert.equal((await healthResponse.json()).ready, false);
+
+    // Cancel startup before backend becomes ready, mirroring Ctrl+C in local.mjs.
+    const startRejection = assert.rejects(() => startPromise, error => error.name === 'AbortError');
+    startupAbort.abort();
+    await Promise.all([cleanup(), startRejection]);
+
+    // 1. Backend child process has exited and is no longer alive.
+    assert.ok(handle.backend.exitCode !== null || handle.backend.signalCode !== null, 'expected backend process to exit');
+    assert.equal(isPidAlive(backendPid), false, 'expected backend PID to be gone');
+    if (process.platform !== 'win32') {
+      assert.equal(isPidAlive(-backendPid), false, 'expected backend process group to be gone');
+    }
+
+    // 2. Proxy port is released and can be rebound immediately.
+    const probeServer = createNetServer();
+    probeServer.listen(port, '127.0.0.1');
+    await once(probeServer, 'listening');
+    await new Promise(resolve => probeServer.close(resolve));
+
+    // 3. Setup lock file is removed.
+    await assert.rejects(() => access(lockPath), 'expected setup lock to be released');
+  } finally {
+    await ownedServer?.close();
+    await lockHandle?.release();
     await rm(tempDir, { recursive: true, force: true });
   }
 });

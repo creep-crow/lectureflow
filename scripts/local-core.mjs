@@ -108,9 +108,12 @@ export async function acquireSetupLock(lockPath, {
   staleCorruptGraceMs = 2000,
   shouldStop,
   onWait,
+  signal,
 } = {}) {
+  if (signal?.aborted) return null;
   await mkdir(path.dirname(lockPath), { recursive: true });
   for (let i = 0; i < maxAttempts; i++) {
+    if (signal?.aborted) return null;
     const tempPath = `${lockPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
     let acquired = false;
     try {
@@ -123,6 +126,10 @@ export async function acquireSetupLock(lockPath, {
       await rm(tempPath, { force: true });
     }
     if (acquired) {
+      if (signal?.aborted) {
+        await rm(lockPath, { force: true });
+        return null;
+      }
       let released = false;
       return {
         path: lockPath,
@@ -165,9 +172,11 @@ export async function acquireSetupLock(lockPath, {
       await rm(lockPath, { force: true });
       continue;
     }
+    if (signal?.aborted) return null;
     if (shouldStop && await shouldStop()) return null;
+    if (signal?.aborted) return null;
     if (i === 0) onWait?.();
-    await wait(pollMs);
+    await wait(pollMs, signal);
   }
   return null;
 }
@@ -196,4 +205,17 @@ export async function probeLocal(port) {
     return response.ok && data.application === 'lectureflow' && data.mode === 'local' && data.instance === instance;
   } catch { return false; }
 }
-export const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+export function wait(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
