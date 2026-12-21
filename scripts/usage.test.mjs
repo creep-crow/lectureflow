@@ -63,7 +63,11 @@ const usageStoreUrl = asModule(
 const micStubUrl = asModule(`
   export class MicCapture {
     constructor(onLevel) { this.onLevel = onLevel; }
-    async start(_id, cbs) { this.cbs = cbs; return true; }
+    async start(_id, cbs) {
+      this.cbs = cbs;
+      globalThis.__TEST_LAST_MIC__ = this;
+      return true;
+    }
     async flush() {}
     stopTracks() {}
     async release() {}
@@ -378,6 +382,315 @@ test("GeminiLive aggregates usageMetadata across WebSocket frames and flushes sa
   assert.equal(usageReports[0].totalTokens, 118);
   assert.equal(usageReports[0].reasoningTokens, 5);
   assert.equal(usageReports[0].audioTokens, 75);
+});
+
+test("GeminiLive preserves capture health and counts interleaved goAway handoff usage without missing or double-counting updates", async (t) => {
+  const savedWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    emitMessage(payload) {
+      this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => {
+    globalThis.WebSocket = savedWebSocket;
+  });
+
+  const usageReports = [];
+  const healthEvents = [];
+  const finals = [];
+  const errors = [];
+  let tokenCall = 0;
+  let nowMs = 1000;
+
+  const live = new geminiLiveMod.GeminiLive(
+    {
+      token: async () => {
+        tokenCall++;
+        return {
+          token: `ephemeral-token-${tokenCall}`,
+          model: tokenCall === 1 ? "gemini-live-v1" : "gemini-live-v2",
+          config: {},
+        };
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: (msg) => errors.push(msg),
+      onCaptureHealth: (event) => healthEvents.push(event),
+      onUsage: (report) => {
+        usageReports.push(report);
+      },
+    },
+    { now: () => nowMs },
+  );
+
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  const startPromise = live.start();
+  await tick();
+  const ws1 = sockets[0];
+  ws1.emitMessage({ setupComplete: {} });
+  await startPromise;
+
+  // Capture health (#28) continues to forward while usage tracking is active.
+  globalThis.__TEST_LAST_MIC__.cbs.onHealth({
+    state: "stalled",
+    reason: "silent-capture",
+  });
+  globalThis.__TEST_LAST_MIC__.cbs.onHealth({
+    state: "recovered",
+    reason: "frames-resumed",
+  });
+
+  // Pre-goAway usage on ws1 (U1)
+  nowMs = 1200;
+  ws1.emitMessage({
+    serverContent: { inputTranscription: { text: "Pre-handoff." } },
+    usageMetadata: {
+      promptTokenCount: 60,
+      responseTokenCount: 10,
+      totalTokenCount: 70,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 45 }],
+    },
+  });
+  await tick();
+
+  // goAway + usageMetadata on the same frame (U2) flushes ws1 pre-goAway total immediately
+  nowMs = 1500;
+  ws1.emitMessage({
+    goAway: { timeLeft: "5s" },
+    usageMetadata: {
+      promptTokenCount: 20,
+      responseTokenCount: 4,
+      totalTokenCount: 24,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 15 }],
+    },
+  });
+  await tick();
+
+  assert.equal(sockets.length, 2);
+  const ws2 = sockets[1];
+  assert.equal(usageReports.length, 1);
+  assert.equal(usageReports[0].model, "gemini-live-v1");
+  assert.equal(usageReports[0].promptTokens, 80);
+  assert.equal(usageReports[0].completionTokens, 14);
+  assert.equal(usageReports[0].totalTokens, 94);
+  assert.equal(usageReports[0].audioTokens, 60);
+  assert.equal(usageReports[0].latencyMs, 300);
+
+  // Additional usage on ws1 while ws2 is still connecting (U3)
+  nowMs = 1700;
+  ws1.emitMessage({
+    usageMetadata: {
+      promptTokenCount: 15,
+      responseTokenCount: 3,
+      totalTokenCount: 18,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 10 }],
+    },
+  });
+  await tick();
+
+  // ws2 finishes setup -> ws1 enters draining (#22)
+  nowMs = 1800;
+  ws2.emitMessage({ setupComplete: {} });
+  await tick();
+  assert.ok(
+    ws1.sent.some((m) => m.realtimeInput?.audioStreamEnd === true),
+    "Expected audioStreamEnd on draining socket ws1",
+  );
+
+  // Interleaved responses: ws2 (U4) -> ws1 draining (U5) -> ws2 (U6)
+  nowMs = 1900;
+  ws2.emitMessage({
+    serverContent: { inputTranscription: { text: "New socket part one." } },
+    usageMetadata: {
+      promptTokenCount: 30,
+      responseTokenCount: 6,
+      totalTokenCount: 36,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 20 }],
+    },
+  });
+  await tick();
+  nowMs = 2000;
+  ws1.emitMessage({
+    serverContent: { inputTranscription: { text: "Old socket tail." } },
+    usageMetadata: {
+      promptTokenCount: 25,
+      responseTokenCount: 5,
+      totalTokenCount: 30,
+      thoughtsTokenCount: 2,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 18 }],
+    },
+  });
+  await tick();
+  nowMs = 2100;
+  ws2.emitMessage({
+    serverContent: { inputTranscription: { text: "New socket part two." } },
+    usageMetadata: {
+      promptTokenCount: 10,
+      responseTokenCount: 2,
+      totalTokenCount: 12,
+      promptTokensDetails: [{ modality: "AUDIO", tokenCount: 8 }],
+    },
+  });
+  await tick();
+
+  // Old socket closes -> finishDrainingSocket flushes ONLY ws1's U3 + U5
+  nowMs = 2200;
+  ws1.close();
+  await tick();
+
+  assert.equal(usageReports.length, 2);
+  assert.equal(usageReports[1].model, "gemini-live-v1");
+  assert.equal(usageReports[1].promptTokens, 40);
+  assert.equal(usageReports[1].completionTokens, 8);
+  assert.equal(usageReports[1].totalTokens, 48);
+  assert.equal(usageReports[1].reasoningTokens, 2);
+  assert.equal(usageReports[1].audioTokens, 28);
+  assert.equal(usageReports[1].latencyMs, 500);
+
+  // Late message on closed ws1 must be ignored (no double counting)
+  ws1.emitMessage({
+    usageMetadata: {
+      promptTokenCount: 999,
+      responseTokenCount: 999,
+      totalTokenCount: 1998,
+    },
+  });
+  await tick();
+
+  // Final cleanup flushes ONLY ws2's U4 + U6, and second cleanup is a no-op
+  nowMs = 2500;
+  await live.cleanup();
+  await live.cleanup();
+
+  assert.equal(usageReports.length, 3);
+  assert.equal(usageReports[2].model, "gemini-live-v2");
+  assert.equal(usageReports[2].promptTokens, 40);
+  assert.equal(usageReports[2].completionTokens, 8);
+  assert.equal(usageReports[2].totalTokens, 48);
+  assert.equal(usageReports[2].reasoningTokens, null);
+  assert.equal(usageReports[2].audioTokens, 28);
+  assert.equal(usageReports[2].latencyMs, 600);
+
+  // Verify exact totals across all flushed reports (U1..U6)
+  const sum = (key) =>
+    usageReports.reduce((acc, r) => acc + (r[key] ?? 0), 0);
+  assert.equal(sum("promptTokens"), 160);
+  assert.equal(sum("completionTokens"), 30);
+  assert.equal(sum("totalTokens"), 190);
+  assert.equal(sum("reasoningTokens"), 2);
+  assert.equal(sum("audioTokens"), 116);
+  assert.deepEqual(healthEvents, [
+    { state: "stalled", reason: "silent-capture" },
+    { state: "recovered", reason: "frames-resumed" },
+  ]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(finals, [
+    "Pre-handoff.",
+    "New socket part one.",
+    "Old socket tail.",
+    "New socket part two.",
+  ]);
+});
+
+test("GeminiLive cleanup during active handoff drain flushes both draining and current sockets exactly once", async (t) => {
+  const savedWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    emitMessage(payload) {
+      this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => {
+    globalThis.WebSocket = savedWebSocket;
+  });
+
+  const usageReports = [];
+  let tokenCall = 0;
+  const live = new geminiLiveMod.GeminiLive({
+    token: async () => {
+      tokenCall++;
+      return {
+        token: `tok-${tokenCall}`,
+        model: `gemini-live-m${tokenCall}`,
+        config: {},
+      };
+    },
+    onFinal: () => {},
+    onInterim: () => {},
+    onState: () => {},
+    onLevel: () => {},
+    onError: () => {},
+    onUsage: (report) => usageReports.push(report),
+  });
+
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  const startPromise = live.start();
+  await tick();
+  const ws1 = sockets[0];
+  ws1.emitMessage({ setupComplete: {} });
+  await startPromise;
+
+  ws1.emitMessage({ goAway: {} });
+  await tick();
+  const ws2 = sockets[1];
+  ws2.emitMessage({ setupComplete: {} });
+  await tick();
+
+  // Both sockets receive usage while ws1 is still draining
+  ws2.emitMessage({
+    usageMetadata: { promptTokenCount: 12, responseTokenCount: 3, totalTokenCount: 15 },
+  });
+  ws1.emitMessage({
+    usageMetadata: { promptTokenCount: 18, responseTokenCount: 4, totalTokenCount: 22 },
+  });
+  await tick();
+
+  // Cleanup before ws1 finishes draining
+  await live.cleanup();
+
+  assert.equal(usageReports.length, 2);
+  const byModel = new Map(usageReports.map((r) => [r.model, r]));
+  assert.equal(byModel.get("gemini-live-m1")?.totalTokens, 22);
+  assert.equal(byModel.get("gemini-live-m2")?.totalTokens, 15);
 });
 
 test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {

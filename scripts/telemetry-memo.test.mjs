@@ -546,6 +546,78 @@ test("RecordDetail memoization avoids recomputing displaySegments when toggling 
   }
 });
 
+test("RecordingTimer pauses during capture stall and resumes cleanly from accumulated baseMs without flashing prior duration", async () => {
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origDateNow = Date.now;
+  let fakeNow = 200_000;
+  const intervals = new Map();
+  let nextTimerId = 1;
+  Date.now = () => fakeNow;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+
+  const container = doc.createElement("div");
+  const root = createRoot(container);
+  try {
+    // Active recording starts at 00:00
+    await act(async () => {
+      root.render(
+        h(RecordingTimer, { running: true, baseMs: 0, startedAt: 200_000 }),
+      );
+    });
+    assert.equal(container.textContent, "00:00");
+
+    // Advances 7s -> 00:07
+    fakeNow = 207_000;
+    await act(async () => {
+      for (const { fn } of intervals.values()) fn();
+    });
+    assert.equal(container.textContent, "00:07");
+
+    // Capture stalls -> running becomes false, baseMs freezes at 7_000, startedAt = 0
+    await act(async () => {
+      root.render(
+        h(RecordingTimer, { running: false, baseMs: 7_000, startedAt: 0 }),
+      );
+    });
+    assert.equal(container.textContent, "00:07");
+    assert.equal(intervals.size, 0);
+
+    // 30s pass while stalled -> timer must remain paused at 00:07
+    fakeNow = 237_000;
+    assert.equal(container.textContent, "00:07");
+
+    // Frames resume -> running becomes true with new startedAt = 237_000, must not flash 00:14
+    await act(async () => {
+      root.render(
+        h(RecordingTimer, { running: true, baseMs: 7_000, startedAt: 237_000 }),
+      );
+    });
+    assert.equal(container.textContent, "00:07");
+
+    // Advance 3s after recovery -> 00:10
+    fakeNow = 240_000;
+    await act(async () => {
+      for (const { fn } of intervals.values()) fn();
+    });
+    assert.equal(container.textContent, "00:10");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    Date.now = origDateNow;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
+});
+
 test("Source wiring preserves isolated telemetry, memoized displaySegments, and WebMCP snapshot fields", async () => {
   const [hookSource, homeSource, recordSource] = await Promise.all([
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
@@ -562,9 +634,13 @@ test("Source wiring preserves isolated telemetry, memoized displaySegments, and 
     hookSource,
     /onLevel:\s*(?:publishLevel|\([^)]*\)\s*=>\s*\{[\s\S]*?publishLevel\()/,
   );
+  assert.match(hookSource, /subscribeAudioDeviceChanges\(/);
+  assert.match(hookSource, /onCaptureHealth:/);
   assert.match(homeSource, /<TranscriptList/);
   assert.match(homeSource, /<LevelMeter/);
   assert.match(homeSource, /<RecordingTimer/);
+  assert.match(homeSource, /running=\{recording && !c\.capturePaused\}/);
+  assert.match(homeSource, /c\.resumeCapture\(\)/);
   assert.match(homeSource, /useWebMcp\(\{[\s\S]*rawFragments:\s*c\.rawSegments/);
   assert.match(recordSource, /useMemo\(/);
 });

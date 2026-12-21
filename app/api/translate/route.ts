@@ -16,6 +16,7 @@ import {
   TRANSLATE_SYSTEM_PROMPT,
   modelId,
   completionOptions,
+  translationStageOptions,
 } from "@/lib/translation-config";
 import {
   translationConnection,
@@ -53,6 +54,11 @@ export const POST = (req: Request) =>
     if (contextSize + lookbackSize > 12000)
       throw new HttpError(400, "翻译上下文过长。");
     const connection = translationConnection(req, input);
+    const draftThinking = translationStageOptions(
+      "draft",
+      input.thinking,
+      input.thinkingControl,
+    );
     const normalizedContext = normalizeTranslationContext(input.context);
     const run = async (
       progress?: (event: TranslationProgress) => void,
@@ -83,8 +89,8 @@ export const POST = (req: Request) =>
             connection.baseUrl,
             false,
             input.stream,
-            input.thinking,
-            input.thinkingControl,
+            draftThinking.thinking,
+            draftThinking.thinkingControl,
           ),
         },
         progress,
