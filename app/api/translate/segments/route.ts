@@ -25,16 +25,17 @@ import {
 import {
   translationConnection,
   translationFetch,
-  completionText,
+  completionResult,
   parseJsonObject,
 } from "@/lib/translation-provider";
 import { translationStreamResponse } from "@/lib/translation-stream-response";
 import type { TranslationProgress } from "@/lib/translation-stream";
+import { recordProviderUsage } from "@/lib/usage-store";
 
 export const POST = (req: Request) =>
   handle(async () => {
     sameOrigin(req);
-    user(req);
+    const owner = user(req);
     const input = z
       .object({
         fragments: z
@@ -49,6 +50,7 @@ export const POST = (req: Request) =>
           .min(1)
           .max(20),
         context: translationContext,
+        classroomId: identifier.optional(),
         force: z.boolean().default(false),
         drafts: z
           .array(
@@ -97,6 +99,7 @@ export const POST = (req: Request) =>
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
     ) => {
+      const startedAt = Date.now();
       const data = await translationFetch(
         connection,
         "/chat/completions",
@@ -131,7 +134,8 @@ export const POST = (req: Request) =>
         progress,
         signal,
       );
-      const content = completionText(data);
+      const { text: content, usage } = completionResult(data);
+      let validated: { groups: { ids: string[]; translation: string }[] };
       try {
         const result = z
           .object({
@@ -150,13 +154,23 @@ export const POST = (req: Request) =>
           .parse(parseJsonObject(content));
         validateGroups(input.fragments, result.groups, editing || input.force);
         validateTranslationFidelity(input.fragments, result.groups);
-        return result;
+        validated = result;
       } catch {
         throw new HttpError(
           502,
           "翻译接口的断句结果不完整或与原文不匹配，原文已保留，请重试。",
         );
       }
+      await recordProviderUsage({
+        owner,
+        classroomId: input.classroomId,
+        endpoint: "translate_refine",
+        provider: input.protocol,
+        model: input.model,
+        usage,
+        latencyMs: Date.now() - startedAt,
+      });
+      return validated;
     };
     return input.stream ? translationStreamResponse(run) : json(await run());
   });

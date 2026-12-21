@@ -49,6 +49,43 @@ type SocketTranscriptState = {
   speechAt: number | null;
 };
 
+type LiveUsageTotals = {
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  reasoningTokens: number | null;
+  audioTokens: number | null;
+};
+
+type SocketUsageState = {
+  model: string;
+  windowStart: number;
+  frames: number;
+  totals: LiveUsageTotals;
+};
+
+function emptyLiveUsageTotals(): LiveUsageTotals {
+  return {
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    reasoningTokens: null,
+    audioTokens: null,
+  };
+}
+
+export type LiveUsageReport = {
+  endpoint: "gemini_live";
+  provider: "gemini";
+  model: string;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  reasoningTokens: number | null;
+  audioTokens: number | null;
+  latencyMs: number | null;
+};
+
 type Callbacks = {
   token: (
     signal?: AbortSignal,
@@ -58,8 +95,40 @@ type Callbacks = {
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
   onError: (s: string) => void;
+  onUsage?: (event: LiveUsageReport) => void | Promise<void>;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
+function toLiveTokenInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+    return null;
+  return Math.round(value);
+}
+
+function addLiveToken(a: number | null, b: number | null): number | null {
+  if (a === null && b === null) return null;
+  return (a ?? 0) + (b ?? 0);
+}
+
+function sumAudioTokens(details: unknown): number | null {
+  if (!Array.isArray(details)) return null;
+  let sum = 0;
+  let found = false;
+  for (const item of details) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      typeof entry.modality === "string" &&
+      entry.modality.toUpperCase() === "AUDIO"
+    ) {
+      const count = toLiveTokenInt(entry.tokenCount);
+      if (count !== null) {
+        sum += count;
+        found = true;
+      }
+    }
+  }
+  return found ? sum : null;
+}
 
 export type GeminiLiveOptions = {
   ringBufferCapacity?: number;
@@ -216,6 +285,7 @@ export class GeminiLive {
   private lastFinalText = "";
   private dedupeUntil = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private usageTimer?: ReturnType<typeof setInterval>;
   private standbyTimer?: ReturnType<typeof setTimeout>;
   private finalizationTimer?: ReturnType<typeof setTimeout>;
   private resolveFinalization?: () => void;
@@ -225,6 +295,7 @@ export class GeminiLive {
   private watchdogTimer?: ReturnType<typeof setInterval>;
   private connectingReject?: (e: Error) => void;
   private standbyReject?: (e: Error) => void;
+  private socketUsage = new Map<WebSocket, SocketUsageState>();
   private speaking = false;
   private silenceBytes = 0;
   private preRoll: Uint8Array[] = [];
@@ -310,7 +381,83 @@ export class GeminiLive {
     this.now = options.now ?? (() => performance.now());
     this.random = options.random ?? (() => Math.random());
   }
-
+  private initSocketUsage(ws: WebSocket, model: string) {
+    this.socketUsage.set(ws, {
+      model,
+      windowStart: 0,
+      frames: 0,
+      totals: emptyLiveUsageTotals(),
+    });
+  }
+  private recordUsageMetadata(ws: WebSocket, raw: unknown) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const state = this.socketUsage.get(ws);
+    if (!state) return;
+    const meta = raw as Record<string, unknown>;
+    const promptTokens = toLiveTokenInt(meta.promptTokenCount);
+    const completionTokens =
+      toLiveTokenInt(meta.candidatesTokenCount) ??
+      toLiveTokenInt(meta.responseTokenCount);
+    const totalTokens = toLiveTokenInt(meta.totalTokenCount);
+    const reasoningTokens = toLiveTokenInt(meta.thoughtsTokenCount);
+    const audioTokens = addLiveToken(
+      sumAudioTokens(meta.promptTokensDetails),
+      sumAudioTokens(meta.candidatesTokensDetails) ??
+        sumAudioTokens(meta.responseTokensDetails),
+    );
+    if (
+      promptTokens === null &&
+      completionTokens === null &&
+      totalTokens === null &&
+      reasoningTokens === null &&
+      audioTokens === null
+    )
+      return;
+    if (!state.windowStart) state.windowStart = this.now();
+    state.frames++;
+    state.totals = {
+      promptTokens: addLiveToken(state.totals.promptTokens, promptTokens),
+      completionTokens: addLiveToken(
+        state.totals.completionTokens,
+        completionTokens,
+      ),
+      totalTokens: addLiveToken(state.totals.totalTokens, totalTokens),
+      reasoningTokens: addLiveToken(
+        state.totals.reasoningTokens,
+        reasoningTokens,
+      ),
+      audioTokens: addLiveToken(state.totals.audioTokens, audioTokens),
+    };
+  }
+  private flushSocketUsage(ws: WebSocket, remove = false) {
+    const state = this.socketUsage.get(ws);
+    if (!state) return;
+    const { model, frames, windowStart, totals } = state;
+    state.frames = 0;
+    state.windowStart = 0;
+    state.totals = emptyLiveUsageTotals();
+    if (remove) this.socketUsage.delete(ws);
+    if (!frames || !model || !this.callbacks.onUsage) return;
+    const report: LiveUsageReport = {
+      endpoint: "gemini_live",
+      provider: "gemini",
+      model,
+      ...totals,
+      latencyMs: windowStart
+        ? Math.round(Math.max(0, this.now() - windowStart))
+        : null,
+    };
+    try {
+      void Promise.resolve(this.callbacks.onUsage(report)).catch(() => {});
+    } catch {
+      // Telemetry failures must never disrupt live transcription.
+    }
+  }
+  private flushAllUsage(remove = false) {
+    for (const ws of [...this.socketUsage.keys()]) {
+      this.flushSocketUsage(ws, remove);
+    }
+  }
   private getSocketState(ws: WebSocket): SocketTranscriptState {
     let state = this.socketState.get(ws);
     if (!state) {
@@ -404,6 +551,7 @@ export class GeminiLive {
     this.stopping = false;
     this.stopSocketFinalized = false;
     this.socketState.clear();
+    this.socketUsage.clear();
     this.deferredFinals = [];
     this.pendingInterim = "";
     this.pendingSpeechAt = null;
@@ -721,6 +869,7 @@ export class GeminiLive {
     ws.onmessage = null;
     ws.onerror = null;
     this.promoteUnfinalized(ws, true);
+    this.flushSocketUsage(ws, true);
     this.socketState.delete(ws);
     if (!this.hasDrainingUnfinalized()) {
       this.flushDeferredFinals();
@@ -847,6 +996,7 @@ export class GeminiLive {
       stalled.onmessage = null;
       stalled.onerror = null;
       stalled.close();
+      this.flushSocketUsage(stalled, true);
     }
     this.handleDisconnectInterim(stalled, Boolean(this.resumeHandle));
     this.armDedupBoundary();
@@ -876,6 +1026,10 @@ export class GeminiLive {
       ) {
         this.resumeHandle = resumption.newHandle;
       }
+    }
+
+    if (message.usageMetadata) {
+      this.recordUsageMetadata(ws, message.usageMetadata);
     }
 
     const content = message.serverContent as
@@ -921,6 +1075,7 @@ export class GeminiLive {
       !isDraining &&
       this.socket === ws
     ) {
+      this.flushSocketUsage(ws);
       void this.startProactiveHandoff();
     }
   }
@@ -973,6 +1128,7 @@ export class GeminiLive {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
           encodeURIComponent(session.token),
       );
+      this.initSocketUsage(ws, session.model);
       this.socket = ws;
       let settled = false;
       const failConnect = (error: Error, rejectedResumption = false) => {
@@ -983,6 +1139,7 @@ export class GeminiLive {
         if (this.connectingReject === onAbort)
           this.connectingReject = undefined;
         if (this.socket === ws) this.socket = undefined;
+        this.flushSocketUsage(ws, true);
         this.socketState.delete(ws);
         ws.onclose = null;
         ws.onmessage = null;
@@ -1048,6 +1205,9 @@ export class GeminiLive {
               if (this.reconnecting || buffered.length > 0) {
                 this.armDedupBoundary();
               }
+              if (!this.usageTimer && this.callbacks.onUsage) {
+                this.usageTimer = setInterval(() => this.flushAllUsage(), 30000);
+              }
               this.flushPackets(ws, buffered);
               resolve();
             }
@@ -1079,6 +1239,7 @@ export class GeminiLive {
         }
         const code = event?.code;
         if (!settled) {
+          this.flushSocketUsage(ws, true);
           this.socketState.delete(ws);
           failConnect(
             new Error("Gemini 会话未能建立，请检查模型权限。"),
@@ -1088,12 +1249,16 @@ export class GeminiLive {
         }
         void receive.finally(() => {
           if (this.socket !== ws) {
-            this.socketState.delete(ws);
+            if (!this.draining.has(ws)) {
+              this.flushSocketUsage(ws, true);
+              this.socketState.delete(ws);
+            }
             return;
           }
           this.ready = false;
           this.stopWatchdog();
           this.socket = undefined;
+          this.flushSocketUsage(ws, true);
           if (code === 1008) {
             this.resumeHandle = undefined;
           }
@@ -1129,11 +1294,14 @@ export class GeminiLive {
     this.standbyReject = undefined;
     rejectStandby?.(new Error("备用连接已取消。"));
     if (this.standbySocket) {
-      this.standbySocket.onclose = null;
-      this.standbySocket.onmessage = null;
-      this.standbySocket.onerror = null;
-      this.standbySocket.close();
+      const standby = this.standbySocket;
       this.standbySocket = undefined;
+      standby.onclose = null;
+      standby.onmessage = null;
+      standby.onerror = null;
+      this.flushSocketUsage(standby, true);
+      this.socketState.delete(standby);
+      standby.close();
     }
     this.handoffInProgress = false;
     this.handoffOverlap = [];
@@ -1146,6 +1314,7 @@ export class GeminiLive {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" +
           encodeURIComponent(session.token),
       );
+      this.initSocketUsage(ws, session.model);
       this.standbySocket = ws;
       let settled = false;
       const failStandby = (error: Error, rejectedResumption = false) => {
@@ -1155,6 +1324,7 @@ export class GeminiLive {
         this.standbyTimer = undefined;
         if (this.standbyReject === onAbort) this.standbyReject = undefined;
         if (this.standbySocket === ws) this.standbySocket = undefined;
+        this.flushSocketUsage(ws, true);
         this.socketState.delete(ws);
         ws.onclose = null;
         ws.onmessage = null;
@@ -1208,6 +1378,8 @@ export class GeminiLive {
                 ws.onclose = null;
                 ws.onmessage = null;
                 ws.onerror = null;
+                this.flushSocketUsage(ws, true);
+                this.socketState.delete(ws);
                 ws.close();
                 resolve();
                 return;
@@ -1239,6 +1411,9 @@ export class GeminiLive {
 
               this.armDedupBoundary();
               this.startWatchdog();
+              if (!this.usageTimer && this.callbacks.onUsage) {
+                this.usageTimer = setInterval(() => this.flushAllUsage(), 30000);
+              }
               if (!this.stopping) this.callbacks.onState("live");
 
               const buffered = this.ringBuffer.drain();
@@ -1292,6 +1467,7 @@ export class GeminiLive {
         }
         const code = event?.code;
         if (!settled) {
+          this.flushSocketUsage(ws, true);
           this.socketState.delete(ws);
           failStandby(
             new Error("Gemini 备用会话未能建立，请检查模型权限。"),
@@ -1301,12 +1477,16 @@ export class GeminiLive {
         }
         void receive.finally(() => {
           if (this.socket !== ws) {
-            this.socketState.delete(ws);
+            if (!this.draining.has(ws)) {
+              this.flushSocketUsage(ws, true);
+              this.socketState.delete(ws);
+            }
             return;
           }
           this.ready = false;
           this.stopWatchdog();
           this.socket = undefined;
+          this.flushSocketUsage(ws, true);
           if (code === 1008) {
             this.resumeHandle = undefined;
           }
@@ -1381,6 +1561,7 @@ export class GeminiLive {
   }
   private reconnect() {
     if (this.reconnecting || !this.active) return;
+    this.flushAllUsage();
     this.reconnecting = true;
     this.ready = false;
     this.stopWatchdog();
@@ -1625,6 +1806,11 @@ export class GeminiLive {
     this.cancelReconnectSleep();
     clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.usageTimer) {
+      clearInterval(this.usageTimer);
+      this.usageTimer = undefined;
+    }
+    this.flushAllUsage(true);
     this.resolveFinalization?.();
     const rejectError = new Error(
       reason ?? this.terminalError ?? "连接已取消。",

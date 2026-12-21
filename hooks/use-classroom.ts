@@ -608,6 +608,7 @@ export function useClassroom() {
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
                 ...payload,
+                classroomId: id,
                 model: config.translationModel,
                 baseUrl: config.translationUrl,
                 protocol: config.translationProtocol,
@@ -1279,6 +1280,17 @@ export function useClassroom() {
         settingsRef.current.mode === "live"
           ? new GeminiLive({
               ...callbacks,
+              onUsage: (usageEvent) => {
+                void fetch("/api/usage", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    classroomId: id,
+                    ...usageEvent,
+                  }),
+                  keepalive: true,
+                }).catch(() => {});
+              },
               token: (tokenSignal) => {
                 const s = settingsRef.current;
                 const externalSignal =
@@ -1311,6 +1323,7 @@ export function useClassroom() {
                     body: JSON.stringify({
                       audio,
                       model: s.chunkModel,
+                      classroomId: id,
                       ...(previousTranscript ? { previousTranscript } : {}),
                     }),
                   },
