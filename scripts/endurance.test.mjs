@@ -27,18 +27,24 @@ function createSeededRng(seed) {
 }
 
 // ---------------------------------------------------------------------------
-// Accelerated virtual clock (Date.now + setTimeout + clearTimeout)
+// Accelerated virtual clock (Date.now + performance.now + setTimeout + clearTimeout)
 // ---------------------------------------------------------------------------
-function installVirtualClock(startMs = 1_760_000_000_000) {
+function installVirtualClock(
+  startMs = 1_760_000_000_000,
+  startMonotonicMs = 1_000,
+) {
   const realDateNow = Date.now;
+  const realPerformanceNow = performance.now.bind(performance);
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
 
   let now = startMs;
+  let monotonicNow = startMonotonicMs;
   let nextId = 1;
   const timers = new Map();
 
   Date.now = () => now;
+  performance.now = () => monotonicNow;
   globalThis.setTimeout = (fn, delay = 0, ...args) => {
     const id = nextId++;
     const ms = Math.max(0, Number(delay) || 0);
@@ -66,13 +72,17 @@ function installVirtualClock(startMs = 1_760_000_000_000) {
       }
       if (!earliest) break;
       timers.delete(earliest.id);
-      now = Math.max(now, earliest.at);
+      const delta = Math.max(0, earliest.at - now);
+      now += delta;
+      monotonicNow += delta;
       if (typeof earliest.fn === "function") {
         earliest.fn(...earliest.args);
       }
       await flushMicrotasks();
     }
-    now = target;
+    const tail = Math.max(0, target - now);
+    now += tail;
+    monotonicNow += tail;
     await flushMicrotasks();
   }
 
@@ -83,12 +93,14 @@ function installVirtualClock(startMs = 1_760_000_000_000) {
   function restore() {
     timers.clear();
     Date.now = realDateNow;
+    performance.now = realPerformanceNow;
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
   }
 
   return {
     now: () => now,
+    monotonicNow: () => monotonicNow,
     realNow: () => realDateNow(),
     pendingTimers: () => timers.size,
     advance,
@@ -1532,12 +1544,17 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
     assert.equal(states.at(-1), "stopped");
     assert.ok(errors.length >= 1, "Prolonged outage should surface an error and stop cleanly");
 
-    // Simulate 15-minute OS sleep jump during outage, then recover on a fresh recorder
+    // Simulate 15-minute OS sleep wall-clock jump during outage, then recover on a fresh recorder
+    const preSleepWall = Date.now();
+    const preSleepMonotonic = performance.now();
+    const preSleepLastAt = finals.at(-1).at;
     clock.jumpClock(15 * 60 * 1000);
+    assert.equal(Date.now() - preSleepWall, 15 * 60 * 1000);
+    assert.equal(performance.now(), preSleepMonotonic);
     forceOutage = false;
     recorder = createChunkRecorder();
     await recorder.start();
-    const postSleepStart = Date.now();
+    const postSleepStart = performance.now();
     for (let f = 0; f < 47; f++) {
       await clock.advance(128);
       fake.emitFrame(0.3, 4096);
@@ -1549,8 +1566,10 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
 
     assert.equal(finals.length, 11);
     assert.ok(
-      finals.at(-1).at >= postSleepStart - 500,
-      "Post-sleep chunk timestamp must align with post-sleep clock",
+      finals.at(-1).at > preSleepLastAt &&
+        finals.at(-1).at >= postSleepStart - 500 &&
+        finals.at(-1).at <= performance.now(),
+      "Post-sleep chunk timestamp must align with post-sleep monotonic clock",
     );
   } finally {
     await recorder.cleanup();
