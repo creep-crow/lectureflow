@@ -19,8 +19,10 @@
     "test": "node --test scripts/audio.test.mjs scripts/semantic.test.mjs scripts/translation.test.mjs scripts/connection.test.mjs scripts/stream.test.mjs scripts/fast-translation.test.mjs scripts/save-queue.test.mjs scripts/local.test.mjs scripts/mcp-config.test.mjs scripts/installers.test.mjs",
     "typecheck": "tsc --noEmit",
     "test:integration": "node scripts/test-integration.mjs",
+    "test:local": "node scripts/test-local-integration.mjs",
     "test:mcp": "node scripts/test-mcp-sdk.mjs",
-    "test:downloads": "node scripts/test-downloads.mjs"
+    "test:downloads": "node scripts/test-downloads.mjs",
+    "verify:release": "node scripts/verify-release.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",

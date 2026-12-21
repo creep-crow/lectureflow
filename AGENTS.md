@@ -1,23 +1,85 @@
 # AGENTS.md
 
-This file documents the local verification checks for `lectureflow`. Run these commands from the repository root before committing or opening a pull request.
+This file documents the automated CI checks defined in `.github/workflows/ci.yml`, the local verification checks for `lectureflow`, and the pre-commit hooks enforced in this repository.
 
 ## Prerequisites
 
-- Node.js `>=22.13.0` (see `engines.node` in `package.json`).
-- Install dependencies with `npm ci` (or `npm run install:ci`).
+- **Node.js**: `>=22.13.0` (see `engines.node` in `package.json`; CI pins Node.js `22`).
+- **No external API keys required**: All CI and required local checks run offline/locally without Gemini, DeepSeek, or OpenAI credentials.
+
+## Installing Dependencies
+
+Install locked dependencies from `package-lock.json` while avoiding global libvips conflicts:
+
+```sh
+SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci
+```
+
+Alternatively, `npm run install:ci` runs `scripts/install-ci.mjs` (which defaults to the domestic mirror in `scripts/download-sources.conf`). To use the public npm registry with `scripts/install-ci.mjs` or `scripts/local.mjs`, set:
+
+```sh
+LECTUREFLOW_NPM_REGISTRY=https://registry.npmjs.org/
+```
 
 ## Required Local Checks
 
-Run all of the following checks and confirm each exits with code `0`:
+Run all of the following checks from the repository root and confirm each exits with code `0`:
 
 | Command | Purpose | Pass Criteria |
 | --- | --- | --- |
-| `npm run lint` | Runs ESLint across the repository (including `build/` Vite and Worker source files) with `--max-warnings=0`. | Exits `0` with zero errors and zero warnings. |
 | `npm run typecheck` | Runs `tsc --noEmit` across the TypeScript project. | Exits `0` with zero type errors. |
-| `npm test` | Runs the Node.js unit test suite (`node --test scripts/*.test.mjs`). | Exits `0` with all tests passing. |
+| `npm run lint` | Runs ESLint across the repository (including `build/` Vite and Worker source files) with `--max-warnings=0`. | Exits `0` with zero errors and zero warnings. |
+| `npm test` | Runs the Node.js unit test suite (`node --test`). | Exits `0` with all tests passing. |
 | `npm run build` | Builds the application and Cloudflare Worker bundles via `scripts/run-framework.mjs build`. | Exits `0` and produces `dist/`. |
-| `node scripts/verify-release.mjs` | Audits `dist/` after `npm run build` to ensure no runtime secrets or local environment files (`.env`, `.dev.vars`) are packaged. | Exits `0` and prints `PASS release output contains no configured API keys or local environment files.` |
+| `npm run verify:release` | Runs `node scripts/verify-release.mjs` to strip local sidecars and audit `dist/` for leaked runtime secrets or local environment files (`.env`, `.dev.vars`). | Exits `0` and prints `PASS release output contains no configured API keys or local environment files.` |
+
+## CI Checks and Local Commands
+
+### 1. Quality & Build (`quality-and-build` on `ubuntu-latest`)
+
+Runs TypeScript type checking, strict ESLint (`--max-warnings=0`, including `build/`), production build, and release hygiene validation:
+
+```sh
+npm run typecheck
+npm run lint
+npm run build
+npm run verify:release
+```
+
+### 2. Multi-OS Unit Tests (`unit-tests` on `ubuntu-latest` and `windows-latest`)
+
+Runs the full `node --test` unit test suite:
+
+```sh
+npm test
+```
+
+- On Linux/macOS, the 4 Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs` are skipped automatically (`process.platform !== 'win32'`).
+- On Windows (`windows-latest`), all unit tests execute, including the 4 Windows-only PowerShell uninstall tests.
+
+### 3. Local MCP Smoke Test (`mcp-smoke` on `ubuntu-latest`)
+
+Verifies local server bootstrap, `/api/health`, stdio MCP JSON-RPC protocol, shared classroom reads, and idempotent analysis writeback via `scripts/test-local-integration.mjs`:
+
+```sh
+# 1. Build the production bundle
+npm run build
+
+# 2. Start the local server in headless mode
+LECTUREFLOW_NPM_REGISTRY=https://registry.npmjs.org/ \
+  LECTUREFLOW_NPM_CLI="$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.argv[1]))' "$(command -v npm)")" \
+  node scripts/local.mjs --no-open --port 5173 &
+SERVER_PID=$!
+
+# 3. Wait until /api/health returns HTTP 200
+until curl --silent --fail http://127.0.0.1:5173/api/health >/dev/null; do sleep 1; done
+
+# 4. Run the local MCP integration smoke test
+npm run test:local
+
+# 5. Stop the local server cleanly
+kill -TERM "$SERVER_PID"
+```
 
 ## Optional Runtime Integration Checks
 
@@ -33,3 +95,18 @@ This repository uses `husky` and `lint-staged` (configured in `package.json` and
 
 - The `prepare` script (`husky || true`) installs hooks automatically on `npm ci` / `npm install` while remaining safe in non-git or archive installs.
 - Do not bypass pre-commit checks with `--no-verify` unless explicitly requested.
+
+## Full Local Verification Sequence
+
+Before opening or updating a pull request, run:
+
+```sh
+SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm run verify:release
+```
+
+Then run the `mcp-smoke` sequence above to verify local server startup and stdio MCP integration end-to-end.
