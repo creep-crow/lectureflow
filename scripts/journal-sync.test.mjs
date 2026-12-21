@@ -50,6 +50,28 @@ const semanticTranslationUrl = toDataUrl(
   await compileTs("../lib/semantic-translation.ts"),
 );
 
+const segmentJournalUrl = toDataUrl(
+  await compileTs("../lib/segment-journal.ts", [
+    [
+      /from\s+"\.\/semantic-translation"/g,
+      `from ${JSON.stringify(semanticTranslationUrl)}`,
+    ],
+  ]),
+);
+const {
+  createSegmentJournal,
+  journalKey,
+  mergePendingSegments: mergeJournalPendingSegments,
+} = await import(segmentJournalUrl);
+
+const saveQueueUrl = toDataUrl(await compileTs("../lib/save-queue.ts"));
+const {
+  MAX_SAVE_BATCH_BYTES,
+  drainSaves,
+  flushSegmentBatch,
+  normalizeSegmentForSave,
+} = await import(saveQueueUrl);
+
 const segmentSyncUrl = toDataUrl(
   await compileTs("../lib/segment-sync.ts", [
     [/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`],
@@ -606,12 +628,385 @@ test("mergePendingSegments with applyReloadTranslationErrors does not flag cover
     ],
   );
 
-  const hookSource = await readFile(
-    new URL("../hooks/use-classroom.ts", import.meta.url),
-    "utf8",
-  );
+  const [hookSource, segmentJournalSource] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/segment-journal.ts", import.meta.url), "utf8"),
+  ]);
+  assert.match(hookSource, /createSegmentJournal\(/);
   assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
-  assert.match(hookSource, /applyReloadTranslationErrors\(merged\)/);
+  assert.match(hookSource, /mergePendingSegments\(/);
+  assert.match(segmentJournalSource, /applyReloadTranslationErrors\(merged\)/);
+});
+
+function createFakeIndexedDB() {
+  const databases = new Map();
+  const openedNames = [];
+  const clone = (val) => structuredClone(val);
+
+  return {
+    openedNames,
+    open(name, version = 1) {
+      openedNames.push(name);
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction(storeNames, mode = "readonly") {
+            const scope = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
+            const snapshots = new Map();
+            for (const storeName of scope) {
+              const s = state.stores.get(storeName);
+              snapshots.set(
+                storeName,
+                new Map([...s.rows.entries()].map(([k, v]) => [k, clone(v)])),
+              );
+            }
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+
+            const finalizeAbort = (err) => {
+              if (settled) return;
+              settled = true;
+              for (const [storeName, snap] of snapshots.entries()) {
+                state.stores.get(storeName).rows = snap;
+              }
+              tx.error = err ?? tx.error ?? new Error("Transaction aborted");
+              queueMicrotask(() => {
+                tx.onerror?.({ target: tx });
+                tx.onabort?.({ target: tx });
+              });
+            };
+
+            const scheduleFinish = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinish();
+                }
+              }, 0);
+            };
+
+            const makeReq = (run) => {
+              pendingOps++;
+              const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                try {
+                  if (settled) return;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } catch (err) {
+                  r.error = err;
+                  r.onerror?.({ target: r });
+                  finalizeAbort(err);
+                } finally {
+                  pendingOps--;
+                  scheduleFinish();
+                }
+              });
+              scheduleFinish();
+              return r;
+            };
+
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                finalizeAbort(tx.error ?? new Error("Transaction aborted"));
+              },
+              objectStore(targetName) {
+                const s = state.stores.get(targetName);
+                return {
+                  put(value) {
+                    if (mode !== "readwrite") throw new Error("readonly");
+                    const copy = clone(value);
+                    return makeReq(() => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return makeReq(() => {
+                      const found = s.rows.get(key);
+                      return found ? clone(found) : undefined;
+                    });
+                  },
+                  delete(key) {
+                    if (mode !== "readwrite") throw new Error("readonly");
+                    return makeReq(() => {
+                      s.rows.delete(key);
+                      return undefined;
+                    });
+                  },
+                  getAll() {
+                    return makeReq(() => [...s.rows.values()].map((r) => clone(r)));
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(query) {
+                        return makeReq(() =>
+                          [...s.rows.values()]
+                            .filter((r) => query === undefined || r[keyPath] === query)
+                            .map((r) => clone(r)),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            scheduleFinish();
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) req.onupgradeneeded?.({ target: req });
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+}
+
+test("Pre-existing lectureflow-segment-journal pending and quarantined records recover across restart and retry without missed uploads, duplicates, or stale overwrites", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const classroomId = "cls-upgrade";
+
+  // Pre-upgrade session seeds pending + quarantined records in lectureflow-segment-journal
+  const beforeRestart = createSegmentJournal(fakeIdb);
+  await beforeRestart.putPending({
+    key: journalKey(classroomId, "seg-p1"),
+    classroomId,
+    segment: { id: "seg-p1", offset_ms: 1000, english: "Pending one", chinese: "待同步一" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await beforeRestart.putPending({
+    key: journalKey(classroomId, "seg-shared"),
+    classroomId,
+    segment: { id: "seg-shared", offset_ms: 2000, english: "Shared segment", chinese: "最新版本v2" },
+    version: 2,
+    seq: 2,
+    updatedAt: 200,
+  });
+  // Stale v1 copy of seg-shared also exists in quarantine, plus a unique quarantined seg-q1
+  await beforeRestart.putQuarantined({
+    key: journalKey(classroomId, "seg-shared"),
+    classroomId,
+    segment: { id: "seg-shared", offset_ms: 2000, english: "Shared segment", chinese: "旧隔离版本v1" },
+    status: 400,
+    reason: "Stale v1 failure",
+    quarantinedAt: 150,
+  });
+  await beforeRestart.putQuarantined({
+    key: journalKey(classroomId, "seg-q1"),
+    classroomId,
+    segment: { id: "seg-q1", offset_ms: 3000, english: "Quarantined one", chinese: "隔离一" },
+    status: 422,
+    reason: "Validation error",
+    quarantinedAt: 180,
+  });
+  beforeRestart.close();
+  assert.ok(fakeIdb.openedNames.includes("lectureflow-segment-journal"));
+
+  // Post-restart session hydrates from the same lectureflow-segment-journal DB
+  const afterRestart = createSegmentJournal(fakeIdb);
+  const [pendingRows, quarantinedRows] = await Promise.all([
+    afterRestart.listAllPending(),
+    afterRestart.listAllQuarantined(),
+  ]);
+  assert.deepEqual(
+    pendingRows.map((r) => [r.segment.id, r.version, r.segment.chinese]),
+    [
+      ["seg-p1", 1, "待同步一"],
+      ["seg-shared", 2, "最新版本v2"],
+    ],
+  );
+  assert.deepEqual(
+    quarantinedRows.map((r) => r.segment.id),
+    ["seg-shared", "seg-q1"],
+  );
+
+  // Merge pending with server segments: no duplicates and latest pending wins
+  const merged = mergeJournalPendingSegments(
+    [{ id: "seg-p1", offset_ms: 1000, english: "Pending one", chinese: "" }],
+    pendingRows,
+  );
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.chinese]),
+    [
+      ["seg-p1", "待同步一"],
+      ["seg-shared", "最新版本v2"],
+    ],
+  );
+
+  let nextVersion = Math.max(...pendingRows.map((r) => r.version));
+  let nextSeq = Math.max(...pendingRows.map((r) => r.seq));
+  const queue = new Map();
+  for (const entry of pendingRows) {
+    queue.set(entry.segment.id, {
+      classroomId: entry.classroomId,
+      segment: normalizeSegmentForSave(entry.segment),
+      version: entry.version,
+      seq: entry.seq,
+    });
+  }
+
+  // Retry quarantined entries BEFORE pending flush:
+  // - stale seg-shared quarantine must NOT overwrite newer pending v2
+  // - unique seg-q1 must be restored atomically to pending
+  for (const item of quarantinedRows) {
+    const restored = await afterRestart.restoreQuarantined({
+      key: journalKey(item.classroomId, item.segment.id),
+      classroomId: item.classroomId,
+      segment: normalizeSegmentForSave(item.segment),
+      version: ++nextVersion,
+      seq: ++nextSeq,
+      updatedAt: 500,
+    });
+    if (restored.restored && restored.pending) {
+      queue.set(restored.pending.segment.id, {
+        classroomId: restored.pending.classroomId,
+        segment: restored.pending.segment,
+        version: restored.pending.version,
+        seq: restored.pending.seq,
+      });
+    }
+  }
+
+  // Verify stale quarantined seg-shared did NOT overwrite v2 in queue or IDB
+  assert.equal(queue.get("seg-shared")?.version, 2);
+  assert.equal(queue.get("seg-shared")?.segment.chinese, "最新版本v2");
+  assert.equal(queue.has("seg-q1"), true);
+  assert.deepEqual(await afterRestart.listAllQuarantined(), []);
+
+  // Flush all queued segments and record every posted segment
+  const posted = [];
+  const flushOnce = async () => {
+    const res = await flushSegmentBatch({
+      queue,
+      postBatch: async (_cid, batch) => {
+        for (const seg of batch) posted.push({ id: seg.id, chinese: seg.chinese });
+      },
+      onAck: async (item) => {
+        await afterRestart.ackPending(item.classroomId, item.segment.id, item.version);
+        if (queue.get(item.segment.id)?.version === item.version) {
+          queue.delete(item.segment.id);
+        }
+      },
+      onQuarantine: async () => false,
+    });
+    return res.ok;
+  };
+
+  assert.equal(await drainSaves(() => queue, flushOnce, () => false), true);
+  assert.equal(queue.size, 0);
+  assert.deepEqual(posted, [
+    { id: "seg-p1", chinese: "待同步一" },
+    { id: "seg-shared", chinese: "最新版本v2" },
+    { id: "seg-q1", chinese: "隔离一" },
+  ]);
+
+  // Second flush submits nothing (no duplicates) and DB is completely clean across another reload
+  assert.equal(await flushOnce(), true);
+  assert.equal(posted.length, 3);
+  afterRestart.close();
+
+  const verifyAfterReload = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await verifyAfterReload.listAllPending(), []);
+  assert.deepEqual(await verifyAfterReload.listAllQuarantined(), []);
+  verifyAfterReload.close();
+});
+
+test("flushSegmentBatch enforces MAX_SAVE_BATCH_BYTES (< 1MB UTF-8) without losing or duplicating segments", async () => {
+  const queue = new Map();
+  const bigChinese = "中".repeat(7000); // ~21 KB UTF-8 per segment
+  for (let i = 1; i <= 60; i++) {
+    const id = `seg-${String(i).padStart(2, "0")}`;
+    queue.set(id, {
+      classroomId: "cls-big",
+      segment: {
+        id,
+        offset_ms: i * 1000,
+        english: "A".repeat(1200),
+        chinese: bigChinese,
+      },
+      version: i,
+      seq: i,
+    });
+  }
+
+  const batchBytes = [];
+  const savedIds = [];
+  const drained = await drainSaves(
+    () => queue,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue,
+        postBatch: async (_cid, batch) => {
+          const bytes = Buffer.byteLength(JSON.stringify({ segments: batch }), "utf8");
+          batchBytes.push(bytes);
+          assert.ok(bytes <= MAX_SAVE_BATCH_BYTES);
+          assert.ok(bytes < 1_000_000);
+          for (const s of batch) savedIds.push(s.id);
+        },
+        onAck: (item) => {
+          if (queue.get(item.segment.id)?.version === item.version) {
+            queue.delete(item.segment.id);
+          }
+        },
+        onQuarantine: () => false,
+      });
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(drained, true);
+  assert.equal(queue.size, 0);
+  assert.ok(batchBytes.length >= 2);
+  assert.equal(savedIds.length, 60);
+  assert.equal(new Set(savedIds).size, 60);
 });
 
 test("NotesAutosaveController persists to journal before PATCH, preserves baseRevision for 409 conflicts, and clears only after server confirms", async () => {

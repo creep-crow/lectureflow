@@ -67,14 +67,33 @@ function createAbortError(signal) {
   return error;
 }
 
-export async function startLocalServer(port, { configPath, workerScript = path.join(root, 'scripts/local-worker.mjs'), signal, onCreated, secretPath } = {}) {
+export async function startLocalServer(port, {
+  configPath,
+  workerScript = path.join(root, 'scripts/local-worker.mjs'),
+  spawnWorker = (workerPort) => startNode([workerScript, configPath, String(workerPort)]),
+  signal,
+  onCreated,
+  secretPath,
+  baseBackoffMs = 500,
+  maxBackoffMs = 15000,
+  maxRestarts = 10,
+  stabilityWindowMs = 30000,
+  healthPollMs = 500,
+  healthAttempts = 120,
+} = {}) {
   if (signal?.aborted) throw createAbortError(signal);
   const secret = await loadOrCreateLocalSecret(secretPath);
   if (signal?.aborted) throw createAbortError(signal);
-  const backendPort = await freePort();
+  let backendPort = await freePort();
   if (signal?.aborted) throw createAbortError(signal);
-  const backendOrigin = `http://127.0.0.1:${backendPort}`;
+  let backendOrigin = `http://127.0.0.1:${backendPort}`;
   let ready = false;
+  let closing = false;
+  let backend = null;
+  let restartTimer = null;
+  let restartAttempts = 0;
+  let healthySince = 0;
+
   const json = (response, status, data) => {
     response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(JSON.stringify(data));
@@ -106,20 +125,21 @@ export async function startLocalServer(port, { configPath, workerScript = path.j
       } catch { json(response, 400, { error: '不支持的 MCP 客户端。' }); }
       return;
     }
+    const currentOrigin = backendOrigin;
     const headers = { ...request.headers, host: `127.0.0.1:${backendPort}` };
     for (const name of Object.keys(headers)) if (name.startsWith('oai-authenticated-user-') || name.startsWith('x-forwarded-')) delete headers[name];
     headers['oai-authenticated-user-id'] = 'local_seedy'; // Preserve classrooms from earlier local versions.
     headers['oai-authenticated-user-email'] = 'local@lectureflow.local';
     headers['oai-authenticated-user-full-name'] = encodeURIComponent('本地课堂');
     headers['oai-authenticated-user-full-name-encoding'] = 'percent-encoded-utf-8';
-    if (headers.origin) headers.origin = backendOrigin;
+    if (headers.origin) headers.origin = currentOrigin;
     const cookies = String(headers.cookie || '').split(';').map(value => value.trim()).filter(value => !value.startsWith(cookieName + '='));
     if (cookies.length) headers.cookie = cookies.join('; '); else delete headers.cookie;
     // workerd may close an idle keep-alive socket just as Node reuses it.
     // A fresh loopback connection avoids ECONNRESET without retrying a write.
-    const upstream = http.request(backendOrigin + url.pathname + url.search, { method: request.method, headers, agent: false }, incoming => {
+    const upstream = http.request(currentOrigin + url.pathname + url.search, { method: request.method, headers, agent: false }, incoming => {
       const outgoingHeaders = { ...incoming.headers };
-      if (outgoingHeaders.location?.startsWith(backendOrigin)) outgoingHeaders.location = outgoingHeaders.location.slice(backendOrigin.length) || '/';
+      if (outgoingHeaders.location?.startsWith(currentOrigin)) outgoingHeaders.location = outgoingHeaders.location.slice(currentOrigin.length) || '/';
       response.writeHead(incoming.statusCode || 502, outgoingHeaders);
       incoming.pipe(response);
     });
@@ -128,11 +148,17 @@ export async function startLocalServer(port, { configPath, workerScript = path.j
     response.on('close', () => { if (!response.writableEnded) upstream.destroy(); });
     request.pipe(upstream);
   });
-  let backend;
+  const closeAbort = new AbortController();
   let closePromise;
   const close = () => {
     closePromise ??= (async () => {
+      closing = true;
       ready = false;
+      closeAbort.abort();
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
       server.closeAllConnections();
       if (server.listening) await new Promise(resolve => server.close(resolve));
       else {
@@ -142,42 +168,110 @@ export async function startLocalServer(port, { configPath, workerScript = path.j
     })();
     return closePromise;
   };
+
+  const handle = {
+    close,
+    get backend() { return backend; },
+    server,
+  };
+
+  const launchWorker = async (workerPort, { abortSignal, onSpawn } = {}) => {
+    if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+    if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
+    backendPort = workerPort;
+    backendOrigin = `http://127.0.0.1:${workerPort}`;
+    const child = spawnWorker(workerPort);
+    backend = child;
+    onSpawn?.();
+    child.stdout?.pipe(process.stderr, { end: false });
+    child.stderr?.pipe(process.stderr, { end: false });
+    let childError;
+    child.once('error', error => { childError = error; });
+    const combinedSignal = abortSignal
+      ? AbortSignal.any([abortSignal, closeAbort.signal])
+      : closeAbort.signal;
+    for (let i = 0; i < healthAttempts; i++) {
+      if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+      if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
+      if (childError) return { ok: false, error: childError };
+      if (child.exitCode !== null || child.signalCode !== null) return { ok: false, error: new Error('本地后台启动失败，请查看上方日志。') };
+      try {
+        const fetchSignal = AbortSignal.any([AbortSignal.timeout(1000), combinedSignal]);
+        const result = await fetch(backendOrigin + '/api/health', { signal: fetchSignal });
+        if (result.ok && (await result.json()).application === 'lectureflow') {
+          if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+          if (closing || backend !== child) return { ok: false, error: new Error('本地服务已关闭。') };
+          ready = true;
+          healthySince = Date.now();
+          child.once('exit', () => handleUnexpectedExit(child));
+          return { ok: true };
+        }
+      } catch {
+        if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+      }
+      if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+      if (closing) return { ok: false, error: new Error('本地服务已关闭。') };
+      await wait(healthPollMs, combinedSignal);
+    }
+    if (abortSignal?.aborted) return { ok: false, error: createAbortError(abortSignal) };
+    await stopChild(child);
+    return { ok: false, error: new Error('后台启动超过 60 秒，请查看日志并重试。') };
+  };
+
+  const scheduleRestart = () => {
+    if (closing || restartTimer) return;
+    if (restartAttempts >= maxRestarts) {
+      if (maxRestarts > 0) {
+        process.stderr.write(`[LectureFlow] 本地后台连续重启失败已达上限（${maxRestarts} 次），停止自动重启。\n`);
+      }
+      server.closeAllConnections();
+      if (server.listening) server.close();
+      return;
+    }
+    restartAttempts++;
+    const delay = Math.min(maxBackoffMs, baseBackoffMs * 2 ** (restartAttempts - 1));
+    process.stderr.write(`[LectureFlow] 本地后台意外退出，将在 ${delay}ms 后尝试第 ${restartAttempts} 次重启。\n`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (closing) return;
+      void (async () => {
+        try {
+          const nextPort = await freePort();
+          if (closing) return;
+          const result = await launchWorker(nextPort);
+          if (!result.ok && !closing) {
+            ready = false;
+            scheduleRestart();
+          }
+        } catch {
+          if (!closing) {
+            ready = false;
+            scheduleRestart();
+          }
+        }
+      })();
+    }, delay);
+  };
+
+  const handleUnexpectedExit = (exitedChild) => {
+    if (closing || backend !== exitedChild) return;
+    ready = false;
+    if (healthySince && Date.now() - healthySince >= stabilityWindowMs) {
+      restartAttempts = 0;
+    }
+    healthySince = 0;
+    scheduleRestart();
+  };
+
   try {
     server.listen(port, '127.0.0.1');
     await once(server, 'listening', signal ? { signal } : undefined);
     if (signal?.aborted) throw createAbortError(signal);
-    backend = startNode([workerScript, configPath, String(backendPort)]);
-    backend.stdout.pipe(process.stderr, { end: false });
-    backend.stderr.pipe(process.stderr, { end: false });
-    let backendError;
-    backend.once('error', error => { backendError = error; });
-    const handle = { close, backend, server };
-    onCreated?.(handle);
-    for (let i = 0; i < 120; i++) {
-      if (signal?.aborted) throw createAbortError(signal);
-      if (backendError) throw backendError;
-      if (backend.exitCode !== null || backend.signalCode !== null) throw new Error('本地后台启动失败，请查看上方日志。');
-      try {
-        const fetchSignal = signal ? AbortSignal.any([AbortSignal.timeout(1000), signal]) : AbortSignal.timeout(1000);
-        const result = await fetch(backendOrigin + '/api/health', { signal: fetchSignal });
-        if (result.ok && (await result.json()).application === 'lectureflow') {
-          if (signal?.aborted) throw createAbortError(signal);
-          ready = true;
-          break;
-        }
-      } catch {
-        if (signal?.aborted) throw createAbortError(signal);
-      }
-      if (signal?.aborted) throw createAbortError(signal);
-      await wait(500, signal);
-    }
-    if (signal?.aborted) throw createAbortError(signal);
-    if (!ready) throw new Error('后台启动超过 60 秒，请查看日志并重试。');
-    backend.once('exit', () => {
-      ready = false;
-      server.closeAllConnections();
-      if (server.listening) server.close();
+    const initial = await launchWorker(backendPort, {
+      abortSignal: signal,
+      onSpawn: () => onCreated?.(handle),
     });
+    if (!initial.ok) throw initial.error;
     return handle;
   } catch (error) { await close(); throw error; }
 }
