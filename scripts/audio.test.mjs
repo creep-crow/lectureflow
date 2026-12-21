@@ -1224,3 +1224,216 @@ test("subscribeAudioDeviceChanges refreshes audioinput devices on devicechange a
     else delete globalThis.navigator;
   }
 });
+
+test("MicCapture allows rebind retry after temporary rebind failure and blocks late restarts after release", async () => {
+  const fake = setup();
+  const makeTrack = () => ({
+    stopped: false,
+    readyState: "live",
+    muted: false,
+    onended: null,
+    onmute: null,
+    onunmute: null,
+    stop() {
+      this.stopped = true;
+      this.readyState = "ended";
+    },
+  });
+
+  let getUserMediaCalls = 0;
+  let mode = "ok";
+  let pendingResolve;
+  let pendingReject;
+  const tracks = [];
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () => {
+          getUserMediaCalls++;
+          if (mode === "fail") {
+            const err = new Error("Device temporarily unavailable");
+            err.name = "NotFoundError";
+            return Promise.reject(err);
+          }
+          if (mode === "pending") {
+            return new Promise((resolve, reject) => {
+              pendingResolve = resolve;
+              pendingReject = reject;
+            });
+          }
+          const track = makeTrack();
+          tracks.push(track);
+          return Promise.resolve({
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+          });
+        },
+      },
+    },
+  });
+
+  const healthEvents = [];
+  const frames = [];
+  const mic = new MicCapture(() => {}, { stallThresholdMs: 60_000 });
+  try {
+    assert.equal(
+      await mic.start("usb-mic", {
+        onFrame: (b) => frames.push(b),
+        onEnded() {},
+        onHealth: (e) => healthEvents.push(e),
+      }),
+      true,
+    );
+    assert.equal(getUserMediaCalls, 1);
+
+    // 1. Temporary rebind failure keeps session retryable.
+    mode = "fail";
+    await assert.rejects(() => mic.rebind(""), /Device temporarily unavailable/);
+    assert.equal(getUserMediaCalls, 2);
+
+    // 2. Restore device, then call resume() followed by rebind("").
+    mode = "ok";
+    assert.equal(await mic.resume(), false);
+    assert.equal(getUserMediaCalls, 2);
+    assert.equal(await mic.rebind(""), true);
+    assert.equal(getUserMediaCalls, 3);
+    assert.equal(healthEvents.at(-1).state, "recovered");
+    assert.equal(healthEvents.at(-1).reason, "rebound");
+
+    // Rebound session delivers frames normally.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(8), level: 0.05 },
+    });
+    assert.equal(frames.length, 1);
+
+    // 3. After another rebind failure followed by explicit release(), retries are blocked.
+    mode = "fail";
+    await assert.rejects(() => mic.rebind(""), /Device temporarily unavailable/);
+    assert.equal(getUserMediaCalls, 4);
+    await mic.release();
+
+    mode = "ok";
+    assert.equal(await mic.resume(), false);
+    assert.equal(await mic.rebind(""), false);
+    assert.equal(getUserMediaCalls, 4);
+
+    // 4. Explicit release() during a pending rebind prevents late resolve from restarting capture.
+    assert.equal(
+      await mic.start("usb-mic", {
+        onFrame: (b) => frames.push(b),
+        onEnded() {},
+        onHealth: (e) => healthEvents.push(e),
+      }),
+      true,
+    );
+    const eventsBeforeLateResolve = healthEvents.length;
+    mode = "pending";
+    const lateResolveRebind = mic.rebind("");
+    await tick();
+    await mic.release();
+
+    const lateTrack = makeTrack();
+    pendingResolve({
+      getTracks: () => [lateTrack],
+      getAudioTracks: () => [lateTrack],
+    });
+    assert.equal(await lateResolveRebind, false);
+    assert.equal(lateTrack.stopped, true);
+    assert.equal(healthEvents.length, eventsBeforeLateResolve);
+
+    const callsAfterLateResolve = getUserMediaCalls;
+    mode = "ok";
+    assert.equal(await mic.rebind(""), false);
+    assert.equal(getUserMediaCalls, callsAfterLateResolve);
+
+    // 5. Explicit release() during a pending rebind prevents late reject from marking rebind retryable.
+    assert.equal(
+      await mic.start("usb-mic", {
+        onFrame: (b) => frames.push(b),
+        onEnded() {},
+        onHealth: (e) => healthEvents.push(e),
+      }),
+      true,
+    );
+    mode = "pending";
+    const lateRejectRebind = mic.rebind("");
+    await tick();
+    await mic.release();
+
+    pendingReject(new Error("late failure"));
+    assert.equal(await lateRejectRebind, false);
+
+    const callsAfterLateReject = getUserMediaCalls;
+    mode = "ok";
+    assert.equal(await mic.rebind(""), false);
+    assert.equal(getUserMediaCalls, callsAfterLateReject);
+  } finally {
+    await mic.release();
+    fake.restore();
+  }
+});
+
+test("MicCapture keeps track-muted stalled when all-zero PCM frames arrive and only recovers on onunmute", async () => {
+  const fake = setup();
+  const healthEvents = [];
+  const levels = [];
+  const frames = [];
+  const mic = new MicCapture((n) => levels.push(n), {
+    stallThresholdMs: 50,
+    stallCheckIntervalMs: 20,
+    maxAutoRetries: 1,
+  });
+  try {
+    await mic.start("", {
+      onFrame: (b, level) => {
+        frames.push(b);
+        levels.push(level);
+      },
+      onEnded() {},
+      onHealth: (e) => healthEvents.push(e),
+    });
+
+    // Track becomes muted.
+    fake.track.muted = true;
+    fake.track.onmute();
+    assert.equal(healthEvents.length, 1);
+    assert.equal(healthEvents[0].state, "stalled");
+    assert.equal(healthEvents[0].reason, "track-muted");
+    assert.equal(levels.at(-1), 0);
+
+    // All-zero PCM frames while muted must not clear trackMuted or emit frames-resumed.
+    for (let i = 0; i < 3; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0 },
+      });
+    }
+    assert.equal(healthEvents.length, 1);
+    assert.equal(frames.length, 0);
+    assert.equal(levels.at(-1), 0);
+
+    // Watchdog must not overwrite track-muted with frame-stall while muted.
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(healthEvents.length, 1);
+    assert.equal(healthEvents[0].reason, "track-muted");
+
+    // Only onunmute transitions back to recovered.
+    fake.track.muted = false;
+    fake.track.onunmute();
+    assert.equal(healthEvents.length, 2);
+    assert.equal(healthEvents[1].state, "recovered");
+    assert.equal(healthEvents[1].reason, "track-unmuted");
+
+    // Subsequent PCM frames flow normally without emitting a duplicate frames-resumed.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(3200), level: 0.08 },
+    });
+    assert.equal(healthEvents.length, 2);
+    assert.equal(frames.length, 1);
+    assert.ok(levels.at(-1) > 0);
+  } finally {
+    await mic.release();
+    fake.restore();
+  }
+});

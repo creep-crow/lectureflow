@@ -109,6 +109,7 @@ export class MicCapture {
   private watchdog?: ReturnType<typeof setInterval>;
   private detachListeners?: () => void;
   private active = false;
+  private rebindFailed = false;
   private session = 0;
   private callbacks?: MicCaptureCallbacks;
   private activeDeviceId = "";
@@ -336,9 +337,9 @@ export class MicCapture {
   }
 
   async rebind(deviceId = ""): Promise<boolean> {
-    if (!this.active || !this.callbacks) return false;
+    if ((!this.active && !this.rebindFailed) || !this.callbacks) return false;
     const callbacks = this.callbacks;
-    const started = await this.start(deviceId, callbacks);
+    const started = await this.startSession(deviceId, callbacks, true);
     if (started && this.active) {
       callbacks.onHealth?.({
         state: "recovered",
@@ -352,6 +353,14 @@ export class MicCapture {
   async start(
     deviceId: string,
     callbacks: MicCaptureCallbacks,
+  ): Promise<boolean> {
+    return this.startSession(deviceId, callbacks, false);
+  }
+
+  private async startSession(
+    deviceId: string,
+    callbacks: MicCaptureCallbacks,
+    allowRetryOnFailure: boolean,
   ): Promise<boolean> {
     const previous: SessionResources = {
       stream: this.stream,
@@ -371,6 +380,7 @@ export class MicCapture {
     this.trackMuted = false;
     this.autoResumeAttempts = 0;
     this.needsGestureNotified = false;
+    this.rebindFailed = false;
     this.callbacks = callbacks;
     this.active = true;
     const session = ++this.session;
@@ -384,14 +394,16 @@ export class MicCapture {
       await this.releaseResources(previous);
       if (!this.isCurrent(session)) return false;
     }
-    if (!navigator.mediaDevices?.getUserMedia)
-      throw new Error("浏览器无法使用麦克风，请使用 HTTPS 或 localhost 打开。");
     let stream: MediaStream | undefined;
     let context: AudioContext | undefined;
     let node: AudioWorkletNode | undefined;
     let watchdog: ReturnType<typeof setInterval> | undefined;
     let detachListeners: (() => void) | undefined;
     try {
+      if (!navigator.mediaDevices?.getUserMedia)
+        throw new Error(
+          "浏览器无法使用麦克风，请使用 HTTPS 或 localhost 打开。",
+        );
       const result = await this.requestStream(deviceId);
       stream = result.stream;
       if (!this.isCurrent(session)) {
@@ -400,7 +412,11 @@ export class MicCapture {
       }
       this.stream = stream;
       this.activeDeviceId = result.fellBack ? "" : deviceId;
-      stream.getAudioTracks().forEach((t) => {
+      const audioTracks = stream.getAudioTracks();
+      this.trackMuted = audioTracks.some((t) =>
+        Boolean((t as { muted?: boolean }).muted),
+      );
+      audioTracks.forEach((t) => {
         t.onended = () => {
           if (!this.isCurrent(session)) return;
           callbacks.onEnded();
@@ -500,9 +516,12 @@ export class MicCapture {
       mute.connect(context.destination);
       node.port.onmessage = (event) => {
         if (!this.isCurrent(session)) return;
+        if (this.trackMuted) {
+          this.onLevel(0);
+          return;
+        }
         this.lastFrameAt = Date.now();
         if (this.stalled) {
-          this.trackMuted = false;
           this.emitRecovered(session, callbacks, "frames-resumed");
         }
         const bytes = new Uint8Array(event.data.buffer);
@@ -522,6 +541,7 @@ export class MicCapture {
       );
       watchdog = setInterval(() => {
         if (!this.isCurrent(session) || !context) return;
+        if (this.trackMuted) return;
         if (Date.now() - this.lastFrameAt < this.stallThresholdMs) return;
         if (!this.stalled) {
           this.emitStalled(
@@ -559,6 +579,10 @@ export class MicCapture {
       const current = this.isCurrent(session);
       if (current) {
         this.active = false;
+        this.rebindFailed = allowRetryOnFailure;
+        if (!allowRetryOnFailure) {
+          this.callbacks = undefined;
+        }
         if (this.stream === stream) this.stream = undefined;
         if (this.node === node) this.node = undefined;
         if (this.context === context) this.context = undefined;
@@ -590,6 +614,8 @@ export class MicCapture {
 
   async release() {
     this.active = false;
+    this.rebindFailed = false;
+    this.callbacks = undefined;
     this.session++;
     const resources: SessionResources = {
       stream: this.stream,
