@@ -693,6 +693,247 @@ test("GeminiLive cleanup during active handoff drain flushes both draining and c
   assert.equal(byModel.get("gemini-live-m2")?.totalTokens, 15);
 });
 
+test("GeminiLive stop waits for in-flight final usage frame before close, suppresses goAway handoff, flushes once, and resolves finalization promptly", async (t) => {
+  const savedWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => {
+    globalThis.WebSocket = savedWebSocket;
+  });
+
+  const usageReports = [];
+  const finals = [];
+  const errors = [];
+  const states = [];
+  let nowMs = 1000.25;
+
+  const live = new geminiLiveMod.GeminiLive(
+    {
+      token: async () => ({
+        token: "ephemeral-stop-token",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (text) => finals.push(text),
+      onInterim: () => {},
+      onState: (s) => states.push(s),
+      onLevel: () => {},
+      onError: (msg) => errors.push(msg),
+      onUsage: (report) => usageReports.push(report),
+    },
+    {
+      finalizationTimeoutMs: 5000,
+      now: () => nowMs,
+    },
+  );
+
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+  const startPromise = live.start();
+  await tick();
+  const ws = sockets[0];
+  ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+  await startPromise;
+
+  // First usage frame before stop()
+  nowMs = 1200.4;
+  ws.onmessage({
+    data: JSON.stringify({
+      serverContent: { inputTranscription: { text: "Before stop." } },
+      usageMetadata: {
+        promptTokenCount: 50,
+        responseTokenCount: 10,
+        totalTokenCount: 60,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 35 }],
+      },
+    }),
+  });
+  await tick();
+
+  // Initiate stop(); socket remains open waiting for finalization event or close.
+  const stopStartedAt = performance.now();
+  const stopPromise = live.stop();
+  await tick();
+  assert.ok(
+    ws.sent.some((m) => m.realtimeInput?.audioStreamEnd === true),
+    "Expected stop() to send audioStreamEnd",
+  );
+
+  // Final frame arrives as an async Blob with usageMetadata + goAway, and ws closes immediately before Blob.text() resolves.
+  let resolveBlobText;
+  const blobTextPromise = new Promise((resolve) => {
+    resolveBlobText = resolve;
+  });
+  const asyncBlob = { text: () => blobTextPromise };
+  ws.onmessage({ data: asyncBlob });
+  ws.close();
+  await tick();
+
+  // Usage must NOT have been flushed or deleted while the final frame is still parsing.
+  assert.equal(usageReports.length, 0);
+
+  // Resolve the final frame after ws.onclose has already fired.
+  nowMs = 1550.9;
+  resolveBlobText(
+    JSON.stringify({
+      goAway: { timeLeft: "1s" },
+      usageMetadata: {
+        promptTokenCount: 25,
+        responseTokenCount: 5,
+        totalTokenCount: 30,
+        thoughtsTokenCount: 4,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 20 }],
+      },
+    }),
+  );
+
+  await stopPromise;
+  const stopElapsedMs = performance.now() - stopStartedAt;
+  await live.cleanup();
+
+  assert.ok(
+    stopElapsedMs < 1500,
+    `Expected stop() to resolve via maybeResolveFinalization() promptly, took ${stopElapsedMs}ms`,
+  );
+  assert.equal(
+    sockets.length,
+    1,
+    "Expected goAway during stopping not to start a handoff socket",
+  );
+  assert.equal(
+    usageReports.length,
+    1,
+    "Expected usage to be aggregated and flushed exactly once",
+  );
+  assert.equal(usageReports[0].promptTokens, 75);
+  assert.equal(usageReports[0].completionTokens, 15);
+  assert.equal(usageReports[0].totalTokens, 90);
+  assert.equal(usageReports[0].reasoningTokens, 4);
+  assert.equal(usageReports[0].audioTokens, 55);
+  assert.equal(usageReports[0].latencyMs, 351);
+  assert.ok(Number.isInteger(usageReports[0].latencyMs));
+  assert.deepEqual(finals, ["Before stop."]);
+  assert.deepEqual(errors, []);
+  assert.equal(states.at(-1), "stopped");
+});
+
+test("GeminiLive stop with final transcription + usage Blob followed immediately by ws.close flushes usage once without dropping transcript", async (t) => {
+  const savedWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  t.after(() => {
+    globalThis.WebSocket = savedWebSocket;
+  });
+
+  const usageReports = [];
+  const finals = [];
+  const errors = [];
+  const live = new geminiLiveMod.GeminiLive(
+    {
+      token: async () => ({
+        token: "ephemeral-stop-final-token",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (text) => finals.push(text),
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: (msg) => errors.push(msg),
+      onUsage: (report) => usageReports.push(report),
+    },
+    { finalizationTimeoutMs: 5000 },
+  );
+
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  const startPromise = live.start();
+  await tick();
+  const ws = sockets[0];
+  ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+  await startPromise;
+
+  const stopStartedAt = performance.now();
+  const stopPromise = live.stop();
+  await tick();
+
+  let resolveBlobText;
+  const blobTextPromise = new Promise((resolve) => {
+    resolveBlobText = resolve;
+  });
+  const asyncBlob = { text: () => blobTextPromise };
+  ws.onmessage({ data: asyncBlob });
+  ws.close();
+  await tick();
+  assert.equal(usageReports.length, 0);
+
+  resolveBlobText(
+    JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: "Final spoken words.", finished: true },
+        turnComplete: true,
+      },
+      usageMetadata: {
+        promptTokenCount: 40,
+        responseTokenCount: 12,
+        totalTokenCount: 52,
+        promptTokensDetails: [{ modality: "AUDIO", tokenCount: 28 }],
+      },
+    }),
+  );
+
+  await stopPromise;
+  await tick();
+  const stopElapsedMs = performance.now() - stopStartedAt;
+
+  assert.ok(
+    stopElapsedMs < 1500,
+    `Expected stop() to resolve promptly, took ${stopElapsedMs}ms`,
+  );
+  assert.deepEqual(finals, ["Final spoken words."]);
+  assert.deepEqual(errors, []);
+  assert.equal(usageReports.length, 1);
+  assert.equal(usageReports[0].promptTokens, 40);
+  assert.equal(usageReports[0].completionTokens, 12);
+  assert.equal(usageReports[0].totalTokens, 52);
+  assert.equal(usageReports[0].audioTokens, 28);
+});
+
 test("Drizzle migration 0005 applies cleanly on an empty DB and usage-store persists, isolates, and degrades safely", async () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = await execAllMigrations(sqlite);

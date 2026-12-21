@@ -7,7 +7,7 @@ import {
 
 type Callbacks = {
   transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
-  /** `at` is the Date.now() wall-clock time when speech in this chunk began. */
+  /** `at` is the performance.now() monotonic time when speech in this chunk began. */
   onFinal: (text: string, at?: number) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "stopped") => void;
@@ -181,11 +181,13 @@ function parseRetryAfterMs(error: unknown, now: number): number | undefined {
 export class GeminiChunks {
   private mic: MicCapture;
   private active = false;
+  private stopped = true;
+  private stopPromise?: Promise<void>;
   private chunks: Uint8Array[] = [];
   private size = 0;
   private speech = false;
   private silence = 0;
-  private speechAt = 0;
+  private speechAt: number | null = null;
   private overlapFrames = 0;
   private lastTranscript = "";
   private jobs: PendingJob[] = [];
@@ -218,10 +220,16 @@ export class GeminiChunks {
     this.random = options.random ?? (() => Math.random());
     this.now = options.now ?? (() => Date.now());
   }
+  private emitStopped() {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.callbacks.onState("stopped");
+  }
   async start(deviceId = "") {
+    this.stopped = false;
+    this.failed = false;
     this.callbacks.onState("connecting");
     this.active = true;
-    this.failed = false;
     this.overlapFrames = 0;
     this.lastTranscript = "";
     try {
@@ -242,7 +250,8 @@ export class GeminiChunks {
           if (rawLevel > 0.004) {
             if (!this.speech)
               this.speechAt =
-                Date.now() - Math.round((this.size / BYTES_PER_SECOND) * 1000);
+                performance.now() -
+                Math.round((this.size / BYTES_PER_SECOND) * 1000);
             this.speech = true;
             this.silence = 0;
           } else this.silence += chunk.length;
@@ -277,7 +286,7 @@ export class GeminiChunks {
     if (this.speech && this.size > 0) {
       const chunksToSend = this.chunks.slice();
       const sizeToSend = this.size;
-      const at = this.speechAt || Date.now();
+      const at = this.speechAt ?? performance.now();
       const overlapCount = this.overlapFrames;
       const hasOverlap = overlapCount > 0;
       const tail = this.jobs.at(-1);
@@ -318,7 +327,7 @@ export class GeminiChunks {
     }
     this.speech = false;
     this.silence = 0;
-    this.speechAt = 0;
+    this.speechAt = null;
     const queuedBytes = this.jobs.reduce((n, j) => n + j.size, 0);
     if (this.active && queuedBytes > MAX_BUFFERED_BYTES) {
       this.callbacks.onError(
@@ -396,7 +405,7 @@ export class GeminiChunks {
     })().finally(() => {
       this.processing = undefined;
       this.callbacks.onInterim("");
-      if (!this.active) this.callbacks.onState("stopped");
+      if (!this.active) this.emitStopped();
     });
   }
   getActiveDeviceId(): string {
@@ -415,12 +424,21 @@ export class GeminiChunks {
     }
   }
   async stop() {
-    await this.mic.flush();
-    this.active = false;
-    await this.mic.release();
-    this.flush(false);
-    await this.processing;
-    this.callbacks.onState("stopped");
+    if (this.stopPromise) return this.stopPromise;
+    if (this.stopped) return;
+    this.stopPromise = (async () => {
+      if (this.active) {
+        await this.mic.flush();
+        this.active = false;
+        await this.mic.release();
+        this.flush(false);
+      }
+      await this.processing;
+      this.emitStopped();
+    })().finally(() => {
+      this.stopPromise = undefined;
+    });
+    return this.stopPromise;
   }
   async cleanup() {
     this.active = false;
@@ -430,10 +448,10 @@ export class GeminiChunks {
     this.size = 0;
     this.speech = false;
     this.silence = 0;
-    this.speechAt = 0;
+    this.speechAt = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
     await this.mic.release();
-    this.callbacks.onState("stopped");
+    this.emitStopped();
   }
 }
