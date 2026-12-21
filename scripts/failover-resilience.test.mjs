@@ -873,6 +873,112 @@ test("GeminiFailoverController aborts in-flight token on cleanup without fallbac
   }
 });
 
+test("GeminiFailoverController ignores late malformed and error frames from draining old socket after goAway handoff without falling back or reopening mic", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const finals = [];
+  const errors = [];
+  let tokenCalls = 0;
+  let transcribeCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        return {
+          token: `handoff-token-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => {
+        transcribeCalls++;
+        return "should not fall back";
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    { preferredMode: "live", maxProbes: 0 },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(fake.sockets.length, 1);
+    assert.equal(fake.getUserMediaCalls, 1);
+    const oldSocket = fake.sockets[0];
+
+    // Trigger goAway handoff to establish a new Live socket while oldSocket enters draining.
+    oldSocket.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    await tick();
+    assert.equal(fake.sockets.length, 2, "goAway must open a replacement Live socket");
+    const newSocket = fake.sockets[1];
+    assert.equal(controller.isFallbackActive, false);
+    assert.ok(
+      oldSocket.sent.some((m) => m.realtimeInput?.audioStreamEnd === true),
+      "old socket should enter draining state after handoff",
+    );
+
+    // Late malformed frame and server error frame arrive on the draining old socket.
+    oldSocket.onmessage?.({ data: "{not-valid-json" });
+    oldSocket.message({ error: { message: "late draining socket error" } });
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.isFallbackActive,
+      false,
+      "draining old socket errors must not trigger fallback on the healthy new socket",
+    );
+    assert.equal(transcribeCalls, 0, "chunked transcription must not start");
+    assert.equal(
+      fake.getUserMediaCalls,
+      1,
+      "microphone must not be reopened or re-acquired",
+    );
+    assert.equal(fake.track.stopped, false, "microphone track must stay active");
+    assert.deepEqual(errors, [], "no error should be surfaced to the user");
+    assert.equal(newSocket.readyState, 1, "new Live socket must remain open");
+    assert.equal(modeEvents.at(-1).activeMode, "live");
+
+    // Verify new Live socket continues receiving audio and emitting finals normally.
+    const sentBefore = newSocket.sent.length;
+    fake.sendSpeechFrames(3, 0x22);
+    assert.ok(
+      newSocket.sent.length > sentBefore,
+      "audio frames must continue flowing to the new Live socket",
+    );
+    newSocket.message({
+      serverContent: {
+        inputTranscription: { text: "New connection continues normally." },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["New connection continues normally."]);
+
+    // Closing old draining socket afterward must not disrupt the new socket either.
+    oldSocket.close();
+    await tick();
+    oldSocket.onmessage?.({ data: "{late-after-close" });
+    await tick();
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(fake.getUserMediaCalls, 1);
+    assert.equal(newSocket.readyState, 1);
+    assert.deepEqual(errors, []);
+
+    await controller.stop();
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
 test("computeBackoffDelay grows exponentially with non-zero jitter", () => {
   const d0 = computeBackoffDelay(0, {
     baseDelayMs: 200,

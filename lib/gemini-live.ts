@@ -793,10 +793,13 @@ export class GeminiLive {
             }
           })
           .catch(() => {
-            if (this.draining.has(ws)) return;
+            const isCurrent = this.socket === ws;
+            const isNext = this.nextSocket === ws;
+            if (this.draining.has(ws) || (!isCurrent && !isNext)) return;
             const msg = "Gemini 返回了无法解析的数据，已停止采集。";
-            if (isHandoff && !settled) fail(new Error(msg));
-            else if (this.socket === ws) {
+            if (!settled && (isHandoff || this.callbacks.onFallback)) {
+              fail(new Error(msg));
+            } else if (isCurrent) {
               if (!this.tryFallback(msg).triggered) this.fail(msg);
             }
           });
