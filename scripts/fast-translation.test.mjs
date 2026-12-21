@@ -64,7 +64,10 @@ function fixture(
       );
     },
     onRefined: async (window, groups) => {
-      rows = applyRefinement(rows, window.expected, groups);
+      const next = applyRefinement(rows, window.expected, groups);
+      if (next === rows) return false;
+      rows = next;
+      return true;
     },
     onPending: (...values) => counts.push(values),
     onError: (...values) => errors.push(values),
@@ -257,7 +260,11 @@ test("After save recovery, failed post-edits resume together without retranslati
     onRefined: async (window, groups) => {
       commits++;
       if (!canSave) throw new Error("初译尚未保存");
-      f.setRows(applyRefinement(f.rows(), window.expected, groups));
+      const current = f.rows();
+      const next = applyRefinement(current, window.expected, groups);
+      if (next === current) return false;
+      f.setRows(next);
+      return true;
     },
   });
   try {
@@ -340,6 +347,152 @@ test("Automatic post-editing runs after drafts and revisits a previous completed
     );
     assert.deepEqual(f.rows()[0].translation_group, ["a", "b"]);
     assert.equal(f.rows()[1].chinese, "");
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("Snapshot drift during async onRefined retains dirty IDs and retries automatically", async () => {
+  let drifted = false;
+  let attempts = 0;
+  const f = fixture(
+    {
+      onRefined: async (window, groups) => {
+        attempts++;
+        if (!drifted) {
+          drifted = true;
+          // Simulate state drifting while drainSaves() is awaiting.
+          await delay();
+          f.setRows(
+            f.rows().map((r) =>
+              r.id === "a" ? { ...r, chinese: "更新后的初译a" } : r,
+            ),
+          );
+          const next = applyRefinement(f.rows(), window.expected, groups);
+          if (next === f.rows()) return false;
+          f.setRows(next);
+          return true;
+        }
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.append("a", "First clause");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(attempts, 2);
+    assert.equal(f.refines.length, 2);
+    assert.equal(f.refines[1].drafts[0].translation, "更新后的初译a");
+    assert.deepEqual(f.rows()[0].translation_group, ["a"]);
+    assert.equal(f.rows()[0].chinese, "润色后的连贯译文");
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("finish() bounds retries if onRefined repeatedly returns false, clears busy state, and supports manual retry", async () => {
+  let attempts = 0;
+  let allowApply = false;
+  const f = fixture(
+    {
+      onRefined: async (window, groups) => {
+        attempts++;
+        if (!allowApply) return false;
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.append("a", "First clause");
+    await f.translator.finish();
+    assert.equal(attempts, 3);
+    assert.equal(f.rows()[0].chinese, "初译a");
+    assert.equal(f.errors.length, 1);
+    assert.deepEqual(f.errors[0][1], ["a"]);
+    assert.equal(f.errors[0][2], "refine");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(attempts, 3);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    f.setRows(
+      f.rows().map((r) => (r.id === "a" ? { ...r, chinese: "最新初译a" } : r)),
+    );
+    allowApply = true;
+    f.translator.retryRefinement("a");
+    await f.translator.finish();
+    assert.equal(attempts, 4);
+    assert.equal(f.refines.at(-1).drafts[0].translation, "最新初译a");
+    assert.equal(f.rows()[0].chinese, "润色后的连贯译文");
+    assert.deepEqual(f.rows()[0].translation_group, ["a"]);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+test("Continuous speech honors maxWait while draft tasks remain active", async () => {
+  const refineTimes = [];
+  let firstDraftDoneAt = 0;
+  let activeDrafts = 0;
+  let activeAtFirstRefine = 0;
+  const f = fixture(
+    {
+      translate: async (fragment) => {
+        activeDrafts++;
+        await new Promise((r) => setTimeout(r, 35));
+        activeDrafts--;
+        if (!firstDraftDoneAt) firstDraftDoneAt = Date.now();
+        return "初译" + fragment.id;
+      },
+      refine: async (window) => {
+        if (!refineTimes.length) activeAtFirstRefine = activeDrafts;
+        refineTimes.push({
+          at: Date.now(),
+          ids: window.fragments.map((frag) => frag.id),
+        });
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((frag) => frag.id),
+            translation: "润色后的连贯译文",
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 50, maxWait: 80 },
+  );
+  try {
+    for (let i = 0; i < 8; i++) {
+      f.append("s" + i, "Sentence " + i);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await f.translator.finish();
+    assert.ok(refineTimes.length >= 1, "expected at least one refinement");
+    const elapsed = refineTimes[0].at - firstDraftDoneAt;
+    assert.ok(
+      elapsed < 160,
+      `expected first refinement near maxWait (80ms), got ${elapsed}ms`,
+    );
+    assert.ok(
+      activeAtFirstRefine > 0,
+      "expected first refinement to run while draft tasks were still active",
+    );
+    assert.ok(
+      refineTimes[0].ids.length < 8,
+      "expected refinement to include only already-completed drafts",
+    );
   } finally {
     f.translator.dispose();
   }

@@ -407,7 +407,7 @@ export function useClassroom() {
             currentRef.current?.id !== id ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
-            return;
+            return false;
           const included = new Set(window.expected.map((r) => r.id));
           // Wait for initial translations to be saved; never re-upload stale prior groups.
           if (
@@ -419,15 +419,24 @@ export function useClassroom() {
             ))
           )
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
-          if (!snapshotMatches(segmentsRef.current, window.expected)) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           await api("/api/classrooms/" + id + "/refine", {
             method: "POST",
             body: JSON.stringify({ expected: window.expected, groups }),
           });
-          if (currentRef.current?.id !== id) return;
+          if (
+            currentRef.current?.id !== id ||
+            !snapshotMatches(segmentsRef.current, window.expected)
+          )
+            return false;
           updateSegments((rows) =>
             applyRefinement(rows, window.expected, groups),
           );
+          return true;
         },
         onPending: (count, polishing) => {
           pendingRef.current = count + (polishing ? 1 : 0);
