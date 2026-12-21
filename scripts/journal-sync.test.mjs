@@ -46,9 +46,17 @@ const { ApiError } = await import(clientStubUrl);
 const localJournalUrl = toDataUrl(await compileTs("../lib/local-journal.ts"));
 const { LocalJournal } = await import(localJournalUrl);
 
+const semanticTranslationUrl = toDataUrl(
+  await compileTs("../lib/semantic-translation.ts"),
+);
+
 const segmentSyncUrl = toDataUrl(
   await compileTs("../lib/segment-sync.ts", [
     [/from\s+"\.\/classroom-client"/g, `from ${JSON.stringify(clientStubUrl)}`],
+    [
+      /from\s+"\.\/semantic-translation"/g,
+      `from ${JSON.stringify(semanticTranslationUrl)}`,
+    ],
   ]),
 );
 const {
@@ -504,6 +512,106 @@ test("mergePendingSegments restores unsynced segments in chronological order and
     merged.map((s) => s.id),
     ["s1", "s-mid", "s2"],
   );
+});
+
+test("mergePendingSegments with applyReloadTranslationErrors does not flag covered group followers and preserves quarantined and pending-retry states", async () => {
+  const backend = createMemoryBackend();
+  const journal = new LocalJournal(backend);
+  const classroomId = "cls-reload";
+
+  // Server already has group A anchor + follower (s1 covers s2) and follower s4 whose
+  // anchor s3 is still pending in the local journal.
+  const serverSegments = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "Server anchor",
+      chinese: "服务端整句译文",
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", offset_ms: 2000, english: "Server follower", chinese: "" },
+    { id: "s4", offset_ms: 4000, english: "Follower waiting for pending anchor", chinese: "" },
+  ];
+
+  // Local journal contains:
+  // - s3: pending anchor covering s4 (crosses server/pending boundary)
+  // - s5 + s6: complete translation group entirely in pending journal
+  // - s7: uncovered untranslated pending segment (should be flagged translationError: true)
+  // - s-bad: quarantined segment (must remain quarantined, not merged into pending retry queue)
+  await journal.putSegment(classroomId, {
+    id: "s3",
+    offset_ms: 3000,
+    english: "Pending anchor",
+    chinese: "本地待同步整句译文",
+    translation_group: ["s3", "s4"],
+  });
+  await journal.putSegment(classroomId, {
+    id: "s5",
+    offset_ms: 5000,
+    english: "Pending group head",
+    chinese: "待重试整组译文",
+    translation_group: ["s5", "s6"],
+  });
+  await journal.putSegment(classroomId, {
+    id: "s6",
+    offset_ms: 6000,
+    english: "Pending group tail",
+    chinese: "",
+  });
+  await journal.putSegment(classroomId, {
+    id: "s7",
+    offset_ms: 7000,
+    english: "Uncovered untranslated pending",
+    chinese: "",
+  });
+  await journal.putSegment(
+    classroomId,
+    {
+      id: "s-bad",
+      offset_ms: 8000,
+      english: "Quarantined segment",
+      chinese: "",
+    },
+    { quarantined: true, quarantineReason: "分段校验失败" },
+  );
+
+  const entries = await journal.loadSegments(classroomId);
+  const pending = entries.filter((e) => !e.quarantined).map((e) => e.segment);
+  const quarantined = entries.filter((e) => e.quarantined);
+
+  assert.deepEqual(
+    quarantined.map((q) => ({ id: q.id, reason: q.quarantineReason })),
+    [{ id: "s-bad", reason: "分段校验失败" }],
+  );
+
+  const { merged, stillUnsynced, alreadySyncedIds } = mergePendingSegments(
+    serverSegments,
+    pending,
+  );
+  assert.deepEqual(alreadySyncedIds, []);
+  assert.deepEqual(
+    stillUnsynced.map((s) => s.id),
+    ["s3", "s5", "s6", "s7"],
+  );
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.translationError]),
+    [
+      ["s1", false],
+      ["s2", false],
+      ["s3", false],
+      ["s4", false],
+      ["s5", false],
+      ["s6", false],
+      ["s7", true],
+    ],
+  );
+
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
+  assert.match(hookSource, /applyReloadTranslationErrors\(merged\)/);
 });
 
 test("NotesAutosaveController persists to journal before PATCH, preserves baseRevision for 409 conflicts, and clears only after server confirms", async () => {

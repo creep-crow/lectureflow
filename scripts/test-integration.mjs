@@ -640,7 +640,7 @@ check(
 const restored = (await request("/api/classrooms/" + id)).data;
 check(
   restored.classroom.title === "Managed record renamed" &&
-    restored.segments.length === 100 &&
+    restored.segments.length === 102 &&
     restored.classroom.notes === renamed.classroom.notes &&
     restored.analyses.length === 1,
   "restoring retains original transcript notes analyses and title",

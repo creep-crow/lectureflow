@@ -1,5 +1,6 @@
 import { ApiError } from "./classroom-client";
 import type { Segment } from "./classroom-types";
+import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export const MAX_SEGMENT_ENGLISH_LENGTH = 12000;
 export const MAX_SEGMENT_OFFSET_MS = 86400000;
@@ -398,7 +399,11 @@ export function mergePendingSegments(
   alreadySyncedIds: string[];
 } {
   if (!pendingSegments.length) {
-    return { merged: serverSegments, stillUnsynced: [], alreadySyncedIds: [] };
+    return {
+      merged: applyReloadTranslationErrors(serverSegments),
+      stillUnsynced: [],
+      alreadySyncedIds: [],
+    };
   }
 
   const serverById = new Map(serverSegments.map((s) => [s.id, s]));
@@ -413,14 +418,11 @@ export function mergePendingSegments(
       continue;
     }
     stillUnsynced.push(pending);
-    mergedById.set(pending.id, {
-      ...pending,
-      translationError: !pending.chinese,
-    });
+    mergedById.set(pending.id, { ...pending });
   }
 
-  const merged = [...mergedById.values()].sort(
-    (a, b) => a.offset_ms - b.offset_ms,
+  const merged = applyReloadTranslationErrors(
+    [...mergedById.values()].sort((a, b) => a.offset_ms - b.offset_ms),
   );
 
   return { merged, stillUnsynced, alreadySyncedIds };
