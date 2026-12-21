@@ -1,20 +1,24 @@
 "use client";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import { Download, Mic, BookOpen, Sparkles } from "lucide-react";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecordsShell } from "@/components/records-shell";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
-import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
+import { TranscriptList } from "@/components/transcript-list";
 import { readFullClassroom, downloadClassroom } from "@/lib/classroom-client";
 import { displaySegments } from "@/lib/semantic-translation";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<ClassroomData | null>(null),
+    [loadingMore, setLoadingMore] = useState(false),
     [error, setError] = useState(""),
+    [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true);
+  const archiveScrollRef = useRef<HTMLDivElement>(null);
+  const notesLoadedIdRef = useRef<string | null>(null);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       setData((prev) => (prev ? { ...prev, classroom: saved } : prev));
@@ -30,18 +34,64 @@ export default function RecordDetail() {
   const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
   useEffect(() => {
     const abort = new AbortController();
-    void readFullClassroom(id, abort.signal)
+    void readFullClassroom(id, abort.signal, {
+      onProgress: (partial, { complete }) => {
+        if (abort.signal.aborted) return;
+        setError("");
+        const isFirstForClassroom = notesLoadedIdRef.current !== id;
+        if (isFirstForClassroom) {
+          notesLoadedIdRef.current = id;
+          loadNotesForClassroom(partial.classroom);
+        }
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== partial.classroom.id) {
+            return partial;
+          }
+          const segments =
+            complete || partial.segments.length >= prev.segments.length
+              ? partial.segments
+              : prev.segments;
+          return {
+            ...prev,
+            segments,
+            nextCursor: partial.nextCursor,
+          };
+        });
+        setLoadingMore(!complete);
+      },
+    })
       .then((result) => {
         if (!abort.signal.aborted) {
-          setData(result);
-          loadNotesForClassroom(result.classroom);
+          setError("");
+          if (notesLoadedIdRef.current !== id) {
+            notesLoadedIdRef.current = id;
+            loadNotesForClassroom(result.classroom);
+          }
+          setData((prev) =>
+            prev && prev.classroom.id === result.classroom.id
+              ? {
+                  ...prev,
+                  segments: result.segments,
+                  nextCursor: null,
+                }
+              : result,
+          );
+          setLoadingMore(false);
         }
       })
       .catch((e) => {
-        if (!abort.signal.aborted) setError((e as Error).message);
+        if (!abort.signal.aborted) {
+          setLoadingMore(false);
+          setError((e as Error).message);
+        }
       });
     return () => abort.abort();
-  }, [id, loadNotesForClassroom]);
+  }, [id, loadNotesForClassroom, reloadSeq]);
+  function retryLoad() {
+    setError("");
+    if (data) setLoadingMore(true);
+    setReloadSeq((n) => n + 1);
+  }
   useEffect(() => {
     document.title = data?.classroom.title
       ? `${data.classroom.title} · LectureFlow`
@@ -66,14 +116,25 @@ export default function RecordDetail() {
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
   );
+  const isIncomplete = data !== null && data.nextCursor !== null;
+  const exportDisabled = loadingMore;
   return (
     <RecordsShell onBeforeNavigate={beforeNavigate}>
       <Link href="/records" className="record-back">
         返回课堂记录
       </Link>
-      {error ? (
+      {error && (
         <div role="alert" className="error-banner">
-          {error}
+          <span>{error}</span>
+          {isIncomplete && !loadingMore && (
+            <button
+              type="button"
+              className="outline-btn record-retry-btn"
+              onClick={retryLoad}
+            >
+              重试加载完整内容
+            </button>
+          )}
           {error.includes("登录") && (
             <a
               className="login-link"
@@ -83,11 +144,12 @@ export default function RecordDetail() {
             </a>
           )}
         </div>
-      ) : !data ? (
+      )}
+      {!data && !error ? (
         <div role="status" className="records-empty">
           正在读取完整课堂…
         </div>
-      ) : (
+      ) : data ? (
         <>
           <div className="records-heading">
             <div>
@@ -95,20 +157,41 @@ export default function RecordDetail() {
               <p>
                 {new Date(data.classroom.created_at).toLocaleString("zh-CN")} ·{" "}
                 {data.segments.length} 段原文 · {data.analyses.length} 份总结
+                {loadingMore
+                  ? " · 正在继续加载…"
+                  : isIncomplete
+                    ? " · 仅加载部分原文"
+                    : ""}
               </p>
             </div>
             <div className="record-detail-actions">
               <button
+                type="button"
                 className="outline-btn"
+                disabled={exportDisabled}
+                title={
+                  loadingMore
+                    ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
+                    : isIncomplete
+                      ? "后续转写未加载完成，将导出当前已加载的部分内容"
+                      : undefined
+                }
                 onClick={() =>
-                  downloadClassroom({
-                    ...data,
-                    classroom: { ...data.classroom, notes: notes.draft },
-                  })
+                  downloadClassroom(
+                    {
+                      ...data,
+                      classroom: { ...data.classroom, notes: notes.draft },
+                    },
+                    { partial: isIncomplete },
+                  )
                 }
               >
                 <Download size={16} aria-hidden="true" />
-                导出 Markdown
+                {loadingMore
+                  ? "导出 Markdown（读取中）"
+                  : isIncomplete
+                    ? "导出部分 Markdown"
+                    : "导出 Markdown"}
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />
@@ -132,15 +215,25 @@ export default function RecordDetail() {
                   显示中文
                 </label>
               </div>
+              {loadingMore && (
+                <p role="status" className="record-loading-more">
+                  正在分页读取完整转写，已加载 {data.segments.length} 段…
+                </p>
+              )}
               {data.segments.length ? (
-                visibleSegments.map((segment) => (
-                  <BilingualTranscriptRow
-                    key={segment.id}
-                    segment={segment}
+                <div
+                  className="record-transcript-scroll"
+                  ref={archiveScrollRef}
+                  tabIndex={0}
+                  aria-label="课堂原文"
+                >
+                  <TranscriptList
+                    segments={visibleSegments}
                     showTranslation={translation}
                     variant="archive"
+                    scrollContainerRef={archiveScrollRef}
                   />
-                ))
+                </div>
               ) : (
                 <p className="record-placeholder">这堂课还没有转写内容。</p>
               )}
@@ -188,7 +281,7 @@ export default function RecordDetail() {
             </aside>
           </div>
         </>
-      )}
+      ) : null}
     </RecordsShell>
   );
 }
