@@ -849,7 +849,8 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     `export function translationStreamResponse() { return new Response("stream"); }`,
   );
   const routeUsageStoreUrl = asModule(
-    `export async function recordProviderUsage() { return false; }`,
+    `export async function recordProviderUsage() { return false; }
+     export function scheduleProviderUsage() {}`,
   );
   const translateRouteUrl = asModule(
     compile(

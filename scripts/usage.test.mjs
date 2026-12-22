@@ -30,6 +30,12 @@ async function compileTs(relativePath) {
 const configUrl = asModule(await compileTs("lib/translation-config.ts"));
 const streamUrl = asModule(await compileTs("lib/translation-stream.ts"));
 const usageUrl = asModule(await compileTs("lib/provider-usage.ts"));
+const executionContextUrl = asModule(await compileTs("lib/execution-context.ts"));
+const classroomTypesUrl = asModule(await compileTs("lib/classroom-types.ts"));
+const geminiResilienceUrl = asModule(await compileTs("lib/gemini-resilience.ts"));
+const semanticTranslationUrl = asModule(
+  await compileTs("lib/semantic-translation.ts"),
+);
 
 let activeDb = null;
 globalThis.__TEST_USAGE_DB__ = () => {
@@ -57,7 +63,20 @@ const providerUrl = asModule(
 const usageStoreUrl = asModule(
   (await compileTs("lib/usage-store.ts"))
     .replace('from "./server"', "from " + JSON.stringify(serverStubUrl))
+    .replace(
+      'from "./execution-context"',
+      "from " + JSON.stringify(executionContextUrl),
+    )
     .replace('from "./provider-usage"', "from " + JSON.stringify(usageUrl)),
+);
+
+const streamResponseUrl = asModule(
+  (await compileTs("lib/translation-stream-response.ts"))
+    .replace('from "./server"', "from " + JSON.stringify(serverStubUrl))
+    .replace(
+      'from "./execution-context"',
+      "from " + JSON.stringify(executionContextUrl),
+    ),
 );
 
 const micStubUrl = asModule(`
@@ -86,17 +105,41 @@ const geminiLiveUrl = asModule(
   ),
 );
 
-const [config, streamMod, providerMod, usageMod, usageStore, geminiLiveMod] =
-  await Promise.all([
-    import(configUrl),
-    import(streamUrl),
-    import(providerUrl),
-    import(usageUrl),
-    import(usageStoreUrl),
-    import(geminiLiveUrl),
-  ]);
+const [
+  config,
+  streamMod,
+  providerMod,
+  usageMod,
+  usageStore,
+  geminiLiveMod,
+  executionContextMod,
+] = await Promise.all([
+  import(configUrl),
+  import(streamUrl),
+  import(providerUrl),
+  import(usageUrl),
+  import(usageStoreUrl),
+  import(geminiLiveUrl),
+  import(executionContextUrl),
+]);
 
-function createD1Adapter(sqlite) {
+function createD1Adapter(sqlite, options = {}) {
+  const stats = {
+    firstCalls: 0,
+    allCalls: 0,
+    runCalls: 0,
+    batchCalls: 0,
+    batchSizes: [],
+    executedSql: [],
+    reset() {
+      this.firstCalls = 0;
+      this.allCalls = 0;
+      this.runCalls = 0;
+      this.batchCalls = 0;
+      this.batchSizes = [];
+      this.executedSql = [];
+    },
+  };
   function prepare(sql) {
     return {
       _sql: sql,
@@ -106,18 +149,33 @@ function createD1Adapter(sqlite) {
         return this;
       },
       async first() {
+        stats.firstCalls++;
+        stats.executedSql.push(this._sql);
         return sqlite.prepare(this._sql).get(...this._params) ?? null;
       },
       async all() {
+        stats.allCalls++;
+        stats.executedSql.push(this._sql);
         return { results: sqlite.prepare(this._sql).all(...this._params) };
       },
       async run() {
+        if (options.beforeRun) await options.beforeRun(this._sql, this._params);
+        stats.runCalls++;
+        stats.executedSql.push(this._sql);
         const info = sqlite.prepare(this._sql).run(...this._params);
         return { meta: { changes: Number(info.changes) } };
       },
     };
   }
-  return { prepare };
+  async function batch(stmts) {
+    stats.batchCalls++;
+    stats.batchSizes.push(stmts.length);
+    return stmts.map((stmt) => {
+      stats.executedSql.push(stmt._sql);
+      return { results: sqlite.prepare(stmt._sql).all(...stmt._params) };
+    });
+  }
+  return { prepare, batch, stats };
 }
 
 async function execMigrationFiles(sqlite, files) {
@@ -1208,6 +1266,10 @@ test("Drizzle migration 0006 applies cleanly on an empty DB and usage-store pers
     files.includes("0006_nappy_whizzer.sql"),
     "Expected 0006_nappy_whizzer.sql migration for provider_usage",
   );
+  assert.ok(
+    files.includes("0007_stiff_hellion.sql"),
+    "Expected 0007_stiff_hellion.sql migration for composite provider_usage index",
+  );
 
   const usageMigrationSql = await readFile(
     path.join(root, "drizzle", "0006_nappy_whizzer.sql"),
@@ -1217,12 +1279,22 @@ test("Drizzle migration 0006 applies cleanly on an empty DB and usage-store pers
   assert.match(usageMigrationSql, /idx_provider_usage_classroom_created/);
   assert.match(usageMigrationSql, /idx_provider_usage_owner_created/);
 
+  const compositeMigrationSql = await readFile(
+    path.join(root, "drizzle", "0007_stiff_hellion.sql"),
+    "utf8",
+  );
+  assert.match(
+    compositeMigrationSql,
+    /idx_provider_usage_owner_classroom_created/,
+  );
+
   const journal = JSON.parse(
     await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"),
   );
   assert.equal(journal.entries[4]?.tag, "0004_perfect_obadiah_stane");
   assert.equal(journal.entries[5]?.tag, "0005_easy_cobalt_man");
   assert.equal(journal.entries[6]?.tag, "0006_nappy_whizzer");
+  assert.equal(journal.entries[7]?.tag, "0007_stiff_hellion");
 
   const classroomColumns = sqlite
     .prepare("PRAGMA table_info(classrooms)")
@@ -1244,6 +1316,7 @@ test("Drizzle migration 0006 applies cleanly on an empty DB and usage-store pers
     "idx_segments_owner_classroom_seq",
     "idx_provider_usage_classroom_created",
     "idx_provider_usage_owner_created",
+    "idx_provider_usage_owner_classroom_created",
   ]) {
     assert.ok(
       indexes.includes(expectedIndex),
@@ -1373,7 +1446,10 @@ test("Existing database at migration 0005 upgrades cleanly to 0006 without alter
   const upTo0005 = files.filter((f) => f <= "0005_zzzz");
   const after0005 = files.filter((f) => f > "0005_zzzz");
   assert.equal(upTo0005.length, 6);
-  assert.deepEqual(after0005, ["0006_nappy_whizzer.sql"]);
+  assert.deepEqual(after0005, [
+    "0006_nappy_whizzer.sql",
+    "0007_stiff_hellion.sql",
+  ]);
 
   // 1. Initialize database at 0005 (matching production main with segments_revision)
   await execMigrationFiles(sqlite, upTo0005);
@@ -1463,6 +1539,484 @@ test("Existing database at migration 0005 upgrades cleanly to 0006 without alter
   assert.equal(summary.totals.request_count, 1);
   assert.equal(summary.totals.total_tokens, 60);
 
+  const upgradedIndexes = sqlite
+    .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+    .all()
+    .map((r) => r.name);
+  assert.ok(
+    upgradedIndexes.includes("idx_provider_usage_owner_classroom_created"),
+    "Expected idx_provider_usage_owner_classroom_created after upgrading from 0005",
+  );
+
   activeDb = null;
   sqlite.close();
+});
+
+test("recordProviderUsage executes 1 statement, queryClassroomUsage executes 1 d1.batch of 3 statements, and EXPLAIN QUERY PLAN uses composite index", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  await execAllMigrations(sqlite);
+
+  const owner = "owner-batch";
+  const otherOwner = "owner-other";
+  const classroomId = crypto.randomUUID();
+  const emptyClassroomId = crypto.randomUUID();
+  const deletedClassroomId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+    )
+    .run(classroomId, owner, "Batched Class", now);
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+    )
+    .run(emptyClassroomId, owner, "Empty Class", now);
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,deleted_at) VALUES (?,?,?,?,?)",
+    )
+    .run(deletedClassroomId, owner, "Deleted Class", now, now);
+
+  const adapter = createD1Adapter(sqlite);
+  activeDb = adapter;
+
+  // 1. recordProviderUsage executes exactly 1 statement (single INSERT with inline ownership check)
+  adapter.stats.reset();
+  const okOwned = await usageStore.recordProviderUsage({
+    owner,
+    classroomId,
+    endpoint: "translate_draft",
+    provider: "deepseek",
+    model: "deepseek-chat",
+    usage: {
+      promptTokens: 120,
+      completionTokens: 30,
+      totalTokens: 150,
+      reasoningTokens: null,
+      audioTokens: null,
+    },
+    latencyMs: 250,
+    createdAt: "2026-01-01T00:00:01.000Z",
+  });
+  assert.equal(okOwned, true);
+  assert.equal(adapter.stats.runCalls, 1);
+  assert.equal(adapter.stats.firstCalls, 0);
+  assert.equal(adapter.stats.allCalls, 0);
+  assert.equal(adapter.stats.batchCalls, 0);
+
+  // 2. Unowned classroom_id still executes 1 statement and stores NULL for classroom_id
+  adapter.stats.reset();
+  const okUnowned = await usageStore.recordProviderUsage({
+    owner: otherOwner,
+    classroomId,
+    endpoint: "translate_draft",
+    provider: "openai",
+    model: "gpt-4o-mini",
+    usage: {
+      promptTokens: 80,
+      completionTokens: 20,
+      totalTokens: 100,
+      reasoningTokens: null,
+      audioTokens: null,
+    },
+    latencyMs: 110,
+  });
+  assert.equal(okUnowned, true);
+  assert.equal(adapter.stats.runCalls, 1);
+  assert.equal(adapter.stats.firstCalls, 0);
+  const unownedRow = sqlite
+    .prepare("SELECT classroom_id FROM provider_usage WHERE owner = ?")
+    .get(otherOwner);
+  assert.equal(unownedRow.classroom_id, null);
+
+  // Insert a second row for the same classroom to verify aggregation & ordering
+  await usageStore.recordProviderUsage({
+    owner,
+    classroomId,
+    endpoint: "gemini_transcribe",
+    provider: "gemini",
+    model: "gemini-3.5-transcribe",
+    usage: {
+      promptTokens: 200,
+      completionTokens: 50,
+      totalTokens: 250,
+      reasoningTokens: 10,
+      audioTokens: 140,
+    },
+    latencyMs: 350,
+    createdAt: "2026-01-01T00:00:02.000Z",
+  });
+
+  // 3. queryClassroomUsage executes 1 d1.batch call of 3 statements and derives totals in memory
+  adapter.stats.reset();
+  const summary = await usageStore.queryClassroomUsage(owner, classroomId, 50);
+  assert.equal(adapter.stats.batchCalls, 1);
+  assert.deepEqual(adapter.stats.batchSizes, [3]);
+  assert.equal(adapter.stats.firstCalls, 0);
+  assert.equal(adapter.stats.allCalls, 0);
+  assert.equal(adapter.stats.runCalls, 0);
+  assert.deepEqual(summary.totals, {
+    request_count: 2,
+    prompt_tokens: 320,
+    completion_tokens: 80,
+    total_tokens: 400,
+    reasoning_tokens: 10,
+    audio_tokens: 140,
+  });
+  assert.deepEqual(
+    summary.byEndpoint.map((r) => r.endpoint),
+    ["gemini_transcribe", "translate_draft"],
+  );
+  assert.equal(summary.events.length, 2);
+  assert.equal(summary.events[0].endpoint, "gemini_transcribe");
+  assert.equal(summary.events[1].endpoint, "translate_draft");
+
+  // 4. Zero-row defaults preserved
+  const emptySummary = await usageStore.queryClassroomUsage(
+    owner,
+    emptyClassroomId,
+  );
+  assert.deepEqual(emptySummary.totals, {
+    request_count: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+    reasoning_tokens: 0,
+    audio_tokens: 0,
+  });
+  assert.deepEqual(emptySummary.byEndpoint, []);
+  assert.deepEqual(emptySummary.events, []);
+
+  // 5. Missing, deleted, or cross-owner classrooms throw HttpError(404)
+  for (const [checkOwner, checkId] of [
+    [owner, crypto.randomUUID()],
+    [owner, deletedClassroomId],
+    [otherOwner, classroomId],
+  ]) {
+    await assert.rejects(
+      () => usageStore.queryClassroomUsage(checkOwner, checkId),
+      (err) => err?.status === 404,
+    );
+  }
+
+  // 6. EXPLAIN QUERY PLAN regression check for breakdownRows and eventRows
+  const breakdownPlan = sqlite
+    .prepare(`EXPLAIN QUERY PLAN ${adapter.stats.executedSql[1]}`)
+    .all(owner, classroomId)
+    .map((r) => r.detail)
+    .join(" | ");
+  const eventPlan = sqlite
+    .prepare(`EXPLAIN QUERY PLAN ${adapter.stats.executedSql[2]}`)
+    .all(owner, classroomId, 50)
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(
+    breakdownPlan,
+    /idx_provider_usage_owner_classroom_created \(owner=\? AND classroom_id=\?\)/,
+  );
+  assert.match(
+    eventPlan,
+    /idx_provider_usage_owner_classroom_created \(owner=\? AND classroom_id=\?\)/,
+  );
+
+  activeDb = null;
+  sqlite.close();
+});
+
+test("Live AI routes schedule usage via waitUntil without blocking responses while POST /api/usage awaits accurate recorded status", async (t) => {
+  const sqlite = new DatabaseSync(":memory:");
+  await execAllMigrations(sqlite);
+  const owner = "owner-routes";
+  const classroomId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+    )
+    .run(classroomId, owner, "Live Route Class", new Date().toISOString());
+
+  let releaseWrite = null;
+  let writeStarted = false;
+  const gateWrite = () => {
+    writeStarted = false;
+    return new Promise((resolve) => {
+      releaseWrite = resolve;
+    });
+  };
+  let activeGate = null;
+
+  const adapter = createD1Adapter(sqlite, {
+    async beforeRun() {
+      writeStarted = true;
+      if (activeGate) await activeGate;
+    },
+  });
+  activeDb = adapter;
+
+  const routeServerStubUrl = asModule(`
+    import { z } from ${JSON.stringify(import.meta.resolve("zod"))};
+    export class HttpError extends Error {
+      constructor(status, message) { super(message); this.status = status; }
+    }
+    export const identifier = z.string().uuid();
+    export function db() { return globalThis.__TEST_USAGE_DB__(); }
+    export function sameOrigin() {}
+    export function user() { return ${JSON.stringify(owner)}; }
+    export function secret() { return "test-secret"; }
+    export async function body(req) { return await req.json(); }
+    export function json(data, status = 200) {
+      return new Response(JSON.stringify(data), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    export async function upstream(r) { if (!r.ok) throw new HttpError(502, "upstream"); }
+    export async function handle(fn) {
+      try { return await fn(); }
+      catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        return json({ error: err?.message ?? "error" }, status);
+      }
+    }
+  `);
+
+  const routeProviderStubUrl = asModule(`
+    export function translationConnection() {
+      return { baseUrl: "https://api.deepseek.com/v1", apiKey: "test-key" };
+    }
+    export async function translationFetch(_conn, _path, payload) {
+      const lastMsg = payload.messages[payload.messages.length - 1]?.content ?? "";
+      if (lastMsg.includes('"FRAGMENTS"')) {
+        const parsed = JSON.parse(lastMsg);
+        return {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                groups: [{
+                  ids: parsed.FRAGMENTS.map((f) => f.id),
+                  translation: "这是测试译文。",
+                }],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 40, completion_tokens: 12, total_tokens: 52 },
+        };
+      }
+      return {
+        choices: [{ message: { content: "你好世界。" } }],
+        usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
+      };
+    }
+    export function completionResult(data) {
+      return {
+        text: data.choices[0].message.content,
+        usage: {
+          promptTokens: data.usage.prompt_tokens,
+          completionTokens: data.usage.completion_tokens,
+          totalTokens: data.usage.total_tokens,
+          reasoningTokens: null,
+          audioTokens: null,
+        },
+      };
+    }
+    export function parseJsonObject(text) { return JSON.parse(text); }
+  `);
+
+  const compileRoute = async (relPath) =>
+    import(
+      asModule(
+        (await compileTs(relPath))
+          .replace('from "@/lib/server"', "from " + JSON.stringify(routeServerStubUrl))
+          .replace(
+            'from "@/lib/classroom-types"',
+            "from " + JSON.stringify(classroomTypesUrl),
+          )
+          .replace(
+            'from "@/lib/gemini-resilience"',
+            "from " + JSON.stringify(geminiResilienceUrl),
+          )
+          .replace(
+            'from "@/lib/semantic-translation"',
+            "from " + JSON.stringify(semanticTranslationUrl),
+          )
+          .replace(
+            'from "@/lib/translation-config"',
+            "from " + JSON.stringify(configUrl),
+          )
+          .replace(
+            'from "@/lib/translation-provider"',
+            "from " + JSON.stringify(routeProviderStubUrl),
+          )
+          .replace(
+            'from "@/lib/translation-stream-response"',
+            "from " + JSON.stringify(streamResponseUrl),
+          )
+          .replace(
+            'from "@/lib/provider-usage"',
+            "from " + JSON.stringify(usageUrl),
+          )
+          .replace(
+            'from "@/lib/usage-store"',
+            "from " + JSON.stringify(usageStoreUrl),
+          ),
+      ),
+    );
+
+  const [transcribeRoute, translateRoute, segmentsRoute, usageRoute] =
+    await Promise.all([
+      compileRoute("app/api/gemini/transcribe/route.ts"),
+      compileRoute("app/api/translate/route.ts"),
+      compileRoute("app/api/translate/segments/route.ts"),
+      compileRoute("app/api/usage/route.ts"),
+    ]);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          { finishReason: "STOP", content: { parts: [{ text: "Hello class." }] } },
+        ],
+        usageMetadata: {
+          promptTokenCount: 25,
+          candidatesTokenCount: 5,
+          totalTokenCount: 30,
+          promptTokensDetails: [{ modality: "AUDIO", tokenCount: 20 }],
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    activeDb = null;
+    sqlite.close();
+  });
+
+  // 1. POST /api/gemini/transcribe returns while D1 write is still blocked, registered via waitUntil
+  const waitUntilPromises = [];
+  const ctx = {
+    waitUntil(p) {
+      waitUntilPromises.push(p);
+    },
+  };
+  activeGate = gateWrite();
+  const transcribeRes = await executionContextMod.runWithExecutionContext(
+    ctx,
+    () =>
+      transcribeRoute.POST(
+        new Request("http://127.0.0.1/api/gemini/transcribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audio: "A".repeat(128),
+            model: "gemini-3.5-transcribe",
+            classroomId,
+          }),
+        }),
+      ),
+  );
+  assert.equal(transcribeRes.status, 200);
+  assert.deepEqual(await transcribeRes.json(), { text: "Hello class." });
+  assert.equal(writeStarted, true);
+  assert.equal(waitUntilPromises.length, 1);
+  assert.equal(adapter.stats.runCalls, 0, "Response returned before D1 write finished");
+  releaseWrite();
+  await Promise.all(waitUntilPromises.splice(0));
+  assert.equal(adapter.stats.runCalls, 1);
+
+  // 2. POST /api/translate (streaming) preserves ExecutionContext across ReadableStream.start
+  activeGate = gateWrite();
+  const streamRes = await executionContextMod.runWithExecutionContext(ctx, () =>
+    translateRoute.POST(
+      new Request("http://127.0.0.1/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Hello world.",
+          context: "",
+          classroomId,
+          stream: true,
+        }),
+      }),
+    ),
+  );
+  const sseText = await streamRes.text();
+  assert.match(sseText, /你好世界。/);
+  assert.equal(waitUntilPromises.length, 1);
+  assert.equal(adapter.stats.runCalls, 1, "Stream completed before D1 write finished");
+  releaseWrite();
+  await Promise.all(waitUntilPromises.splice(0));
+  assert.equal(adapter.stats.runCalls, 2);
+
+  // 3. POST /api/translate/segments (JSON) defers write via waitUntil
+  activeGate = gateWrite();
+  const segId = crypto.randomUUID();
+  const segRes = await executionContextMod.runWithExecutionContext(ctx, () =>
+    segmentsRoute.POST(
+      new Request("http://127.0.0.1/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: segId, text: "Hello world." }],
+          context: "",
+          classroomId,
+          stream: false,
+        }),
+      }),
+    ),
+  );
+  assert.equal(segRes.status, 200);
+  const segBody = await segRes.json();
+  assert.equal(segBody.groups[0].translation, "这是测试译文。");
+  assert.equal(waitUntilPromises.length, 1);
+  assert.equal(adapter.stats.runCalls, 2, "Segments route returned before D1 write finished");
+  releaseWrite();
+  await Promise.all(waitUntilPromises.splice(0));
+  assert.equal(adapter.stats.runCalls, 3);
+
+  // 4. POST /api/usage still awaits single-statement recordProviderUsage for accurate { recorded }
+  activeGate = null;
+  const usageOkRes = await usageRoute.POST(
+    new Request("http://127.0.0.1/api/usage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        classroomId,
+        endpoint: "gemini_live",
+        provider: "gemini",
+        model: "gemini-3.5-transcribe-live",
+        promptTokens: 50,
+        completionTokens: 10,
+        totalTokens: 60,
+        latencyMs: 1200,
+      }),
+    }),
+  );
+  assert.equal(usageOkRes.status, 200);
+  assert.deepEqual(await usageOkRes.json(), { recorded: true });
+  assert.equal(adapter.stats.runCalls, 4);
+
+  // When DB binding is unavailable, POST /api/usage returns { recorded: false }
+  activeDb = null;
+  const usageFailRes = await usageRoute.POST(
+    new Request("http://127.0.0.1/api/usage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        classroomId,
+        endpoint: "gemini_live",
+        provider: "gemini",
+        model: "gemini-3.5-transcribe-live",
+        totalTokens: 10,
+      }),
+    }),
+  );
+  assert.equal(usageFailRes.status, 200);
+  assert.deepEqual(await usageFailRes.json(), { recorded: false });
+
+  // Verify all 4 recorded rows are queryable via queryClassroomUsage
+  activeDb = adapter;
+  const finalSummary = await usageStore.queryClassroomUsage(owner, classroomId);
+  assert.equal(finalSummary.totals.request_count, 4);
+  assert.equal(finalSummary.byEndpoint.length, 4);
 });

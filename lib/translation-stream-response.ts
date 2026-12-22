@@ -1,5 +1,9 @@
 import { HttpError } from "./server";
 import type { TranslationProgress } from "./translation-stream";
+import {
+  getExecutionContext,
+  runWithExecutionContext,
+} from "./execution-context";
 
 export function translationStreamResponse<T>(
   action: (
@@ -7,6 +11,7 @@ export function translationStreamResponse<T>(
     signal: AbortSignal,
   ) => Promise<T>,
 ) {
+  const executionContext = getExecutionContext();
   const abort = new AbortController();
   let canceled = false;
   const stream = new ReadableStream<Uint8Array>({
@@ -18,7 +23,9 @@ export function translationStreamResponse<T>(
           );
       };
       try {
-        const result = await action(send, abort.signal);
+        const result = await runWithExecutionContext(executionContext, () =>
+          action(send, abort.signal),
+        );
         send({ type: "result", data: result });
       } catch (error) {
         send({

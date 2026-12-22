@@ -55,6 +55,9 @@ const usageStoreStubUrl = asModule(`
     recordedUsage.push(input);
     return true;
   }
+  export function scheduleProviderUsage(input) {
+    void recordProviderUsage(input);
+  }
 `);
 const { recordedUsage } = await import(usageStoreStubUrl);
 const { POST: transcribePost } = await import(

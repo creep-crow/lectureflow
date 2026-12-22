@@ -1,0 +1,1 @@
+CREATE INDEX `idx_provider_usage_owner_classroom_created` ON `provider_usage` (`owner`,`classroom_id`,`created_at`);

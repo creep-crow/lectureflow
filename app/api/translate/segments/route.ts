@@ -30,7 +30,7 @@ import {
 } from "@/lib/translation-provider";
 import { translationStreamResponse } from "@/lib/translation-stream-response";
 import type { TranslationProgress } from "@/lib/translation-stream";
-import { recordProviderUsage } from "@/lib/usage-store";
+import { scheduleProviderUsage } from "@/lib/usage-store";
 
 export const POST = (req: Request) =>
   handle(async () => {
@@ -161,7 +161,7 @@ export const POST = (req: Request) =>
           "翻译接口的断句结果不完整或与原文不匹配，原文已保留，请重试。",
         );
       }
-      await recordProviderUsage({
+      scheduleProviderUsage({
         owner,
         classroomId: input.classroomId,
         endpoint: "translate_refine",
