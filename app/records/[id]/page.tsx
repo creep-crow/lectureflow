@@ -516,6 +516,7 @@ export default function RecordDetail() {
                 <div
                   className="record-transcript-scroll"
                   ref={archiveScrollRef}
+                  role="region"
                   tabIndex={0}
                   aria-label="课堂原文"
                 >

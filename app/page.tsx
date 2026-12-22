@@ -59,6 +59,11 @@ import {
   resolveFollowOnScroll,
   type ScrollMetrics,
 } from "@/lib/transcript-scroll";
+import {
+  createTranscriptAnnouncementState,
+  resolveTranscriptAnnouncement,
+  type TranscriptAnnouncementState,
+} from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
@@ -101,7 +106,20 @@ export default function Home() {
     ),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [dismissedNotesError, setDismissedNotesError] =
-      useState<RecoveryError | null>(null);
+      useState<RecoveryError | null>(null),
+    [announcementTracker, setAnnouncementTracker] = useState<{
+      state: TranscriptAnnouncementState;
+      announcement: string;
+      segments: typeof c.segments;
+      sessionKey: string | null;
+      isLiveCapture: boolean;
+    }>(() => ({
+      state: createTranscriptAnnouncementState(),
+      announcement: "",
+      segments: [],
+      sessionKey: null,
+      isLiveCapture: false,
+    }));
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
   const assistantCollapsedRef = useRef(assistantCollapsed);
@@ -250,6 +268,8 @@ export default function Home() {
     scrollToBottom();
   }
   const recording = c.status !== "idle",
+    announcementSessionKey = c.demo ? "demo" : (c.current?.id ?? null),
+    isLiveCapture = recording && !c.demo,
     locked =
       recording ||
       c.busy ||
@@ -277,6 +297,31 @@ export default function Home() {
           : c.unsaved > 0
             ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
             : "";
+  if (
+    !announcementTracker.state.initialized ||
+    announcementTracker.sessionKey !== announcementSessionKey ||
+    announcementTracker.segments !== c.segments ||
+    announcementTracker.isLiveCapture !== isLiveCapture
+  ) {
+    const resolved = resolveTranscriptAnnouncement({
+      state: announcementTracker.state,
+      sessionKey: announcementSessionKey,
+      segments: c.segments,
+      isLiveCapture,
+      showTranslation: translation,
+    });
+    setAnnouncementTracker({
+      state: resolved.nextState,
+      announcement:
+        resolved.announcement !== null
+          ? resolved.announcement
+          : announcementTracker.announcement,
+      segments: c.segments,
+      sessionKey: announcementSessionKey,
+      isLiveCapture,
+    });
+  }
+  const liveAnnouncement = announcementTracker.announcement;
   const notesAuthError =
     c.notesErrorInfo &&
     isAuthRecoveryError(c.notesErrorInfo) &&
@@ -692,15 +737,11 @@ export default function Home() {
                 className="transcript-scroll"
                 ref={scroll}
                 onScroll={handleTranscriptScroll}
+                role="region"
                 tabIndex={0}
                 aria-label="课堂转写"
               >
-                <div
-                  role="log"
-                  aria-label="课堂转写"
-                  aria-live="polite"
-                  aria-relevant="additions"
-                >
+                <div>
                   {c.segments.length ? (
                     <TranscriptList
                       segments={c.segments}
@@ -757,6 +798,9 @@ export default function Home() {
                   </div>
                 )}
               </div>
+              <LiveStatusRegion as="div" className="sr-only">
+                {liveAnnouncement}
+              </LiveStatusRegion>
               {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
                 <button
                   type="button"
