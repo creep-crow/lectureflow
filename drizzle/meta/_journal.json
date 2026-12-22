@@ -50,6 +50,13 @@
       "when": 1797861832779,
       "tag": "0006_nappy_whizzer",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797901998450,
+      "tag": "0007_stiff_hellion",
+      "breakpoints": true
     }
   ]
 }

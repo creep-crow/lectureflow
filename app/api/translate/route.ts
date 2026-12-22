@@ -25,7 +25,7 @@ import {
 } from "@/lib/translation-provider";
 import { translationStreamResponse } from "@/lib/translation-stream-response";
 import type { TranslationProgress } from "@/lib/translation-stream";
-import { recordProviderUsage } from "@/lib/usage-store";
+import { scheduleProviderUsage } from "@/lib/usage-store";
 export const POST = (req: Request) =>
   handle(async () => {
     sameOrigin(req);
@@ -98,7 +98,7 @@ export const POST = (req: Request) =>
       );
       const { text, usage } = completionResult(data);
       if (text.length > 16000) throw new Error("Translation too long");
-      await recordProviderUsage({
+      scheduleProviderUsage({
         owner,
         classroomId: input.classroomId,
         endpoint: "translate_draft",

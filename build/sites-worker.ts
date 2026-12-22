@@ -1,6 +1,7 @@
 import handler from "vinext/server/fetch-handler";
 import { runWithConnectorBinding } from "../lib/connector-context";
 import type { ConnectorBinding } from "../lib/connector-contract.mjs";
+import { runWithExecutionContext } from "../lib/execution-context";
 
 const sitesWorker = {
   fetch(request: Request, env: Cloudflare.Env, ctx: ExecutionContext<{ CONNECTORS?: ConnectorBinding }>) {
@@ -23,7 +24,9 @@ const sitesWorker = {
         },
       };
     }
-    return runWithConnectorBinding(binding, () => handler.fetch(request, env, ctx));
+    return runWithExecutionContext(ctx, () =>
+      runWithConnectorBinding(binding, () => handler.fetch(request, env, ctx)),
+    );
   },
 };
 

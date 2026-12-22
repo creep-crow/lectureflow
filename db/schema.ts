@@ -94,5 +94,10 @@ export const providerUsage = sqliteTable(
       t.createdAt,
     ),
     index("idx_provider_usage_owner_created").on(t.owner, t.createdAt),
+    index("idx_provider_usage_owner_classroom_created").on(
+      t.owner,
+      t.classroomId,
+      t.createdAt,
+    ),
   ],
 );

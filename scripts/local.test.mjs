@@ -203,6 +203,7 @@ function transpileForWorker(source, relativeModulePath) {
 async function buildTranslationWorkerModules() {
   const tsFiles = [
     ['lib/server.ts', 'lib/server.js'],
+    ['lib/execution-context.ts', 'lib/execution-context.js'],
     ['lib/classroom-types.ts', 'lib/classroom-types.js'],
     ['lib/translation-config.ts', 'lib/translation-config.js'],
     ['lib/translation-stream.ts', 'lib/translation-stream.js'],

@@ -21,12 +21,17 @@ const serverUrl = asModule(
   "export class HttpError extends Error {constructor(status,message,meta){super(message);this.status=status;if(typeof meta==='string')this.retryAfter=meta;else if(meta){this.retryAfter=meta.retryAfter;this.upstreamCategory=meta.upstreamCategory;this.upstreamStatus=meta.upstreamStatus}}}",
 );
 const { HttpError } = await import(serverUrl);
+const executionContextUrl = asModule(
+  await compile("../lib/execution-context.ts"),
+);
 const { translationStreamResponse } = await import(
   asModule(
-    (await compile("../lib/translation-stream-response.ts")).replace(
-      'from "./server"',
-      "from " + JSON.stringify(serverUrl),
-    ),
+    (await compile("../lib/translation-stream-response.ts"))
+      .replace('from "./server"', "from " + JSON.stringify(serverUrl))
+      .replace(
+        'from "./execution-context"',
+        "from " + JSON.stringify(executionContextUrl),
+      ),
   )
 );
 function packets(text, size = 1) {

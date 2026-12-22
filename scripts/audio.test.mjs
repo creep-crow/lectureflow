@@ -95,7 +95,7 @@ const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
 const { handle, json, upstream, user } = await import(serverUrl);
 const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const usageStoreStubUrl = asModule(
-  "export async function recordProviderUsage() { return false; }",
+  "export async function recordProviderUsage() { return false; } export function scheduleProviderUsage() {}",
 );
 const { POST: transcribePost } = await import(
   asModule(
