@@ -5,6 +5,11 @@ import {
   type TranslationProgress,
 } from "./translation-stream";
 import {
+  emptyTokenUsage,
+  extractOpenAiUsage,
+  type NormalizedTokenUsage,
+} from "./provider-usage";
+import {
   DEFAULT_TRANSLATION_ALLOWED_HOSTS,
   isPublicIpAddress,
   isTranslationHostAllowed,
@@ -344,59 +349,9 @@ export async function translationFetch(
     );
   }
 }
-export interface CompletionUsage {
-  promptTokens: number | null;
-  completionTokens: number | null;
-  totalTokens: number | null;
-  reasoningTokens: number | null;
-  audioTokens: null;
-}
-
-function toUsageInt(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
-    return null;
-  return Math.round(value);
-}
-
-export function completionUsage(data: unknown): CompletionUsage {
-  const root =
-    data && typeof data === "object" && !Array.isArray(data)
-      ? (data as Record<string, unknown>)
-      : null;
-  const raw =
-    root?.usage &&
-    typeof root.usage === "object" &&
-    !Array.isArray(root.usage)
-      ? (root.usage as Record<string, unknown>)
-      : null;
-  if (!raw) {
-    return {
-      promptTokens: null,
-      completionTokens: null,
-      totalTokens: null,
-      reasoningTokens: null,
-      audioTokens: null,
-    };
-  }
-  const details =
-    raw.completion_tokens_details &&
-    typeof raw.completion_tokens_details === "object" &&
-    !Array.isArray(raw.completion_tokens_details)
-      ? (raw.completion_tokens_details as Record<string, unknown>)
-      : null;
-  return {
-    promptTokens: toUsageInt(raw.prompt_tokens),
-    completionTokens: toUsageInt(raw.completion_tokens),
-    totalTokens: toUsageInt(raw.total_tokens),
-    reasoningTokens:
-      toUsageInt(details?.reasoning_tokens) ?? toUsageInt(raw.reasoning_tokens),
-    audioTokens: null,
-  };
-}
-
 export function completionResult(data: unknown): {
   text: string;
-  usage: CompletionUsage;
+  usage: NormalizedTokenUsage;
 } {
   const result = z
     .object({
@@ -419,9 +374,17 @@ export function completionResult(data: unknown): {
       502,
       "翻译接口返回的内容为空或不完整，请检查模型后重试。",
     );
+  const rawUsage =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>).usage
+      : null;
+  const hasUsageObject =
+    Boolean(rawUsage) &&
+    typeof rawUsage === "object" &&
+    !Array.isArray(rawUsage);
   return {
     text: result.data.choices[0].message.content!,
-    usage: completionUsage(data),
+    usage: hasUsageObject ? extractOpenAiUsage(data) : emptyTokenUsage(),
   };
 }
 

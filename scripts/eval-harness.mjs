@@ -46,7 +46,8 @@ async function loadProdModules() {
   const providerCode = (await compileTs("lib/translation-provider.ts"))
     .replace('from "./server"', "from " + JSON.stringify(serverStubUrl))
     .replace('from "./translation-stream"', "from " + JSON.stringify(streamUrl))
-    .replace('from "./translation-config"', "from " + JSON.stringify(configUrl));
+    .replace('from "./translation-config"', "from " + JSON.stringify(configUrl))
+    .replace('from "./provider-usage"', "from " + JSON.stringify(usageUrl));
   const [providerUsage, streamMod, providerMod, semanticMod] = await Promise.all([
     import(usageUrl),
     import(streamUrl),

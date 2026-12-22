@@ -51,7 +51,8 @@ const providerUrl = asModule(
   (await compileTs("lib/translation-provider.ts"))
     .replace('from "./server"', "from " + JSON.stringify(serverStubUrl))
     .replace('from "./translation-stream"', "from " + JSON.stringify(streamUrl))
-    .replace('from "./translation-config"', "from " + JSON.stringify(configUrl)),
+    .replace('from "./translation-config"', "from " + JSON.stringify(configUrl))
+    .replace('from "./provider-usage"', "from " + JSON.stringify(usageUrl)),
 );
 
 const usageStoreUrl = asModule(
@@ -254,6 +255,49 @@ test("completionResult extracts non-streaming usage and degrades gracefully when
     reasoningTokens: null,
     audioTokens: null,
   });
+});
+
+test("completionResult returns all null usage fields when usage is absent or not a plain object even if top-level prompt_tokens exists", () => {
+  const expectedEmpty = {
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    reasoningTokens: null,
+    audioTokens: null,
+  };
+
+  for (const payload of [
+    {
+      choices: [{ message: { content: "译文四" }, finish_reason: "stop" }],
+      prompt_tokens: 999,
+      completion_tokens: 111,
+      total_tokens: 1110,
+      reasoning_tokens: 55,
+    },
+    {
+      choices: [{ message: { content: "译文五" }, finish_reason: "stop" }],
+      usage: null,
+      prompt_tokens: 999,
+    },
+    {
+      choices: [{ message: { content: "译文六" }, finish_reason: "stop" }],
+      usage: [{ prompt_tokens: 999 }],
+      prompt_tokens: 999,
+    },
+    {
+      choices: [{ message: { content: "译文七" }, finish_reason: "stop" }],
+      usage: 42,
+      prompt_tokens: 999,
+    },
+    {
+      choices: [{ message: { content: "译文八" }, finish_reason: "stop" }],
+      usage: "invalid",
+      prompt_tokens: 999,
+    },
+  ]) {
+    const parsed = providerMod.completionResult(payload);
+    assert.deepEqual(parsed.usage, expectedEmpty);
+  }
 });
 
 test("extractGeminiUsage parses REST and Live usageMetadata including audio and thoughts tokens", () => {
