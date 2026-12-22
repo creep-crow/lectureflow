@@ -99,6 +99,29 @@ const virtualListDataUrl =
   "data:text/javascript;base64," +
   Buffer.from(virtualListCompiled).toString("base64");
 
+const transcriptAnnouncementSource = await readFile(
+  new URL("../lib/transcript-announcement.ts", import.meta.url),
+  "utf8",
+);
+const transcriptAnnouncementCompiled = ts.transpileModule(
+  transcriptAnnouncementSource,
+  {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  },
+).outputText;
+const transcriptAnnouncementDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(transcriptAnnouncementCompiled).toString("base64");
+
+const {
+  createTranscriptAnnouncementState,
+  formatTranscriptAnnouncement,
+  resolveTranscriptAnnouncement,
+} = await import(transcriptAnnouncementDataUrl);
+
 const { TranscriptList } = await loadTsxModule(
   "../components/transcript-list.tsx",
   [
@@ -242,4 +265,213 @@ test("TranscriptList reuses BilingualTranscriptRow with lang='en' inside memoize
     /<p class="english" lang="en">Backpropagation computes gradients efficiently\.<\/p>/,
   );
   assert.match(html, /<p class="chinese">反向传播可以高效计算梯度。<\/p>/);
+});
+
+test("resolveTranscriptAnnouncement announces only newly appended live segments", () => {
+  const s1 = {
+    id: "seg-1",
+    english: "First historical sentence.",
+    chinese: "第一句历史转写。",
+  };
+  const s2 = {
+    id: "seg-2",
+    english: "Second historical sentence.",
+    chinese: "第二句历史转写。",
+  };
+  const s3 = {
+    id: "seg-3",
+    english: "Newly spoken live sentence.",
+    chinese: "",
+  };
+  const s4 = {
+    id: "seg-4",
+    english: "Another live sentence.",
+    chinese: "",
+  };
+
+  // Initial hydration seeds history without announcing.
+  let state = createTranscriptAnnouncementState();
+  let result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2],
+    isLiveCapture: false,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, "");
+  assert.equal(result.nextState.lastSegmentId, "seg-2");
+  state = result.nextState;
+
+  // Starting live capture with existing segments does not re-announce history.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2],
+    isLiveCapture: true,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, null);
+  state = result.nextState;
+
+  // Appending a newly finalized live segment announces it.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2, s3],
+    isLiveCapture: true,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, "Newly spoken live sentence.");
+  assert.equal(result.nextState.lastSegmentId, "seg-3");
+  state = result.nextState;
+
+  // Scrollback/re-render with the same segments produces no announcement.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2, s3],
+    isLiveCapture: true,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, null);
+  state = result.nextState;
+
+  // Translation arriving later for s3 or toggling showTranslation does not re-announce.
+  const s3Translated = { ...s3, chinese: "新说出的实时句子。" };
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2, s3Translated],
+    isLiveCapture: true,
+    showTranslation: false,
+  });
+  assert.equal(result.announcement, null);
+  state = result.nextState;
+
+  // Semantic translation merging s2 + s3 into s2 does not re-announce s2.
+  const s2Merged = {
+    ...s2,
+    english: `${s2.english} ${s3.english}`,
+    chinese: "合并后的翻译。",
+  };
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2Merged],
+    isLiveCapture: true,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, null);
+  state = result.nextState;
+
+  // Appending another live segment announces only the new segment.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-1",
+    segments: [s1, s2Merged, s4],
+    isLiveCapture: true,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, "Another live sentence.");
+  assert.equal(result.nextState.lastSegmentId, "seg-4");
+  state = result.nextState;
+
+  // Switching to demo or another classroom seeds history and clears stale announcement.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "demo",
+    segments: [
+      { id: "demo1", english: "Demo line 1.", chinese: "示例 1。" },
+      { id: "demo2", english: "Demo line 2.", chinese: "示例 2。" },
+    ],
+    isLiveCapture: false,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, "");
+  assert.equal(result.nextState.lastSegmentId, "demo2");
+  state = result.nextState;
+
+  // Idle background refresh on another classroom seeds new IDs without announcing.
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-2",
+    segments: [{ id: "c2-1", english: "Loaded history.", chinese: "" }],
+    isLiveCapture: false,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, "");
+  state = result.nextState;
+
+  result = resolveTranscriptAnnouncement({
+    state,
+    sessionKey: "cls-2",
+    segments: [
+      { id: "c2-1", english: "Loaded history.", chinese: "" },
+      { id: "c2-2", english: "Synced while idle.", chinese: "" },
+    ],
+    isLiveCapture: false,
+    showTranslation: true,
+  });
+  assert.equal(result.announcement, null);
+  assert.equal(result.nextState.lastSegmentId, "c2-2");
+
+  // Formatting helper respects showTranslation and trims whitespace.
+  assert.equal(
+    formatTranscriptAnnouncement(
+      { id: "fmt-1", english: "  Hello world. ", chinese: " 你好世界。 " },
+      false,
+    ),
+    "Hello world.",
+  );
+  assert.equal(
+    formatTranscriptAnnouncement(
+      { id: "fmt-1", english: "  Hello world. ", chinese: " 你好世界。 " },
+      true,
+    ),
+    "Hello world. 你好世界。",
+  );
+});
+
+test("live and archive transcript scroll containers expose region landmarks and decouple live announcements", async () => {
+  const [livePageSource, archivePageSource] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  // Live .transcript-scroll has role="region", tabIndex={0}, and aria-label="课堂转写".
+  const liveScrollMatch = livePageSource.match(
+    /<div\s+className="transcript-scroll"[\s\S]*?>/,
+  );
+  assert.ok(liveScrollMatch, "Expected .transcript-scroll container in app/page.tsx");
+  assert.match(liveScrollMatch[0], /role="region"/);
+  assert.match(liveScrollMatch[0], /tabIndex=\{0\}/);
+  assert.match(liveScrollMatch[0], /aria-label="课堂转写"/);
+
+  // Virtualized TranscriptList wrapper does not use role="log" or aria-live="polite".
+  assert.doesNotMatch(livePageSource, /role="log"/);
+  assert.doesNotMatch(livePageSource, /aria-relevant="additions"/);
+  const transcriptScrollToList = livePageSource.slice(
+    livePageSource.indexOf('className="transcript-scroll"'),
+    livePageSource.indexOf("<TranscriptList"),
+  );
+  assert.doesNotMatch(transcriptScrollToList, /aria-live=/);
+
+  // Interim captions stay inside aria-live="off", and live announcements use hidden LiveStatusRegion.
+  assert.match(livePageSource, /\{c\.interim && \(\s*<div aria-live="off">/);
+  assert.match(
+    livePageSource,
+    /<LiveStatusRegion as="div" className="sr-only">\s*\{liveAnnouncement\}\s*<\/LiveStatusRegion>/,
+  );
+
+  // Archive .record-transcript-scroll has role="region", tabIndex={0}, and aria-label="课堂原文".
+  const archiveScrollMatch = archivePageSource.match(
+    /<div\s+className="record-transcript-scroll"[\s\S]*?>/,
+  );
+  assert.ok(
+    archiveScrollMatch,
+    "Expected .record-transcript-scroll container in app/records/[id]/page.tsx",
+  );
+  assert.match(archiveScrollMatch[0], /role="region"/);
+  assert.match(archiveScrollMatch[0], /tabIndex=\{0\}/);
+  assert.match(archiveScrollMatch[0], /aria-label="课堂原文"/);
 });
