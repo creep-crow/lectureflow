@@ -30,6 +30,7 @@ Run all of the following checks from the repository root and confirm each exits 
 | `npm run typecheck` | Runs `tsc --noEmit` across the TypeScript project. | Exits `0` with zero type errors. |
 | `npm run lint` | Runs ESLint across the repository (including `build/` Vite and Worker source files) with `--max-warnings=0`. | Exits `0` with zero errors and zero warnings. |
 | `npm test` | Runs the Node.js unit test suite (`node --test`). | Exits `0` with all tests passing. |
+| `npm run test:endurance` | Runs the accelerated virtual-clock endurance suite (`node --test scripts/endurance.test.mjs`) offline without external API keys. | Exits `0` with all tests passing. |
 | `npm run build` | Builds the application and Cloudflare Worker bundles via `scripts/run-framework.mjs build`. | Exits `0` and produces `dist/`. |
 | `npm run verify:release` | Runs `node scripts/verify-release.mjs` to strip local sidecars and audit `dist/` for leaked runtime secrets or local environment files (`.env`, `.dev.vars`). | Exits `0` and prints `PASS release output contains no configured API keys or local environment files.` |
 
@@ -57,7 +58,15 @@ npm test
 - On Linux/macOS, Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs` are skipped automatically (`process.platform !== 'win32'`).
 - On Windows (`windows-latest`), the full unit test suite executes, including the Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs`.
 
-### 3. Local MCP Smoke Test (`mcp-smoke` on `ubuntu-latest`)
+### 3. Endurance Suite (`endurance-tests` on `ubuntu-latest` and `windows-latest`)
+
+Runs the accelerated 2.5-hour endurance suite in `scripts/endurance.test.mjs` (4 accelerated virtual-clock tests running offline without external API keys):
+
+```sh
+npm run test:endurance
+```
+
+### 4. Local MCP Smoke Test (`mcp-smoke` on `ubuntu-latest`)
 
 Verifies local server bootstrap, `/api/health`, stdio MCP JSON-RPC protocol, HTTP API security and concurrency behavior, and official MCP SDK interoperability across `scripts/test-local-integration.mjs`, `scripts/test-integration.mjs`, and `scripts/test-mcp-sdk.mjs` (all offline without external API keys):
 
@@ -136,6 +145,7 @@ SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci
 npm run typecheck
 npm run lint
 npm test
+npm run test:endurance
 npm run build
 npm run verify:release
 ```
