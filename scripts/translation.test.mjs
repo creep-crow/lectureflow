@@ -326,6 +326,20 @@ const providerUrl = asModule(
     .replace(
       'from "./translation-config"',
       "from " + JSON.stringify(configUrl),
+    )
+    .replace(
+      'from "./provider-usage"',
+      "from " +
+        JSON.stringify(
+          asModule(
+            compile(
+              await readFile(
+                new URL("../lib/provider-usage.ts", import.meta.url),
+                "utf8",
+              ),
+            ),
+          ),
+        ),
     ),
 );
 const provider = await import(providerUrl);
