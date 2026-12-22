@@ -202,6 +202,9 @@ test("packageRelease creates verifiable .zip and .tar.gz archives with expected 
   }
 });
 
+const PINNED_ACTION_RE =
+  /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+$/;
+
 function assertValidReleaseWorkflow(rawContent) {
   const content = String(rawContent).replace(/\r\n/g, "\n");
 
@@ -236,7 +239,7 @@ function assertValidReleaseWorkflow(rawContent) {
   for (const [, target] of usesMatches) {
     assert.match(
       target.trim(),
-      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+$/,
+      PINNED_ACTION_RE,
       `Action must be pinned to a 40-char SHA with version comment: ${target}`,
     );
   }
@@ -265,6 +268,62 @@ function assertValidReleaseWorkflow(rawContent) {
       }
     }
   }
+}
+
+function assertValidCiWorkflow(rawContent) {
+  const content = String(rawContent).replace(/\r\n/g, "\n");
+
+  // Top-level permissions is contents: read only
+  const topLevelSection = content.split(/^jobs:/m)[0];
+  assert.match(topLevelSection, /^permissions:\n\s+contents:\s+read\n/m);
+  assert.doesNotMatch(topLevelSection, /:\s+write\b/);
+
+  // Every uses: line must be pinned to a 40-char commit SHA with a version comment
+  const usesMatches = [...content.matchAll(/^\s*-?\s*uses:\s*(.+)$/gm)];
+  assert.ok(usesMatches.length >= 8, "Expected at least 8 pinned actions in CI workflow");
+  for (const [, target] of usesMatches) {
+    assert.match(
+      target.trim(),
+      PINNED_ACTION_RE,
+      `CI action must be pinned to a 40-char SHA with version comment: ${target}`,
+    );
+  }
+
+  // Every actions/checkout step must disable persisted credentials
+  const lines = content.split("\n");
+  let checkoutCount = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const checkoutMatch = /^(\s*(?:-\s+)?)uses:\s*actions\/checkout@/.exec(lines[i]);
+    if (!checkoutMatch) continue;
+    checkoutCount += 1;
+
+    const stepKeyIndent = checkoutMatch[1].length;
+    let inWith = false;
+    let hasPersistCredentialsFalse = false;
+
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const trimmed = lines[j].trim();
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      const lineIndent = /^(\s*)/.exec(lines[j])[1].length;
+      if (lineIndent < stepKeyIndent) break;
+      if (lineIndent === stepKeyIndent) {
+        if (trimmed.startsWith("-")) break;
+        inWith = /^with:\s*(?:#.*)?$/.test(trimmed);
+        continue;
+      }
+      if (inWith && /^persist-credentials:\s*false\s*(?:#.*)?$/.test(trimmed)) {
+        hasPersistCredentialsFalse = true;
+        break;
+      }
+    }
+
+    assert.equal(
+      hasPersistCredentialsFalse,
+      true,
+      `actions/checkout on line ${i + 1} must set with: persist-credentials: false`,
+    );
+  }
+  assert.ok(checkoutCount >= 4, "Expected at least 4 actions/checkout steps in CI workflow");
 }
 
 test("packageRelease refuses repo root, parent dir, and directories with unrelated files without deleting existing files", async () => {
@@ -360,6 +419,31 @@ test(".github/workflows/release.yml enforces pinned SHAs, least privilege, split
   // Explicitly cover both LF and CRLF line endings on every OS
   assertValidReleaseWorkflow(rawContent.replace(/\r?\n/g, "\n"));
   assertValidReleaseWorkflow(rawContent.replace(/\r?\n/g, "\r\n"));
+});
+
+test(".github/workflows/ci.yml enforces pinned SHAs, least privilege, and persist-credentials: false", async () => {
+  const workflowPath = join(REPO_ROOT, ".github", "workflows", "ci.yml");
+  const rawContent = await readFile(workflowPath, "utf8");
+  assertValidCiWorkflow(rawContent);
+  // Explicitly cover both LF and CRLF line endings on every OS
+  assertValidCiWorkflow(rawContent.replace(/\r?\n/g, "\n"));
+  assertValidCiWorkflow(rawContent.replace(/\r?\n/g, "\r\n"));
+
+  // Regression guards: unpinned tags and missing persist-credentials must fail
+  assert.throws(
+    () =>
+      assertValidCiWorkflow(
+        rawContent.replace(
+          /actions\/checkout@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+/,
+          "actions/checkout@v4",
+        ),
+      ),
+    /must be pinned to a 40-char SHA/,
+  );
+  assert.throws(
+    () => assertValidCiWorkflow(rawContent.replace(/persist-credentials:\s*false/, "fetch-depth: 1")),
+    /must set with: persist-credentials: false/,
+  );
 });
 
 test(
