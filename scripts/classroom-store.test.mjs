@@ -438,6 +438,7 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   );
 
   // Verify EXPLAIN QUERY PLAN for every query executed by saveSegments
+  let saveUpdateStatements = 0;
   for (const sql of saveQueries) {
     assert.ok(
       !/json_each\s*\(\s*[a-z_]+\.translation_group\s*\)/i.test(sql),
@@ -458,8 +459,27 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
         ),
         `Unexpected full-classroom index scan on segments: ${line}\nSQL: ${sql}`,
       );
+      assert.ok(
+        !/SEARCH segments USING INDEX idx_segments_owner_classroom_seq \(owner=\?\)$/i.test(
+          line,
+        ),
+        `Unexpected full-owner index scan on segments: ${line}\nSQL: ${sql}`,
+      );
+    }
+    if (/\bUPDATE\s+segments\b/i.test(sql)) {
+      saveUpdateStatements += 1;
+      assert.ok(
+        plan.some((line) =>
+          /SEARCH segments USING INDEX segments_id_unique \(id=\?\)/i.test(line),
+        ),
+        `Expected UPDATE segments to probe segments_id_unique by id.\nPlan:\n${plan.join("\n")}\nSQL: ${sql}`,
+      );
     }
   }
+  assert.ok(
+    saveUpdateStatements > 0,
+    "Expected saveSegments to execute at least one UPDATE segments statement",
+  );
 
   // Verify translation_anchor_id was set on all 50 rows
   for (let i = 0; i < rows.length; i += 2) {
@@ -506,6 +526,7 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
     refineQueries.length <= 4,
     `Expected <= 4 SQL statements for refineTranslations, got ${refineQueries.length}`,
   );
+  let refineUpdateStatements = 0;
   for (const sql of refineQueries) {
     assert.ok(
       !/json_each\s*\(\s*[a-z_]+\.translation_group\s*\)/i.test(sql),
@@ -526,8 +547,27 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
         ),
         `Unexpected full-classroom index scan on segments: ${line}\nSQL: ${sql}`,
       );
+      assert.ok(
+        !/SEARCH segments USING INDEX idx_segments_owner_classroom_seq \(owner=\?\)$/i.test(
+          line,
+        ),
+        `Unexpected full-owner index scan on segments: ${line}\nSQL: ${sql}`,
+      );
+    }
+    if (/\bUPDATE\s+segments\b/i.test(sql)) {
+      refineUpdateStatements += 1;
+      assert.ok(
+        plan.some((line) =>
+          /SEARCH segments USING INDEX segments_id_unique \(id=\?\)/i.test(line),
+        ),
+        `Expected UPDATE segments to probe segments_id_unique by id.\nPlan:\n${plan.join("\n")}\nSQL: ${sql}`,
+      );
     }
   }
+  assert.ok(
+    refineUpdateStatements > 0,
+    "Expected refineTranslations to execute at least one UPDATE segments statement",
+  );
 
   sqlite.close();
 });
@@ -655,6 +695,67 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
   assert.equal(afterSplit[2].translation_group, "[]");
   assert.equal(afterSplit[2].translation_anchor_id, s2.id);
   assert.equal(afterSplit[3].translation_anchor_id, null);
+
+  // Cross-owner and cross-classroom segment updates must match zero rows and throw HTTP 409
+  const otherOwner = "owner-other";
+  const cOther = await store.createClassroom(otherOwner, "Other Owner Class");
+  const foreignSeg = {
+    id: crypto.randomUUID(),
+    offset_ms: 0,
+    english: "Foreign owner segment",
+    chinese: "他人译文",
+    translation_group: [],
+  };
+  await store.saveSegments(otherOwner, cOther.id, [foreignSeg]);
+
+  await assert.rejects(
+    () =>
+      store.saveSegments(owner, c1.id, [
+        { ...foreignSeg, chinese: "跨用户篡改", translation_group: [foreignSeg.id] },
+      ]),
+    (err) => err.status === 409,
+  );
+  await assert.rejects(
+    () =>
+      store.saveSegments(owner, c1.id, [
+        { ...other, chinese: "跨课堂篡改", translation_group: [other.id] },
+      ]),
+    (err) => err.status === 409,
+  );
+  await assert.rejects(
+    () =>
+      store.refineTranslations(
+        owner,
+        c1.id,
+        [{ id: foreignSeg.id, chinese: foreignSeg.chinese, translation_group: [] }],
+        [{ ids: [foreignSeg.id], translation: "跨用户整理" }],
+      ),
+    (err) => err.status === 409,
+  );
+  await assert.rejects(
+    () =>
+      store.refineTranslations(
+        owner,
+        c1.id,
+        [{ id: other.id, chinese: other.chinese, translation_group: [] }],
+        [{ ids: [other.id], translation: "跨课堂整理" }],
+      ),
+    (err) => err.status === 409,
+  );
+
+  const foreignAfter = sqlite
+    .prepare("SELECT chinese, translation_group, translation_anchor_id FROM segments WHERE id=?")
+    .get(foreignSeg.id);
+  assert.equal(foreignAfter.chinese, "他人译文");
+  assert.equal(foreignAfter.translation_group, "[]");
+  assert.equal(foreignAfter.translation_anchor_id, null);
+
+  const otherAfter = sqlite
+    .prepare("SELECT chinese, translation_group, translation_anchor_id FROM segments WHERE id=?")
+    .get(other.id);
+  assert.equal(otherAfter.chinese, "其他课堂");
+  assert.equal(otherAfter.translation_group, "[]");
+  assert.equal(otherAfter.translation_anchor_id, null);
 
   sqlite.close();
 });

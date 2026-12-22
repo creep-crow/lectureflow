@@ -651,7 +651,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         translation_group=COALESCE(u.translation_group, segments.translation_group),
         translation_anchor_id=u.anchor_id
       FROM updates AS u
-      WHERE segments.id=u.id AND +segments.classroom_id=? AND segments.owner=?
+      WHERE segments.id=u.id AND +segments.classroom_id=? AND +segments.owner=?
         AND EXISTS (SELECT 1 FROM permitted)`,
     )
     .bind(
@@ -826,7 +826,7 @@ export async function refineTranslations(
       translation_group=d.translation_group,
       translation_anchor_id=d.translation_anchor_id
     FROM desired AS d
-    WHERE segments.id=d.id AND +segments.classroom_id=? AND segments.owner=?
+    WHERE segments.id=d.id AND +segments.classroom_id=? AND +segments.owner=?
     AND EXISTS (SELECT 1 FROM permitted)
   `,
     )
