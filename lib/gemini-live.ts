@@ -46,6 +46,55 @@ function isWordBoundaryPrefix(full: string, prefix: string): boolean {
 
 const SENTENCE_END_RE = /[.!?]["')\]]*$/;
 
+function isCompletedClauseRevision(
+  prevTokens: WordToken[],
+  nextTokens: WordToken[],
+  lcp: number,
+): boolean {
+  let lcs = 0;
+  const maxSuffix = Math.min(prevTokens.length - lcp, nextTokens.length - lcp);
+  while (
+    lcs < maxSuffix &&
+    prevTokens[prevTokens.length - 1 - lcs].norm ===
+      nextTokens[nextTokens.length - 1 - lcs].norm
+  ) {
+    lcs++;
+  }
+
+  const shared = lcp + lcs;
+  const prevDiff = prevTokens.length - shared;
+  const nextDiff = nextTokens.length - shared;
+  const maxDiff = Math.max(prevDiff, nextDiff);
+  const maxWords = Math.max(prevTokens.length, nextTokens.length);
+  const sharedRatio = shared / maxWords;
+
+  // Localized single-token edit on a high-overlap clause (e.g. 4/5 or 5/6 tokens shared).
+  if (maxDiff <= 1 && sharedRatio >= 0.8) {
+    return true;
+  }
+
+  // Localized numeric/unit correction (e.g. "Give 50 milliliters." -> "Give 50 ml.",
+  // "Do not exceed 0.25mg." -> "Do not exceed 0.25 mg.", "We need 5 liters." -> "We need 50 liters.").
+  const hasNumericContext =
+    /\d/.test(prevTokens[lcp - 1].norm) ||
+    prevTokens
+      .slice(lcp, prevTokens.length - lcs)
+      .some((t) => /\d/.test(t.norm)) ||
+    nextTokens
+      .slice(lcp, nextTokens.length - lcs)
+      .some((t) => /\d/.test(t.norm));
+  if (hasNumericContext && maxDiff <= 2 && sharedRatio >= 0.6) {
+    return true;
+  }
+
+  // Trailing-word trim on a completed clause.
+  if (nextDiff === 0 && prevDiff === 1 && sharedRatio >= 0.75) {
+    return true;
+  }
+
+  return false;
+}
+
 export function mergeIncremental(prev: string, next: string): string {
   const prevTrimmed = prev.trim();
   const nextTrimmed = next.trim();
@@ -59,6 +108,15 @@ export function mergeIncremental(prev: string, next: string): string {
     return prev + next;
   }
 
+  // Handle exact shorter word-boundary prefixes first so stale prefixes
+  // (e.g. "Hello world today." -> "Hello world") never duplicate.
+  if (
+    nextTrimmed.length < prevTrimmed.length &&
+    isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
+  ) {
+    return prev;
+  }
+
   const prevTokens = tokenizeWords(prevTrimmed);
   const nextTokens = tokenizeWords(nextTrimmed);
   const minWords = Math.min(prevTokens.length, nextTokens.length);
@@ -69,20 +127,13 @@ export function mergeIncremental(prev: string, next: string): string {
 
   if (lcp >= 2) {
     // When prev already ends a complete sentence and next diverges before
-    // covering all of prev with only a short shared opener (e.g.
-    // "We need oxygen." + "We need water."), append the new clause instead
-    // of overwriting the completed sentence.
-    const isShortSharedClauseOpener =
-      SENTENCE_END_RE.test(prevTrimmed) &&
-      lcp < prevTokens.length &&
-      lcp < 3;
-    if (!isShortSharedClauseOpener) {
-      if (
-        nextTokens.length < prevTokens.length &&
-        isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
-      ) {
-        return prev;
+    // covering all of prev, only replace when next is a localized revision
+    // rather than a substantially divergent new clause.
+    if (SENTENCE_END_RE.test(prevTrimmed) && lcp < prevTokens.length) {
+      if (isCompletedClauseRevision(prevTokens, nextTokens, lcp)) {
+        return next;
       }
+    } else {
       return next;
     }
   }

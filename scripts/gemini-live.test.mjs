@@ -1715,13 +1715,29 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     "Do not exceed 0.25 mg.",
   );
   assert.equal(
+    mergeIncremental("Give 50 milliliters.", "Give 50 ml."),
+    "Give 50 ml.",
+  );
+  assert.equal(
+    mergeIncremental("We need 5 liters.", "We need 50 liters."),
+    "We need 50 liters.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
     mergeIncremental("We use gradient descent to", "We use gradient descent."),
     "We use gradient descent.",
   );
-  // Stale shorter exact word-boundary prefix keeps the longer cumulative text.
+  // Stale shorter exact word-boundary prefix keeps the longer cumulative text (including completed sentences).
   assert.equal(
     mergeIncremental("Hello world today", "Hello world"),
     "Hello world today",
+  );
+  assert.equal(
+    mergeIncremental("Hello world today.", "Hello world"),
+    "Hello world today.",
   );
   // Single-word cumulative growth and punctuation revision replace cleanly.
   assert.equal(mergeIncremental("Hello", "Hello world"), "Hello world");
@@ -1741,10 +1757,24 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     "This is a test. This is a drill.",
   );
 
-  // Completed sentences followed by a new clause with a short shared opener also append.
+  // Completed sentences followed by substantially divergent clauses append regardless of shared prefix length.
   assert.equal(
     mergeIncremental("We need oxygen.", "We need water."),
     "We need oxygen. We need water.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "We need more oxygen in the operating room.",
+      "We need more water in the recovery area.",
+    ),
+    "We need more oxygen in the operating room. We need more water in the recovery area.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "In the first experiment we observed rapid cooling.",
+      "In the first experiment we measured high pressure.",
+    ),
+    "In the first experiment we observed rapid cooling. In the first experiment we measured high pressure.",
   );
 
   // Identical short delta repeats append cleanly instead of being dropped.
@@ -1895,6 +1925,63 @@ test("GeminiLive merges revised clauses, preserves delta clauses and repetitions
       "Short confirmation.",
     ]);
     assert.equal(interims.at(-1), "");
+
+    // 7. Distinct completed clauses with >= 3 shared opener words keep both clauses.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We need more oxygen in the operating room.",
+          finished: false,
+        },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We need more water in the recovery area.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.equal(
+      finals.at(-1),
+      "We need more oxygen in the operating room. We need more water in the recovery area.",
+    );
+
+    // 8. Stale shorter boundary prefix after a completed sentence does not duplicate.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Hello world today.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Hello world", finished: true },
+      },
+    });
+    await tick();
+    assert.equal(finals.at(-1), "Hello world today.");
+
+    // 9. Unfinished-clause correction replaces cleanly.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We use gradient descent to",
+          finished: false,
+        },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We use gradient descent.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.equal(finals.at(-1), "We use gradient descent.");
   } finally {
     await live.cleanup();
     env.restore();
