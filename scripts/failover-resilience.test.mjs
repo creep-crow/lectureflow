@@ -19,6 +19,7 @@ async function compile(path) {
 }
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const liveUrl = asModule(
   (await compile("../lib/gemini-live.ts")).replace(
     'from "./mic-capture"',
@@ -26,10 +27,9 @@ const liveUrl = asModule(
   ),
 );
 const chunksUrl = asModule(
-  (await compile("../lib/gemini-chunks.ts")).replace(
-    'from "./mic-capture"',
-    "from " + JSON.stringify(micUrl),
-  ),
+  (await compile("../lib/gemini-chunks.ts"))
+    .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
 const failoverUrl = asModule(
   (await compile("../lib/gemini-failover.ts"))
