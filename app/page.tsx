@@ -1000,7 +1000,7 @@ export default function Home() {
                 <Sparkles size={18} aria-hidden="true" />
                 学习助手
               </h2>
-              <span className="ai-label">Agent + MCP</span>
+              <span className="ai-label">AI 学习助手</span>
             </div>
             <Tabs
               value={activeTab}
@@ -1075,11 +1075,11 @@ export default function Home() {
                       </div>
                     ))}
                     <button className="dark-btn" onClick={() => openMcp(true)}>
-                      <Plug size={16} aria-hidden="true" />
-                      通过 Agent 总结
+                      <Sparkles size={16} aria-hidden="true" />
+                      AI 课堂总结
                       <ArrowUpRight size={15} aria-hidden="true" />
                     </button>
-                    <small>Gemini 转写 · 所选模型翻译 · Agent 总结</small>
+                    <small>Gemini 转写 · 所选模型翻译 · AI 助手总结</small>
                   </div>
                 )}
               </TabsContent>
@@ -1154,6 +1154,10 @@ export default function Home() {
         classroom={c.current}
         demo={c.demo}
         unsaved={c.unsaved}
+        notesDirty={c.dirty}
+        notesSaveState={c.notesSaveState}
+        notesConflict={c.notesConflict}
+        onRetryNotesSave={c.saveNotes}
         onError={c.setError}
       />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
