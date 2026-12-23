@@ -850,17 +850,44 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     }
     export async function translationFetch(_conn, _path, payload) {
       globalThis.__capturedTranslatePayloads.push(payload);
-      return { choices: [{ message: { content: "仅译当前句" } }] };
+      const next = globalThis.__mockTranslateResponses?.shift();
+      const content = next ?? "因为其不可逆，仅译当前句";
+      return { choices: [{ message: { content } }] };
     }
     export function completionText(data) {
       return data.choices[0].message.content;
     }
     export function completionResult(data) {
-      return { text: data.choices[0].message.content, usage: {} };
+      return { text: data.choices[0].message.content, usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, reasoningTokens: null, audioTokens: null } };
     }
   `);
-  const routeStreamUrl = asModule(
-    `export function translationStreamResponse() { return new Response("stream"); }`,
+  const routeStreamUrl = asModule(`
+    export function translationStreamResponse(run) {
+      const stream = new ReadableStream({
+        async start(controller) {
+          const result = await run(() => {}, new AbortController().signal);
+          controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify({ type: "result", data: result }) + "\\n\\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+    }
+  `);
+  const routeSemanticUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/semantic-translation.ts", import.meta.url),
+        "utf8",
+      ),
+    ),
+  );
+  const routeUsageUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/provider-usage.ts", import.meta.url),
+        "utf8",
+      ),
+    ),
   );
   const routeUsageStoreUrl = asModule(
     `export async function recordProviderUsage() { return false; }
@@ -891,12 +918,21 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
         "from " + JSON.stringify(routeStreamUrl),
       )
       .replace(
+        'from "@/lib/semantic-translation"',
+        "from " + JSON.stringify(routeSemanticUrl),
+      )
+      .replace(
+        'from "@/lib/provider-usage"',
+        "from " + JSON.stringify(routeUsageUrl),
+      )
+      .replace(
         'from "@/lib/usage-store"',
         "from " + JSON.stringify(routeUsageStoreUrl),
       ),
   );
   const { POST } = await import(translateRouteUrl);
   globalThis.__capturedTranslatePayloads = captured;
+  globalThis.__mockTranslateResponses = [];
   try {
     // 1. Request with both completed context and in-flight English lookback
     const res = await POST(
@@ -913,7 +949,7 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
       }),
     );
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { translation: "仅译当前句" });
+    assert.deepEqual(await res.json(), { translation: "因为其不可逆，仅译当前句" });
     assert.equal(captured.length, 1);
 
     const [systemMsg, userMsg] = captured[0].messages;
@@ -975,7 +1011,90 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     );
     assert.equal(resStructuredTooLarge.status, 400);
     assert.equal(captured.length, 2);
+
+    // 5. Corrupted draft triggers exactly 1 bounded retry with fidelity feedback and returns clean translation when fixed
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "超过 0.25 毫克。",
+      "不要超过 0.25 毫克。",
+    ];
+    const resRetryFixed = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do not exceed 0.25 mg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resRetryFixed.status, 200);
+    assert.deepEqual(await resRetryFixed.json(), {
+      translation: "不要超过 0.25 毫克。",
+    });
+    assert.equal(captured.length, 2);
+    const retryUserPayload = JSON.parse(captured[1].messages[1].content);
+    assert.equal(retryUserPayload.PREVIOUS_DRAFT, "超过 0.25 毫克。");
+    assert.ok(
+      retryUserPayload.FIDELITY_ISSUES.some(
+        (issue) => issue.code === "negation_polarity_loss",
+      ),
+    );
+
+    // 6. Persistent fidelity failure caps retries at 1 (2 total calls) and returns fidelityPassed: false
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "不要超过 0.25 克。",
+      "不要超过 0.25 克。",
+    ];
+    const resRetryUnresolved = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do not exceed 0.25 mg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resRetryUnresolved.status, 200);
+    const unresolvedBody = await resRetryUnresolved.json();
+    assert.equal(captured.length, 2, "must cap retries to 1 attempt");
+    assert.equal(unresolvedBody.translation, "不要超过 0.25 克。");
+    assert.equal(unresolvedBody.fidelityPassed, false);
+    assert.ok(
+      unresolvedBody.fidelityIssues.some(
+        (issue) => issue.code === "unit_mismatch",
+      ),
+    );
+
+    // 7. Streaming mode preserves SSE result contract with bounded retry and fidelityPassed: false
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "超过 0.25 毫克。",
+      "超过 0.25 毫克。",
+    ];
+    const resStreamUnresolved = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do not exceed 0.25 mg.",
+          context: "[]",
+          stream: true,
+        }),
+      }),
+    );
+    assert.equal(resStreamUnresolved.status, 200);
+    const sseText = await resStreamUnresolved.text();
+    const match = sseText.match(/data: (.+)\n\n/);
+    assert.ok(match);
+    const sseEvent = JSON.parse(match[1]);
+    assert.equal(sseEvent.type, "result");
+    assert.equal(sseEvent.data.fidelityPassed, false);
+    assert.equal(captured.length, 2);
   } finally {
     delete globalThis.__capturedTranslatePayloads;
+    delete globalThis.__mockTranslateResponses;
   }
 });

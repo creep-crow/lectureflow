@@ -1507,3 +1507,71 @@ test("Re-marking an unfinished fragment dirty while polish() is in flight preser
     f.translator.dispose();
   }
 });
+
+test("Standalone drafts failing fidelity validation route to refinement while valid standalone drafts still skip refinement", async () => {
+  // 1. Plain-string corrupted standalone draft (polarity dropped) triggers refinement
+  const f1 = fixture(
+    {
+      translate: async (fragment) =>
+        fragment.id === "u1" ? "超过 0.25 毫克。" : "不要超过 0.25 毫克。",
+      refine: async (window) => {
+        f1.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "不要超过 0.25 毫克。",
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 1, maxWait: 10 },
+  );
+  try {
+    f1.append("u1", "Do not exceed 0.25 mg.");
+    await f1.translator.finish();
+    assert.equal(f1.refines.length, 1, "corrupted standalone draft must trigger refinement");
+    assert.deepEqual(
+      f1.refines[0].fragments.map((r) => r.id),
+      ["u1"],
+    );
+    assert.equal(f1.rows()[0].chinese, "不要超过 0.25 毫克。");
+
+    // Subsequent valid standalone sentence skips refinement with zero extra calls
+    f1.append("u2", "Do not exceed 0.25 mg.");
+    await f1.translator.finish();
+    assert.equal(f1.refines.length, 1, "valid standalone draft must skip refinement");
+    assert.equal(f1.rows()[1].chinese, "不要超过 0.25 毫克。");
+  } finally {
+    f1.translator.dispose();
+  }
+
+  // 2. Structured { translation, fidelityPassed: false } from /api/translate forces refinement
+  const f2 = fixture(
+    {
+      translate: async () => ({
+        translation: "不要超过 0.25 毫克。",
+        fidelityPassed: false,
+      }),
+      refine: async (window) => {
+        f2.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "切勿超过 0.25 毫克。",
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 1, maxWait: 10 },
+  );
+  try {
+    f2.append("u3", "Do not exceed 0.25 mg.");
+    await f2.translator.finish();
+    assert.equal(f2.refines.length, 1, "fidelityPassed: false must mark standalone fragment dirty");
+    assert.equal(f2.rows()[0].chinese, "切勿超过 0.25 毫克。");
+  } finally {
+    f2.translator.dispose();
+  }
+});

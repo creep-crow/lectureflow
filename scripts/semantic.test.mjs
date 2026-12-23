@@ -606,3 +606,177 @@ test("Numeric fidelity distinguishes metric units and identifiers from standalon
     assert.doesNotThrow(() => validateTranslationFidelity(f, g));
   }
 });
+
+test("Negation polarity check catches dropped negation and accepts valid negated Chinese phrasings", () => {
+  const dropped = checkTranslationFidelity(
+    [{ id: "u1", text: "Do not exceed 0.25 mg." }],
+    [{ ids: ["u1"], translation: "超过 0.25 毫克。" }],
+  );
+  assert.ok(
+    dropped.some((i) => i.code === "negation_polarity_loss"),
+    "should report negation_polarity_loss when negation is dropped",
+  );
+  assert.throws(() =>
+    validateTranslationFidelity(
+      [{ id: "u1", text: "Do not exceed 0.25 mg." }],
+      [{ ids: ["u1"], translation: "超过 0.25 毫克。" }],
+    ),
+  );
+
+  const validNegations = [
+    "不要超过 0.25 毫克。",
+    "请勿超过 0.25 毫克。",
+    "切勿超过 0.25 毫克。",
+    "不得超过 0.25 毫克。",
+    "别超过 0.25 毫克。",
+    "禁止超过 0.25 毫克。",
+    "避免超过 0.25 毫克。",
+  ];
+  for (const chinese of validNegations) {
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: "u1", text: "Do not exceed 0.25 mg." }],
+        [{ ids: ["u1"], translation: chinese }],
+      ),
+      [],
+      `expected valid negated phrasing to pass: "${chinese}"`,
+    );
+  }
+});
+
+test("Measurement unit check flags unit mismatches and accepts equivalent Chinese/symbol units", () => {
+  const wrongUnitCases = [
+    {
+      english: "Do not exceed 0.25 mg.",
+      chinese: "不要超过 0.25 克。",
+    },
+    {
+      english: "Add 5 mL of buffer.",
+      chinese: "加入 5 升缓冲液。",
+    },
+    {
+      english: "Latency is 20 ms.",
+      chinese: "延迟是 20 秒。",
+    },
+    {
+      english: "The signal oscillates at 60 Hz.",
+      chinese: "信号以 60 千赫振荡。",
+    },
+    {
+      english: "The speed is 3e8 m/s.",
+      chinese: "速度是 3e8 千米每小时。",
+    },
+    {
+      english: "Accuracy reached 95%.",
+      chinese: "准确率达到了 95。",
+    },
+  ];
+  for (let i = 0; i < wrongUnitCases.length; i++) {
+    const { english, chinese } = wrongUnitCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `um${i}`, text: english }],
+      [{ ids: [`um${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  const validUnitCases = [
+    { english: "Do not exceed 0.25 mg.", chinese: "不要超过 0.25 毫克。" },
+    { english: "Do not exceed 0.25 mg.", chinese: "不要超过 0.25 mg。" },
+    { english: "Add 5 mL of buffer.", chinese: "加入 5 毫升缓冲液。" },
+    { english: "Latency is 20 ms.", chinese: "延迟是 20 毫秒。" },
+    { english: "The signal oscillates at 60 Hz.", chinese: "信号以 60 赫兹振荡。" },
+    { english: "The speed is 3e8 m/s.", chinese: "速度是 3×10^8 米每秒。" },
+    { english: "The speed is 3e8 m/s.", chinese: "速度是 3亿 米/秒。" },
+    { english: "Accuracy reached 95%.", chinese: "准确率达到了 95%。" },
+  ];
+  for (let i = 0; i < validUnitCases.length; i++) {
+    const { english, chinese } = validUnitCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `uv${i}`, text: english }],
+        [{ ids: [`uv${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid unit translation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Numeric extraction handles signed values, leading decimals, scientific notation, and scoped Chinese ambiguity", () => {
+  // u2: signed negative number
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "u2", text: "The temperature is -5 degrees." }],
+      [{ ids: ["u2"], translation: "温度是 5 度。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+  );
+  for (const validNeg of ["温度是 -5 度。", "温度是负5度。", "温度是零下5度。", "温度是零下五度。"]) {
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: "u2", text: "The temperature is -5 degrees." }],
+        [{ ids: ["u2"], translation: validNeg }],
+      ),
+      [],
+      `expected valid negative translation to pass: "${validNeg}"`,
+    );
+  }
+  // Ranges like 5-10 must not treat 10 as -10
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "r1", text: "Wait 5-10 minutes." }],
+      [{ ids: ["r1"], translation: "等待 5 到 10 分钟。" }],
+    ),
+    [],
+  );
+
+  // u3: leading decimal .25
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "u3", text: "Use .25 mg per dose." }],
+      [{ ids: ["u3"], translation: "每次使用 250 毫克。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+  );
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "u3", text: "Use .25 mg per dose." }],
+      [{ ids: ["u3"], translation: "每次使用 0.25 毫克。" }],
+    ),
+    [],
+  );
+
+  // u4 & u5: scientific notation 1e-4 -> 0.0001 passes, 3e8 -> 999 fails
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "u4", text: "Set the tolerance to 1e-4." }],
+      [{ ids: ["u4"], translation: "将容差设为 0.0001。" }],
+    ),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "u5", text: "Light travels at 3e8 m/s." }],
+      [{ ids: ["u5"], translation: "光速为 999 米/秒。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+  );
+
+  // u6: scoped ambiguous Chinese numeric phrasing does not suppress unrelated numeric errors
+  const u6Issues = checkTranslationFidelity(
+    [{ id: "u6", text: "That is half, do not exceed 0.25 mg." }],
+    [{ ids: ["u6"], translation: "那是一半，不要超过 25 毫克。" }],
+  );
+  assert.ok(
+    u6Issues.some((i) => i.code === "missing_numeric_token"),
+    "一半 must not suppress missing_numeric_token for 0.25 -> 25",
+  );
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "u6", text: "That is half, do not exceed 0.25 mg." }],
+      [{ ids: ["u6"], translation: "那是一半，不要超过 0.25 毫克。" }],
+    ),
+    [],
+  );
+});

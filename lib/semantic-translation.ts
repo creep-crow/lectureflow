@@ -70,7 +70,9 @@ export type FidelityIssueCode =
   | "untranslated_passthrough"
   | "missing_numeric_token"
   | "severe_truncation"
-  | "duplicate_adjacent_passage";
+  | "duplicate_adjacent_passage"
+  | "negation_polarity_loss"
+  | "unit_mismatch";
 
 export type FidelityIssue = {
   code: FidelityIssueCode;
@@ -82,6 +84,12 @@ export type FidelityIssue = {
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/g;
 const FILLER_RE = /\b(?:uh|um|erm|you know|i mean)\b/gi;
 const DUP_STRIP_RE = /[\s\u3000，。！？、；：“”‘’（）《》【】,.!?;:'"()[\]{}\-—…·]/g;
+
+const EN_NEGATION_CUE_RE =
+  /\b(?:not|never|cannot|can['’]t|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|mustn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|hasn['’]t|haven['’]t|hadn['’]t|needn['’]t|ain['’]t|neither|nor|nobody|nothing|nowhere|none|without)\b|\bno\b(?!\s*\.\s*\d)/i;
+
+const ZH_NEGATION_MARKER_RE =
+  /[不没沒非未别別勿莫否]|无(?!穷|限|尽|垠)|無(?!窮|限|盡|垠)|禁止|严禁|嚴禁|切忌|避免|杜绝|杜絕|拒绝|拒絕|缺少|缺乏|以免|免得|免于|免於|难怪|難怪/;
 
 const SUPERSCRIPT_SUBSCRIPT_MAP: Record<string, string> = {
   "⁰": "0",
@@ -104,6 +112,8 @@ const SUPERSCRIPT_SUBSCRIPT_MAP: Record<string, string> = {
   "₇": "7",
   "₈": "8",
   "₉": "9",
+  "⁺": "+",
+  "⁻": "-",
 };
 
 const CN_DIGIT_VALUES: Record<string, number> = {
@@ -180,8 +190,11 @@ const CN_DIGIT_CLASS = "零〇一壹二两兩俩贰貳三叁參四肆五伍六�
 const CN_UNIT_CLASS = "十拾百佰千仟万萬亿億";
 const CN_INT_CLASS = `${CN_DIGIT_CLASS}${CN_UNIT_CLASS}`;
 
+const SIGNED_ARABIC_BODY =
+  "(?:(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?)";
+
 const CN_FRACTION_RE = new RegExp(
-  `([${CN_INT_CLASS}]+|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)分之([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
+  `((?:负|負|(?<![a-zA-Z0-9_.)\\]])-)?)(?:\\s*)([${CN_INT_CLASS}]+|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)分之([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
   "g",
 );
 
@@ -191,38 +204,340 @@ const CN_METRIC_UNIT_PATTERN =
 const CN_METRIC_UNIT_START_RE = new RegExp(`^${CN_METRIC_UNIT_PATTERN}`);
 
 const ARABIC_WITH_CN_METRIC_UNIT_RE = new RegExp(
-  `(?<![a-zA-Z0-9_.])((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)\\s*${CN_METRIC_UNIT_PATTERN}`,
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)?\\s*${SIGNED_ARABIC_BODY})\\s*${CN_METRIC_UNIT_PATTERN}`,
   "g",
 );
 
-const TRANSLATION_ENGLISH_SCALE_RE =
-  /(?<![a-zA-Z0-9_.])((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)\s+(hundred|thousand|million|billion|trillion)\b/gi;
+const TRANSLATION_ENGLISH_SCALE_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)?\\s*${SIGNED_ARABIC_BODY})\\s+(hundred|thousand|million|billion|trillion)\\b`,
+  "gi",
+);
 
-const MIXED_SCALE_RE =
-  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])/g;
+const MIXED_SCALE_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)?\\s*${SIGNED_ARABIC_BODY})\\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])`,
+  "g",
+);
 
-const ARABIC_NUMBER_RE =
-  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)|(?<![a-zA-Z0-9_])\.\d+(?!\.\d)(?![a-zA-Z]*[_\d])/g;
+const SCIENTIFIC_TEN_POWER_RE =
+  /(?<![a-zA-Z0-9_.])((?:负|負|零下)?\s*(?:(?<![a-zA-Z0-9_.)\]])[+-])?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX*]\s*10(?:\^([+-]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))/g;
+
+const ARABIC_NUMBER_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)`,
+  "g",
+);
 
 const CN_NUMERAL_RE = new RegExp(
-  `(?:[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)?|[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)`,
+  `(?:(?:负|負|零下)\\s*)?(?:[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)?|[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)`,
   "g",
 );
 
-const AMBIGUOUS_CN_NUMERIC_RE =
-  /(?:一半|半数|半个|个半|倍半|[一二两三四五六七八九十百千万]半|[零一二两三四五六七八九十百千万][个年天月周倍]半|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交])|[\d一二两三四五六七八九十百千万](?:兆(?!(?:字节|比特|赫|瓦|帕|焦|电子伏|欧|伏|安|牛|吨|克))|京)|[廿卅])/;
+const CN_AMBIGUOUS_HALF_RE = /(?:一半|半数|半个)/g;
+const CN_AMBIGUOUS_CHENG_RE =
+  /([一二两三四五六七八九十])成(?![功立为长本果员分熟绩交])/g;
+const CN_AMBIGUOUS_PLUS_HALF_RE =
+  /([零一二两三四五六七八九十百千万]+)(?:[个年天月周倍])半|([一二两三四五六七八九十百千万])半/g;
+const CN_AMBIGUOUS_ZHAO_JING_RE =
+  /((?:\d+(?:\.\d+)?)|[一二两三四五六七八九十百千万]+)\s*(兆(?!(?:字节|比特|赫|瓦|帕|焦|电子伏|欧|伏|安|牛|吨|克))|京)/g;
+const CN_AMBIGUOUS_NIAN_SA_RE = /[廿卅]/g;
 
 const SOURCE_NUMERIC_RE =
-  /(?<![a-zA-Z0-9_.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
+  /(?<![a-zA-Z0-9_.])(?:(?<![a-zA-Z0-9_.)\]])[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|(?<![a-zA-Z0-9_])\.\d+)(?:[eE][+-]?\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
+
+type UnitSpec = {
+  id: string;
+  dimension: string;
+  siFactor: number;
+  enPattern: RegExp;
+  zhPattern: RegExp;
+};
+
+const UNIT_SPECS: readonly UnitSpec[] = [
+  // Rate / compound units (must precede simple units like m, s, mg, kg)
+  {
+    id: "m/s",
+    dimension: "speed",
+    siFactor: 1,
+    enPattern: /^(?:m\/s|m·s\^-1|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
+    zhPattern: /(?:米每秒|米\/秒|米／秒|(?<![a-zA-Z])m\/s(?![a-zA-Z]))/i,
+  },
+  {
+    id: "km/h",
+    dimension: "speed",
+    siFactor: 1 / 3.6,
+    enPattern: /^(?:km\/h|km\/hr|kph|kilometers?\s+per\s+hour|kilometres?\s+per\s+hour)(?![a-zA-Z])/i,
+    zhPattern: /(?:千米每小时|公里每小时|千米\/小时|公里\/小时|(?<![a-zA-Z])(?:km\/h|km\/hr|kph)(?![a-zA-Z]))/i,
+  },
+  {
+    id: "mph",
+    dimension: "speed",
+    siFactor: 0.44704,
+    enPattern: /^(?:mph|miles?\s+per\s+hour)(?![a-zA-Z])/i,
+    zhPattern: /(?:英里每小时|英里\/小时|迈|(?<![a-zA-Z])mph(?![a-zA-Z]))/i,
+  },
+  {
+    id: "mg/mL",
+    dimension: "concentration",
+    siFactor: 1,
+    enPattern: /^(?:mg\/m[lL])(?![a-zA-Z])/,
+    zhPattern: /(?:毫克每毫升|毫克\/毫升|(?<![a-zA-Z])mg\/m[lL](?![a-zA-Z]))/,
+  },
+  {
+    id: "mg/kg",
+    dimension: "dosage",
+    siFactor: 1,
+    enPattern: /^(?:mg\/kg)(?![a-zA-Z])/,
+    zhPattern: /(?:毫克每千克|毫克\/千克|毫克每公斤|毫克\/公斤|(?<![a-zA-Z])mg\/kg(?![a-zA-Z]))/,
+  },
+  {
+    id: "Gbps",
+    dimension: "bitrate",
+    siFactor: 1e9,
+    enPattern: /^(?:Gbps|Gb\/s)(?![a-zA-Z])/,
+    zhPattern: /(?:吉比特每秒|千兆比特每秒|(?<![a-zA-Z])(?:Gbps|Gb\/s)(?![a-zA-Z]))/,
+  },
+  {
+    id: "Mbps",
+    dimension: "bitrate",
+    siFactor: 1e6,
+    enPattern: /^(?:Mbps|Mb\/s)(?![a-zA-Z])/,
+    zhPattern: /(?:兆比特每秒|(?<![a-zA-Z])(?:Mbps|Mb\/s)(?![a-zA-Z]))/,
+  },
+  {
+    id: "MB/s",
+    dimension: "byterate",
+    siFactor: 1e6,
+    enPattern: /^(?:MB\/s)(?![a-zA-Z])/,
+    zhPattern: /(?:兆字节每秒|(?<![a-zA-Z])MB\/s(?![a-zA-Z]))/,
+  },
+  {
+    id: "KB/s",
+    dimension: "byterate",
+    siFactor: 1e3,
+    enPattern: /^(?:[kK]B\/s)(?![a-zA-Z])/,
+    zhPattern: /(?:千字节每秒|(?<![a-zA-Z])[kK]B\/s(?![a-zA-Z]))/,
+  },
+  // Mass
+  {
+    id: "ug",
+    dimension: "mass",
+    siFactor: 1e-6,
+    enPattern: /^(?:(?:[uμµ]g|mcg)|micrograms?)(?![a-zA-Z])/i,
+    zhPattern: /(?:微克|(?<![a-zA-Z])(?:[uμµ]g|mcg)(?![a-zA-Z]))/i,
+  },
+  {
+    id: "mg",
+    dimension: "mass",
+    siFactor: 1e-3,
+    enPattern: /^(?:mg(?![a-zA-Z])|milligrams?(?![a-zA-Z]))/i,
+    zhPattern: /(?:毫克|(?<![a-zA-Z])mg(?![a-zA-Z]))/,
+  },
+  {
+    id: "kg",
+    dimension: "mass",
+    siFactor: 1e3,
+    enPattern: /^(?:kg(?![a-zA-Z])|kilograms?(?![a-zA-Z]))/i,
+    zhPattern: /(?:千克|公斤|(?<![a-zA-Z])kg(?![a-zA-Z]))/i,
+  },
+  {
+    id: "g",
+    dimension: "mass",
+    siFactor: 1,
+    enPattern: /^(?:g(?![a-zA-Z/])|grams?(?![a-zA-Z]))/,
+    zhPattern: /(?:(?<![毫微千公])克|(?<![a-zA-Z])g(?![a-zA-Z/]))/,
+  },
+  // Volume
+  {
+    id: "uL",
+    dimension: "volume",
+    siFactor: 1e-6,
+    enPattern: /^(?:[uμµ][lL](?![a-zA-Z])|microlit(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:微升|(?<![a-zA-Z])[uμµ][lL](?![a-zA-Z]))/i,
+  },
+  {
+    id: "mL",
+    dimension: "volume",
+    siFactor: 1e-3,
+    enPattern: /^(?:m[lL](?![a-zA-Z])|millilit(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:毫升|(?<![a-zA-Z])m[lL](?![a-zA-Z]))/,
+  },
+  {
+    id: "L",
+    dimension: "volume",
+    siFactor: 1,
+    enPattern: /^(?:L(?![a-zA-Z/])|lit(?:er|re)s?(?![a-zA-Z]))/,
+    zhPattern: /(?:(?<![毫微千百])升|(?<![a-zA-Z])L(?![a-zA-Z/]))/,
+  },
+  // Time
+  {
+    id: "ns",
+    dimension: "time",
+    siFactor: 1e-9,
+    enPattern: /^(?:ns(?![a-zA-Z])|nanoseconds?(?![a-zA-Z]))/i,
+    zhPattern: /(?:纳秒|(?<![a-zA-Z])ns(?![a-zA-Z]))/,
+  },
+  {
+    id: "us",
+    dimension: "time",
+    siFactor: 1e-6,
+    enPattern: /^(?:[uμµ]s(?![a-zA-Z])|microseconds?(?![a-zA-Z]))/i,
+    zhPattern: /(?:微秒|(?<![a-zA-Z])[uμµ]s(?![a-zA-Z]))/,
+  },
+  {
+    id: "ms",
+    dimension: "time",
+    siFactor: 1e-3,
+    enPattern: /^(?:ms(?![a-zA-Z])|milliseconds?(?![a-zA-Z]))/i,
+    zhPattern: /(?:毫秒|(?<![a-zA-Z])ms(?![a-zA-Z]))/,
+  },
+  {
+    id: "min",
+    dimension: "time",
+    siFactor: 60,
+    enPattern: /^(?:mins?(?![a-zA-Z])|minutes?(?![a-zA-Z]))/i,
+    zhPattern: /(?:分钟|分(?!之)|(?<![a-zA-Z])mins?(?![a-zA-Z]))/i,
+  },
+  {
+    id: "h",
+    dimension: "time",
+    siFactor: 3600,
+    enPattern: /^(?:hrs?(?![a-zA-Z])|hours?(?![a-zA-Z]))/i,
+    zhPattern: /(?:小时|钟头|(?<![a-zA-Z])hrs?(?![a-zA-Z]))/i,
+  },
+  {
+    id: "s",
+    dimension: "time",
+    siFactor: 1,
+    enPattern: /^(?:secs?(?![a-zA-Z])|seconds?(?![a-zA-Z]))/i,
+    zhPattern: /(?:(?<![纳微毫每/／])秒|(?<![a-zA-Z])(?:secs?|s)(?![a-zA-Z/]))/i,
+  },
+  // Frequency
+  {
+    id: "GHz",
+    dimension: "frequency",
+    siFactor: 1e9,
+    enPattern: /^(?:GHz(?![a-zA-Z])|gigahertz(?![a-zA-Z]))/i,
+    zhPattern: /(?:千兆赫兹?|吉赫兹?|(?<![a-zA-Z])GHz(?![a-zA-Z]))/i,
+  },
+  {
+    id: "MHz",
+    dimension: "frequency",
+    siFactor: 1e6,
+    enPattern: /^(?:MHz(?![a-zA-Z])|megahertz(?![a-zA-Z]))/i,
+    zhPattern: /(?:兆赫兹?|(?<![a-zA-Z])MHz(?![a-zA-Z]))/i,
+  },
+  {
+    id: "kHz",
+    dimension: "frequency",
+    siFactor: 1e3,
+    enPattern: /^(?:kHz(?![a-zA-Z])|kilohertz(?![a-zA-Z]))/i,
+    zhPattern: /(?:千赫兹?|(?<![a-zA-Z])kHz(?![a-zA-Z]))/i,
+  },
+  {
+    id: "Hz",
+    dimension: "frequency",
+    siFactor: 1,
+    enPattern: /^(?:Hz(?![a-zA-Z])|hertz(?![a-zA-Z]))/i,
+    zhPattern: /(?:(?<![千兆吉太毫微])赫兹?|(?<![a-zA-Z])Hz(?![a-zA-Z]))/i,
+  },
+  // Length
+  {
+    id: "nm",
+    dimension: "length",
+    siFactor: 1e-9,
+    enPattern: /^(?:nm(?![a-zA-Z])|nanomet(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:纳米|(?<![a-zA-Z])nm(?![a-zA-Z]))/,
+  },
+  {
+    id: "um",
+    dimension: "length",
+    siFactor: 1e-6,
+    enPattern: /^(?:[uμµ]m(?![a-zA-Z])|micromet(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:微米|(?<![a-zA-Z])[uμµ]m(?![a-zA-Z]))/,
+  },
+  {
+    id: "mm",
+    dimension: "length",
+    siFactor: 1e-3,
+    enPattern: /^(?:mm(?![a-zA-Z])|millimet(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:毫米|(?<![a-zA-Z])mm(?![a-zA-Z]))/,
+  },
+  {
+    id: "cm",
+    dimension: "length",
+    siFactor: 1e-2,
+    enPattern: /^(?:cm(?![a-zA-Z])|centimet(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:厘米|公分|(?<![a-zA-Z])cm(?![a-zA-Z]))/,
+  },
+  {
+    id: "km",
+    dimension: "length",
+    siFactor: 1e3,
+    enPattern: /^(?:km(?![a-zA-Z/])|kilomet(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:千米|公里|(?<![a-zA-Z])km(?![a-zA-Z/]))/i,
+  },
+  {
+    id: "m",
+    dimension: "length",
+    siFactor: 1,
+    enPattern: /^(?:met(?:er|re)s?(?![a-zA-Z]))/i,
+    zhPattern: /(?:(?<![纳微毫厘千平立])米(?!每秒|\/秒|／秒)|(?<![a-zA-Z])m(?![a-zA-Z/]))/,
+  },
+  // Power & Pressure
+  {
+    id: "MW",
+    dimension: "power",
+    siFactor: 1e6,
+    enPattern: /^(?:MW(?![a-zA-Z])|megawatts?(?![a-zA-Z]))/,
+    zhPattern: /(?:兆瓦特?|(?<![a-zA-Z])MW(?![a-zA-Z]))/,
+  },
+  {
+    id: "kW",
+    dimension: "power",
+    siFactor: 1e3,
+    enPattern: /^(?:kW(?![a-zA-Z])|kilowatts?(?![a-zA-Z]))/i,
+    zhPattern: /(?:千瓦特?|(?<![a-zA-Z])kW(?![a-zA-Z]))/i,
+  },
+  {
+    id: "W",
+    dimension: "power",
+    siFactor: 1,
+    enPattern: /^(?:W(?![a-zA-Z/])|watts?(?![a-zA-Z]))/,
+    zhPattern: /(?:(?<![毫微千兆吉])瓦特?|(?<![a-zA-Z])W(?![a-zA-Z/]))/,
+  },
+  {
+    id: "hPa",
+    dimension: "pressure",
+    siFactor: 1e2,
+    enPattern: /^(?:hPa(?![a-zA-Z]))/i,
+    zhPattern: /(?:百帕(?:斯卡)?|(?<![a-zA-Z])hPa(?![a-zA-Z]))/i,
+  },
+  {
+    id: "kPa",
+    dimension: "pressure",
+    siFactor: 1e3,
+    enPattern: /^(?:kPa(?![a-zA-Z]))/i,
+    zhPattern: /(?:千帕(?:斯卡)?|(?<![a-zA-Z])kPa(?![a-zA-Z]))/i,
+  },
+  // Percentage
+  {
+    id: "%",
+    dimension: "percent",
+    siFactor: 1,
+    enPattern: /^(?:%|percent(?![a-zA-Z])|per\s+cent(?![a-zA-Z]))/i,
+    zhPattern: /(?:[%％]|百分之|百分点|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交]))/,
+  },
+];
 
 function normalizeFullWidthDigits(text: string): string {
   return text
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .replace(/(?<=\d)．(?=\d)/g, ".")
-    .replace(/(?<=\d)，(?=\d{3}(?!\d))/g, ",");
+    .replace(/(?<![a-zA-Z0-9_.])．(?=\d)/g, ".")
+    .replace(/(?<=\d)，(?=\d{3}(?!\d))/g, ",")
+    .replace(/[−－](?=\d|\.\d)/g, "-");
 }
 
-function stripFormulasAndCode(text: string): string {
+function stripCodeAndLatex(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]+`/g, " ")
@@ -231,8 +546,11 @@ function stripFormulasAndCode(text: string): string {
     .replace(/\\\([\s\S]*?\\\)/g, " ")
     .replace(/\\\[[\s\S]*?\\\]/g, " ")
     .replace(/\b[OΘΩ]\([^)]+\)/g, " ")
-    .replace(/\b[a-zA-Z]\([a-zA-Z0-9,\s+-]+\)/g, " ")
-    .replace(/\b[A-Z]{2,6}\d*\b/g, " ");
+    .replace(/\b[a-zA-Z]\([a-zA-Z0-9,\s+-]+\)/g, " ");
+}
+
+function stripFormulasAndCode(text: string): string {
+  return stripCodeAndLatex(text).replace(/\b[A-Z]{2,6}\d*\b/g, " ");
 }
 
 function numbersEqual(a: number, b: number): boolean {
@@ -380,11 +698,20 @@ function parseChineseNumeral(expr: string): number | null {
 }
 
 function parseArabicOrChineseToken(raw: string): number | null {
-  if (/^\d/.test(raw)) {
+  if (/^[+-]?(?:\d|\.\d)/.test(raw)) {
     const value = Number(raw.replace(/,/g, ""));
     return Number.isFinite(value) ? value : null;
   }
   return parseChineseNumeral(raw);
+}
+
+function parseSignedArabic(raw: string): number | null {
+  const trimmed = raw.trim();
+  const negPrefix = /^(?:负|負|零下)\s*/.exec(trimmed);
+  const rest = negPrefix ? trimmed.slice(negPrefix[0].length) : trimmed;
+  const value = Number(rest.replace(/,/g, ""));
+  if (!Number.isFinite(value)) return null;
+  return negPrefix ? -Math.abs(value) : value;
 }
 
 type SourceNumericExpectation = {
@@ -421,18 +748,89 @@ function extractSourceNumericExpectations(
   return results;
 }
 
-type TranslationNumericExtraction = {
-  values: number[];
-  hasAmbiguousChineseNumeric: boolean;
+type SourceUnitExpectation = {
+  raw: string;
+  value: number;
+  unit: UnitSpec;
 };
 
-function extractTranslationNumbers(text: string): TranslationNumericExtraction {
+function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
+  const results: SourceUnitExpectation[] = [];
+  const seen = new Set<string>();
+  const normalized = normalizeFullWidthDigits(stripCodeAndLatex(text));
+
+  for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const scaleWord = match[1]?.toLowerCase();
+    const numStr = full.split(/\s+/)[0].replace(/,/g, "");
+    const baseVal = Number(numStr);
+    if (!Number.isFinite(baseVal)) continue;
+    const value =
+      scaleWord && scaleWord in ENGLISH_SCALE_MULTIPLIERS
+        ? baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]
+        : baseVal;
+
+    const tail = normalized.slice(index + full.length).replace(/^\s+/, "");
+    if (!tail) continue;
+    for (const spec of UNIT_SPECS) {
+      const unitMatch = spec.enPattern.exec(tail);
+      if (unitMatch) {
+        const key = `${spec.id}|${value}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push({
+            raw: `${full} ${unitMatch[0]}`.trim(),
+            value,
+            unit: spec,
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  return results;
+}
+
+function extractTranslationUnits(text: string): UnitSpec[] {
+  const cleaned = normalizeFullWidthDigits(stripCodeAndLatex(text));
+  const matched: UnitSpec[] = [];
+  for (const spec of UNIT_SPECS) {
+    if (spec.zhPattern.test(cleaned)) {
+      matched.push(spec);
+    }
+  }
+  return matched;
+}
+
+function extractTranslationNumbers(text: string): number[] {
   const values: number[] = [];
-  let hasAmbiguousChineseNumeric = AMBIGUOUS_CN_NUMERIC_RE.test(text);
+
+  // 0. Extract explicit scientific notation with × 10^n or × 10ⁿ before stripping superscripts
+  let remaining = normalizeFullWidthDigits(text).replace(
+    SCIENTIFIC_TEN_POWER_RE,
+    (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
+      const mantissa = parseSignedArabic(mantissaRaw);
+      const expStr =
+        expAscii ??
+        (expSup
+          ? [...expSup]
+              .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
+              .join("")
+          : "");
+      const exp = Number(expStr);
+      if (mantissa !== null && Number.isFinite(exp)) {
+        const val = mantissa * Math.pow(10, exp);
+        if (Number.isFinite(val)) values.push(val);
+      }
+      return " ";
+    },
+  );
 
   // 1. Extract Unicode superscript and subscript digit runs as standalone numbers (e.g. x² -> 2, a₁₂ -> 12)
-  let remaining = text
-    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (run) => {
+  remaining = remaining
+    .replace(/[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (run) => {
       const digits = [...run]
         .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
         .join("");
@@ -449,20 +847,18 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
       return " ";
     });
 
-  remaining = normalizeFullWidthDigits(remaining);
-
   // 2. Extract Chinese fraction / percentage expressions (e.g. 百分之零点五 -> 0.5 & 0.005, 四分之一 -> 4, 1, 0.25)
   remaining = remaining.replace(
     CN_FRACTION_RE,
-    (_full, denomRaw: string, numerRaw: string) => {
+    (_full, signRaw: string, denomRaw: string, numerRaw: string) => {
       const denom = parseArabicOrChineseToken(denomRaw);
       const numer = parseArabicOrChineseToken(numerRaw);
       if (denom === null || numer === null || denom === 0) {
-        hasAmbiguousChineseNumeric = true;
         return " ";
       }
-      values.push(numer);
-      values.push(numer / denom);
+      const sign = signRaw ? -1 : 1;
+      values.push(sign * numer);
+      values.push((sign * numer) / denom);
       // For percentages/per-mille/per-myriad (百分之/千分之/万分之), avoid emitting the denominator itself as a standalone value.
       const isScalePrefix =
         denomRaw === "百" ||
@@ -478,13 +874,55 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
     },
   );
 
+  // 2b. Extract scoped candidate values for idiomatic Chinese numeric phrasings
+  // (e.g. 一半 -> 0.5, 三成 -> 30 & 0.3, 一个半 -> 1.5, 两兆 -> 2e6 & 2e12) without
+  // suppressing missing_numeric_token checks for unrelated explicit numbers in the same group.
+  remaining = remaining
+    .replace(CN_AMBIGUOUS_HALF_RE, () => {
+      values.push(0.5);
+      values.push(50);
+      return " ";
+    })
+    .replace(CN_AMBIGUOUS_PLUS_HALF_RE, (_full, unitPrefix?: string, barePrefix?: string) => {
+      const raw = unitPrefix || barePrefix || "";
+      const base = parseChineseNumeral(raw);
+      if (base !== null) {
+        values.push(base + 0.5);
+      }
+      return " ";
+    })
+    .replace(CN_AMBIGUOUS_CHENG_RE, (_full, digitRaw: string) => {
+      const digit = parseChineseNumeral(digitRaw);
+      if (digit !== null) {
+        values.push(digit * 10);
+        values.push(digit / 10);
+      }
+      return " ";
+    })
+    .replace(CN_AMBIGUOUS_ZHAO_JING_RE, (_full, numRaw: string, unitChar: string) => {
+      const base = parseArabicOrChineseToken(numRaw);
+      if (base !== null) {
+        if (unitChar === "兆") {
+          values.push(base * 1e6);
+          values.push(base * 1e12);
+        } else if (unitChar === "京") {
+          values.push(base * 1e16);
+        }
+      }
+      return " ";
+    })
+    .replace(CN_AMBIGUOUS_NIAN_SA_RE, (ch) => {
+      values.push(ch === "廿" ? 20 : 30);
+      return " ";
+    });
+
   // 3a. Extract Arabic numbers followed by Chinese metric/SI units (e.g. 2千米 -> 2, 5千瓦 -> 5, 1013百帕 -> 1013)
   // before MIXED_SCALE_RE so unit prefixes like 千/百 are not treated as numeric scale multipliers.
   remaining = remaining.replace(
     ARABIC_WITH_CN_METRIC_UNIT_RE,
     (_full, numPart: string) => {
-      const val = Number(numPart.replace(/,/g, ""));
-      if (Number.isFinite(val)) values.push(val);
+      const val = parseSignedArabic(numPart);
+      if (val !== null) values.push(val);
       return " ";
     },
   );
@@ -493,9 +931,9 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
   remaining = remaining.replace(
     TRANSLATION_ENGLISH_SCALE_RE,
     (_full, numPart: string, scaleWord: string) => {
-      const base = Number(numPart.replace(/,/g, ""));
+      const base = parseSignedArabic(numPart);
       const mult = ENGLISH_SCALE_MULTIPLIERS[scaleWord.toLowerCase()];
-      if (Number.isFinite(base) && mult) {
+      if (base !== null && mult) {
         values.push(base * mult);
       }
       return " ";
@@ -505,11 +943,10 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
   // 3c. Extract mixed Arabic + Chinese scale expressions (e.g. 1.2万 -> 12000, 200万 -> 2000000)
   remaining = remaining.replace(
     MIXED_SCALE_RE,
-    (full, scaleUnit: string) => {
-      const numPart = full.slice(0, full.length - scaleUnit.length).trim();
-      const base = Number(numPart.replace(/,/g, ""));
+    (_full, numPart: string, scaleUnit: string) => {
+      const base = parseSignedArabic(numPart);
       const mult = MIXED_CN_SCALES[scaleUnit];
-      if (Number.isFinite(base) && mult) {
+      if (base !== null && mult) {
         values.push(base * mult);
       }
       return " ";
@@ -518,16 +955,19 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
 
   // 4. Extract complete Arabic numeric values (exact tokens, skipping embedded identifiers)
   remaining = remaining.replace(ARABIC_NUMBER_RE, (match) => {
-    const val = Number(match.replace(/,/g, ""));
-    if (Number.isFinite(val)) values.push(val);
+    const val = parseSignedArabic(match);
+    if (val !== null) values.push(val);
     return " ";
   });
 
-  // 5. Extract Chinese place-value and decimal numerals (e.g. 两百 -> 200, 一千二百 -> 1200, 零点五 -> 0.5)
+  // 5. Extract Chinese place-value and decimal numerals (e.g. 两百 -> 200, 一千二百 -> 1200, 零点五 -> 0.5, 负五 -> -5)
   for (const match of remaining.matchAll(CN_NUMERAL_RE)) {
-    const token = match[0];
+    const rawToken = match[0];
+    const negPrefix = /^(?:负|負|零下)\s*/.exec(rawToken);
+    const sign = negPrefix ? -1 : 1;
+    const token = negPrefix ? rawToken.slice(negPrefix[0].length) : rawToken;
     const index = match.index ?? 0;
-    const tailFromLastChar = remaining.slice(index + token.length - 1);
+    const tailFromLastChar = remaining.slice(index + rawToken.length - 1);
     if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) {
       const prefix = token.slice(0, -1);
       if (!prefix) {
@@ -535,23 +975,18 @@ function extractTranslationNumbers(text: string): TranslationNumericExtraction {
       }
       const prefixVal = parseChineseNumeral(prefix);
       const fullVal = parseChineseNumeral(token);
-      if (prefixVal !== null) values.push(prefixVal);
-      if (fullVal !== null) values.push(fullVal);
-      if (prefixVal === null && fullVal === null) {
-        hasAmbiguousChineseNumeric = true;
-      }
+      if (prefixVal !== null) values.push(sign * prefixVal);
+      if (fullVal !== null) values.push(sign * fullVal);
       continue;
     }
 
     const parsed = parseChineseNumeral(token);
     if (parsed !== null) {
-      values.push(parsed);
-    } else {
-      hasAmbiguousChineseNumeric = true;
+      values.push(sign * parsed);
     }
   }
 
-  return { values, hasAmbiguousChineseNumeric };
+  return values;
 }
 
 function hasCommonSubstring(a: string, b: string, minLen: number): string | null {
@@ -591,12 +1026,12 @@ export function checkTranslationFidelity(
     if (sourceEnglish) {
       // 1. Untranslated English passthrough check (on non-formula, non-code text)
       const sourceProse = stripFormulasAndCode(sourceEnglish);
+      const cleanedTranslation = stripFormulasAndCode(translation);
+      const cjkCount = (cleanedTranslation.match(CJK_CHAR_RE) ?? []).length;
       const sourceWords = sourceProse.match(/[a-zA-Z]{2,}/g) ?? [];
       const sourceAlphaChars = sourceWords.reduce((n, w) => n + w.length, 0);
 
       if (sourceWords.length >= 4 && sourceAlphaChars >= 20) {
-        const cleanedTranslation = stripFormulasAndCode(translation);
-        const cjkCount = (cleanedTranslation.match(CJK_CHAR_RE) ?? []).length;
         const asciiWords = cleanedTranslation.match(/[a-zA-Z]{2,}/g) ?? [];
         const asciiWordChars = asciiWords.reduce((n, w) => n + w.length, 0);
         const ratio =
@@ -618,21 +1053,66 @@ export function checkTranslationFidelity(
 
       // 2. Missing numeric / equation tokens check (exact numeric value comparison)
       const numericExpectations = extractSourceNumericExpectations(sourceEnglish);
+      let transValues: number[] | undefined;
       if (numericExpectations.length > 0) {
-        const { values: transValues, hasAmbiguousChineseNumeric } =
-          extractTranslationNumbers(translation);
+        transValues = extractTranslationNumbers(translation);
         const missing = numericExpectations.filter(
           (expected) =>
             !expected.acceptedValues.some((target) =>
-              transValues.some((actual) => numbersEqual(actual, target)),
+              transValues!.some((actual) => numbersEqual(actual, target)),
             ),
         );
-        if (missing.length > 0 && !hasAmbiguousChineseNumeric) {
+        if (missing.length > 0) {
           issues.push({
             code: "missing_numeric_token",
             groupIndex: idx,
             ids: group.ids,
             detail: `Missing numeric token(s): ${missing.map((m) => m.raw).join(", ")}`,
+          });
+        }
+      }
+
+      // 2b. Negation polarity preservation check
+      if (EN_NEGATION_CUE_RE.test(sourceProse)) {
+        const hasNegation =
+          ZH_NEGATION_MARKER_RE.test(cleanedTranslation) ||
+          (cjkCount === 0 && EN_NEGATION_CUE_RE.test(cleanedTranslation));
+        if (!hasNegation) {
+          issues.push({
+            code: "negation_polarity_loss",
+            groupIndex: idx,
+            ids: group.ids,
+            detail:
+              "Source contains an explicit negation cue but translation lacks a Chinese negation marker.",
+          });
+        }
+      }
+
+      // 2c. Explicit measurement unit preservation check
+      const unitExpectations = extractSourceUnitExpectations(sourceEnglish);
+      if (unitExpectations.length > 0) {
+        const transUnits = extractTranslationUnits(translation);
+        const transNumbers = transValues ?? extractTranslationNumbers(translation);
+        const mismatchedUnits = unitExpectations.filter((expected) => {
+          if (transUnits.some((u) => u.id === expected.unit.id)) return false;
+          const sameDimension = transUnits.filter(
+            (u) => u.dimension === expected.unit.dimension,
+          );
+          if (sameDimension.length > 0) {
+            const sourceSi = expected.value * expected.unit.siFactor;
+            const hasScaledEquivalent = sameDimension.some((u) =>
+              transNumbers.some((v) => numbersEqual(v * u.siFactor, sourceSi)),
+            );
+            if (hasScaledEquivalent) return false;
+          }
+          return true;
+        });
+        if (mismatchedUnits.length > 0) {
+          issues.push({
+            code: "unit_mismatch",
+            groupIndex: idx,
+            ids: group.ids,
+            detail: `Mismatched or missing measurement unit(s): ${mismatchedUnits.map((u) => u.raw).join(", ")}`,
           });
         }
       }

@@ -1,5 +1,6 @@
 import type { Segment } from "./classroom-types";
 import {
+  checkTranslationFidelity,
   joinEnglishFragments,
   validateGroups,
   type Fragment,
@@ -353,6 +354,10 @@ export function applyRefinement(
   });
 }
 
+export type DraftTranslationResult =
+  | string
+  | { translation: string; fidelityPassed?: boolean };
+
 type Callbacks = {
   concurrency: () => number;
   snapshot: () => Segment[];
@@ -360,7 +365,7 @@ type Callbacks = {
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
-  ) => Promise<string>;
+  ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
   onRefined: (
@@ -431,8 +436,12 @@ export class FastTranslator {
       );
       const task = (async () => {
         try {
-          const translation = await request;
+          const rawResult = await request;
           if (this.disposed) return;
+          const translation =
+            typeof rawResult === "string" ? rawResult : rawResult.translation;
+          const reportedFidelityFailed =
+            typeof rawResult !== "string" && rawResult.fidelityPassed === false;
           if (!translation.trim() || translation.length > 16000)
             throw new Error("初译内容为空或过长。");
           this.callbacks.onDraft(item.fragment, translation);
@@ -444,6 +453,15 @@ export class FastTranslator {
           const prevUnfinished = Boolean(
             prev && !hasCompleteSentenceEnding(prev.english),
           );
+          const standalone = isStandaloneSentence(item.fragment.text);
+          const draftFidelityFailed =
+            reportedFidelityFailed ||
+            (standalone &&
+              typeof rawResult === "string" &&
+              checkTranslationFidelity(
+                [item.fragment],
+                [{ ids: [item.fragment.id], translation }],
+              ).some((issue) => issue.code !== "untranslated_passthrough"));
           if (prevUnfinished) {
             if (prev?.chinese) {
               prev.ids.forEach((id) => this.markDirty(id));
@@ -452,7 +470,7 @@ export class FastTranslator {
             this.dirtySince ||= Date.now();
             this.refineFailed = false;
             this.stalledRefines = 0;
-          } else if (!isStandaloneSentence(item.fragment.text)) {
+          } else if (!standalone || draftFidelityFailed) {
             this.markDirty(item.fragment.id);
             this.dirtySince ||= Date.now();
             this.refineFailed = false;
