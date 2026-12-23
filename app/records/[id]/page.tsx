@@ -7,7 +7,6 @@ import {
   Mic,
   BookOpen,
   Sparkles,
-  Plug,
   ArrowUpRight,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
@@ -545,15 +544,15 @@ export default function RecordDetail() {
                 ) : (
                   <div className="record-summary-empty">
                     <p className="record-placeholder">
-                      还没有保存的课堂总结。可通过支持本地 MCP 的 AI 助手读取本堂课转写与笔记并生成总结。
+                      还没有保存的课堂总结。可以通过 AI 助手读取本堂课转写与笔记，生成结构化中文复习总结。
                     </p>
                     <button
                       type="button"
                       className="dark-btn record-summary-cta"
                       onClick={() => setMcpOpen(true)}
                     >
-                      <Plug size={15} aria-hidden="true" />
-                      通过 Agent 总结
+                      <Sparkles size={15} aria-hidden="true" />
+                      AI 课堂总结
                       <ArrowUpRight size={14} aria-hidden="true" />
                     </button>
                   </div>
@@ -584,6 +583,10 @@ export default function RecordDetail() {
             open={mcpOpen}
             onOpenChange={setMcpOpen}
             classroom={data.classroom}
+            notesDirty={notes.dirty}
+            notesSaveState={notes.saveState}
+            notesConflict={notes.conflict}
+            onRetryNotesSave={notes.saveNow}
             onError={(message) => setError({ message })}
           />
         </>

@@ -17,6 +17,7 @@ import {
   Plus,
   X,
   History,
+  Info,
   ArrowDown,
   PanelRightClose,
   PanelRightOpen,
@@ -767,7 +768,17 @@ export default function Home() {
               className={c.fallbackActive ? "badge-fallback" : undefined}
               title={
                 c.fallbackActive
-                  ? "Live 连接异常，已自动降级为分段转写，正在后台检测恢复"
+                  ? {
+                      probing:
+                        "Live 连接异常，已自动降级为分段转写，正在后台检测恢复",
+                      exhausted:
+                        "Live 连接异常，已自动降级为分段转写，后台恢复已停止，可手动重试实时转写",
+                      manual_retrying:
+                        "正在尝试重新连接 Gemini Live 实时转写",
+                      auth_failed:
+                        "Live 认证失败，后台恢复已停止，请检查连接设置",
+                      idle: "Live 连接异常，已自动降级为分段转写",
+                    }[c.failoverProbeState]
                   : undefined
               }
             >
@@ -833,7 +844,11 @@ export default function Home() {
                 <span
                   aria-hidden="true"
                   className={
-                    recording || c.demo ? "status-dot active" : "status-dot"
+                    c.status === "live" && c.fallbackActive
+                      ? "status-dot fallback"
+                      : recording || c.demo
+                        ? "status-dot active"
+                        : "status-dot"
                   }
                 />
                 {c.demo
@@ -841,7 +856,14 @@ export default function Home() {
                   : c.capturePaused && recording
                     ? "音频采集已暂停 · 等待恢复"
                     : c.status === "live" && c.fallbackActive
-                      ? "自动降级 · 分段转写（后台恢复中）"
+                      ? {
+                          probing: "自动降级 · 分段转写（后台恢复中）",
+                          exhausted: "自动降级 · 分段转写（后台恢复已停止）",
+                          manual_retrying: "正在重试 Gemini Live 实时转写…",
+                          auth_failed:
+                            "自动降级 · 分段转写（Live 认证失败，恢复已停止）",
+                          idle: "自动降级 · 分段转写",
+                        }[c.failoverProbeState]
                       : {
                         idle: "等待开始",
                         connecting: "连接麦克风与 Gemini…",
@@ -850,9 +872,39 @@ export default function Home() {
                         stopping: "正在收尾…",
                       }[c.status]}
               </LiveStatusRegion>
-              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
-                <span className="follow-paused-label">已暂停自动跟随</span>
-              )}
+              <div className="transcript-toolbar-actions">
+                {c.status === "live" &&
+                  c.fallbackActive &&
+                  !c.captureAlert &&
+                  c.failoverProbeState === "auth_failed" && (
+                    <button
+                      type="button"
+                      className="toolbar-inline-btn"
+                      onClick={() => setSettingsOpen(true)}
+                    >
+                      打开连接设置
+                    </button>
+                  )}
+                {c.status === "live" &&
+                  c.fallbackActive &&
+                  !c.captureAlert &&
+                  (c.failoverProbeState === "exhausted" ||
+                    c.failoverProbeState === "manual_retrying") && (
+                    <button
+                      type="button"
+                      className="toolbar-inline-btn"
+                      disabled={c.failoverProbeState === "manual_retrying"}
+                      onClick={() => void c.retryLiveNow()}
+                    >
+                      {c.failoverProbeState === "manual_retrying"
+                        ? "正在重连…"
+                        : "重试实时转写"}
+                    </button>
+                  )}
+                {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                  <span className="follow-paused-label">已暂停自动跟随</span>
+                )}
+              </div>
             </div>
             <div className="transcript-body">
               <div
@@ -1026,7 +1078,16 @@ export default function Home() {
                 }
                 role={c.captureAlert.kind === "stalled" ? "alert" : "status"}
               >
-                <span>{c.captureAlert.message}</span>
+                <span className="capture-alert-copy">
+                  {c.captureAlert.kind !== "stalled" && (
+                    <Info
+                      size={15}
+                      className="capture-alert-icon"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{c.captureAlert.message}</span>
+                </span>
                 <div className="capture-alert-actions">
                   {c.captureAlert.kind === "stalled" && (
                     <button
@@ -1037,6 +1098,29 @@ export default function Home() {
                       恢复采集
                     </button>
                   )}
+                  {c.captureAlert.kind === "fallback" &&
+                    c.captureAlert.source === "live-failover" &&
+                    c.fallbackActive &&
+                    (c.failoverProbeState === "auth_failed" ? (
+                      <button
+                        type="button"
+                        className="capture-retry-btn"
+                        onClick={() => setSettingsOpen(true)}
+                      >
+                        打开连接设置
+                      </button>
+                    ) : c.status === "live" ? (
+                      <button
+                        type="button"
+                        className="capture-retry-btn"
+                        disabled={c.failoverProbeState === "manual_retrying"}
+                        onClick={() => void c.retryLiveNow()}
+                      >
+                        {c.failoverProbeState === "manual_retrying"
+                          ? "正在重连…"
+                          : "重试实时转写"}
+                      </button>
+                    ) : null)}
                   {c.captureAlert.kind === "fallback" && (
                     <button
                       type="button"
@@ -1123,7 +1207,7 @@ export default function Home() {
                 <Sparkles size={18} aria-hidden="true" />
                 学习助手
               </h2>
-              <span className="ai-label">Agent + MCP</span>
+              <span className="ai-label">AI 学习助手</span>
             </div>
             <Tabs
               value={activeTab}
@@ -1198,11 +1282,11 @@ export default function Home() {
                       </div>
                     ))}
                     <button className="dark-btn" onClick={() => openMcp(true)}>
-                      <Plug size={16} aria-hidden="true" />
-                      通过 Agent 总结
+                      <Sparkles size={16} aria-hidden="true" />
+                      AI 课堂总结
                       <ArrowUpRight size={15} aria-hidden="true" />
                     </button>
-                    <small>Gemini 转写 · 所选模型翻译 · Agent 总结</small>
+                    <small>Gemini 转写 · 所选模型翻译 · AI 助手总结</small>
                   </div>
                 )}
               </TabsContent>
@@ -1277,6 +1361,10 @@ export default function Home() {
         classroom={c.current}
         demo={c.demo}
         unsaved={c.unsaved}
+        notesDirty={c.dirty}
+        notesSaveState={c.notesSaveState}
+        notesConflict={c.notesConflict}
+        onRetryNotesSave={c.saveNotes}
         onError={c.setError}
       />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
