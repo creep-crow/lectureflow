@@ -86,9 +86,13 @@ a:focus-visible,
 summary:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+[role="tabpanel"]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+[role="tabpanel"]:focus-visible {
+  outline-offset: -3px;
 }
 button:hover:not(:disabled) {
   filter: brightness(0.96);
@@ -336,6 +340,8 @@ h1 > span {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 .session-name strong {
   font-size: 14px;
@@ -344,6 +350,66 @@ h1 > span {
 .session-name > span {
   font-size: 11px;
   color: var(--text-muted);
+}
+.inline-title-rename {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.inline-title-display {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.inline-title-trigger {
+  padding: 5px;
+  flex-shrink: 0;
+}
+.inline-title-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.inline-title-input {
+  flex: 1 1 220px;
+  max-width: 440px;
+  min-width: 140px;
+  border: 1px solid var(--focus-ring);
+  background: #fff;
+  color: var(--foreground);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.records-heading .inline-title-input {
+  font-size: 20px;
+  font-weight: 600;
+  max-width: 560px;
+}
+.inline-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.inline-title-save-btn,
+.inline-title-cancel-btn {
+  padding: 6px 10px;
+  gap: 5px;
+  font-size: 12px;
+}
+.inline-rename-banner {
+  margin: 0;
+}
+.record-heading-main {
+  min-width: 0;
+  flex: 1;
 }
 .session-badges {
   margin-left: auto;
@@ -2265,44 +2331,174 @@ details summary {
 }
 .records-search {
   display: flex;
-  gap: 9px;
+  gap: 8px;
   align-items: center;
   border: 1px solid var(--border-control);
   background: white;
-  border-radius: 9px;
-  padding: 7px 12px;
+  border-radius: 999px;
+  padding: 5px 6px 5px 14px;
+  width: min(100%, 440px);
 }
 .records-search:focus-within {
   border-color: var(--focus-ring);
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+.records-search-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 .records-search input {
-  width: 220px;
+  flex: 1;
   min-width: 0;
   border: 0;
   font-size: 14px;
   background: none;
+  color: var(--foreground);
 }
 .records-search input:focus-visible {
   outline: none;
 }
-.records-search button {
+.records-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   border: 0;
-  background: #eef4f0;
-  color: var(--ring);
-  border-radius: 5px;
-  padding: 5px 10px;
-  font-size: 14px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.records-search-clear:hover {
+  background: #edf4f0;
+  color: var(--foreground);
+}
+.records-search-submit {
+  border: 0;
+  background: #d8efe4;
+  color: #164f3e;
+  border-radius: 999px;
+  padding: 6px 15px;
+  font-size: 13px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.records-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+}
+.record-scope-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.record-scope-chip {
+  border: 0;
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  background: #e2f2eb;
+  color: #1d4f40;
+}
+.record-scope-chip[aria-pressed="true"] {
+  background: #1b4d3e;
+  color: #fff;
+}
+.records-search button.records-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.records-search button.records-search-clear:hover:not(:disabled) {
+  background: #edf4f0;
+  color: var(--primary);
+  filter: none;
 }
 .records-count {
   color: var(--text-muted);
-  font-size: 14px;
-  margin: 16px 0;
+  font-size: 13px;
+  margin: 0;
   display: flex;
-  justify-content: space-between;
-  gap: 15px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+}
+.records-count strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.record-match-count {
+  color: #1b4d3e;
+  font-weight: 600;
+}
+.record-snippets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+}
+.record-snippet-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #eef8f3;
+  transition: background-color 0.15s ease;
+}
+.record-snippet-row:hover:not(.is-static) {
+  background: #e2f3ea;
+}
+.record-snippet-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #cdece0;
+  color: #164f3e;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+  line-height: 1.5;
+}
+.record-snippet-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: #1b4d3e;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.record-snippet-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.record-snippet-mark {
+  background: #f2e580;
+  color: #201c00;
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 500;
 }
 .records-list {
   display: flex;
@@ -2468,9 +2664,15 @@ details summary {
   border-radius: 9px;
   background: #fff;
 }
+.live-transcript-search {
+  margin: 10px 20px 0;
+  background: #fafcf9;
+  flex-shrink: 0;
+}
 .record-transcript-search:focus-within {
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 2px rgba(31, 107, 86, 0.14);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .record-search-icon {
   color: var(--text-muted);
@@ -2487,6 +2689,10 @@ details summary {
 }
 .record-transcript-search input:focus-visible {
   outline: none;
+}
+.record-transcript-search input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
 }
 .record-search-count {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

@@ -110,3 +110,28 @@ export function splitTextByQuery(
 
   return parts;
 }
+
+export type RecordDetailSearchParams = {
+  query: string;
+  timestampMs: number | null;
+};
+
+/**
+ * Parses `q` (capped at 160 chars) and `t` (non-negative finite ms) from a
+ * `/records/[id]` query string for deep-link search & timestamp handoff.
+ */
+export function parseRecordDetailSearchParams(
+  search: string,
+): RecordDetailSearchParams {
+  const params = new URLSearchParams(search);
+  const rawQuery = (params.get("q") ?? "").trim().slice(0, 160);
+  const rawTime = params.get("t");
+  let timestampMs: number | null = null;
+  if (rawTime !== null && rawTime.trim() !== "") {
+    const parsed = Number(rawTime);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      timestampMs = Math.floor(parsed);
+    }
+  }
+  return { query: rawQuery, timestampMs };
+}

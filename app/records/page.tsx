@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { Fragment, useState, useEffect } from "react";
 import Link from "@/components/classroom-link";
 import {
   Search,
@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Download,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
@@ -26,12 +27,57 @@ import {
   toRecoveryError,
   type RecoveryError,
 } from "@/lib/classroom-client";
-import type { ClassroomRecord } from "@/lib/classroom-types";
+import {
+  formatTime,
+  type ClassroomRecord,
+  type SearchMatchSource,
+  type SearchScope,
+} from "@/lib/classroom-types";
+import { splitTextByQuery } from "@/lib/transcript-search";
 type Page = {
   classrooms: ClassroomRecord[];
   total: number;
   nextOffset: number | null;
 };
+const SCOPE_OPTIONS: { value: SearchScope; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "transcript", label: "原文/译文" },
+  { value: "notes", label: "笔记" },
+  { value: "summary", label: "总结" },
+];
+const SOURCE_LABELS: Record<SearchMatchSource, string> = {
+  title: "标题",
+  english: "原文",
+  chinese: "译文",
+  notes: "笔记",
+  summary: "总结",
+};
+function renderHighlightedSnippet(text: string, query: string) {
+  const parts = splitTextByQuery(text, query);
+  if (parts.length === 1 && !parts[0].match) return text;
+  return parts.map((part, idx) =>
+    part.match ? (
+      <mark key={idx} className="record-snippet-mark">
+        {part.text}
+      </mark>
+    ) : (
+      <Fragment key={idx}>{part.text}</Fragment>
+    ),
+  );
+}
+function buildRecordHref(
+  classroomId: string,
+  search: string,
+  offsetMs?: number | null,
+) {
+  const params = new URLSearchParams();
+  if (search) params.set("q", search);
+  if (offsetMs !== undefined && offsetMs !== null) {
+    params.set("t", String(offsetMs));
+  }
+  const qs = params.toString();
+  return qs ? `/records/${classroomId}?${qs}` : `/records/${classroomId}`;
+}
 export default function RecordsPage() {
   const [page, setPage] = useState<Page>({
       classrooms: [],
@@ -39,6 +85,7 @@ export default function RecordsPage() {
       nextOffset: null,
     }),
     [view, setView] = useState("active"),
+    [scope, setScope] = useState<SearchScope>("all"),
     [query, setQuery] = useState(""),
     [search, setSearch] = useState(""),
     [offset, setOffset] = useState(0),
@@ -64,7 +111,7 @@ export default function RecordsPage() {
   useEffect(() => {
     const abort = new AbortController();
     void api<Page>(
-      `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}`,
+      `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}&scope=${scope}`,
       { signal: abort.signal },
     )
       .then((data) => {
@@ -82,7 +129,7 @@ export default function RecordsPage() {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [view, offset, search, refresh]);
+  }, [view, scope, offset, search, refresh]);
   async function mutate(
     task: () => Promise<unknown>,
     message: string,
@@ -162,16 +209,74 @@ export default function RecordsPage() {
           }}
           className="records-search"
         >
-          <Search size={17} aria-hidden="true" />
+          <Search size={17} aria-hidden="true" className="records-search-icon" />
           <input
-            aria-label="搜索课堂名称"
-            placeholder="搜索课堂名称"
+            aria-label="搜索课堂标题、原文、笔记或总结"
+            placeholder="搜索课堂标题、原文、笔记或总结..."
             value={query}
             maxLength={160}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && (query || search)) {
+                e.preventDefault();
+                clearSearch();
+              }
+            }}
           />
-          <button type="submit">搜索</button>
+          {(query || search) && (
+            <button
+              type="button"
+              className="records-search-clear"
+              aria-label="清空搜索"
+              title="清空搜索"
+              onClick={clearSearch}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          )}
+          <button type="submit" className="records-search-submit">
+            搜索
+          </button>
         </form>
+      </div>
+      <div className="records-subbar">
+        <div
+          className="record-scope-chips"
+          role="group"
+          aria-label="搜索范围筛选"
+        >
+          {SCOPE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              className="record-scope-chip"
+              aria-pressed={scope === opt.value}
+              onClick={() => {
+                if (scope === opt.value) return;
+                setScope(opt.value);
+                setOffset(0);
+                if (search) reload();
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <LiveStatusRegion as="div" className="records-count">
+          {search ? (
+            <>
+              {view === "trash" ? "回收站中找到 " : "找到 "}
+              <strong>{page.total}</strong> 堂匹配课堂 · 按相关度排序
+            </>
+          ) : (
+            <>
+              {view === "trash" ? "回收站" : "课堂"} · {page.total} 条
+              {view === "trash" && (
+                <span>删除的课堂可恢复，原文、笔记和总结会一并保留。</span>
+              )}
+            </>
+          )}
+        </LiveStatusRegion>
       </div>
       <RecoveryBanner
         error={error}
@@ -183,12 +288,6 @@ export default function RecordsPage() {
           {notice}
         </p>
       )}
-      <LiveStatusRegion as="div" className="records-count">
-        {view === "trash" ? "回收站" : "课堂"} · {page.total} 条
-        {view === "trash" && (
-          <span>删除的课堂可恢复，原文、笔记和总结会一并保留。</span>
-        )}
-      </LiveStatusRegion>
       {loading ? (
         <div className="records-empty" role="status">
           正在加载课堂记录…
@@ -205,7 +304,7 @@ export default function RecordsPage() {
           </h2>
           <p>
             {search
-              ? "试试其他课程名称。"
+              ? "试试其他中英文关键词或切换搜索范围。"
               : view === "trash"
                 ? "移入回收站的课堂会出现在这里。"
                 : "开始听讲后，课堂原文和翻译会自动保存。"}
@@ -234,7 +333,13 @@ export default function RecordsPage() {
               <div className="record-card-body">
                 <h2>
                   {view === "active" ? (
-                    <Link href={`/records/${row.id}`}>{row.title}</Link>
+                    <Link href={buildRecordHref(row.id, search)}>
+                      {search
+                        ? renderHighlightedSnippet(row.title, search)
+                        : row.title}
+                    </Link>
+                  ) : search ? (
+                    renderHighlightedSnippet(row.title, search)
                   ) : (
                     row.title
                   )}
@@ -246,10 +351,57 @@ export default function RecordsPage() {
                   <span>{row.segment_count} 段原文</span>
                   <span>{row.analysis_count} 份总结</span>
                   {!!row.has_notes && <span>有笔记</span>}
+                  {search && typeof row.match_count === "number" && (
+                    <span className="record-match-count">
+                      共 {row.match_count} 处匹配
+                    </span>
+                  )}
                 </div>
-                <p className="record-excerpt">
-                  {row.excerpt || "这堂课还没有转写内容。"}
-                </p>
+                {search && row.matches && row.matches.length > 0 ? (
+                  <div className="record-snippets">
+                    {row.matches.map((snippet, idx) => {
+                      const content = (
+                        <>
+                          <span className="record-snippet-badge">
+                            {SOURCE_LABELS[snippet.source]}
+                          </span>
+                          {snippet.offset_ms !== null && (
+                            <span className="record-snippet-time">
+                              {formatTime(snippet.offset_ms)}
+                            </span>
+                          )}
+                          <p className="record-snippet-text">
+                            {renderHighlightedSnippet(snippet.text, search)}
+                          </p>
+                        </>
+                      );
+                      return view === "active" ? (
+                        <Link
+                          key={`${snippet.source}-${snippet.offset_ms ?? "na"}-${idx}`}
+                          href={buildRecordHref(
+                            row.id,
+                            search,
+                            snippet.offset_ms,
+                          )}
+                          className="record-snippet-row"
+                        >
+                          {content}
+                        </Link>
+                      ) : (
+                        <div
+                          key={`${snippet.source}-${snippet.offset_ms ?? "na"}-${idx}`}
+                          className="record-snippet-row is-static"
+                        >
+                          {content}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="record-excerpt">
+                    {row.excerpt || "这堂课还没有转写内容。"}
+                  </p>
+                )}
                 {row.deleted_at && (
                   <p className="record-meta">
                     删除于 {new Date(row.deleted_at).toLocaleString("zh-CN")}
@@ -276,7 +428,10 @@ export default function RecordsPage() {
                   </button>
                 ) : (
                   <>
-                    <Link className="outline-btn" href={`/records/${row.id}`}>
+                    <Link
+                      className="outline-btn"
+                      href={buildRecordHref(row.id, search)}
+                    >
                       回看课堂
                     </Link>
                     <button
@@ -326,29 +481,31 @@ export default function RecordsPage() {
           ))}
         </div>
       )}
-      <div className="record-pagination">
-        <button
-          className="outline-btn"
-          disabled={offset === 0 || loading || action}
-          onClick={() => {
-            setOffset(Math.max(0, offset - 30));
-            reload();
-          }}
-        >
-          上一页
-        </button>
-        <span>第 {Math.floor(offset / 30) + 1} 页</span>
-        <button
-          className="outline-btn"
-          disabled={page.nextOffset === null || loading || action}
-          onClick={() => {
-            setOffset(page.nextOffset!);
-            reload();
-          }}
-        >
-          下一页
-        </button>
-      </div>
+      {page.total > 30 && (
+        <div className="record-pagination">
+          <button
+            className="outline-btn"
+            disabled={offset === 0 || loading || action}
+            onClick={() => {
+              setOffset(Math.max(0, offset - 30));
+              reload();
+            }}
+          >
+            上一页
+          </button>
+          <span>第 {Math.floor(offset / 30) + 1} 页</span>
+          <button
+            className="outline-btn"
+            disabled={page.nextOffset === null || loading || action}
+            onClick={() => {
+              setOffset(page.nextOffset!);
+              reload();
+            }}
+          >
+            下一页
+          </button>
+        </div>
+      )}
       <Dialog
         open={!!edit}
         onOpenChange={(open) => {

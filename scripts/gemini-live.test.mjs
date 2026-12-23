@@ -455,6 +455,7 @@ async function mountUseClassroom({
   geminiChunksModuleUrl,
   readFullClassroomImpl,
   enablePollingControl = false,
+  useRealNotesAutosave = false,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -715,11 +716,61 @@ async function mountUseClassroom({
     export function reauthenticateInline(returnTo) { return reauthFn(returnTo); }
   `);
 
+  let resolvedNotesHookUrl = notesStubUrl;
+  if (useRealNotesAutosave) {
+    const notesCoreUrl = asModule(
+      (await compileTs("../lib/notes-autosave.ts")).replaceAll(
+        'from "./classroom-client"',
+        `from ${JSON.stringify(clientStubUrl)}`,
+      ),
+    );
+    resolvedNotesHookUrl = asModule(`
+      import { useEffect, useState, useCallback } from ${JSON.stringify(reactStubUrl)};
+      import { api } from ${JSON.stringify(clientStubUrl)};
+      import { NotesAutosaveController } from ${JSON.stringify(notesCoreUrl)};
+      export function __setOnRetryPending() {}
+      export function useNotesAutosave(options = {}) {
+        const { debounceMs = 800, onSaved, onConflictLoaded } = options;
+        const [controller] = useState(
+          () =>
+            new NotesAutosaveController({
+              debounceMs,
+              patchNotes: (id, notes, revision) =>
+                api("/api/classrooms/" + encodeURIComponent(id), {
+                  method: "PATCH",
+                  body: JSON.stringify({ notes, revision }),
+                }),
+              fetchLatest: (id) =>
+                api("/api/classrooms/" + encodeURIComponent(id) + "?segments=0"),
+            }),
+        );
+        useEffect(() => {
+          controller.setCallbacks({ onSaved, onConflictLoaded });
+        }, [controller, onSaved, onConflictLoaded]);
+        const [, setVersion] = useState(0);
+        useEffect(() => controller.subscribe(() => setVersion((v) => v + 1)), [controller]);
+        const snap = controller.getSnapshot();
+        return {
+          ...snap,
+          setDraft: useCallback((next) => controller.setDraft(next), [controller]),
+          saveNow: useCallback(() => controller.saveNow(), [controller]),
+          flush: useCallback(() => controller.flush(), [controller]),
+          discard: useCallback(() => controller.discard(), [controller]),
+          loadClassroom: useCallback((cls) => controller.loadClassroom(cls), [controller]),
+          flushAndLoadClassroom: useCallback((cls) => controller.flushAndLoadClassroom(cls), [controller]),
+          syncFromServer: useCallback((cls) => controller.syncFromServer(cls), [controller]),
+          hasPendingWork: useCallback(() => controller.hasPendingWork(), [controller]),
+          retryPending: useCallback(() => controller.retryPending(), [controller]),
+        };
+      }
+    `);
+  }
+
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
-    ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(notesStubUrl)}`],
+    ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(resolvedNotesHookUrl)}`],
     ['from "@/lib/local-journal"', `from ${JSON.stringify(localJournalStubUrl)}`],
     ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
     ['from "@/lib/reauth"', `from ${JSON.stringify(reauthStubUrl)}`],
@@ -1456,6 +1507,198 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
     });
     stopGate.resolve();
     delete globalThis.__testStopGate;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("Live view rename preserves local segments_revision for polling and coordinates pending notes, intentional clears, and 409 retries", async () => {
+  const env = setupBrowserEnv();
+  const requests = [];
+  let serverClassroom = {
+    id: "cls-live-rename",
+    title: "Original Live Title",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Initial live notes",
+    revision: 1,
+    segments_revision: 1,
+  };
+  let serverSegments = [
+    { id: "seg-1", english: "First line", chinese: "第一行", offset_ms: 1000 },
+  ];
+  let readFullCalls = 0;
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    useRealNotesAutosave: true,
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      return {
+        classroom: { ...serverClassroom },
+        segments: [...serverSegments],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    apiImpl: async (path, options) => {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      requests.push({ method, path, body });
+
+      if (path === "/api/classrooms" && method === "GET") {
+        return { classrooms: [{ ...serverClassroom }] };
+      }
+      if (path === "/api/classrooms/cls-live-rename" && method === "PATCH") {
+        if (body.revision !== serverClassroom.revision) {
+          const err = new Error("Conflict");
+          err.status = 409;
+          throw err;
+        }
+        serverClassroom = {
+          ...serverClassroom,
+          notes: body.notes,
+          revision: serverClassroom.revision + 1,
+        };
+        return { ...serverClassroom };
+      }
+      if (path === "/api/classrooms/cls-live-rename" && method === "PUT") {
+        if (body.revision !== serverClassroom.revision) {
+          const err = new Error("Conflict");
+          err.status = 409;
+          throw err;
+        }
+        serverClassroom = {
+          ...serverClassroom,
+          title: body.title,
+          revision: serverClassroom.revision + 1,
+        };
+        return { ...serverClassroom };
+      }
+      if (
+        path === "/api/classrooms/cls-live-rename?segments=0" &&
+        method === "GET"
+      ) {
+        return {
+          classroom: { ...serverClassroom },
+          segments: [],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      if (path === "/api/classrooms/cls-live-rename" && method === "GET") {
+        return {
+          classroom: { ...serverClassroom },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    // Load the classroom at revision 1, segments_revision 1.
+    await mounted.current.loadClassroom("cls-live-rename");
+    mounted.flushRender();
+    assert.equal(mounted.current.current.revision, 1);
+    assert.equal(mounted.current.current.segments_revision, 1);
+    assert.equal(mounted.current.notes, "Initial live notes");
+
+    // 1. Another tab appends a segment (server segments_revision -> 3), while we edit notes during debounce and rename.
+    serverClassroom = { ...serverClassroom, segments_revision: 3 };
+    serverSegments = [
+      ...serverSegments,
+      { id: "seg-2", english: "Appended from other tab", chinese: "另一标签页追加", offset_ms: 2000 },
+    ];
+
+    mounted.current.setNotes("Draft typed during debounce");
+    mounted.flushRender();
+    assert.equal(mounted.current.dirty, true);
+
+    // Coordinate rename: prepareRename flushes pending notes (rev 1 -> 2), then PUT uses rev 2 -> 3.
+    const preparedRev = await mounted.current.prepareRename();
+    assert.equal(preparedRev, 2);
+    const putUpdated = {
+      ...serverClassroom,
+      title: "Renamed Live Title",
+      revision: 3,
+      segments_revision: 3,
+    };
+    serverClassroom = putUpdated;
+    mounted.current.applyRenamedClassroom(putUpdated);
+    mounted.flushRender();
+
+    assert.equal(mounted.current.current.title, "Renamed Live Title");
+    assert.equal(mounted.current.current.revision, 3);
+    // CRITICAL: local segments_revision must stay 1 until segments actually refresh!
+    assert.equal(mounted.current.current.segments_revision, 1);
+    assert.equal(mounted.current.notes, "Draft typed during debounce");
+    assert.equal(mounted.current.notesConflict, false);
+
+    // Polling must now detect segments_revision 3 > local 1 and reload the unseen segment!
+    const prevReadFullCalls = readFullCalls;
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(readFullCalls, prevReadFullCalls + 1);
+    assert.equal(mounted.current.segments.length, 2);
+    assert.equal(mounted.current.segments[1].english, "Appended from other tab");
+    assert.equal(mounted.current.current.segments_revision, 3);
+
+    // 2. Intentional clear during debounce + rename must preserve empty notes (never undo the clear).
+    mounted.current.setNotes("");
+    mounted.flushRender();
+    assert.equal(mounted.current.notes, "");
+    assert.equal(mounted.current.dirty, true);
+
+    const preparedAfterClear = await mounted.current.prepareRename();
+    assert.equal(preparedAfterClear, 4);
+    serverClassroom = {
+      ...serverClassroom,
+      title: "Cleared Notes Live Title",
+      revision: 5,
+      segments_revision: 5, // Simulate another tab appending again
+    };
+    serverSegments = [
+      ...serverSegments,
+      { id: "seg-3", english: "Third segment", chinese: "第三段", offset_ms: 3000 },
+    ];
+    mounted.current.applyRenamedClassroom({ ...serverClassroom });
+    mounted.flushRender();
+
+    assert.equal(mounted.current.notes, "");
+    assert.equal(mounted.current.dirty, false);
+    assert.equal(mounted.current.notesConflict, false);
+    // Local loaded segments_revision remains 3 until segments refresh.
+    assert.equal(mounted.current.current.segments_revision, 3);
+
+    // 3. Simulate a 409 refresh (?segments=0) while local notes are dirty:
+    //    syncFromServer must advance revision without discarding draft, and segments_revision stays 3.
+    mounted.current.setNotes("Draft during 409 retry");
+    mounted.flushRender();
+    serverClassroom = {
+      ...serverClassroom,
+      title: "Other Tab Title",
+      revision: 6,
+      segments_revision: 5,
+    };
+    // 409 refresh applies serverClassroom (notes still "", same as savedNotes).
+    mounted.current.applyRenamedClassroom({ ...serverClassroom });
+    mounted.flushRender();
+    assert.equal(mounted.current.notes, "Draft during 409 retry");
+    assert.equal(mounted.current.current.segments_revision, 3);
+
+    // Flushing notes now uses revision 6 (no 409 conflict, no draft duplication).
+    assert.equal(await mounted.current.flushNotes(), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.notes, "Draft during 409 retry");
+    assert.equal(mounted.current.notesConflict, false);
+    assert.equal(mounted.current.current.revision, 7);
+
+    // Polling still reloads segment 3 because segments_revision stayed 3.
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(mounted.current.segments.length, 3);
+    assert.equal(mounted.current.current.segments_revision, 5);
+  } finally {
     mounted.unmount();
     env.restore();
   }

@@ -7,20 +7,18 @@ import {
   Mic,
   BookOpen,
   Sparkles,
-  Search,
-  ChevronUp,
-  ChevronDown,
-  X,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { TranscriptSearchBar } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
@@ -46,6 +44,7 @@ import { displaySegments } from "@/lib/semantic-translation";
 import {
   findMatchingSegmentIndices,
   findNearestDisplaySegmentByTimestamp,
+  parseRecordDetailSearchParams,
 } from "@/lib/transcript-search";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
@@ -59,7 +58,11 @@ export default function RecordDetail() {
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true),
-    [searchQuery, setSearchQuery] = useState(""),
+    [searchQuery, setSearchQuery] = useState(() =>
+      typeof window !== "undefined"
+        ? parseRecordDetailSearchParams(window.location?.search ?? "").query
+        : "",
+    ),
     [matchIndex, setMatchIndex] = useState(0),
     [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(
       null,
@@ -94,10 +97,18 @@ export default function RecordDetail() {
   }, []);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
   const notesLoadedIdRef = useRef<string | null>(null);
+  const revisionRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
+  const deepLinkRef = useRef<{
+    classroomId: string | null;
+    timestampMs: number | null;
+    query: string;
+    applied: boolean;
+  }>({ classroomId: null, timestampMs: null, query: "", applied: false });
   const notes = useNotesAutosave({
     onSaved: (saved) => {
+      revisionRef.current = saved.revision;
       setData((prev) =>
         prev
           ? {
@@ -111,6 +122,7 @@ export default function RecordDetail() {
       );
     },
     onConflictLoaded: (latest) => {
+      revisionRef.current = latest.classroom.revision;
       setData((prev) =>
         prev
           ? {
@@ -153,6 +165,70 @@ export default function RecordDetail() {
   });
   useEffect(() => {
     const abort = new AbortController();
+    if (deepLinkRef.current.classroomId !== id) {
+      const parsed =
+        typeof window !== "undefined"
+          ? parseRecordDetailSearchParams(window.location?.search ?? "")
+          : { query: "", timestampMs: null };
+      deepLinkRef.current = {
+        classroomId: id,
+        timestampMs: parsed.timestampMs,
+        query: parsed.query,
+        applied: parsed.timestampMs === null && !parsed.query,
+      };
+    }
+    const tryApplyDeepLink = (
+      segments: ClassroomData["segments"],
+      complete: boolean,
+    ) => {
+      const deepLink = deepLinkRef.current;
+      if (deepLink.applied || deepLink.classroomId !== id) return;
+      if (!segments.length) {
+        if (complete) deepLink.applied = true;
+        return;
+      }
+      const visSegments = displaySegments(segments);
+      if (!visSegments.length) {
+        if (complete) deepLink.applied = true;
+        return;
+      }
+      if (deepLink.timestampMs !== null) {
+        const maxOffsetMs = segments[segments.length - 1]?.offset_ms ?? 0;
+        if (!complete && maxOffsetMs < deepLink.timestampMs) return;
+        const target = findNearestDisplaySegmentByTimestamp(
+          segments,
+          visSegments,
+          deepLink.timestampMs,
+        );
+        deepLink.applied = true;
+        if (!target) return;
+        if (deepLink.query) {
+          const matches = findMatchingSegmentIndices(
+            visSegments,
+            deepLink.query,
+          );
+          const matchedPos = matches.findIndex(
+            (idx) => visSegments[idx]?.id === target.id,
+          );
+          if (matchedPos >= 0) setMatchIndex(matchedPos);
+        }
+        triggerRowHighlight(target.id, deepLink.timestampMs);
+        return;
+      }
+      if (deepLink.query) {
+        const matches = findMatchingSegmentIndices(visSegments, deepLink.query);
+        if (matches.length > 0) {
+          const target = visSegments[matches[0]];
+          deepLink.applied = true;
+          if (target) {
+            setMatchIndex(0);
+            triggerRowHighlight(target.id, null);
+          }
+        } else if (complete) {
+          deepLink.applied = true;
+        }
+      }
+    };
     void readFullClassroom(id, abort.signal, {
       onProgress: (partial, { complete }) => {
         if (abort.signal.aborted) return;
@@ -161,6 +237,7 @@ export default function RecordDetail() {
         const isFirstForClassroom = notesLoadedIdRef.current !== id;
         if (isFirstForClassroom) {
           notesLoadedIdRef.current = id;
+          revisionRef.current = partial.classroom.revision;
           loadNotesForClassroom(partial.classroom);
         }
         setData((prev) => {
@@ -178,6 +255,7 @@ export default function RecordDetail() {
           };
         });
         setLoadingMore(!complete);
+        tryApplyDeepLink(partial.segments, complete);
       },
     })
       .then((result) => {
@@ -186,6 +264,7 @@ export default function RecordDetail() {
           setError(null);
           if (notesLoadedIdRef.current !== id) {
             notesLoadedIdRef.current = id;
+            revisionRef.current = result.classroom.revision;
             loadNotesForClassroom(result.classroom);
           }
           setData((prev) =>
@@ -205,6 +284,7 @@ export default function RecordDetail() {
               : result,
           );
           setLoadingMore(false);
+          tryApplyDeepLink(result.segments, true);
         }
       })
       .catch((e) => {
@@ -243,6 +323,13 @@ export default function RecordDetail() {
   function beforeNavigate(): boolean | Promise<boolean> {
     if (!hasPendingWork()) return true;
     return notes.flush();
+  }
+  async function prepareRename(): Promise<number | null> {
+    if (!data) return null;
+    if (notes.hasPendingWork()) {
+      await notes.flush();
+    }
+    return revisionRef.current;
   }
   async function handleReauth() {
     if (reauthenticating) return;
@@ -357,6 +444,7 @@ export default function RecordDetail() {
     }, 3500);
   }
   function handleTimestampJump(offsetMs: number) {
+    deepLinkRef.current.applied = true;
     const target = findNearestDisplaySegmentByTimestamp(
       rawSegments ?? [],
       visibleSegments,
@@ -366,6 +454,7 @@ export default function RecordDetail() {
     triggerRowHighlight(target.id, offsetMs);
   }
   function handleSearchChange(nextQuery: string) {
+    deepLinkRef.current.applied = true;
     setSearchQuery(nextQuery);
     setMatchIndex(0);
     const nextTrimmed = nextQuery.trim();
@@ -441,8 +530,32 @@ export default function RecordDetail() {
       ) : data ? (
         <>
           <div className="records-heading">
-            <div>
-              <h1>{data.classroom.title}</h1>
+            <div className="record-heading-main">
+              <InlineTitleRename
+                classroomId={data.classroom.id}
+                title={data.classroom.title}
+                revision={data.classroom.revision}
+                reconnectHref={reconnectHref}
+                onBeforeRename={prepareRename}
+                onRenamed={(updated) => {
+                  revisionRef.current = updated.revision;
+                  notes.syncFromServer(updated);
+                  setData((prev) =>
+                    prev && prev.classroom.id === updated.id
+                      ? {
+                          ...prev,
+                          classroom: {
+                            ...updated,
+                            segments_revision:
+                              prev.classroom.segments_revision ?? 0,
+                          },
+                        }
+                      : prev,
+                  );
+                }}
+              >
+                <h1>{data.classroom.title}</h1>
+              </InlineTitleRename>
               <p>
                 {new Date(data.classroom.created_at).toLocaleString("zh-CN")} ·{" "}
                 {data.segments.length} 段原文 · {data.analyses.length} 份总结
@@ -496,72 +609,13 @@ export default function RecordDetail() {
                 </label>
               </div>
               {data.segments.length > 0 && (
-                <div className="record-transcript-search">
-                  <Search
-                    size={16}
-                    aria-hidden="true"
-                    className="record-search-icon"
-                  />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => handleSearchChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        stepSearchMatch(e.shiftKey ? -1 : 1);
-                      } else if (e.key === "Escape" && searchQuery) {
-                        handleSearchChange("");
-                      }
-                    }}
-                    placeholder="搜索原文或译文"
-                    aria-label="搜索课堂原文或译文"
-                  />
-                  {trimmedSearch && (
-                    <>
-                      <span
-                        className="record-search-count"
-                        role="status"
-                        aria-live="polite"
-                      >
-                        {matchedIndices.length
-                          ? `${clampedMatchIndex + 1}/${matchedIndices.length}`
-                          : "0/0"}
-                      </span>
-                      <button
-                        type="button"
-                        className="record-search-nav-btn"
-                        aria-label="清除搜索"
-                        title="清除搜索"
-                        onClick={() => handleSearchChange("")}
-                      >
-                        <X size={15} aria-hidden="true" />
-                      </button>
-                    </>
-                  )}
-                  <div className="record-search-nav">
-                    <button
-                      type="button"
-                      className="record-search-nav-btn"
-                      aria-label="上一个匹配"
-                      title="上一个匹配"
-                      disabled={!matchedIndices.length}
-                      onClick={() => stepSearchMatch(-1)}
-                    >
-                      <ChevronUp size={16} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="record-search-nav-btn"
-                      aria-label="下一个匹配"
-                      title="下一个匹配"
-                      disabled={!matchedIndices.length}
-                      onClick={() => stepSearchMatch(1)}
-                    >
-                      <ChevronDown size={16} aria-hidden="true" />
-                    </button>
-                  </div>
-                </div>
+                <TranscriptSearchBar
+                  query={searchQuery}
+                  onQueryChange={handleSearchChange}
+                  matchCount={matchedIndices.length}
+                  activeMatchIndex={clampedMatchIndex}
+                  onStepMatch={stepSearchMatch}
+                />
               )}
               {loadingMore && (
                 <p role="status" className="record-loading-more">
