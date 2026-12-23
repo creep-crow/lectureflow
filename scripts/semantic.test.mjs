@@ -606,3 +606,110 @@ test("Numeric fidelity distinguishes metric units and identifiers from standalon
     assert.doesNotThrow(() => validateTranslationFidelity(f, g));
   }
 });
+
+test("joinEnglishFragments handles contractions, leading hyphens, percent signs, and quote parity", () => {
+  // Split contractions (ASCII and curly apostrophes)
+  assert.equal(joinEnglishFragments(["don", "'t"]), "don't");
+  assert.equal(joinEnglishFragments(["we", "'re"]), "we're");
+  assert.equal(joinEnglishFragments(["I", "'ve"]), "I've");
+  assert.equal(joinEnglishFragments(["it", "'ll"]), "it'll");
+  assert.equal(joinEnglishFragments(["they", "'d"]), "they'd");
+  assert.equal(joinEnglishFragments(["I", "'m"]), "I'm");
+  assert.equal(joinEnglishFragments(["Newton", "'s"]), "Newton's");
+  assert.equal(joinEnglishFragments(["do", "n't"]), "don't");
+  assert.equal(joinEnglishFragments(["don", "’t", "know"]), "don’t know");
+  assert.equal(joinEnglishFragments(["we", "’re", "ready"]), "we’re ready");
+  assert.equal(joinEnglishFragments(["do", "n’t", "stop"]), "don’t stop");
+
+  // Leading hyphenated suffixes vs standalone spaced dashes
+  assert.equal(
+    joinEnglishFragments(["real", "-time", "processing"]),
+    "real-time processing",
+  );
+  assert.equal(joinEnglishFragments(["3", "-D", "space"]), "3-D space");
+  assert.equal(joinEnglishFragments(["left", "- right"]), "left - right");
+  assert.equal(joinEnglishFragments(["real", "", "-time", ""]), "real-time");
+
+  // Percent signs
+  assert.equal(
+    joinEnglishFragments(["50", "%", "improvement"]),
+    "50% improvement",
+  );
+
+  // ASCII quote parity
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "gradient descent"',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent" which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "',
+      "gradient descent",
+      '"',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent" which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "gradient descent',
+      '",',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent", which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments(['Compare "a"', "and", '"b"', "here."]),
+    'Compare "a" and "b" here.',
+  );
+  assert.equal(
+    joinEnglishFragments(['He said "', "hello", "world"]),
+    'He said "hello world',
+  );
+
+  // Curly quotes
+  assert.equal(
+    joinEnglishFragments([
+      "He called it “",
+      "gradient descent",
+      "”",
+      "and ‘",
+      "SGD",
+      "’",
+      "today.",
+    ]),
+    "He called it “gradient descent” and ‘SGD’ today.",
+  );
+});
+
+test("checkTranslationFidelity joins split decimals and thousands before numeric extraction", () => {
+  const splitDecimalFragments = [
+    { id: "u7", text: "The threshold is 0" },
+    { id: "u8", text: ".5" },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitDecimalFragments, [
+      { ids: ["u7", "u8"], translation: "阈值是 0.5。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitDecimalFragments, [
+      { ids: ["u7", "u8"], translation: "阈值是 0.8。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
+  const splitThousandsFragments = [
+    { id: "t1", text: "We observed 1" },
+    { id: "t2", text: ",000 samples." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitThousandsFragments, [
+      { ids: ["t1", "t2"], translation: "我们观察了 1,000 个样本。" },
+    ]),
+    [],
+  );
+});

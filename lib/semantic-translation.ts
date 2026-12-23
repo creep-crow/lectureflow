@@ -26,20 +26,34 @@ export function validateGroups(
   return consumed;
 }
 
-const NO_SPACE_AFTER = /[-(["\s]$/;
-const NO_SPACE_BEFORE = /^(?:[,.;:?!)\]\s]|['’]s\b|n['’]t\b)/i;
+const NO_SPACE_AFTER = /[-([“‘\s]$/;
+const NO_SPACE_BEFORE =
+  /^(?:[,.;:?!)\]\s%”’]|-[a-z0-9]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 
-/** Join grouped English fragments cleanly across hyphens, brackets, punctuation, and contractions. */
+/** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {
   let out = "";
+  let quoteOpen = false;
   for (const part of parts) {
     if (!part) continue;
     if (!out) {
       out = part;
-    } else if (NO_SPACE_AFTER.test(out) || NO_SPACE_BEFORE.test(part)) {
-      out += part;
     } else {
-      out += " " + part;
+      const noSpaceAfterQuote = quoteOpen && out.endsWith('"');
+      const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
+      if (
+        NO_SPACE_AFTER.test(out) ||
+        NO_SPACE_BEFORE.test(part) ||
+        noSpaceAfterQuote ||
+        noSpaceBeforeQuote
+      ) {
+        out += part;
+      } else {
+        out += " " + part;
+      }
+    }
+    for (let i = 0; i < part.length; i++) {
+      if (part.charCodeAt(i) === 34) quoteOpen = !quoteOpen;
     }
   }
   return out;
@@ -582,10 +596,9 @@ export function checkTranslationFidelity(
 
   for (let idx = 0; idx < groups.length; idx++) {
     const group = groups[idx];
-    const sourceEnglish = group.ids
-      .map((id) => byId.get(id) ?? "")
-      .join(" ")
-      .trim();
+    const sourceEnglish = joinEnglishFragments(
+      group.ids.map((id) => byId.get(id) ?? ""),
+    ).trim();
     const translation = group.translation.trim();
 
     if (sourceEnglish) {
