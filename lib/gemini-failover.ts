@@ -7,10 +7,20 @@ import {
 } from "./gemini-live";
 import { isAuthFailure, type CaptureHealthEvent } from "./mic-capture";
 
+export type FailoverProbeState =
+  | "idle"
+  | "probing"
+  | "exhausted"
+  | "auth_failed"
+  | "manual_retrying";
+
 export type FailoverModeState = {
   activeMode: "live" | "chunks";
   fallbackActive: boolean;
+  probeState: FailoverProbeState;
   reason?: string;
+  probeAttempt?: number;
+  maxProbes?: number;
 };
 
 export type GeminiFailoverCallbacks = {
@@ -55,19 +65,37 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+type BufferedFinal = { text: string; at?: number };
+
+type DrainBarrier = {
+  kind: "chunks";
+  instance: GeminiChunks;
+  done: Promise<void> | null;
+  settled: boolean;
+  finals: BufferedFinal[];
+};
+
+type LiveBuffer = {
+  kind: "live";
+  finals: BufferedFinal[];
+};
+
+type OrderedStage = DrainBarrier | LiveBuffer;
+
 export class GeminiFailoverController {
   private activeLive: GeminiLive | null = null;
   private activeChunks: GeminiChunks | null = null;
   private stoppingLive: GeminiLive | null = null;
   private stoppingChunks: GeminiChunks | null = null;
   private probingLive: GeminiLive | null = null;
-  private drainingChunks: {
-    instance: GeminiChunks;
-    done: Promise<void>;
-  } | null = null;
-  private deferredLiveFinals: { text: string; at?: number }[] = [];
+  private manualRetryingLive: GeminiLive | null = null;
+  private manualRetryPromise?: Promise<boolean>;
+  private outputQueue: OrderedStage[] = [];
   private probeAbort: AbortController | null = null;
   private fallbackActive = false;
+  private fallbackCaptureReady = false;
+  private probeState: FailoverProbeState = "idle";
+  private fallbackReason?: string;
   private stopping = false;
   private disposed = false;
   private lastDeviceId = "";
@@ -100,16 +128,29 @@ export class GeminiFailoverController {
     return this.fallbackActive;
   }
 
+  get currentProbeState(): FailoverProbeState {
+    return this.probeState;
+  }
+
+  private emitModeChange(state: FailoverModeState) {
+    this.probeState = state.probeState;
+    this.callbacks.onModeChange?.(state);
+  }
+
   async start(deviceId = "") {
     this.disposed = false;
     this.stopping = false;
     this.fallbackActive = false;
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = undefined;
+    this.outputQueue = [];
     this.lastDeviceId = deviceId;
 
     if (this.preferredMode === "chunks") {
-      this.callbacks.onModeChange?.({
+      this.emitModeChange({
         activeMode: "chunks",
         fallbackActive: false,
+        probeState: "idle",
       });
       const chunks = this.createChunksInstance();
       this.activeChunks = chunks;
@@ -117,13 +158,102 @@ export class GeminiFailoverController {
       return;
     }
 
-    this.callbacks.onModeChange?.({
+    this.emitModeChange({
       activeMode: "live",
       fallbackActive: false,
+      probeState: "idle",
     });
     const live = this.createLiveInstance();
     this.activeLive = live;
     await live.start(deviceId);
+  }
+
+  private hasDrainingChunks(chunks: GeminiChunks): boolean {
+    return this.outputQueue.some(
+      (entry) => entry.kind === "chunks" && entry.instance === chunks,
+    );
+  }
+
+  private enqueueLiveFinal(text: string, at?: number) {
+    if (this.outputQueue.length === 0) {
+      this.callbacks.onFinal(text, at);
+      return;
+    }
+    const tail = this.outputQueue.at(-1);
+    if (tail && tail.kind === "live") {
+      tail.finals.push({ text, at });
+    } else {
+      this.outputQueue.push({ kind: "live", finals: [{ text, at }] });
+    }
+    this.flushOutputQueue();
+  }
+
+  private enqueueChunksFinal(chunks: GeminiChunks, text: string, at?: number) {
+    if (this.outputQueue.length === 0) {
+      this.callbacks.onFinal(text, at);
+      return;
+    }
+    const stage = this.outputQueue.find(
+      (entry): entry is DrainBarrier =>
+        entry.kind === "chunks" && entry.instance === chunks,
+    );
+    if (!stage) return;
+    stage.finals.push({ text, at });
+    this.flushOutputQueue();
+  }
+
+  private settleChunksBarrier(chunks: GeminiChunks) {
+    const stage = this.outputQueue.find(
+      (entry): entry is DrainBarrier =>
+        entry.kind === "chunks" && entry.instance === chunks,
+    );
+    if (!stage) return;
+    stage.settled = true;
+    this.flushOutputQueue();
+  }
+
+  private flushOutputQueue() {
+    if (this.disposed) {
+      this.outputQueue = [];
+      return;
+    }
+    while (this.outputQueue.length > 0) {
+      const head = this.outputQueue[0];
+      if (head.kind === "live") {
+        const finals = head.finals;
+        head.finals = [];
+        for (const item of finals) {
+          this.callbacks.onFinal(item.text, item.at);
+          if (this.disposed) {
+            this.outputQueue = [];
+            return;
+          }
+        }
+        this.outputQueue.shift();
+        continue;
+      }
+
+      if (head.finals.length > 0) {
+        const finals = head.finals;
+        head.finals = [];
+        for (const item of finals) {
+          this.callbacks.onFinal(item.text, item.at);
+          if (this.disposed) {
+            this.outputQueue = [];
+            return;
+          }
+        }
+      }
+      if (head.settled) {
+        this.outputQueue.shift();
+        continue;
+      }
+      if (head.done === null && this.outputQueue.length === 1) {
+        this.outputQueue.shift();
+        continue;
+      }
+      break;
+    }
   }
 
   private createLiveInstance(): GeminiLive {
@@ -137,11 +267,7 @@ export class GeminiFailoverController {
           ) {
             return;
           }
-          if (this.drainingChunks) {
-            this.deferredLiveFinals.push({ text, at });
-            return;
-          }
-          this.callbacks.onFinal(text, at);
+          this.enqueueLiveFinal(text, at);
         },
         onInterim: (text) => {
           if (
@@ -189,8 +315,15 @@ export class GeminiFailoverController {
       {
         transcribe: this.callbacks.transcribe,
         onFinal: (text, at) => {
-          if (this.disposed) return;
-          this.callbacks.onFinal(text, at);
+          if (
+            this.disposed ||
+            (this.activeChunks !== chunks &&
+              this.stoppingChunks !== chunks &&
+              !this.hasDrainingChunks(chunks))
+          ) {
+            return;
+          }
+          this.enqueueChunksFinal(chunks, text, at);
         },
         onInterim: (text) => {
           if (
@@ -205,6 +338,14 @@ export class GeminiFailoverController {
           if (this.disposed || this.stopping || this.activeChunks !== chunks) {
             return;
           }
+          if (state === "live") {
+            this.fallbackCaptureReady = true;
+          } else {
+            this.fallbackCaptureReady = false;
+            if (state === "stopped") {
+              this.settleChunksBarrier(chunks);
+            }
+          }
           this.callbacks.onState(state);
         },
         onLevel: (level) => {
@@ -218,7 +359,7 @@ export class GeminiFailoverController {
           if (
             this.activeChunks === chunks ||
             this.stoppingChunks === chunks ||
-            this.drainingChunks?.instance === chunks
+            this.hasDrainingChunks(chunks)
           ) {
             this.callbacks.onError(msg);
           }
@@ -240,24 +381,96 @@ export class GeminiFailoverController {
     }
     this.activeLive = null;
     this.fallbackActive = true;
-    this.callbacks.onModeChange?.({
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = handoff.reason;
+    const willProbe = this.preferredMode === "live" && this.maxProbes > 0;
+    this.emitModeChange({
       activeMode: "chunks",
       fallbackActive: true,
+      probeState: willProbe ? "probing" : "exhausted",
       reason: handoff.reason,
+      probeAttempt: 0,
+      maxProbes: this.maxProbes,
     });
-    this.callbacks.onError(
-      "Live 实时连接中断，已自动切换至分段转写，将在后台检测恢复。",
-    );
     const chunks = this.createChunksInstance();
     this.activeChunks = chunks;
+    if (this.outputQueue.length > 0) {
+      this.outputQueue.push({
+        kind: "chunks",
+        instance: chunks,
+        done: null,
+        settled: false,
+        finals: [],
+      });
+    }
     if (handoff.mic && handoff.mic.isRunning()) {
       chunks.startWithMic(handoff.mic, handoff.bufferedPcm);
-      this.startProbeLoop();
+      if (willProbe) this.startProbeLoop();
       return;
     }
-    return chunks.start(this.lastDeviceId).then(() => {
-      if (this.disposed || this.stopping || this.activeChunks !== chunks) return;
-      this.startProbeLoop();
+    return chunks.start(this.lastDeviceId).then(
+      () => {
+        if (
+          this.disposed ||
+          this.stopping ||
+          this.activeChunks !== chunks ||
+          !this.fallbackCaptureReady
+        ) {
+          return;
+        }
+        if (willProbe) this.startProbeLoop();
+      },
+      (err) => {
+        this.settleChunksBarrier(chunks);
+        throw err;
+      },
+    );
+  }
+
+  private completeLiveHandoff(candidate: GeminiLive) {
+    const previousChunks = this.activeChunks;
+    if (!previousChunks || !this.fallbackCaptureReady) {
+      void candidate.cleanup();
+      return;
+    }
+    this.activeChunks = null;
+    this.fallbackActive = false;
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = undefined;
+
+    const { mic, drain } = previousChunks.detachMicForHandoff();
+    let barrier = this.outputQueue.find(
+      (entry): entry is DrainBarrier =>
+        entry.kind === "chunks" && entry.instance === previousChunks,
+    );
+    if (!barrier) {
+      barrier = {
+        kind: "chunks",
+        instance: previousChunks,
+        done: drain,
+        settled: false,
+        finals: [],
+      };
+      this.outputQueue.push(barrier);
+    } else {
+      barrier.done = drain;
+    }
+    this.outputQueue.push({ kind: "live", finals: [] });
+
+    this.activeLive = candidate;
+    candidate.attachMic(mic);
+
+    this.emitModeChange({
+      activeMode: "live",
+      fallbackActive: false,
+      probeState: "idle",
+    });
+    this.callbacks.onState("live");
+
+    const currentBarrier = barrier;
+    void drain.finally(() => {
+      currentBarrier.settled = true;
+      this.flushOutputQueue();
     });
   }
 
@@ -288,7 +501,8 @@ export class GeminiFailoverController {
           this.disposed ||
           this.stopping ||
           !this.fallbackActive ||
-          !this.activeChunks
+          !this.activeChunks ||
+          this.manualRetryPromise
         ) {
           return;
         }
@@ -300,7 +514,27 @@ export class GeminiFailoverController {
         } catch (e) {
           if (this.probingLive === candidate) this.probingLive = null;
           await candidate.cleanup();
-          if (isAuthFailure(e)) return;
+          if (
+            signal.aborted ||
+            this.disposed ||
+            this.stopping ||
+            !this.fallbackActive ||
+            !this.activeChunks
+          ) {
+            return;
+          }
+          if (isAuthFailure(e)) {
+            if (this.probeAbort === abort) this.probeAbort = null;
+            this.emitModeChange({
+              activeMode: "chunks",
+              fallbackActive: true,
+              probeState: "auth_failed",
+              reason: this.fallbackReason,
+              probeAttempt: attempt + 1,
+              maxProbes: this.maxProbes,
+            });
+            return;
+          }
           continue;
         }
 
@@ -317,40 +551,105 @@ export class GeminiFailoverController {
         }
 
         this.probingLive = null;
-        const previousChunks = this.activeChunks;
-        this.activeChunks = null;
-        this.fallbackActive = false;
-        this.deferredLiveFinals = [];
-
-        const { mic, drain } = previousChunks.detachMicForHandoff();
-        const draining = { instance: previousChunks, done: drain };
-        this.drainingChunks = draining;
-        this.activeLive = candidate;
-        candidate.attachMic(mic);
-
-        this.callbacks.onModeChange?.({
-          activeMode: "live",
-          fallbackActive: false,
-        });
-        this.callbacks.onState("live");
-        this.callbacks.onError("");
-
-        void drain.finally(() => {
-          if (this.drainingChunks !== draining) return;
-          this.drainingChunks = null;
-          if (this.disposed) {
-            this.deferredLiveFinals = [];
-            return;
-          }
-          const queued = this.deferredLiveFinals;
-          this.deferredLiveFinals = [];
-          for (const item of queued) {
-            this.callbacks.onFinal(item.text, item.at);
-          }
-        });
+        if (this.probeAbort === abort) this.probeAbort = null;
+        this.completeLiveHandoff(candidate);
         return;
       }
+
+      if (
+        !signal.aborted &&
+        !this.disposed &&
+        !this.stopping &&
+        this.fallbackActive &&
+        this.activeChunks
+      ) {
+        if (this.probeAbort === abort) this.probeAbort = null;
+        this.emitModeChange({
+          activeMode: "chunks",
+          fallbackActive: true,
+          probeState: "exhausted",
+          reason: this.fallbackReason,
+          probeAttempt: this.maxProbes,
+          maxProbes: this.maxProbes,
+        });
+      }
     })();
+  }
+
+  retryLiveNow(): Promise<boolean> {
+    if (this.manualRetryPromise) return this.manualRetryPromise;
+    if (
+      this.disposed ||
+      this.stopping ||
+      !this.fallbackActive ||
+      !this.fallbackCaptureReady ||
+      !this.activeChunks ||
+      this.probingLive !== null
+    ) {
+      return Promise.resolve(false);
+    }
+
+    this.cancelProbes();
+    this.emitModeChange({
+      activeMode: "chunks",
+      fallbackActive: true,
+      probeState: "manual_retrying",
+      reason: this.fallbackReason,
+      maxProbes: this.maxProbes,
+    });
+
+    const candidate = this.createLiveInstance();
+    this.manualRetryingLive = candidate;
+    const run = (async (): Promise<boolean> => {
+      try {
+        await candidate.connectOnly();
+      } catch (e) {
+        if (this.manualRetryingLive === candidate) {
+          this.manualRetryingLive = null;
+        }
+        await candidate.cleanup();
+        if (
+          this.disposed ||
+          this.stopping ||
+          !this.fallbackActive ||
+          !this.activeChunks
+        ) {
+          return false;
+        }
+        this.emitModeChange({
+          activeMode: "chunks",
+          fallbackActive: true,
+          probeState: isAuthFailure(e) ? "auth_failed" : "exhausted",
+          reason: this.fallbackReason,
+          maxProbes: this.maxProbes,
+        });
+        return false;
+      }
+
+      if (this.manualRetryingLive === candidate) {
+        this.manualRetryingLive = null;
+      }
+      if (
+        this.disposed ||
+        this.stopping ||
+        !this.fallbackActive ||
+        !this.fallbackCaptureReady ||
+        !this.activeChunks
+      ) {
+        await candidate.cleanup();
+        return false;
+      }
+
+      this.completeLiveHandoff(candidate);
+      return true;
+    })().finally(() => {
+      if (this.manualRetryPromise === run) {
+        this.manualRetryPromise = undefined;
+      }
+    });
+
+    this.manualRetryPromise = run;
+    return run;
   }
 
   cancelProbes() {
@@ -395,38 +694,48 @@ export class GeminiFailoverController {
   private async performStop() {
     this.stopping = true;
     this.cancelProbes();
+    const manualRetry = this.manualRetryingLive;
+    this.manualRetryingLive = null;
     const live = this.activeLive;
     const chunks = this.activeChunks;
-    const draining = this.drainingChunks;
+    const drainingPromises = this.outputQueue
+      .filter(
+        (entry): entry is DrainBarrier =>
+          entry.kind === "chunks" && entry.done !== null,
+      )
+      .map((entry) => entry.done!);
     this.activeLive = null;
     this.activeChunks = null;
     this.stoppingLive = live;
     this.stoppingChunks = chunks;
     this.fallbackActive = false;
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = undefined;
+    this.probeState = "idle";
 
     try {
       await Promise.all([
         live?.stop(),
         chunks?.stop(),
-        draining?.done,
+        ...drainingPromises,
+        manualRetry?.cleanup(),
       ]);
-      if (!this.disposed && this.deferredLiveFinals.length > 0) {
-        const queued = this.deferredLiveFinals;
-        this.deferredLiveFinals = [];
-        for (const item of queued) {
-          this.callbacks.onFinal(item.text, item.at);
+      if (!this.disposed && this.outputQueue.length > 0) {
+        for (const entry of this.outputQueue) {
+          if (entry.kind === "chunks") entry.settled = true;
         }
+        this.flushOutputQueue();
       }
     } finally {
       this.stoppingLive = null;
       this.stoppingChunks = null;
-      this.drainingChunks = null;
-      this.deferredLiveFinals = [];
+      this.outputQueue = [];
       if (!this.disposed) {
         this.callbacks.onInterim("");
-        this.callbacks.onModeChange?.({
+        this.emitModeChange({
           activeMode: this.preferredMode,
           fallbackActive: false,
+          probeState: "idle",
         });
         this.callbacks.onState("stopped");
       }
@@ -446,20 +755,29 @@ export class GeminiFailoverController {
     this.disposed = true;
     this.stopping = true;
     this.cancelProbes();
+    const manualRetry = this.manualRetryingLive;
+    this.manualRetryingLive = null;
     const live = this.activeLive;
     const chunks = this.activeChunks;
-    const draining = this.drainingChunks;
+    const drainingChunks = new Set<GeminiChunks>(
+      this.outputQueue
+        .filter((entry): entry is DrainBarrier => entry.kind === "chunks")
+        .map((entry) => entry.instance),
+    );
+    if (chunks) drainingChunks.add(chunks);
     this.activeLive = null;
     this.activeChunks = null;
     this.stoppingLive = null;
     this.stoppingChunks = null;
-    this.drainingChunks = null;
-    this.deferredLiveFinals = [];
+    this.outputQueue = [];
     this.fallbackActive = false;
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = undefined;
+    this.probeState = "idle";
     await Promise.all([
       live?.cleanup(reason),
-      chunks?.cleanup(),
-      draining?.instance.cleanup(),
+      ...[...drainingChunks].map((instance) => instance.cleanup()),
+      manualRetry?.cleanup(),
     ]);
   }
 }

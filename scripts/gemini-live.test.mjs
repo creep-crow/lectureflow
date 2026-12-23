@@ -1398,6 +1398,15 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
     assert.equal(mounted.current.status, "live");
     assert.equal(mounted.current.activeMode, "chunks");
     assert.equal(mounted.current.fallbackActive, true);
+    assert.equal(mounted.current.failoverProbeState, "probing");
+    assert.equal(
+      mounted.current.error,
+      "",
+      "automatic failover must not populate RecoveryBanner error state",
+    );
+    assert.equal(mounted.current.captureAlert?.kind, "fallback");
+    assert.equal(mounted.current.captureAlert?.source, "live-failover");
+    assert.equal(typeof mounted.current.retryLiveNow, "function");
     assert.equal(mockChunksMod.instances.length, 1);
 
     // Emit a local segment while in automatic fallback mode, then poll -> must NOT reload or overwrite.
