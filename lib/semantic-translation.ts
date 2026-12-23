@@ -28,7 +28,7 @@ export function validateGroups(
 
 const NO_SPACE_AFTER = /[-([“‘\s]$/;
 const NO_SPACE_BEFORE =
-  /^(?:[,.;:?!)\]\s%”’]|-[a-z0-9]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
+  /^(?:[,.;:?!)\]\s%”’]|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 
 /** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {

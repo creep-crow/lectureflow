@@ -621,7 +621,7 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
   assert.equal(joinEnglishFragments(["we", "’re", "ready"]), "we’re ready");
   assert.equal(joinEnglishFragments(["do", "n’t", "stop"]), "don’t stop");
 
-  // Leading hyphenated suffixes vs standalone spaced dashes
+  // Leading hyphenated suffixes vs standalone spaced dashes and signed numbers
   assert.equal(
     joinEnglishFragments(["real", "-time", "processing"]),
     "real-time processing",
@@ -629,6 +629,61 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
   assert.equal(joinEnglishFragments(["3", "-D", "space"]), "3-D space");
   assert.equal(joinEnglishFragments(["left", "- right"]), "left - right");
   assert.equal(joinEnglishFragments(["real", "", "-time", ""]), "real-time");
+  assert.equal(
+    joinEnglishFragments(["The temperature is", "-5 degrees."]),
+    "The temperature is -5 degrees.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-0.5", "units."]),
+    "The delta is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-.5", "units."]),
+    "The delta is -.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-0", ".5", "units."]),
+    "The delta is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The temperature is", "+5 degrees."]),
+    "The temperature is +5 degrees.",
+  );
+
+  // displaySegments rendering regression for signed numbers and hyphenated suffixes
+  const signedVisible = displaySegments([
+    {
+      id: "s1",
+      english: "The temperature is",
+      chinese: "温度是 -5 度。",
+      offset_ms: 1000,
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "-5 degrees.", chinese: "", offset_ms: 2000 },
+    {
+      id: "s3",
+      english: "The delta is",
+      chinese: "差值是 -0.5 个单位。",
+      offset_ms: 3000,
+      translation_group: ["s3", "s4", "s5"],
+    },
+    { id: "s4", english: "-0", chinese: "", offset_ms: 4000 },
+    { id: "s5", english: ".5 units.", chinese: "", offset_ms: 5000 },
+    {
+      id: "s6",
+      english: "3",
+      chinese: "实时 3-D 空间。",
+      offset_ms: 6000,
+      translation_group: ["s6", "s7", "s8", "s9"],
+    },
+    { id: "s7", english: "-D", chinese: "", offset_ms: 7000 },
+    { id: "s8", english: "real", chinese: "", offset_ms: 8000 },
+    { id: "s9", english: "-time space.", chinese: "", offset_ms: 9000 },
+  ]);
+  assert.equal(signedVisible.length, 3);
+  assert.equal(signedVisible[0].english, "The temperature is -5 degrees.");
+  assert.equal(signedVisible[1].english, "The delta is -0.5 units.");
+  assert.equal(signedVisible[2].english, "3-D real-time space.");
 
   // Percent signs
   assert.equal(
@@ -711,5 +766,49 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
       { ids: ["t1", "t2"], translation: "我们观察了 1,000 个样本。" },
     ]),
     [],
+  );
+
+  // Signed integers and decimals remain separated from preceding words in fidelity source joining
+  const signedIntFragments = [
+    { id: "sn1", text: "The temperature is" },
+    { id: "sn2", text: "-5 degrees." },
+  ];
+  const joinedSignedInt = joinEnglishFragments(
+    signedIntFragments.map((f) => f.text),
+  );
+  assert.equal(joinedSignedInt, "The temperature is -5 degrees.");
+  assert.match(joinedSignedInt, /(?<![a-zA-Z0-9_.)\]])-5\b/);
+  assert.deepEqual(
+    checkTranslationFidelity(signedIntFragments, [
+      { ids: ["sn1", "sn2"], translation: "温度是 -5 度。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(signedIntFragments, [
+      { ids: ["sn1", "sn2"], translation: "温度是 3 度。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
+  const signedDecimalFragments = [
+    { id: "sd1", text: "The delta is" },
+    { id: "sd2", text: "-0" },
+    { id: "sd3", text: ".5 degrees." },
+  ];
+  const joinedSignedDecimal = joinEnglishFragments(
+    signedDecimalFragments.map((f) => f.text),
+  );
+  assert.equal(joinedSignedDecimal, "The delta is -0.5 degrees.");
+  assert.match(joinedSignedDecimal, /(?<![a-zA-Z0-9_.)\]])-0\.5\b/);
+  assert.deepEqual(
+    checkTranslationFidelity(signedDecimalFragments, [
+      { ids: ["sd1", "sd2", "sd3"], translation: "差值是 -0.5 度。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(signedDecimalFragments, [
+      { ids: ["sd1", "sd2", "sd3"], translation: "差值是 -0.8 度。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 });
