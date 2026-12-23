@@ -86,9 +86,13 @@ a:focus-visible,
 summary:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+[role="tabpanel"]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+[role="tabpanel"]:focus-visible {
+  outline-offset: -3px;
 }
 button:hover:not(:disabled) {
   filter: brightness(0.96);
@@ -2667,7 +2671,8 @@ details summary {
 }
 .record-transcript-search:focus-within {
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 2px rgba(31, 107, 86, 0.14);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .record-search-icon {
   color: var(--text-muted);
