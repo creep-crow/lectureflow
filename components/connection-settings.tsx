@@ -266,7 +266,7 @@ export function ConnectionSettings({
     <>
       <DialogTitle>连接课堂模型</DialogTitle>
       <DialogDescription>
-        Gemini 转写，所选接口翻译；ChatGPT 通过 MCP 总结课堂。
+        Gemini 负责实时转写，所选接口负责翻译；课堂总结可在学习助手中使用 AI 助手完成。
       </DialogDescription>
       {missingKeys && (
         <div className="setup-banner" role="alert">
