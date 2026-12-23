@@ -525,8 +525,8 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   await store.refineTranslations(owner, c.id, expected, groups);
   const refineQueries = [...executed];
   assert.ok(
-    refineQueries.length <= 6,
-    `Expected <= 6 SQL statements for refineTranslations (including 2 bounded FTS5 sync statements), got ${refineQueries.length}`,
+    refineQueries.length <= 7,
+    `Expected <= 7 SQL statements for refineTranslations (including 3 bounded FTS5 sync statements in one atomic batch), got ${refineQueries.length}`,
   );
   let refineUpdateStatements = 0;
   for (const sql of refineQueries) {
@@ -2173,6 +2173,624 @@ test("FTS5 cross-class search stays synchronized across all store mutations, sup
       .total,
     0,
   );
+
+  sqlite.close();
+});
+
+test("concurrent notes edit and clear stay atomic with zero stale or duplicate FTS snippets and preserved 409", async () => {
+  const batches = [];
+  const sqlite = await createMigratedDb(undefined, (batch) =>
+    batches.push(batch),
+  );
+  const owner = "notes-race-owner";
+  const c = await store.createClassroom(owner, "Quantum Mechanics Lecture");
+
+  // Initial notes write executes canonical UPDATE + FTS upsert in a single atomic d1.batch
+  batches.length = 0;
+  const saved1 = await store.saveNotes(
+    owner,
+    c.id,
+    "Initial quantum superposition notes.",
+    0,
+  );
+  assert.equal(saved1.revision, 1);
+  assert.equal(
+    batches.length,
+    1,
+    "saveNotes must execute canonical UPDATE and FTS maintenance in one atomic d1.batch",
+  );
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, c.id).n,
+    1,
+  );
+
+  // Race 1: Request A tries to edit notes at rev=1, while Request B clears notes at rev=1 right before A's batch
+  const baseAdapter = activeDb;
+  let clearInterleaved = false;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!clearInterleaved) {
+        clearInterleaved = true;
+        const cleared = await store.saveNotes(owner, c.id, "", 1);
+        assert.equal(cleared.revision, 2);
+        assert.equal(cleared.notes, "");
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveNotes(owner, c.id, "Stale quantum draft that must not appear.", 1),
+    (err) => err?.status === 409,
+  );
+  assert.equal(clearInterleaved, true);
+  activeDb = baseAdapter;
+
+  // Canonical state and FTS must both reflect the clear (zero stale or duplicate notes snippets)
+  const afterClearRace = await store.classroom(owner, c.id);
+  assert.equal(afterClearRace.revision, 2);
+  assert.equal(afterClearRace.notes, "");
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, c.id).n,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "superposition", 0, "notes"))
+      .total,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "Stale quantum", 0, "notes"))
+      .total,
+    0,
+  );
+
+  // Race 2: Request C tries to clear notes at rev=2, while Request D writes new notes at rev=2 right before C's batch
+  let editInterleaved = false;
+  activeDb = {
+    prepare: baseAdapter.prepare.bind(baseAdapter),
+    async batch(stmts) {
+      if (!editInterleaved) {
+        editInterleaved = true;
+        const edited = await store.saveNotes(
+          owner,
+          c.id,
+          "Final entanglement derivation notes.",
+          2,
+        );
+        assert.equal(edited.revision, 3);
+      }
+      return baseAdapter.batch(stmts);
+    },
+  };
+
+  await assert.rejects(
+    store.saveNotes(owner, c.id, "", 2),
+    (err) => err?.status === 409,
+  );
+  assert.equal(editInterleaved, true);
+  activeDb = baseAdapter;
+
+  // FTS must retain D's single notes row without being deleted by C's rejected 409 clear
+  const afterEditRace = await store.classroom(owner, c.id);
+  assert.equal(afterEditRace.revision, 3);
+  assert.equal(afterEditRace.notes, "Final entanglement derivation notes.");
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, c.id).n,
+    1,
+  );
+  const found = await store.managedClassrooms(
+    owner,
+    false,
+    "entanglement",
+    0,
+    "notes",
+  );
+  assert.equal(found.total, 1);
+  assert.equal(found.classrooms[0].match_count, 1);
+
+  // Clearing at rev=3 keeps exact 0 FTS rows
+  const clearedFinal = await store.saveNotes(owner, c.id, "", 3);
+  assert.equal(clearedFinal.revision, 4);
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, c.id).n,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "entanglement", 0, "notes"))
+      .total,
+    0,
+  );
+
+  sqlite.close();
+});
+
+test("failed FTS index update rolls back canonical writes and revisions atomically", async () => {
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  const owner = "fts-fail-owner";
+
+  // Helper that wraps d1.batch in the same SQLite transaction but fails on any statement touching classroom_search_fts
+  function installFailingFtsAdapter() {
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        const results = [];
+        sqlite.exec("BEGIN");
+        try {
+          for (const s of stmts) {
+            if (/\bclassroom_search_fts\b/i.test(s._sql)) {
+              throw new Error("SQLITE_FULL: simulated FTS index write failure");
+            }
+            const isWrite =
+              /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+                s._sql,
+              );
+            if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+              results.push({
+                results: sqlite.prepare(s._sql).all(...s._params),
+              });
+            } else {
+              const info = sqlite.prepare(s._sql).run(...s._params);
+              results.push({ meta: { changes: Number(info.changes) } });
+            }
+          }
+          sqlite.exec("COMMIT");
+        } catch (error) {
+          sqlite.exec("ROLLBACK");
+          throw error;
+        }
+        return results;
+      },
+    };
+  }
+
+  // Seed a baseline classroom, notes, segment, and analysis while healthy
+  const c = await store.createClassroom(owner, "Baseline Mechanics");
+  const cNoted = await store.saveNotes(owner, c.id, "Baseline notes content.", 0);
+  assert.equal(cNoted.revision, 1);
+  const seg1 = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Baseline kinematics lecture.",
+      chinese: "基础运动学课程。",
+      translation_group: [],
+    },
+  ]);
+
+  installFailingFtsAdapter();
+
+  // 1. createClassroom failure rolls back classroom insert
+  await assert.rejects(
+    store.createClassroom(owner, "Should Roll Back Classroom"),
+    /simulated FTS index write failure/,
+  );
+  assert.equal(
+    sqlite
+      .prepare("SELECT COUNT(*) AS n FROM classrooms WHERE owner=?")
+      .get(owner).n,
+    1,
+  );
+
+  // 2. saveNotes (edit) failure rolls back notes and revision
+  await assert.rejects(
+    store.saveNotes(owner, c.id, "Failed notes edit.", 1),
+    /simulated FTS index write failure/,
+  );
+  // 3. saveNotes (clear) failure rolls back notes and revision
+  await assert.rejects(
+    store.saveNotes(owner, c.id, "", 1),
+    /simulated FTS index write failure/,
+  );
+  // 4. renameClassroom failure rolls back title and revision
+  await assert.rejects(
+    store.renameClassroom(owner, c.id, "Failed Rename Title", 1),
+    /simulated FTS index write failure/,
+  );
+
+  // 5. saveSegments (ungrouped) failure rolls back segment insert and segments_revision
+  const segFail = crypto.randomUUID();
+  await assert.rejects(
+    store.saveSegments(owner, c.id, [
+      {
+        id: segFail,
+        offset_ms: 2000,
+        english: "Uncommitted segment.",
+        chinese: "未提交片段。",
+        translation_group: [],
+      },
+    ]),
+    /simulated FTS index write failure/,
+  );
+
+  // 6. refineTranslations failure rolls back translation update and segments_revision
+  await assert.rejects(
+    store.refineTranslations(
+      owner,
+      c.id,
+      [{ id: seg1, chinese: "基础运动学课程。", translation_group: [] }],
+      [{ ids: [seg1], translation: "不应提交的新译文。" }],
+    ),
+    /simulated FTS index write failure/,
+  );
+
+  // 7. saveAnalysis failure rolls back analysis insert
+  const anaFailId = crypto.randomUUID();
+  await assert.rejects(
+    store.saveAnalysis(owner, c.id, anaFailId, "Failed Summary", "Uncommitted."),
+    /simulated FTS index write failure/,
+  );
+
+  // Restore adapter and verify zero canonical drift and intact FTS index
+  activeDb = baseAdapter;
+  const afterFailures = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(afterFailures.classroom.title, "Baseline Mechanics");
+  assert.equal(afterFailures.classroom.notes, "Baseline notes content.");
+  assert.equal(afterFailures.classroom.revision, 1);
+  assert.equal(afterFailures.classroom.segments_revision, 1);
+  assert.deepEqual(
+    afterFailures.segments.map((s) => ({ id: s.id, chinese: s.chinese })),
+    [{ id: seg1, chinese: "基础运动学课程。" }],
+  );
+  assert.equal(afterFailures.analyses.length, 0);
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "Baseline notes", 0, "notes"))
+      .total,
+    1,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "运动学", 0, "transcript"))
+      .total,
+    1,
+  );
+
+  sqlite.close();
+});
+
+test("duplicate segment retries produce zero duplicate FTS rows across ungrouped, delayed translation, grouped, and cross-owner retries", async () => {
+  const sqlite = await createMigratedDb();
+  const ownerA = "retry-owner-a";
+  const ownerB = "retry-owner-b";
+  const cA = await store.createClassroom(ownerA, "Retry Classroom A");
+  const cB = await store.createClassroom(ownerB, "Retry Classroom B");
+
+  // 1. Ungrouped segment saved initially with empty chinese, then retried three times with chinese
+  const seg1 = crypto.randomUUID();
+  await store.saveSegments(ownerA, cA.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Stochastic gradient descent converges reliably.",
+      chinese: "",
+      translation_group: [],
+    },
+  ]);
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id=?",
+      )
+      .get(ownerA, cA.id, seg1).n,
+    1,
+  );
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await store.saveSegments(ownerA, cA.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "Stochastic gradient descent converges reliably.",
+        chinese: "随机梯度下降能够可靠收敛。",
+        translation_group: [],
+      },
+    ]);
+  }
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id=?",
+      )
+      .get(ownerA, cA.id, seg1).n,
+    2,
+    "Repeated ungrouped retries must keep exactly 1 english + 1 chinese FTS row",
+  );
+
+  // 2. Grouped segment retry keeps exact FTS row count (no duplicates)
+  const g1 = crypto.randomUUID();
+  const g2 = crypto.randomUUID();
+  const groupedPayload = [
+    {
+      id: g1,
+      offset_ms: 2000,
+      english: "Eigenvalues determine stability",
+      chinese: "特征值决定了系统的稳定性。",
+      translation_group: [g1, g2],
+    },
+    {
+      id: g2,
+      offset_ms: 3000,
+      english: "of linear dynamical systems.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  await store.saveSegments(ownerA, cA.id, groupedPayload);
+  await store.saveSegments(ownerA, cA.id, groupedPayload);
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id IN (?,?)",
+      )
+      .get(ownerA, cA.id, g1, g2).n,
+    3,
+    "Repeated grouped retries must keep exactly 2 english + 1 chinese FTS rows",
+  );
+  const groupSearch = await store.managedClassrooms(
+    ownerA,
+    false,
+    "特征值决定",
+    0,
+    "transcript",
+  );
+  assert.equal(groupSearch.total, 1);
+  assert.equal(groupSearch.classrooms[0].match_count, 1);
+
+  // 3. Cross-owner retry using ownerA's segment id must not touch ownerA or pollute ownerB FTS
+  await store.saveSegments(ownerB, cB.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Hijack attempt.",
+      chinese: "越权重试。",
+      translation_group: [],
+    },
+  ]);
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type IN ('english','chinese')",
+      )
+      .get(ownerB, cB.id).n,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(ownerA, false, "随机梯度下降", 0, "transcript"))
+      .classrooms[0].match_count,
+    1,
+  );
+
+  sqlite.close();
+});
+
+test("live segment appends avoid unindexed FTS DELETE scans and FTS deletes use indexed key rowid lookups", async () => {
+  const executed = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql) => executed.push(sql),
+    (batch) => batches.push(batch),
+  );
+  const owner = "cost-owner";
+  const c = await store.createClassroom(owner, "Performance Lecture");
+  await store.saveNotes(owner, c.id, "Temporary performance note.", 0);
+
+  // Seed 60 segments first so the FTS table is populated
+  const seed = [];
+  for (let i = 0; i < 60; i++) {
+    seed.push({
+      id: `perf-seg-${i}`,
+      offset_ms: i * 1000,
+      english: `Lecture sentence number ${i} about neural optimization.`,
+      chinese: `第 ${i} 句关于神经优化的课堂内容。`,
+      translation_group: [],
+    });
+  }
+  await store.saveSegments(owner, c.id, seed);
+
+  // 1. Live append of 2 new segments: must run in 1 batch with ZERO DELETE FROM classroom_search_fts
+  executed.length = 0;
+  batches.length = 0;
+  await store.saveSegments(owner, c.id, [
+    {
+      id: "perf-live-1",
+      offset_ms: 61000,
+      english: "Live streaming segment one.",
+      chinese: "实时流片段一。",
+      translation_group: [],
+    },
+    {
+      id: "perf-live-2",
+      offset_ms: 62000,
+      english: "Live streaming segment two.",
+      chinese: "实时流片段二。",
+      translation_group: [],
+    },
+  ]);
+  assert.equal(batches.length, 1, "Live append must run in a single atomic batch");
+  for (const sql of executed) {
+    assert.ok(
+      !/DELETE\s+FROM\s+classroom_search_fts/i.test(sql),
+      `Live append must not DELETE from classroom_search_fts: ${sql}`,
+    );
+    if (/\bclassroom_search_fts(?:_keys)?\b/i.test(sql)) {
+      const plan = sqlite
+        .prepare("EXPLAIN QUERY PLAN " + sql)
+        .all()
+        .map((r) => r.detail);
+      for (const line of plan) {
+        assert.ok(
+          !/SCAN classroom_search_fts VIRTUAL TABLE INDEX 0:$/i.test(line),
+          `Unexpected unindexed FTS full scan: ${line}\nSQL: ${sql}`,
+        );
+      }
+    }
+  }
+
+  // 2. Clearing notes & refining translations (clearing covered chinese) must DELETE via indexed key rowid lookup
+  executed.length = 0;
+  await store.saveNotes(owner, c.id, "", 1);
+  const notesDeleteSql = executed.find((sql) =>
+    /DELETE\s+FROM\s+classroom_search_fts/i.test(sql),
+  );
+  assert.ok(notesDeleteSql, "Expected notes clear to DELETE from classroom_search_fts");
+  const notesDeletePlan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + notesDeleteSql)
+    .all()
+    .map((r) => r.detail);
+  assert.ok(
+    notesDeletePlan.some((l) =>
+      /USING COVERING INDEX idx_classroom_search_fts_keys_lookup/i.test(l),
+    ),
+    `Expected covering index lookup on classroom_search_fts_keys, got: ${notesDeletePlan.join(" | ")}`,
+  );
+  assert.ok(
+    notesDeletePlan.every(
+      (l) => !/SCAN classroom_search_fts VIRTUAL TABLE INDEX 0:$/i.test(l),
+    ),
+    `Unexpected unindexed FTS full scan: ${notesDeletePlan.join(" | ")}`,
+  );
+
+  executed.length = 0;
+  await store.refineTranslations(
+    owner,
+    c.id,
+    [
+      {
+        id: "perf-live-1",
+        chinese: "实时流片段一。",
+        translation_group: [],
+      },
+      {
+        id: "perf-live-2",
+        chinese: "实时流片段二。",
+        translation_group: [],
+      },
+    ],
+    [{ ids: ["perf-live-1", "perf-live-2"], translation: "合并后的实时流译文。" }],
+  );
+  const refineDeleteSql = executed.find((sql) =>
+    /DELETE\s+FROM\s+classroom_search_fts/i.test(sql),
+  );
+  assert.ok(refineDeleteSql, "Expected refineTranslations to DELETE cleared chinese from FTS");
+  const refineDeletePlan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + refineDeleteSql)
+    .all()
+    .map((r) => r.detail);
+  assert.ok(
+    refineDeletePlan.some((l) =>
+      /USING COVERING INDEX idx_classroom_search_fts_keys_lookup/i.test(l),
+    ),
+    `Expected covering index lookup on classroom_search_fts_keys, got: ${refineDeletePlan.join(" | ")}`,
+  );
+  assert.ok(
+    refineDeletePlan.every(
+      (l) => !/SCAN classroom_search_fts VIRTUAL TABLE INDEX 0:$/i.test(l),
+    ),
+    `Unexpected unindexed FTS full scan: ${refineDeletePlan.join(" | ")}`,
+  );
+  // Cleared chinese for perf-live-2 must no longer match in FTS
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "实时流片段二", 0, "transcript"))
+      .total,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "合并后的实时流译文", 0, "transcript"))
+      .total,
+    1,
+  );
+
+  sqlite.close();
+});
+
+test("pre-0008 migration fallback preserves canonical writes and 409 conflict handling across all mutations", async () => {
+  const files = await migrationFiles();
+  const pre0008 = files.filter((f) => !f.name.startsWith("0008_"));
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of pre0008) await execMigration(sqlite, file.fullPath);
+  activeDb = createD1Adapter(sqlite);
+
+  const owner = "pre0008-owner";
+  const c = await store.createClassroom(owner, "Legacy Pre-0008 Class");
+
+  // renameClassroom succeeds and enforces 409
+  const renamed = await store.renameClassroom(owner, c.id, "Renamed Pre-0008 Class", 0);
+  assert.equal(renamed.revision, 1);
+  await assert.rejects(
+    store.renameClassroom(owner, c.id, "Stale Rename", 0),
+    (err) => err?.status === 409,
+  );
+
+  // saveNotes succeeds, clears, and enforces 409
+  const noted = await store.saveNotes(owner, c.id, "Legacy notes body.", 1);
+  assert.equal(noted.revision, 2);
+  await assert.rejects(
+    store.saveNotes(owner, c.id, "Stale notes", 1),
+    (err) => err?.status === 409,
+  );
+  const cleared = await store.saveNotes(owner, c.id, "", 2);
+  assert.equal(cleared.revision, 3);
+  assert.equal(cleared.notes, "");
+
+  // saveSegments + refineTranslations + 409
+  const s1 = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: s1,
+      offset_ms: 0,
+      english: "Legacy transcript sentence.",
+      chinese: "旧版译文。",
+      translation_group: [],
+    },
+  ]);
+  await store.refineTranslations(
+    owner,
+    c.id,
+    [{ id: s1, chinese: "旧版译文。", translation_group: [] }],
+    [{ ids: [s1], translation: "旧版精修译文。" }],
+  );
+  await assert.rejects(
+    store.refineTranslations(
+      owner,
+      c.id,
+      [{ id: s1, chinese: "旧版译文。", translation_group: [] }],
+      [{ ids: [s1], translation: "冲突译文。" }],
+    ),
+    (err) => err?.status === 409,
+  );
+
+  // saveAnalysis + idempotent retry + 409
+  const reqId = crypto.randomUUID();
+  const a1 = await store.saveAnalysis(owner, c.id, reqId, "Summary", "Legacy summary.");
+  const a1Retry = await store.saveAnalysis(owner, c.id, reqId, "Summary", "Legacy summary.");
+  assert.equal(a1Retry.id, a1.id);
+  await assert.rejects(
+    store.saveAnalysis(owner, c.id, reqId, "Summary", "Different summary."),
+    (err) => err?.status === 409,
+  );
+
+  // managedClassrooms falls back to LIKE cleanly on pre-0008 DB
+  const search = await store.managedClassrooms(owner, false, "Legacy summary", 0, "summary");
+  assert.equal(search.total, 1);
+  assert.equal(search.classrooms[0].id, c.id);
 
   sqlite.close();
 });

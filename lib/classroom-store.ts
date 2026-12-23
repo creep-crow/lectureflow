@@ -17,7 +17,9 @@ const MAX_SNIPPET_LENGTH = 140;
 function isMissingFtsTableError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message : String(error ?? "");
-  return /no such table:\s*classroom_search_fts/i.test(message);
+  return /no such table:\s*(?:main\.)?classroom_search_fts(?:_keys)?\b/i.test(
+    message,
+  );
 }
 
 function scopeToSources(scope: SearchScope): SearchMatchSource[] {
@@ -73,118 +75,230 @@ export function buildContextSnippet(
   return `${start > 0 ? "..." : ""}${core}${end < normalized.length ? "..." : ""}`;
 }
 
-async function runFtsStatements(
-  statements: ReturnType<ReturnType<typeof db>["prepare"]>[],
+type PreparedStatement = ReturnType<ReturnType<typeof db>["prepare"]>;
+
+async function batchWithFtsFallback(
+  d1: ReturnType<typeof db>,
+  canonicalStmts: PreparedStatement[],
+  ftsStmts: {
+    before?: PreparedStatement[];
+    after?: PreparedStatement[];
+  },
 ) {
-  for (const stmt of statements) {
-    try {
-      await stmt.run();
-    } catch (error) {
-      if (isMissingFtsTableError(error)) return;
-      throw error;
+  const before = ftsStmts.before ?? [];
+  const after = ftsStmts.after ?? [];
+  if (!before.length && !after.length) {
+    return d1.batch(canonicalStmts);
+  }
+  try {
+    const results = await d1.batch([...before, ...canonicalStmts, ...after]);
+    return results.slice(before.length, before.length + canonicalStmts.length);
+  } catch (error) {
+    if (isMissingFtsTableError(error)) {
+      return d1.batch(canonicalStmts);
     }
+    throw error;
   }
 }
 
-async function syncClassroomFieldSearchIndex(
+function buildCreateClassroomFtsStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  title: string,
+): { before?: PreparedStatement[]; after?: PreparedStatement[] } {
+  if (title.trim().length === 0) return {};
+  return {
+    before: [
+      d1
+        .prepare(
+          "INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id) VALUES (?,?,?,?)",
+        )
+        .bind(owner, classroomId, "title", classroomId),
+    ],
+    after: [
+      d1
+        .prepare(
+          `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+          SELECT k.doc_id,c.owner,c.id,'title',c.id,NULL,c.title
+          FROM classrooms AS c
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=c.owner AND k.classroom_id=c.id AND k.source_id=c.id AND k.source_type='title'
+          WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL AND length(trim(c.title))>0`,
+        )
+        .bind(classroomId, owner),
+    ],
+  };
+}
+
+function buildClassroomFieldFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
   classroomId: string,
   sourceType: "title" | "notes",
   content: string,
-) {
-  const statements = [
-    d1
-      .prepare(
-        "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type=? AND source_id=?",
-      )
-      .bind(owner, classroomId, sourceType, classroomId),
-  ];
+): { before?: PreparedStatement[]; after?: PreparedStatement[] } {
   if (content.trim().length > 0) {
-    statements.push(
+    return {
+      before: [
+        d1
+          .prepare(
+            "INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id) VALUES (?,?,?,?)",
+          )
+          .bind(owner, classroomId, sourceType, classroomId),
+      ],
+      after: [
+        d1
+          .prepare(
+            `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+            SELECT k.doc_id,c.owner,c.id,?,c.id,NULL,c.${sourceType}
+            FROM classrooms AS c
+            JOIN classroom_search_fts_keys AS k
+              ON k.owner=c.owner AND k.classroom_id=c.id AND k.source_id=c.id AND k.source_type=?
+            WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL AND length(trim(c.${sourceType}))>0 AND changes()>0`,
+          )
+          .bind(sourceType, sourceType, classroomId, owner),
+      ],
+    };
+  }
+  return {
+    after: [
       d1
         .prepare(
-          "INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content) VALUES (?,?,?,?,NULL,?)",
+          `DELETE FROM classroom_search_fts
+          WHERE rowid IN (
+            SELECT doc_id FROM classroom_search_fts_keys
+            WHERE owner=? AND classroom_id=? AND source_id=? AND source_type=?
+          ) AND changes()>0`,
         )
-        .bind(owner, classroomId, sourceType, classroomId, content),
-    );
-  }
-  await runFtsStatements(statements);
+        .bind(owner, classroomId, classroomId, sourceType),
+    ],
+  };
 }
 
-async function syncSegmentSearchIndex(
+function buildSegmentUpsertFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
   classroomId: string,
   segmentIds: string[],
-  chineseOnly = false,
-) {
-  if (!segmentIds.length) return;
+): PreparedStatement[] {
+  if (!segmentIds.length) return [];
   const idsJson = JSON.stringify(segmentIds);
-  const statements = chineseOnly
-    ? [
-        d1
-          .prepare(
-            "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='chinese' AND source_id IN (SELECT value FROM json_each(?))",
-          )
-          .bind(owner, classroomId, idsJson),
-        d1
-          .prepare(
-            `INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content)
-            SELECT owner,classroom_id,'chinese',id,offset_ms,chinese
-            FROM segments
-            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
-          )
-          .bind(idsJson, owner, classroomId),
-      ]
-    : [
-        d1
-          .prepare(
-            "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type IN ('english','chinese') AND source_id IN (SELECT value FROM json_each(?))",
-          )
-          .bind(owner, classroomId, idsJson),
-        d1
-          .prepare(
-            `INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content)
-            SELECT owner,classroom_id,'english',id,offset_ms,english
-            FROM segments
-            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(english))>0
-            UNION ALL
-            SELECT owner,classroom_id,'chinese',id,offset_ms,chinese
-            FROM segments
-            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
-          )
-          .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
-      ];
-  await runFtsStatements(statements);
+  return [
+    d1
+      .prepare(
+        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        SELECT owner,classroom_id,'english',id
+        FROM segments
+        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(english))>0
+        UNION ALL
+        SELECT owner,classroom_id,'chinese',id
+        FROM segments
+        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+      )
+      .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
+    d1
+      .prepare(
+        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.english))>0
+        UNION ALL
+        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
+      )
+      .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
+  ];
 }
 
-async function syncAnalysisSearchIndex(
+function buildRefineChineseFtsStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  segmentIds: string[],
+): PreparedStatement[] {
+  if (!segmentIds.length) return [];
+  const idsJson = JSON.stringify(segmentIds);
+  return [
+    d1
+      .prepare(
+        `DELETE FROM classroom_search_fts
+        WHERE rowid IN (
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND length(trim(s.chinese))=0
+        )`,
+      )
+      .bind(idsJson, owner, classroomId),
+    d1
+      .prepare(
+        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        SELECT owner,classroom_id,'chinese',id
+        FROM segments
+        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+      )
+      .bind(idsJson, owner, classroomId),
+    d1
+      .prepare(
+        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
+      )
+      .bind(idsJson, owner, classroomId),
+  ];
+}
+
+function buildSaveAnalysisFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
   classroomId: string,
   analysisId: string,
   title: string,
   content: string,
-) {
+): { before?: PreparedStatement[]; after?: PreparedStatement[] } {
   const combined = formatAnalysisSearchContent(title, content);
-  const statements = [
-    d1
-      .prepare(
-        "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='summary' AND source_id=?",
-      )
-      .bind(owner, classroomId, analysisId),
-  ];
-  if (combined.trim().length > 0) {
-    statements.push(
+  if (combined.trim().length === 0) return {};
+  return {
+    after: [
       d1
         .prepare(
-          "INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content) VALUES (?,?,?,?,NULL,?)",
+          `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+          SELECT owner,classroom_id,'summary',id
+          FROM analyses
+          WHERE id=? AND owner=? AND classroom_id=? AND changes()>0`,
         )
-        .bind(owner, classroomId, "summary", analysisId, combined),
-    );
-  }
-  await runFtsStatements(statements);
+        .bind(analysisId, owner, classroomId),
+      d1
+        .prepare(
+          `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+          SELECT k.doc_id,a.owner,a.classroom_id,'summary',a.id,NULL,
+            CASE
+              WHEN length(trim(a.title))>0 AND length(trim(a.content))>0 THEN a.title || char(10) || a.content
+              WHEN length(trim(a.content))>0 THEN a.content
+              ELSE a.title
+            END
+          FROM analyses AS a
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=a.owner AND k.classroom_id=a.classroom_id AND k.source_id=a.id AND k.source_type='summary'
+          WHERE a.id=? AND a.owner=? AND a.classroom_id=?
+            AND (length(trim(a.content))>0 OR length(trim(a.title))>0)
+            AND changes()>0`,
+        )
+        .bind(analysisId, owner, classroomId),
+    ],
+  };
 }
 
 type SnippetRow = {
@@ -573,15 +687,18 @@ export async function renameClassroom(
 ) {
   await classroom(owner, id);
   const d1 = db();
-  const result = await d1
+  const updateStmt = d1
     .prepare(
       "UPDATE classrooms SET title=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
     )
-    .bind(title, id, owner, revision)
-    .run();
+    .bind(title, id, owner, revision);
+  const [result] = await batchWithFtsFallback(
+    d1,
+    [updateStmt],
+    buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+  );
   if (!result.meta.changes)
     throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
-  await syncClassroomFieldSearchIndex(d1, owner, id, "title", title);
   return classroom(owner, id);
 }
 export async function deleteClassroom(
@@ -640,13 +757,16 @@ export async function createClassroom(owner: string, title: string) {
     segments_revision: 0,
   };
   const d1 = db();
-  await d1
+  const insertStmt = d1
     .prepare(
       "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
     )
-    .bind(row.id, owner, title, row.created_at)
-    .run();
-  await syncClassroomFieldSearchIndex(d1, owner, row.id, "title", title);
+    .bind(row.id, owner, title, row.created_at);
+  await batchWithFtsFallback(
+    d1,
+    [insertStmt],
+    buildCreateClassroomFtsStmts(d1, owner, row.id, title),
+  );
   return row;
 }
 type RawSegment = Omit<Segment, "translation_group"> & {
@@ -845,18 +965,21 @@ export async function saveNotes(
 ) {
   await classroom(owner, id);
   const d1 = db();
-  const result = await d1
+  const updateStmt = d1
     .prepare(
       "UPDATE classrooms SET notes=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
     )
-    .bind(notes, id, owner, revision)
-    .run();
+    .bind(notes, id, owner, revision);
+  const [result] = await batchWithFtsFallback(
+    d1,
+    [updateStmt],
+    buildClassroomFieldFtsStmts(d1, owner, id, "notes", notes),
+  );
   if (!result.meta.changes)
     throw new HttpError(
       409,
       "笔记已在其他窗口更新，请复制当前草稿后重新加载课堂。",
     );
-  await syncClassroomFieldSearchIndex(d1, owner, id, "notes", notes);
   return classroom(owner, id);
 }
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
@@ -901,13 +1024,14 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>0",
       )
       .bind(id, owner);
-    await d1.batch([insertStmt, bumpRevStmt]);
-    await syncSegmentSearchIndex(
-      d1,
-      owner,
-      id,
-      rows.map((r) => r.id),
-    );
+    await batchWithFtsFallback(d1, [insertStmt, bumpRevStmt], {
+      after: buildSegmentUpsertFtsStmts(
+        d1,
+        owner,
+        id,
+        rows.map((r) => r.id),
+      ),
+    });
     return { saved: rows.length };
   }
   const claimed = new Set<string>();
@@ -1195,16 +1319,20 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
     .bind(id, owner, memberUpdates.length);
-  const [, updateResult] = await d1.batch([
-    insertStmt,
-    updateStmt,
-    bumpRevStmt,
-  ]);
+  const [, updateResult] = await batchWithFtsFallback(
+    d1,
+    [insertStmt, updateStmt, bumpRevStmt],
+    {
+      after: buildSegmentUpsertFtsStmts(d1, owner, id, [
+        ...new Set([
+          ...rows.map((r) => r.id),
+          ...memberUpdates.map((u) => u.id),
+        ]),
+      ]),
+    },
+  );
   if (updateResult.meta.changes !== memberUpdates.length)
     throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
-  await syncSegmentSearchIndex(d1, owner, id, [
-    ...new Set([...rows.map((r) => r.id), ...memberUpdates.map((u) => u.id)]),
-  ]);
   return { saved: rows.length };
 }
 /** Atomically replace a whole translated window only if its previous contents still match. */
@@ -1380,13 +1508,14 @@ export async function refineTranslations(
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
     .bind(id, owner, ids.length);
-  const [result] = await d1.batch([updateStmt, bumpRevStmt]);
+  const [result] = await batchWithFtsFallback(d1, [updateStmt, bumpRevStmt], {
+    after: buildRefineChineseFtsStmts(d1, owner, id, ids),
+  });
   if (result.meta.changes !== ids.length)
     throw new HttpError(
       409,
       "译文已在其他窗口更新，保留当前译文，请重新载入课堂后整理。",
     );
-  await syncSegmentSearchIndex(d1, owner, id, ids, true);
   return { saved: ids.length };
 }
 export async function saveAnalysis(
@@ -1398,12 +1527,16 @@ export async function saveAnalysis(
 ) {
   await classroom(owner, id);
   const d1 = db();
-  await d1
+  const insertStmt = d1
     .prepare(
       "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
-    .bind(requestId, id, owner, title, content, new Date().toISOString())
-    .run();
+    .bind(requestId, id, owner, title, content, new Date().toISOString());
+  await batchWithFtsFallback(
+    d1,
+    [insertStmt],
+    buildSaveAnalysisFtsStmts(d1, owner, id, requestId, title, content),
+  );
   const result = await d1
     .prepare(
       "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE id=? AND owner=? AND classroom_id=?",
@@ -1414,6 +1547,5 @@ export async function saveAnalysis(
     throw new HttpError(409, "操作标识冲突，请使用新的 request_id。");
   if (result.content !== content || result.title !== title)
     throw new HttpError(409, "该 request_id 已用于其他内容。");
-  await syncAnalysisSearchIndex(d1, owner, id, requestId, title, content);
   return result;
 }

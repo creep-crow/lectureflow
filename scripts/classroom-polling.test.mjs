@@ -436,10 +436,17 @@ async function createInMemoryD1() {
     },
     async batch(statements) {
       const results = [];
-      for (const s of statements) {
-        results.push(
-          /^\s*SELECT\b/i.test(s._sql) ? await s.all() : await s.run(),
-        );
+      sqlite.exec("BEGIN");
+      try {
+        for (const s of statements) {
+          results.push(
+            /^\s*SELECT\b/i.test(s._sql) ? await s.all() : await s.run(),
+          );
+        }
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
       }
       return results;
     },
