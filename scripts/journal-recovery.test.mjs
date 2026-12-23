@@ -33,8 +33,13 @@ const journalUrl = asModule(
     ],
   ]),
 );
-const { createSegmentJournal, journalKey, mergePendingSegments } =
-  await import(journalUrl);
+const {
+  collectRefinedSegmentIds,
+  createSegmentJournal,
+  findSupersededPendingEntries,
+  journalKey,
+  mergePendingSegments,
+} = await import(journalUrl);
 
 const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
 const {
@@ -1266,6 +1271,262 @@ test("mergePendingSegments aligns with applyReloadTranslationErrors and does not
       ["p2", false],
       ["u1", true],
     ],
+  );
+});
+
+test("mergePendingSegments enforces monotonic refinement precedence over stale ungrouped drafts (C6)", () => {
+  const serverSegments = [
+    {
+      id: "m1",
+      offset_ms: 1000,
+      english: "In this protocol, please",
+      chinese: "在这个方案中，请不要超过 0.25 毫克。",
+      translation_group: ["m1", "m2"],
+    },
+    {
+      id: "m2",
+      offset_ms: 2000,
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "u1",
+      offset_ms: 3000,
+      english: "Unrefined server draft",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "u2",
+      offset_ms: 4000,
+      english: "Ungrouped server draft",
+      chinese: "旧初译",
+      translation_group: [],
+    },
+  ];
+
+  const pending = [
+    {
+      key: journalKey("cls-1", "m1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "m1",
+        offset_ms: 1000,
+        english: "In this protocol, please",
+        chinese: "初译：在这个方案中，请",
+        translation_group: [],
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("cls-1", "m2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "m2",
+        offset_ms: 2000,
+        english: "do not exceed 0.25 mg.",
+        chinese: "初译：不要超过 0.25 毫克。",
+        translation_group: [],
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 110,
+    },
+    {
+      key: journalKey("cls-1", "u1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "u1",
+        offset_ms: 3000,
+        english: "Unrefined server draft",
+        chinese: "本地新初译",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 3,
+      updatedAt: 120,
+    },
+    {
+      key: journalKey("cls-1", "u2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "u2",
+        offset_ms: 4000,
+        english: "Ungrouped server draft",
+        chinese: "本地更新初译",
+        translation_group: [],
+      },
+      version: 4,
+      seq: 4,
+      updatedAt: 130,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.equal(merged[0].id, "m1");
+  assert.equal(merged[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+  assert.deepEqual(merged[0].translation_group, ["m1", "m2"]);
+  assert.equal(merged[0].translationError, false);
+
+  assert.equal(merged[1].id, "m2");
+  assert.equal(merged[1].chinese, "");
+  assert.deepEqual(merged[1].translation_group, []);
+  assert.equal(merged[1].translationError, false);
+
+  // Unrefined / ungrouped server rows still accept local pending drafts.
+  assert.equal(merged[2].chinese, "本地新初译");
+  assert.equal(merged[2].translationError, false);
+  assert.equal(merged[3].chinese, "本地更新初译");
+  assert.equal(merged[3].translationError, false);
+
+  // A grouped local refinement still overrides an older server group.
+  const localRefinement = [
+    {
+      key: journalKey("cls-1", "m1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "m1",
+        offset_ms: 1000,
+        english: "In this protocol, please",
+        chinese: "本地新润色译文。",
+        translation_group: ["m1", "m2"],
+      },
+      version: 5,
+      seq: 5,
+      updatedAt: 200,
+    },
+  ];
+  const mergedWithRefinement = mergePendingSegments(
+    serverSegments,
+    localRefinement,
+  );
+  assert.equal(mergedWithRefinement[0].chinese, "本地新润色译文。");
+  assert.deepEqual(mergedWithRefinement[0].translation_group, ["m1", "m2"]);
+});
+
+test("Superseded ungrouped pending entries are identified and pruned via ackPending without discarding unrefined local drafts", async () => {
+  const idb = createFakeIndexedDB();
+  const journal = createSegmentJournal(idb);
+
+  const staleM1 = {
+    key: journalKey("cls-1", "m1"),
+    classroomId: "cls-1",
+    segment: {
+      id: "m1",
+      offset_ms: 1000,
+      english: "In this protocol, please",
+      chinese: "初译：在这个方案中，请",
+      translation_group: [],
+    },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  };
+  const staleM2 = {
+    key: journalKey("cls-1", "m2"),
+    classroomId: "cls-1",
+    segment: {
+      id: "m2",
+      offset_ms: 2000,
+      english: "do not exceed 0.25 mg.",
+      chinese: "初译：不要超过 0.25 毫克。",
+      translation_group: [],
+    },
+    version: 2,
+    seq: 2,
+    updatedAt: 110,
+  };
+  const activeLocalDraft = {
+    key: journalKey("cls-1", "u1"),
+    classroomId: "cls-1",
+    segment: {
+      id: "u1",
+      offset_ms: 3000,
+      english: "Unrefined local draft",
+      chinese: "本地未精修初译",
+      translation_group: [],
+    },
+    version: 3,
+    seq: 3,
+    updatedAt: 120,
+  };
+
+  await journal.putPending(staleM1);
+  await journal.putPending(staleM2);
+  await journal.putPending(activeLocalDraft);
+
+  const serverSegments = [
+    {
+      id: "m1",
+      offset_ms: 1000,
+      english: "In this protocol, please",
+      chinese: "在这个方案中，请不要超过 0.25 毫克。",
+      translation_group: ["m1", "m2"],
+    },
+    {
+      id: "m2",
+      offset_ms: 2000,
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "u1",
+      offset_ms: 3000,
+      english: "Unrefined local draft",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const refinedIds = collectRefinedSegmentIds(serverSegments);
+  assert.deepEqual([...refinedIds].sort(), ["m1", "m2"]);
+
+  const pendingBefore = await journal.listPendingForClassroom("cls-1");
+  const superseded = findSupersededPendingEntries(
+    serverSegments,
+    pendingBefore,
+  );
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    ["m1", "m2"],
+  );
+
+  for (const entry of superseded) {
+    await journal.ackPending("cls-1", entry.segment.id, entry.version);
+  }
+  journal.close();
+
+  // Simulated reload: only activeLocalDraft remains in IndexedDB.
+  const reloadedJournal = createSegmentJournal(idb);
+  const pendingAfter = await reloadedJournal.listPendingForClassroom("cls-1");
+  assert.deepEqual(
+    pendingAfter.map((e) => e.segment.id),
+    ["u1"],
+  );
+
+  const exported = mergePendingSegments(serverSegments, pendingAfter);
+  assert.equal(exported[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+  assert.deepEqual(exported[0].translation_group, ["m1", "m2"]);
+  assert.equal(exported[1].translationError, false);
+  assert.equal(exported[2].chinese, "本地未精修初译");
+  reloadedJournal.close();
+});
+
+test("hooks/use-classroom.ts guards onDraft against refined rows and prunes superseded pending entries on load, poll, and export", async () => {
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(hookSource, /collectRefinedSegmentIds\(segmentsRef\.current\)\.has\(fragment\.id\)/);
+  assert.match(hookSource, /findSupersededPendingEntries\(serverSegments,\s*pending\)/);
+  const pruneCalls = hookSource.match(/pruneSupersededPending\(/g) || [];
+  assert.ok(
+    pruneCalls.length >= 3,
+    `Expected pruneSupersededPending to be called on load, idle poll, and export; found ${pruneCalls.length}`,
   );
 });
 
