@@ -1,0 +1,1079 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import React, { act } from "react";
+import ts from "typescript";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const reactUrl = import.meta.resolve("react");
+const lucideUrl = import.meta.resolve("lucide-react");
+
+function asModule(code) {
+  return "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+}
+
+async function compileModule(relativePath, replacements = [], isTsx = false) {
+  let source = await readFile(path.join(root, relativePath), "utf8");
+  if (isTsx) {
+    source = source.replace(/^"use client";\s*/m, "");
+    source = source.replaceAll('"react"', JSON.stringify(reactUrl));
+    source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  } else {
+    source = source.replace(/^"use client";\s*/m, "");
+    source = source.replaceAll('"react"', JSON.stringify(reactUrl));
+  }
+  for (const [pattern, replacement] of replacements) {
+    source = source.replaceAll(pattern, replacement);
+  }
+  const output = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
+  }).outputText.replace(
+    'from "zod"',
+    `from ${JSON.stringify(import.meta.resolve("zod"))}`,
+  );
+  return isTsx
+    ? `import React from ${JSON.stringify(reactUrl)};\n${output}`
+    : output;
+}
+
+function createFakeDom() {
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.ownerDocument = null;
+      this._listeners = new Map();
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      const ownListeners = this._listeners.get(event.type);
+      if (ownListeners) {
+        for (const fn of ownListeners) fn(event);
+      }
+      let node = this.parentNode;
+      while (node) {
+        const listeners = node._listeners.get(event.type);
+        if (listeners) {
+          for (const fn of listeners) fn(event);
+        }
+        node = node.parentNode;
+      }
+      return true;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "") {
+        this.appendChild(this.ownerDocument.createTextNode(String(v)));
+      }
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(v) {
+      super(3, "#text");
+      this._v = String(v);
+    }
+    get nodeValue() {
+      return this._v;
+    }
+    set nodeValue(v) {
+      this._v = String(v);
+    }
+    get textContent() {
+      return this._v;
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = this.nodeName;
+      this.attributes = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.className = "";
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "class") this.className = val;
+      if (k === "disabled") this.disabled = true;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    focus() {}
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({
+        type: "click",
+        bubbles: true,
+        target: this,
+        currentTarget: this,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+  }
+
+  class FakeIFrameElement extends FakeElement {}
+
+  const fakeDoc = {
+    nodeType: 9,
+    title: "",
+    activeElement: null,
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = fakeDoc;
+      return el;
+    },
+    createTextNode(v) {
+      const t = new FakeText(v);
+      t.ownerDocument = fakeDoc;
+      return t;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    localStorage: globalThis.localStorage,
+    fetch: globalThis.fetch,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+
+  globalThis.window = {
+    document: fakeDoc,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+
+  function restore() {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.localStorage = prev.localStorage;
+    globalThis.fetch = prev.fetch;
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+  }
+
+  return { fakeDoc, findAll, restore };
+}
+
+const classroomTypesUrl = asModule(await compileModule("lib/classroom-types.ts"));
+const classroomPollingUrl = asModule(
+  await compileModule("lib/classroom-polling.ts"),
+);
+const semanticTranslationUrl = asModule(
+  await compileModule("lib/semantic-translation.ts", [
+    ['from "./classroom-types"', `from ${JSON.stringify(classroomTypesUrl)}`],
+  ]),
+);
+const classroomClientUrl = asModule(
+  await compileModule("lib/classroom-client.ts", [
+    ['from "./classroom-types"', `from ${JSON.stringify(classroomTypesUrl)}`],
+    ['from "./classroom-polling"', `from ${JSON.stringify(classroomPollingUrl)}`],
+    [
+      'from "./semantic-translation"',
+      `from ${JSON.stringify(semanticTranslationUrl)}`,
+    ],
+  ]),
+);
+const translationConfigUrl = asModule(
+  await compileModule("lib/translation-config.ts"),
+);
+const connectionPreferencesUrl = asModule(
+  await compileModule("lib/connection-preferences.ts"),
+);
+const transcriptSearchUrl = asModule(
+  await compileModule("lib/transcript-search.ts"),
+);
+const transcriptScrollUrl = asModule(
+  await compileModule("lib/transcript-scroll.ts"),
+);
+const transcriptAnnouncementUrl = asModule(
+  await compileModule("lib/transcript-announcement.ts"),
+);
+const navigationGuardUrl = asModule(
+  await compileModule("lib/navigation-guard.ts"),
+);
+const reauthUrl = asModule(await compileModule("lib/reauth.ts"));
+
+const summaryClientHarness = {
+  summarizeCalls: [],
+  summarizeImpl: async () => ({
+    id: "ana-new",
+    classroom_id: "cls-a",
+    title: "新总结",
+    content: "## 核心概念\n- 测试 [00:10]",
+    created_at: "2026-01-01T00:10:00Z",
+  }),
+};
+globalThis.__summaryUiTestHarness = summaryClientHarness;
+
+const summaryClientMockUrl = asModule(`
+  export function hasConfiguredSummaryKey(settings, configured) {
+    return Boolean(settings.deepseekKey || (settings.translationKeys && settings.translationKeys.length) || configured.deepseek);
+  }
+  export function isAbortError(err) {
+    return Boolean(err && typeof err === "object" && err.name === "AbortError");
+  }
+  export async function summarizeClassroom(options) {
+    globalThis.__summaryUiTestHarness.summarizeCalls.push(options);
+    return globalThis.__summaryUiTestHarness.summarizeImpl(options);
+  }
+`);
+
+const useClassroomSummaryUrl = asModule(
+  await compileModule("hooks/use-classroom-summary.ts", [
+    ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+    ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
+    ['"@/lib/summary-client"', JSON.stringify(summaryClientMockUrl)],
+  ]),
+);
+
+const summaryPanelActionsUrl = asModule(
+  await compileModule(
+    "components/summary-panel-actions.tsx",
+    [
+      ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
+      [
+        '"@/hooks/use-classroom-summary"',
+        JSON.stringify(useClassroomSummaryUrl),
+      ],
+    ],
+    true,
+  ),
+);
+
+const {
+  useClassroomSummary,
+  NOTES_SYNC_BLOCKED_CODE,
+  NOTES_SYNC_BLOCKED_MESSAGE,
+} = await import(useClassroomSummaryUrl);
+const { SUMMARY_DATA_DISCLOSURE } = await import(summaryPanelActionsUrl);
+
+const baseSettings = {
+  geminiKey: "gk",
+  deepseekKey: "sk-test",
+  translationKeys: ["sk-test"],
+  translationConcurrency: 2,
+  translationStream: false,
+  translationThinking: false,
+  translationThinkingControl: false,
+  translationUrl: "https://api.deepseek.com",
+  translationProtocol: "deepseek",
+  liveModel: "gemini-3.5-transcribe-live",
+  translationModel: "deepseek-flash",
+  deviceId: "",
+  mode: "live",
+  chunkModel: "gemini-3.5-transcribe",
+};
+
+test("useClassroomSummary blocks generation when onBeforeGenerate returns false or rejects", async () => {
+  const { fakeDoc, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+  summaryClientHarness.summarizeCalls = [];
+
+  let latestHook = null;
+  let flushBehavior = async () => false;
+
+  function Harness({ classroomId }) {
+    latestHook = useClassroomSummary({
+      classroomId,
+      canGenerate: true,
+      settings: baseSettings,
+      configured: { deepseek: true },
+      onBeforeGenerate: () => flushBehavior(),
+      onAnalysisSaved: () => {},
+    });
+    return null;
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(Harness, { classroomId: "cls-a" }));
+    });
+
+    // Case 1: flush returns false (e.g. notes conflict)
+    await act(async () => {
+      await latestHook.start();
+    });
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.equal(latestHook.generating, false);
+    assert.equal(latestHook.error?.code, NOTES_SYNC_BLOCKED_CODE);
+    assert.equal(latestHook.error?.message, NOTES_SYNC_BLOCKED_MESSAGE);
+
+    // Case 2: flush rejects
+    flushBehavior = async () => {
+      throw new Error("网络连接中断");
+    };
+    await act(async () => {
+      await latestHook.start();
+    });
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.equal(latestHook.generating, false);
+    assert.equal(latestHook.error?.code, NOTES_SYNC_BLOCKED_CODE);
+    assert.match(latestHook.error?.message ?? "", /网络连接中断/);
+    assert.match(latestHook.error?.message ?? "", /我的笔记/);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("useClassroomSummary resets generating state across A -> B -> A classroom switches", async () => {
+  const { fakeDoc, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+  summaryClientHarness.summarizeCalls = [];
+
+  let latestHook = null;
+  const saved = [];
+  let firstSignal = null;
+  let callIndex = 0;
+
+  summaryClientHarness.summarizeImpl = ({ classroomId, signal }) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      firstSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return Promise.resolve({
+      id: `ana-${callIndex}`,
+      classroom_id: classroomId,
+      title: "重新生成的总结",
+      content: "## 概要\n- OK [00:05]",
+      created_at: "2026-01-01T00:12:00Z",
+    });
+  };
+
+  function Harness({ classroomId }) {
+    latestHook = useClassroomSummary({
+      classroomId,
+      canGenerate: true,
+      settings: baseSettings,
+      configured: { deepseek: true },
+      onBeforeGenerate: async () => true,
+      onAnalysisSaved: (a) => saved.push(a),
+    });
+    return null;
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    // Mount classroom A and start generation
+    await act(async () => {
+      root.render(React.createElement(Harness, { classroomId: "cls-a" }));
+    });
+    let startPromise;
+    await act(async () => {
+      startPromise = latestHook.start();
+    });
+    assert.equal(latestHook.generating, true);
+    assert.equal(firstSignal?.aborted, false);
+
+    // Switch A -> B: aborts A and resets generating state
+    await act(async () => {
+      root.render(React.createElement(Harness, { classroomId: "cls-b" }));
+    });
+    await startPromise;
+    assert.equal(firstSignal?.aborted, true);
+    assert.equal(latestHook.generating, false);
+
+    // Switch B -> A: A must NOT be permanently busy
+    await act(async () => {
+      root.render(React.createElement(Harness, { classroomId: "cls-a" }));
+    });
+    assert.equal(latestHook.generating, false);
+
+    // Starting a new generation on A succeeds cleanly
+    await act(async () => {
+      await latestHook.start();
+    });
+    assert.equal(latestHook.generating, false);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].classroom_id, "cls-a");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("archived record view blocks summary generation when notes.flush() returns false or rejects and discloses data usage", async () => {
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+  summaryClientHarness.summarizeCalls = [];
+  summaryClientHarness.summarizeImpl = async ({ classroomId }) => ({
+    id: "ana-record-1",
+    classroom_id: classroomId,
+    title: "归档课堂总结",
+    content: "## 要点\n- 内容 [00:12]",
+    created_at: "2026-01-01T00:20:00Z",
+  });
+
+  let flushMode = "false";
+  let flushCalls = 0;
+  let mcpOpened = 0;
+
+  globalThis.__recordViewTest = {
+    async flush() {
+      flushCalls += 1;
+      if (flushMode === "false") return false;
+      if (flushMode === "reject") throw new Error("保存笔记超时");
+      return true;
+    },
+    onMcpOpen() {
+      mcpOpened += 1;
+    },
+  };
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/api/config")) {
+      return new Response(JSON.stringify({ gemini: true, deepseek: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const nextNavShimUrl = asModule(`export function useParams() { return { id: "cls-rec-1" }; }`);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, className }) {
+      return React.createElement("a", { href, className }, children);
+    }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) { return React.createElement("div", null, children); }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch() { return React.createElement("button", { type: "button" }); }
+  `);
+  const dialogShimUrl = asModule(`
+    export function Dialog({ children }) { return children || null; }
+    export function DialogContent({ children }) { return children || null; }
+  `);
+  const connectionSettingsShimUrl = asModule(`export function ConnectionSettings() { return null; }`);
+  const mcpDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function McpSummaryDialog({ open }) {
+      if (open) globalThis.__recordViewTest.onMcpOpen();
+      return open ? React.createElement("div", { "data-mcp-open": "true" }, "MCP Dialog") : null;
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor() { return React.createElement("div", { className: "notes-stub" }); }
+  `);
+  const recoveryBannerShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const summaryMarkdownShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) { return React.createElement("div", null, content); }
+  `);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList() { return React.createElement("div", null); }
+  `);
+  const notesHookShimUrl = asModule(`
+    import { useCallback } from ${JSON.stringify(reactUrl)};
+    export function useNotesAutosave() {
+      const loadClassroom = useCallback(() => {}, []);
+      const hasPendingWork = useCallback(() => false, []);
+      const flush = useCallback(() => globalThis.__recordViewTest.flush(), []);
+      return {
+        draft: "edited note",
+        setDraft: () => {},
+        saveState: "error",
+        localDraftState: "persisted",
+        dirty: true,
+        error: "笔记已在其他窗口更新",
+        errorInfo: null,
+        conflict: true,
+        saveNow: () => {},
+        discard: () => {},
+        loadClassroom,
+        hasPendingWork,
+        retryPending: async () => true,
+        flush,
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = ${JSON.stringify(baseSettings)};
+  `);
+  const recordClientShimUrl = asModule(`
+    export async function readFullClassroom() {
+      return {
+        classroom: {
+          id: "cls-rec-1",
+          title: "CS 101",
+          notes: "old server notes",
+          revision: 1,
+          segments_revision: 1,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+        segments: [
+          { id: "s1", offset_ms: 1000, english: "Hello class", chinese: "大家好", translation_group: [] },
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    }
+    export function downloadClassroom() {}
+    export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
+    export function isAuthRecoveryError() { return false; }
+    export function toRecoveryError(e, fb = "error") {
+      return { message: e && e.message ? e.message : fb };
+    }
+  `);
+
+  const recordPageUrl = asModule(
+    await compileModule(
+      "app/records/[id]/page.tsx",
+      [
+        ['"next/navigation"', JSON.stringify(nextNavShimUrl)],
+        ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
+        ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
+        ['"@/components/ui/dialog"', JSON.stringify(dialogShimUrl)],
+        ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
+        ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
+        ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
+        ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
+        ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
+        ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
+        ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
+        ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
+        ['"@/lib/classroom-client"', JSON.stringify(recordClientShimUrl)],
+        ['"@/lib/reauth"', JSON.stringify(reauthUrl)],
+        ['"@/lib/semantic-translation"', JSON.stringify(semanticTranslationUrl)],
+        ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+      ],
+      true,
+    ),
+  );
+
+  const { default: RecordDetail } = await import(recordPageUrl);
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(RecordDetail));
+    });
+
+    // Pre-generation disclosure must be visible before clicking generate
+    assert.ok(
+      container.textContent.includes(SUMMARY_DATA_DISCLOSURE),
+      "archived view should disclose transcript + notes transfer before generation",
+    );
+
+    const genBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("生成总结"),
+    )[0];
+    assert.ok(genBtn, "expected generate button in archived view");
+
+    // 1. notes.flush() returns false -> block generation and explain recovery
+    await act(async () => {
+      genBtn.click();
+    });
+    assert.equal(flushCalls, 1);
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.ok(
+      container.textContent.includes("未能同步个人笔记"),
+      "archived view should show recovery guidance when notes.flush() returns false",
+    );
+
+    // 2. notes.flush() rejects -> block generation and explain recovery
+    flushMode = "reject";
+    await act(async () => {
+      genBtn.click();
+    });
+    assert.equal(flushCalls, 2);
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.ok(
+      container.textContent.includes("保存笔记超时"),
+      "archived view should surface rejection recovery message",
+    );
+
+    // 3. External assistant workflow button works
+    const mcpBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("连接外部 AI 助手"),
+    )[0];
+    assert.ok(mcpBtn, "expected external assistant button in archived view");
+    await act(async () => {
+      mcpBtn.click();
+    });
+    assert.ok(mcpOpened > 0, "clicking external assistant button should open McpSummaryDialog");
+
+    // 4. Once notes.flush() succeeds -> generation proceeds
+    flushMode = "true";
+    await act(async () => {
+      genBtn.click();
+    });
+    assert.equal(summaryClientHarness.summarizeCalls.length, 1);
+    assert.ok(container.textContent.includes("归档课堂总结"));
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    delete globalThis.__recordViewTest;
+    restore();
+  }
+});
+
+test("live classroom view blocks summary generation when flushNotes() returns false or rejects, explains recovery, and discloses data usage", async () => {
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+  summaryClientHarness.summarizeCalls = [];
+  summaryClientHarness.summarizeImpl = async ({ classroomId }) => ({
+    id: "ana-live-1",
+    classroom_id: classroomId,
+    title: "实时课堂总结",
+    content: "## 重点\n- 内容 [00:20]",
+    created_at: "2026-01-01T00:30:00Z",
+  });
+
+  let flushMode = "false";
+  let flushCalls = 0;
+  let mcpOpened = 0;
+  const prepended = [];
+
+  globalThis.__liveViewTest = {
+    async flushNotes() {
+      flushCalls += 1;
+      if (flushMode === "false") return false;
+      if (flushMode === "reject") throw new Error("笔记同步被拒绝");
+      return true;
+    },
+    prependAnalysis(a) {
+      prepended.push(a);
+    },
+    onMcpOpen() {
+      mcpOpened += 1;
+    },
+  };
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/api/config")) {
+      return new Response(JSON.stringify({ gemini: true, deepseek: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const nextNavShimUrl = asModule(`export function useRouter() { return { push() {} }; }`);
+  const tabsShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    const TabsCtx = React.createContext({ value: "summary", onValueChange: () => {} });
+    export function Tabs({ value, onValueChange, children }) {
+      return React.createElement(TabsCtx.Provider, { value: { value, onValueChange } }, React.createElement("div", { "data-active-tab": value }, children));
+    }
+    export function TabsList({ children }) { return React.createElement("div", null, children); }
+    export function TabsTrigger({ value, children }) {
+      const ctx = React.useContext(TabsCtx);
+      return React.createElement("button", { type: "button", onClick: () => ctx.onValueChange(value) }, children);
+    }
+    export function TabsContent({ value, children }) {
+      const ctx = React.useContext(TabsCtx);
+      return ctx.value === value ? React.createElement("div", null, children) : null;
+    }
+  `);
+  const dialogShimUrl = asModule(`
+    export function Dialog({ children }) { return children || null; }
+    export function DialogContent({ children }) { return children || null; }
+    export function DialogTitle({ children }) { return children || null; }
+    export function DialogDescription({ children }) { return children || null; }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch() { return React.createElement("button", { type: "button" }); }
+  `);
+  const selectShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Select({ children }) { return React.createElement("div", null, children); }
+    export function SelectTrigger({ children }) { return React.createElement("div", null, children); }
+    export function SelectValue() { return null; }
+    export function SelectContent({ children }) { return React.createElement("div", null, children); }
+    export function SelectItem({ children }) { return React.createElement("div", null, children); }
+  `);
+  const appShellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function AppShell({ children }) { return React.createElement("div", null, children); }
+  `);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href }) { return React.createElement("a", { href }, children); }
+  `);
+  const connectionSettingsShimUrl = asModule(`export function ConnectionSettings() { return null; }`);
+  const liveStatusShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function LiveStatusRegion({ children }) { return React.createElement("span", null, children); }
+  `);
+  const liveTelemetryShimUrl = asModule(`
+    export function LevelMeter() { return null; }
+    export function RecordingTimer() { return null; }
+  `);
+  const mcpDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function McpSummaryDialog({ open }) {
+      if (open) globalThis.__liveViewTest.onMcpOpen();
+      return open ? React.createElement("div", { "data-mcp-open": "true" }, "MCP Dialog") : null;
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor() { return React.createElement("div", { className: "notes-editor-live" }, "Notes Editor"); }
+  `);
+  const recoveryBannerShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const summaryMarkdownShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) { return React.createElement("div", null, content); }
+  `);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList() { return React.createElement("div", null); }
+  `);
+  const useWebMcpShimUrl = asModule(`export function useWebMcp() {}`);
+  const useClassroomShimUrl = asModule(`
+    const stableClassroom = {
+      id: "cls-live-1",
+      title: "Live Lecture 1",
+      notes: "server notes",
+      revision: 2,
+      segments_revision: 1,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const stableClassrooms = [stableClassroom];
+    const stableSegments = [
+      { id: "s1", offset_ms: 1000, english: "Welcome to lecture", chinese: "欢迎来到课堂", translation_group: [] },
+    ];
+    const stableAnalyses = [];
+    const stableSettings = ${JSON.stringify(baseSettings)};
+    export function useClassroom() {
+      return {
+        settings: stableSettings,
+        setSettings: () => {},
+        clearSettings: () => stableSettings,
+        classrooms: stableClassrooms,
+        current: stableClassroom,
+        segments: stableSegments,
+        rawSegments: stableSegments,
+        analyses: stableAnalyses,
+        notes: "local edited notes",
+        setNotes: () => {},
+        saveNotes: () => {},
+        flushNotes: () => globalThis.__liveViewTest.flushNotes(),
+        discardNotes: () => {},
+        dirty: true,
+        notesSaveState: "error",
+        notesLocalDraftState: "persisted",
+        notesError: "笔记已在其他窗口更新",
+        notesErrorInfo: null,
+        notesConflict: true,
+        hasPendingNotes: () => true,
+        error: "",
+        errorInfo: null,
+        setError: () => {},
+        setErrorInfo: () => {},
+        busy: false,
+        status: "idle",
+        activeMode: "live",
+        fallbackActive: false,
+        interim: "",
+        elapsedBase: 0,
+        recordingStartedAt: 0,
+        demo: false,
+        unsaved: 0,
+        quarantined: [],
+        syncPaused: false,
+        reauthenticating: false,
+        translationPending: 0,
+        draftPending: 0,
+        refining: false,
+        streamCharacters: 0,
+        thinkingActive: false,
+        devices: [],
+        capturePaused: false,
+        captureAlert: null,
+        journalStorageState: "ready",
+        subscribeLevel: () => () => {},
+        getLevel: () => 0,
+        start: async () => {},
+        stop: async () => {},
+        cancelConnect: async () => {},
+        loadClassroom: async () => true,
+        newClassroom: async () => {},
+        showDemo: async () => true,
+        exportClassroom: () => {},
+        retryTranslation: () => {},
+        retrySync: () => {},
+        retryQuarantinedSegment: async () => {},
+        dismissQuarantinedSegment: async () => {},
+        drainPendingSaves: async () => true,
+        reauthenticate: async () => {},
+        refreshDevices: async () => {},
+        resumeCapture: async () => {},
+        dismissCaptureAlert: () => {},
+        prependAnalysis: (a) => globalThis.__liveViewTest.prependAnalysis(a),
+      };
+    }
+  `);
+
+  const livePageUrl = asModule(
+    await compileModule(
+      "app/page.tsx",
+      [
+        ['"next/navigation"', JSON.stringify(nextNavShimUrl)],
+        ['"@/components/ui/tabs"', JSON.stringify(tabsShimUrl)],
+        ['"@/components/ui/dialog"', JSON.stringify(dialogShimUrl)],
+        ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
+        ['"@/components/ui/select"', JSON.stringify(selectShimUrl)],
+        ['"@/components/app-shell"', JSON.stringify(appShellShimUrl)],
+        ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
+        ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/live-status-region"', JSON.stringify(liveStatusShimUrl)],
+        ['"@/components/live-telemetry"', JSON.stringify(liveTelemetryShimUrl)],
+        ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
+        ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
+        ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
+        ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
+        ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
+        ['"@/lib/translation-config"', JSON.stringify(translationConfigUrl)],
+        ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
+        ['"@/lib/transcript-scroll"', JSON.stringify(transcriptScrollUrl)],
+        ['"@/lib/transcript-announcement"', JSON.stringify(transcriptAnnouncementUrl)],
+        ['"@/lib/navigation-guard"', JSON.stringify(navigationGuardUrl)],
+        ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
+        ['"@/hooks/use-webmcp"', JSON.stringify(useWebMcpShimUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+        ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
+      ],
+      true,
+    ),
+  );
+
+  const { default: Home } = await import(livePageUrl);
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(Home));
+    });
+
+    // Pre-generation disclosure must be visible before clicking generate
+    assert.ok(
+      container.textContent.includes(SUMMARY_DATA_DISCLOSURE),
+      "live view should disclose transcript + notes transfer before generation",
+    );
+
+    const findGenBtn = () =>
+      findAll(
+        container,
+        (n) => n.tagName === "BUTTON" && n.textContent.includes("生成总结"),
+      )[0];
+
+    // 1. flushNotes() returns false -> block generation and offer recovery button
+    await act(async () => {
+      findGenBtn().click();
+    });
+    assert.equal(flushCalls, 1);
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.ok(container.textContent.includes("未能同步个人笔记"));
+    const goNotesBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("前往我的笔记"),
+    )[0];
+    assert.ok(goNotesBtn, "live view should provide a recovery button to open notes");
+
+    // Clicking recovery button switches to the notes tab
+    await act(async () => {
+      goNotesBtn.click();
+    });
+    assert.ok(
+      container.textContent.includes("Notes Editor"),
+      "clicking recovery button should reveal the notes editor",
+    );
+
+    // Switch back to summary tab
+    const summaryTabBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("课堂总结"),
+    )[0];
+    await act(async () => {
+      summaryTabBtn.click();
+    });
+
+    // 2. flushNotes() rejects -> block generation and show error details
+    flushMode = "reject";
+    await act(async () => {
+      findGenBtn().click();
+    });
+    assert.equal(flushCalls, 2);
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+    assert.ok(container.textContent.includes("笔记同步被拒绝"));
+
+    // 3. External assistant workflow button opens McpSummaryDialog
+    const mcpBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("连接外部 AI 助手"),
+    )[0];
+    assert.ok(mcpBtn, "expected external assistant button in live view");
+    await act(async () => {
+      mcpBtn.click();
+    });
+    assert.ok(mcpOpened > 0, "clicking external assistant button should open McpSummaryDialog");
+
+    // 4. Once flushNotes() returns true -> generation proceeds and saves analysis
+    flushMode = "true";
+    await act(async () => {
+      findGenBtn().click();
+    });
+    assert.equal(summaryClientHarness.summarizeCalls.length, 1);
+    assert.equal(prepended.length, 1);
+    assert.equal(prepended[0].title, "实时课堂总结");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    delete globalThis.__liveViewTest;
+    restore();
+  }
+});
+
+test("README discloses that built-in AI summary sends transcript and personal notes and preserves external MCP workflow", async () => {
+  const readme = await readFile(path.join(root, "README.md"), "utf8");
+  assert.match(readme, /使用内置 AI 总结时.*转写内容.*个人笔记.*翻译 \/ LLM 服务商/);
+  assert.match(readme, /使用外部 AI 助手（MCP）总结时/);
+  assert.match(readme, /summarize_classroom/);
+});

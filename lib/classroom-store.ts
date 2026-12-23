@@ -858,6 +858,20 @@ export async function refineTranslations(
     );
   return { saved: ids.length };
 }
+export async function readClassroomTranscriptForSummary(
+  owner: string,
+  id: string,
+): Promise<{ classroom: Classroom; segments: Segment[] }> {
+  const c = await classroom(owner, id);
+  const segments: Segment[] = [];
+  let cursor: number | null = 0;
+  while (cursor !== null) {
+    const page = await readClassroom(owner, id, cursor, 500, false);
+    segments.push(...page.segments);
+    cursor = page.nextCursor;
+  }
+  return { classroom: c, segments };
+}
 export async function saveAnalysis(
   owner: string,
   id: string,

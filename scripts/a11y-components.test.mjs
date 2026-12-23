@@ -722,8 +722,8 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring
     readFile(new URL("../components/mcp-summary-dialog.tsx", import.meta.url), "utf8"),
   ]);
 
-  assert.match(homeSrc, /AI 学习助手/);
-  assert.match(homeSrc, /AI 课堂总结/);
+  assert.match(homeSrc, /内置 AI/);
+  assert.match(homeSrc, /<SummaryActionControls/);
   assert.doesNotMatch(homeSrc, /Agent \+ MCP/);
   assert.doesNotMatch(homeSrc, /通过 Agent 总结/);
   assert.match(
@@ -731,7 +731,8 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring
     /<McpSummaryDialog[\s\S]*?notesDirty=\{c\.dirty\}[\s\S]*?notesSaveState=\{c\.notesSaveState\}[\s\S]*?notesConflict=\{c\.notesConflict\}[\s\S]*?onRetryNotesSave=\{c\.saveNotes\}/,
   );
 
-  assert.match(recordSrc, /AI 课堂总结/);
+  assert.match(recordSrc, /内置 AI/);
+  assert.match(recordSrc, /<SummaryActionControls/);
   assert.doesNotMatch(recordSrc, /本地 MCP/);
   assert.doesNotMatch(recordSrc, /通过 Agent 总结/);
   assert.match(
