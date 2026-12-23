@@ -2004,3 +2004,205 @@ test("GeminiLive merges revised clauses, preserves delta clauses and repetitions
     env.restore();
   }
 });
+
+test("GeminiLive.connect() rejects within connectTimeoutMs when callbacks.token never resolves and aborts the token signal", async () => {
+  const env = setupBrowserEnv();
+  let capturedSignal;
+  const states = [];
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        capturedSignal = signal;
+        return new Promise(() => {});
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    { connectTimeoutMs: 40 },
+  );
+
+  try {
+    const startedAt = performance.now();
+    await assert.rejects(
+      () => live.start(),
+      (err) => err instanceof Error && /令牌获取超时/.test(err.message),
+    );
+    const elapsed = performance.now() - startedAt;
+    assert.ok(
+      elapsed < 1000,
+      `expected token fetch timeout promptly, got ${elapsed}ms`,
+    );
+    assert.equal(
+      capturedSignal?.aborted,
+      true,
+      "expected fetchToken timeout to abort the token AbortSignal",
+    );
+    assert.equal(env.sockets.length, 0, "must not open WebSocket after timeout");
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("goAway handoff aborts stalled standby token fetch within connectTimeoutMs, clears handoffInProgress, runs reconnect(), and triggers fallback", async () => {
+  const env = setupBrowserEnv();
+  const tokenSignals = [];
+  const states = [];
+  const fallbacks = [];
+  let tokenCall = 0;
+
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        tokenCall++;
+        tokenSignals.push(signal);
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-primary",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        // Second (standby) and subsequent (reconnect) token calls stall indefinitely.
+        return new Promise(() => {});
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+      onFallback: (handoff) => {
+        fallbacks.push(handoff);
+      },
+    },
+    {
+      connectTimeoutMs: 35,
+      reconnectBudgetMs: 180,
+      reconnectBaseDelayMs: 5,
+      reconnectMaxDelayMs: 10,
+      handoffDrainMs: 20,
+    },
+  );
+
+  try {
+    await live.start();
+    assert.equal(env.sockets.length, 1);
+    const primary = env.sockets[0];
+
+    // Server sends goAway -> triggers startProactiveHandoff() -> stalled tokenCall #2.
+    primary.emitMessage({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(tokenCall, 2);
+    assert.equal(live.handoffInProgress, true);
+
+    // Primary socket drops abruptly (1006) while handoff token fetch is stalled.
+    primary.readyState = 3;
+    primary.onclose?.({ code: 1006 });
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Wait for standby token timeout + reconnect attempts + fallback trigger.
+    const deadline = performance.now() + 2000;
+    while (fallbacks.length === 0 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(
+      tokenSignals[1]?.aborted,
+      true,
+      "standby token signal must be aborted on connectTimeoutMs",
+    );
+    assert.equal(
+      live.handoffInProgress,
+      false,
+      "handoffInProgress must be cleared after standby token timeout",
+    );
+    assert.ok(
+      tokenCall >= 3,
+      `expected reconnect() to run after handoff release, saw ${tokenCall} token calls`,
+    );
+    assert.equal(
+      fallbacks.length,
+      1,
+      "expected chunked fallback after reconnect budget expires",
+    );
+    assert.match(fallbacks[0].reason, /令牌获取超时/);
+  } finally {
+    for (const h of fallbacks) {
+      await h.mic?.release();
+    }
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("abortStandby() clears handoffInProgress and starts reconnect() if active and primary socket is closed", async () => {
+  const env = setupBrowserEnv();
+  let tokenCall = 0;
+  const standbySignals = [];
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        tokenCall++;
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        if (tokenCall === 2) {
+          standbySignals.push(signal);
+          return new Promise(() => {});
+        }
+        return Promise.resolve({
+          token: `tok-${tokenCall}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        });
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    { connectTimeoutMs: 5000, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 10 },
+  );
+
+  try {
+    await live.start();
+    const primary = env.sockets[0];
+    primary.emitMessage({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(live.handoffInProgress, true);
+
+    // Primary closes while standby is pending.
+    primary.readyState = 3;
+    primary.onclose?.({ code: 1006 });
+    await tick();
+
+    // Explicitly abort standby while session is still active.
+    live.abortStandby();
+    assert.equal(live.handoffInProgress, false);
+    assert.equal(standbySignals[0]?.aborted, true);
+
+    const deadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(
+      env.sockets.length,
+      2,
+      "expected reconnect() to open a replacement socket after abortStandby()",
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+

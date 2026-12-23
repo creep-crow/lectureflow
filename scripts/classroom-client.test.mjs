@@ -27,6 +27,7 @@ const clientCode = (await compileTs("../lib/classroom-client.ts"))
     "from " + JSON.stringify(semanticUrl),
   );
 const {
+  api,
   readFullClassroom,
   buildClassroomExport,
   refreshClassroomIfStale,
@@ -1776,3 +1777,193 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
   }
 });
+
+test("api() enforces 55s timeout even when options.signal is passed and preserves AbortError on caller cancel (with and without AbortSignal.any)", async () => {
+  const origFetch = globalThis.fetch;
+  const origAny = AbortSignal.any;
+  const origTimeout = AbortSignal.timeout;
+
+  try {
+    // 1. With AbortSignal.any present: timeout triggers ApiError(0, timeout message) even when options.signal is supplied.
+    let timeoutArgMs;
+    AbortSignal.timeout = (ms) => {
+      timeoutArgMs = ms;
+      return origTimeout.call(AbortSignal, 25);
+    };
+    const caller1 = new AbortController();
+    globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const keepAlive = setTimeout(() => {}, 1000);
+        init.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(keepAlive);
+            reject(init.signal.reason ?? new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+
+    await assert.rejects(
+      () => api("/api/gemini/token", { signal: caller1.signal }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+    assert.equal(timeoutArgMs, 55000);
+    assert.equal(caller1.signal.aborted, false);
+
+    // 2. With AbortSignal.any present: caller abort before timeout throws AbortError.
+    AbortSignal.timeout = () => origTimeout.call(AbortSignal, 5000);
+    const caller2 = new AbortController();
+    globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener(
+          "abort",
+          () => reject(init.signal.reason ?? new Error("aborted")),
+          { once: true },
+        );
+        setTimeout(() => caller2.abort(), 10);
+      });
+
+    await assert.rejects(
+      () => api("/api/gemini/token", { signal: caller2.signal }),
+      (err) => err?.name === "AbortError",
+    );
+
+    // 3. Fallback when AbortSignal.any is absent: manual AbortController times out with ApiError(0, timeout message).
+    AbortSignal.any = undefined;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let fallbackDelay;
+    const clearedIds = [];
+    const scheduledIds = [];
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      fallbackDelay = ms;
+      const id = origSetTimeout(fn, ms === 55000 ? 25 : ms, ...args);
+      scheduledIds.push(id);
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      clearedIds.push(id);
+      return origClearTimeout(id);
+    };
+
+    try {
+      const caller3 = new AbortController();
+      globalThis.fetch = (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener(
+            "abort",
+            () => reject(init.signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+        });
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: caller3.signal }),
+        (err) =>
+          err instanceof ApiError &&
+          err.status === 0 &&
+          err.message === "请求超时，请检查网络后重试。",
+      );
+      assert.equal(fallbackDelay, 55000);
+      assert.equal(caller3.signal.aborted, false);
+      assert.ok(
+        clearedIds.includes(scheduledIds.at(-1)),
+        "expected fallback timeout timer to be cleared on settlement",
+      );
+
+      // 4. Fallback when AbortSignal.any is absent: caller abort before timeout throws AbortError and clears timer.
+      const caller4 = new AbortController();
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        const id = origSetTimeout(fn, ms, ...args);
+        scheduledIds.push(id);
+        return id;
+      };
+      globalThis.fetch = (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener(
+            "abort",
+            () => reject(init.signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+          origSetTimeout(() => caller4.abort(), 10);
+        });
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: caller4.signal }),
+        (err) => err?.name === "AbortError",
+      );
+      assert.ok(
+        clearedIds.includes(scheduledIds.at(-1)),
+        "expected fallback timeout timer to be cleared on caller abort",
+      );
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  } finally {
+    AbortSignal.any = origAny;
+    AbortSignal.timeout = origTimeout;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("api() cleans up fallback timeout timers and abort listeners when a request succeeds before 55s", async () => {
+  const origFetch = globalThis.fetch;
+  const origAny = AbortSignal.any;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+
+  const activeTimers = new Set();
+  let addedListeners = 0;
+  let removedListeners = 0;
+
+  AbortSignal.any = undefined;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = origSetTimeout(fn, ms, ...args);
+    activeTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    activeTimers.delete(id);
+    return origClearTimeout(id);
+  };
+  globalThis.fetch = async () => jsonResponse({ ok: true });
+
+  const caller = new AbortController();
+  const origAdd = caller.signal.addEventListener.bind(caller.signal);
+  const origRemove = caller.signal.removeEventListener.bind(caller.signal);
+  caller.signal.addEventListener = (...args) => {
+    addedListeners++;
+    return origAdd(...args);
+  };
+  caller.signal.removeEventListener = (...args) => {
+    removedListeners++;
+    return origRemove(...args);
+  };
+
+  try {
+    const data = await api("/api/health", { signal: caller.signal });
+    assert.deepEqual(data, { ok: true });
+    assert.equal(
+      activeTimers.size,
+      0,
+      "expected timeout timer to be cleared immediately after request succeeds",
+    );
+    assert.equal(addedListeners, 1);
+    assert.equal(
+      removedListeners,
+      1,
+      "expected caller abort listener to be removed after request succeeds",
+    );
+  } finally {
+    AbortSignal.any = origAny;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.fetch = origFetch;
+  }
+});
+
