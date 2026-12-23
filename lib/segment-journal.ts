@@ -34,6 +34,36 @@ export function journalKey(classroomId: string, segmentId: string): string {
   return `${classroomId}:${segmentId}`;
 }
 
+export function collectRefinedSegmentIds(
+  segments: Pick<Segment, "id" | "chinese" | "translation_group">[],
+): Set<string> {
+  const refined = new Set<string>();
+  for (const row of segments) {
+    const ids = row.translation_group;
+    if (ids?.length) {
+      refined.add(row.id);
+      if (row.chinese && ids[0] === row.id) {
+        for (const id of ids) refined.add(id);
+      }
+    }
+  }
+  return refined;
+}
+
+export function findSupersededPendingEntries(
+  serverSegments: Segment[],
+  pendingEntries: PendingJournalEntry[],
+): PendingJournalEntry[] {
+  if (!pendingEntries.length || !serverSegments.length) return [];
+  const refinedServerIds = collectRefinedSegmentIds(serverSegments);
+  if (!refinedServerIds.size) return [];
+  return pendingEntries.filter(
+    (entry) =>
+      !entry.segment.translation_group?.length &&
+      refinedServerIds.has(entry.segment.id),
+  );
+}
+
 export function mergePendingSegments(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
@@ -46,11 +76,18 @@ export function mergePendingSegments(
   for (const entry of orderedPending) {
     byId.set(entry.segment.id, entry);
   }
+  const refinedServerIds = collectRefinedSegmentIds(serverSegments);
   const seen = new Set<string>();
   const merged = serverSegments.map((row) => {
     const pending = byId.get(row.id);
     if (!pending) return row;
     seen.add(row.id);
+    if (
+      !pending.segment.translation_group?.length &&
+      refinedServerIds.has(row.id)
+    ) {
+      return row;
+    }
     return {
       ...row,
       english: pending.segment.english,
