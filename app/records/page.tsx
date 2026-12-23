@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Download,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
@@ -169,7 +170,24 @@ export default function RecordsPage() {
             value={query}
             maxLength={160}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && (query || search)) {
+                e.preventDefault();
+                clearSearch();
+              }
+            }}
           />
+          {(query || search) && (
+            <button
+              type="button"
+              className="records-search-clear"
+              aria-label="清空搜索"
+              title="清空搜索"
+              onClick={clearSearch}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          )}
           <button type="submit">搜索</button>
         </form>
       </div>
@@ -326,29 +344,31 @@ export default function RecordsPage() {
           ))}
         </div>
       )}
-      <div className="record-pagination">
-        <button
-          className="outline-btn"
-          disabled={offset === 0 || loading || action}
-          onClick={() => {
-            setOffset(Math.max(0, offset - 30));
-            reload();
-          }}
-        >
-          上一页
-        </button>
-        <span>第 {Math.floor(offset / 30) + 1} 页</span>
-        <button
-          className="outline-btn"
-          disabled={page.nextOffset === null || loading || action}
-          onClick={() => {
-            setOffset(page.nextOffset!);
-            reload();
-          }}
-        >
-          下一页
-        </button>
-      </div>
+      {page.total > 30 && (
+        <div className="record-pagination">
+          <button
+            className="outline-btn"
+            disabled={offset === 0 || loading || action}
+            onClick={() => {
+              setOffset(Math.max(0, offset - 30));
+              reload();
+            }}
+          >
+            上一页
+          </button>
+          <span>第 {Math.floor(offset / 30) + 1} 页</span>
+          <button
+            className="outline-btn"
+            disabled={page.nextOffset === null || loading || action}
+            onClick={() => {
+              setOffset(page.nextOffset!);
+              reload();
+            }}
+          >
+            下一页
+          </button>
+        </div>
+      )}
       <Dialog
         open={!!edit}
         onOpenChange={(open) => {

@@ -534,3 +534,142 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
   assert.match(pkg.scripts.test, /scripts\/workspace-controls\.test\.mjs/);
   assert.match(pkg.scripts.test, /scripts\/notes-autosave\.test\.mjs/);
 });
+
+test("Metadata-only syncFromServer advances base revision during debounce and intentional clear without rejecting pending notes", async () => {
+  const patches = [];
+  const journalSaves = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 30,
+    journal: {
+      loadDraft: async () => null,
+      saveDraft: async (id, draft, baseRevision) => {
+        journalSaves.push({ id, draft, baseRevision });
+        return true;
+      },
+      clearDraft: async () => true,
+      awaitWrites: async () => {},
+    },
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom(),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  // 1. Pending non-empty edit during debounce + metadata-only rename bump (rev 1 -> 2, same notes).
+  controller.loadClassroom(classroom({ notes: "Base note", revision: 1 }));
+  controller.setDraft("Base note + local edit");
+  assert.equal(
+    controller.syncFromServer(
+      classroom({ title: "Renamed", notes: "Base note", revision: 2 }),
+    ),
+    true,
+  );
+  assert.equal(controller.getSnapshot().revision, 2);
+  assert.equal(controller.getSnapshot().draft, "Base note + local edit");
+  assert.equal(controller.getSnapshot().dirty, true);
+  assert.equal(journalSaves.at(-1)?.baseRevision, 2);
+
+  // Server update with changed notes is still rejected while dirty.
+  assert.equal(
+    controller.syncFromServer(
+      classroom({ title: "Renamed", notes: "Other tab note", revision: 3 }),
+    ),
+    false,
+  );
+  assert.equal(controller.getSnapshot().revision, 2);
+  assert.equal(controller.getSnapshot().draft, "Base note + local edit");
+
+  // Debounce fires using the updated revision 2 -> no 409 conflict, no draft duplication.
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(patches, [
+    { id: "cls-1", notes: "Base note + local edit", revision: 2 },
+  ]);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().draft, "Base note + local edit");
+  assert.equal(controller.getSnapshot().revision, 3);
+
+  // 2. Intentional clear during debounce + metadata-only rename bump (rev 3 -> 4, same notes).
+  controller.setDraft("");
+  assert.equal(
+    controller.syncFromServer(
+      classroom({
+        title: "Renamed Again",
+        notes: "Base note + local edit",
+        revision: 4,
+      }),
+    ),
+    true,
+  );
+  assert.equal(controller.getSnapshot().revision, 4);
+  assert.equal(controller.getSnapshot().draft, "");
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(patches[1], { id: "cls-1", notes: "", revision: 4 });
+  assert.equal(controller.getSnapshot().draft, "");
+  assert.equal(controller.getSnapshot().savedNotes, "");
+  assert.equal(controller.getSnapshot().conflict, false);
+  controller.dispose();
+});
+
+test("Metadata-only 409 conflict retries once without duplicating draft text or undoing an intentional clear", async () => {
+  const patches = [];
+  let serverNotes = "Original note";
+  let serverRevision = 2; // Already bumped by a concurrent rename while client held rev 1.
+
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (revision !== serverRevision) {
+        throw new ApiError(409, "conflict");
+      }
+      serverNotes = notes;
+      serverRevision += 1;
+      return classroom({ id, notes: serverNotes, revision: serverRevision });
+    },
+    fetchLatest: async () => ({
+      classroom: classroom({
+        title: "Renamed Elsewhere",
+        notes: serverNotes,
+        revision: serverRevision,
+      }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  // 1. Non-empty edit hits metadata-only 409 -> transparently retries with rev 2, no duplication.
+  controller.loadClassroom(classroom({ notes: "Original note", revision: 1 }));
+  controller.setDraft("Updated note");
+  assert.equal(await controller.flush(), true);
+  assert.deepEqual(patches, [
+    { id: "cls-1", notes: "Updated note", revision: 1 },
+    { id: "cls-1", notes: "Updated note", revision: 2 },
+  ]);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().draft, "Updated note");
+  assert.equal(controller.getSnapshot().revision, 3);
+
+  // 2. Intentional clear hits metadata-only 409 (server rev bumped 3 -> 4 by rename, notes unchanged)
+  //    -> transparently retries with rev 4 and preserves the intentional clear.
+  serverRevision = 4;
+  controller.setDraft("");
+  assert.equal(await controller.flush(), true);
+  assert.deepEqual(patches.slice(2), [
+    { id: "cls-1", notes: "", revision: 3 },
+    { id: "cls-1", notes: "", revision: 4 },
+  ]);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().draft, "");
+  assert.equal(controller.getSnapshot().savedNotes, "");
+  assert.equal(controller.getSnapshot().revision, 5);
+  controller.dispose();
+});
+
