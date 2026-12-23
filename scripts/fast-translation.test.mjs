@@ -1311,7 +1311,7 @@ test("Out-of-order completion preserves row order, combines completed and in-fli
         },
         {
           ids: window.fragments.slice(2).map((r) => r.id),
-          translation: "合并三四句",
+          translation: "润色第三句",
         },
       ];
     },
@@ -1370,12 +1370,17 @@ test("Out-of-order completion preserves row order, combines completed and in-fli
       f.rows().map((r) => r.id),
       ["seg-1", "seg-2", "seg-3", "seg-4"],
     );
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["seg-1", "seg-2", "seg-3"]],
+    );
     assert.deepEqual(f.rows()[0].translation_group, ["seg-1", "seg-2"]);
     assert.equal(f.rows()[0].chinese, "合并一二句");
     assert.equal(f.rows()[1].chinese, "");
-    assert.deepEqual(f.rows()[2].translation_group, ["seg-3", "seg-4"]);
-    assert.equal(f.rows()[2].chinese, "合并三四句");
-    assert.equal(f.rows()[3].chinese, "");
+    assert.deepEqual(f.rows()[2].translation_group, ["seg-3"]);
+    assert.equal(f.rows()[2].chinese, "润色第三句");
+    assert.deepEqual(f.rows()[3].translation_group, []);
+    assert.equal(f.rows()[3].chinese, "现在我们来看一个例子。");
   } finally {
     for (const resolve of gates.values()) resolve("cleanup");
     f.translator.dispose();
@@ -1719,6 +1724,294 @@ test("Rejected drafts are withheld from saves and exports on interruption before
     assert.equal(fOffline.rows()[0].translationError, false);
   } finally {
     fOffline.translator.dispose();
+  }
+});
+
+test("Late unfinished draft forward-dirties the immediately following refined unit so out-of-order o1+o2 merge (C5)", async () => {
+  let releaseO1;
+  const o1Gate = new Promise((resolve) => {
+    releaseO1 = resolve;
+  });
+  let firstRefineDone;
+  const firstRefinePromise = new Promise((resolve) => {
+    firstRefineDone = resolve;
+  });
+
+  const f = fixture(
+    {
+      translate: async (fragment) => {
+        if (fragment.id === "o1") {
+          await o1Gate;
+          return "初译：在这个方案中，请";
+        }
+        return "初译：不要超过 0.25 毫克。";
+      },
+      refine: async (window) => {
+        f.refines.push(window);
+        const ids = window.fragments.map((r) => r.id);
+        if (ids.length === 1 && ids[0] === "o2") {
+          return [{ ids: ["o2"], translation: "不要超过 0.25 毫克。" }];
+        }
+        return [
+          {
+            ids,
+            translation: "在这个方案中，请不要超过 0.25 毫克。",
+          },
+        ];
+      },
+      onRefined: async (window, groups) => {
+        const current = f.rows();
+        const next = applyRefinement(current, window.expected, groups);
+        if (next === current) return false;
+        f.setRows(next);
+        if (window.fragments.length === 1 && window.fragments[0].id === "o2") {
+          firstRefineDone();
+        }
+        return true;
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.append("o1", "In this protocol, please");
+    f.append("o2", "Do not exceed 0.25 mg.");
+
+    // Wait for o2 to refine alone via maxWait while o1 draft is still in flight.
+    await firstRefinePromise;
+    assert.deepEqual(f.rows()[1].translation_group, ["o2"]);
+    assert.equal(f.rows()[0].chinese, "");
+
+    // Now o1 completes draft translation late -> must mark both o1 and o2 dirty and merge ["o1", "o2"].
+    releaseO1();
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["o2"], ["o1", "o2"]],
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["o1", "o2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[1].translation_group, []);
+  } finally {
+    releaseO1();
+    f.translator.dispose();
+  }
+});
+
+test("Forward dirtying is bounded to the single immediately following display unit and does not cascade", async () => {
+  const initial = [
+    {
+      id: "o1",
+      english: "In this protocol, please",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "o2",
+      english: "do not exceed",
+      chinese: "不要超过 0.25 毫克。",
+      offset_ms: 1000,
+      translation_group: ["o2", "o3"],
+    },
+    {
+      id: "o3",
+      english: "0.25 mg.",
+      chinese: "",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+    {
+      id: "o4",
+      english: "Next paragraph starts here.",
+      chinese: "下一段从这里开始。",
+      offset_ms: 3000,
+      translation_group: ["o4"],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async () => "初译：在这个方案中，请",
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "在这个方案中，请不要超过 0.25 毫克。",
+          },
+        ];
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "o1", text: "In this protocol, please" });
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["o1", "o2", "o3"]],
+      "must include only the single immediately following grouped unit [o2, o3] and stop before o4",
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["o1", "o2", "o3"]);
+    assert.deepEqual(f.rows()[3].translation_group, ["o4"]);
+    assert.equal(f.rows()[3].chinese, "下一段从这里开始。");
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Forward dirtying stops before already-translated standalone sentences with translation_group: []", async () => {
+  const initial = [
+    {
+      id: "o1",
+      english: "In this protocol, please",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "o2",
+      english: "do not exceed",
+      chinese: "不要超过 0.25 毫克。",
+      offset_ms: 1000,
+      translation_group: ["o2", "o3"],
+    },
+    {
+      id: "o3",
+      english: "0.25 mg.",
+      chinese: "",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+    {
+      id: "o4",
+      english: "Next paragraph starts here.",
+      chinese: "下一段从这里开始。",
+      offset_ms: 3000,
+      translation_group: [],
+    },
+    {
+      id: "o5",
+      english: "Another standalone sentence follows.",
+      chinese: "另一句独立句子紧随其后。",
+      offset_ms: 4000,
+      translation_group: [],
+    },
+  ];
+  assert.equal(isStandaloneSentence(initial[3].english), true);
+  assert.equal(isStandaloneSentence(initial[4].english), true);
+
+  const f = fixture(
+    {
+      translate: async () => "初译：在这个方案中，请",
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "在这个方案中，请不要超过 0.25 毫克。",
+          },
+        ];
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "o1", text: "In this protocol, please" });
+    await f.translator.finish();
+
+    assert.deepEqual(
+      f.refines.map((w) => w.fragments.map((r) => r.id)),
+      [["o1", "o2", "o3"]],
+      "must stop before clean standalone sentences o4 and o5 with translation_group: []",
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["o1", "o2", "o3"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.deepEqual(f.rows()[3].translation_group, []);
+    assert.equal(f.rows()[3].chinese, "下一段从这里开始。");
+    assert.deepEqual(f.rows()[4].translation_group, []);
+    assert.equal(f.rows()[4].chinese, "另一句独立句子紧随其后。");
+  } finally {
+    f.translator.dispose();
+  }
+
+  // Also verify direct refinementWindow includes a forward-dirtied standalone next unit
+  // while keeping subsequent clean standalone sentences out of editable fragments.
+  const standaloneRows = [
+    {
+      id: "s1",
+      english: "In this protocol, please",
+      chinese: "初译：在这个方案中，请",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "Do not exceed 0.25 mg.",
+      chinese: "不要超过 0.25 毫克。",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+    {
+      id: "s3",
+      english: "Next paragraph starts here.",
+      chinese: "下一段从这里开始。",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+  ];
+  const win = refinementWindow(standaloneRows, new Set(["s1", "s2"]));
+  assert.deepEqual(
+    win?.fragments.map((r) => r.id),
+    ["s1", "s2"],
+  );
+});
+
+test("Late draft skipped by onDraft for an already-refined row does not trigger re-refinement", async () => {
+  const initial = [
+    {
+      id: "m1",
+      english: "In this protocol, please",
+      chinese: "在这个方案中，请不要超过 0.25 毫克。",
+      offset_ms: 0,
+      translation_group: ["m1", "m2"],
+    },
+    {
+      id: "m2",
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async () => "初译：在这个方案中，请",
+      onDraft: () => {
+        // Simulate guarded onDraft performing a no-op because m1 is already refined.
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "m1", text: "In this protocol, please" });
+    await f.translator.finish();
+
+    assert.equal(f.refines.length, 0);
+    assert.deepEqual(f.rows()[0].translation_group, ["m1", "m2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+  } finally {
+    f.translator.dispose();
   }
 });
 

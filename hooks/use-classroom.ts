@@ -57,7 +57,9 @@ import {
   type QueuedSegmentItem,
 } from "@/lib/save-queue";
 import {
+  collectRefinedSegmentIds,
   createSegmentJournal,
+  findSupersededPendingEntries,
   journalKey,
   mergePendingSegments,
   type PendingJournalEntry,
@@ -460,11 +462,42 @@ export function useClassroom() {
         })),
     [],
   );
+  const pruneSupersededPending = useCallback(
+    (
+      classroomId: string,
+      serverSegments: Segment[],
+      pending: PendingJournalEntry[],
+    ) => {
+      const superseded = findSupersededPendingEntries(serverSegments, pending);
+      if (!superseded.length) return;
+      const journal = getJournal();
+      let removed = false;
+      for (const entry of superseded) {
+        const queued = queue.current.get(entry.segment.id);
+        if (
+          queued &&
+          queued.classroomId === classroomId &&
+          queued.version === entry.version
+        ) {
+          queue.current.delete(entry.segment.id);
+          removed = true;
+        }
+        void journal
+          .ackPending(classroomId, entry.segment.id, entry.version)
+          .catch(() => undefined);
+      }
+      if (removed) {
+        setUnsaved(queue.current.size);
+      }
+    },
+    [getJournal],
+  );
   const applyClassroomData = useCallback(
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
       const pending = pendingForClassroom(data.classroom.id);
+      pruneSupersededPending(data.classroom.id, data.segments, pending);
       const merged = mergePendingSegments(
         applyReloadTranslationErrors(data.segments),
         pending,
@@ -478,6 +511,7 @@ export function useClassroom() {
       applyAnalyses,
       loadNotesForClassroom,
       pendingForClassroom,
+      pruneSupersededPending,
       setElapsedBoundary,
       updateSegments,
     ],
@@ -700,6 +734,9 @@ export function useClassroom() {
         },
         onDraft: (fragment, translation) => {
           if (currentRef.current?.id !== id) return;
+          if (collectRefinedSegmentIds(segmentsRef.current).has(fragment.id)) {
+            return;
+          }
           let anchor: Segment | undefined;
           updateSegments((rows) =>
             rows.map((s) => {
@@ -716,8 +753,10 @@ export function useClassroom() {
               return s;
             }),
           );
-          if (anchor) enqueue(id, anchor);
-          void flush();
+          if (anchor) {
+            enqueue(id, anchor);
+            void flush();
+          }
         },
         onRefined: async (window, groups) => {
           if (
@@ -1038,10 +1077,9 @@ export function useClassroom() {
             !isIdleForSegmentSync()
           )
             return;
-          const mergedSegments = mergePendingSegments(
-            full.segments,
-            pendingForClassroom(id),
-          );
+          const pending = pendingForClassroom(id);
+          pruneSupersededPending(id, full.segments, pending);
+          const mergedSegments = mergePendingSegments(full.segments, pending);
           updateSegments(() => mergedSegments);
           applyAnalyses(full.analyses);
           setElapsedBoundary(
@@ -1080,6 +1118,7 @@ export function useClassroom() {
     hasPendingNotes,
     isIdleForSegmentSync,
     pendingForClassroom,
+    pruneSupersededPending,
     setElapsedBoundary,
     syncNotesFromServer,
     updateSegments,
@@ -1781,6 +1820,9 @@ export function useClassroom() {
         analyses: analysesRef.current,
       });
       const pending = pendingForClassroom(active.id);
+      if (refreshed.segmentsReloaded) {
+        pruneSupersededPending(active.id, refreshed.segments, pending);
+      }
       const pendingIds = new Set(pending.map((item) => item.segment.id));
       const quarantinedEntries: PendingJournalEntry[] = quarantinedRef.current
         .filter(

@@ -93,6 +93,63 @@ function previousDisplayUnit(rows: Segment[], targetId: string) {
   };
 }
 
+function isAlreadyRefinedInRows(rows: Segment[], targetId: string): boolean {
+  let targetIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === targetId) {
+      targetIndex = i;
+      break;
+    }
+  }
+  if (targetIndex < 0) return false;
+  const target = rows[targetIndex];
+  if (target.translation_group?.length) return true;
+  const anchorIndex = findAnchorIndex(rows, targetIndex);
+  if (anchorIndex < 0 || anchorIndex === targetIndex) return false;
+  const anchor = rows[anchorIndex];
+  return Boolean(
+    anchor.chinese &&
+      anchor.translation_group?.length &&
+      anchor.translation_group[0] === anchor.id &&
+      anchor.translation_group.includes(targetId),
+  );
+}
+
+function nextDisplayUnit(rows: Segment[], targetId: string) {
+  let targetIndex = -1;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].id === targetId) {
+      targetIndex = i;
+      break;
+    }
+  }
+  if (targetIndex < 0) return undefined;
+  let nextIndex = targetIndex + 1;
+  const anchorIndex = findAnchorIndex(rows, targetIndex);
+  if (anchorIndex >= 0) {
+    const anchor = rows[anchorIndex];
+    const ids = anchor.translation_group;
+    if (ids?.length && ids[0] === anchor.id) {
+      const covered = new Set(ids);
+      while (nextIndex < rows.length && covered.has(rows[nextIndex].id)) {
+        nextIndex++;
+      }
+    }
+  }
+  if (nextIndex >= rows.length) return undefined;
+  const nextRow = rows[nextIndex];
+  if (!nextRow.chinese) return undefined;
+  const ids =
+    nextRow.translation_group?.length &&
+    nextRow.translation_group[0] === nextRow.id
+      ? nextRow.translation_group
+      : [nextRow.id];
+  return {
+    chinese: nextRow.chinese,
+    ids,
+  };
+}
+
 function collectRefinementSlice(
   rows: Segment[],
   startAnchorIndex: number,
@@ -138,7 +195,11 @@ function collectRefinementSlice(
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
-    if (!unitHasDirty && unit.translation_group?.length) break;
+    if (
+      !unitHasDirty &&
+      (unit.translation_group?.length || isStandaloneSentence(unit.english))
+    )
+      break;
     if (
       englishSize + nextEnglishSize > 12000 ||
       chineseSize + nextChineseSize > 32000
@@ -473,23 +534,37 @@ export class FastTranslator {
             this.callbacks.onDraft(item.fragment, translation);
           }
           this.pending.delete(item.fragment.id);
-          const prev = previousDisplayUnit(
-            this.callbacks.snapshot(),
-            item.fragment.id,
-          );
+          const rows = this.callbacks.snapshot();
+          if (isAlreadyRefinedInRows(rows, item.fragment.id)) {
+            this.rejectedDrafts.delete(item.fragment.id);
+            return;
+          }
+          const prev = previousDisplayUnit(rows, item.fragment.id);
           const prevUnfinished = Boolean(
             prev && !hasCompleteSentenceEnding(prev.english),
           );
+          const currentUnfinished = !hasCompleteSentenceEnding(
+            item.fragment.text,
+          );
+          const next = currentUnfinished
+            ? nextDisplayUnit(rows, item.fragment.id)
+            : undefined;
+          let dirtied = false;
           if (prevUnfinished) {
             if (prev?.chinese) {
               prev.ids.forEach((id) => this.markDirty(id));
             }
             this.markDirty(item.fragment.id);
-            this.dirtySince ||= Date.now();
-            this.refineFailed = false;
-            this.stalledRefines = 0;
-          } else if (!standalone || draftFidelityFailed) {
+            dirtied = true;
+          } else if (currentUnfinished || !standalone || draftFidelityFailed) {
             this.markDirty(item.fragment.id);
+            dirtied = true;
+          }
+          if (next?.chinese) {
+            next.ids.forEach((id) => this.markDirty(id));
+            dirtied = true;
+          }
+          if (dirtied) {
             this.dirtySince ||= Date.now();
             this.refineFailed = false;
             this.stalledRefines = 0;

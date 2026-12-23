@@ -637,6 +637,23 @@ async function mountUseClassroom({
 
   const segmentJournalStubUrl = asModule(`
     export function journalKey(classroomId, segmentId) { return classroomId + ":" + segmentId; }
+    export function collectRefinedSegmentIds(segments) {
+      const refined = new Set();
+      for (const row of segments) {
+        const ids = row.translation_group;
+        if (ids?.length) {
+          refined.add(row.id);
+          if (row.chinese && ids[0] === row.id) {
+            for (const id of ids) refined.add(id);
+          }
+        }
+      }
+      return refined;
+    }
+    export function findSupersededPendingEntries(serverSegments, pendingEntries) {
+      const refined = collectRefinedSegmentIds(serverSegments);
+      return pendingEntries.filter((entry) => !entry.segment.translation_group?.length && refined.has(entry.segment.id));
+    }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
     export function createSegmentJournal() {
       return {
