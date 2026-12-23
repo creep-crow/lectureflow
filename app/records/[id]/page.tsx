@@ -44,6 +44,7 @@ import { displaySegments } from "@/lib/semantic-translation";
 import {
   findMatchingSegmentIndices,
   findNearestDisplaySegmentByTimestamp,
+  parseRecordDetailSearchParams,
 } from "@/lib/transcript-search";
 import type { ClassroomData } from "@/lib/classroom-types";
 export default function RecordDetail() {
@@ -57,7 +58,11 @@ export default function RecordDetail() {
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true),
-    [searchQuery, setSearchQuery] = useState(""),
+    [searchQuery, setSearchQuery] = useState(() =>
+      typeof window !== "undefined"
+        ? parseRecordDetailSearchParams(window.location?.search ?? "").query
+        : "",
+    ),
     [matchIndex, setMatchIndex] = useState(0),
     [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(
       null,
@@ -95,6 +100,12 @@ export default function RecordDetail() {
   const revisionRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
+  const deepLinkRef = useRef<{
+    classroomId: string | null;
+    timestampMs: number | null;
+    query: string;
+    applied: boolean;
+  }>({ classroomId: null, timestampMs: null, query: "", applied: false });
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       revisionRef.current = saved.revision;
@@ -154,6 +165,70 @@ export default function RecordDetail() {
   });
   useEffect(() => {
     const abort = new AbortController();
+    if (deepLinkRef.current.classroomId !== id) {
+      const parsed =
+        typeof window !== "undefined"
+          ? parseRecordDetailSearchParams(window.location?.search ?? "")
+          : { query: "", timestampMs: null };
+      deepLinkRef.current = {
+        classroomId: id,
+        timestampMs: parsed.timestampMs,
+        query: parsed.query,
+        applied: parsed.timestampMs === null && !parsed.query,
+      };
+    }
+    const tryApplyDeepLink = (
+      segments: ClassroomData["segments"],
+      complete: boolean,
+    ) => {
+      const deepLink = deepLinkRef.current;
+      if (deepLink.applied || deepLink.classroomId !== id) return;
+      if (!segments.length) {
+        if (complete) deepLink.applied = true;
+        return;
+      }
+      const visSegments = displaySegments(segments);
+      if (!visSegments.length) {
+        if (complete) deepLink.applied = true;
+        return;
+      }
+      if (deepLink.timestampMs !== null) {
+        const maxOffsetMs = segments[segments.length - 1]?.offset_ms ?? 0;
+        if (!complete && maxOffsetMs < deepLink.timestampMs) return;
+        const target = findNearestDisplaySegmentByTimestamp(
+          segments,
+          visSegments,
+          deepLink.timestampMs,
+        );
+        deepLink.applied = true;
+        if (!target) return;
+        if (deepLink.query) {
+          const matches = findMatchingSegmentIndices(
+            visSegments,
+            deepLink.query,
+          );
+          const matchedPos = matches.findIndex(
+            (idx) => visSegments[idx]?.id === target.id,
+          );
+          if (matchedPos >= 0) setMatchIndex(matchedPos);
+        }
+        triggerRowHighlight(target.id, deepLink.timestampMs);
+        return;
+      }
+      if (deepLink.query) {
+        const matches = findMatchingSegmentIndices(visSegments, deepLink.query);
+        if (matches.length > 0) {
+          const target = visSegments[matches[0]];
+          deepLink.applied = true;
+          if (target) {
+            setMatchIndex(0);
+            triggerRowHighlight(target.id, null);
+          }
+        } else if (complete) {
+          deepLink.applied = true;
+        }
+      }
+    };
     void readFullClassroom(id, abort.signal, {
       onProgress: (partial, { complete }) => {
         if (abort.signal.aborted) return;
@@ -180,6 +255,7 @@ export default function RecordDetail() {
           };
         });
         setLoadingMore(!complete);
+        tryApplyDeepLink(partial.segments, complete);
       },
     })
       .then((result) => {
@@ -208,6 +284,7 @@ export default function RecordDetail() {
               : result,
           );
           setLoadingMore(false);
+          tryApplyDeepLink(result.segments, true);
         }
       })
       .catch((e) => {
@@ -367,6 +444,7 @@ export default function RecordDetail() {
     }, 3500);
   }
   function handleTimestampJump(offsetMs: number) {
+    deepLinkRef.current.applied = true;
     const target = findNearestDisplaySegmentByTimestamp(
       rawSegments ?? [],
       visibleSegments,
@@ -376,6 +454,7 @@ export default function RecordDetail() {
     triggerRowHighlight(target.id, offsetMs);
   }
   function handleSearchChange(nextQuery: string) {
+    deepLinkRef.current.applied = true;
     setSearchQuery(nextQuery);
     setMatchIndex(0);
     const nextTrimmed = nextQuery.trim();

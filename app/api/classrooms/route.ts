@@ -23,8 +23,11 @@ export const GET = (req: Request) =>
       const view = z
         .enum(["active", "trash"])
         .parse(url.searchParams.get("view") || "active");
+      const scope = z
+        .enum(["all", "transcript", "notes", "summary"])
+        .parse(url.searchParams.get("scope") || "all");
       return json(
-        await managedClassrooms(owner, view === "trash", query, offset),
+        await managedClassrooms(owner, view === "trash", query, offset, scope),
       );
     }
     return json({ classrooms: await listClassrooms(owner) });

@@ -1474,3 +1474,305 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     globalThis.requestAnimationFrame = prevRAF;
   }
 });
+
+test("RecordDetail reads q and t query params on load, pre-fills search input, and jumps to matched timestamp across paginated segments", async () => {
+  const { default: React, act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } = createFakeDom();
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  fakeWindow.location = { search: "?q=backpropagation&t=12000" };
+  fakeWindow.setTimeout = setTimeout;
+  fakeWindow.clearTimeout = clearTimeout;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWindow;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+  const h = React.createElement;
+
+  const transcriptProps = [];
+  globalThis.__testDeepLink = {
+    readImpl: async () => ({
+      classroom: makeClassroom(),
+      analyses: [],
+      segments: [],
+      nextCursor: null,
+    }),
+    onTranscriptProps: (props) => transcriptProps.push(props),
+  };
+
+  const clientShimUrl = asModule(`
+    export async function readFullClassroom(...args) {
+      return globalThis.__testDeepLink.readImpl(...args);
+    }
+    export function downloadClassroom() {}
+    export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
+    export function isAuthRecoveryError() { return false; }
+    export function toRecoveryError(e) { return { message: String(e?.message || e) }; }
+  `);
+  const nextNavShimUrl = asModule(`
+    export function useParams() { return { id: "cls-deep" }; }
+  `);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, className }) {
+      return React.createElement("a", { href, className }, children);
+    }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) {
+      return React.createElement("div", { className: "shell" }, children);
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor() {
+      return React.createElement("div", { className: "notes-stub" });
+    }
+  `);
+  const notesHookShimUrl = asModule(`
+    import { useCallback, useState } from ${JSON.stringify(reactUrl)};
+    export function useNotesAutosave() {
+      const [draft, setDraft] = useState("");
+      const loadClassroom = useCallback((cls) => setDraft(cls.notes || ""), []);
+      const hasPendingWork = useCallback(() => false, []);
+      const flush = useCallback(async () => true, []);
+      return {
+        draft, setDraft, saveState: "saved", dirty: false, error: "", conflict: null,
+        saveNow: () => {}, discard: () => {}, loadClassroom, syncFromServer: () => true, hasPendingWork, flush,
+      };
+    }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch({ checked, onCheckedChange }) {
+      return React.createElement("button", { type: "button", onClick: () => onCheckedChange?.(!checked) });
+    }
+  `);
+  const summaryShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) {
+      return React.createElement("div", null, content);
+    }
+  `);
+  const mcpShimUrl = asModule(`export function McpSummaryDialog() { return null; }`);
+  const recoveryShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ children }) {
+      return React.createElement("div", { className: "inline-rename-stub" }, children);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar({ query, onQueryChange }) {
+      return React.createElement("input", {
+        type: "search",
+        value: query,
+        onChange: (e) => onQueryChange?.(e.target.value),
+      });
+    }
+  `);
+  const dialogShimUrl = asModule(`
+    export function Dialog({ children }) { return children || null; }
+    export function DialogContent({ children }) { return children || null; }
+  `);
+  const connectionSettingsShimUrl = asModule(`
+    export function ConnectionSettings() { return null; }
+  `);
+  const summaryPanelActionsShimUrl = asModule(`
+    export function SummaryActionControls() { return null; }
+  `);
+  const classroomSummaryHookShimUrl = asModule(`
+    export function useClassroomSummary() {
+      return {
+        generating: false,
+        progress: { characters: 0, thinking: false },
+        error: null,
+        missingKeyPrompt: false,
+        hasKey: false,
+        start: async () => {},
+        stop: () => {},
+        clearError: () => {},
+        clearMissingKeyPrompt: () => {},
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = {
+      geminiKey: "",
+      deepseekKey: "",
+      translationKeys: [],
+      translationConcurrency: 2,
+      translationStream: false,
+      translationThinking: false,
+      translationThinkingControl: false,
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      liveModel: "gemini-3.5-transcribe-live",
+      translationModel: "deepseek-flash",
+      deviceId: "",
+      mode: "live",
+      chunkModel: "gemini-3.5-transcribe",
+    };
+  `);
+  const connectionPreferencesShimUrl = asModule(`
+    export function readConnectionSettings(_storage, defaults) { return { ...defaults }; }
+    export function saveConnectionSettings() {}
+    export function clearConnectionSettings() {}
+  `);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList(props) {
+      globalThis.__testDeepLink.onTranscriptProps({
+        highlightedSegmentId: props.highlightedSegmentId,
+        searchQuery: props.searchQuery,
+        scrollTarget: props.scrollTarget,
+      });
+      return React.createElement("div", { className: "transcript-stub" }, String(props.segments.length));
+    }
+  `);
+  const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
+  const transcriptSearchUrl = asModule(await compileTs("../lib/transcript-search.ts"));
+
+  let pageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  pageSource = pageSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
+    .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
+    .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
+    .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
+    .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
+    .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
+    .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
+    .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
+    .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
+    .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const compiledPage = ts.transpileModule(pageSource, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const { default: RecordDetail } = await import(
+    asModule(`import React from ${JSON.stringify(reactUrl)};\n${compiledPage}`)
+  );
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  try {
+    let resolvePage2;
+    globalThis.__testDeepLink.readImpl = async (_id, _signal, options) => {
+      const seg0 = {
+        seq: 1,
+        id: "seg-early",
+        offset_ms: 1000,
+        english: "Intro sentence.",
+        chinese: "开场白。",
+        translation_group: [],
+      };
+      const segTarget = {
+        seq: 2,
+        id: "seg-target",
+        offset_ms: 12000,
+        english: "We compute gradients using backpropagation here.",
+        chinese: "这里使用反向传播计算梯度。",
+        translation_group: [],
+      };
+      options?.onProgress?.(
+        {
+          classroom: makeClassroom({ id: "cls-deep" }),
+          analyses: [],
+          segments: [seg0],
+          nextCursor: 1,
+        },
+        { pagesLoaded: 1, complete: false },
+      );
+      await new Promise((resolve) => {
+        resolvePage2 = resolve;
+      });
+      const full = {
+        classroom: makeClassroom({ id: "cls-deep" }),
+        analyses: [],
+        segments: [seg0, segTarget],
+        nextCursor: null,
+      };
+      options?.onProgress?.(full, { pagesLoaded: 2, complete: true });
+      return full;
+    };
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(h(RecordDetail));
+    });
+
+    // Search input must be pre-filled with q=backpropagation
+    const searchInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        (n.type === "search" || n.getAttribute("type") === "search"),
+    )[0];
+    assert.ok(searchInput, "Expected transcript search input");
+    assert.equal(searchInput.value, "backpropagation");
+
+    // Target timestamp 12000ms has not arrived on page 1 yet (max offset is 1000ms)
+    const beforePage2 = transcriptProps.at(-1);
+    assert.equal(beforePage2?.searchQuery, "backpropagation");
+    assert.equal(beforePage2?.highlightedSegmentId, null);
+
+    // Page 2 arrives with offset_ms=12000 -> must highlight and scroll to seg-target
+    await act(async () => {
+      resolvePage2();
+    });
+
+    const afterPage2 = transcriptProps.at(-1);
+    assert.equal(afterPage2?.searchQuery, "backpropagation");
+    assert.equal(afterPage2?.highlightedSegmentId, "seg-target");
+    assert.equal(afterPage2?.scrollTarget?.segmentId, "seg-target");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    delete globalThis.__testDeepLink;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
