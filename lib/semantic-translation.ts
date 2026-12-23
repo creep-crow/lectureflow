@@ -28,7 +28,9 @@ export function validateGroups(
 
 const NO_SPACE_AFTER = /[-([“‘\s]$/;
 const NO_SPACE_BEFORE =
-  /^(?:[,.;:?!)\]\s%”’]|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
+  /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
+const LEADING_DECIMAL = /^\.\d/;
+const TRAILING_DIGIT = /\d$/;
 
 /** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {
@@ -41,11 +43,14 @@ export function joinEnglishFragments(parts: string[]): string {
     } else {
       const noSpaceAfterQuote = quoteOpen && out.endsWith('"');
       const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
+      const isSplitDecimal =
+        TRAILING_DIGIT.test(out) && LEADING_DECIMAL.test(part);
       if (
         NO_SPACE_AFTER.test(out) ||
         NO_SPACE_BEFORE.test(part) ||
         noSpaceAfterQuote ||
-        noSpaceBeforeQuote
+        noSpaceBeforeQuote ||
+        isSplitDecimal
       ) {
         out += part;
       } else {

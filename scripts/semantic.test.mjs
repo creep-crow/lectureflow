@@ -650,7 +650,18 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
     "The temperature is +5 degrees.",
   );
 
-  // displaySegments rendering regression for signed numbers and hyphenated suffixes
+  // Leading decimal fractions preserve space after words while split numbers stay joined
+  assert.equal(joinEnglishFragments(["Use", ".25 mg."]), "Use .25 mg.");
+  assert.equal(joinEnglishFragments(["0", ".25"]), "0.25");
+  assert.equal(joinEnglishFragments(["Take", ".5", "grams."]), "Take .5 grams.");
+  assert.equal(joinEnglishFragments(["(", ".25", "mg)"]), "(.25 mg)");
+  assert.equal(joinEnglishFragments(["-", ".25"]), "-.25");
+  assert.equal(joinEnglishFragments(['"', ".25", '"']), '".25"');
+  assert.equal(joinEnglishFragments(["We say hello", "."]), "We say hello.");
+  assert.equal(joinEnglishFragments(["Wait", "..."]), "Wait...");
+  assert.equal(joinEnglishFragments(["v1", ".2", ".3"]), "v1.2.3");
+
+  // displaySegments rendering regression for signed numbers, leading decimals, and hyphenated suffixes
   const signedVisible = displaySegments([
     {
       id: "s1",
@@ -679,11 +690,20 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
     { id: "s7", english: "-D", chinese: "", offset_ms: 7000 },
     { id: "s8", english: "real", chinese: "", offset_ms: 8000 },
     { id: "s9", english: "-time space.", chinese: "", offset_ms: 9000 },
+    {
+      id: "s10",
+      english: "Use",
+      chinese: "使用 0.25 毫克。",
+      offset_ms: 10000,
+      translation_group: ["s10", "s11"],
+    },
+    { id: "s11", english: ".25 mg.", chinese: "", offset_ms: 11000 },
   ]);
-  assert.equal(signedVisible.length, 3);
+  assert.equal(signedVisible.length, 4);
   assert.equal(signedVisible[0].english, "The temperature is -5 degrees.");
   assert.equal(signedVisible[1].english, "The delta is -0.5 units.");
   assert.equal(signedVisible[2].english, "3-D real-time space.");
+  assert.equal(signedVisible[3].english, "Use .25 mg.");
 
   // Percent signs
   assert.equal(
