@@ -1306,7 +1306,10 @@ test("managedClassrooms batches count and page queries in one round-trip, uses c
   );
   assert.equal(batches.length, 1);
   assert.match(batches[0][0].sql, /title LIKE \? ESCAPE '\\'/);
-  assert.deepEqual(batches[0][0].params, [owner, "%100\\% Real\\_World \\\\%"]);
+  assert.deepEqual(batches[0][0].params, [
+    owner,
+    ...Array(6).fill("%100\\% Real\\_World \\\\%"),
+  ]);
   assert.equal(escapedActive.total, 1);
   assert.deepEqual(
     escapedActive.classrooms.map((c) => c.id),
@@ -1785,3 +1788,180 @@ test("interleaved concurrent saveSegments prevents partial inserts when group co
 
   sqlite.close();
 });
+
+test("managedClassrooms searches title, notes, segments, and analyses with escaping, owner isolation, and trash filtering", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "search-owner-1";
+  const otherOwner = "search-owner-2";
+
+  const byTitle = await store.createClassroom(owner, "Quantum Mechanics 101");
+  const byNotes = await store.createClassroom(owner, "Week 2 Lecture");
+  const byEnglish = await store.createClassroom(owner, "Week 3 Lecture");
+  const byChinese = await store.createClassroom(owner, "Week 4 Lecture");
+  const byAnalysisTitle = await store.createClassroom(owner, "Week 5 Lecture");
+  const byAnalysisContent = await store.createClassroom(owner, "Week 6 Lecture");
+  const byEscaped = await store.createClassroom(owner, "100%_raw\\path Lecture");
+  const trashed = await store.createClassroom(owner, "Archived Lecture");
+  const otherClassroom = await store.createClassroom(
+    otherOwner,
+    "Other Owner Lecture",
+  );
+
+  await store.saveNotes(owner, byNotes.id, "Key concept: eigenvalues and eigenvectors", 0);
+  await store.saveSegments(owner, byEnglish.id, [
+    {
+      id: crypto.randomUUID(),
+      offset_ms: 0,
+      english: "Self-attention computes dot products in parallel.",
+      chinese: "自注意力机制并行计算点积。",
+      translation_group: [],
+    },
+    {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "Multi-head attention projects queries and keys.",
+      chinese: "多头注意力投影查询与键。",
+      translation_group: [],
+    },
+  ]);
+  await store.saveSegments(owner, byChinese.id, [
+    {
+      id: crypto.randomUUID(),
+      offset_ms: 0,
+      english: "Gradient descent updates weights iteratively.",
+      chinese: "梯度下降法通过反向传播迭代更新权重。",
+      translation_group: [],
+    },
+  ]);
+
+  const now = new Date().toISOString();
+  const insertAnalysis = sqlite.prepare(
+    "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+  );
+  insertAnalysis.run(
+    crypto.randomUUID(),
+    byAnalysisTitle.id,
+    owner,
+    "Transformer 架构总结",
+    "Overview of encoder-decoder blocks.",
+    now,
+  );
+  insertAnalysis.run(
+    crypto.randomUUID(),
+    byAnalysisContent.id,
+    owner,
+    "Lecture Recap",
+    "Includes Bellman equation derivation for reinforcement learning.",
+    now,
+  );
+
+  // Trashed lecture has matching segment + analysis
+  await store.saveSegments(owner, trashed.id, [
+    {
+      id: crypto.randomUUID(),
+      offset_ms: 0,
+      english: "Deleted lecture mentioning self-attention.",
+      chinese: "已删除课堂提到自注意力。",
+      translation_group: [],
+    },
+  ]);
+  await store.deleteClassroom(owner, trashed.id, 0);
+
+  // Other owner has matching notes/segments/analyses
+  await store.saveNotes(otherOwner, otherClassroom.id, "eigenvalues secret", 0);
+  await store.saveSegments(otherOwner, otherClassroom.id, [
+    {
+      id: crypto.randomUUID(),
+      offset_ms: 0,
+      english: "Other owner self-attention segment.",
+      chinese: "其他用户的反向传播。",
+      translation_group: [],
+    },
+  ]);
+  insertAnalysis.run(
+    crypto.randomUUID(),
+    otherClassroom.id,
+    otherOwner,
+    "Transformer 架构总结",
+    "Bellman equation secret",
+    now,
+  );
+
+  const rTitle = await store.managedClassrooms(owner, false, "Quantum", 0);
+  assert.deepEqual(
+    rTitle.classrooms.map((c) => c.id),
+    [byTitle.id],
+  );
+  assert.equal(rTitle.total, 1);
+
+  const rNotes = await store.managedClassrooms(owner, false, "eigenvalues", 0);
+  assert.deepEqual(
+    rNotes.classrooms.map((c) => c.id),
+    [byNotes.id],
+  );
+  assert.equal(rNotes.total, 1);
+
+  // Matches multiple segments in byEnglish, must deduplicate to 1 classroom and exclude trashed & otherOwner
+  const rEnglish = await store.managedClassrooms(owner, false, "attention", 0);
+  assert.deepEqual(
+    rEnglish.classrooms.map((c) => c.id),
+    [byEnglish.id],
+  );
+  assert.equal(rEnglish.total, 1);
+
+  const rChinese = await store.managedClassrooms(owner, false, "反向传播", 0);
+  assert.deepEqual(
+    rChinese.classrooms.map((c) => c.id),
+    [byChinese.id],
+  );
+  assert.equal(rChinese.total, 1);
+
+  const rAnalysisTitle = await store.managedClassrooms(
+    owner,
+    false,
+    "Transformer 架构",
+    0,
+  );
+  assert.deepEqual(
+    rAnalysisTitle.classrooms.map((c) => c.id),
+    [byAnalysisTitle.id],
+  );
+  assert.equal(rAnalysisTitle.total, 1);
+
+  const rAnalysisContent = await store.managedClassrooms(
+    owner,
+    false,
+    "Bellman equation",
+    0,
+  );
+  assert.deepEqual(
+    rAnalysisContent.classrooms.map((c) => c.id),
+    [byAnalysisContent.id],
+  );
+  assert.equal(rAnalysisContent.total, 1);
+
+  // Trash view respects full-text search
+  const rTrash = await store.managedClassrooms(owner, true, "self-attention", 0);
+  assert.deepEqual(
+    rTrash.classrooms.map((c) => c.id),
+    [trashed.id],
+  );
+  assert.equal(rTrash.total, 1);
+
+  // LIKE wildcards %, _, \ are escaped literally
+  const rWildcard = await store.managedClassrooms(owner, false, "100%_raw\\path", 0);
+  assert.deepEqual(
+    rWildcard.classrooms.map((c) => c.id),
+    [byEscaped.id],
+  );
+  assert.equal(rWildcard.total, 1);
+
+  const rLiteralPercent = await store.managedClassrooms(owner, false, "%", 0);
+  assert.deepEqual(
+    rLiteralPercent.classrooms.map((c) => c.id),
+    [byEscaped.id],
+  );
+
+  sqlite.close();
+});
+

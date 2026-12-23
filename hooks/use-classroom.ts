@@ -1098,6 +1098,24 @@ export function useClassroom() {
       }
     }
   }
+  const applyRenamedClassroom = useCallback(
+    (updated: Classroom) => {
+      const merged: Classroom = {
+        ...updated,
+        segments_revision:
+          updated.segments_revision ?? currentRef.current?.segments_revision ?? 0,
+      };
+      if (currentRef.current?.id === merged.id) {
+        syncNotesFromServer(merged);
+        currentRef.current = merged;
+        setCurrent(merged);
+      }
+      setClassrooms((prev) =>
+        prev.map((item) => (item.id === merged.id ? merged : item)),
+      );
+    },
+    [syncNotesFromServer],
+  );
   async function newClassroom(title: string) {
     if (status !== "idle" || unsaved || translationPending)
       throw new Error("请先停止听讲，并等待同步完成。");
@@ -1929,6 +1947,7 @@ export function useClassroom() {
     captureAlert,
     loadClassroom,
     newClassroom,
+    applyRenamedClassroom,
     start,
     cancelConnect,
     stop,

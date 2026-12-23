@@ -475,3 +475,115 @@ test("live and archive transcript scroll containers expose region landmarks and 
   assert.match(archiveScrollMatch[0], /tabIndex=\{0\}/);
   assert.match(archiveScrollMatch[0], /aria-label="课堂原文"/);
 });
+
+test("TranscriptSearchBar and InlineTitleRename render accessible controls and match counts", async () => {
+  const { TranscriptSearchBar } = await loadTsxModule(
+    "../components/transcript-search-bar.tsx",
+  );
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "",
+      onQueryChange: () => {},
+      matchCount: 0,
+      activeMatchIndex: 0,
+      onStepMatch: () => {},
+    }),
+  );
+  assert.match(emptyHtml, /type="search"/);
+  assert.match(emptyHtml, /aria-label="搜索课堂原文或译文"/);
+  assert.doesNotMatch(emptyHtml, /aria-label="清除搜索"/);
+  assert.doesNotMatch(emptyHtml, /role="status"/);
+  assert.match(emptyHtml, /aria-label="上一个匹配"[^>]*disabled=""/);
+  assert.match(emptyHtml, /aria-label="下一个匹配"[^>]*disabled=""/);
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "attention",
+      onQueryChange: () => {},
+      matchCount: 5,
+      activeMatchIndex: 1,
+      onStepMatch: () => {},
+      className: "live-transcript-search",
+    }),
+  );
+  assert.match(activeHtml, /class="record-transcript-search live-transcript-search"/);
+  assert.match(activeHtml, /role="status"/);
+  assert.match(activeHtml, />2\/5<\/span>/);
+  assert.match(activeHtml, /aria-label="清除搜索"/);
+  assert.doesNotMatch(activeHtml, /aria-label="上一个匹配"[^>]*disabled/);
+  assert.doesNotMatch(activeHtml, /aria-label="下一个匹配"[^>]*disabled/);
+
+  const zeroHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "nonexistent",
+      onQueryChange: () => {},
+      matchCount: 0,
+      activeMatchIndex: 0,
+      onStepMatch: () => {},
+    }),
+  );
+  assert.match(zeroHtml, />0\/0<\/span>/);
+  assert.match(zeroHtml, /aria-label="清除搜索"/);
+
+  const stubClientUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `export async function api() { return {}; }
+       export function toRecoveryError(e, fb) { return { message: e?.message || fb }; }
+       export function isAuthRecoveryError() { return false; }`,
+    ).toString("base64");
+  const stubNavGuardUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(`export function shouldInterceptLinkClick() { return true; }`).toString("base64");
+  const recoveryBannerUrl = await compileTsxToDataUrl(
+    "../components/recovery-banner.tsx",
+    [
+      ["@/lib/classroom-client", stubClientUrl],
+      ["@/lib/navigation-guard", stubNavGuardUrl],
+    ],
+  );
+  const { InlineTitleRename } = await loadTsxModule(
+    "../components/inline-title-rename.tsx",
+    [
+      ["@/components/recovery-banner", recoveryBannerUrl],
+      ["@/lib/classroom-client", stubClientUrl],
+      ["@/lib/classroom-types", classroomTypesDataUrl],
+    ],
+  );
+
+  const enabledRenameHtml = renderToStaticMarkup(
+    React.createElement(
+      InlineTitleRename,
+      {
+        classroomId: "cls-1",
+        title: "Week 5: Transformer",
+        revision: 2,
+        onRenamed: () => {},
+      },
+      React.createElement("h1", null, "Week 5: Transformer"),
+    ),
+  );
+  assert.match(enabledRenameHtml, /<h1>Week 5: Transformer<\/h1>/);
+  assert.match(enabledRenameHtml, /aria-label="重命名课堂"/);
+  assert.doesNotMatch(enabledRenameHtml, /aria-label="重命名课堂"[^>]*disabled/);
+
+  const disabledRenameHtml = renderToStaticMarkup(
+    React.createElement(
+      InlineTitleRename,
+      {
+        classroomId: null,
+        title: "Demo",
+        revision: 0,
+        disabled: true,
+        disabledReason: "演示模式不支持重命名",
+        onRenamed: () => {},
+      },
+      React.createElement("strong", null, "Demo"),
+    ),
+  );
+  assert.match(disabledRenameHtml, /aria-label="重命名课堂"/);
+  assert.match(disabledRenameHtml, /title="演示模式不支持重命名"/);
+  assert.match(disabledRenameHtml, /disabled=""/);
+});
+

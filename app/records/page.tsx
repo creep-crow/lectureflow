@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Download,
   RefreshCw,
+  X,
 } from "lucide-react";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
@@ -164,12 +165,29 @@ export default function RecordsPage() {
         >
           <Search size={17} aria-hidden="true" />
           <input
-            aria-label="搜索课堂名称"
-            placeholder="搜索课堂名称"
+            aria-label="搜索标题、转写、笔记或总结"
+            placeholder="搜索标题、转写、笔记或总结"
             value={query}
             maxLength={160}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && (query || search)) {
+                e.preventDefault();
+                clearSearch();
+              }
+            }}
           />
+          {(query || search) && (
+            <button
+              type="button"
+              className="records-search-clear"
+              aria-label="清空搜索"
+              title="清空搜索"
+              onClick={clearSearch}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          )}
           <button type="submit">搜索</button>
         </form>
       </div>
@@ -205,7 +223,7 @@ export default function RecordsPage() {
           </h2>
           <p>
             {search
-              ? "试试其他课程名称。"
+              ? "试试其他关键词，支持搜索标题、转写、笔记与总结。"
               : view === "trash"
                 ? "移入回收站的课堂会出现在这里。"
                 : "开始听讲后，课堂原文和翻译会自动保存。"}
@@ -326,29 +344,31 @@ export default function RecordsPage() {
           ))}
         </div>
       )}
-      <div className="record-pagination">
-        <button
-          className="outline-btn"
-          disabled={offset === 0 || loading || action}
-          onClick={() => {
-            setOffset(Math.max(0, offset - 30));
-            reload();
-          }}
-        >
-          上一页
-        </button>
-        <span>第 {Math.floor(offset / 30) + 1} 页</span>
-        <button
-          className="outline-btn"
-          disabled={page.nextOffset === null || loading || action}
-          onClick={() => {
-            setOffset(page.nextOffset!);
-            reload();
-          }}
-        >
-          下一页
-        </button>
-      </div>
+      {page.total > 30 && (
+        <div className="record-pagination">
+          <button
+            className="outline-btn"
+            disabled={offset === 0 || loading || action}
+            onClick={() => {
+              setOffset(Math.max(0, offset - 30));
+              reload();
+            }}
+          >
+            上一页
+          </button>
+          <span>第 {Math.floor(offset / 30) + 1} 页</span>
+          <button
+            className="outline-btn"
+            disabled={page.nextOffset === null || loading || action}
+            onClick={() => {
+              setOffset(page.nextOffset!);
+              reload();
+            }}
+          >
+            下一页
+          </button>
+        </div>
+      )}
       <Dialog
         open={!!edit}
         onOpenChange={(open) => {

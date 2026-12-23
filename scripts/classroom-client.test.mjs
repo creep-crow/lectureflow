@@ -655,6 +655,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
         saveNow: () => {},
         discard: () => {},
         loadClassroom,
+        syncFromServer: () => true,
         hasPendingWork,
         flush,
       };
@@ -694,6 +695,18 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       return React.createElement("div", { className: "transcript-stub" }, String(segments.length));
     }
   `);
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ children }) {
+      return React.createElement("div", { className: "inline-rename-stub" }, children);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar() {
+      return React.createElement("div", { className: "transcript-search-stub" });
+    }
+  `);
 
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
@@ -706,8 +719,10 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))

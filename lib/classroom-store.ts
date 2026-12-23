@@ -13,24 +13,49 @@ export async function managedClassrooms(
   query: string,
   offset: number,
 ) {
-  const hasQuery = query.length > 0;
+  const trimmedQuery = query.trim();
+  const hasQuery = trimmedQuery.length > 0;
+  const escapedPattern = hasQuery
+    ? "%" + trimmedQuery.replace(/[\\%_]/g, "\\$&") + "%"
+    : "";
   const filter = hasQuery
-    ? `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL AND title LIKE ? ESCAPE '\\'`
-    : `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL`;
+    ? `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL AND (
+        c.title LIKE ? ESCAPE '\\'
+        OR c.notes LIKE ? ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1 FROM segments AS s
+          WHERE s.owner=c.owner AND s.classroom_id=c.id
+            AND (s.english LIKE ? ESCAPE '\\' OR s.chinese LIKE ? ESCAPE '\\')
+        )
+        OR EXISTS (
+          SELECT 1 FROM analyses AS a
+          WHERE a.owner=c.owner AND a.classroom_id=c.id
+            AND (a.title LIKE ? ESCAPE '\\' OR a.content LIKE ? ESCAPE '\\')
+        )
+      )`
+    : `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL`;
   const filterParams = hasQuery
-    ? [owner, "%" + query.replace(/[\\%_]/g, "\\$&") + "%"]
+    ? [
+        owner,
+        escapedPattern,
+        escapedPattern,
+        escapedPattern,
+        escapedPattern,
+        escapedPattern,
+        escapedPattern,
+      ]
     : [owner];
   const d1 = db();
   const countStmt = d1
-    .prepare(`SELECT COUNT(*) AS n FROM classrooms WHERE ${filter}`)
+    .prepare(`SELECT COUNT(*) AS n FROM classrooms AS c WHERE ${filter}`)
     .bind(...filterParams);
   const pageStmt = d1
     .prepare(
       `WITH page AS (
-        SELECT id,owner,title,created_at,revision,segments_revision,deleted_at,(length(notes)>0) AS has_notes
-        FROM classrooms
+        SELECT c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,(length(c.notes)>0) AS has_notes
+        FROM classrooms AS c
         WHERE ${filter}
-        ORDER BY ${trash ? "deleted_at" : "created_at"} DESC,id DESC
+        ORDER BY ${trash ? "c.deleted_at" : "c.created_at"} DESC,c.id DESC
         LIMIT 30 OFFSET ?
       )
       SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,
