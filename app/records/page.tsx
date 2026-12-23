@@ -176,7 +176,7 @@ export default function RecordsPage() {
         </button>
       </div>
       <div className="records-toolbar">
-        <div className="record-view-tabs" aria-label="记录范围">
+        <div className="record-view-tabs" role="group" aria-label="记录范围">
           <button
             aria-pressed={view === "active"}
             onClick={() => {

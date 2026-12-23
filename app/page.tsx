@@ -680,25 +680,30 @@ export default function Home() {
               )}
               {assistantCollapsed ? "展开助手" : "收起助手"}
               {assistantCollapsed &&
-                (c.dirty ||
-                  c.notesSaveState === "error" ||
-                  c.notesConflict) && (
-                  <span
-                    className="unsaved-dot"
-                    style={
-                      c.notesSaveState === "error" || c.notesConflict
-                        ? { background: "var(--destructive)" }
-                        : undefined
-                    }
-                    aria-label={
-                      c.notesConflict
-                        ? "笔记存在版本冲突"
-                        : c.notesSaveState === "error"
-                          ? "笔记保存失败"
-                          : "有未保存笔记"
-                    }
-                  />
-                )}
+                (() => {
+                  const statusLabel = c.notesConflict
+                    ? "笔记存在版本冲突"
+                    : c.notesSaveState === "error"
+                      ? "笔记保存失败"
+                      : c.dirty
+                        ? "有未保存笔记"
+                        : null;
+                  if (!statusLabel) return null;
+                  return (
+                    <>
+                      <span
+                        className="unsaved-dot"
+                        style={
+                          c.notesSaveState === "error" || c.notesConflict
+                            ? { background: "var(--destructive)" }
+                            : undefined
+                        }
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（{statusLabel}）</span>
+                    </>
+                  );
+                })()}
             </button>
           </div>
         </section>
