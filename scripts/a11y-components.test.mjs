@@ -758,3 +758,52 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring
   assert.match(dialogSrc, /list_classrooms · read_classroom · read_notes/);
   assert.match(dialogSrc, /save_classroom_analysis/);
 });
+
+test("collapsed assistant toggle button and records scope filter expose valid ARIA names and roles", async () => {
+  const [livePageSource, recordsPageSource] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  const toggleBtnMatch = livePageSource.match(
+    /<button[^>]*className="outline-btn assistant-toggle-btn"[\s\S]*?<\/button>/,
+  );
+  assert.ok(
+    toggleBtnMatch,
+    "Expected .assistant-toggle-btn button in app/page.tsx",
+  );
+  const toggleBtn = toggleBtnMatch[0];
+
+  const dotMatch = toggleBtn.match(/<span\s+className="unsaved-dot"[\s\S]*?\/>/);
+  assert.ok(dotMatch, "Expected .unsaved-dot span inside .assistant-toggle-btn");
+  assert.match(dotMatch[0], /aria-hidden="true"/);
+  assert.doesNotMatch(dotMatch[0], /aria-label=/);
+  assert.doesNotMatch(dotMatch[0], /role=/);
+
+  // Visible label precedes sr-only status text for Label in Name compatibility.
+  const visibleLabelIdx = toggleBtn.indexOf('"展开助手"');
+  const srOnlyMatch = toggleBtn.match(/<span className="sr-only">[\s\S]*?<\/span>/);
+  assert.ok(srOnlyMatch, "Expected .sr-only status span inside .assistant-toggle-btn");
+  const srOnlyIdx = toggleBtn.indexOf(srOnlyMatch[0]);
+  assert.ok(
+    visibleLabelIdx !== -1 && srOnlyIdx > visibleLabelIdx,
+    "Expected visible label 展开助手 before .sr-only status text",
+  );
+  assert.match(toggleBtn, /笔记存在版本冲突/);
+  assert.match(toggleBtn, /笔记保存失败/);
+  assert.match(toggleBtn, /有未保存笔记/);
+
+  // Records scope filter container uses role="group" with aria-label="记录范围".
+  const filterGroupMatch = recordsPageSource.match(
+    /<div\s+className="record-view-tabs"[\s\S]*?>[\s\S]*?<\/div>/,
+  );
+  assert.ok(
+    filterGroupMatch,
+    "Expected .record-view-tabs container in app/records/page.tsx",
+  );
+  const filterOpeningTag = filterGroupMatch[0].match(/<div[\s\S]*?>/)?.[0] ?? "";
+  assert.match(filterOpeningTag, /role="group"/);
+  assert.match(filterOpeningTag, /aria-label="记录范围"/);
+  assert.match(filterGroupMatch[0], /aria-pressed=\{view === "active"\}/);
+  assert.match(filterGroupMatch[0], /aria-pressed=\{view === "trash"\}/);
+});
