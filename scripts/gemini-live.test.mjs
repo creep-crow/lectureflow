@@ -22,7 +22,7 @@ const geminiLiveCode = (await compileTs("../lib/gemini-live.ts")).replace(
   "from " + JSON.stringify(micUrl),
 );
 const geminiLiveUrl = asModule(geminiLiveCode);
-const { GeminiLive } = await import(geminiLiveUrl);
+const { GeminiLive, mergeIncremental } = await import(geminiLiveUrl);
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -1700,6 +1700,290 @@ test("Live view rename preserves local segments_revision for polling and coordin
     assert.equal(mounted.current.current.segments_revision, 5);
   } finally {
     mounted.unmount();
+    env.restore();
+  }
+});
+
+test("mergeIncremental replaces revised clauses while preserving delta-streamed repeated words and parallel clauses", () => {
+  // Revised dosage clause with punctuation/suffix edit replaces prior clause cleanly.
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25 grams.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Give 50 milliliters.", "Give 50 ml."),
+    "Give 50 ml.",
+  );
+  assert.equal(
+    mergeIncremental("We need 5 liters.", "We need 50 liters."),
+    "We need 50 liters.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("We use gradient descent to", "We use gradient descent."),
+    "We use gradient descent.",
+  );
+  // Stale shorter exact word-boundary prefix keeps the longer cumulative text (including completed sentences).
+  assert.equal(
+    mergeIncremental("Hello world today", "Hello world"),
+    "Hello world today",
+  );
+  assert.equal(
+    mergeIncremental("Hello world today.", "Hello world"),
+    "Hello world today.",
+  );
+  // Single-word cumulative growth and punctuation revision replace cleanly.
+  assert.equal(mergeIncremental("Hello", "Hello world"), "Hello world");
+  assert.equal(mergeIncremental("Hello", "Hello."), "Hello.");
+
+  // Incoming deltas with leading whitespace must always append rather than overwrite.
+  assert.equal(
+    mergeIncremental("We need oxygen.", " We need water."),
+    "We need oxygen. We need water.",
+  );
+  assert.equal(
+    mergeIncremental("very", " very important."),
+    "very very important.",
+  );
+  assert.equal(
+    mergeIncremental("This is a test.", " This is a drill."),
+    "This is a test. This is a drill.",
+  );
+
+  // Completed sentences followed by substantially divergent clauses append regardless of shared prefix length.
+  assert.equal(
+    mergeIncremental("We need oxygen.", "We need water."),
+    "We need oxygen. We need water.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "We need more oxygen in the operating room.",
+      "We need more water in the recovery area.",
+    ),
+    "We need more oxygen in the operating room. We need more water in the recovery area.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "In the first experiment we observed rapid cooling.",
+      "In the first experiment we measured high pressure.",
+    ),
+    "In the first experiment we observed rapid cooling. In the first experiment we measured high pressure.",
+  );
+
+  // Identical short delta repeats append cleanly instead of being dropped.
+  const step1 = mergeIncremental("", "very");
+  const step2 = mergeIncremental(step1, "very");
+  const step3 = mergeIncremental(step2, "important.");
+  assert.equal(step3, "very very important.");
+  assert.equal(mergeIncremental("This is very", "very"), "This is very very");
+});
+
+test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  const interims = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "live-boundary-token",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text) => finals.push(text),
+    onInterim: (text) => interims.push(text),
+    onState() {},
+    onLevel() {},
+    onError(e) {
+      throw new Error(e);
+    },
+  });
+
+  try {
+    await live.start();
+    const ws = env.sockets[0];
+
+    // 1. Revised cumulative dosage clause replaces without duplication.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["Do not exceed 0.25 mg."]);
+
+    // 2. Delta-streamed parallel clauses with shared prefix preserve both clauses (finished:false -> finished:true).
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "We need oxygen.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: " We need water.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+    ]);
+
+    // 3. Delta-streamed repeated emphasis word with leading whitespace preserves repetition (finished:false -> finished:true).
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: " very important.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
+    ]);
+
+    // 4. Delta-streamed repeated words without leading whitespace remain intact.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "important.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
+      "very very important.",
+    ]);
+
+    // 5. Interim-only utterance promoted on turnComplete without inputTranscription.
+    ws.emitMessage({
+      serverContent: {
+        interimInputTranscription: { text: "Quick note." },
+      },
+    });
+    await tick();
+    assert.equal(interims.at(-1), "Quick note.");
+    ws.emitMessage({
+      serverContent: {
+        turnComplete: true,
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
+      "very very important.",
+      "Quick note.",
+    ]);
+    assert.equal(interims.at(-1), "");
+
+    // 6. Interim-only utterance promoted on empty inputTranscription with finished: true.
+    ws.emitMessage({
+      serverContent: {
+        interimInputTranscription: { text: "Short confirmation." },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
+      "very very important.",
+      "Quick note.",
+      "Short confirmation.",
+    ]);
+    assert.equal(interims.at(-1), "");
+
+    // 7. Distinct completed clauses with >= 3 shared opener words keep both clauses.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We need more oxygen in the operating room.",
+          finished: false,
+        },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We need more water in the recovery area.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.equal(
+      finals.at(-1),
+      "We need more oxygen in the operating room. We need more water in the recovery area.",
+    );
+
+    // 8. Stale shorter boundary prefix after a completed sentence does not duplicate.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Hello world today.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Hello world", finished: true },
+      },
+    });
+    await tick();
+    assert.equal(finals.at(-1), "Hello world today.");
+
+    // 9. Unfinished-clause correction replaces cleanly.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We use gradient descent to",
+          finished: false,
+        },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "We use gradient descent.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.equal(finals.at(-1), "We use gradient descent.");
+  } finally {
+    await live.cleanup();
     env.restore();
   }
 });

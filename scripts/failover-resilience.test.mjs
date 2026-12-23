@@ -2587,3 +2587,162 @@ test("Failover UI wiring renders calm info bar retry/settings controls and keeps
   );
 });
 
+test("GeminiFailoverController queues new fallback chunk finals behind an active drain, preserves live finals, and discards queued finals on cleanup", async () => {
+  const fake = setupFakeBrowser();
+  const finals = [];
+  let tokenCalls = 0;
+  let allowLive = false;
+  const transcribeResolvers = [];
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLive) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `live-token-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          transcribeResolvers.push(resolve);
+        }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 20 },
+    },
+  );
+
+  try {
+    // 1. Initial fallback -> slow chunk A in flight.
+    await controller.start();
+    assert.equal(controller.isFallbackActive, true);
+    fake.sendSpeechFrames(60, 0x11);
+    await tick();
+    assert.equal(transcribeResolvers.length, 1);
+    const resolveA = transcribeResolvers[0];
+
+    // 2. Recover to Live while chunk A is draining -> Live emits final B (queued behind A).
+    allowLive = true;
+    assert.equal(await controller.retryLiveNow(), true);
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B: live final", finished: true } },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+
+    // 3. Immediate re-fallback while chunk A is STILL draining -> chunks2 queues chunk C.
+    liveSocket.message({ error: { message: "rapid drop" } });
+    await tick();
+    assert.equal(controller.isFallbackActive, true);
+    fake.sendSpeechFrames(60, 0x22);
+    await tick();
+    assert.equal(transcribeResolvers.length, 2);
+    const resolveC = transcribeResolvers[1];
+
+    // 4. Chunk C from newer chunks2 resolves BEFORE draining chunk A -> must stay queued behind A and B.
+    resolveC("C: rapid re-fallback chunk");
+    await tick();
+    await tick();
+    assert.deepEqual(finals, []);
+
+    // 5. Draining chunk A resolves -> A, B, C flush in strict chronological order.
+    resolveA("A: draining chunk");
+    await tick();
+    await tick();
+    assert.deepEqual(finals, [
+      "A: draining chunk",
+      "B: live final",
+      "C: rapid re-fallback chunk",
+    ]);
+
+    // 6. Subsequent chunk D from active chunks2 emits directly once drain barrier clears.
+    fake.sendSpeechFrames(60, 0x33);
+    await tick();
+    assert.equal(transcribeResolvers.length, 3);
+    transcribeResolvers[2]("D: steady fallback chunk");
+    await tick();
+    await tick();
+    assert.deepEqual(finals, [
+      "A: draining chunk",
+      "B: live final",
+      "C: rapid re-fallback chunk",
+      "D: steady fallback chunk",
+    ]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+
+  // 7. Verify cleanup() discards all queued finals when disposed mid-drain.
+  const fake2 = setupFakeBrowser();
+  const finalsAfterCleanup = [];
+  const resolvers2 = [];
+  let allowLive2 = false;
+  const controller2 = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (!allowLive2) {
+          const err = new Error("503");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "live-cleanup-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          resolvers2.push(resolve);
+        }),
+      onFinal: (text) => finalsAfterCleanup.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 20 },
+    },
+  );
+  try {
+    await controller2.start();
+    fake2.sendSpeechFrames(60, 0x44);
+    await tick();
+    allowLive2 = true;
+    assert.equal(await controller2.retryLiveNow(), true);
+    fake2.sockets.at(-1).message({
+      serverContent: { inputTranscription: { text: "Queued live final", finished: true } },
+    });
+    await tick();
+    assert.deepEqual(finalsAfterCleanup, []);
+
+    await controller2.cleanup();
+    resolvers2[0]("Late draining chunk after cleanup");
+    await tick();
+    await tick();
+    assert.deepEqual(finalsAfterCleanup, []);
+  } finally {
+    await controller2.cleanup();
+    fake2.restore();
+  }
+});
+
