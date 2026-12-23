@@ -44,11 +44,20 @@ function isWordBoundaryPrefix(full: string, prefix: string): boolean {
   return /[\s,.;:!?'"\])]/.test(full[prefix.length]);
 }
 
+const SENTENCE_END_RE = /[.!?]["')\]]*$/;
+
 export function mergeIncremental(prev: string, next: string): string {
   const prevTrimmed = prev.trim();
   const nextTrimmed = next.trim();
   if (!prevTrimmed) return next;
   if (!nextTrimmed) return prev;
+
+  // Leading whitespace on an incoming chunk signals a continuation delta
+  // (e.g. " We need water." or " very important."), never a cumulative
+  // revision that should replace prior speech.
+  if (/^\s/.test(next)) {
+    return prev + next;
+  }
 
   const prevTokens = tokenizeWords(prevTrimmed);
   const nextTokens = tokenizeWords(nextTrimmed);
@@ -59,13 +68,23 @@ export function mergeIncremental(prev: string, next: string): string {
   }
 
   if (lcp >= 2) {
-    if (
-      nextTokens.length < prevTokens.length &&
-      isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
-    ) {
-      return prev;
+    // When prev already ends a complete sentence and next diverges before
+    // covering all of prev with only a short shared opener (e.g.
+    // "We need oxygen." + "We need water."), append the new clause instead
+    // of overwriting the completed sentence.
+    const isShortSharedClauseOpener =
+      SENTENCE_END_RE.test(prevTrimmed) &&
+      lcp < prevTokens.length &&
+      lcp < 3;
+    if (!isShortSharedClauseOpener) {
+      if (
+        nextTokens.length < prevTokens.length &&
+        isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
+      ) {
+        return prev;
+      }
+      return next;
     }
-    return next;
   }
 
   if (prevTokens.length === 1 && lcp === 1) {
@@ -80,7 +99,6 @@ export function mergeIncremental(prev: string, next: string): string {
 
   if (
     /\s$/.test(prev) ||
-    /^\s/.test(next) ||
     /^[,.;:!?'"\])]/.test(next)
   ) {
     return prev + next;

@@ -1704,7 +1704,7 @@ test("Live view rename preserves local segments_revision for polling and coordin
   }
 });
 
-test("mergeIncremental replaces revised clauses while preserving delta-streamed repeated words", () => {
+test("mergeIncremental replaces revised clauses while preserving delta-streamed repeated words and parallel clauses", () => {
   // Revised dosage clause with punctuation/suffix edit replaces prior clause cleanly.
   assert.equal(
     mergeIncremental("Do not exceed 0.25.", "Do not exceed 0.25 mg."),
@@ -1727,6 +1727,26 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
   assert.equal(mergeIncremental("Hello", "Hello world"), "Hello world");
   assert.equal(mergeIncremental("Hello", "Hello."), "Hello.");
 
+  // Incoming deltas with leading whitespace must always append rather than overwrite.
+  assert.equal(
+    mergeIncremental("We need oxygen.", " We need water."),
+    "We need oxygen. We need water.",
+  );
+  assert.equal(
+    mergeIncremental("very", " very important."),
+    "very very important.",
+  );
+  assert.equal(
+    mergeIncremental("This is a test.", " This is a drill."),
+    "This is a test. This is a drill.",
+  );
+
+  // Completed sentences followed by a new clause with a short shared opener also append.
+  assert.equal(
+    mergeIncremental("We need oxygen.", "We need water."),
+    "We need oxygen. We need water.",
+  );
+
   // Identical short delta repeats append cleanly instead of being dropped.
   const step1 = mergeIncremental("", "very");
   const step2 = mergeIncremental(step1, "very");
@@ -1735,7 +1755,7 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
   assert.equal(mergeIncremental("This is very", "very"), "This is very very");
 });
 
-test("GeminiLive merges revised clauses, preserves delta repeats, and promotes interim-only turns", async () => {
+test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {
   const env = setupBrowserEnv();
   const finals = [];
   const interims = [];
@@ -1772,7 +1792,42 @@ test("GeminiLive merges revised clauses, preserves delta repeats, and promotes i
     await tick();
     assert.deepEqual(finals, ["Do not exceed 0.25 mg."]);
 
-    // 2. Delta-streamed repeated words remain intact.
+    // 2. Delta-streamed parallel clauses with shared prefix preserve both clauses (finished:false -> finished:true).
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "We need oxygen.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: " We need water.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+    ]);
+
+    // 3. Delta-streamed repeated emphasis word with leading whitespace preserves repetition (finished:false -> finished:true).
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: " very important.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
+    ]);
+
+    // 4. Delta-streamed repeated words without leading whitespace remain intact.
     ws.emitMessage({
       serverContent: {
         inputTranscription: { text: "very", finished: false },
@@ -1791,10 +1846,12 @@ test("GeminiLive merges revised clauses, preserves delta repeats, and promotes i
     await tick();
     assert.deepEqual(finals, [
       "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
       "very very important.",
     ]);
 
-    // 3. Interim-only utterance promoted on turnComplete without inputTranscription.
+    // 5. Interim-only utterance promoted on turnComplete without inputTranscription.
     ws.emitMessage({
       serverContent: {
         interimInputTranscription: { text: "Quick note." },
@@ -1810,12 +1867,14 @@ test("GeminiLive merges revised clauses, preserves delta repeats, and promotes i
     await tick();
     assert.deepEqual(finals, [
       "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
       "very very important.",
       "Quick note.",
     ]);
     assert.equal(interims.at(-1), "");
 
-    // 4. Interim-only utterance promoted on empty inputTranscription with finished: true.
+    // 6. Interim-only utterance promoted on empty inputTranscription with finished: true.
     ws.emitMessage({
       serverContent: {
         interimInputTranscription: { text: "Short confirmation." },
@@ -1829,6 +1888,8 @@ test("GeminiLive merges revised clauses, preserves delta repeats, and promotes i
     await tick();
     assert.deepEqual(finals, [
       "Do not exceed 0.25 mg.",
+      "We need oxygen. We need water.",
+      "very very important.",
       "very very important.",
       "Quick note.",
       "Short confirmation.",
