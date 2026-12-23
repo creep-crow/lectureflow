@@ -132,18 +132,24 @@ export function useClassroomSummary({
     };
   }, [normalizedId]);
 
-  const start = useCallback(async () => {
-    if (!normalizedId || !canGenerate || active.generating) return;
-    if (!hasKey) {
-      setState({
-        classroomId: normalizedId,
-        generating: false,
-        progress: EMPTY_PROGRESS,
-        error: null,
-        missingKeyPrompt: true,
-      });
-      return;
-    }
+  const start = useCallback(
+    async (settingsOverride?: SummarySettingsInput) => {
+      const effectiveSettings = settingsOverride ?? settings;
+      const effectiveHasKey = hasConfiguredSummaryKey(
+        effectiveSettings,
+        configured,
+      );
+      if (!normalizedId || !canGenerate || active.generating) return;
+      if (!effectiveHasKey) {
+        setState({
+          classroomId: normalizedId,
+          generating: false,
+          progress: EMPTY_PROGRESS,
+          error: null,
+          missingKeyPrompt: true,
+        });
+        return;
+      }
 
     setState({
       classroomId: normalizedId,
@@ -196,7 +202,7 @@ export function useClassroomSummary({
 
       const analysis = await summarizeClassroom({
         classroomId: normalizedId,
-        settings,
+        settings: effectiveSettings,
         signal: controller.signal,
         onProgress: (event) => {
           if (controller.signal.aborted || runId !== runIdRef.current) return;
@@ -243,7 +249,9 @@ export function useClassroomSummary({
         );
       }
     }
-  }, [normalizedId, canGenerate, active.generating, hasKey, settings]);
+    },
+    [normalizedId, canGenerate, active.generating, configured, settings],
+  );
 
   return {
     generating: active.generating,

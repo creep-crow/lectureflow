@@ -7,6 +7,7 @@ import {
   Play,
   RefreshCw,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -55,6 +56,8 @@ const PRESET_URLS = {
   openai: OPENAI_URL,
 };
 
+export type ProviderLockReason = "translation" | "summary" | null;
+
 type FieldErrorKey =
   | "geminiKey"
   | "translationUrl"
@@ -64,7 +67,7 @@ type FieldErrorKey =
 function missingKeysMessage(missing: MissingConnectionKeys) {
   const items: string[] = [];
   if (missing.gemini) items.push("Google AI Studio API Key（Gemini 转写）");
-  if (missing.translation) items.push("翻译 API Key");
+  if (missing.translation) items.push("翻译与总结 API Key");
   return `开始听讲前，请先填写 ${items.join(" 和 ")}。保存后将立即开始听讲。`;
 }
 
@@ -83,22 +86,33 @@ export function ConnectionSettings({
   settings,
   configured,
   missingKeys,
+  summaryIntent = false,
   devices,
   locked,
-  translationLocked,
+  providerLockReason = null,
   onApply,
   onClear,
 }: {
   settings: Settings;
   configured: { gemini: boolean; deepseek: boolean };
   missingKeys?: MissingConnectionKeys | null;
+  summaryIntent?: boolean;
   devices: MediaDeviceInfo[];
   locked: boolean;
-  translationLocked?: boolean;
+  providerLockReason?: ProviderLockReason;
   onApply: (settings: Settings, shouldStart?: boolean) => void;
   onClear: () => Settings;
 }) {
-  const translationDisabled = translationLocked ?? locked;
+  const effectiveProviderLockReason: ProviderLockReason = locked
+    ? null
+    : providerLockReason;
+  const translationDisabled = locked || effectiveProviderLockReason !== null;
+  const showSummaryIntent = Boolean(summaryIntent && !missingKeys);
+  const submitLabel = missingKeys
+    ? "保存并开始听讲"
+    : showSummaryIntent
+      ? "保存并生成总结"
+      : "保存并应用";
   const idPrefix = useId();
   const geminiKeyId = `${idPrefix}-gemini-key`;
   const geminiKeyErrorId = `${idPrefix}-gemini-key-error`;
@@ -266,14 +280,21 @@ export function ConnectionSettings({
     <>
       <DialogTitle>连接课堂模型</DialogTitle>
       <DialogDescription>
-        Gemini 负责实时转写，所选接口负责翻译；课堂总结可在学习助手中使用 AI 助手完成。
+        Gemini 负责实时转写，所选模型服务同时负责实时翻译与内置课堂总结。
       </DialogDescription>
-      {missingKeys && (
+      {missingKeys ? (
         <div className="setup-banner" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>{missingKeysMessage(missingKeys)}</span>
         </div>
-      )}
+      ) : showSummaryIntent ? (
+        <div className="setup-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            生成课堂总结前，请先填写翻译与总结 API Key。保存后将立即开始生成总结。
+          </span>
+        </div>
+      ) : null}
       <form
         className="connection-form"
         noValidate
@@ -303,11 +324,11 @@ export function ConnectionSettings({
             nextErrors.deepseekKey =
               "最多填写 16 个有效 API Key，每个不超过 512 字符。";
           } else if (!serverKey && !keys.length) {
-            nextErrors.deepseekKey = "请为所选翻译接口填写 API Key。";
+            nextErrors.deepseekKey = "请为翻译与总结模型服务填写 API Key。";
           }
 
           if (!draft.translationModel.trim()) {
-            nextErrors.translationModel = "请选择或填写翻译模型。";
+            nextErrors.translationModel = "请选择或填写翻译与总结模型。";
           }
 
           if (Object.keys(nextErrors).length > 0) {
@@ -340,7 +361,7 @@ export function ConnectionSettings({
                 deepseekKey: keys[0] || "",
                 translationKeys: keys.slice(1),
               },
-              Boolean(missingKeys),
+              Boolean(missingKeys) || showSummaryIntent,
             );
           } catch {
             setError(
@@ -383,7 +404,7 @@ export function ConnectionSettings({
           className="translation-settings"
           disabled={translationDisabled}
         >
-          <legend>翻译服务</legend>
+          <legend>翻译与总结模型服务</legend>
           <div className="preset-row">
             <span className="preset-label">服务预设</span>
             <div className="provider-presets">
@@ -423,7 +444,7 @@ export function ConnectionSettings({
           >
             <div className="field-header">
               <FieldLabel htmlFor={keysId}>
-                翻译 API Key（支持换行或逗号填写多个）
+                翻译与总结 API Key（支持换行或逗号填写多个）
               </FieldLabel>
               <label className="settings-toggle">
                 <input
@@ -449,7 +470,7 @@ export function ConnectionSettings({
               placeholder={
                 serverKey
                   ? "服务端 DeepSeek 已配置，可留空"
-                  : "输入此翻译服务对应的 API Key"
+                  : "输入翻译与总结服务对应的 API Key"
               }
               onChange={(e) =>
                 changeConnection({
@@ -467,7 +488,7 @@ export function ConnectionSettings({
               className="field"
               data-invalid={Boolean(fieldErrors.translationModel) || undefined}
             >
-              <FieldLabel htmlFor={modelId}>翻译模型名称</FieldLabel>
+              <FieldLabel htmlFor={modelId}>翻译与总结模型名称</FieldLabel>
               <input
                 ref={modelInputRef}
                 id={modelId}
@@ -775,14 +796,18 @@ export function ConnectionSettings({
           </CollapsibleContent>
         </Collapsible>
         <p className="settings-help">
-          点击“{missingKeys ? "保存并开始听讲" : "保存并应用"}
+          点击“{submitLabel}
           ”后将同步保存到当前浏览器并立即生效；直接关闭不会修改已保存的设置。密钥仅保存在此浏览器本地存储，不写入课堂记录。
         </p>
         {locked ? (
           <p className="settings-help">请先停止听讲后再更改连接设置。</p>
-        ) : translationDisabled ? (
+        ) : effectiveProviderLockReason === "summary" ? (
           <p className="settings-help">
-            翻译队列仍在后台同步；当前可切换转写方式与录音设置，翻译服务参数需等待同步完成后修改。
+            正在生成课堂总结；模型服务参数已锁定，请等待总结完成或停止后再修改。
+          </p>
+        ) : effectiveProviderLockReason === "translation" ? (
+          <p className="settings-help">
+            翻译队列仍在后台同步；当前可切换转写方式与录音设置，翻译与总结模型服务参数需等待同步完成后修改。
           </p>
         ) : null}
         <FieldError className="form-error">{error}</FieldError>
@@ -794,10 +819,12 @@ export function ConnectionSettings({
           >
             {missingKeys ? (
               <Play size={15} aria-hidden="true" />
+            ) : showSummaryIntent ? (
+              <Sparkles size={15} aria-hidden="true" />
             ) : (
               <Check size={15} aria-hidden="true" />
             )}
-            {missingKeys ? "保存并开始听讲" : "保存并应用"}
+            {submitLabel}
           </button>
           <AlertDialog
             open={clearConfirmOpen}
@@ -818,8 +845,8 @@ export function ConnectionSettings({
               <AlertDialogHeader>
                 <AlertDialogTitle>确认清除已保存的设置与密钥？</AlertDialogTitle>
                 <AlertDialogDescription>
-                  此操作会从当前浏览器删除已保存的 Gemini API Key、翻译 API Key
-                  及所有连接参数，并恢复为默认设置。清除后需重新填写密钥才能继续听讲。
+                  此操作会从当前浏览器删除已保存的 Gemini API Key、翻译与总结 API
+                  Key 及所有连接参数，并恢复为默认设置。清除后需重新填写密钥才能继续听讲或生成总结。
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

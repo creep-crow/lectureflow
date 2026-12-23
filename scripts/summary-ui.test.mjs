@@ -1109,3 +1109,104 @@ test("README discloses that built-in AI summary sends transcript and personal no
   assert.match(readme, /使用外部 AI 助手（MCP）总结时/);
   assert.match(readme, /summarize_classroom/);
 });
+
+test("hero summary button opens built-in summary tab without opening MCP dialog and guards active summary runs", async () => {
+  const [homeSrc, recordSrc, settingsSrc] = await Promise.all([
+    readFile(path.join(root, "app/page.tsx"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+    readFile(path.join(root, "components/connection-settings.tsx"), "utf8"),
+  ]);
+
+  // Hero summary button calls revealSummaryPanel and never renders old "连接总结助手" label
+  assert.doesNotMatch(homeSrc, /连接总结助手/);
+  assert.match(
+    homeSrc,
+    /className="outline-btn summary-shortcut-btn"\s+onClick=\{revealSummaryPanel\}/,
+  );
+
+  // Live workspace guards summary.generating in locked, navigationLockedReason, guardClassroomLeave, switchClassroom, enterDemo, and beforeunload
+  assert.match(homeSrc, /summaryGenerating:\s*summary\.generating/);
+  assert.match(homeSrc, /summary\.generating\s*\|\|\s*c\.unsaved > 0/);
+  assert.match(homeSrc, /async function switchClassroom[\s\S]*?if \(summary\.generating\)/);
+  assert.match(homeSrc, /async function enterDemo[\s\S]*?if \(summary\.generating\)/);
+  assert.match(homeSrc, /addEventListener\("beforeunload", unload\)/);
+
+  // Record detail page guards beforeunload and beforeNavigate with summary.generating and passes typed providerLockReason
+  assert.match(recordSrc, /hasPendingWork\(\) \|\| summary\.generating/);
+  assert.match(recordSrc, /function beforeNavigate[\s\S]*?if \(summary\.generating\)/);
+  assert.match(recordSrc, /providerLockReason=\{summary\.generating \? "summary" : null\}/);
+  assert.doesNotMatch(recordSrc, /translationLocked=/);
+
+  // ConnectionSettings labels shared provider for both translation and summary and supports typed lock reasons
+  assert.match(settingsSrc, /<legend>翻译与总结模型服务<\/legend>/);
+  assert.match(settingsSrc, /翻译与总结 API Key/);
+  assert.match(settingsSrc, /翻译与总结模型名称/);
+  assert.match(settingsSrc, /effectiveProviderLockReason === "summary"/);
+  assert.match(settingsSrc, /正在生成课堂总结；模型服务参数已锁定/);
+  assert.match(settingsSrc, /effectiveProviderLockReason === "translation"/);
+  assert.match(settingsSrc, /保存并生成总结/);
+});
+
+test("useClassroomSummary.start(settingsOverride) starts immediately with newly saved API key", async () => {
+  const { fakeDoc, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+  summaryClientHarness.summarizeCalls = [];
+  summaryClientHarness.summarizeImpl = async ({ classroomId, settings }) => ({
+    id: "ana-after-key",
+    classroom_id: classroomId,
+    title: `总结(${settings.deepseekKey})`,
+    content: "## 要点\n- 完成 [00:05]",
+    created_at: "2026-01-01T00:40:00Z",
+  });
+
+  const saved = [];
+  let latestHook = null;
+  const noKeySettings = {
+    ...baseSettings,
+    deepseekKey: "",
+    translationKeys: [],
+  };
+
+  function Harness() {
+    latestHook = useClassroomSummary({
+      classroomId: "cls-key-test",
+      canGenerate: true,
+      settings: noKeySettings,
+      configured: { deepseek: false },
+      onBeforeGenerate: async () => true,
+      onAnalysisSaved: (a) => saved.push(a),
+    });
+    return null;
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(Harness));
+    });
+
+    // Without key, start() prompts for missing key
+    await act(async () => {
+      await latestHook.start();
+    });
+    assert.equal(latestHook.missingKeyPrompt, true);
+    assert.equal(summaryClientHarness.summarizeCalls.length, 0);
+
+    // Passing freshly saved settings immediately starts generation without stale closure
+    await act(async () => {
+      await latestHook.start({ ...noKeySettings, deepseekKey: "sk-fresh" });
+    });
+    assert.equal(summaryClientHarness.summarizeCalls.length, 1);
+    assert.equal(summaryClientHarness.summarizeCalls[0].settings.deepseekKey, "sk-fresh");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].title, "总结(sk-fresh)");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});

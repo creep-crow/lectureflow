@@ -8,9 +8,8 @@ import {
   Download,
   Sparkles,
   BookOpen,
-  ArrowUpRight,
+  Loader2,
   Radio,
-  Plug,
   Play,
   Check,
   Square,
@@ -98,6 +97,7 @@ export default function Home() {
     [startPrompt, setStartPrompt] = useState<MissingConnectionKeys | null>(
       null,
     ),
+    [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
@@ -267,6 +267,14 @@ export default function Home() {
     }
     setActiveTab("notes");
   }
+  function revealSummaryPanel() {
+    if (assistantCollapsedRef.current) {
+      assistantCollapsedRef.current = false;
+      startLayoutShiftGuard();
+      setAssistantCollapsed(false);
+    }
+    setActiveTab("summary");
+  }
   function clearTimestampScrollGuard() {
     timestampScrollGuard.current = false;
     if (timestampScrollTimer.current) {
@@ -280,12 +288,42 @@ export default function Home() {
     setFollow(true);
     scrollToBottom();
   }
+  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.unsaved);
+  const summaryDisabledReason = c.demo
+    ? "示例课堂不支持内置总结，请新建或选择课堂。"
+    : !c.current
+      ? "请先新建或选择课堂。"
+      : c.rawSegments.length === 0
+        ? "暂无已保存的转写内容，录制并保存转写后即可一键生成总结。"
+        : savedSegmentCount === 0
+          ? "转写内容正在同步，保存完成后即可一键生成总结。"
+          : null;
+  const summary = useClassroomSummary({
+    classroomId: c.demo ? null : c.current?.id,
+    canGenerate: summaryDisabledReason === null,
+    settings: c.settings,
+    configured,
+    onBeforeGenerate: () => c.flushNotes(),
+    onAnalysisSaved: c.prependAnalysis,
+  });
+  useEffect(() => {
+    if (!summary.generating) return;
+    const unload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", unload);
+    return () => window.removeEventListener("beforeunload", unload);
+  }, [summary.generating]);
+  const summaryGeneratingGuardMessage =
+    "正在生成课堂总结，请等待完成或停止后再切换课堂或离开当前页面。";
   const recording = c.status !== "idle",
     announcementSessionKey = c.demo ? "demo" : (c.current?.id ?? null),
     isLiveCapture = recording && !c.demo,
     locked =
       recording ||
       c.busy ||
+      summary.generating ||
       c.unsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
@@ -305,11 +343,13 @@ export default function Home() {
       ? "正在录音，请先停止听讲再离开当前页面。"
       : c.busy
         ? "正在加载课堂数据，请稍候再离开当前页面。"
-        : c.translationPending > 0
-          ? "正在等待翻译同步完成，请稍候再离开当前页面。"
-          : c.unsaved > 0
-            ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
-            : "";
+        : summary.generating
+          ? summaryGeneratingGuardMessage
+          : c.translationPending > 0
+            ? "正在等待翻译同步完成，请稍候再离开当前页面。"
+            : c.unsaved > 0
+              ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
+              : "";
   if (
     !announcementTracker.state.initialized ||
     announcementTracker.sessionKey !== announcementSessionKey ||
@@ -474,6 +514,11 @@ export default function Home() {
     }
   }
   async function create() {
+    if (summary.generating) {
+      c.setError(summaryGeneratingGuardMessage);
+      setNewOpen(false);
+      return;
+    }
     if (!(await c.flushNotes())) {
       revealNotesPanel();
       setNewOpen(false);
@@ -494,6 +539,7 @@ export default function Home() {
     return guardClassroomLeave({
       recording,
       busy: c.busy,
+      summaryGenerating: summary.generating,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -507,6 +553,7 @@ export default function Home() {
     const allowed = await guardClassroomLeave({
       recording,
       busy: c.busy,
+      summaryGenerating: summary.generating,
       unsaved: c.unsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
@@ -521,6 +568,10 @@ export default function Home() {
   }
   async function switchClassroom(id: string) {
     if (id === c.current?.id && !c.demo) return;
+    if (summary.generating) {
+      c.setError(summaryGeneratingGuardMessage);
+      return;
+    }
     if (!(await c.flushNotes())) {
       revealNotesPanel();
       return;
@@ -531,6 +582,10 @@ export default function Home() {
     }
   }
   async function enterDemo() {
+    if (summary.generating) {
+      c.setError(summaryGeneratingGuardMessage);
+      return;
+    }
     if (!(await c.flushNotes())) {
       revealNotesPanel();
       return;
@@ -543,26 +598,15 @@ export default function Home() {
   function openMcp(value: boolean) {
     setMcpOpen(value);
   }
-  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.unsaved);
-  const summaryDisabledReason = c.demo
-    ? "示例课堂不支持内置总结，请新建或选择课堂。"
-    : !c.current
-      ? "请先新建或选择课堂。"
-      : c.rawSegments.length === 0
-        ? "暂无已保存的转写内容，录制并保存转写后即可一键生成总结。"
-        : savedSegmentCount === 0
-          ? "转写内容正在同步，保存完成后即可一键生成总结。"
-          : null;
-  const summary = useClassroomSummary({
-    classroomId: c.demo ? null : c.current?.id,
-    canGenerate: summaryDisabledReason === null,
-    settings: c.settings,
-    configured,
-    onBeforeGenerate: () => c.flushNotes(),
-    onAnalysisSaved: c.prependAnalysis,
-  });
+  function openConnectionSettings() {
+    setStartPrompt(null);
+    setSummarySettingsIntent(false);
+    setSettingsOpen(true);
+    void c.refreshDevices();
+  }
   function openSummarySettings() {
     setStartPrompt(null);
+    setSummarySettingsIntent(true);
     setSettingsOpen(true);
     void c.refreshDevices();
   }
@@ -583,6 +627,7 @@ export default function Home() {
       hasServerTranslationKey,
     });
     if (missing) {
+      setSummarySettingsIntent(false);
       setStartPrompt(missing);
       setSettingsOpen(true);
       void c.refreshDevices();
@@ -620,11 +665,7 @@ export default function Home() {
               <button
                 className="icon-btn"
                 aria-label="连接设置"
-                onClick={() => {
-                  setStartPrompt(null);
-                  setSettingsOpen(true);
-                  void c.refreshDevices();
-                }}
+                onClick={openConnectionSettings}
               >
                 <Settings2 size={19} aria-hidden="true" />
               </button>
@@ -661,10 +702,31 @@ export default function Home() {
             <p>让语言不再成为课堂的边界</p>
           </div>
           <div className="page-heading-actions">
-            <button className="outline-btn" onClick={() => openMcp(true)}>
-              <Plug size={15} aria-hidden="true" />
-              连接总结助手
-              <ArrowUpRight size={14} aria-hidden="true" />
+            <button
+              type="button"
+              className="outline-btn summary-shortcut-btn"
+              onClick={revealSummaryPanel}
+            >
+              {summary.generating ? (
+                <Loader2
+                  size={15}
+                  className="summary-spinner"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Sparkles size={15} aria-hidden="true" />
+              )}
+              {summary.generating ? "课堂总结 · 生成中" : "课堂总结"}
+              {!summary.generating && summary.error && (
+                <>
+                  <span
+                    className="unsaved-dot"
+                    style={{ background: "var(--destructive)" }}
+                    aria-hidden="true"
+                  />
+                  <span className="sr-only">（总结生成失败）</span>
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -681,32 +743,50 @@ export default function Home() {
               {assistantCollapsed ? "展开助手" : "收起助手"}
               {assistantCollapsed &&
                 (() => {
-                  const statusLabel = c.notesConflict
-                    ? "笔记存在版本冲突"
-                    : c.notesSaveState === "error"
-                      ? "笔记保存失败"
-                      : c.dirty
-                        ? "有未保存笔记"
-                        : null;
-                  if (!statusLabel) return null;
+                  const statuses: string[] = [];
+                  if (summary.generating) statuses.push("正在生成课堂总结");
+                  else if (summary.error) statuses.push("课堂总结生成失败");
+                  if (c.notesConflict) statuses.push("笔记存在版本冲突");
+                  else if (c.notesSaveState === "error")
+                    statuses.push("笔记保存失败");
+                  else if (c.dirty) statuses.push("有未保存笔记");
+                  if (!statuses.length) return null;
+                  const hasError =
+                    (!summary.generating && Boolean(summary.error)) ||
+                    c.notesSaveState === "error" ||
+                    c.notesConflict;
                   return (
                     <>
-                      <span
-                        className="unsaved-dot"
-                        style={
-                          c.notesSaveState === "error" || c.notesConflict
-                            ? { background: "var(--destructive)" }
-                            : undefined
-                        }
-                        aria-hidden="true"
-                      />
-                      <span className="sr-only">（{statusLabel}）</span>
+                      {summary.generating ? (
+                        <Loader2
+                          size={13}
+                          className="summary-spinner"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span
+                          className="unsaved-dot"
+                          style={
+                            hasError
+                              ? { background: "var(--destructive)" }
+                              : undefined
+                          }
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="sr-only">（{statuses.join("，")}）</span>
                     </>
                   );
                 })()}
             </button>
           </div>
         </section>
+        {summary.generating && (
+          <div className="summary-guard-banner" role="status">
+            <Info size={16} aria-hidden="true" />
+            <span>{summaryGeneratingGuardMessage}</span>
+          </div>
+        )}
         <RecoveryBanner
           error={bannerError}
           reconnectHref={reconnectHref}
@@ -913,7 +993,7 @@ export default function Home() {
                     <button
                       type="button"
                       className="toolbar-inline-btn"
-                      onClick={() => setSettingsOpen(true)}
+                      onClick={openConnectionSettings}
                     >
                       打开连接设置
                     </button>
@@ -1138,7 +1218,7 @@ export default function Home() {
                       <button
                         type="button"
                         className="capture-retry-btn"
-                        onClick={() => setSettingsOpen(true)}
+                        onClick={openConnectionSettings}
                       >
                         打开连接设置
                       </button>
@@ -1248,7 +1328,26 @@ export default function Home() {
               className="assistant-tabs"
             >
               <TabsList className="study-tablist">
-                <TabsTrigger value="summary">课堂总结</TabsTrigger>
+                <TabsTrigger value="summary">
+                  课堂总结
+                  {summary.generating ? (
+                    <>
+                      <span
+                        className="unsaved-dot summary-tab-dot is-generating"
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（正在生成）</span>
+                    </>
+                  ) : summary.error ? (
+                    <>
+                      <span
+                        className="unsaved-dot summary-tab-dot is-error"
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（生成失败）</span>
+                    </>
+                  ) : null}
+                </TabsTrigger>
                 <TabsTrigger value="notes">
                   我的笔记
                   {c.dirty ||
@@ -1385,7 +1484,10 @@ export default function Home() {
         open={settingsOpen}
         onOpenChange={(open) => {
           setSettingsOpen(open);
-          if (!open) setStartPrompt(null);
+          if (!open) {
+            setStartPrompt(null);
+            setSummarySettingsIntent(false);
+          }
         }}
       >
         <DialogContent className="settings-dialog">
@@ -1394,15 +1496,30 @@ export default function Home() {
               settings={c.settings}
               configured={configured}
               missingKeys={startPrompt}
+              summaryIntent={summarySettingsIntent}
               onClear={c.clearSettings}
               devices={c.devices}
               locked={recording}
-              translationLocked={recording || c.translationPending > 0}
+              providerLockReason={
+                summary.generating
+                  ? "summary"
+                  : c.translationPending > 0
+                    ? "translation"
+                    : null
+              }
               onApply={(settings, shouldStart) => {
                 c.setSettings(settings);
                 setSettingsOpen(false);
+                const resumeSummary = summarySettingsIntent;
                 setStartPrompt(null);
-                if (shouldStart) void c.start();
+                setSummarySettingsIntent(false);
+                if (shouldStart) {
+                  if (resumeSummary) {
+                    void summary.start(settings);
+                  } else {
+                    void c.start();
+                  }
+                }
               }}
             />
           )}
