@@ -954,3 +954,229 @@ test("Fidelity check preserves uppercase negation cues and catches single-letter
     );
   }
 });
+
+test("joinEnglishFragments handles contractions, leading hyphens, percent signs, and quote parity", () => {
+  // Split contractions (ASCII and curly apostrophes)
+  assert.equal(joinEnglishFragments(["don", "'t"]), "don't");
+  assert.equal(joinEnglishFragments(["we", "'re"]), "we're");
+  assert.equal(joinEnglishFragments(["I", "'ve"]), "I've");
+  assert.equal(joinEnglishFragments(["it", "'ll"]), "it'll");
+  assert.equal(joinEnglishFragments(["they", "'d"]), "they'd");
+  assert.equal(joinEnglishFragments(["I", "'m"]), "I'm");
+  assert.equal(joinEnglishFragments(["Newton", "'s"]), "Newton's");
+  assert.equal(joinEnglishFragments(["do", "n't"]), "don't");
+  assert.equal(joinEnglishFragments(["don", "’t", "know"]), "don’t know");
+  assert.equal(joinEnglishFragments(["we", "’re", "ready"]), "we’re ready");
+  assert.equal(joinEnglishFragments(["do", "n’t", "stop"]), "don’t stop");
+
+  // Leading hyphenated suffixes vs standalone spaced dashes and signed numbers
+  assert.equal(
+    joinEnglishFragments(["real", "-time", "processing"]),
+    "real-time processing",
+  );
+  assert.equal(joinEnglishFragments(["3", "-D", "space"]), "3-D space");
+  assert.equal(joinEnglishFragments(["left", "- right"]), "left - right");
+  assert.equal(joinEnglishFragments(["real", "", "-time", ""]), "real-time");
+  assert.equal(
+    joinEnglishFragments(["The temperature is", "-5 degrees."]),
+    "The temperature is -5 degrees.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-0.5", "units."]),
+    "The delta is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-.5", "units."]),
+    "The delta is -.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The delta is", "-0", ".5", "units."]),
+    "The delta is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The temperature is", "+5 degrees."]),
+    "The temperature is +5 degrees.",
+  );
+
+  // Leading decimal fractions preserve space after words while split numbers stay joined
+  assert.equal(joinEnglishFragments(["Use", ".25 mg."]), "Use .25 mg.");
+  assert.equal(joinEnglishFragments(["0", ".25"]), "0.25");
+  assert.equal(joinEnglishFragments(["Take", ".5", "grams."]), "Take .5 grams.");
+  assert.equal(joinEnglishFragments(["(", ".25", "mg)"]), "(.25 mg)");
+  assert.equal(joinEnglishFragments(["-", ".25"]), "-.25");
+  assert.equal(joinEnglishFragments(['"', ".25", '"']), '".25"');
+  assert.equal(joinEnglishFragments(["We say hello", "."]), "We say hello.");
+  assert.equal(joinEnglishFragments(["Wait", "..."]), "Wait...");
+  assert.equal(joinEnglishFragments(["v1", ".2", ".3"]), "v1.2.3");
+
+  // displaySegments rendering regression for signed numbers, leading decimals, and hyphenated suffixes
+  const signedVisible = displaySegments([
+    {
+      id: "s1",
+      english: "The temperature is",
+      chinese: "温度是 -5 度。",
+      offset_ms: 1000,
+      translation_group: ["s1", "s2"],
+    },
+    { id: "s2", english: "-5 degrees.", chinese: "", offset_ms: 2000 },
+    {
+      id: "s3",
+      english: "The delta is",
+      chinese: "差值是 -0.5 个单位。",
+      offset_ms: 3000,
+      translation_group: ["s3", "s4", "s5"],
+    },
+    { id: "s4", english: "-0", chinese: "", offset_ms: 4000 },
+    { id: "s5", english: ".5 units.", chinese: "", offset_ms: 5000 },
+    {
+      id: "s6",
+      english: "3",
+      chinese: "实时 3-D 空间。",
+      offset_ms: 6000,
+      translation_group: ["s6", "s7", "s8", "s9"],
+    },
+    { id: "s7", english: "-D", chinese: "", offset_ms: 7000 },
+    { id: "s8", english: "real", chinese: "", offset_ms: 8000 },
+    { id: "s9", english: "-time space.", chinese: "", offset_ms: 9000 },
+    {
+      id: "s10",
+      english: "Use",
+      chinese: "使用 0.25 毫克。",
+      offset_ms: 10000,
+      translation_group: ["s10", "s11"],
+    },
+    { id: "s11", english: ".25 mg.", chinese: "", offset_ms: 11000 },
+  ]);
+  assert.equal(signedVisible.length, 4);
+  assert.equal(signedVisible[0].english, "The temperature is -5 degrees.");
+  assert.equal(signedVisible[1].english, "The delta is -0.5 units.");
+  assert.equal(signedVisible[2].english, "3-D real-time space.");
+  assert.equal(signedVisible[3].english, "Use .25 mg.");
+
+  // Percent signs
+  assert.equal(
+    joinEnglishFragments(["50", "%", "improvement"]),
+    "50% improvement",
+  );
+
+  // ASCII quote parity
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "gradient descent"',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent" which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "',
+      "gradient descent",
+      '"',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent" which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments([
+      'He called it "gradient descent',
+      '",',
+      "which minimizes loss.",
+    ]),
+    'He called it "gradient descent", which minimizes loss.',
+  );
+  assert.equal(
+    joinEnglishFragments(['Compare "a"', "and", '"b"', "here."]),
+    'Compare "a" and "b" here.',
+  );
+  assert.equal(
+    joinEnglishFragments(['He said "', "hello", "world"]),
+    'He said "hello world',
+  );
+
+  // Curly quotes
+  assert.equal(
+    joinEnglishFragments([
+      "He called it “",
+      "gradient descent",
+      "”",
+      "and ‘",
+      "SGD",
+      "’",
+      "today.",
+    ]),
+    "He called it “gradient descent” and ‘SGD’ today.",
+  );
+});
+
+test("checkTranslationFidelity joins split decimals and thousands before numeric extraction", () => {
+  const splitDecimalFragments = [
+    { id: "u7", text: "The threshold is 0" },
+    { id: "u8", text: ".5" },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitDecimalFragments, [
+      { ids: ["u7", "u8"], translation: "阈值是 0.5。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitDecimalFragments, [
+      { ids: ["u7", "u8"], translation: "阈值是 0.8。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
+  const splitThousandsFragments = [
+    { id: "t1", text: "We observed 1" },
+    { id: "t2", text: ",000 samples." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitThousandsFragments, [
+      { ids: ["t1", "t2"], translation: "我们观察了 1,000 个样本。" },
+    ]),
+    [],
+  );
+
+  // Signed integers and decimals remain separated from preceding words in fidelity source joining
+  const signedIntFragments = [
+    { id: "sn1", text: "The temperature is" },
+    { id: "sn2", text: "-5 degrees." },
+  ];
+  const joinedSignedInt = joinEnglishFragments(
+    signedIntFragments.map((f) => f.text),
+  );
+  assert.equal(joinedSignedInt, "The temperature is -5 degrees.");
+  assert.match(joinedSignedInt, /(?<![a-zA-Z0-9_.)\]])-5\b/);
+  assert.deepEqual(
+    checkTranslationFidelity(signedIntFragments, [
+      { ids: ["sn1", "sn2"], translation: "温度是 -5 度。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(signedIntFragments, [
+      { ids: ["sn1", "sn2"], translation: "温度是 3 度。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
+  const signedDecimalFragments = [
+    { id: "sd1", text: "The delta is" },
+    { id: "sd2", text: "-0" },
+    { id: "sd3", text: ".5 degrees." },
+  ];
+  const joinedSignedDecimal = joinEnglishFragments(
+    signedDecimalFragments.map((f) => f.text),
+  );
+  assert.equal(joinedSignedDecimal, "The delta is -0.5 degrees.");
+  assert.match(joinedSignedDecimal, /(?<![a-zA-Z0-9_.)\]])-0\.5\b/);
+  assert.deepEqual(
+    checkTranslationFidelity(signedDecimalFragments, [
+      { ids: ["sd1", "sd2", "sd3"], translation: "差值是 -0.5 度。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(signedDecimalFragments, [
+      { ids: ["sd1", "sd2", "sd3"], translation: "差值是 -0.8 度。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+});

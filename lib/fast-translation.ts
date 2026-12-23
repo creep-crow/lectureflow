@@ -84,7 +84,7 @@ function previousDisplayUnit(rows: Segment[], targetId: string) {
   }
   const english =
     ids[0] === anchor.id && ids.every((id) => byId.has(id))
-      ? ids.map((id) => byId.get(id)!.english).join(" ")
+      ? joinEnglishFragments(ids.map((id) => byId.get(id)!.english))
       : anchor.english;
   return {
     english,
@@ -234,7 +234,7 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
     const ids = row.translation_group;
     const english =
       ids?.length && ids[0] === row.id && ids.every((id) => visited.has(id))
-        ? ids.map((id) => visited.get(id)!.english).join(" ")
+        ? joinEnglishFragments(ids.map((id) => visited.get(id)!.english))
         : row.english;
     const item = { english, chinese: row.chinese };
     const length = JSON.stringify(item).length + 1;

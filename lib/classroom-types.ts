@@ -7,11 +7,25 @@ export type Classroom = {
   segments_revision?: number;
   deleted_at?: string | null;
 };
+export type SearchScope = "all" | "transcript" | "notes" | "summary";
+export type SearchMatchSource =
+  | "title"
+  | "english"
+  | "chinese"
+  | "notes"
+  | "summary";
+export type SearchMatchSnippet = {
+  source: SearchMatchSource;
+  text: string;
+  offset_ms: number | null;
+};
 export type ClassroomRecord = Classroom & {
   segment_count: number;
   analysis_count: number;
   has_notes: number;
   excerpt: string | null;
+  match_count?: number;
+  matches?: SearchMatchSnippet[];
 };
 export type Segment = {
   seq?: number;

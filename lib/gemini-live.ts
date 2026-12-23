@@ -38,14 +38,118 @@ function tokenizeWords(text: string): WordToken[] {
   return tokens;
 }
 
-function mergeIncremental(prev: string, next: string): string {
-  if (!prev) return next;
-  if (!next) return prev;
-  if (next.startsWith(prev)) return next;
-  if (prev.startsWith(next)) return prev;
+function isWordBoundaryPrefix(full: string, prefix: string): boolean {
+  if (!full.startsWith(prefix)) return false;
+  if (full.length === prefix.length) return true;
+  return /[\s,.;:!?'"\])]/.test(full[prefix.length]);
+}
+
+const SENTENCE_END_RE = /[.!?]["')\]]*$/;
+
+function isCompletedClauseRevision(
+  prevTokens: WordToken[],
+  nextTokens: WordToken[],
+  lcp: number,
+): boolean {
+  let lcs = 0;
+  const maxSuffix = Math.min(prevTokens.length - lcp, nextTokens.length - lcp);
+  while (
+    lcs < maxSuffix &&
+    prevTokens[prevTokens.length - 1 - lcs].norm ===
+      nextTokens[nextTokens.length - 1 - lcs].norm
+  ) {
+    lcs++;
+  }
+
+  const shared = lcp + lcs;
+  const prevDiff = prevTokens.length - shared;
+  const nextDiff = nextTokens.length - shared;
+  const maxDiff = Math.max(prevDiff, nextDiff);
+  const maxWords = Math.max(prevTokens.length, nextTokens.length);
+  const sharedRatio = shared / maxWords;
+
+  // Localized single-token edit on a high-overlap clause (e.g. 4/5 or 5/6 tokens shared).
+  if (maxDiff <= 1 && sharedRatio >= 0.8) {
+    return true;
+  }
+
+  // Localized numeric/unit correction (e.g. "Give 50 milliliters." -> "Give 50 ml.",
+  // "Do not exceed 0.25mg." -> "Do not exceed 0.25 mg.", "We need 5 liters." -> "We need 50 liters.").
+  const hasNumericContext =
+    /\d/.test(prevTokens[lcp - 1].norm) ||
+    prevTokens
+      .slice(lcp, prevTokens.length - lcs)
+      .some((t) => /\d/.test(t.norm)) ||
+    nextTokens
+      .slice(lcp, nextTokens.length - lcs)
+      .some((t) => /\d/.test(t.norm));
+  if (hasNumericContext && maxDiff <= 2 && sharedRatio >= 0.6) {
+    return true;
+  }
+
+  // Trailing-word trim on a completed clause.
+  if (nextDiff === 0 && prevDiff === 1 && sharedRatio >= 0.75) {
+    return true;
+  }
+
+  return false;
+}
+
+export function mergeIncremental(prev: string, next: string): string {
+  const prevTrimmed = prev.trim();
+  const nextTrimmed = next.trim();
+  if (!prevTrimmed) return next;
+  if (!nextTrimmed) return prev;
+
+  // Leading whitespace on an incoming chunk signals a continuation delta
+  // (e.g. " We need water." or " very important."), never a cumulative
+  // revision that should replace prior speech.
+  if (/^\s/.test(next)) {
+    return prev + next;
+  }
+
+  // Handle exact shorter word-boundary prefixes first so stale prefixes
+  // (e.g. "Hello world today." -> "Hello world") never duplicate.
+  if (
+    nextTrimmed.length < prevTrimmed.length &&
+    isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
+  ) {
+    return prev;
+  }
+
+  const prevTokens = tokenizeWords(prevTrimmed);
+  const nextTokens = tokenizeWords(nextTrimmed);
+  const minWords = Math.min(prevTokens.length, nextTokens.length);
+  let lcp = 0;
+  while (lcp < minWords && prevTokens[lcp].norm === nextTokens[lcp].norm) {
+    lcp++;
+  }
+
+  if (lcp >= 2) {
+    // When prev already ends a complete sentence and next diverges before
+    // covering all of prev, only replace when next is a localized revision
+    // rather than a substantially divergent new clause.
+    if (SENTENCE_END_RE.test(prevTrimmed) && lcp < prevTokens.length) {
+      if (isCompletedClauseRevision(prevTokens, nextTokens, lcp)) {
+        return next;
+      }
+    } else {
+      return next;
+    }
+  }
+
+  if (prevTokens.length === 1 && lcp === 1) {
+    if (nextTokens.length > 1) return next;
+    if (
+      nextTrimmed !== prevTrimmed &&
+      isWordBoundaryPrefix(nextTrimmed, prevTrimmed)
+    ) {
+      return next;
+    }
+  }
+
   if (
     /\s$/.test(prev) ||
-    /^\s/.test(next) ||
     /^[,.;:!?'"\])]/.test(next)
   ) {
     return prev + next;
@@ -1024,12 +1128,18 @@ export class GeminiLive {
         }
       } else {
         const merged = mergeIncremental(state.pendingInput, text);
-        if (merged.trim()) this.emitFinal(ws, merged, isDraining);
-        else if (state.pendingInput.trim())
-          this.emitFinal(ws, state.pendingInput, isDraining);
+        const candidate =
+          merged.trim() ||
+          state.pendingInput.trim() ||
+          state.latestInterim.trim();
+        if (candidate) this.emitFinal(ws, candidate, isDraining);
       }
-    } else if (content.turnComplete && state.pendingInput.trim()) {
-      this.emitFinal(ws, state.pendingInput, isDraining);
+    }
+    if (content.turnComplete) {
+      const candidate = (state.pendingInput || state.latestInterim).trim();
+      if (candidate) {
+        this.emitFinal(ws, candidate, isDraining);
+      }
     }
   }
 

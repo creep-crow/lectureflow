@@ -642,6 +642,19 @@ test("archived record view blocks summary generation when notes.flush() returns 
     }
   `);
 
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ title }) {
+      return React.createElement("span", null, title);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar() {
+      return React.createElement("div", null);
+    }
+  `);
+
   const recordPageUrl = asModule(
     await compileModule(
       "app/records/[id]/page.tsx",
@@ -651,12 +664,14 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
         ['"@/components/ui/dialog"', JSON.stringify(dialogShimUrl)],
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
         ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
         ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
         ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
@@ -940,8 +955,23 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         refreshDevices: async () => {},
         resumeCapture: async () => {},
         dismissCaptureAlert: () => {},
+        prepareRename: async () => ({ ok: true, revision: 1 }),
+        applyRenamedClassroom: () => {},
         prependAnalysis: (a) => globalThis.__liveViewTest.prependAnalysis(a),
       };
+    }
+  `);
+
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ title }) {
+      return React.createElement("span", null, title);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar() {
+      return React.createElement("div", null);
     }
   `);
 
@@ -957,6 +987,7 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/app-shell"', JSON.stringify(appShellShimUrl)],
         ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
         ['"@/components/live-status-region"', JSON.stringify(liveStatusShimUrl)],
         ['"@/components/live-telemetry"', JSON.stringify(liveTelemetryShimUrl)],
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
@@ -964,6 +995,7 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
         ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
         ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],

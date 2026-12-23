@@ -476,6 +476,117 @@ test("live and archive transcript scroll containers expose region landmarks and 
   assert.match(archiveScrollMatch[0], /aria-label="课堂原文"/);
 });
 
+test("TranscriptSearchBar and InlineTitleRename render accessible controls and match counts", async () => {
+  const { TranscriptSearchBar } = await loadTsxModule(
+    "../components/transcript-search-bar.tsx",
+  );
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "",
+      onQueryChange: () => {},
+      matchCount: 0,
+      activeMatchIndex: 0,
+      onStepMatch: () => {},
+    }),
+  );
+  assert.match(emptyHtml, /type="search"/);
+  assert.match(emptyHtml, /aria-label="搜索课堂原文或译文"/);
+  assert.doesNotMatch(emptyHtml, /aria-label="清除搜索"/);
+  assert.doesNotMatch(emptyHtml, /role="status"/);
+  assert.match(emptyHtml, /aria-label="上一个匹配"[^>]*disabled=""/);
+  assert.match(emptyHtml, /aria-label="下一个匹配"[^>]*disabled=""/);
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "attention",
+      onQueryChange: () => {},
+      matchCount: 5,
+      activeMatchIndex: 1,
+      onStepMatch: () => {},
+      className: "live-transcript-search",
+    }),
+  );
+  assert.match(activeHtml, /class="record-transcript-search live-transcript-search"/);
+  assert.match(activeHtml, /role="status"/);
+  assert.match(activeHtml, />2\/5<\/span>/);
+  assert.match(activeHtml, /aria-label="清除搜索"/);
+  assert.doesNotMatch(activeHtml, /aria-label="上一个匹配"[^>]*disabled/);
+  assert.doesNotMatch(activeHtml, /aria-label="下一个匹配"[^>]*disabled/);
+
+  const zeroHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "nonexistent",
+      onQueryChange: () => {},
+      matchCount: 0,
+      activeMatchIndex: 0,
+      onStepMatch: () => {},
+    }),
+  );
+  assert.match(zeroHtml, />0\/0<\/span>/);
+  assert.match(zeroHtml, /aria-label="清除搜索"/);
+
+  const stubClientUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `export async function api() { return {}; }
+       export function toRecoveryError(e, fb) { return { message: e?.message || fb }; }
+       export function isAuthRecoveryError() { return false; }`,
+    ).toString("base64");
+  const stubNavGuardUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(`export function shouldInterceptLinkClick() { return true; }`).toString("base64");
+  const recoveryBannerUrl = await compileTsxToDataUrl(
+    "../components/recovery-banner.tsx",
+    [
+      ["@/lib/classroom-client", stubClientUrl],
+      ["@/lib/navigation-guard", stubNavGuardUrl],
+    ],
+  );
+  const { InlineTitleRename } = await loadTsxModule(
+    "../components/inline-title-rename.tsx",
+    [
+      ["@/components/recovery-banner", recoveryBannerUrl],
+      ["@/lib/classroom-client", stubClientUrl],
+      ["@/lib/classroom-types", classroomTypesDataUrl],
+    ],
+  );
+
+  const enabledRenameHtml = renderToStaticMarkup(
+    React.createElement(
+      InlineTitleRename,
+      {
+        classroomId: "cls-1",
+        title: "Week 5: Transformer",
+        revision: 2,
+        onRenamed: () => {},
+      },
+      React.createElement("h1", null, "Week 5: Transformer"),
+    ),
+  );
+  assert.match(enabledRenameHtml, /<h1>Week 5: Transformer<\/h1>/);
+  assert.match(enabledRenameHtml, /aria-label="重命名课堂"/);
+  assert.doesNotMatch(enabledRenameHtml, /aria-label="重命名课堂"[^>]*disabled/);
+
+  const disabledRenameHtml = renderToStaticMarkup(
+    React.createElement(
+      InlineTitleRename,
+      {
+        classroomId: null,
+        title: "Demo",
+        revision: 0,
+        disabled: true,
+        disabledReason: "演示模式不支持重命名",
+        onRenamed: () => {},
+      },
+      React.createElement("strong", null, "Demo"),
+    ),
+  );
+  assert.match(disabledRenameHtml, /aria-label="重命名课堂"/);
+  assert.match(disabledRenameHtml, /title="演示模式不支持重命名"/);
+  assert.match(disabledRenameHtml, /disabled=""/);
+});
+
 const liveStatusRegionDataUrl = await compileTsxToDataUrl(
   "../components/live-status-region.tsx",
 );
@@ -757,4 +868,89 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring
   assert.match(dialogSrc, /\/api\/local\/mcp-config/);
   assert.match(dialogSrc, /list_classrooms · read_classroom · read_notes/);
   assert.match(dialogSrc, /save_classroom_analysis/);
+});
+
+test("TabsContent and record transcript search use shared --focus-ring outlines without F78 outline suppression", async () => {
+  const [tabsSrc, cssSrc] = await Promise.all([
+    readFile(new URL("../components/ui/tabs.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  // TabsContent replaces bare outline-none with an inset --focus-ring focus-visible outline.
+  const tabsContentBlock = tabsSrc.slice(tabsSrc.indexOf("function TabsContent"));
+  assert.doesNotMatch(tabsContentBlock, /\boutline-none\b/);
+  assert.match(tabsContentBlock, /focus-visible:outline-2/);
+  assert.match(tabsContentBlock, /focus-visible:outline-\[var\(--focus-ring\)\]/);
+  assert.match(tabsContentBlock, /focus-visible:outline-offset-\[-3px\]/);
+
+  // Global focus-visible rules include [role="tabpanel"]:focus-visible with inset offset.
+  assert.match(
+    cssSrc,
+    /select:focus-visible,\s*\[role="tabpanel"\]:focus-visible\s*\{\s*outline:\s*2px solid var\(--focus-ring\);/,
+  );
+  assert.match(
+    cssSrc,
+    /\[role="tabpanel"\]:focus-visible\s*\{\s*outline-offset:\s*-3px;\s*\}/,
+  );
+
+  // .record-transcript-search:focus-within uses 2px --focus-ring outline instead of translucent box-shadow.
+  const searchFocusMatch = cssSrc.match(
+    /\.record-transcript-search:focus-within\s*\{[\s\S]*?\}/,
+  );
+  assert.ok(
+    searchFocusMatch,
+    "Expected .record-transcript-search:focus-within rule in app/globals.css",
+  );
+  assert.match(searchFocusMatch[0], /outline:\s*2px solid var\(--focus-ring\);/);
+  assert.match(searchFocusMatch[0], /outline-offset:\s*2px;/);
+  assert.doesNotMatch(searchFocusMatch[0], /box-shadow/);
+});
+
+test("collapsed assistant toggle button and records scope filter expose valid ARIA names and roles", async () => {
+  const [livePageSource, recordsPageSource] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  const toggleBtnMatch = livePageSource.match(
+    /<button[^>]*className="outline-btn assistant-toggle-btn"[\s\S]*?<\/button>/,
+  );
+  assert.ok(
+    toggleBtnMatch,
+    "Expected .assistant-toggle-btn button in app/page.tsx",
+  );
+  const toggleBtn = toggleBtnMatch[0];
+
+  const dotMatch = toggleBtn.match(/<span\s+className="unsaved-dot"[\s\S]*?\/>/);
+  assert.ok(dotMatch, "Expected .unsaved-dot span inside .assistant-toggle-btn");
+  assert.match(dotMatch[0], /aria-hidden="true"/);
+  assert.doesNotMatch(dotMatch[0], /aria-label=/);
+  assert.doesNotMatch(dotMatch[0], /role=/);
+
+  // Visible label precedes sr-only status text for Label in Name compatibility.
+  const visibleLabelIdx = toggleBtn.indexOf('"展开助手"');
+  const srOnlyMatch = toggleBtn.match(/<span className="sr-only">[\s\S]*?<\/span>/);
+  assert.ok(srOnlyMatch, "Expected .sr-only status span inside .assistant-toggle-btn");
+  const srOnlyIdx = toggleBtn.indexOf(srOnlyMatch[0]);
+  assert.ok(
+    visibleLabelIdx !== -1 && srOnlyIdx > visibleLabelIdx,
+    "Expected visible label 展开助手 before .sr-only status text",
+  );
+  assert.match(toggleBtn, /笔记存在版本冲突/);
+  assert.match(toggleBtn, /笔记保存失败/);
+  assert.match(toggleBtn, /有未保存笔记/);
+
+  // Records scope filter container uses role="group" with aria-label="记录范围".
+  const filterGroupMatch = recordsPageSource.match(
+    /<div\s+className="record-view-tabs"[\s\S]*?>[\s\S]*?<\/div>/,
+  );
+  assert.ok(
+    filterGroupMatch,
+    "Expected .record-view-tabs container in app/records/page.tsx",
+  );
+  const filterOpeningTag = filterGroupMatch[0].match(/<div[\s\S]*?>/)?.[0] ?? "";
+  assert.match(filterOpeningTag, /role="group"/);
+  assert.match(filterOpeningTag, /aria-label="记录范围"/);
+  assert.match(filterGroupMatch[0], /aria-pressed=\{view === "active"\}/);
+  assert.match(filterGroupMatch[0], /aria-pressed=\{view === "trash"\}/);
 });
