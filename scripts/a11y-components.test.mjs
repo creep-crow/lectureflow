@@ -758,3 +758,39 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring
   assert.match(dialogSrc, /list_classrooms · read_classroom · read_notes/);
   assert.match(dialogSrc, /save_classroom_analysis/);
 });
+
+test("TabsContent and record transcript search use shared --focus-ring outlines without F78 outline suppression", async () => {
+  const [tabsSrc, cssSrc] = await Promise.all([
+    readFile(new URL("../components/ui/tabs.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  // TabsContent replaces bare outline-none with an inset --focus-ring focus-visible outline.
+  const tabsContentBlock = tabsSrc.slice(tabsSrc.indexOf("function TabsContent"));
+  assert.doesNotMatch(tabsContentBlock, /\boutline-none\b/);
+  assert.match(tabsContentBlock, /focus-visible:outline-2/);
+  assert.match(tabsContentBlock, /focus-visible:outline-\[var\(--focus-ring\)\]/);
+  assert.match(tabsContentBlock, /focus-visible:outline-offset-\[-3px\]/);
+
+  // Global focus-visible rules include [role="tabpanel"]:focus-visible with inset offset.
+  assert.match(
+    cssSrc,
+    /select:focus-visible,\s*\[role="tabpanel"\]:focus-visible\s*\{\s*outline:\s*2px solid var\(--focus-ring\);/,
+  );
+  assert.match(
+    cssSrc,
+    /\[role="tabpanel"\]:focus-visible\s*\{\s*outline-offset:\s*-3px;\s*\}/,
+  );
+
+  // .record-transcript-search:focus-within uses 2px --focus-ring outline instead of translucent box-shadow.
+  const searchFocusMatch = cssSrc.match(
+    /\.record-transcript-search:focus-within\s*\{[\s\S]*?\}/,
+  );
+  assert.ok(
+    searchFocusMatch,
+    "Expected .record-transcript-search:focus-within rule in app/globals.css",
+  );
+  assert.match(searchFocusMatch[0], /outline:\s*2px solid var\(--focus-ring\);/);
+  assert.match(searchFocusMatch[0], /outline-offset:\s*2px;/);
+  assert.doesNotMatch(searchFocusMatch[0], /box-shadow/);
+});
