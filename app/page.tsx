@@ -47,6 +47,8 @@ import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryMarkdown } from "@/components/summary-markdown";
+import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import {
   TranscriptList,
   type TranscriptScrollTarget,
@@ -434,6 +436,9 @@ export default function Home() {
       }
       setHighlightedSegmentId(null);
       setActiveTimestampMs(null);
+      if (searchQuery.trim()) {
+        jumpToLatest();
+      }
       return;
     }
     const nextMatches = findMatchingSegmentIndices(c.segments, nextTrimmed);
@@ -537,6 +542,29 @@ export default function Home() {
   }
   function openMcp(value: boolean) {
     setMcpOpen(value);
+  }
+  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.unsaved);
+  const summaryDisabledReason = c.demo
+    ? "示例课堂不支持内置总结，请新建或选择课堂。"
+    : !c.current
+      ? "请先新建或选择课堂。"
+      : c.rawSegments.length === 0
+        ? "暂无已保存的转写内容，录制并保存转写后即可一键生成总结。"
+        : savedSegmentCount === 0
+          ? "转写内容正在同步，保存完成后即可一键生成总结。"
+          : null;
+  const summary = useClassroomSummary({
+    classroomId: c.demo ? null : c.current?.id,
+    canGenerate: summaryDisabledReason === null,
+    settings: c.settings,
+    configured,
+    onBeforeGenerate: () => c.flushNotes(),
+    onAnalysisSaved: c.prependAnalysis,
+  });
+  function openSummarySettings() {
+    setStartPrompt(null);
+    setSettingsOpen(true);
+    void c.refreshDevices();
   }
   function begin() {
     let hasServerTranslationKey = false;
@@ -1207,7 +1235,7 @@ export default function Home() {
                 <Sparkles size={18} aria-hidden="true" />
                 学习助手
               </h2>
-              <span className="ai-label">AI 学习助手</span>
+              <span className="ai-label">内置 AI</span>
             </div>
             <Tabs
               value={activeTab}
@@ -1227,35 +1255,45 @@ export default function Home() {
               </TabsList>
               <TabsContent value="summary">
                 {c.analyses.length ? (
-                  <div
-                    className="analysis-list"
-                    role="region"
-                    aria-label="课堂总结列表"
-                    tabIndex={0}
-                  >
-                    {c.analyses.map((a) => (
-                      <article className="analysis-card" key={a.id}>
-                        <div className="analysis-meta">
-                          <Sparkles size={13} aria-hidden="true" />
-                          AI 助手 ·{" "}
-                          {new Date(a.created_at).toLocaleDateString("zh-CN")}
-                        </div>
-                        <h3>{a.title}</h3>
-                        <SummaryMarkdown
-                          content={a.content}
-                          className="summary-text"
-                          onTimestampClick={handleTimestampJump}
-                          activeTimestampMs={activeTimestampMs}
-                        />
-                      </article>
-                    ))}
-                    <button
-                      className="outline-btn"
-                      onClick={() => openMcp(true)}
+                  <div className="summary-existing-wrap">
+                    <SummaryActionControls
+                      hasAnalyses={true}
+                      generating={summary.generating}
+                      disabled={summaryDisabledReason !== null}
+                      disabledReason={summaryDisabledReason}
+                      progress={summary.progress}
+                      error={summary.error}
+                      missingKeyPrompt={summary.missingKeyPrompt}
+                      onGenerate={() => void summary.start()}
+                      onStop={summary.stop}
+                      onOpenSettings={openSummarySettings}
+                      onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
+                      layout="sidebar"
+                    />
+                    <div
+                      className="analysis-list"
+                      role="region"
+                      aria-label="课堂总结列表"
+                      tabIndex={0}
                     >
-                      继续深入分析
-                      <ArrowUpRight size={14} aria-hidden="true" />
-                    </button>
+                      {c.analyses.map((a) => (
+                        <article className="analysis-card" key={a.id}>
+                          <div className="analysis-meta">
+                            <Sparkles size={13} aria-hidden="true" />
+                            AI 助手 ·{" "}
+                            {new Date(a.created_at).toLocaleDateString("zh-CN")}
+                          </div>
+                          <h3>{a.title}</h3>
+                          <SummaryMarkdown
+                            content={a.content}
+                            className="summary-text"
+                            onTimestampClick={handleTimestampJump}
+                            activeTimestampMs={activeTimestampMs}
+                          />
+                        </article>
+                      ))}
+                    </div>
                   </div>
                 ) : (
                   <div className="summary-content">
@@ -1264,14 +1302,14 @@ export default function Home() {
                     </div>
                     <h3>从听懂，到掌握</h3>
                     <p>
-                      让 AI 助手帮你梳理课堂脉络，
+                      一键使用已配置的 AI 模型梳理课堂脉络，
                       <br />
                       解释难点，建立知识之间的联系。
                     </p>
                     {[
                       ["提炼核心知识", "重点概念、论点与课堂结论"],
                       ["深入理解难点", "用清晰的解释和例子辅助理解"],
-                      ["形成复习笔记", "分析结果直接回到课堂空间"],
+                      ["形成复习笔记", "带时间戳引用，点击跳转原句"],
                     ].map(([a, b]) => (
                       <div className="capability" key={a}>
                         <Check size={16} aria-hidden="true" />
@@ -1281,12 +1319,22 @@ export default function Home() {
                         </div>
                       </div>
                     ))}
-                    <button className="dark-btn" onClick={() => openMcp(true)}>
-                      <Sparkles size={16} aria-hidden="true" />
-                      AI 课堂总结
-                      <ArrowUpRight size={15} aria-hidden="true" />
-                    </button>
-                    <small>Gemini 转写 · 所选模型翻译 · AI 助手总结</small>
+                    <SummaryActionControls
+                      hasAnalyses={false}
+                      generating={summary.generating}
+                      disabled={summaryDisabledReason !== null}
+                      disabledReason={summaryDisabledReason}
+                      progress={summary.progress}
+                      error={summary.error}
+                      missingKeyPrompt={summary.missingKeyPrompt}
+                      onGenerate={() => void summary.start()}
+                      onStop={summary.stop}
+                      onOpenSettings={openSummarySettings}
+                      onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
+                      layout="sidebar"
+                    />
+                    <small>Gemini 转写 · 所选模型翻译 · 内置 AI 总结</small>
                   </div>
                 )}
               </TabsContent>

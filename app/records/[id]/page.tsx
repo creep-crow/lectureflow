@@ -7,17 +7,26 @@ import {
   Mic,
   BookOpen,
   Sparkles,
-  ArrowUpRight,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { ConnectionSettings } from "@/components/connection-settings";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryMarkdown } from "@/components/summary-markdown";
+import { SummaryActionControls } from "@/components/summary-panel-actions";
 import { TranscriptSearchBar } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import { useClassroomSummary } from "@/hooks/use-classroom-summary";
+import { initialSettings, type Settings } from "@/hooks/use-classroom";
+import {
+  clearConnectionSettings,
+  readConnectionSettings,
+  saveConnectionSettings,
+} from "@/lib/connection-preferences";
 import {
   TranscriptList,
   type TranscriptScrollTarget,
@@ -57,7 +66,30 @@ export default function RecordDetail() {
     [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
       null,
     ),
-    [mcpOpen, setMcpOpen] = useState(false);
+    [mcpOpen, setMcpOpen] = useState(false),
+    [settingsOpen, setSettingsOpen] = useState(false),
+    [settings, setSettingsState] = useState<Settings>(initialSettings),
+    [configured, setConfigured] = useState({ gemini: false, deepseek: false });
+  useEffect(() => {
+    const abort = new AbortController();
+    void Promise.resolve().then(() => {
+      if (abort.signal.aborted) return;
+      try {
+        setSettingsState(readConnectionSettings(localStorage, initialSettings));
+      } catch {
+        // Ignore storage read errors when localStorage is unavailable.
+      }
+    });
+    void fetch("/api/config", { signal: abort.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg) => {
+        if (!abort.signal.aborted && cfg) {
+          setConfigured(cfg as { gemini: boolean; deepseek: boolean });
+        }
+      })
+      .catch(() => {});
+    return () => abort.abort();
+  }, []);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
@@ -95,6 +127,31 @@ export default function RecordDetail() {
     },
   });
   const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
+  const summaryDisabledReason = !data
+    ? "课堂加载完成后即可生成总结。"
+    : data.segments.length === 0
+      ? "这堂课还没有已保存的转写内容，无法生成总结。"
+      : null;
+  const summary = useClassroomSummary({
+    classroomId: data?.classroom.id,
+    canGenerate: summaryDisabledReason === null,
+    settings,
+    configured,
+    onBeforeGenerate: () => notes.flush(),
+    onAnalysisSaved: (analysis) => {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              analyses: [
+                analysis,
+                ...prev.analyses.filter((item) => item.id !== analysis.id),
+              ],
+            }
+          : prev,
+      );
+    },
+  });
   useEffect(() => {
     const abort = new AbortController();
     void readFullClassroom(id, abort.signal, {
@@ -515,17 +572,22 @@ export default function RecordDetail() {
                     <Sparkles size={18} aria-hidden="true" />
                     课堂总结
                   </h2>
-                  {data.analyses.length > 0 && (
-                    <button
-                      type="button"
-                      className="outline-btn record-summary-trigger"
-                      onClick={() => setMcpOpen(true)}
-                    >
-                      <Sparkles size={14} aria-hidden="true" />
-                      继续深入分析
-                    </button>
-                  )}
+                  <span className="ai-label">内置 AI</span>
                 </div>
+                <SummaryActionControls
+                  hasAnalyses={data.analyses.length > 0}
+                  generating={summary.generating}
+                  disabled={summaryDisabledReason !== null}
+                  disabledReason={summaryDisabledReason}
+                  progress={summary.progress}
+                  error={summary.error}
+                  missingKeyPrompt={summary.missingKeyPrompt}
+                  onGenerate={() => void summary.start()}
+                  onStop={summary.stop}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenMcp={() => setMcpOpen(true)}
+                  layout="record"
+                />
                 {data.analyses.length ? (
                   data.analyses.map((a) => (
                     <article className="record-analysis" key={a.id}>
@@ -544,17 +606,9 @@ export default function RecordDetail() {
                 ) : (
                   <div className="record-summary-empty">
                     <p className="record-placeholder">
-                      还没有保存的课堂总结。可以通过 AI 助手读取本堂课转写与笔记，生成结构化中文复习总结。
+                      还没有保存的课堂总结。点击上方“生成总结”即可用已配置的 AI
+                      模型一键梳理本堂课转写与笔记，也可连接外部 AI 助手。
                     </p>
-                    <button
-                      type="button"
-                      className="dark-btn record-summary-cta"
-                      onClick={() => setMcpOpen(true)}
-                    >
-                      <Sparkles size={15} aria-hidden="true" />
-                      AI 课堂总结
-                      <ArrowUpRight size={14} aria-hidden="true" />
-                    </button>
                   </div>
                 )}
               </section>
@@ -589,6 +643,31 @@ export default function RecordDetail() {
             onRetryNotesSave={notes.saveNow}
             onError={(message) => setError({ message })}
           />
+          <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+            <DialogContent className="settings-dialog">
+              {settingsOpen && (
+                <ConnectionSettings
+                  settings={settings}
+                  configured={configured}
+                  missingKeys={null}
+                  devices={[]}
+                  locked={false}
+                  translationLocked={summary.generating}
+                  onClear={() => {
+                    clearConnectionSettings(localStorage);
+                    const reset = { ...initialSettings, translationKeys: [] };
+                    setSettingsState(reset);
+                    return reset;
+                  }}
+                  onApply={(nextSettings) => {
+                    saveConnectionSettings(localStorage, nextSettings);
+                    setSettingsState(nextSettings);
+                    setSettingsOpen(false);
+                  }}
+                />
+              )}
+            </DialogContent>
+          </Dialog>
         </>
       ) : null}
     </RecordsShell>

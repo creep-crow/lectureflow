@@ -20,6 +20,7 @@ const usageIngestSchema = z
       .enum([
         "translate_draft",
         "translate_refine",
+        "summarize",
         "gemini_transcribe",
         "gemini_live",
       ])
