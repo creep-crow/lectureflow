@@ -17,6 +17,7 @@ import {
   Plus,
   X,
   History,
+  Info,
   ArrowDown,
   PanelRightClose,
   PanelRightOpen,
@@ -45,6 +46,8 @@ import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryMarkdown } from "@/components/summary-markdown";
+import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import {
   TranscriptList,
   type TranscriptScrollTarget,
@@ -437,6 +440,29 @@ export default function Home() {
   function openMcp(value: boolean) {
     setMcpOpen(value);
   }
+  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.unsaved);
+  const summaryDisabledReason = c.demo
+    ? "示例课堂不支持内置总结，请新建或选择课堂。"
+    : !c.current
+      ? "请先新建或选择课堂。"
+      : c.rawSegments.length === 0
+        ? "暂无已保存的转写内容，录制并保存转写后即可一键生成总结。"
+        : savedSegmentCount === 0
+          ? "转写内容正在同步，保存完成后即可一键生成总结。"
+          : null;
+  const summary = useClassroomSummary({
+    classroomId: c.demo ? null : c.current?.id,
+    canGenerate: summaryDisabledReason === null,
+    settings: c.settings,
+    configured,
+    onBeforeGenerate: () => c.flushNotes(),
+    onAnalysisSaved: c.prependAnalysis,
+  });
+  function openSummarySettings() {
+    setStartPrompt(null);
+    setSettingsOpen(true);
+    void c.refreshDevices();
+  }
   function begin() {
     let hasServerTranslationKey = false;
     if (configured.deepseek) {
@@ -656,7 +682,17 @@ export default function Home() {
               className={c.fallbackActive ? "badge-fallback" : undefined}
               title={
                 c.fallbackActive
-                  ? "Live 连接异常，已自动降级为分段转写，正在后台检测恢复"
+                  ? {
+                      probing:
+                        "Live 连接异常，已自动降级为分段转写，正在后台检测恢复",
+                      exhausted:
+                        "Live 连接异常，已自动降级为分段转写，后台恢复已停止，可手动重试实时转写",
+                      manual_retrying:
+                        "正在尝试重新连接 Gemini Live 实时转写",
+                      auth_failed:
+                        "Live 认证失败，后台恢复已停止，请检查连接设置",
+                      idle: "Live 连接异常，已自动降级为分段转写",
+                    }[c.failoverProbeState]
                   : undefined
               }
             >
@@ -711,7 +747,11 @@ export default function Home() {
                 <span
                   aria-hidden="true"
                   className={
-                    recording || c.demo ? "status-dot active" : "status-dot"
+                    c.status === "live" && c.fallbackActive
+                      ? "status-dot fallback"
+                      : recording || c.demo
+                        ? "status-dot active"
+                        : "status-dot"
                   }
                 />
                 {c.demo
@@ -719,7 +759,14 @@ export default function Home() {
                   : c.capturePaused && recording
                     ? "音频采集已暂停 · 等待恢复"
                     : c.status === "live" && c.fallbackActive
-                      ? "自动降级 · 分段转写（后台恢复中）"
+                      ? {
+                          probing: "自动降级 · 分段转写（后台恢复中）",
+                          exhausted: "自动降级 · 分段转写（后台恢复已停止）",
+                          manual_retrying: "正在重试 Gemini Live 实时转写…",
+                          auth_failed:
+                            "自动降级 · 分段转写（Live 认证失败，恢复已停止）",
+                          idle: "自动降级 · 分段转写",
+                        }[c.failoverProbeState]
                       : {
                         idle: "等待开始",
                         connecting: "连接麦克风与 Gemini…",
@@ -728,9 +775,39 @@ export default function Home() {
                         stopping: "正在收尾…",
                       }[c.status]}
               </LiveStatusRegion>
-              {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
-                <span className="follow-paused-label">已暂停自动跟随</span>
-              )}
+              <div className="transcript-toolbar-actions">
+                {c.status === "live" &&
+                  c.fallbackActive &&
+                  !c.captureAlert &&
+                  c.failoverProbeState === "auth_failed" && (
+                    <button
+                      type="button"
+                      className="toolbar-inline-btn"
+                      onClick={() => setSettingsOpen(true)}
+                    >
+                      打开连接设置
+                    </button>
+                  )}
+                {c.status === "live" &&
+                  c.fallbackActive &&
+                  !c.captureAlert &&
+                  (c.failoverProbeState === "exhausted" ||
+                    c.failoverProbeState === "manual_retrying") && (
+                    <button
+                      type="button"
+                      className="toolbar-inline-btn"
+                      disabled={c.failoverProbeState === "manual_retrying"}
+                      onClick={() => void c.retryLiveNow()}
+                    >
+                      {c.failoverProbeState === "manual_retrying"
+                        ? "正在重连…"
+                        : "重试实时转写"}
+                    </button>
+                  )}
+                {!follow && (c.segments.length > 0 || Boolean(c.interim)) && (
+                  <span className="follow-paused-label">已暂停自动跟随</span>
+                )}
+              </div>
             </div>
             <div className="transcript-body">
               <div
@@ -903,7 +980,16 @@ export default function Home() {
                 }
                 role={c.captureAlert.kind === "stalled" ? "alert" : "status"}
               >
-                <span>{c.captureAlert.message}</span>
+                <span className="capture-alert-copy">
+                  {c.captureAlert.kind !== "stalled" && (
+                    <Info
+                      size={15}
+                      className="capture-alert-icon"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{c.captureAlert.message}</span>
+                </span>
                 <div className="capture-alert-actions">
                   {c.captureAlert.kind === "stalled" && (
                     <button
@@ -914,6 +1000,29 @@ export default function Home() {
                       恢复采集
                     </button>
                   )}
+                  {c.captureAlert.kind === "fallback" &&
+                    c.captureAlert.source === "live-failover" &&
+                    c.fallbackActive &&
+                    (c.failoverProbeState === "auth_failed" ? (
+                      <button
+                        type="button"
+                        className="capture-retry-btn"
+                        onClick={() => setSettingsOpen(true)}
+                      >
+                        打开连接设置
+                      </button>
+                    ) : c.status === "live" ? (
+                      <button
+                        type="button"
+                        className="capture-retry-btn"
+                        disabled={c.failoverProbeState === "manual_retrying"}
+                        onClick={() => void c.retryLiveNow()}
+                      >
+                        {c.failoverProbeState === "manual_retrying"
+                          ? "正在重连…"
+                          : "重试实时转写"}
+                      </button>
+                    ) : null)}
                   {c.captureAlert.kind === "fallback" && (
                     <button
                       type="button"
@@ -1000,7 +1109,7 @@ export default function Home() {
                 <Sparkles size={18} aria-hidden="true" />
                 学习助手
               </h2>
-              <span className="ai-label">Agent + MCP</span>
+              <span className="ai-label">内置 AI</span>
             </div>
             <Tabs
               value={activeTab}
@@ -1020,35 +1129,45 @@ export default function Home() {
               </TabsList>
               <TabsContent value="summary">
                 {c.analyses.length ? (
-                  <div
-                    className="analysis-list"
-                    role="region"
-                    aria-label="课堂总结列表"
-                    tabIndex={0}
-                  >
-                    {c.analyses.map((a) => (
-                      <article className="analysis-card" key={a.id}>
-                        <div className="analysis-meta">
-                          <Sparkles size={13} aria-hidden="true" />
-                          AI 助手 ·{" "}
-                          {new Date(a.created_at).toLocaleDateString("zh-CN")}
-                        </div>
-                        <h3>{a.title}</h3>
-                        <SummaryMarkdown
-                          content={a.content}
-                          className="summary-text"
-                          onTimestampClick={handleTimestampJump}
-                          activeTimestampMs={activeTimestampMs}
-                        />
-                      </article>
-                    ))}
-                    <button
-                      className="outline-btn"
-                      onClick={() => openMcp(true)}
+                  <div className="summary-existing-wrap">
+                    <SummaryActionControls
+                      hasAnalyses={true}
+                      generating={summary.generating}
+                      disabled={summaryDisabledReason !== null}
+                      disabledReason={summaryDisabledReason}
+                      progress={summary.progress}
+                      error={summary.error}
+                      missingKeyPrompt={summary.missingKeyPrompt}
+                      onGenerate={() => void summary.start()}
+                      onStop={summary.stop}
+                      onOpenSettings={openSummarySettings}
+                      onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
+                      layout="sidebar"
+                    />
+                    <div
+                      className="analysis-list"
+                      role="region"
+                      aria-label="课堂总结列表"
+                      tabIndex={0}
                     >
-                      继续深入分析
-                      <ArrowUpRight size={14} aria-hidden="true" />
-                    </button>
+                      {c.analyses.map((a) => (
+                        <article className="analysis-card" key={a.id}>
+                          <div className="analysis-meta">
+                            <Sparkles size={13} aria-hidden="true" />
+                            AI 助手 ·{" "}
+                            {new Date(a.created_at).toLocaleDateString("zh-CN")}
+                          </div>
+                          <h3>{a.title}</h3>
+                          <SummaryMarkdown
+                            content={a.content}
+                            className="summary-text"
+                            onTimestampClick={handleTimestampJump}
+                            activeTimestampMs={activeTimestampMs}
+                          />
+                        </article>
+                      ))}
+                    </div>
                   </div>
                 ) : (
                   <div className="summary-content">
@@ -1057,14 +1176,14 @@ export default function Home() {
                     </div>
                     <h3>从听懂，到掌握</h3>
                     <p>
-                      让 AI 助手帮你梳理课堂脉络，
+                      一键使用已配置的 AI 模型梳理课堂脉络，
                       <br />
                       解释难点，建立知识之间的联系。
                     </p>
                     {[
                       ["提炼核心知识", "重点概念、论点与课堂结论"],
                       ["深入理解难点", "用清晰的解释和例子辅助理解"],
-                      ["形成复习笔记", "分析结果直接回到课堂空间"],
+                      ["形成复习笔记", "带时间戳引用，点击跳转原句"],
                     ].map(([a, b]) => (
                       <div className="capability" key={a}>
                         <Check size={16} aria-hidden="true" />
@@ -1074,12 +1193,22 @@ export default function Home() {
                         </div>
                       </div>
                     ))}
-                    <button className="dark-btn" onClick={() => openMcp(true)}>
-                      <Plug size={16} aria-hidden="true" />
-                      通过 Agent 总结
-                      <ArrowUpRight size={15} aria-hidden="true" />
-                    </button>
-                    <small>Gemini 转写 · 所选模型翻译 · Agent 总结</small>
+                    <SummaryActionControls
+                      hasAnalyses={false}
+                      generating={summary.generating}
+                      disabled={summaryDisabledReason !== null}
+                      disabledReason={summaryDisabledReason}
+                      progress={summary.progress}
+                      error={summary.error}
+                      missingKeyPrompt={summary.missingKeyPrompt}
+                      onGenerate={() => void summary.start()}
+                      onStop={summary.stop}
+                      onOpenSettings={openSummarySettings}
+                      onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
+                      layout="sidebar"
+                    />
+                    <small>Gemini 转写 · 所选模型翻译 · 内置 AI 总结</small>
                   </div>
                 )}
               </TabsContent>
@@ -1154,6 +1283,10 @@ export default function Home() {
         classroom={c.current}
         demo={c.demo}
         unsaved={c.unsaved}
+        notesDirty={c.dirty}
+        notesSaveState={c.notesSaveState}
+        notesConflict={c.notesConflict}
+        onRetryNotesSave={c.saveNotes}
         onError={c.setError}
       />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>

@@ -34,6 +34,7 @@ import {
 } from "@/lib/classroom-polling";
 import {
   GeminiFailoverController,
+  type FailoverProbeState,
   type GeminiFailoverCallbacks,
 } from "@/lib/gemini-failover";
 import {
@@ -103,7 +104,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
 };
-const initialSettings: Settings = {
+export const initialSettings: Settings = {
   geminiKey: "",
   deepseekKey: "",
   translationKeys: [],
@@ -121,10 +122,25 @@ const initialSettings: Settings = {
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
+  source?: "mic" | "live-failover";
   reason?: string;
   message: string;
   needsUserGesture?: boolean;
 };
+
+function failoverAlertMessage(probeState: FailoverProbeState): string {
+  switch (probeState) {
+    case "exhausted":
+      return "Live 连接中断，已自动切换至分段转写，后台恢复已停止。";
+    case "manual_retrying":
+      return "正在尝试重新连接 Gemini Live 实时转写…";
+    case "auth_failed":
+      return "Live 认证失败，后台恢复已停止，请检查连接设置。";
+    case "probing":
+    default:
+      return "Live 连接中断，已自动切换至分段转写，正在后台检测恢复。";
+  }
+}
 export { ApiError } from "@/lib/classroom-client";
 export function useClassroom() {
   const [settings, setSettingsState] = useState(initialSettings),
@@ -141,6 +157,8 @@ export function useClassroom() {
       initialSettings.mode,
     ),
     [fallbackActive, setFallbackActive] = useState(false),
+    [failoverProbeState, setFailoverProbeState] =
+      useState<FailoverProbeState>("idle"),
     [interim, setInterim] = useState(""),
     [elapsedBase, setElapsedBase] = useState(0),
     [recordingStartedAt, setRecordingStartedAt] = useState(0),
@@ -304,6 +322,7 @@ export function useClassroom() {
         activeDeviceIdRef.current = "";
         setCaptureAlert({
           kind: "fallback",
+          source: "mic",
           reason: event.reason,
           message: event.message,
           needsUserGesture: false,
@@ -1271,14 +1290,30 @@ export function useClassroom() {
         onModeChange: ({
           activeMode: nextMode,
           fallbackActive: nextFallback,
-        }: {
-          activeMode: "live" | "chunks";
-          fallbackActive: boolean;
+          probeState: nextProbeState,
+          reason,
         }) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
             return;
           setActiveMode(nextMode);
           setFallbackActive(nextFallback);
+          setFailoverProbeState(nextProbeState);
+          if (nextFallback) {
+            setCaptureAlert((prev) => {
+              if (prev?.kind === "stalled") return prev;
+              return {
+                kind: "fallback",
+                source: "live-failover",
+                reason,
+                message: failoverAlertMessage(nextProbeState),
+                needsUserGesture: false,
+              };
+            });
+          } else {
+            setCaptureAlert((prev) =>
+              prev?.source === "live-failover" ? null : prev,
+            );
+          }
         },
         onCaptureHealth: (event: CaptureHealthEvent) => {
           if (startRunRef.current !== runId || cancellingConnectRef.current)
@@ -1295,6 +1330,7 @@ export function useClassroom() {
           if (s === "stopped") {
             setInterim("");
             setFallbackActive(false);
+            setFailoverProbeState("idle");
             finalizeElapsed();
             publishLevel(0);
             clearCaptureHealth();
@@ -1305,6 +1341,7 @@ export function useClassroom() {
       };
       setActiveMode(settingsRef.current.mode);
       setFallbackActive(false);
+      setFailoverProbeState("idle");
       live = new GeminiFailoverController(
         {
           ...callbacks,
@@ -1371,6 +1408,7 @@ export function useClassroom() {
           setElapsedBoundary(previousElapsed);
           publishLevel(0);
           setFallbackActive(false);
+          setFailoverProbeState("idle");
           clearCaptureHealth();
           updateStatus("idle");
           if (recorder.current === live) recorder.current = null;
@@ -1387,6 +1425,7 @@ export function useClassroom() {
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         setFallbackActive(false);
+        setFailoverProbeState("idle");
         clearCaptureHealth();
         updateStatus("idle");
         if (recorder.current === live) recorder.current = null;
@@ -1396,6 +1435,7 @@ export function useClassroom() {
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
         setFallbackActive(false);
+        setFailoverProbeState("idle");
         clearCaptureHealth();
         if (!reportedError) report(e);
         updateStatus("idle");
@@ -1423,6 +1463,7 @@ export function useClassroom() {
     setElapsedBoundary(previousElapsedRef.current);
     publishLevel(0);
     setFallbackActive(false);
+    setFailoverProbeState("idle");
     clearCaptureHealth();
     try {
       await active?.cleanup();
@@ -1438,6 +1479,7 @@ export function useClassroom() {
     if (!active) {
       setInterim("");
       setFallbackActive(false);
+      setFailoverProbeState("idle");
       clearCaptureHealth();
       updateStatus("idle");
       return;
@@ -1451,6 +1493,7 @@ export function useClassroom() {
         finalizeElapsed();
         publishLevel(0);
         setFallbackActive(false);
+        setFailoverProbeState("idle");
         clearCaptureHealth();
         updateStatus("idle");
         setInterim("");
@@ -1497,6 +1540,11 @@ export function useClassroom() {
   }
   const dismissCaptureAlert = useCallback(() => {
     setCaptureAlert(null);
+  }, []);
+  const retryLiveNow = useCallback(async (): Promise<boolean> => {
+    const active = recorder.current;
+    if (!active || statusRef.current !== "live") return false;
+    return active.retryLiveNow();
   }, []);
   async function refreshDevices() {
     try {
@@ -1878,6 +1926,13 @@ export function useClassroom() {
     }
     return restoredAll && saved;
   };
+  const prependAnalysis = useCallback((analysis: Analysis) => {
+    setAnalyses((prev) => {
+      const next = [analysis, ...prev.filter((item) => item.id !== analysis.id)];
+      analysesRef.current = next;
+      return next;
+    });
+  }, []);
   return {
     settings,
     setSettings,
@@ -1888,6 +1943,7 @@ export function useClassroom() {
     segments: visibleSegments,
     rawSegments: segments,
     analyses,
+    prependAnalysis,
     notes,
     setNotes,
     dirty,
@@ -1909,6 +1965,7 @@ export function useClassroom() {
     status,
     activeMode: status === "idle" ? settings.mode : activeMode,
     fallbackActive,
+    failoverProbeState,
     interim,
     subscribeLevel,
     getLevel,
@@ -1933,6 +1990,7 @@ export function useClassroom() {
     cancelConnect,
     stop,
     resumeCapture,
+    retryLiveNow,
     dismissCaptureAlert,
     saveNotes,
     flushNotes,
