@@ -1,5 +1,12 @@
 "use client";
-import { useState, useEffect, useMemo, useRef } from "react";
+import {
+  Fragment,
+  useCallback,
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import {
@@ -13,12 +20,18 @@ import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
-import { NotesEditor } from "@/components/notes-editor";
+import {
+  NotesEditor,
+  type NotesMatchSelection,
+} from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
-import { TranscriptSearchBar } from "@/components/transcript-search-bar";
+import {
+  TranscriptSearchBar,
+  type TranscriptSearchPanelCount,
+} from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
@@ -42,13 +55,23 @@ import {
 import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import {
-  findMatchingSegmentIndices,
+  buildDetailSearchMatches,
   findNearestDisplaySegmentByTimestamp,
+  findTextMatchRanges,
   parseRecordDetailSearchParams,
+  resolveInitialDetailMatchIndex,
+  splitTextByQuery,
+  type DetailSearchMatch,
+  type DetailSearchPanel,
 } from "@/lib/transcript-search";
-import type { ClassroomData } from "@/lib/classroom-types";
+import type { ClassroomData, SearchMatchSource } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
+  const [initialSearchParams] = useState(() =>
+    typeof window !== "undefined"
+      ? parseRecordDetailSearchParams(window.location?.search ?? "")
+      : { query: "", timestampMs: null, source: null, returnTo: null },
+  );
   const [data, setData] = useState<ClassroomData | null>(null),
     [loading, setLoading] = useState(true),
     [loadingMore, setLoadingMore] = useState(false),
@@ -58,12 +81,11 @@ export default function RecordDetail() {
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true),
-    [searchQuery, setSearchQuery] = useState(() =>
-      typeof window !== "undefined"
-        ? parseRecordDetailSearchParams(window.location?.search ?? "").query
-        : "",
-    ),
+    [searchQuery, setSearchQuery] = useState(initialSearchParams.query),
     [matchIndex, setMatchIndex] = useState(0),
+    [summaryScrollSeq, setSummaryScrollSeq] = useState(0),
+    [notesMatchRange, setNotesMatchRange] =
+      useState<NotesMatchSelection | null>(null),
     [highlightedSegmentId, setHighlightedSegmentId] = useState<string | null>(
       null,
     ),
@@ -96,16 +118,26 @@ export default function RecordDetail() {
     return () => abort.abort();
   }, []);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
+  const summaryTitleRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
+  const summaryScrollSeqRef = useRef(0);
+  const notesMatchSeqRef = useRef(0);
   const deepLinkRef = useRef<{
     classroomId: string | null;
     timestampMs: number | null;
     query: string;
+    source: SearchMatchSource | null;
     applied: boolean;
-  }>({ classroomId: null, timestampMs: null, query: "", applied: false });
+  }>({
+    classroomId: null,
+    timestampMs: null,
+    query: "",
+    source: null,
+    applied: false,
+  });
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       revisionRef.current = saved.revision;
@@ -163,36 +195,104 @@ export default function RecordDetail() {
       );
     },
   });
+  const triggerRowHighlight = useCallback(
+    (segmentId: string, timestampMs: number | null) => {
+      setActiveTimestampMs(timestampMs);
+      setHighlightedSegmentId(segmentId);
+      scrollSeqRef.current += 1;
+      setScrollTarget({ segmentId, seq: scrollSeqRef.current });
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedSegmentId(null);
+        setActiveTimestampMs(null);
+        highlightTimerRef.current = null;
+      }, 3500);
+    },
+    [],
+  );
+  const activateDetailMatch = useCallback(
+    (match: DetailSearchMatch) => {
+      if (match.panel === "transcript") {
+        triggerRowHighlight(match.segmentId, null);
+        return;
+      }
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+      if (match.panel === "summary") {
+        summaryScrollSeqRef.current += 1;
+        setSummaryScrollSeq(summaryScrollSeqRef.current);
+        return;
+      }
+      notesMatchSeqRef.current += 1;
+      setNotesMatchRange({
+        start: match.start,
+        end: match.end,
+        seq: notesMatchSeqRef.current,
+      });
+    },
+    [triggerRowHighlight],
+  );
   useEffect(() => {
     const abort = new AbortController();
     if (deepLinkRef.current.classroomId !== id) {
       const parsed =
         typeof window !== "undefined"
           ? parseRecordDetailSearchParams(window.location?.search ?? "")
-          : { query: "", timestampMs: null };
+          : { query: "", timestampMs: null, source: null, returnTo: null };
       deepLinkRef.current = {
         classroomId: id,
         timestampMs: parsed.timestampMs,
         query: parsed.query,
+        source: parsed.source,
         applied: parsed.timestampMs === null && !parsed.query,
       };
     }
     const tryApplyDeepLink = (
-      segments: ClassroomData["segments"],
+      loaded: ClassroomData,
       complete: boolean,
     ) => {
       const deepLink = deepLinkRef.current;
       if (deepLink.applied || deepLink.classroomId !== id) return;
-      if (!segments.length) {
-        if (complete) deepLink.applied = true;
+      const segments = loaded.segments;
+      const visSegments = segments.length ? displaySegments(segments) : [];
+      const matchesResult = deepLink.query
+        ? buildDetailSearchMatches({
+            segments: visSegments,
+            analyses: loaded.analyses,
+            notes: loaded.classroom.notes,
+            query: deepLink.query,
+          })
+        : null;
+
+      if (
+        deepLink.source === "summary" &&
+        matchesResult &&
+        matchesResult.firstIndexByPanel.summary >= 0
+      ) {
+        const idx = matchesResult.firstIndexByPanel.summary;
+        deepLink.applied = true;
+        setMatchIndex(idx);
+        activateDetailMatch(matchesResult.matches[idx]);
         return;
       }
-      const visSegments = displaySegments(segments);
-      if (!visSegments.length) {
-        if (complete) deepLink.applied = true;
+
+      if (
+        deepLink.source === "notes" &&
+        matchesResult &&
+        matchesResult.firstIndexByPanel.notes >= 0
+      ) {
+        const idx = matchesResult.firstIndexByPanel.notes;
+        deepLink.applied = true;
+        setMatchIndex(idx);
+        activateDetailMatch(matchesResult.matches[idx]);
         return;
       }
+
       if (deepLink.timestampMs !== null) {
+        if (!visSegments.length) {
+          if (complete) deepLink.applied = true;
+          return;
+        }
         const maxOffsetMs = segments[segments.length - 1]?.offset_ms ?? 0;
         if (!complete && maxOffsetMs < deepLink.timestampMs) return;
         const target = findNearestDisplaySegmentByTimestamp(
@@ -202,31 +302,35 @@ export default function RecordDetail() {
         );
         deepLink.applied = true;
         if (!target) return;
-        if (deepLink.query) {
-          const matches = findMatchingSegmentIndices(
-            visSegments,
-            deepLink.query,
-          );
-          const matchedPos = matches.findIndex(
-            (idx) => visSegments[idx]?.id === target.id,
-          );
-          if (matchedPos >= 0) setMatchIndex(matchedPos);
+        if (matchesResult) {
+          const idx = resolveInitialDetailMatchIndex(matchesResult, {
+            source: deepLink.source,
+            timestampSegmentId: target.id,
+          });
+          if (idx >= 0) setMatchIndex(idx);
         }
         triggerRowHighlight(target.id, deepLink.timestampMs);
         return;
       }
-      if (deepLink.query) {
-        const matches = findMatchingSegmentIndices(visSegments, deepLink.query);
-        if (matches.length > 0) {
-          const target = visSegments[matches[0]];
+
+      if (matchesResult) {
+        const waitingForTranscript =
+          !complete &&
+          (deepLink.source === "english" || deepLink.source === "chinese") &&
+          matchesResult.firstIndexByPanel.transcript < 0;
+        if (waitingForTranscript) return;
+        const idx = resolveInitialDetailMatchIndex(matchesResult, {
+          source: deepLink.source,
+        });
+        if (idx >= 0) {
           deepLink.applied = true;
-          if (target) {
-            setMatchIndex(0);
-            triggerRowHighlight(target.id, null);
-          }
+          setMatchIndex(idx);
+          activateDetailMatch(matchesResult.matches[idx]);
         } else if (complete) {
           deepLink.applied = true;
         }
+      } else if (complete) {
+        deepLink.applied = true;
       }
     };
     void readFullClassroom(id, abort.signal, {
@@ -255,7 +359,7 @@ export default function RecordDetail() {
           };
         });
         setLoadingMore(!complete);
-        tryApplyDeepLink(partial.segments, complete);
+        tryApplyDeepLink(partial, complete);
       },
     })
       .then((result) => {
@@ -284,7 +388,7 @@ export default function RecordDetail() {
               : result,
           );
           setLoadingMore(false);
-          tryApplyDeepLink(result.segments, true);
+          tryApplyDeepLink(result, true);
         }
       })
       .catch((e) => {
@@ -295,7 +399,7 @@ export default function RecordDetail() {
         }
       });
     return () => abort.abort();
-  }, [id, loadNotesForClassroom, reloadSeq]);
+  }, [id, loadNotesForClassroom, reloadSeq, activateDetailMatch, triggerRowHighlight]);
   function retryLoad() {
     setError(null);
     if (data) {
@@ -415,14 +519,25 @@ export default function RecordDetail() {
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
   );
+  const analysesList = useMemo(() => data?.analyses ?? [], [data?.analyses]);
   const trimmedSearch = searchQuery.trim();
-  const matchedIndices = useMemo(
-    () => findMatchingSegmentIndices(visibleSegments, trimmedSearch),
-    [visibleSegments, trimmedSearch],
+  const detailSearch = useMemo(
+    () =>
+      buildDetailSearchMatches({
+        segments: visibleSegments,
+        analyses: analysesList,
+        notes: notes.draft,
+        query: trimmedSearch,
+      }),
+    [visibleSegments, analysesList, notes.draft, trimmedSearch],
   );
-  const clampedMatchIndex = matchedIndices.length
-    ? Math.min(matchIndex, matchedIndices.length - 1)
+  const clampedMatchIndex = detailSearch.matches.length
+    ? Math.min(matchIndex, detailSearch.matches.length - 1)
     : 0;
+  const activeMatch: DetailSearchMatch | null =
+    detailSearch.matches[clampedMatchIndex] ?? null;
+  const activeSearchPanel: DetailSearchPanel | null =
+    trimmedSearch && activeMatch ? activeMatch.panel : null;
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current) {
@@ -431,18 +546,20 @@ export default function RecordDetail() {
       }
     };
   }, []);
-  function triggerRowHighlight(segmentId: string, timestampMs: number | null) {
-    setActiveTimestampMs(timestampMs);
-    setHighlightedSegmentId(segmentId);
-    scrollSeqRef.current += 1;
-    setScrollTarget({ segmentId, seq: scrollSeqRef.current });
-    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = setTimeout(() => {
-      setHighlightedSegmentId(null);
-      setActiveTimestampMs(null);
-      highlightTimerRef.current = null;
-    }, 3500);
-  }
+  useEffect(() => {
+    if (!summaryScrollSeq || !activeMatch || activeMatch.panel !== "summary") {
+      return;
+    }
+    const analysis = analysesList.find((a) => a.id === activeMatch.analysisId);
+    if (!analysis) return;
+    const titleMatches = findTextMatchRanges(analysis.title, trimmedSearch).length;
+    if (activeMatch.matchIndex < titleMatches) {
+      const heading = summaryTitleRefs.current.get(analysis.id);
+      if (heading && typeof heading.scrollIntoView === "function") {
+        heading.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    }
+  }, [summaryScrollSeq, activeMatch, analysesList, trimmedSearch]);
   function handleTimestampJump(offsetMs: number) {
     deepLinkRef.current.applied = true;
     const target = findNearestDisplaySegmentByTimestamp(
@@ -461,30 +578,64 @@ export default function RecordDetail() {
     if (!nextTrimmed) {
       setHighlightedSegmentId(null);
       setActiveTimestampMs(null);
+      setNotesMatchRange(null);
       return;
     }
-    const nextMatches = findMatchingSegmentIndices(
-      visibleSegments,
-      nextTrimmed,
-    );
-    if (nextMatches.length > 0) {
-      const target = visibleSegments[nextMatches[0]];
-      if (target) {
-        triggerRowHighlight(target.id, null);
-      }
+    const nextResult = buildDetailSearchMatches({
+      segments: visibleSegments,
+      analyses: analysesList,
+      notes: notes.draft,
+      query: nextTrimmed,
+    });
+    if (nextResult.matches.length > 0) {
+      activateDetailMatch(nextResult.matches[0]);
+    } else {
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+      setNotesMatchRange(null);
     }
   }
   function stepSearchMatch(delta: number) {
-    if (!matchedIndices.length) return;
+    if (!detailSearch.matches.length) return;
     const nextPos =
-      (clampedMatchIndex + delta + matchedIndices.length) %
-      matchedIndices.length;
+      (clampedMatchIndex + delta + detailSearch.matches.length) %
+      detailSearch.matches.length;
     setMatchIndex(nextPos);
-    const target = visibleSegments[matchedIndices[nextPos]];
-    if (target) {
-      triggerRowHighlight(target.id, null);
-    }
+    activateDetailMatch(detailSearch.matches[nextPos]);
   }
+  function jumpToPanelMatch(panel: DetailSearchPanel) {
+    const idx = detailSearch.firstIndexByPanel[panel];
+    if (idx < 0) return;
+    setMatchIndex(idx);
+    activateDetailMatch(detailSearch.matches[idx]);
+  }
+  const panelCounts: TranscriptSearchPanelCount[] = [
+    {
+      id: "transcript",
+      label: "原文",
+      count: detailSearch.counts.transcript,
+      active: activeSearchPanel === "transcript",
+      onSelect: () => jumpToPanelMatch("transcript"),
+    },
+    {
+      id: "summary",
+      label: "总结",
+      count: detailSearch.counts.summary,
+      active: activeSearchPanel === "summary",
+      onSelect: () => jumpToPanelMatch("summary"),
+    },
+    {
+      id: "notes",
+      label: "笔记",
+      count: detailSearch.counts.notes,
+      active: activeSearchPanel === "notes",
+      onSelect: () => jumpToPanelMatch("notes"),
+    },
+  ];
+  const backHref = initialSearchParams.returnTo ?? "/records";
+  const hasSearchReturn = Boolean(
+    initialSearchParams.returnTo && initialSearchParams.returnTo !== "/records",
+  );
   const isIncomplete = data !== null && data.nextCursor !== null;
   const exportDisabled = loadingMore;
   const notesAuthError =
@@ -499,8 +650,8 @@ export default function RecordDetail() {
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
   return (
     <RecordsShell onBeforeNavigate={beforeNavigate}>
-      <Link href="/records" className="record-back">
-        返回课堂记录
+      <Link href={backHref} className="record-back">
+        {hasSearchReturn ? "← 返回课堂记录（保留搜索结果）" : "← 返回课堂记录"}
       </Link>
       <RecoveryBanner
         error={bannerError}
@@ -593,8 +744,25 @@ export default function RecordDetail() {
               </Link>
             </div>
           </div>
+          <TranscriptSearchBar
+            className="record-unified-search"
+            query={searchQuery}
+            onQueryChange={handleSearchChange}
+            matchCount={detailSearch.matches.length}
+            activeMatchIndex={clampedMatchIndex}
+            onStepMatch={stepSearchMatch}
+            panelCounts={panelCounts}
+            placeholder="搜索原文、总结或笔记..."
+            ariaLabel="搜索课堂原文、总结或笔记"
+          />
           <div className="record-detail-grid">
-            <section className="record-detail-panel">
+            <section
+              className={
+                activeSearchPanel === "transcript"
+                  ? "record-detail-panel is-search-active"
+                  : "record-detail-panel"
+              }
+            >
               <div className="record-panel-heading">
                 <h2>
                   <BookOpen size={18} aria-hidden="true" />
@@ -608,15 +776,6 @@ export default function RecordDetail() {
                   />
                 </label>
               </div>
-              {data.segments.length > 0 && (
-                <TranscriptSearchBar
-                  query={searchQuery}
-                  onQueryChange={handleSearchChange}
-                  matchCount={matchedIndices.length}
-                  activeMatchIndex={clampedMatchIndex}
-                  onStepMatch={stepSearchMatch}
-                />
-              )}
               {loadingMore && (
                 <p role="status" className="record-loading-more">
                   正在分页读取完整转写，已加载 {data.segments.length} 段…
@@ -645,7 +804,13 @@ export default function RecordDetail() {
               )}
             </section>
             <aside className="record-review">
-              <section className="record-detail-panel">
+              <section
+                className={
+                  activeSearchPanel === "summary"
+                    ? "record-detail-panel is-search-active"
+                    : "record-detail-panel"
+                }
+              >
                 <div className="record-summary-heading">
                   <h2>
                     <Sparkles size={18} aria-hidden="true" />
@@ -668,20 +833,80 @@ export default function RecordDetail() {
                   layout="record"
                 />
                 {data.analyses.length ? (
-                  data.analyses.map((a) => (
-                    <article className="record-analysis" key={a.id}>
-                      <h3>{a.title}</h3>
-                      <p className="record-meta">
-                        AI 助手 ·{" "}
-                        {new Date(a.created_at).toLocaleString("zh-CN")}
-                      </p>
-                      <SummaryMarkdown
-                        content={a.content}
-                        onTimestampClick={handleTimestampJump}
-                        activeTimestampMs={activeTimestampMs}
-                      />
-                    </article>
-                  ))
+                  data.analyses.map((a) => {
+                    const isActiveAnalysis =
+                      activeMatch?.panel === "summary" &&
+                      activeMatch.analysisId === a.id;
+                    const titleParts = trimmedSearch
+                      ? splitTextByQuery(a.title, trimmedSearch)
+                      : null;
+                    let titleMatchCursor = 0;
+                    const titleMatchCount = titleParts
+                      ? titleParts.filter((p) => p.match).length
+                      : 0;
+                    const activeContentMatchIndex =
+                      isActiveAnalysis &&
+                      activeMatch.matchIndex >= titleMatchCount
+                        ? activeMatch.matchIndex - titleMatchCount
+                        : null;
+                    return (
+                      <article className="record-analysis" key={a.id}>
+                        <h3
+                          ref={(node) => {
+                            if (node) {
+                              summaryTitleRefs.current.set(a.id, node);
+                            } else {
+                              summaryTitleRefs.current.delete(a.id);
+                            }
+                          }}
+                        >
+                          {titleParts
+                            ? titleParts.map((part, idx) => {
+                                if (!part.match) {
+                                  return (
+                                    <Fragment key={idx}>{part.text}</Fragment>
+                                  );
+                                }
+                                const currentTitleMatchIdx = titleMatchCursor;
+                                titleMatchCursor += 1;
+                                const isActiveTitleMatch =
+                                  isActiveAnalysis &&
+                                  activeMatch.matchIndex ===
+                                    currentTitleMatchIdx;
+                                return (
+                                  <mark
+                                    key={idx}
+                                    className={
+                                      isActiveTitleMatch
+                                        ? "summary-search-mark is-active"
+                                        : "summary-search-mark"
+                                    }
+                                  >
+                                    {part.text}
+                                  </mark>
+                                );
+                              })
+                            : a.title}
+                        </h3>
+                        <p className="record-meta">
+                          AI 助手 ·{" "}
+                          {new Date(a.created_at).toLocaleString("zh-CN")}
+                        </p>
+                        <SummaryMarkdown
+                          content={a.content}
+                          onTimestampClick={handleTimestampJump}
+                          activeTimestampMs={activeTimestampMs}
+                          searchQuery={trimmedSearch}
+                          activeMatchIndex={activeContentMatchIndex}
+                          scrollSeq={
+                            activeContentMatchIndex !== null
+                              ? summaryScrollSeq
+                              : 0
+                          }
+                        />
+                      </article>
+                    );
+                  })
                 ) : (
                   <div className="record-summary-empty">
                     <p className="record-placeholder">
@@ -691,7 +916,13 @@ export default function RecordDetail() {
                   </div>
                 )}
               </section>
-              <section className="record-detail-panel">
+              <section
+                className={
+                  activeSearchPanel === "notes"
+                    ? "record-detail-panel is-search-active"
+                    : "record-detail-panel"
+                }
+              >
                 <h2>
                   <BookOpen size={18} aria-hidden="true" />
                   我的笔记
@@ -707,6 +938,7 @@ export default function RecordDetail() {
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
                   onExport={() => void exportRecord()}
+                  activeMatchRange={notesMatchRange}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>

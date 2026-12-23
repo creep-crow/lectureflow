@@ -1,36 +1,80 @@
 "use client";
 
-import { Fragment, useMemo, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, type ReactNode } from "react";
 import {
   parseSummaryMarkdown,
   type InlineNode,
   type MarkdownBlock,
 } from "@/lib/summary-markdown";
+import { splitTextByQuery } from "@/lib/transcript-search";
 
 export type SummaryMarkdownProps = {
   content: string;
   className?: string;
   onTimestampClick?: (offsetMs: number) => void;
   activeTimestampMs?: number | null;
+  searchQuery?: string;
+  activeMatchIndex?: number | null;
+  scrollSeq?: number;
 };
+
+type HighlightContext = {
+  query: string;
+  activeMatchIndex: number | null;
+  counter: { current: number };
+};
+
+function renderHighlightedText(
+  text: string,
+  keyPrefix: string,
+  highlight?: HighlightContext,
+): ReactNode {
+  if (!highlight || !highlight.query) return text;
+  const parts = splitTextByQuery(text, highlight.query);
+  if (parts.length === 1 && !parts[0].match) return text;
+  return parts.map((part, idx) => {
+    if (!part.match) {
+      return <Fragment key={`${keyPrefix}-t${idx}`}>{part.text}</Fragment>;
+    }
+    const matchIndex = highlight.counter.current;
+    highlight.counter.current += 1;
+    const isActive = highlight.activeMatchIndex === matchIndex;
+    return (
+      <mark
+        key={`${keyPrefix}-m${idx}`}
+        data-summary-match-index={matchIndex}
+        className={
+          isActive ? "summary-search-mark is-active" : "summary-search-mark"
+        }
+      >
+        {part.text}
+      </mark>
+    );
+  });
+}
 
 function renderInlineNodes(
   nodes: InlineNode[],
   keyPrefix: string,
   onTimestampClick?: (offsetMs: number) => void,
   activeTimestampMs?: number | null,
+  highlight?: HighlightContext,
 ): ReactNode[] {
   return nodes.map((node, index) => {
     const key = `${keyPrefix}-${index}`;
     switch (node.type) {
       case "text":
-        return <Fragment key={key}>{node.value}</Fragment>;
+        return (
+          <Fragment key={key}>
+            {renderHighlightedText(node.value, key, highlight)}
+          </Fragment>
+        );
       case "break":
         return <br key={key} />;
       case "code":
         return (
           <code key={key} className="summary-inline-code">
-            {node.value}
+            {renderHighlightedText(node.value, key, highlight)}
           </code>
         );
       case "strong":
@@ -41,6 +85,7 @@ function renderInlineNodes(
               key,
               onTimestampClick,
               activeTimestampMs,
+              highlight,
             )}
           </strong>
         );
@@ -52,6 +97,7 @@ function renderInlineNodes(
               key,
               onTimestampClick,
               activeTimestampMs,
+              highlight,
             )}
           </em>
         );
@@ -92,6 +138,7 @@ function renderBlocks(
   keyPrefix: string,
   onTimestampClick?: (offsetMs: number) => void,
   activeTimestampMs?: number | null,
+  highlight?: HighlightContext,
 ): ReactNode[] {
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-b${index}`;
@@ -102,6 +149,7 @@ function renderBlocks(
           key,
           onTimestampClick,
           activeTimestampMs,
+          highlight,
         );
         if (block.level === 1) {
           return (
@@ -138,6 +186,7 @@ function renderBlocks(
               key,
               onTimestampClick,
               activeTimestampMs,
+              highlight,
             )}
           </p>
         );
@@ -151,6 +200,7 @@ function renderBlocks(
                   `${key}-li${itemIndex}`,
                   onTimestampClick,
                   activeTimestampMs,
+                  highlight,
                 )}
               </li>
             ))}
@@ -166,6 +216,7 @@ function renderBlocks(
                   `${key}-li${itemIndex}`,
                   onTimestampClick,
                   activeTimestampMs,
+                  highlight,
                 )}
               </li>
             ))}
@@ -179,6 +230,7 @@ function renderBlocks(
               key,
               onTimestampClick,
               activeTimestampMs,
+              highlight,
             )}
           </blockquote>
         );
@@ -191,7 +243,7 @@ function renderBlocks(
                 block.language ? `language-${block.language}` : undefined
               }
             >
-              {block.code}
+              {renderHighlightedText(block.code, key, highlight)}
             </code>
           </pre>
         );
@@ -206,15 +258,47 @@ export function SummaryMarkdown({
   className,
   onTimestampClick,
   activeTimestampMs,
+  searchQuery,
+  activeMatchIndex = null,
+  scrollSeq = 0,
 }: SummaryMarkdownProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const blocks = useMemo(() => parseSummaryMarkdown(content), [content]);
+  const trimmedQuery = searchQuery?.trim() ?? "";
   const rootClass = className
     ? `summary-markdown ${className}`
     : "summary-markdown";
 
+  useEffect(() => {
+    if (!scrollSeq || activeMatchIndex === null || !trimmedQuery) return;
+    const root = rootRef.current;
+    if (!root) return;
+    const target =
+      root.querySelector<HTMLElement>(
+        `mark[data-summary-match-index="${activeMatchIndex}"]`,
+      ) ?? root.querySelector<HTMLElement>("mark.summary-search-mark");
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [activeMatchIndex, scrollSeq, trimmedQuery]);
+
+  const highlight: HighlightContext | undefined = trimmedQuery
+    ? {
+        query: trimmedQuery,
+        activeMatchIndex,
+        counter: { current: 0 },
+      }
+    : undefined;
+
   return (
-    <div className={rootClass}>
-      {renderBlocks(blocks, "md", onTimestampClick, activeTimestampMs)}
+    <div className={rootClass} ref={rootRef}>
+      {renderBlocks(
+        blocks,
+        "md",
+        onTimestampClick,
+        activeTimestampMs,
+        highlight,
+      )}
     </div>
   );
 }

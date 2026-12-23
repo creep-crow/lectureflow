@@ -41,7 +41,10 @@ const protocolLibUrl = await compileModule("../lib/mcp-protocol.ts");
 const classroomTypesUrl = await compileModule("../lib/classroom-types.ts");
 const summaryComponentUrl = await compileModule(
   "../components/summary-markdown.tsx",
-  [["@/lib/summary-markdown", markdownLibUrl]],
+  [
+    ["@/lib/summary-markdown", markdownLibUrl],
+    ["@/lib/transcript-search", searchLibUrl],
+  ],
   true,
 );
 const bilingualRowUrl = await compileModule(
@@ -60,8 +63,15 @@ const {
   findNearestSegmentByTimestamp,
   findNearestDisplaySegmentByTimestamp,
   findMatchingSegmentIndices,
+  findTextMatchRanges,
   splitTextByQuery,
+  validateRecordReturnTo,
+  parseRecordListSearchParams,
+  buildRecordListUrl,
+  buildRecordDetailHref,
   parseRecordDetailSearchParams,
+  buildDetailSearchMatches,
+  resolveInitialDetailMatchIndex,
 } = await import(searchLibUrl);
 const { displaySegments } = await import(semanticLibUrl);
 const { buildWorkspaceSummaryPrompt } = await import(promptLibUrl);
@@ -341,30 +351,172 @@ test("Home and detail pages preserve 401 recovery alongside timestamp jump and g
   assert.match(detailSrc, /onError=\{\(message\) => setError\(\{ message \}\)\}/);
 });
 
-test("parseRecordDetailSearchParams parses q and t safely with 160-char cap and rejects invalid timestamps", () => {
+test("parseRecordDetailSearchParams parses q, t, source, and validated returnTo safely", () => {
   assert.deepEqual(
-    parseRecordDetailSearchParams("?q=backpropagation&t=862000"),
-    { query: "backpropagation", timestampMs: 862000 },
+    parseRecordDetailSearchParams(
+      "?q=backpropagation&t=862000&source=english&returnTo=%2Frecords%3Fq%3Dbackpropagation%26scope%3Dtranscript%26offset%3D30",
+    ),
+    {
+      query: "backpropagation",
+      timestampMs: 862000,
+      source: "english",
+      returnTo: "/records?q=backpropagation&scope=transcript&offset=30",
+    },
   );
   assert.deepEqual(
-    parseRecordDetailSearchParams("?q=%20%E5%8F%8D%E5%90%91%E4%BC%A0%E6%92%AD%20&t=0"),
-    { query: "反向传播", timestampMs: 0 },
+    parseRecordDetailSearchParams(
+      "?q=%20%E5%8F%8D%E5%90%91%E4%BC%A0%E6%92%AD%20&t=0&source=summary",
+    ),
+    {
+      query: "反向传播",
+      timestampMs: 0,
+      source: "summary",
+      returnTo: null,
+    },
   );
-  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=-5"), {
+  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=-5&source=bogus"), {
     query: "gradient",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=abc"), {
     query: "gradient",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   assert.deepEqual(parseRecordDetailSearchParams(""), {
     query: "",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   const longQuery = "a".repeat(200);
   assert.equal(
     parseRecordDetailSearchParams(`?q=${longQuery}`).query.length,
     160,
+  );
+});
+
+test("validateRecordReturnTo strictly enforces same-origin /records paths and blocks open redirects", () => {
+  assert.equal(validateRecordReturnTo("/records"), "/records");
+  assert.equal(
+    validateRecordReturnTo("/records?view=trash&scope=notes&q=abc&offset=30"),
+    "/records?view=trash&scope=notes&q=abc&offset=30",
+  );
+  assert.equal(validateRecordReturnTo("https://evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("//evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("/\\evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("/records-evil?q=1"), null);
+  assert.equal(validateRecordReturnTo("/records/123"), null);
+  assert.equal(validateRecordReturnTo("javascript:alert(1)"), null);
+  assert.equal(validateRecordReturnTo("/records\r\nSet-Cookie: a=b"), null);
+});
+
+test("parseRecordListSearchParams, buildRecordListUrl, and buildRecordDetailHref round-trip list filters and snippet sources", () => {
+  const parsed = parseRecordListSearchParams(
+    "?view=trash&scope=summary&q=%20attention%20&offset=60",
+  );
+  assert.deepEqual(parsed, {
+    view: "trash",
+    scope: "summary",
+    search: "attention",
+    offset: 60,
+  });
+  const url = buildRecordListUrl(parsed);
+  assert.equal(url, "/records?view=trash&scope=summary&q=attention&offset=60");
+  assert.equal(
+    buildRecordListUrl({ view: "active", scope: "all", search: "", offset: 0 }),
+    "/records",
+  );
+  assert.deepEqual(
+    parseRecordListSearchParams("?view=other&scope=invalid&offset=-10"),
+    { view: "active", scope: "all", search: "", offset: 0 },
+  );
+
+  const summaryHref = buildRecordDetailHref("cls-1", {
+    search: "attention",
+    offsetMs: null,
+    source: "summary",
+    returnTo: "/records?scope=summary&q=attention&offset=30",
+  });
+  assert.equal(
+    summaryHref,
+    "/records/cls-1?q=attention&source=summary&returnTo=%2Frecords%3Fscope%3Dsummary%26q%3Dattention%26offset%3D30",
+  );
+  // Bare /records returnTo is omitted to keep plain links clean; unsafe returnTo is dropped.
+  assert.equal(
+    buildRecordDetailHref("cls-1", {
+      search: "attention",
+      source: "notes",
+      returnTo: "/records",
+    }),
+    "/records/cls-1?q=attention&source=notes",
+  );
+  assert.equal(
+    buildRecordDetailHref("cls-1", {
+      search: "attention",
+      returnTo: "https://evil.example/records",
+    }),
+    "/records/cls-1?q=attention",
+  );
+});
+
+test("buildDetailSearchMatches and resolveInitialDetailMatchIndex unify matches across panels and prioritize source", () => {
+  const segments = [
+    { id: "s1", offset_ms: 1000, english: "Intro to networks", chinese: "网络简介" },
+    { id: "s2", offset_ms: 2000, english: "Scaled dot-product attention", chinese: "缩放点积注意力" },
+  ];
+  const analyses = [
+    {
+      id: "a1",
+      title: "Attention Overview",
+      content: "- Self-attention aggregates context.\n- Multi-head attention splits dimensions.",
+    },
+  ];
+  const notes = "Review self-attention scaling factor.";
+
+  const result = buildDetailSearchMatches({
+    segments,
+    analyses,
+    notes,
+    query: "attention",
+  });
+  assert.deepEqual(result.counts, { transcript: 1, summary: 3, notes: 1 });
+  assert.equal(result.matches.length, 5);
+  assert.equal(result.firstIndexByPanel.transcript, 0);
+  assert.equal(result.firstIndexByPanel.summary, 1);
+  assert.equal(result.firstIndexByPanel.notes, 4);
+
+  assert.equal(resolveInitialDetailMatchIndex(result, { source: "summary" }), 1);
+  assert.equal(resolveInitialDetailMatchIndex(result, { source: "notes" }), 4);
+  assert.equal(
+    resolveInitialDetailMatchIndex(result, {
+      source: "english",
+      timestampSegmentId: "s2",
+    }),
+    0,
+  );
+  assert.deepEqual(findTextMatchRanges(notes, "attention"), [
+    { start: 12, end: 21 },
+  ]);
+});
+
+test("SummaryMarkdown highlights query matches with active class and sequential match indices", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(SummaryMarkdown, {
+      content: "- First attention match\n- Second `attention` match",
+      searchQuery: "attention",
+      activeMatchIndex: 1,
+    }),
+  );
+  assert.match(
+    html,
+    /<mark data-summary-match-index="0" class="summary-search-mark">attention<\/mark>/,
+  );
+  assert.match(
+    html,
+    /<mark data-summary-match-index="1" class="summary-search-mark is-active">attention<\/mark>/,
   );
 });

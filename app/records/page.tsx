@@ -33,7 +33,13 @@ import {
   type SearchMatchSource,
   type SearchScope,
 } from "@/lib/classroom-types";
-import { splitTextByQuery } from "@/lib/transcript-search";
+import {
+  buildRecordDetailHref,
+  buildRecordListUrl,
+  parseRecordListSearchParams,
+  splitTextByQuery,
+  type RecordListView,
+} from "@/lib/transcript-search";
 type Page = {
   classrooms: ClassroomRecord[];
   total: number;
@@ -69,26 +75,39 @@ function buildRecordHref(
   classroomId: string,
   search: string,
   offsetMs?: number | null,
+  source?: SearchMatchSource | null,
+  returnTo?: string | null,
 ) {
-  const params = new URLSearchParams();
-  if (search) params.set("q", search);
-  if (offsetMs !== undefined && offsetMs !== null) {
-    params.set("t", String(offsetMs));
+  return buildRecordDetailHref(classroomId, {
+    search,
+    offsetMs,
+    source,
+    returnTo,
+  });
+}
+function readInitialListUrlState() {
+  if (typeof window === "undefined") {
+    return {
+      view: "active" as RecordListView,
+      scope: "all" as SearchScope,
+      search: "",
+      offset: 0,
+    };
   }
-  const qs = params.toString();
-  return qs ? `/records/${classroomId}?${qs}` : `/records/${classroomId}`;
+  return parseRecordListSearchParams(window.location?.search ?? "");
 }
 export default function RecordsPage() {
+  const [initialUrlState] = useState(readInitialListUrlState);
   const [page, setPage] = useState<Page>({
       classrooms: [],
       total: 0,
       nextOffset: null,
     }),
-    [view, setView] = useState("active"),
-    [scope, setScope] = useState<SearchScope>("all"),
-    [query, setQuery] = useState(""),
-    [search, setSearch] = useState(""),
-    [offset, setOffset] = useState(0),
+    [view, setView] = useState<RecordListView>(initialUrlState.view),
+    [scope, setScope] = useState<SearchScope>(initialUrlState.scope),
+    [query, setQuery] = useState(initialUrlState.search),
+    [search, setSearch] = useState(initialUrlState.search),
+    [offset, setOffset] = useState(initialUrlState.offset),
     [refresh, setRefresh] = useState(0),
     [loading, setLoading] = useState(true),
     [error, setError] = useState<RecoveryError | null>(null),
@@ -98,6 +117,7 @@ export default function RecordsPage() {
     [title, setTitle] = useState(""),
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
     [notice, setNotice] = useState("");
+  const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
   function reload() {
     setLoading(true);
     setRefresh((v) => v + 1);
@@ -109,9 +129,32 @@ export default function RecordsPage() {
     reload();
   }
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (current !== currentListUrl) {
+      window.history.replaceState(null, "", currentListUrl);
+    }
+  }, [currentListUrl]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPopState = () => {
+      const next = parseRecordListSearchParams(window.location?.search ?? "");
+      setView(next.view);
+      setScope(next.scope);
+      setQuery(next.search);
+      setSearch(next.search);
+      setOffset(next.offset);
+      setLoading(true);
+      setRefresh((v) => v + 1);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+  const activeQueryScope: SearchScope = search ? scope : "all";
+  useEffect(() => {
     const abort = new AbortController();
     void api<Page>(
-      `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}&scope=${scope}`,
+      `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}&scope=${activeQueryScope}`,
       { signal: abort.signal },
     )
       .then((data) => {
@@ -129,7 +172,7 @@ export default function RecordsPage() {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [view, scope, offset, search, refresh]);
+  }, [view, activeQueryScope, offset, search, refresh]);
   async function mutate(
     task: () => Promise<unknown>,
     message: string,
@@ -252,10 +295,12 @@ export default function RecordsPage() {
               className="record-scope-chip"
               aria-pressed={scope === opt.value}
               onClick={() => {
-                if (scope === opt.value) return;
+                const nextSearch = query.trim();
+                if (scope === opt.value && nextSearch === search) return;
                 setScope(opt.value);
+                setSearch(nextSearch);
                 setOffset(0);
-                if (search) reload();
+                if (nextSearch || search) reload();
               }}
             >
               {opt.label}
@@ -333,7 +378,15 @@ export default function RecordsPage() {
               <div className="record-card-body">
                 <h2>
                   {view === "active" ? (
-                    <Link href={buildRecordHref(row.id, search)}>
+                    <Link
+                      href={buildRecordHref(
+                        row.id,
+                        search,
+                        null,
+                        null,
+                        currentListUrl,
+                      )}
+                    >
                       {search
                         ? renderHighlightedSnippet(row.title, search)
                         : row.title}
@@ -382,6 +435,8 @@ export default function RecordsPage() {
                             row.id,
                             search,
                             snippet.offset_ms,
+                            snippet.source,
+                            currentListUrl,
                           )}
                           className="record-snippet-row"
                         >
@@ -430,7 +485,13 @@ export default function RecordsPage() {
                   <>
                     <Link
                       className="outline-btn"
-                      href={buildRecordHref(row.id, search)}
+                      href={buildRecordHref(
+                        row.id,
+                        search,
+                        null,
+                        null,
+                        currentListUrl,
+                      )}
                     >
                       回看课堂
                     </Link>

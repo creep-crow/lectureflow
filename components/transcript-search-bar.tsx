@@ -1,12 +1,21 @@
 "use client";
 import { Search, ChevronUp, ChevronDown, X } from "lucide-react";
 
+export type TranscriptSearchPanelCount = {
+  id: string;
+  label: string;
+  count: number;
+  active: boolean;
+  onSelect: () => void;
+};
+
 export type TranscriptSearchBarProps = {
   query: string;
   onQueryChange: (nextQuery: string) => void;
   matchCount: number;
   activeMatchIndex: number;
   onStepMatch: (delta: number) => void;
+  panelCounts?: TranscriptSearchPanelCount[];
   placeholder?: string;
   ariaLabel?: string;
   className?: string;
@@ -18,6 +27,7 @@ export function TranscriptSearchBar({
   matchCount,
   activeMatchIndex,
   onStepMatch,
+  panelCounts,
   placeholder = "搜索原文或译文",
   ariaLabel = "搜索课堂原文或译文",
   className,
@@ -53,15 +63,6 @@ export function TranscriptSearchBar({
         placeholder={placeholder}
         aria-label={ariaLabel}
       />
-      {trimmed && (
-        <span
-          className="record-search-count"
-          role="status"
-          aria-live="polite"
-        >
-          {matchCount ? `${clampedIndex + 1}/${matchCount}` : "0/0"}
-        </span>
-      )}
       {query && (
         <button
           type="button"
@@ -72,6 +73,39 @@ export function TranscriptSearchBar({
         >
           <X size={15} aria-hidden="true" />
         </button>
+      )}
+      {trimmed && panelCounts && panelCounts.length > 0 && (
+        <div
+          className="record-search-pills"
+          role="group"
+          aria-label="各面板匹配数量"
+        >
+          {panelCounts.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={
+                "record-search-pill" +
+                (item.active ? " is-active" : "") +
+                (item.count === 0 ? " is-empty" : "")
+              }
+              aria-pressed={item.active}
+              disabled={item.count === 0}
+              onClick={item.onSelect}
+            >
+              {item.label} {item.count}
+            </button>
+          ))}
+        </div>
+      )}
+      {trimmed && (
+        <span
+          className="record-search-count"
+          role="status"
+          aria-live="polite"
+        >
+          {matchCount ? `${clampedIndex + 1}/${matchCount}` : "0/0"}
+        </span>
       )}
       <div className="record-search-nav">
         <button

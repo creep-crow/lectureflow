@@ -1,4 +1,9 @@
-import type { Segment } from "@/lib/classroom-types";
+import type {
+  Analysis,
+  SearchMatchSource,
+  SearchScope,
+  Segment,
+} from "@/lib/classroom-types";
 
 /**
  * Finds the segment whose `offset_ms` is closest to `targetMs`.
@@ -111,14 +116,163 @@ export function splitTextByQuery(
   return parts;
 }
 
-export type RecordDetailSearchParams = {
-  query: string;
-  timestampMs: number | null;
+export type TextRange = {
+  start: number;
+  end: number;
 };
 
 /**
- * Parses `q` (capped at 160 chars) and `t` (non-negative finite ms) from a
- * `/records/[id]` query string for deep-link search & timestamp handoff.
+ * Returns non-overlapping case-insensitive match ranges for `query` in `text`,
+ * matching `splitTextByQuery` semantics.
+ */
+export function findTextMatchRanges(text: string, query: string): TextRange[] {
+  const needle = query.trim();
+  if (!needle || !text) return [];
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const ranges: TextRange[] = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const found = lowerText.indexOf(lowerNeedle, cursor);
+    if (found === -1) break;
+    ranges.push({ start: found, end: found + needle.length });
+    cursor = found + needle.length;
+  }
+
+  return ranges;
+}
+
+const VALID_MATCH_SOURCES: ReadonlySet<string> = new Set<SearchMatchSource>([
+  "title",
+  "english",
+  "chinese",
+  "notes",
+  "summary",
+]);
+
+const VALID_SEARCH_SCOPES: ReadonlySet<string> = new Set<SearchScope>([
+  "all",
+  "transcript",
+  "notes",
+  "summary",
+]);
+
+export type RecordListView = "active" | "trash";
+
+export type RecordListUrlState = {
+  view: RecordListView;
+  scope: SearchScope;
+  search: string;
+  offset: number;
+};
+
+/**
+ * Strictly validates a `returnTo` query parameter as a same-origin path
+ * targeting `/records` (with optional query string) to prevent open redirects.
+ */
+export function validateRecordReturnTo(
+  raw: string | null | undefined,
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith("/records") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed, "http://localhost");
+    if (parsed.origin !== "http://localhost" || parsed.pathname !== "/records") {
+      return null;
+    }
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+export function parseRecordListSearchParams(
+  search: string,
+): RecordListUrlState {
+  const params = new URLSearchParams(search);
+  const view: RecordListView =
+    params.get("view") === "trash" ? "trash" : "active";
+  const rawScope = params.get("scope") ?? "";
+  const scope: SearchScope = VALID_SEARCH_SCOPES.has(rawScope)
+    ? (rawScope as SearchScope)
+    : "all";
+  const query = (params.get("q") ?? "").trim().slice(0, 160);
+  const rawOffset = params.get("offset");
+  let offset = 0;
+  if (rawOffset !== null && rawOffset.trim() !== "") {
+    const parsed = Number(rawOffset);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      offset = Math.floor(parsed);
+    }
+  }
+  return { view, scope, search: query, offset };
+}
+
+export function buildRecordListUrl(state: RecordListUrlState): string {
+  const params = new URLSearchParams();
+  if (state.view === "trash") params.set("view", "trash");
+  if (state.scope !== "all") params.set("scope", state.scope);
+  const trimmed = state.search.trim().slice(0, 160);
+  if (trimmed) params.set("q", trimmed);
+  if (state.offset > 0 && Number.isFinite(state.offset)) {
+    params.set("offset", String(Math.floor(state.offset)));
+  }
+  const qs = params.toString();
+  return qs ? `/records?${qs}` : "/records";
+}
+
+export type RecordDetailHrefOptions = {
+  search?: string;
+  offsetMs?: number | null;
+  source?: SearchMatchSource | null;
+  returnTo?: string | null;
+};
+
+export function buildRecordDetailHref(
+  classroomId: string,
+  options: RecordDetailHrefOptions = {},
+): string {
+  const params = new URLSearchParams();
+  const trimmedSearch = (options.search ?? "").trim().slice(0, 160);
+  if (trimmedSearch) params.set("q", trimmedSearch);
+  if (
+    options.offsetMs !== undefined &&
+    options.offsetMs !== null &&
+    Number.isFinite(options.offsetMs) &&
+    options.offsetMs >= 0
+  ) {
+    params.set("t", String(Math.floor(options.offsetMs)));
+  }
+  if (options.source && VALID_MATCH_SOURCES.has(options.source)) {
+    params.set("source", options.source);
+  }
+  const safeReturnTo = validateRecordReturnTo(options.returnTo);
+  if (safeReturnTo && safeReturnTo !== "/records") {
+    params.set("returnTo", safeReturnTo);
+  }
+  const qs = params.toString();
+  return qs ? `/records/${classroomId}?${qs}` : `/records/${classroomId}`;
+}
+
+export type RecordDetailSearchParams = {
+  query: string;
+  timestampMs: number | null;
+  source: SearchMatchSource | null;
+  returnTo: string | null;
+};
+
+/**
+ * Parses `q` (capped at 160 chars), `t` (non-negative finite ms), `source`,
+ * and validated `returnTo` from a `/records/[id]` query string.
  */
 export function parseRecordDetailSearchParams(
   search: string,
@@ -133,5 +287,143 @@ export function parseRecordDetailSearchParams(
       timestampMs = Math.floor(parsed);
     }
   }
-  return { query: rawQuery, timestampMs };
+  const rawSource = params.get("source") ?? "";
+  const source: SearchMatchSource | null = VALID_MATCH_SOURCES.has(rawSource)
+    ? (rawSource as SearchMatchSource)
+    : null;
+  const returnTo = validateRecordReturnTo(params.get("returnTo"));
+  return { query: rawQuery, timestampMs, source, returnTo };
+}
+
+export type DetailSearchPanel = "transcript" | "summary" | "notes";
+
+export type DetailSearchMatch =
+  | {
+      panel: "transcript";
+      segmentIndex: number;
+      segmentId: string;
+    }
+  | {
+      panel: "summary";
+      analysisId: string;
+      /** Match index within the analysis (title matches first, then content matches). */
+      matchIndex: number;
+    }
+  | {
+      panel: "notes";
+      start: number;
+      end: number;
+      matchIndex: number;
+    };
+
+export type DetailSearchResult = {
+  matches: DetailSearchMatch[];
+  counts: Record<DetailSearchPanel, number>;
+  firstIndexByPanel: Record<DetailSearchPanel, number>;
+};
+
+export function buildDetailSearchMatches(params: {
+  segments: readonly Segment[];
+  analyses: readonly Pick<Analysis, "id" | "title" | "content">[];
+  notes: string;
+  query: string;
+}): DetailSearchResult {
+  const needle = params.query.trim();
+  const counts: Record<DetailSearchPanel, number> = {
+    transcript: 0,
+    summary: 0,
+    notes: 0,
+  };
+  const firstIndexByPanel: Record<DetailSearchPanel, number> = {
+    transcript: -1,
+    summary: -1,
+    notes: -1,
+  };
+  if (!needle) {
+    return { matches: [], counts, firstIndexByPanel };
+  }
+
+  const matches: DetailSearchMatch[] = [];
+
+  const segmentIndices = findMatchingSegmentIndices(params.segments, needle);
+  if (segmentIndices.length > 0) {
+    firstIndexByPanel.transcript = matches.length;
+    counts.transcript = segmentIndices.length;
+    for (const segIdx of segmentIndices) {
+      const seg = params.segments[segIdx];
+      if (seg) {
+        matches.push({
+          panel: "transcript",
+          segmentIndex: segIdx,
+          segmentId: seg.id,
+        });
+      }
+    }
+  }
+
+  for (const analysis of params.analyses) {
+    const titleMatches = findTextMatchRanges(analysis.title, needle).length;
+    const contentMatches = findTextMatchRanges(analysis.content, needle).length;
+    const totalForAnalysis = titleMatches + contentMatches;
+    if (totalForAnalysis > 0) {
+      if (firstIndexByPanel.summary === -1) {
+        firstIndexByPanel.summary = matches.length;
+      }
+      counts.summary += totalForAnalysis;
+      for (let i = 0; i < totalForAnalysis; i++) {
+        matches.push({
+          panel: "summary",
+          analysisId: analysis.id,
+          matchIndex: i,
+        });
+      }
+    }
+  }
+
+  const noteRanges = findTextMatchRanges(params.notes, needle);
+  if (noteRanges.length > 0) {
+    firstIndexByPanel.notes = matches.length;
+    counts.notes = noteRanges.length;
+    for (let i = 0; i < noteRanges.length; i++) {
+      matches.push({
+        panel: "notes",
+        start: noteRanges[i].start,
+        end: noteRanges[i].end,
+        matchIndex: i,
+      });
+    }
+  }
+
+  return { matches, counts, firstIndexByPanel };
+}
+
+export function sourceToDetailPanel(
+  source: SearchMatchSource | null | undefined,
+): DetailSearchPanel | null {
+  if (source === "summary") return "summary";
+  if (source === "notes") return "notes";
+  if (source === "english" || source === "chinese") return "transcript";
+  return null;
+}
+
+export function resolveInitialDetailMatchIndex(
+  result: DetailSearchResult,
+  options: {
+    source?: SearchMatchSource | null;
+    timestampSegmentId?: string | null;
+  } = {},
+): number {
+  if (!result.matches.length) return -1;
+  if (options.timestampSegmentId) {
+    const tsIdx = result.matches.findIndex(
+      (m) =>
+        m.panel === "transcript" && m.segmentId === options.timestampSegmentId,
+    );
+    if (tsIdx >= 0) return tsIdx;
+  }
+  const preferredPanel = sourceToDetailPanel(options.source);
+  if (preferredPanel && result.firstIndexByPanel[preferredPanel] >= 0) {
+    return result.firstIndexByPanel[preferredPanel];
+  }
+  return 0;
 }
