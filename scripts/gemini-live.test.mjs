@@ -1529,6 +1529,89 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
   }
 });
 
+test("useClassroom stays in idle and ignores late live events after an internal stopped clears recorder.current", async () => {
+  const env = setupBrowserEnv();
+  const mockChunksUrl = asModule(`
+    export const instances = [];
+    export class GeminiChunks {
+      constructor(callbacks) {
+        this.callbacks = callbacks;
+        instances.push(this);
+      }
+      async start() {
+        this.callbacks.onState("live");
+      }
+      async startWithMic() {
+        this.callbacks.onState("live");
+      }
+      isCaptureActive() {
+        return true;
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        this.callbacks.onState("stopped");
+      }
+      async cleanup() {
+        this.callbacks.onState("stopped");
+      }
+    }
+  `);
+  const mockChunksMod = await import(mockChunksUrl);
+  const classroomBase = {
+    id: "cls-late-live-guard",
+    title: "Late Live Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+
+  const mounted = await mountUseClassroom({
+    geminiChunksModuleUrl: mockChunksUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomBase;
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        const err = new Error("503 Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      return {};
+    },
+  });
+
+  try {
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "live");
+    assert.equal(mounted.current.fallbackActive, true);
+    assert.equal(mockChunksMod.instances.length, 1);
+
+    // Internal chunked stop emits "stopped" and clears recorder.current.
+    mockChunksMod.instances[0].callbacks.onState("stopped");
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "idle");
+    assert.equal(mounted.current.fallbackActive, false);
+
+    // Even if a stale callback attempts to emit "live" after "stopped", status must stay "idle".
+    mockChunksMod.instances[0].callbacks.onState("live");
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.status,
+      "idle",
+      "useClassroom must ignore late live events after stopped",
+    );
+    assert.equal(mounted.current.fallbackActive, false);
+  } finally {
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("Live view rename preserves local segments_revision for polling and coordinates pending notes, intentional clears, and 409 retries", async () => {
   const env = setupBrowserEnv();
   const requests = [];
