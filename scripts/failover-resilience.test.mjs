@@ -1955,3 +1955,635 @@ test("app/api/gemini/transcribe preserves parseTranscribeResponse and recordProv
     globalThis.fetch = originalFetch;
   }
 });
+
+test("GeminiFailoverController does not call onError on enterFallback, emits exhausted after 5 failed probes, and allows manual retryLiveNow handoff without losing buffered audio", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const errors = [];
+  const finals = [];
+  let tokenCalls = 0;
+  let allowLiveRecovery = false;
+  let slowChunkStartedResolve;
+  const slowChunkStarted = new Promise((r) => {
+    slowChunkStartedResolve = r;
+  });
+  let finishSlowChunk;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLiveRecovery) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "manual-recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          slowChunkStartedResolve();
+          finishSlowChunk = resolve;
+        }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [1, 1, 1, 1, 1],
+      maxProbes: 5,
+      sleep: async () => {
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(
+      errors.length,
+      0,
+      "automatic failover must not route notice through onError",
+    );
+    assert.ok(
+      modeEvents.some(
+        (m) =>
+          m.activeMode === "chunks" &&
+          m.fallbackActive === true &&
+          m.probeState === "probing",
+      ),
+      "enterFallback should emit probeState: probing",
+    );
+
+    // Wait for all 5 background probes to exhaust.
+    const deadline = Date.now() + 2000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(
+      errors.length,
+      0,
+      "probe exhaustion must not emit destructive onError",
+    );
+    assert.equal(modeEvents.at(-1).probeState, "exhausted");
+    assert.equal(modeEvents.at(-1).probeAttempt, 5);
+    assert.equal(tokenCalls, 6, "1 initial + 5 background probe attempts");
+
+    // Emit speech in chunked mode so a chunk is draining during manual retry handoff.
+    fake.sendSpeechFrames(60, 0x11);
+    await slowChunkStarted;
+
+    // Trigger concurrent manual retryLiveNow calls once Live recovers.
+    allowLiveRecovery = true;
+    const [okA, okB] = await Promise.all([
+      controller.retryLiveNow(),
+      controller.retryLiveNow(),
+    ]);
+    assert.equal(okA, true);
+    assert.equal(okB, true);
+    assert.equal(
+      tokenCalls,
+      7,
+      "concurrent retryLiveNow calls must share a single Live connection check",
+    );
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(controller.currentProbeState, "idle");
+    assert.equal(
+      fake.getUserMediaCalls,
+      1,
+      "manual retryLiveNow must hand off existing mic without reopening",
+    );
+    assert.ok(
+      modeEvents.some((m) => m.probeState === "manual_retrying"),
+      "manual retry must emit manual_retrying while connecting",
+    );
+    assert.equal(modeEvents.at(-1).activeMode, "live");
+    assert.equal(modeEvents.at(-1).probeState, "idle");
+
+    // Live final emitted while chunked job drains must preserve segment order.
+    const recoveredSocket = fake.sockets.at(-1);
+    recoveredSocket.message({
+      serverContent: {
+        inputTranscription: { text: "Live segment after manual retry" },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, []);
+
+    finishSlowChunk("Chunked segment before manual retry");
+    await tick();
+    await tick();
+    assert.deepEqual(finals, [
+      "Chunked segment before manual retry",
+      "Live segment after manual retry",
+    ]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController emits auth_failed when background probe or manual retry hits isAuthFailure", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const errors = [];
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        const authErr = new Error("Gemini：密钥无效或没有模型访问权限（401）。");
+        authErr.status = 401;
+        throw authErr;
+      },
+      transcribe: async () => "Chunked fallback",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [1, 1, 1, 1, 1],
+      maxProbes: 5,
+      sleep: async () => {
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    const deadline = Date.now() + 2000;
+    while (
+      controller.currentProbeState !== "auth_failed" &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(controller.currentProbeState, "auth_failed");
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(
+      tokenCalls,
+      2,
+      "probing must stop immediately after first auth failure",
+    );
+    assert.equal(errors.length, 0);
+    assert.equal(modeEvents.at(-1).probeState, "auth_failed");
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController guards retryLiveNow during an in-flight background probe and aborts sleeping probe timers", async () => {
+  const fake = setupFakeBrowser();
+  let tokenCalls = 0;
+  let releaseInFlightProbe;
+  const inFlightProbeStarted = new Promise((r) => {
+    releaseInFlightProbe = r;
+  });
+  let finishInFlightProbe;
+  let sleepAbortCount = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          const err = new Error("503");
+          err.status = 503;
+          throw err;
+        }
+        if (tokenCalls === 2) {
+          releaseInFlightProbe();
+          return await new Promise((_, reject) => {
+            finishInFlightProbe = () => {
+              const err = new Error("503");
+              err.status = 503;
+              reject(err);
+            };
+          });
+        }
+        return {
+          token: "manual-ok",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [1, 60000],
+      maxProbes: 2,
+      sleep: (ms, signal) => {
+        if (ms <= 1) return tick();
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            sleepAbortCount++;
+            resolve();
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    await inFlightProbeStarted;
+
+    // While background probe connectOnly() is in flight, retryLiveNow must return false without starting a second connection.
+    const blocked = await controller.retryLiveNow();
+    assert.equal(blocked, false);
+    assert.equal(tokenCalls, 2);
+
+    // Finish the in-flight probe with 503 -> loop enters second sleep (60s).
+    finishInFlightProbe();
+    await tick();
+    await tick();
+
+    // Now manual retryLiveNow aborts the sleeping probe timer and connects cleanly.
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+    assert.equal(sleepAbortCount, 1, "pending probe timer must be aborted");
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(controller.currentProbeState, "idle");
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController guards retryLiveNow until delayed chunks.start() mic permission resolves", async () => {
+  const fake = setupFakeBrowser();
+  const states = [];
+  const modeEvents = [];
+  let tokenCalls = 0;
+  let releaseGetUserMedia;
+  const originalGetUserMedia = navigator.mediaDevices.getUserMedia;
+  let getUserMediaStartedResolve;
+  const getUserMediaStarted = new Promise((r) => {
+    getUserMediaStartedResolve = r;
+  });
+  navigator.mediaDevices.getUserMedia = async () => {
+    getUserMediaStartedResolve();
+    await new Promise((resolve) => {
+      releaseGetUserMedia = resolve;
+    });
+    return originalGetUserMedia();
+  };
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-after-mic-ready",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "Chunked fallback",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    const startPromise = controller.start();
+    await getUserMediaStarted;
+
+    // Fallback mode is active, but chunks.start() is still awaiting mic permission.
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(states.at(-1), "connecting");
+
+    // Manual retry MUST be rejected while mic startup is still pending.
+    const earlyRetry = await controller.retryLiveNow();
+    assert.equal(
+      earlyRetry,
+      false,
+      "retryLiveNow must return false before chunks.start() finishes",
+    );
+    assert.equal(
+      tokenCalls,
+      1,
+      "early retry must not attempt a Live connection while mic permission is pending",
+    );
+    assert.equal(fake.sockets.length, 0);
+
+    // Resolve mic permission -> chunks.start() completes and capture becomes live.
+    releaseGetUserMedia();
+    await startPromise;
+    assert.equal(fake.getUserMediaCalls, 1);
+    assert.equal(fake.track.stopped, false, "mic must stay running after startup");
+    assert.equal(states.at(-1), "live");
+
+    // Now manual retry succeeds and hands off the active mic to Live without releasing it.
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(fake.getUserMediaCalls, 1, "mic must be handed off without reopening");
+    assert.equal(
+      fake.track.stopped,
+      false,
+      "mic must remain active after handoff to Live",
+    );
+
+    const liveSocket = fake.sockets.at(-1);
+    assert.ok(liveSocket);
+    const sentBefore = liveSocket.sent.length;
+    fake.sendSpeechFrames(3, 0x22);
+    assert.ok(
+      liveSocket.sent.length > sentBefore,
+      "speech frames after handoff must stream into active Live socket",
+    );
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController preserves strict segment order across repeated failovers and retries during a slow drain", async () => {
+  const fake = setupFakeBrowser();
+  const finals = [];
+  let tokenCalls = 0;
+  let allowLive = false;
+  const transcribeResolvers = [];
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLive) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `live-token-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          transcribeResolvers.push(resolve);
+        }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 20 },
+    },
+  );
+
+  try {
+    // Fallback 1 starts and queues slow chunk A.
+    await controller.start();
+    assert.equal(controller.isFallbackActive, true);
+    fake.sendSpeechFrames(60, 0x11);
+    await tick();
+    assert.equal(transcribeResolvers.length, 1, "chunk A should be in flight");
+    const resolveA = transcribeResolvers[0];
+
+    // Manual retry 1 succeeds while A is still pending; Live 1 emits final B (deferred).
+    allowLive = true;
+    assert.equal(await controller.retryLiveNow(), true);
+    const liveSocket1 = fake.sockets.at(-1);
+    liveSocket1.message({
+      serverContent: { inputTranscription: { text: "B: live after retry 1" } },
+    });
+    await tick();
+    assert.deepEqual(finals, [], "B must remain deferred behind slow chunk A");
+
+    // Second fallback while A is STILL pending -> chunks2 queues chunk C.
+    liveSocket1.message({ error: { message: "transient error 2" } });
+    await tick();
+    assert.equal(controller.isFallbackActive, true);
+    fake.sendSpeechFrames(60, 0x22);
+    await tick();
+    assert.equal(transcribeResolvers.length, 2, "chunk C should be in flight");
+    const resolveC = transcribeResolvers[1];
+
+    // Manual retry 2 succeeds while A and C are pending; Live 2 emits final D (deferred).
+    assert.equal(await controller.retryLiveNow(), true);
+    const liveSocket2 = fake.sockets.at(-1);
+    liveSocket2.message({
+      serverContent: { inputTranscription: { text: "D: live after retry 2" } },
+    });
+    await tick();
+    assert.deepEqual(finals, [], "D must remain deferred behind A, B, and C");
+
+    // Chunk C finishes BEFORE chunk A -> must NOT emit out of order ahead of A and B.
+    resolveC("C: chunked fallback 2");
+    await tick();
+    await tick();
+    assert.deepEqual(
+      finals,
+      [],
+      "C must stay buffered behind slow chunk A and deferred Live final B",
+    );
+
+    // Chunk A finishes -> A, B, C, D must flush in strict chronological order.
+    resolveA("A: chunked fallback 1");
+    await tick();
+    await tick();
+    assert.deepEqual(finals, [
+      "A: chunked fallback 1",
+      "B: live after retry 1",
+      "C: chunked fallback 2",
+      "D: live after retry 2",
+    ]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController stop() awaits all overlapping drains across repeated failovers and emits no late finals after stopped", async () => {
+  const fake = setupFakeBrowser();
+  const timeline = [];
+  let tokenCalls = 0;
+  let allowLive = false;
+  const transcribeResolvers = [];
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLive) {
+          const err = new Error("503");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `live-token-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          transcribeResolvers.push(resolve);
+        }),
+      onFinal: (text) => timeline.push(`final:${text}`),
+      onInterim() {},
+      onState: (s) => {
+        if (s === "stopped") timeline.push("state:stopped");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { finalizationTimeoutMs: 20 },
+    },
+  );
+
+  try {
+    // Fallback 1 -> slow chunk A
+    await controller.start();
+    fake.sendSpeechFrames(60, 0x11);
+    await tick();
+    const resolveA = transcribeResolvers[0];
+
+    // Retry 1 -> Live final B deferred
+    allowLive = true;
+    assert.equal(await controller.retryLiveNow(), true);
+    const liveSocket1 = fake.sockets.at(-1);
+    liveSocket1.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+
+    // Fallback 2 -> slow chunk C
+    liveSocket1.message({ error: { message: "transient error 2" } });
+    await tick();
+    fake.sendSpeechFrames(60, 0x22);
+    await tick();
+    const resolveC = transcribeResolvers[1];
+
+    // Retry 2 -> Live final D deferred
+    assert.equal(await controller.retryLiveNow(), true);
+    const liveSocket2 = fake.sockets.at(-1);
+    liveSocket2.message({
+      serverContent: { inputTranscription: { text: "D" } },
+    });
+    await tick();
+
+    // Call stop() while BOTH A (older drain) and C (newer drain) are still pending.
+    let stopResolved = false;
+    const stopPromise = controller.stop().then(() => {
+      stopResolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      stopResolved,
+      false,
+      "stop() must wait for all earlier and newer draining chunks",
+    );
+    assert.deepEqual(timeline, []);
+
+    // Resolve C first: still waiting for A.
+    resolveC("C");
+    await tick();
+    await tick();
+    assert.equal(stopResolved, false, "stop() must still wait for older drain A");
+    assert.deepEqual(timeline, []);
+
+    // Resolve A: A, B, C, D must all emit in order BEFORE state:stopped, and stop() resolves.
+    resolveA("A");
+    await stopPromise;
+    assert.equal(stopResolved, true);
+    assert.deepEqual(timeline, [
+      "final:A",
+      "final:B",
+      "final:C",
+      "final:D",
+      "state:stopped",
+    ]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Failover UI wiring renders calm info bar retry/settings controls and keeps mobile fallback badge visible", async () => {
+  const [pageSource, cssSource] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(pageSource, /自动降级 · 分段转写（后台恢复已停止）/);
+  assert.match(pageSource, /自动降级 · 分段转写（Live 认证失败，恢复已停止）/);
+  assert.match(pageSource, /重试实时转写/);
+  assert.match(pageSource, /打开连接设置/);
+  assert.match(pageSource, /c\.retryLiveNow\(\)/);
+  assert.match(
+    pageSource,
+    /c\.status === "live" \?\s*\(\s*<button[\s\S]*?capture-retry-btn/,
+    "info bar manual retry button must be gated on c.status === 'live'",
+  );
+  assert.match(
+    cssSource,
+    /\.session-badges\s*>\s*span:last-child:not\(\.badge-fallback\)/,
+  );
+});
+
