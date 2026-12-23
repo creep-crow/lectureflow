@@ -16,6 +16,9 @@ async function compile(path) {
   ).outputText;
 }
 const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
+const { TranslationKeyPool } = await import(
+  moduleUrl(await compile("../lib/translation-key-pool.ts"))
+);
 const {
   FastTranslator,
   completedContext,
@@ -2106,4 +2109,303 @@ test("previousDisplayUnit joins split abbreviations before hasCompleteSentenceEn
   } finally {
     g.translator.dispose();
   }
+});
+
+test("FastTranslator schedules automatic post-cooldown recovery for retryable errors, keeps pending non-zero, and fast-fails 4xx", async () => {
+  let attempts = 0;
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: async (fragment) => {
+        if (fragment.id === "fatal") {
+          throw Object.assign(new Error("bad request"), { status: 400 });
+        }
+        attempts++;
+        if (attempts === 1) {
+          throw Object.assign(new Error("rate limited"), {
+            status: 429,
+            retryAfterMs: 30,
+          });
+        }
+        return "自动恢复译文";
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 20, recoveryMaxMs: 200, maxAutoRetries: 3 },
+  );
+  try {
+    f.append("fatal", "Bad request sentence.");
+    await delay();
+    assert.equal(f.errors.length, 1);
+    assert.deepEqual(f.errors[0][1], ["fatal"]);
+    assert.equal(f.errors[0][2], "draft");
+
+    f.append("ok1", "Transient rate limit sentence.");
+    await delay();
+    // While awaiting automatic recovery, pending draft count stays non-zero and no terminal error is emitted.
+    assert.equal(f.counts.at(-1)[0], 1);
+    assert.equal(f.errors.length, 1);
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(f.rows().find((r) => r.id === "ok1")?.chinese, "自动恢复译文");
+    assert.equal(attempts, 2);
+    assert.equal(f.counts.at(-1)[0], 0);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Scenario 1A: Single-key pool with HTTP 429 Retry-After completes all 25 burst segments with 0 permanent drops", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 300,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  let injected429 = false;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (!injected429) {
+            injected429 = true;
+            throw Object.assign(new Error("Too Many Requests"), {
+              status: 429,
+              headers: new Headers({ "Retry-After": "0.04" }),
+            });
+          }
+          const num = fragment.id.slice(1);
+          return `第 ${num} 段是完整句子。`;
+        }),
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 25, recoveryMaxMs: 200, finishDrainBudgetMs: 1_000 },
+  );
+  try {
+    const startedAt = Date.now();
+    for (let i = 1; i <= 25; i++) {
+      f.append(`s${i}`, `Segment number ${i} is a complete sentence.`);
+    }
+    await f.translator.finish();
+    const elapsed = Date.now() - startedAt;
+    assert.equal(injected429, true);
+    assert.equal(f.rows().length, 25);
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 25 segments must be translated with 0 permanent drops",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+    assert.ok(elapsed < 2_000, `expected recovery well under 30s blackout, got ${elapsed}ms`);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Scenario 1B: finish() called during HTTP 503 cooldown waits for recovery and completes all 6 segments with 0 gaps", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 20, // Force pool to reject into FastTranslator scheduled recovery
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const outageUntil = Date.now() + 90;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (Date.now() < outageUntil) {
+            throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+          }
+          const num = fragment.id.slice(1);
+          return `第 ${num} 句课堂恢复译文。`;
+        }),
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 30,
+      recoveryMaxMs: 200,
+      maxAutoRetries: 5,
+      finishDrainBudgetMs: 1_000,
+    },
+  );
+  try {
+    for (let i = 1; i <= 6; i++) {
+      f.append(`b${i}`, `Lecture sentence ${i} finishes cleanly.`);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    // During cooldown before finish(), pending count must stay non-zero (navigation guard active).
+    assert.ok(f.counts.at(-1)[0] > 0, "pending drafts must stay non-zero during cooldown recovery");
+
+    await f.translator.finish();
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 6 segments must be translated before finish() resolves",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+    assert.equal(f.counts.at(-1)[0], 0);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Scenario 1C: Two-key pool with 503 blip completes all 25 burst segments with 0 permanent drops", async () => {
+  const pool = new TranslationKeyPool(["k1", "k2"], 2, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 300,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const blipUntil = Date.now() + 45;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (Date.now() < blipUntil) {
+            throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+          }
+          const num = fragment.id.slice(1);
+          return `双密钥第 ${num} 句译文。`;
+        }),
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 25, recoveryMaxMs: 200, finishDrainBudgetMs: 1_000 },
+  );
+  try {
+    for (let i = 1; i <= 25; i++) {
+      f.append(`m${i}`, `Multi-key sentence ${i} is complete.`);
+    }
+    await f.translator.finish();
+    assert.equal(f.rows().length, 25);
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 25 segments must complete with 0 permanent drops",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Prolonged outage exceeding finishDrainBudgetMs resolves within budget, sets translationError, and reports via onError", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 35,
+    maxWaitMs: 20,
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const reportedIds = new Set();
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: () =>
+        pool.run(async () => {
+          throw Object.assign(new Error("Provider down"), { status: 503 });
+        }),
+      onError: (message, ids, stage) => {
+        f.errors.push([message, ids, stage]);
+        for (const id of ids) reportedIds.add(id);
+        f.setRows(
+          f.rows().map((row) =>
+            ids.includes(row.id) ? { ...row, translationError: true } : row,
+          ),
+        );
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 30,
+      recoveryMaxMs: 200,
+      maxAutoRetries: 10,
+      finishDrainBudgetMs: 110,
+    },
+  );
+  try {
+    f.append("p1", "First outage sentence.");
+    f.append("p2", "Second outage sentence.");
+    f.append("p3", "Third outage sentence.");
+    await delay();
+
+    const finishStartedAt = Date.now();
+    await f.translator.finish();
+    const finishDuration = Date.now() - finishStartedAt;
+
+    assert.ok(
+      finishDuration < 500,
+      `finish() must resolve within bounded drain budget, took ${finishDuration}ms`,
+    );
+    assert.ok(f.errors.length > 0, "onError must be invoked when drain budget expires");
+    assert.deepEqual([...reportedIds].sort(), ["p1", "p2", "p3"]);
+    assert.ok(
+      f.rows().every((row) => row.translationError === true && row.chinese === ""),
+      "all untranslated segments must preserve translationError: true",
+    );
+    assert.ok(
+      ["p1", "p2", "p3"].every((id) => f.translator.has(id)),
+      "failed items remain tracked for explicit retry",
+    );
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("FastTranslator.dispose() cancels active recovery timers and unblocks in-flight finish()", async () => {
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: async () => {
+        throw Object.assign(new Error("Service Unavailable"), {
+          status: 503,
+          retryAfterMs: 10_000,
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 10_000,
+      recoveryMaxMs: 20_000,
+      maxAutoRetries: 3,
+      finishDrainBudgetMs: 15_000,
+    },
+  );
+  f.append("d1", "Disposed while recovering.");
+  await delay();
+  const startedAt = Date.now();
+  const finishing = f.translator.finish();
+  await delay();
+  f.translator.dispose();
+  await finishing;
+  assert.ok(
+    Date.now() - startedAt < 500,
+    "dispose() must unblock finish() immediately without waiting for recovery timer",
+  );
 });

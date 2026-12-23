@@ -243,11 +243,13 @@ export function useClassroom() {
       keys,
       config.translationConcurrency,
     ]);
-    if (keyPool.current?.signature !== signature)
+    if (keyPool.current?.signature !== signature) {
+      keyPool.current?.pool.dispose?.();
       keyPool.current = {
         signature,
         pool: new TranslationKeyPool(keys, config.translationConcurrency),
       };
+    }
     return keyPool.current.pool;
   }, []);
   const publishLevel = useCallback((next: number) => {
@@ -831,6 +833,8 @@ export function useClassroom() {
     semantic.current?.dispose();
     semantic.current = null;
     semanticId.current = "";
+    keyPool.current?.pool.dispose?.();
+    keyPool.current = null;
     pendingRef.current = 0;
     setTranslationPending(0);
     setDraftPending(0);
@@ -915,6 +919,8 @@ export function useClassroom() {
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
       semantic.current?.dispose();
+      keyPool.current?.pool.dispose?.();
+      keyPool.current = null;
       journalRef.current?.close();
     };
   }, [
