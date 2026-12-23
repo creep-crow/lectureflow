@@ -435,6 +435,30 @@ h1 > span {
   align-items: center;
   gap: 6px;
 }
+.transcript-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.toolbar-inline-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid #c9dcd1;
+  background: #eef5f0;
+  color: #236b52;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.toolbar-inline-btn:hover:not(:disabled) {
+  background: #e1efe6;
+}
+.toolbar-inline-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .follow-paused-label {
   color: var(--text-muted);
   font-size: 11px;
@@ -448,6 +472,9 @@ h1 > span {
 }
 .status-dot.active {
   background: #70a686;
+}
+.status-dot.fallback {
+  background: #d97706;
 }
 .transcript-body {
   position: relative;
@@ -1197,9 +1224,26 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   }
   .session-bar {
     padding: 12px;
-    gap: 9px;
+    gap: 8px;
+    flex-wrap: wrap;
   }
-  .session-badges > span:last-child {
+  .session-name {
+    min-width: 0;
+    flex: 1 1 110px;
+  }
+  .session-bar .classroom-select {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 13px;
+  }
+  .session-badges {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .session-badges > span:last-child:not(.badge-fallback) {
+    display: none;
+  }
+  .session-badges:has(.badge-fallback) > span:first-child {
     display: none;
   }
   .session-name strong {
@@ -1214,6 +1258,10 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   }
   .session-badges > span {
     padding: 5px;
+  }
+  .session-badges > span.badge-fallback {
+    padding: 4px 8px;
+    border-radius: 999px;
   }
   .transcript-panel {
     height: auto;
@@ -1380,9 +1428,20 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   justify-content: space-between;
   gap: 12px;
   padding: 9px 20px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
   border-top: 1px solid #e8ede4;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.capture-alert-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.capture-alert-icon {
+  color: #236b52;
   flex-shrink: 0;
 }
 .capture-alert-bar.is-stalled {
@@ -1391,9 +1450,9 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   border-top-color: #f0d7b8;
 }
 .capture-alert-bar.is-info {
-  background: #f3f8f4;
-  color: #2f5c47;
-  border-top-color: #dce9df;
+  background: #eef5f0;
+  color: #2a4d3c;
+  border-top-color: #dce8e0;
 }
 .capture-alert-actions {
   display: flex;
@@ -1402,22 +1461,40 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   flex-shrink: 0;
 }
 .capture-resume-btn,
+.capture-retry-btn,
 .capture-dismiss-btn {
-  padding: 4px 10px;
-  border-radius: 6px;
+  padding: 5px 11px;
+  border-radius: 7px;
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
 }
 .capture-resume-btn {
   background: #9c5618;
   color: #fff;
   border: 1px solid #8a4b14;
 }
+.capture-retry-btn {
+  background: #236b52;
+  color: #fff;
+  border: 1px solid #236b52;
+}
+.capture-retry-btn:hover:not(:disabled) {
+  background: #1b5440;
+  border-color: #1b5440;
+}
+.capture-retry-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .capture-dismiss-btn {
-  background: transparent;
-  color: inherit;
-  border: 1px solid currentColor;
+  background: #fff;
+  color: #45544b;
+  border: 1px solid #cfd9d2;
+}
+.capture-dismiss-btn:hover {
+  background: #f4f7f5;
 }
 .settings-dialog {
   max-height: 90vh;
