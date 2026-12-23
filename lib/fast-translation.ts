@@ -188,7 +188,11 @@ function collectRefinementSlice(
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
-    if (!unitHasDirty && unit.translation_group?.length) break;
+    if (
+      !unitHasDirty &&
+      (unit.translation_group?.length || isStandaloneSentence(unit.english))
+    )
+      break;
     if (
       englishSize + nextEnglishSize > 12000 ||
       chineseSize + nextChineseSize > 32000
