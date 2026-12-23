@@ -136,11 +136,7 @@ export default function RecordDetail() {
     canGenerate: summaryDisabledReason === null,
     settings,
     configured,
-    onBeforeGenerate: async () => {
-      if (notes.dirty) {
-        await notes.flush();
-      }
-    },
+    onBeforeGenerate: () => notes.flush(),
     onAnalysisSaved: (analysis) => {
       setData((prev) =>
         prev
@@ -636,7 +632,7 @@ export default function RecordDetail() {
                   <div className="record-summary-empty">
                     <p className="record-placeholder">
                       还没有保存的课堂总结。点击上方“生成总结”即可用已配置的 AI
-                      模型一键梳理本堂课转写与笔记，也可连接外部 MCP 助手。
+                      模型一键梳理本堂课转写与笔记，也可连接外部 AI 助手。
                     </p>
                   </div>
                 )}

@@ -1538,6 +1538,12 @@ details summary {
   line-height: 1.6;
   color: var(--text-muted);
 }
+.summary-disclosure-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
 .summary-progress-banner {
   display: flex;
   align-items: center;

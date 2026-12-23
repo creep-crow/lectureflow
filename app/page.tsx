@@ -454,11 +454,7 @@ export default function Home() {
     canGenerate: summaryDisabledReason === null,
     settings: c.settings,
     configured,
-    onBeforeGenerate: async () => {
-      if (c.dirty) {
-        await c.flushNotes();
-      }
-    },
+    onBeforeGenerate: () => c.flushNotes(),
     onAnalysisSaved: c.prependAnalysis,
   });
   function openSummarySettings() {
@@ -1062,6 +1058,7 @@ export default function Home() {
                       onStop={summary.stop}
                       onOpenSettings={openSummarySettings}
                       onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
                       layout="sidebar"
                     />
                     <div
@@ -1124,6 +1121,7 @@ export default function Home() {
                       onStop={summary.stop}
                       onOpenSettings={openSummarySettings}
                       onOpenMcp={() => openMcp(true)}
+                      onOpenNotes={revealNotesPanel}
                       layout="sidebar"
                     />
                     <small>Gemini 转写 · 所选模型翻译 · 内置 AI 总结</small>

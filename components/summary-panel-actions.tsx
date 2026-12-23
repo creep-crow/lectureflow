@@ -10,7 +10,13 @@ import {
   Square,
 } from "lucide-react";
 import type { RecoveryError } from "@/lib/classroom-client";
-import type { SummaryProgressState } from "@/hooks/use-classroom-summary";
+import {
+  NOTES_SYNC_BLOCKED_CODE,
+  type SummaryProgressState,
+} from "@/hooks/use-classroom-summary";
+
+export const SUMMARY_DATA_DISCLOSURE =
+  "生成总结会将本堂课的转写内容与个人笔记发送至当前已配置的翻译 / LLM 服务商。";
 
 export function formatSummaryProgressText(
   progress: SummaryProgressState,
@@ -50,6 +56,7 @@ export interface SummaryActionControlsProps {
   onStop: () => void;
   onOpenSettings: () => void;
   onOpenMcp: () => void;
+  onOpenNotes?: () => void;
   layout?: "sidebar" | "record";
 }
 
@@ -65,6 +72,7 @@ export function SummaryActionControls({
   onStop,
   onOpenSettings,
   onOpenMcp,
+  onOpenNotes,
   layout = "sidebar",
 }: SummaryActionControlsProps) {
   const isEmpty = !hasAnalyses;
@@ -105,9 +113,11 @@ export function SummaryActionControls({
           onClick={onOpenMcp}
         >
           <Plug size={14} aria-hidden="true" />
-          连接外部 MCP 助手
+          连接外部 AI 助手
         </button>
       </div>
+
+      <p className="summary-disclosure-text">{SUMMARY_DATA_DISCLOSURE}</p>
 
       {disabled && disabledReason && !generating && (
         <p className="summary-helper-text" role="status">
@@ -156,6 +166,15 @@ export function SummaryActionControls({
             <AlertCircle size={15} aria-hidden="true" />
             <span>{error.message}</span>
           </div>
+          {onOpenNotes && error.code === NOTES_SYNC_BLOCKED_CODE && (
+            <button
+              type="button"
+              className="outline-btn summary-settings-btn"
+              onClick={onOpenNotes}
+            >
+              前往我的笔记
+            </button>
+          )}
         </div>
       )}
     </div>

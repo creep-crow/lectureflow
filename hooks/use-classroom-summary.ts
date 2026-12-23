@@ -41,12 +41,35 @@ function emptyState(classroomId: string | null): ScopedSummaryState {
   };
 }
 
+export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
+
+export const NOTES_SYNC_BLOCKED_MESSAGE =
+  "未能同步个人笔记，已取消本次总结，避免将旧版或已删除的笔记发送给模型。请先在“我的笔记”中解决冲突或重新保存（若登录已过期请先重新连接登录），保存成功后再重新生成总结。";
+
+function buildNotesSyncBlockedError(err?: unknown): RecoveryError {
+  if (err === undefined) {
+    return {
+      code: NOTES_SYNC_BLOCKED_CODE,
+      message: NOTES_SYNC_BLOCKED_MESSAGE,
+    };
+  }
+  const base = toRecoveryError(err, "个人笔记同步失败。");
+  const detail = base.message.trim();
+  return {
+    ...base,
+    code: NOTES_SYNC_BLOCKED_CODE,
+    message: detail
+      ? `未能同步个人笔记（${detail}），已取消本次总结，避免将旧版或已删除的笔记发送给模型。请先在“我的笔记”中解决冲突或重新保存，保存成功后再重新生成总结。`
+      : NOTES_SYNC_BLOCKED_MESSAGE,
+  };
+}
+
 export interface UseClassroomSummaryOptions {
   classroomId: string | null | undefined;
   canGenerate: boolean;
   settings: SummarySettingsInput;
   configured: { deepseek: boolean };
-  onBeforeGenerate?: () => Promise<void> | void;
+  onBeforeGenerate?: () => Promise<boolean | void> | boolean | void;
   onAnalysisSaved: (analysis: Analysis) => void;
 }
 
@@ -96,6 +119,16 @@ export function useClassroomSummary({
         abortRef.current.abort();
         abortRef.current = null;
       }
+      setState((prev) =>
+        prev.classroomId === null &&
+        !prev.generating &&
+        prev.error === null &&
+        !prev.missingKeyPrompt &&
+        prev.progress.characters === 0 &&
+        !prev.progress.thinking
+          ? prev
+          : emptyState(null),
+      );
     };
   }, [normalizedId]);
 
@@ -126,9 +159,40 @@ export function useClassroomSummary({
 
     try {
       if (onBeforeGenerateRef.current) {
-        await Promise.resolve(onBeforeGenerateRef.current()).catch(() => {});
+        let flushed: boolean | void;
+        try {
+          flushed = await onBeforeGenerateRef.current();
+        } catch (flushErr) {
+          if (
+            controller.signal.aborted ||
+            runId !== runIdRef.current ||
+            isAbortError(flushErr)
+          ) {
+            return;
+          }
+          setState((prev) =>
+            prev.classroomId === normalizedId
+              ? {
+                  ...prev,
+                  error: buildNotesSyncBlockedError(flushErr),
+                }
+              : prev,
+          );
+          return;
+        }
+        if (controller.signal.aborted || runId !== runIdRef.current) return;
+        if (flushed === false) {
+          setState((prev) =>
+            prev.classroomId === normalizedId
+              ? {
+                  ...prev,
+                  error: buildNotesSyncBlockedError(),
+                }
+              : prev,
+          );
+          return;
+        }
       }
-      if (controller.signal.aborted || runId !== runIdRef.current) return;
 
       const analysis = await summarizeClassroom({
         classroomId: normalizedId,
