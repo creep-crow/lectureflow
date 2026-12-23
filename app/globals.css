@@ -1590,8 +1590,24 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
 .mcp-sync-status.is-syncing {
   color: var(--text-warm-sync);
 }
+.mcp-sync-status.is-error {
+  color: var(--destructive);
+}
 .mcp-sync-status.is-demo {
   color: var(--text-warm-retry);
+}
+.mcp-sync-retry-btn {
+  margin-left: 4px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--destructive);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  flex-shrink: 0;
+}
+.mcp-sync-retry-btn:hover {
+  opacity: 0.82;
 }
 .mcp-status-dot {
   width: 7px;
@@ -1604,6 +1620,9 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
 }
 .mcp-status-dot.is-syncing {
   background: #d97706;
+}
+.mcp-status-dot.is-error {
+  background: var(--destructive);
 }
 .mcp-status-dot.is-demo {
   background: #b45309;

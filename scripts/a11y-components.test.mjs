@@ -530,7 +530,11 @@ export function CollapsibleContent({ className, children }) {
 `,
   ).toString("base64");
 
-const { McpSummaryDialog } = await loadTsxModule(
+const {
+  McpSummaryDialog,
+  resolveAssistantChoiceForClient,
+  resolveSummarySyncState,
+} = await loadTsxModule(
   "../components/mcp-summary-dialog.tsx",
   [
     ["@/components/ui/dialog", dialogStubDataUrl],
@@ -593,6 +597,107 @@ test("McpSummaryDialog renders inline live sync status and disables copy when un
   assert.match(html, /等待同步（剩余 3 条）/);
 });
 
+test("McpSummaryDialog blocks ready state for dirty, failed, and conflicted notes, explains recovery, and returns to ready after sync", () => {
+  const baseProps = {
+    open: true,
+    onOpenChange: () => {},
+    classroom: { id: "cls-42", title: "机器学习第三讲" },
+    demo: false,
+    unsaved: 0,
+  };
+
+  // Dirty / unsaved notes
+  const dirtyHtml = renderToStaticMarkup(
+    React.createElement(McpSummaryDialog, {
+      ...baseProps,
+      notesDirty: true,
+      notesSaveState: "idle",
+    }),
+  );
+  assert.doesNotMatch(dirtyHtml, /课堂记录已全部同步，可直接复制。/);
+  assert.match(dirtyHtml, /最新笔记正在同步，完成后将自动启用复制按钮。/);
+  assert.match(dirtyHtml, /disabled=""/);
+  assert.match(dirtyHtml, /等待笔记同步…/);
+
+  // Failed note save explains recovery and renders inline retry button when handler provided
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(McpSummaryDialog, {
+      ...baseProps,
+      notesDirty: true,
+      notesSaveState: "error",
+      onRetryNotesSave: () => {},
+    }),
+  );
+  assert.doesNotMatch(errorHtml, /课堂记录已全部同步，可直接复制。/);
+  assert.match(errorHtml, /is-error/);
+  assert.match(errorHtml, /笔记保存未完成/);
+  assert.match(errorHtml, /重试保存/);
+  assert.match(errorHtml, /我的笔记/);
+  assert.match(errorHtml, /disabled=""/);
+  assert.match(errorHtml, /请先保存笔记/);
+
+  // Conflicted notes explain recovery in "我的笔记" without blind retry
+  const conflictHtml = renderToStaticMarkup(
+    React.createElement(McpSummaryDialog, {
+      ...baseProps,
+      notesDirty: true,
+      notesSaveState: "error",
+      notesConflict: true,
+      onRetryNotesSave: () => {},
+    }),
+  );
+  assert.doesNotMatch(conflictHtml, /课堂记录已全部同步，可直接复制。/);
+  assert.match(conflictHtml, /笔记存在版本冲突/);
+  assert.match(conflictHtml, /我的笔记/);
+  assert.doesNotMatch(conflictHtml, /mcp-sync-retry-btn/);
+  assert.match(conflictHtml, /disabled=""/);
+  assert.match(conflictHtml, /请先解决笔记冲突/);
+
+  // Combined pending transcript + dirty notes
+  const combinedSync = resolveSummarySyncState({
+    demo: false,
+    unsaved: 2,
+    notesDirty: true,
+    notesSaveState: "saving",
+    notesConflict: false,
+  });
+  assert.equal(combinedSync.tone, "syncing");
+  assert.equal(combinedSync.copyDisabled, true);
+  assert.match(combinedSync.statusMessage, /2 条课堂记录及最新笔记正在同步/);
+
+  // After notes finish saving and transcript queue drains, ready state returns
+  const syncedHtml = renderToStaticMarkup(
+    React.createElement(McpSummaryDialog, {
+      ...baseProps,
+      unsaved: 0,
+      notesDirty: false,
+      notesSaveState: "saved",
+      notesConflict: false,
+      onRetryNotesSave: () => {},
+    }),
+  );
+  assert.match(syncedHtml, /课堂记录已全部同步，可直接复制。/);
+  assert.match(syncedHtml, /复制课堂总结指令/);
+  assert.doesNotMatch(syncedHtml, /disabled=""/);
+});
+
+test("resolveAssistantChoiceForClient keeps ChatGPT selected only for generic and clears it for codex/vscode", () => {
+  assert.equal(resolveAssistantChoiceForClient("generic", "chatgpt"), "chatgpt");
+  assert.equal(resolveAssistantChoiceForClient("codex", "chatgpt"), "other");
+  assert.equal(resolveAssistantChoiceForClient("vscode", "chatgpt"), "other");
+  assert.equal(
+    resolveAssistantChoiceForClient("claude-desktop", "chatgpt"),
+    "claude",
+  );
+  assert.equal(
+    resolveAssistantChoiceForClient("claude-code", "chatgpt"),
+    "claude",
+  );
+  assert.equal(resolveAssistantChoiceForClient("cursor", "chatgpt"), "cursor");
+  assert.equal(resolveAssistantChoiceForClient("generic", "other"), "other");
+  assert.equal(resolveAssistantChoiceForClient("generic", "claude"), "other");
+});
+
 test("McpSummaryDialog renders plain classroom notice and disables copy in demo mode", () => {
   const html = renderToStaticMarkup(
     React.createElement(McpSummaryDialog, {
@@ -609,7 +714,7 @@ test("McpSummaryDialog renders plain classroom notice and disables copy in demo 
   assert.doesNotMatch(html, /无法由 MCP 读取/);
 });
 
-test("student-facing pages remove Agent + MCP and 本地 MCP jargon while preserving developer MCP config options", async () => {
+test("student-facing pages remove Agent + MCP and 本地 MCP jargon while wiring notes sync state and preserving developer MCP config options", async () => {
   const [homeSrc, recordSrc, settingsSrc, dialogSrc] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
@@ -621,10 +726,18 @@ test("student-facing pages remove Agent + MCP and 本地 MCP jargon while preser
   assert.match(homeSrc, /AI 课堂总结/);
   assert.doesNotMatch(homeSrc, /Agent \+ MCP/);
   assert.doesNotMatch(homeSrc, /通过 Agent 总结/);
+  assert.match(
+    homeSrc,
+    /<McpSummaryDialog[\s\S]*?notesDirty=\{c\.dirty\}[\s\S]*?notesSaveState=\{c\.notesSaveState\}[\s\S]*?notesConflict=\{c\.notesConflict\}[\s\S]*?onRetryNotesSave=\{c\.saveNotes\}/,
+  );
 
   assert.match(recordSrc, /AI 课堂总结/);
   assert.doesNotMatch(recordSrc, /本地 MCP/);
   assert.doesNotMatch(recordSrc, /通过 Agent 总结/);
+  assert.match(
+    recordSrc,
+    /<McpSummaryDialog[\s\S]*?notesDirty=\{notes\.dirty\}[\s\S]*?notesSaveState=\{notes\.saveState\}[\s\S]*?notesConflict=\{notes\.conflict\}[\s\S]*?onRetryNotesSave=\{notes\.saveNow\}/,
+  );
 
   assert.doesNotMatch(settingsSrc, /ChatGPT 通过 MCP 总结课堂/);
 

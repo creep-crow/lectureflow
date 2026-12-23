@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/collapsible";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { buildWorkspaceSummaryPrompt } from "@/lib/mcp-prompt";
+import type { NotesSaveState } from "@/lib/notes-autosave";
 
 export type McpSummaryDialogProps = {
   open: boolean;
@@ -22,6 +23,10 @@ export type McpSummaryDialogProps = {
   classroom?: { id: string; title: string } | null;
   demo?: boolean;
   unsaved?: number;
+  notesDirty?: boolean;
+  notesSaveState?: NotesSaveState;
+  notesConflict?: boolean;
+  onRetryNotesSave?: () => void | Promise<unknown>;
   onError?: (message: string) => void;
 };
 
@@ -32,7 +37,131 @@ const ASSISTANT_OPTIONS = [
   { id: "other", label: "其他助手", defaultClient: "generic" },
 ] as const;
 
-type AssistantChoice = (typeof ASSISTANT_OPTIONS)[number]["id"];
+export type AssistantChoice = (typeof ASSISTANT_OPTIONS)[number]["id"];
+
+export function resolveAssistantChoiceForClient(
+  nextClient: string,
+  currentAssistant: AssistantChoice,
+): AssistantChoice {
+  if (nextClient === "claude-desktop" || nextClient === "claude-code") {
+    return "claude";
+  }
+  if (nextClient === "cursor") {
+    return "cursor";
+  }
+  if (nextClient === "generic" && currentAssistant === "chatgpt") {
+    return "chatgpt";
+  }
+  return "other";
+}
+
+export type SummarySyncStateInput = {
+  demo: boolean;
+  unsaved: number;
+  notesDirty: boolean;
+  notesSaveState: NotesSaveState;
+  notesConflict: boolean;
+  hasNotesRetryAction?: boolean;
+};
+
+export type SummarySyncTone = "ready" | "syncing" | "error" | "demo";
+
+export type SummarySyncState = {
+  tone: SummarySyncTone;
+  copyDisabled: boolean;
+  statusMessage: string;
+  buttonLabel: string;
+  canRetryNotesSave: boolean;
+};
+
+export function resolveSummarySyncState({
+  demo,
+  unsaved,
+  notesDirty,
+  notesSaveState,
+  notesConflict,
+  hasNotesRetryAction = false,
+}: SummarySyncStateInput): SummarySyncState {
+  if (demo) {
+    return {
+      tone: "demo",
+      copyDisabled: true,
+      statusMessage: "当前为示例课堂，暂未保存。请先创建真实课堂后再生成总结。",
+      buttonLabel: "复制课堂总结指令",
+      canRetryNotesSave: false,
+    };
+  }
+
+  const hasUnsavedTranscript = unsaved > 0;
+  const notesSaving = notesSaveState === "saving";
+  const notesError = notesSaveState === "error";
+  const notesPending = notesDirty || notesSaving;
+
+  if (notesConflict) {
+    return {
+      tone: "error",
+      copyDisabled: true,
+      statusMessage: hasUnsavedTranscript
+        ? `笔记存在版本冲突，且还有 ${unsaved} 条课堂记录正在同步。请先关闭此窗口，在“我的笔记”中整理并保存，待全部同步完成后再复制。`
+        : "笔记存在版本冲突，暂未同步。请先关闭此窗口，在“我的笔记”中整理并保存后再复制总结指令。",
+      buttonLabel: "请先解决笔记冲突",
+      canRetryNotesSave: false,
+    };
+  }
+
+  if (notesError) {
+    const recoveryHint = hasNotesRetryAction
+      ? "请点击“重试保存”或在“我的笔记”中检查网络后手动保存"
+      : "请在“我的笔记”中重试保存或检查网络";
+    return {
+      tone: "error",
+      copyDisabled: true,
+      statusMessage: hasUnsavedTranscript
+        ? `笔记保存未完成，且还有 ${unsaved} 条课堂记录正在同步。${recoveryHint}，全部同步完成后将自动启用复制按钮。`
+        : `笔记保存未完成，暂未同步。${recoveryHint}，同步完成后将自动启用复制按钮。`,
+      buttonLabel: "请先保存笔记",
+      canRetryNotesSave: true,
+    };
+  }
+
+  if (notesPending && hasUnsavedTranscript) {
+    return {
+      tone: "syncing",
+      copyDisabled: true,
+      statusMessage: `还有 ${unsaved} 条课堂记录及最新笔记正在同步，完成后将自动启用复制按钮。`,
+      buttonLabel: `等待同步（剩余 ${unsaved} 条及笔记）`,
+      canRetryNotesSave: false,
+    };
+  }
+
+  if (notesPending) {
+    return {
+      tone: "syncing",
+      copyDisabled: true,
+      statusMessage: "最新笔记正在同步，完成后将自动启用复制按钮。",
+      buttonLabel: "等待笔记同步…",
+      canRetryNotesSave: false,
+    };
+  }
+
+  if (hasUnsavedTranscript) {
+    return {
+      tone: "syncing",
+      copyDisabled: true,
+      statusMessage: `还有 ${unsaved} 条课堂记录正在同步，完成后将自动启用复制按钮。`,
+      buttonLabel: `等待同步（剩余 ${unsaved} 条）`,
+      canRetryNotesSave: false,
+    };
+  }
+
+  return {
+    tone: "ready",
+    copyDisabled: false,
+    statusMessage: "课堂记录已全部同步，可直接复制。",
+    buttonLabel: "复制课堂总结指令",
+    canRetryNotesSave: false,
+  };
+}
 
 const SUMMARY_PREVIEW_ITEMS = [
   "核心概念与论证脉络",
@@ -46,6 +175,10 @@ export function McpSummaryDialog({
   classroom,
   demo = false,
   unsaved = 0,
+  notesDirty = false,
+  notesSaveState = "idle",
+  notesConflict = false,
+  onRetryNotesSave,
   onError,
 }: McpSummaryDialogProps) {
   const [assistantChoice, setAssistantChoice] =
@@ -114,8 +247,15 @@ export function McpSummaryDialog({
   }, [open, advancedOpen, mcpClient, mcpReadOnly, requestKey]);
 
   const displayedPrompt = buildWorkspaceSummaryPrompt(classroom, mcpReadOnly);
-  const isSyncing = !demo && unsaved > 0;
-  const copyDisabled = demo || unsaved > 0;
+  const syncState = resolveSummarySyncState({
+    demo,
+    unsaved,
+    notesDirty,
+    notesSaveState,
+    notesConflict,
+    hasNotesRetryAction: Boolean(onRetryNotesSave),
+  });
+  const copyDisabled = syncState.copyDisabled;
 
   function handleOpenChange(nextOpen: boolean) {
     if (!nextOpen) {
@@ -143,13 +283,9 @@ export function McpSummaryDialog({
     setMcpConfig("");
     setMcpPlacement("");
     setMcpClient(nextClient);
-    if (nextClient === "claude-desktop" || nextClient === "claude-code") {
-      setAssistantChoice("claude");
-    } else if (nextClient === "cursor") {
-      setAssistantChoice("cursor");
-    } else if (assistantChoice !== "chatgpt") {
-      setAssistantChoice("other");
-    }
+    setAssistantChoice((current) =>
+      resolveAssistantChoiceForClient(nextClient, current),
+    );
   }
 
   function handleAssistantKeyDown(
@@ -254,28 +390,27 @@ export function McpSummaryDialog({
             {demo ? (
               <p id="summary-sync-status" className="mcp-sync-status is-demo">
                 <span className="mcp-status-dot is-demo" aria-hidden="true" />
-                <span>
-                  当前为示例课堂，暂未保存。请先创建真实课堂后再生成总结。
-                </span>
+                <span>{syncState.statusMessage}</span>
               </p>
             ) : (
               <LiveStatusRegion
                 as="div"
-                className={
-                  "mcp-sync-status" + (isSyncing ? " is-syncing" : " is-ready")
-                }
+                className={`mcp-sync-status is-${syncState.tone}`}
               >
                 <span
-                  className={
-                    "mcp-status-dot" + (isSyncing ? " is-syncing" : " is-ready")
-                  }
+                  className={`mcp-status-dot is-${syncState.tone}`}
                   aria-hidden="true"
                 />
-                <span id="summary-sync-status">
-                  {isSyncing
-                    ? `还有 ${unsaved} 条课堂记录正在同步，完成后将自动启用复制按钮。`
-                    : "课堂记录已全部同步，可直接复制。"}
-                </span>
+                <span id="summary-sync-status">{syncState.statusMessage}</span>
+                {syncState.canRetryNotesSave && onRetryNotesSave && (
+                  <button
+                    type="button"
+                    className="text-btn mcp-sync-retry-btn"
+                    onClick={() => void onRetryNotesSave()}
+                  >
+                    重试保存
+                  </button>
+                )}
               </LiveStatusRegion>
             )}
             <button
@@ -292,9 +427,7 @@ export function McpSummaryDialog({
               )}
               {copiedTarget === "prompt"
                 ? "已复制课堂总结指令"
-                : isSyncing
-                  ? `等待同步（剩余 ${unsaved} 条）`
-                  : "复制课堂总结指令"}
+                : syncState.buttonLabel}
             </button>
           </section>
         </div>

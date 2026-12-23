@@ -608,6 +608,10 @@ export default function RecordDetail() {
             open={mcpOpen}
             onOpenChange={setMcpOpen}
             classroom={data.classroom}
+            notesDirty={notes.dirty}
+            notesSaveState={notes.saveState}
+            notesConflict={notes.conflict}
+            onRetryNotesSave={notes.saveNow}
             onError={(message) => setError({ message })}
           />
         </>

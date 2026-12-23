@@ -1154,6 +1154,10 @@ export default function Home() {
         classroom={c.current}
         demo={c.demo}
         unsaved={c.unsaved}
+        notesDirty={c.dirty}
+        notesSaveState={c.notesSaveState}
+        notesConflict={c.notesConflict}
+        onRetryNotesSave={c.saveNotes}
         onError={c.setError}
       />
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
