@@ -1507,3 +1507,96 @@ test("Re-marking an unfinished fragment dirty while polish() is in flight preser
     f.translator.dispose();
   }
 });
+
+test("draftContext joins grouped fragments with joinEnglishFragments to match completedContext", () => {
+  const rows = [
+    {
+      id: "g1",
+      english: "This runs in real",
+      chinese: "这实时运行。",
+      translation_group: ["g1", "g2", "g3"],
+    },
+    { id: "g2", english: "-time", chinese: "", translation_group: [] },
+    { id: "g3", english: ".", chinese: "", translation_group: [] },
+    {
+      id: "g4",
+      english: "We",
+      chinese: "我们已达到目标的 50%。",
+      translation_group: ["g4", "g5", "g6", "g7", "g8"],
+    },
+    { id: "g5", english: "'re at 50", chinese: "", translation_group: [] },
+    { id: "g6", english: "%", chinese: "", translation_group: [] },
+    { id: "g7", english: 'of "target"', chinese: "", translation_group: [] },
+    { id: "g8", english: "now.", chinese: "", translation_group: [] },
+    { id: "target", english: "Next sentence.", chinese: "", translation_group: [] },
+  ];
+  const draft = draftContext(rows, "target");
+  const completed = completedContext(rows, "target");
+  assert.deepEqual(draft.completed, [
+    { english: "This runs in real-time.", chinese: "这实时运行。" },
+    { english: 'We\'re at 50% of "target" now.', chinese: "我们已达到目标的 50%。" },
+  ]);
+  assert.deepEqual(draft.completed, completed);
+});
+
+test("previousDisplayUnit joins split abbreviations before hasCompleteSentenceEnding", async () => {
+  const initialSplitAbbrev = [
+    {
+      id: "a1",
+      english: "We say e.g",
+      chinese: "例如",
+      offset_ms: 0,
+      translation_group: ["a1", "a2"],
+    },
+    {
+      id: "a2",
+      english: ".",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture({}, initialSplitAbbrev, { debounce: 1, maxWait: 10 });
+  try {
+    // Even though the new fragment is a standalone sentence on its own, the preceding
+    // grouped unit ["We say e.g", "."] joins to "We say e.g." which is an unfinished
+    // trailing abbreviation and must be pulled into refinement with the continuation.
+    f.append("a3", "Gradient descent converges quickly.");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((r) => r.id),
+      ["a1", "a2", "a3"],
+    );
+    assert.deepEqual(f.rows()[0].translation_group, ["a1", "a2", "a3"]);
+  } finally {
+    f.translator.dispose();
+  }
+
+  // Control: a genuinely complete grouped unit ["We say hello", "."] stays settled.
+  const initialComplete = [
+    {
+      id: "b1",
+      english: "We say hello",
+      chinese: "我们问好。",
+      offset_ms: 0,
+      translation_group: ["b1", "b2"],
+    },
+    {
+      id: "b2",
+      english: ".",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const g = fixture({}, initialComplete, { debounce: 1, maxWait: 10 });
+  try {
+    g.append("b3", "Gradient descent converges quickly.");
+    await g.translator.finish();
+    assert.equal(g.refines.length, 0);
+    assert.deepEqual(g.rows()[0].translation_group, ["b1", "b2"]);
+  } finally {
+    g.translator.dispose();
+  }
+});
