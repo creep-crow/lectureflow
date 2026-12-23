@@ -22,7 +22,7 @@ const geminiLiveCode = (await compileTs("../lib/gemini-live.ts")).replace(
   "from " + JSON.stringify(micUrl),
 );
 const geminiLiveUrl = asModule(geminiLiveCode);
-const { GeminiLive } = await import(geminiLiveUrl);
+const { GeminiLive, mergeIncremental } = await import(geminiLiveUrl);
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -1457,6 +1457,142 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
     stopGate.resolve();
     delete globalThis.__testStopGate;
     mounted.unmount();
+    env.restore();
+  }
+});
+
+test("mergeIncremental replaces revised clauses while preserving delta-streamed repeated words", () => {
+  // Revised dosage clause with punctuation/suffix edit replaces prior clause cleanly.
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25 grams.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("We use gradient descent to", "We use gradient descent."),
+    "We use gradient descent.",
+  );
+  // Stale shorter exact word-boundary prefix keeps the longer cumulative text.
+  assert.equal(
+    mergeIncremental("Hello world today", "Hello world"),
+    "Hello world today",
+  );
+  // Single-word cumulative growth and punctuation revision replace cleanly.
+  assert.equal(mergeIncremental("Hello", "Hello world"), "Hello world");
+  assert.equal(mergeIncremental("Hello", "Hello."), "Hello.");
+
+  // Identical short delta repeats append cleanly instead of being dropped.
+  const step1 = mergeIncremental("", "very");
+  const step2 = mergeIncremental(step1, "very");
+  const step3 = mergeIncremental(step2, "important.");
+  assert.equal(step3, "very very important.");
+  assert.equal(mergeIncremental("This is very", "very"), "This is very very");
+});
+
+test("GeminiLive merges revised clauses, preserves delta repeats, and promotes interim-only turns", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  const interims = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "live-boundary-token",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text) => finals.push(text),
+    onInterim: (text) => interims.push(text),
+    onState() {},
+    onLevel() {},
+    onError(e) {
+      throw new Error(e);
+    },
+  });
+
+  try {
+    await live.start();
+    const ws = env.sockets[0];
+
+    // 1. Revised cumulative dosage clause replaces without duplication.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25.", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["Do not exceed 0.25 mg."]);
+
+    // 2. Delta-streamed repeated words remain intact.
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "very", finished: false },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "important.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "very very important.",
+    ]);
+
+    // 3. Interim-only utterance promoted on turnComplete without inputTranscription.
+    ws.emitMessage({
+      serverContent: {
+        interimInputTranscription: { text: "Quick note." },
+      },
+    });
+    await tick();
+    assert.equal(interims.at(-1), "Quick note.");
+    ws.emitMessage({
+      serverContent: {
+        turnComplete: true,
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "very very important.",
+      "Quick note.",
+    ]);
+    assert.equal(interims.at(-1), "");
+
+    // 4. Interim-only utterance promoted on empty inputTranscription with finished: true.
+    ws.emitMessage({
+      serverContent: {
+        interimInputTranscription: { text: "Short confirmation." },
+      },
+    });
+    ws.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "very very important.",
+      "Quick note.",
+      "Short confirmation.",
+    ]);
+    assert.equal(interims.at(-1), "");
+  } finally {
+    await live.cleanup();
     env.restore();
   }
 });

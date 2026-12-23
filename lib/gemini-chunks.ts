@@ -48,6 +48,7 @@ export const MAX_JOB_PCM_BYTES = Math.floor(800000 / 4) * 3 - 44;
 export const MAX_BUFFERED_SECONDS = 180;
 const MAX_BUFFERED_BYTES = BYTES_PER_SECOND * MAX_BUFFERED_SECONDS;
 const MAX_CONTEXT_CHARS = 500;
+const MIN_OVERLAP_WORDS = 2;
 const MAX_OVERLAP_WORDS = 12;
 
 const DEFAULT_MAX_RETRIES = 3;
@@ -106,16 +107,22 @@ function normalizeWord(token: string): string {
   return token.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 }
 
-export function trimOverlap(previous: string, current: string): string {
+export function trimOverlap(
+  previous: string,
+  current: string,
+  options?: { minOverlapWords?: number },
+): string {
   const prevTokens = previous.trim().split(/\s+/).filter(Boolean);
   const currTokens = current.trim().split(/\s+/).filter(Boolean);
   if (!prevTokens.length || !currTokens.length) return current.trim();
+  const minLen = Math.max(1, options?.minOverlapWords ?? MIN_OVERLAP_WORDS);
   const maxLen = Math.min(
     prevTokens.length,
     currTokens.length,
     MAX_OVERLAP_WORDS,
   );
-  for (let k = maxLen; k >= 1; k--) {
+  if (maxLen < minLen) return current.trim();
+  for (let k = maxLen; k >= minLen; k--) {
     let match = true;
     for (let i = 0; i < k; i++) {
       const a = normalizeWord(prevTokens[prevTokens.length - k + i]);

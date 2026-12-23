@@ -38,11 +38,46 @@ function tokenizeWords(text: string): WordToken[] {
   return tokens;
 }
 
-function mergeIncremental(prev: string, next: string): string {
-  if (!prev) return next;
-  if (!next) return prev;
-  if (next.startsWith(prev)) return next;
-  if (prev.startsWith(next)) return prev;
+function isWordBoundaryPrefix(full: string, prefix: string): boolean {
+  if (!full.startsWith(prefix)) return false;
+  if (full.length === prefix.length) return true;
+  return /[\s,.;:!?'"\])]/.test(full[prefix.length]);
+}
+
+export function mergeIncremental(prev: string, next: string): string {
+  const prevTrimmed = prev.trim();
+  const nextTrimmed = next.trim();
+  if (!prevTrimmed) return next;
+  if (!nextTrimmed) return prev;
+
+  const prevTokens = tokenizeWords(prevTrimmed);
+  const nextTokens = tokenizeWords(nextTrimmed);
+  const minWords = Math.min(prevTokens.length, nextTokens.length);
+  let lcp = 0;
+  while (lcp < minWords && prevTokens[lcp].norm === nextTokens[lcp].norm) {
+    lcp++;
+  }
+
+  if (lcp >= 2) {
+    if (
+      nextTokens.length < prevTokens.length &&
+      isWordBoundaryPrefix(prevTrimmed, nextTrimmed)
+    ) {
+      return prev;
+    }
+    return next;
+  }
+
+  if (prevTokens.length === 1 && lcp === 1) {
+    if (nextTokens.length > 1) return next;
+    if (
+      nextTrimmed !== prevTrimmed &&
+      isWordBoundaryPrefix(nextTrimmed, prevTrimmed)
+    ) {
+      return next;
+    }
+  }
+
   if (
     /\s$/.test(prev) ||
     /^\s/.test(next) ||
@@ -1024,12 +1059,18 @@ export class GeminiLive {
         }
       } else {
         const merged = mergeIncremental(state.pendingInput, text);
-        if (merged.trim()) this.emitFinal(ws, merged, isDraining);
-        else if (state.pendingInput.trim())
-          this.emitFinal(ws, state.pendingInput, isDraining);
+        const candidate =
+          merged.trim() ||
+          state.pendingInput.trim() ||
+          state.latestInterim.trim();
+        if (candidate) this.emitFinal(ws, candidate, isDraining);
       }
-    } else if (content.turnComplete && state.pendingInput.trim()) {
-      this.emitFinal(ws, state.pendingInput, isDraining);
+    }
+    if (content.turnComplete) {
+      const candidate = (state.pendingInput || state.latestInterim).trim();
+      if (candidate) {
+        this.emitFinal(ws, candidate, isDraining);
+      }
     }
   }
 

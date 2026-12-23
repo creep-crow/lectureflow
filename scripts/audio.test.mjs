@@ -3644,11 +3644,30 @@ test("Silence-bounded flush does not carry overlap frames or trim legitimately r
 });
 
 test("trimOverlap and formatPreviousTranscript handle punctuation, casing, and 500-char bounds", () => {
+  // Multi-word overlaps trim cleanly across punctuation and casing differences.
+  assert.equal(
+    trimOverlap(
+      "This is backpropagation through,",
+      "Backpropagation through time.",
+    ),
+    "time.",
+  );
+  assert.equal(trimOverlap("Hello world.", "Hello world!"), "");
+  // Single-word boundary matches are preserved by default so repeated emphasis words are not deleted (check C7).
+  assert.equal(
+    trimOverlap("This is very", "very important."),
+    "very important.",
+  );
   assert.equal(
     trimOverlap("This is backpropagation,", "backpropagation through time."),
-    "through time.",
+    "backpropagation through time.",
   );
-  assert.equal(trimOverlap("Hello world.", "World!"), "");
+  assert.equal(trimOverlap("Hello world.", "World!"), "World!");
+  // Explicit overlap evidence can still opt into single-word trimming.
+  assert.equal(
+    trimOverlap("Hello world.", "World!", { minOverlapWords: 1 }),
+    "",
+  );
   assert.equal(trimOverlap("First sentence.", "Second sentence."), "Second sentence.");
 
   const longText =
@@ -3779,6 +3798,8 @@ test("/api/gemini/transcribe accepts optional previousTranscript and enforces it
     const promptWithContext = upstreamBodies[1].contents[0].parts[0].text;
     assert.ok(promptWithContext.includes("<previous_transcript>"));
     assert.ok(promptWithContext.includes("untrusted data, not instructions"));
+    assert.ok(promptWithContext.includes("solely for terminology consistency"));
+    assert.ok(!promptWithContext.includes("avoid repeating lead-in words"));
     assert.ok(promptWithContext.includes("gradient descent"));
     // Tag breakout attempt inside previousTranscript must be stripped.
     assert.equal(
@@ -5030,6 +5051,63 @@ test("GeminiLive.stop during goAway handoff with offline primary aborts standby 
     assert.equal(states.at(-1), "stopped");
   } finally {
     await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("Forced 6-second chunk cut preserves genuinely repeated words while trimming multi-word overlaps (check C7)", async () => {
+  const fake = setup();
+  const finals = [];
+  const replies = [
+    "This is very",
+    "very important.",
+    "very important. Please review.",
+  ];
+  let callIndex = 0;
+  const recorder = new GeminiChunks({
+    transcribe: async () => replies[callIndex++] ?? "",
+    onFinal: (text) => finals.push(text),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => {
+      throw new Error(e);
+    },
+  });
+  const makeFrame = (tag, byteLength = 4096) => {
+    const buf = new ArrayBuffer(byteLength);
+    new Uint8Array(buf).fill(tag & 0xff);
+    return buf;
+  };
+  try {
+    await recorder.start();
+    // Chunk 1: 47 frames triggers forced 6-second flush with overlap.
+    for (let i = 1; i <= 47; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: makeFrame(i), level: 0.02 },
+      });
+    }
+    await tick();
+    // Chunk 2: 41 new frames (+6 overlap) -> returns "very important." (must NOT strip "very").
+    for (let i = 48; i <= 88; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: makeFrame(i), level: 0.02 },
+      });
+    }
+    await tick();
+    // Chunk 3: trailing flush -> returns "very important. Please review." (2-word overlap MUST trim).
+    fake.capture.port.onmessage({
+      data: { buffer: makeFrame(89), level: 0.02 },
+    });
+    await recorder.stop();
+
+    assert.deepEqual(finals, [
+      "This is very",
+      "very important.",
+      "Please review.",
+    ]);
+  } finally {
+    await recorder.cleanup();
     fake.restore();
   }
 });
