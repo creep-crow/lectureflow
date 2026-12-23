@@ -274,6 +274,11 @@ export default function Home() {
       timestampScrollTimer.current = null;
     }
   }
+  function openConnectionSettings() {
+    setStartPrompt(null);
+    setSettingsOpen(true);
+    void c.refreshDevices();
+  }
   function jumpToLatest() {
     clearTimestampScrollGuard();
     followRef.current = true;
@@ -281,6 +286,10 @@ export default function Home() {
     scrollToBottom();
   }
   const recording = c.status !== "idle",
+    geminiKeyRecovery =
+      c.status === "live" &&
+      c.fallbackActive &&
+      c.failoverProbeState === "auth_failed",
     announcementSessionKey = c.demo ? "demo" : (c.current?.id ?? null),
     isLiveCapture = recording && !c.demo,
     locked =
@@ -620,11 +629,7 @@ export default function Home() {
               <button
                 className="icon-btn"
                 aria-label="连接设置"
-                onClick={() => {
-                  setStartPrompt(null);
-                  setSettingsOpen(true);
-                  void c.refreshDevices();
-                }}
+                onClick={openConnectionSettings}
               >
                 <Settings2 size={19} aria-hidden="true" />
               </button>
@@ -906,18 +911,15 @@ export default function Home() {
                       }[c.status]}
               </LiveStatusRegion>
               <div className="transcript-toolbar-actions">
-                {c.status === "live" &&
-                  c.fallbackActive &&
-                  !c.captureAlert &&
-                  c.failoverProbeState === "auth_failed" && (
-                    <button
-                      type="button"
-                      className="toolbar-inline-btn"
-                      onClick={() => setSettingsOpen(true)}
-                    >
-                      打开连接设置
-                    </button>
-                  )}
+                {geminiKeyRecovery && !c.captureAlert && (
+                  <button
+                    type="button"
+                    className="toolbar-inline-btn"
+                    onClick={openConnectionSettings}
+                  >
+                    打开连接设置
+                  </button>
+                )}
                 {c.status === "live" &&
                   c.fallbackActive &&
                   !c.captureAlert &&
@@ -1138,7 +1140,7 @@ export default function Home() {
                       <button
                         type="button"
                         className="capture-retry-btn"
-                        onClick={() => setSettingsOpen(true)}
+                        onClick={openConnectionSettings}
                       >
                         打开连接设置
                       </button>
@@ -1398,8 +1400,19 @@ export default function Home() {
               devices={c.devices}
               locked={recording}
               translationLocked={recording || c.translationPending > 0}
-              onApply={(settings, shouldStart) => {
-                c.setSettings(settings);
+              geminiKeyRecovery={geminiKeyRecovery}
+              onApply={(nextSettings, shouldStart) => {
+                if (geminiKeyRecovery) {
+                  c.setSettings({
+                    ...c.settings,
+                    geminiKey: nextSettings.geminiKey,
+                  });
+                  setSettingsOpen(false);
+                  setStartPrompt(null);
+                  void c.retryLiveNow();
+                  return;
+                }
+                c.setSettings(nextSettings);
                 setSettingsOpen(false);
                 setStartPrompt(null);
                 if (shouldStart) void c.start();
