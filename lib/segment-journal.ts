@@ -138,6 +138,11 @@ export interface SegmentJournal {
     entry: QuarantinedSegment,
     expectedVersion: number,
   ): Promise<boolean>;
+  quarantinePendingForClassroom(
+    classroomId: string,
+    status: number,
+    reason: string,
+  ): Promise<QuarantinedSegment[]>;
   restoreQuarantined(
     entry: PendingJournalEntry,
   ): Promise<RestoreQuarantinedResult>;
@@ -334,6 +339,83 @@ export function createSegmentJournal(
         if (existingMem && existingMem.version === expectedVersion) {
           memoryPending.delete(entry.key);
         }
+        memoryQuarantine.set(entry.key, entry);
+      }
+      return moved;
+    },
+
+    async quarantinePendingForClassroom(classroomId, status, reason) {
+      const now = Date.now();
+      const db = await openDb();
+      if (!db) {
+        const entries = [...memoryPending.values()]
+          .filter((item) => item.classroomId === classroomId)
+          .sort((a, b) => a.seq - b.seq);
+        const moved: QuarantinedSegment[] = [];
+        for (const item of entries) {
+          const entry: QuarantinedSegment = {
+            key: item.key,
+            classroomId: item.classroomId,
+            segment: item.segment,
+            status,
+            reason,
+            quarantinedAt: now,
+          };
+          memoryPending.delete(item.key);
+          memoryQuarantine.set(item.key, entry);
+          moved.push(entry);
+        }
+        return moved;
+      }
+
+      const tx = db.transaction([PENDING_STORE, QUARANTINE_STORE], "readwrite");
+      const done = transactionDone(tx);
+      const pendingStore = tx.objectStore(PENDING_STORE);
+      const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+      let txError: unknown = null;
+      let moved: QuarantinedSegment[] = [];
+
+      const getAllReq = pendingStore.index(CLASSROOM_INDEX).getAll(classroomId);
+      getAllReq.onsuccess = () => {
+        try {
+          const rows = (
+            (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
+          ).sort((a, b) => a.seq - b.seq);
+          const nextMoved: QuarantinedSegment[] = [];
+          for (const row of rows) {
+            const entry: QuarantinedSegment = {
+              key: row.key,
+              classroomId: row.classroomId,
+              segment: row.segment,
+              status,
+              reason,
+              quarantinedAt: now,
+            };
+            pendingStore.delete(row.key);
+            quarantineStore.put(entry);
+            nextMoved.push(entry);
+          }
+          moved = nextMoved;
+        } catch (err) {
+          txError = err;
+          moved = [];
+          try {
+            tx.abort();
+          } catch {
+            // ignore if already aborting
+          }
+        }
+      };
+
+      try {
+        await done;
+      } catch (err) {
+        throw txError ?? err;
+      }
+      if (txError) throw txError;
+
+      for (const entry of moved) {
+        memoryPending.delete(entry.key);
         memoryQuarantine.set(entry.key, entry);
       }
       return moved;

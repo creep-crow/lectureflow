@@ -836,7 +836,7 @@ export default function Home() {
             className="icon-btn"
             title="导出 Markdown"
             aria-label="导出课堂"
-            disabled={!c.segments.length && !c.notes}
+            disabled={!c.segments.length && !c.notes && !c.quarantined.length}
             onClick={c.exportClassroom}
           >
             <Download size={18} aria-hidden="true" />
@@ -1076,7 +1076,11 @@ export default function Home() {
                         <span className="timestamp" lang="en">
                           {formatTime(item.segment.offset_ms)}
                         </span>
-                        <span className="dead-letter-reason">{item.reason}</span>
+                        <span className="dead-letter-reason">
+                          {item.status === 404
+                            ? `对应课堂已删除或移入回收站（${item.reason}）· 可导出备份、移除，或在回收站恢复课堂后重试`
+                            : item.reason}
+                        </span>
                         <p className="dead-letter-preview" lang="en">
                           {item.segment.english.slice(0, 140)}
                           {item.segment.english.length > 140 ? "…" : ""}
@@ -1086,14 +1090,24 @@ export default function Home() {
                         <button
                           type="button"
                           className="outline-btn"
-                          onClick={() => void c.retryQuarantinedSegment(item.segment.id)}
+                          onClick={() =>
+                            void c.retryQuarantinedSegment(
+                              item.segment.id,
+                              item.classroomId,
+                            )
+                          }
                         >
                           重试同步
                         </button>
                         <button
                           type="button"
                           className="outline-btn"
-                          onClick={() => void c.dismissQuarantinedSegment(item.segment.id)}
+                          onClick={() =>
+                            void c.dismissQuarantinedSegment(
+                              item.segment.id,
+                              item.classroomId,
+                            )
+                          }
                         >
                           移除
                         </button>

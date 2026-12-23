@@ -60,6 +60,8 @@ export type FlushBatchResult = {
   ok: boolean;
   progressed: boolean;
   quarantinedCount: number;
+  quarantined404Count?: number;
+  classroomId?: string;
   pauseSync: boolean;
   error?: unknown;
 };
@@ -76,6 +78,7 @@ export async function flushSegmentBatch(options: {
     status: number,
     reason: string,
   ) => Promise<boolean | void> | boolean | void;
+  pausedClassrooms?: ReadonlySet<string>;
   maxBatchSize?: number;
   maxBatchBytes?: number;
   maxSingleProbes?: number;
@@ -85,6 +88,7 @@ export async function flushSegmentBatch(options: {
     postBatch,
     onAck,
     onQuarantine,
+    pausedClassrooms,
     maxBatchSize = MAX_SAVE_BATCH_SIZE,
     maxBatchBytes = MAX_SAVE_BATCH_BYTES,
     maxSingleProbes = MAX_SINGLE_PROBES_PER_FLUSH,
@@ -92,7 +96,12 @@ export async function flushSegmentBatch(options: {
   if (!queue.size) {
     return { ok: true, progressed: false, quarantinedCount: 0, pauseSync: false };
   }
-  const first = [...queue.values()][0];
+  const first = [...queue.values()].find(
+    (item) => !pausedClassrooms?.has(item.classroomId),
+  );
+  if (!first) {
+    return { ok: true, progressed: false, quarantinedCount: 0, pauseSync: false };
+  }
   const classroomId = first.classroomId;
   const candidates = [...queue.values()].filter(
     (item) => item.classroomId === classroomId,
@@ -113,6 +122,30 @@ export async function flushSegmentBatch(options: {
 
   let singleProbes = 0;
   let quarantinedCount = 0;
+  let quarantined404Count = 0;
+  let classroomQuarantined = false;
+
+  const quarantineClassroom = async (err: unknown): Promise<SliceOutcome> => {
+    classroomQuarantined = true;
+    const reason = errorMessage(err);
+    const remaining = [...queue.values()].filter(
+      (item) => item.classroomId === classroomId,
+    );
+    let movedAny = false;
+    for (const item of remaining) {
+      const quarantined = await onQuarantine(item, 404, reason);
+      if (quarantined !== false) {
+        quarantinedCount++;
+        quarantined404Count++;
+        movedAny = true;
+      }
+    }
+    return {
+      ok: true,
+      progressed: movedAny,
+      pauseSync: false,
+    };
+  };
 
   const buildPayload = (slice: QueuedSegmentItem[]) => {
     const included = new Set(slice.map((item) => item.segment.id));
@@ -158,7 +191,7 @@ export async function flushSegmentBatch(options: {
     } catch (error) {
       const status = errorStatus(error);
       if (status === 404) {
-        return { ok: false, progressed: false, pauseSync: true, error };
+        return quarantineClassroom(error);
       }
       if (status === undefined || !SPLITTABLE_STATUSES.has(status)) {
         return { ok: false, progressed: false, pauseSync: false, error };
@@ -167,7 +200,7 @@ export async function flushSegmentBatch(options: {
       if (slice.length > 1) {
         const mid = Math.floor(slice.length / 2);
         const left = await sendSlice(slice.slice(0, mid));
-        if (!left.ok) {
+        if (!left.ok || classroomQuarantined) {
           return left;
         }
         const right = await sendSlice(slice.slice(mid));
@@ -199,12 +232,7 @@ export async function flushSegmentBatch(options: {
           } catch (retryError) {
             const retryStatus = errorStatus(retryError);
             if (retryStatus === 404) {
-              return {
-                ok: false,
-                progressed: false,
-                pauseSync: true,
-                error: retryError,
-              };
+              return quarantineClassroom(retryError);
             }
             if (
               retryStatus !== undefined &&
@@ -260,6 +288,8 @@ export async function flushSegmentBatch(options: {
     ok: outcome.ok,
     progressed: outcome.progressed,
     quarantinedCount,
+    ...(quarantined404Count > 0 ? { quarantined404Count } : {}),
+    classroomId,
     pauseSync: outcome.pauseSync,
     error: outcome.error,
   };

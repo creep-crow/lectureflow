@@ -1530,3 +1530,369 @@ test("hooks/use-classroom.ts guards onDraft against refined rows and prunes supe
   );
 });
 
+test("HTTP 404 quarantines all queued items for deleted Classroom A and lets drainSaves persist all live Classroom B segments", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+
+  const items = [
+    {
+      classroomId: "cls-A",
+      segment: { id: "a1", offset_ms: 1000, english: "Deleted A 1", chinese: "已删一" },
+      version: 1,
+      seq: 1,
+    },
+    {
+      classroomId: "cls-A",
+      segment: { id: "a2", offset_ms: 2000, english: "Deleted A 2", chinese: "已删二" },
+      version: 2,
+      seq: 2,
+    },
+    {
+      classroomId: "cls-B",
+      segment: { id: "b1", offset_ms: 1000, english: "Live B 1", chinese: "正常一" },
+      version: 3,
+      seq: 3,
+    },
+    {
+      classroomId: "cls-B",
+      segment: { id: "b2", offset_ms: 2000, english: "Live B 2", chinese: "正常二" },
+      version: 4,
+      seq: 4,
+    },
+  ];
+
+  const queue = new Map();
+  for (const item of items) {
+    queue.set(item.segment.id, item);
+    await journal.putPending({
+      key: journalKey(item.classroomId, item.segment.id),
+      classroomId: item.classroomId,
+      segment: item.segment,
+      version: item.version,
+      seq: item.seq,
+      updatedAt: item.seq * 100,
+    });
+  }
+
+  const savedByClassroom = new Map();
+  const flushResults = [];
+
+  const drained = await drainSaves(
+    () => queue,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue,
+        postBatch: async (classroomId, batch) => {
+          if (classroomId === "cls-A") {
+            throw new ApiError(404, "未找到课堂。");
+          }
+          const list = savedByClassroom.get(classroomId) ?? [];
+          list.push(...batch.map((s) => s.id));
+          savedByClassroom.set(classroomId, list);
+        },
+        onAck: async (item) => {
+          await journal.ackPending(item.classroomId, item.segment.id, item.version);
+          if (queue.get(item.segment.id)?.version === item.version) {
+            queue.delete(item.segment.id);
+          }
+        },
+        onQuarantine: async (item, statusCode, reason) => {
+          const entry = {
+            key: journalKey(item.classroomId, item.segment.id),
+            classroomId: item.classroomId,
+            segment: item.segment,
+            status: statusCode,
+            reason,
+            quarantinedAt: 500,
+          };
+          const moved = await journal.quarantinePending(entry, item.version);
+          if (!moved) return false;
+          if (queue.get(item.segment.id)?.version === item.version) {
+            queue.delete(item.segment.id);
+          }
+          return true;
+        },
+      });
+      flushResults.push(res);
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(drained, true);
+  assert.equal(queue.size, 0, "unsaved queue should drop to 0 after Classroom B saves");
+  assert.equal(flushResults.length, 2);
+  assert.equal(flushResults[0].ok, true);
+  assert.equal(flushResults[0].progressed, true);
+  assert.equal(flushResults[0].pauseSync, false);
+  assert.equal(flushResults[0].quarantinedCount, 2);
+  assert.equal(flushResults[0].quarantined404Count, 2);
+  assert.equal(flushResults[0].classroomId, "cls-A");
+
+  assert.equal(flushResults[1].ok, true);
+  assert.equal(flushResults[1].progressed, true);
+  assert.equal(flushResults[1].pauseSync, false);
+  assert.equal(flushResults[1].quarantinedCount, 0);
+  assert.equal(flushResults[1].classroomId, "cls-B");
+
+  assert.deepEqual(savedByClassroom.get("cls-B"), ["b1", "b2"]);
+  assert.deepEqual(await journal.listAllPending(), []);
+  const quarantinedRows = await journal.listAllQuarantined();
+  assert.deepEqual(
+    quarantinedRows.map((r) => [r.classroomId, r.segment.id, r.status]),
+    [
+      ["cls-A", "a1", 404],
+      ["cls-A", "a2", 404],
+    ],
+  );
+  journal.close();
+});
+
+test("HTTP 404 during 409 single-segment retry quarantines all remaining items for that classroom without pausing sync", async () => {
+  const queue = new Map([
+    [
+      "a1",
+      {
+        classroomId: "cls-A",
+        segment: {
+          id: "a1",
+          offset_ms: 1000,
+          english: "Grouped 1",
+          chinese: "分组一",
+          translation_group: ["a1", "missing-a0"],
+        },
+        version: 1,
+        seq: 1,
+      },
+    ],
+    [
+      "a2",
+      {
+        classroomId: "cls-A",
+        segment: { id: "a2", offset_ms: 2000, english: "After 2", chinese: "其二" },
+        version: 2,
+        seq: 2,
+      },
+    ],
+  ]);
+
+  const quarantined = [];
+  let postCalls = 0;
+
+  const result = await flushSegmentBatch({
+    queue,
+    postBatch: async (_classroomId, batch) => {
+      postCalls++;
+      if (batch.length > 1) {
+        throw new ApiError(409, "Conflict");
+      }
+      if (batch[0].translation_group?.length) {
+        throw new ApiError(409, "Conflict");
+      }
+      // Classroom deleted right as stripped retry runs
+      throw new ApiError(404, "未找到课堂。");
+    },
+    onAck: (item) => queue.delete(item.segment.id),
+    onQuarantine: (item, status, reason) => {
+      queue.delete(item.segment.id);
+      quarantined.push({ id: item.segment.id, status, reason });
+      return true;
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.progressed, true);
+  assert.equal(result.pauseSync, false);
+  assert.equal(result.quarantinedCount, 2);
+  assert.equal(result.quarantined404Count, 2);
+  assert.equal(queue.size, 0);
+  // Must NOT send the right half ("a2") after left half hit 404
+  assert.equal(postCalls, 3);
+  assert.deepEqual(
+    quarantined.map((q) => [q.id, q.status]),
+    [
+      ["a1", 404],
+      ["a2", 404],
+    ],
+  );
+});
+
+test("flushSegmentBatch respects per-classroom pausedClassrooms without blocking live classrooms", async () => {
+  const queue = new Map([
+    [
+      "a1",
+      {
+        classroomId: "cls-A",
+        segment: { id: "a1", offset_ms: 1000, english: "Paused A", chinese: "" },
+        version: 1,
+        seq: 1,
+      },
+    ],
+    [
+      "b1",
+      {
+        classroomId: "cls-B",
+        segment: { id: "b1", offset_ms: 1000, english: "Live B", chinese: "" },
+        version: 2,
+        seq: 2,
+      },
+    ],
+  ]);
+
+  const paused = new Set(["cls-A"]);
+  const posted = [];
+
+  const first = await flushSegmentBatch({
+    queue,
+    pausedClassrooms: paused,
+    postBatch: async (classroomId, batch) => {
+      posted.push([classroomId, batch.map((s) => s.id)]);
+    },
+    onAck: (item) => queue.delete(item.segment.id),
+    onQuarantine: () => true,
+  });
+
+  assert.equal(first.ok, true);
+  assert.equal(first.progressed, true);
+  assert.equal(first.classroomId, "cls-B");
+  assert.deepEqual(posted, [["cls-B", ["b1"]]]);
+  assert.equal(queue.has("b1"), false);
+  assert.equal(queue.has("a1"), true);
+
+  // Subsequent flush with only paused classroom remaining makes no network call
+  const second = await flushSegmentBatch({
+    queue,
+    pausedClassrooms: paused,
+    postBatch: async () => {
+      throw new Error("Should not post for paused classroom");
+    },
+    onAck: () => {},
+    onQuarantine: () => true,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.progressed, false);
+  assert.equal(queue.has("a1"), true);
+});
+
+test("quarantinePendingForClassroom atomically moves only the target classroom pending rows to quarantine and rolls back on failure", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal1 = createSegmentJournal(fakeIdb);
+
+  await journal1.putPending({
+    key: journalKey("cls-del", "d1"),
+    classroomId: "cls-del",
+    segment: { id: "d1", offset_ms: 1000, english: "Del 1", chinese: "删一" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await journal1.putPending({
+    key: journalKey("cls-del", "d2"),
+    classroomId: "cls-del",
+    segment: { id: "d2", offset_ms: 2000, english: "Del 2", chinese: "删二" },
+    version: 2,
+    seq: 2,
+    updatedAt: 200,
+  });
+  await journal1.putPending({
+    key: journalKey("cls-live", "l1"),
+    classroomId: "cls-live",
+    segment: { id: "l1", offset_ms: 1000, english: "Live 1", chinese: "活一" },
+    version: 3,
+    seq: 3,
+    updatedAt: 300,
+  });
+
+  // Fault injection: abort cross-store tx and preserve all pending rows
+  fakeIdb.failNext("quarantine", "put", new Error("QuotaExceededError"));
+  const txStart = fakeIdb.transactions.length;
+  await assert.rejects(
+    () =>
+      journal1.quarantinePendingForClassroom(
+        "cls-del",
+        404,
+        "课堂已移入回收站。",
+      ),
+    /QuotaExceededError/,
+  );
+  const failedTxs = fakeIdb.transactions.slice(txStart);
+  assert.equal(failedTxs.length, 1);
+  assert.deepEqual(failedTxs[0].storeNames, ["pending", "quarantine"]);
+  assert.equal(failedTxs[0].status, "aborted");
+  assert.equal((await journal1.listPendingForClassroom("cls-del")).length, 2);
+  assert.equal((await journal1.listQuarantinedForClassroom("cls-del")).length, 0);
+
+  // Healthy execution moves only cls-del pending rows into quarantine
+  const moved = await journal1.quarantinePendingForClassroom(
+    "cls-del",
+    404,
+    "课堂已移入回收站。",
+  );
+  assert.deepEqual(
+    moved.map((m) => [m.classroomId, m.segment.id, m.status, m.reason]),
+    [
+      ["cls-del", "d1", 404, "课堂已移入回收站。"],
+      ["cls-del", "d2", 404, "课堂已移入回收站。"],
+    ],
+  );
+  journal1.close();
+
+  // Simulated reload: cls-del is in quarantine, cls-live remains pending
+  const journal2 = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await journal2.listPendingForClassroom("cls-del"), []);
+  assert.deepEqual(
+    (await journal2.listPendingForClassroom("cls-live")).map((p) => p.segment.id),
+    ["l1"],
+  );
+  assert.deepEqual(
+    (await journal2.listQuarantinedForClassroom("cls-del")).map(
+      (q) => [q.segment.id, q.status],
+    ),
+    [
+      ["d1", 404],
+      ["d2", 404],
+    ],
+  );
+  journal2.close();
+
+  // In-memory fallback when IndexedDB is unavailable
+  const memJournal = createSegmentJournal(null);
+  await memJournal.putPending({
+    key: journalKey("cls-mem", "m1"),
+    classroomId: "cls-mem",
+    segment: { id: "m1", offset_ms: 500, english: "Mem", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 10,
+  });
+  const memMoved = await memJournal.quarantinePendingForClassroom(
+    "cls-mem",
+    404,
+    "课堂已移入回收站。",
+  );
+  assert.equal(memMoved.length, 1);
+  assert.deepEqual(await memJournal.listPendingForClassroom("cls-mem"), []);
+  assert.equal((await memJournal.listQuarantinedForClassroom("cls-mem")).length, 1);
+});
+
+test("Source wiring scopes sync pause per classroom, exposes orphaned 404 quarantine actions, and cleans up journal on /records delete", async () => {
+  const [hookSource, pageSource, recordsSource] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.doesNotMatch(hookSource, /\bblockedSync\b/);
+  assert.match(hookSource, /pausedClassroomsRef/);
+  assert.match(hookSource, /pausedClassrooms:\s*pausedClassroomsRef\.current/);
+  assert.match(hookSource, /q\.classroomId === current\.id \|\| q\.status === 404/);
+  assert.match(hookSource, /item\.classroomId === active\.id \|\| item\.status === 404/);
+  assert.match(hookSource, /const restoredAll = id \? await requeueQuarantined\(id\) : true;/);
+  assert.match(pageSource, /item\.status === 404/);
+  assert.match(pageSource, /retryQuarantinedSegment\(\s*item\.segment\.id,\s*item\.classroomId/);
+  assert.match(pageSource, /dismissQuarantinedSegment\(\s*item\.segment\.id,\s*item\.classroomId/);
+  assert.match(recordsSource, /createSegmentJournal/);
+  assert.match(recordsSource, /quarantinePendingForClassroom\(/);
+});
+
+
