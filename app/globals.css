@@ -336,6 +336,8 @@ h1 > span {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 .session-name strong {
   font-size: 14px;
@@ -344,6 +346,66 @@ h1 > span {
 .session-name > span {
   font-size: 11px;
   color: var(--text-muted);
+}
+.inline-title-rename {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.inline-title-display {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.inline-title-trigger {
+  padding: 5px;
+  flex-shrink: 0;
+}
+.inline-title-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.inline-title-input {
+  flex: 1 1 220px;
+  max-width: 440px;
+  min-width: 140px;
+  border: 1px solid var(--focus-ring);
+  background: #fff;
+  color: var(--foreground);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.records-heading .inline-title-input {
+  font-size: 20px;
+  font-weight: 600;
+  max-width: 560px;
+}
+.inline-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.inline-title-save-btn,
+.inline-title-cancel-btn {
+  padding: 6px 10px;
+  gap: 5px;
+  font-size: 12px;
+}
+.inline-rename-banner {
+  margin: 0;
+}
+.record-heading-main {
+  min-width: 0;
+  flex: 1;
 }
 .session-badges {
   margin-left: auto;
@@ -2346,6 +2408,23 @@ details summary {
   background: #1b4d3e;
   color: #fff;
 }
+.records-search button.records-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.records-search button.records-search-clear:hover:not(:disabled) {
+  background: #edf4f0;
+  color: var(--primary);
+  filter: none;
+}
 .records-count {
   color: var(--text-muted);
   font-size: 13px;
@@ -2581,6 +2660,11 @@ details summary {
   border-radius: 9px;
   background: #fff;
 }
+.live-transcript-search {
+  margin: 10px 20px 0;
+  background: #fafcf9;
+  flex-shrink: 0;
+}
 .record-transcript-search:focus-within {
   border-color: var(--focus-ring);
   box-shadow: 0 0 0 2px rgba(31, 107, 86, 0.14);
@@ -2600,6 +2684,10 @@ details summary {
 }
 .record-transcript-search input:focus-visible {
   outline: none;
+}
+.record-transcript-search input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
 }
 .record-search-count {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

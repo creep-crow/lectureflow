@@ -356,9 +356,7 @@ test("buildClassroomExport distinguishes complete and partial exports in filenam
   assert.match(partialByOption.content, /尚未完整读取/);
 });
 
-test("RecordDetail disables export while loading pages, distinguishes partial export on page failure, and restores full export after retry recovery", async () => {
-  const { act, createElement: h } = await import("react");
-
+function createFakeDom() {
   class FakeNode {
     constructor(nodeType, nodeName) {
       this.nodeType = nodeType;
@@ -456,12 +454,14 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       this.style = {};
       this.disabled = false;
       this.className = "";
+      this.value = "";
     }
     setAttribute(k, v) {
       const val = String(v);
       this.attributes.set(k, val);
       if (k === "class") this.className = val;
       if (k === "disabled") this.disabled = true;
+      if (k === "value") this.value = val;
     }
     removeAttribute(k) {
       this.attributes.delete(k);
@@ -470,6 +470,10 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     getAttribute(k) {
       return this.attributes.has(k) ? this.attributes.get(k) : null;
     }
+    focus() {
+      if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    }
+    select() {}
     click() {
       if (this.disabled) return;
       this.dispatchEvent({
@@ -483,11 +487,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     }
   }
 
-  function findAll(root, predicate, out = []) {
-    if (predicate(root)) out.push(root);
-    for (const child of root.childNodes || []) findAll(child, predicate, out);
-    return out;
-  }
+  class FakeIFrameElement extends FakeElement {}
 
   const fakeDoc = {
     nodeType: 9,
@@ -513,20 +513,34 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   fakeDoc.body = fakeDoc.createElement("body");
   fakeDoc.documentElement.appendChild(fakeDoc.body);
 
-  const prevWindow = globalThis.window;
-  const prevDocument = globalThis.document;
-  const prevHTMLElement = globalThis.HTMLElement;
-  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
-  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
-
-  class FakeIFrameElement extends FakeElement {}
-  globalThis.window = {
+  const fakeWindow = {
     document: fakeDoc,
     HTMLElement: FakeElement,
     HTMLIFrameElement: FakeIFrameElement,
     addEventListener() {},
     removeEventListener() {},
   };
+
+  return { fakeWindow, fakeDoc, FakeNode, FakeElement, FakeIFrameElement };
+}
+
+function findAll(root, predicate, out = []) {
+  if (predicate(root)) out.push(root);
+  for (const child of root.childNodes || []) findAll(child, predicate, out);
+  return out;
+}
+
+test("RecordDetail disables export while loading pages, distinguishes partial export on page failure, and restores full export after retry recovery", async () => {
+  const { act, createElement: h } = await import("react");
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } = createFakeDom();
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  globalThis.window = fakeWindow;
   globalThis.document = fakeDoc;
   globalThis.HTMLElement = FakeElement;
   globalThis.HTMLIFrameElement = FakeIFrameElement;
@@ -655,6 +669,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
         saveNow: () => {},
         discard: () => {},
         loadClassroom,
+        syncFromServer: () => true,
         hasPendingWork,
         flush,
       };
@@ -692,6 +707,18 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList({ segments }) {
       return React.createElement("div", { className: "transcript-stub" }, String(segments.length));
+    }
+  `);
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ children }) {
+      return React.createElement("div", { className: "inline-rename-stub" }, children);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar() {
+      return React.createElement("div", { className: "transcript-search-stub" });
     }
   `);
 
@@ -757,9 +784,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
@@ -932,153 +961,540 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   }
 });
 
+test("RecordDetail archived view preserves local segments_revision on PUT and 409 refresh and coordinates rename with pending notes, intentional clears, and retries", async () => {
+  const { createElement: h, act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const prevRAF = globalThis.requestAnimationFrame;
+
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } = createFakeDom();
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (cb) => {
+    cb(0);
+    return 1;
+  };
+
+  let serverClassroom = {
+    id: "cls-arch-1",
+    title: "Archived Lecture",
+    created_at: "2026-01-01T00:00:00Z",
+    notes: "Archived initial notes",
+    revision: 1,
+    segments_revision: 1,
+  };
+  let serverSegments = [
+    { id: "seg-0", offset_ms: 0, english: "Segment 0", chinese: "第0段" },
+  ];
+  const apiLog = [];
+  const downloads = [];
+  let forceNextPut409 = false;
+  let capturedNotesProps = null;
+
+  globalThis.__testArchRename = {
+    setNotesProps(props) {
+      capturedNotesProps = props;
+    },
+    async api(path, options) {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      apiLog.push({ method, path, body });
+
+      if (path === "/api/classrooms/cls-arch-1" && method === "PATCH") {
+        if (body.revision !== serverClassroom.revision) {
+          throw new ApiError(409, "Conflict");
+        }
+        serverClassroom = {
+          ...serverClassroom,
+          notes: body.notes,
+          revision: serverClassroom.revision + 1,
+        };
+        return { ...serverClassroom };
+      }
+      if (path === "/api/classrooms/cls-arch-1" && method === "PUT") {
+        if (forceNextPut409) {
+          forceNextPut409 = false;
+          throw new ApiError(409, "版本冲突，请刷新后重试。");
+        }
+        if (body.revision !== serverClassroom.revision) {
+          throw new ApiError(409, "版本冲突，请刷新后重试。");
+        }
+        serverClassroom = {
+          ...serverClassroom,
+          title: body.title,
+          revision: serverClassroom.revision + 1,
+        };
+        return { ...serverClassroom };
+      }
+      if (path === "/api/classrooms/cls-arch-1?segments=0" && method === "GET") {
+        return {
+          classroom: { ...serverClassroom },
+          segments: [],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      throw new Error(`Unexpected api call: ${method} ${path}`);
+    },
+    async read() {
+      return {
+        classroom: { ...serverClassroom },
+        segments: [...serverSegments],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    async refresh(params) {
+      return await refreshClassroomIfStale({
+        ...params,
+        pollFn: async (path) => {
+          apiLog.push({ method: "POLL", path });
+          return {
+            classroom: { ...serverClassroom },
+            segments: [],
+            analyses: [],
+            nextCursor: null,
+          };
+        },
+        readFullFn: async () => ({
+          classroom: { ...serverClassroom },
+          segments: [...serverSegments],
+          analyses: [],
+          nextCursor: null,
+        }),
+      });
+    },
+    recordDownload(data, options) {
+      downloads.push({ data, options });
+    },
+  };
+
+  const wiredClientShimUrl = asModule(`
+    export class ApiError extends Error {
+      constructor(status, message, meta) {
+        super(message);
+        this.status = status;
+        this.code = typeof meta === "object" && meta ? meta.code : undefined;
+      }
+    }
+    export function api(path, options) {
+      return globalThis.__testArchRename.api(path, options);
+    }
+    export function readFullClassroom(id, signal, options) {
+      return globalThis.__testArchRename.read(id, signal, options);
+    }
+    export function refreshClassroomIfStale(params) {
+      return globalThis.__testArchRename.refresh(params);
+    }
+    export function downloadClassroom(data, options) {
+      return globalThis.__testArchRename.recordDownload(data, options);
+    }
+    export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+      if (error && typeof error === "object") {
+        return {
+          message: typeof error.message === "string" && error.message ? error.message : fallback,
+          status: typeof error.status === "number" ? error.status : undefined,
+          code: typeof error.code === "string" && error.code.trim() ? error.code.trim() : undefined,
+        };
+      }
+      return { message: typeof error === "string" && error ? error : fallback };
+    }
+    export function isAuthRecoveryError(error) {
+      if (!error) return false;
+      return error.status === 401;
+    }
+  `);
+
+  const notesCoreUrl = asModule(
+    (await compileTs("../lib/notes-autosave.ts")).replaceAll(
+      'from "./classroom-client"',
+      `from ${JSON.stringify(wiredClientShimUrl)}`,
+    ),
+  );
+  const realNotesHookUrl = asModule(`
+    import { useEffect, useState, useSyncExternalStore, useCallback } from ${JSON.stringify(reactUrl)};
+    import { api } from ${JSON.stringify(wiredClientShimUrl)};
+    import { NotesAutosaveController } from ${JSON.stringify(notesCoreUrl)};
+    export function useNotesAutosave(options = {}) {
+      const { debounceMs = 800, onSaved, onConflictLoaded } = options;
+      const [controller] = useState(
+        () =>
+          new NotesAutosaveController({
+            debounceMs,
+            patchNotes: (id, notes, revision) =>
+              api("/api/classrooms/" + encodeURIComponent(id), {
+                method: "PATCH",
+                body: JSON.stringify({ notes, revision }),
+              }),
+            fetchLatest: (id) =>
+              api("/api/classrooms/" + encodeURIComponent(id) + "?segments=0"),
+          }),
+      );
+      useEffect(() => {
+        controller.setCallbacks({ onSaved, onConflictLoaded });
+      }, [controller, onSaved, onConflictLoaded]);
+      useEffect(() => () => controller.dispose(), [controller]);
+      const snapshot = useSyncExternalStore(
+        controller.subscribe,
+        controller.getSnapshot,
+        controller.getSnapshot,
+      );
+      return {
+        ...snapshot,
+        setDraft: useCallback((next) => controller.setDraft(next), [controller]),
+        saveNow: useCallback(() => controller.saveNow(), [controller]),
+        flush: useCallback(() => controller.flush(), [controller]),
+        discard: useCallback(() => controller.discard(), [controller]),
+        loadClassroom: useCallback((cls) => controller.loadClassroom(cls), [controller]),
+        syncFromServer: useCallback((cls) => controller.syncFromServer(cls), [controller]),
+        hasPendingWork: useCallback(() => controller.hasPendingWork(), [controller]),
+        retryPending: useCallback(() => controller.retryPending(), [controller]),
+      };
+    }
+  `);
+
+  const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
+  let recoveryBannerSource = await readFile(
+    new URL("../components/recovery-banner.tsx", import.meta.url),
+    "utf8",
+  );
+  recoveryBannerSource = recoveryBannerSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/navigation-guard"', JSON.stringify(navGuardUrl));
+  const recoveryBannerUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(recoveryBannerSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+
+  let inlineRenameSource = await readFile(
+    new URL("../components/inline-title-rename.tsx", import.meta.url),
+    "utf8",
+  );
+  inlineRenameSource = inlineRenameSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+  const realInlineRenameUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(inlineRenameSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+
+  const nextNavShimUrl = asModule(`export function useParams() { return { id: "cls-arch-1" }; }`);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, className }) {
+      return React.createElement("a", { href, className }, children);
+    }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) {
+      return React.createElement("div", { className: "shell" }, children);
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor(props) {
+      globalThis.__testArchRename.setNotesProps(props);
+      return React.createElement("div", { className: "notes-stub" }, props.value);
+    }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch() { return React.createElement("button", { type: "button" }); }
+  `);
+  const summaryMarkdownShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) { return React.createElement("div", null, content); }
+  `);
+  const mcpDialogShimUrl = asModule(`export function McpSummaryDialog() { return null; }`);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList({ segments }) {
+      return React.createElement("div", { className: "transcript-stub" }, String(segments.length));
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar() { return React.createElement("div"); }
+  `);
+  const dialogShimUrl = asModule(`
+    export function Dialog({ children }) { return children || null; }
+    export function DialogContent({ children }) { return children || null; }
+  `);
+  const connectionSettingsShimUrl = asModule(`
+    export function ConnectionSettings() { return null; }
+  `);
+  const summaryPanelActionsShimUrl = asModule(`
+    export function SummaryActionControls() { return null; }
+  `);
+  const classroomSummaryHookShimUrl = asModule(`
+    export function useClassroomSummary() {
+      return {
+        generating: false,
+        progress: { characters: 0, thinking: false },
+        error: null,
+        missingKeyPrompt: false,
+        hasKey: false,
+        start: async () => {},
+        stop: () => {},
+        clearError: () => {},
+        clearMissingKeyPrompt: () => {},
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = {
+      geminiKey: "",
+      deepseekKey: "",
+      translationKeys: [],
+      translationConcurrency: 2,
+      translationStream: false,
+      translationThinking: false,
+      translationThinkingControl: false,
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      liveModel: "gemini-3.5-transcribe-live",
+      translationModel: "deepseek-flash",
+      deviceId: "",
+      mode: "live",
+      chunkModel: "gemini-3.5-transcribe",
+    };
+  `);
+  const connectionPreferencesShimUrl = asModule(`
+    export function readConnectionSettings(_storage, defaults) { return { ...defaults }; }
+    export function saveConnectionSettings() {}
+    export function clearConnectionSettings() {}
+  `);
+  const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
+  const transcriptSearchUrl = asModule(await compileTs("../lib/transcript-search.ts"));
+
+  let pageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  pageSource = pageSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
+    .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/inline-title-rename"', JSON.stringify(realInlineRenameUrl))
+    .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
+    .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
+    .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
+    .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
+    .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(realNotesHookUrl))
+    .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
+    .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
+    .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const { default: RecordDetail } = await import(
+    asModule(
+      `import React from ${JSON.stringify(reactUrl)};\n` +
+        ts.transpileModule(pageSource, {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+            jsx: ts.JsxEmit.React,
+          },
+        }).outputText,
+    )
+  );
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  const findBtn = (pred) =>
+    findAll(container, (n) => n.tagName === "BUTTON" && pred(n))[0];
+  const findInput = () =>
+    findAll(container, (n) => n.tagName === "INPUT" && n.getAttribute("aria-label") === "课堂标题")[0];
+  const findForm = () =>
+    findAll(container, (n) => n.tagName === "FORM" && n.getAttribute("class") === "inline-title-form")[0];
+
+  function reactPropsOf(node) {
+    const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+    return key ? node[key] : null;
+  }
+
+  async function triggerInlineRename(nextTitle) {
+    const trigger = findBtn((b) => b.getAttribute("aria-label") === "重命名课堂");
+    assert.ok(trigger, "expected inline rename trigger button");
+    await act(async () => {
+      trigger.click();
+    });
+    const input = findInput();
+    assert.ok(input, "expected inline rename input");
+    await act(async () => {
+      input.value = nextTitle;
+      reactPropsOf(input)?.onChange?.({ target: input, currentTarget: input });
+    });
+    const form = findForm();
+    assert.ok(form, "expected inline rename form");
+    await act(async () => {
+      reactPropsOf(form)?.onSubmit?.({
+        target: form,
+        currentTarget: form,
+        preventDefault() {},
+      });
+    });
+  }
+
+  try {
+    root = createRoot(container);
+    await act(async () => {
+      root.render(h(RecordDetail));
+    });
+    assert.ok(capturedNotesProps, "expected NotesEditor to mount");
+    assert.equal(capturedNotesProps.value, "Archived initial notes");
+
+    // 1. Another tab appends a segment (server segments_revision -> 4) while we edit notes during debounce and rename.
+    serverClassroom = { ...serverClassroom, segments_revision: 4 };
+    serverSegments = [
+      ...serverSegments,
+      { id: "seg-1", offset_ms: 1000, english: "Other tab segment", chinese: "其他标签页原文" },
+    ];
+
+    await act(async () => {
+      capturedNotesProps.onChange("Archived draft during debounce");
+    });
+    assert.equal(capturedNotesProps.dirty, true);
+
+    await triggerInlineRename("Renamed Archived Lecture");
+
+    // PATCH must flush first (rev 1 -> 2), then PUT uses rev 2 -> 3. Zero 409s, no draft duplication.
+    const mutations1 = apiLog.filter((e) => e.method === "PATCH" || e.method === "PUT");
+    assert.equal(mutations1.length, 2);
+    assert.equal(mutations1[0].method, "PATCH");
+    assert.equal(mutations1[0].body.revision, 1);
+    assert.equal(mutations1[0].body.notes, "Archived draft during debounce");
+    assert.equal(mutations1[1].method, "PUT");
+    assert.equal(mutations1[1].body.revision, 2);
+    assert.equal(mutations1[1].body.title, "Renamed Archived Lecture");
+    assert.equal(capturedNotesProps.value, "Archived draft during debounce");
+    assert.equal(capturedNotesProps.conflict, false);
+
+    // 2. Intentional clear during debounce + rename with a 409 conflict & retry:
+    //    First PUT hits 409, user clicks "刷新并重试", GET ?segments=0 returns segments_revision 4,
+    //    PUT succeeds, intentional clear stays "", AND export still reloads unseen segment because local segments_revision stayed 1!
+    await act(async () => {
+      capturedNotesProps.onChange("");
+    });
+    assert.equal(capturedNotesProps.value, "");
+    forceNextPut409 = true;
+    await triggerInlineRename("Renamed After 409");
+
+    // Verify 409 banner is shown with "刷新并重试" button and clear was already flushed cleanly.
+    const retryRenameBtn = findBtn((b) => b.textContent.includes("刷新并重试"));
+    assert.ok(retryRenameBtn, "expected 409 refresh-and-retry button");
+    assert.equal(capturedNotesProps.value, "");
+    assert.equal(capturedNotesProps.conflict, false);
+
+    await act(async () => {
+      retryRenameBtn.click();
+    });
+
+    assert.equal(serverClassroom.title, "Renamed After 409");
+    assert.equal(serverClassroom.notes, "");
+    assert.equal(capturedNotesProps.value, "");
+    assert.equal(capturedNotesProps.conflict, false);
+
+    // Export must poll with known.segmentsRevision === 1 (NOT 4!) and reload the unseen segment!
+    const exportBtn = findBtn((b) => b.textContent.includes("导出 Markdown"));
+    assert.ok(exportBtn, "expected export button");
+    await act(async () => {
+      exportBtn.click();
+    });
+
+    const pollEntry = apiLog.find((e) => e.method === "POLL");
+    assert.ok(pollEntry, "expected export to poll for stale segments");
+    assert.match(
+      pollEntry.path,
+      /knownSegmentsRevision=1\b/,
+      "metadata PUT and 409 refresh must preserve local loaded segments_revision until segments refresh",
+    );
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].data.segments.length, 2);
+    assert.equal(downloads[0].data.segments[1].english, "Other tab segment");
+    assert.equal(downloads[0].data.classroom.title, "Renamed After 409");
+    assert.equal(downloads[0].data.classroom.notes, "");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    delete globalThis.__testArchRename;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+});
+
 test("RecordDetail reads q and t query params on load, pre-fills search input, and jumps to matched timestamp across paginated segments", async () => {
+  const { default: React, act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } = createFakeDom();
+
   const prevWindow = globalThis.window;
   const prevDocument = globalThis.document;
   const prevHTMLElement = globalThis.HTMLElement;
   const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
   const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
 
-  class MiniNode {
-    constructor(nodeType, nodeName) {
-      this.nodeType = nodeType;
-      this.nodeName = nodeName;
-      this.childNodes = [];
-      this.parentNode = null;
-      this.ownerDocument = null;
-      this._listeners = new Map();
-    }
-    get firstChild() {
-      return this.childNodes[0] || null;
-    }
-    get nextSibling() {
-      if (!this.parentNode) return null;
-      const idx = this.parentNode.childNodes.indexOf(this);
-      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
-    }
-    appendChild(child) {
-      if (child.parentNode) child.parentNode.removeChild(child);
-      child.parentNode = this;
-      this.childNodes.push(child);
-      return child;
-    }
-    insertBefore(child, before) {
-      if (!before) return this.appendChild(child);
-      if (child.parentNode) child.parentNode.removeChild(child);
-      const idx = this.childNodes.indexOf(before);
-      child.parentNode = this;
-      if (idx === -1) this.childNodes.push(child);
-      else this.childNodes.splice(idx, 0, child);
-      return child;
-    }
-    removeChild(child) {
-      const idx = this.childNodes.indexOf(child);
-      if (idx !== -1) this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-      return child;
-    }
-    addEventListener(type, fn) {
-      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
-      this._listeners.get(type).add(fn);
-    }
-    removeEventListener(type, fn) {
-      this._listeners.get(type)?.delete(fn);
-    }
-    get textContent() {
-      return this.childNodes.map((c) => c.textContent).join("");
-    }
-    set textContent(v) {
-      this.childNodes = [];
-      if (v) this.appendChild(this.ownerDocument.createTextNode(String(v)));
-    }
-  }
-  class MiniText extends MiniNode {
-    constructor(v) {
-      super(3, "#text");
-      this._v = String(v);
-    }
-    get nodeValue() {
-      return this._v;
-    }
-    set nodeValue(v) {
-      this._v = String(v);
-    }
-    get textContent() {
-      return this._v;
-    }
-  }
-  class MiniElement extends MiniNode {
-    constructor(tagName) {
-      super(1, tagName.toUpperCase());
-      this.tagName = this.nodeName;
-      this.attributes = new Map();
-      this.style = {};
-      this.disabled = false;
-      this.className = "";
-      this.value = "";
-    }
-    setAttribute(k, v) {
-      const val = String(v);
-      this.attributes.set(k, val);
-      if (k === "class") this.className = val;
-      if (k === "disabled") this.disabled = true;
-      if (k === "value") this.value = val;
-    }
-    removeAttribute(k) {
-      this.attributes.delete(k);
-      if (k === "disabled") this.disabled = false;
-    }
-    getAttribute(k) {
-      return this.attributes.has(k) ? this.attributes.get(k) : null;
-    }
-  }
-  function findAll(node, predicate, out = []) {
-    if (predicate(node)) out.push(node);
-    for (const child of node.childNodes || []) findAll(child, predicate, out);
-    return out;
-  }
-  const fakeDoc = {
-    nodeType: 9,
-    title: "",
-    activeElement: null,
-    createElement(tag) {
-      const el = new MiniElement(tag);
-      el.ownerDocument = fakeDoc;
-      return el;
-    },
-    createTextNode(v) {
-      const t = new MiniText(v);
-      t.ownerDocument = fakeDoc;
-      return t;
-    },
-    createElementNS(_ns, tag) {
-      return this.createElement(tag);
-    },
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  fakeDoc.documentElement = fakeDoc.createElement("html");
-  fakeDoc.body = fakeDoc.createElement("body");
-  fakeDoc.documentElement.appendChild(fakeDoc.body);
-
-  class MiniIFrame extends MiniElement {}
+  fakeWindow.location = { search: "?q=backpropagation&t=12000" };
+  fakeWindow.setTimeout = setTimeout;
+  fakeWindow.clearTimeout = clearTimeout;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.document = fakeDoc;
-  globalThis.window = {
-    document: fakeDoc,
-    location: { search: "?q=backpropagation&t=12000" },
-    HTMLElement: MiniElement,
-    HTMLIFrameElement: MiniIFrame,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    setTimeout,
-    clearTimeout,
-  };
-  globalThis.HTMLElement = MiniElement;
-  globalThis.HTMLIFrameElement = MiniIFrame;
+  globalThis.window = fakeWindow;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
 
-  const { default: React, act } = await import("react");
-  const { createRoot } = await import("react-dom/client");
   const reactUrl = import.meta.resolve("react");
   const lucideUrl = import.meta.resolve("lucide-react");
   const h = React.createElement;
@@ -1133,7 +1549,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
       const flush = useCallback(async () => true, []);
       return {
         draft, setDraft, saveState: "saved", dirty: false, error: "", conflict: null,
-        saveNow: () => {}, discard: () => {}, loadClassroom, hasPendingWork, flush,
+        saveNow: () => {}, discard: () => {}, loadClassroom, syncFromServer: () => true, hasPendingWork, flush,
       };
     }
   `);
@@ -1151,6 +1567,22 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
   `);
   const mcpShimUrl = asModule(`export function McpSummaryDialog() { return null; }`);
   const recoveryShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ children }) {
+      return React.createElement("div", { className: "inline-rename-stub" }, children);
+    }
+  `);
+  const transcriptSearchBarShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptSearchBar({ query, onQueryChange }) {
+      return React.createElement("input", {
+        type: "search",
+        value: query,
+        onChange: (e) => onQueryChange?.(e.target.value),
+      });
+    }
+  `);
   const dialogShimUrl = asModule(`
     export function Dialog({ children }) { return children || null; }
     export function DialogContent({ children }) { return children || null; }
@@ -1226,9 +1658,11 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))

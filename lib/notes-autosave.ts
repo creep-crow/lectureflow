@@ -73,6 +73,7 @@ export class NotesAutosaveController {
   private classroomId: string | null = null;
   private draft = "";
   private savedNotes = "";
+  private savedNotesRevision = 0;
   private revision = 0;
   private saveState: NotesSaveState = "idle";
   private localDraftState: NotesLocalDraftState = "idle";
@@ -200,6 +201,7 @@ export class NotesAutosaveController {
     this.classroomId = classroom?.id ?? null;
     this.savedNotes = classroom?.notes ?? "";
     this.revision = classroom?.revision ?? 0;
+    this.savedNotesRevision = this.revision;
     this.draft = classroom?.notes ?? "";
     this.saveState = "idle";
     this.localDraftState = "idle";
@@ -266,10 +268,27 @@ export class NotesAutosaveController {
 
   syncFromServer(classroom: Classroom): boolean {
     if (classroom.id !== this.classroomId) return false;
-    if (this.hasPendingWork()) return false;
     if (classroom.revision < this.revision) return false;
+    if (this.hasPendingWork()) {
+      if (
+        this.inFlight === null &&
+        this.savedNotesRevision === this.revision &&
+        classroom.notes === this.savedNotes &&
+        classroom.revision > this.revision
+      ) {
+        this.revision = classroom.revision;
+        this.savedNotesRevision = classroom.revision;
+        if (this.draft !== this.savedNotes) {
+          this.persistDraftToJournal(classroom.id, this.draft, this.revision);
+        }
+        this.emit();
+        return true;
+      }
+      return false;
+    }
     this.savedNotes = classroom.notes;
     this.revision = classroom.revision;
+    this.savedNotesRevision = classroom.revision;
     this.draft = classroom.notes;
     if (this.saveState === "error") {
       this.saveState = "idle";
@@ -374,6 +393,7 @@ export class NotesAutosaveController {
 
     const activeId = this.classroomId;
     const run = async (): Promise<boolean> => {
+      let retriedMetadataConflict = false;
       try {
         while (
           this.classroomId === activeId &&
@@ -411,7 +431,9 @@ export class NotesAutosaveController {
             }
             this.savedNotes = saved.notes;
             this.revision = saved.revision;
+            this.savedNotesRevision = saved.revision;
             this.conflict = false;
+            retriedMetadataConflict = false;
             this.options.onSaved?.(saved);
 
             if (this.draft === this.savedNotes) {
@@ -430,7 +452,16 @@ export class NotesAutosaveController {
               return true;
             }
             if (e instanceof ApiError && e.status === 409) {
-              return await this.handleConflict(activeId);
+              const conflictResult = await this.handleConflict(
+                activeId,
+                payloadRevision,
+                !retriedMetadataConflict,
+              );
+              if (conflictResult === "retry") {
+                retriedMetadataConflict = true;
+                continue;
+              }
+              return conflictResult;
             }
             const info = toRecoveryError(e, "笔记保存失败，请重试。");
             this.saveState = "error";
@@ -459,15 +490,41 @@ export class NotesAutosaveController {
     return task;
   }
 
-  private async handleConflict(activeId: string): Promise<boolean> {
+  private async handleConflict(
+    activeId: string,
+    payloadRevision: number,
+    allowMetadataRetry: boolean,
+  ): Promise<boolean | "retry"> {
     try {
       const latest = await this.options.fetchLatest(activeId);
       if (this.classroomId !== activeId) {
         return true;
       }
+      const previousSavedNotes = this.savedNotes;
+      const previousSavedNotesRevision = this.savedNotesRevision;
       this.savedNotes = latest.classroom.notes;
       this.revision = latest.classroom.revision;
+      this.savedNotesRevision = latest.classroom.revision;
       this.options.onConflictLoaded?.(latest);
+
+      if (
+        allowMetadataRetry &&
+        previousSavedNotesRevision === payloadRevision &&
+        latest.classroom.notes === previousSavedNotes &&
+        latest.classroom.revision > payloadRevision
+      ) {
+        if (this.draft !== this.savedNotes) {
+          this.persistDraftToJournal(activeId, this.draft, this.revision);
+          return "retry";
+        }
+        this.conflict = false;
+        this.saveState = "idle";
+        this.error = "";
+        this.errorInfo = null;
+        this.clearDraftFromJournal(activeId);
+        this.emit();
+        return true;
+      }
 
       const localDraft = this.draft;
       const server = latest.classroom.notes;
