@@ -2795,3 +2795,171 @@ test("pre-0008 migration fallback preserves canonical writes and 409 conflict ha
   sqlite.close();
 });
 
+test("whitespace-only ungrouped segment drafts normalize to empty-string no-op and keep short and trigram searches consistent", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "whitespace-seg-owner";
+  const c = await store.createClassroom(owner, "Whitespace Draft Classroom");
+
+  // 1. Save an ungrouped segment with an initial translation
+  const seg1 = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Gradient descent step size controls convergence.",
+      chinese: "本段过期翻译",
+      translation_group: [],
+    },
+  ]);
+
+  // 2. Retry the same ID with whitespace-only chinese (accepted by API route)
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Gradient descent step size controls convergence.",
+      chinese: "   ",
+      translation_group: [],
+    },
+  ]);
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Gradient descent step size controls convergence.",
+      chinese: "\t \n ",
+      translation_group: [],
+    },
+  ]);
+
+  // Canonical row must preserve "本段过期翻译" (empty-string no-op)
+  const afterWhitespace = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(afterWhitespace.segments[0].chinese, "本段过期翻译");
+
+  // Exact single chinese FTS row matches canonical value
+  const ftsRows = sqlite
+    .prepare(
+      "SELECT content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id=? AND source_type='chinese'",
+    )
+    .all(owner, c.id, seg1);
+  assert.deepEqual(
+    ftsRows.map((r) => r.content),
+    ["本段过期翻译"],
+  );
+
+  // Both short (<3 chars LIKE) and trigram (>=3 chars FTS5) searches agree
+  const shortAfterWs = await store.managedClassrooms(
+    owner,
+    false,
+    "过期",
+    0,
+    "transcript",
+  );
+  assert.equal(shortAfterWs.total, 1);
+  assert.equal(shortAfterWs.classrooms[0].match_count, 1);
+  assert.equal(shortAfterWs.classrooms[0].matches[0].source, "chinese");
+  assert.ok(shortAfterWs.classrooms[0].matches[0].text.includes("本段过期翻译"));
+
+  const trigramAfterWs = await store.managedClassrooms(
+    owner,
+    false,
+    "过期翻译",
+    0,
+    "transcript",
+  );
+  assert.equal(trigramAfterWs.total, 1);
+  assert.equal(trigramAfterWs.classrooms[0].match_count, 1);
+  assert.equal(trigramAfterWs.classrooms[0].matches[0].source, "chinese");
+  assert.ok(trigramAfterWs.classrooms[0].matches[0].text.includes("本段过期翻译"));
+
+  // 3. Mixed grouped batch containing an ungrouped retry with whitespace-only chinese also preserves seg1
+  const g1 = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Gradient descent step size controls convergence.",
+      chinese: "   ",
+      translation_group: [],
+    },
+    {
+      id: g1,
+      offset_ms: 2000,
+      english: "Momentum accelerates convergence.",
+      chinese: "动量法加快收敛。",
+      translation_group: [g1],
+    },
+  ]);
+  const afterMixed = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(
+    afterMixed.segments.find((s) => s.id === seg1)?.chinese,
+    "本段过期翻译",
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期", 0, "transcript")).total,
+    1,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期翻译", 0, "transcript"))
+      .total,
+    1,
+  );
+
+  // 4. Brand-new ungrouped segment with whitespace-only chinese stores "" and creates no chinese FTS row
+  const segBlank = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    {
+      id: segBlank,
+      offset_ms: 3000,
+      english: "Learning rate schedules decay over epochs.",
+      chinese: "   ",
+      translation_group: [],
+    },
+  ]);
+  const afterBlank = await store.readClassroom(owner, c.id, 0, 100);
+  assert.equal(
+    afterBlank.segments.find((s) => s.id === segBlank)?.chinese,
+    "",
+  );
+  assert.equal(
+    sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id=? AND source_type='chinese'",
+      )
+      .get(owner, c.id, segBlank).n,
+    0,
+  );
+
+  // 5. Overwriting seg1 with a new non-empty translation replaces both canonical and FTS consistently
+  await store.saveSegments(owner, c.id, [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Gradient descent step size controls convergence.",
+      chinese: "本段全新翻译",
+      translation_group: [],
+    },
+  ]);
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期", 0, "transcript")).total,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期翻译", 0, "transcript"))
+      .total,
+    0,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "全新", 0, "transcript")).total,
+    1,
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "全新翻译", 0, "transcript"))
+      .total,
+    1,
+  );
+
+  sqlite.close();
+});
+
+

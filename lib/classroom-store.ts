@@ -993,7 +993,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       id: s.id,
       offset_ms: s.offset_ms,
       english: s.english,
-      chinese: s.translation_group?.length ? "" : s.chinese,
+      chinese:
+        s.translation_group?.length || !s.chinese.trim() ? "" : s.chinese,
     })),
   );
   const grouped = rows.filter((row) => row.translation_group?.length);
@@ -1012,7 +1013,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
         ON CONFLICT(id) DO UPDATE SET
           chinese=CASE
-            WHEN excluded.chinese<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+            WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
             THEN excluded.chinese
             ELSE segments.chinese
           END
@@ -1257,7 +1258,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       WHERE EXISTS (SELECT 1 FROM permitted)
       ON CONFLICT(id) DO UPDATE SET
         chinese=CASE
-          WHEN excluded.chinese<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+          WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
           THEN excluded.chinese
           ELSE segments.chinese
         END
