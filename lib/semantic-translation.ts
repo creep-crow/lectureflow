@@ -400,15 +400,15 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "h",
     dimension: "time",
     siFactor: 3600,
-    enPattern: /^(?:hrs?(?![a-zA-Z])|hours?(?![a-zA-Z]))/i,
-    zhPattern: /^(?:(?:个)?小时|(?:个)?钟头|hrs?(?![a-zA-Z]))/i,
+    enPattern: /^(?:(?:hrs?|hours?)(?![a-zA-Z])|h(?![a-zA-Z/]))/i,
+    zhPattern: /^(?:(?:个)?小时|(?:个)?钟头|(?:hrs?)(?![a-zA-Z])|h(?![a-zA-Z/]))/i,
   },
   {
     id: "s",
     dimension: "time",
     siFactor: 1,
-    enPattern: /^(?:secs?(?![a-zA-Z])|seconds?(?![a-zA-Z]))/i,
-    zhPattern: /^(?:秒钟?|secs?(?![a-zA-Z])|s(?![a-zA-Z/]))/i,
+    enPattern: /^(?:[sS][eE][cC][sS]?(?![a-zA-Z])|[sS][eE][cC][oO][nN][dD][sS]?(?![a-zA-Z])|s(?![a-zA-Z/]))/,
+    zhPattern: /^(?:秒钟?|[sS][eE][cC][sS]?(?![a-zA-Z])|s(?![a-zA-Z/]))/,
   },
   // Frequency
   {
@@ -479,7 +479,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "m",
     dimension: "length",
     siFactor: 1,
-    enPattern: /^(?:met(?:er|re)s?(?![a-zA-Z]))/i,
+    enPattern: /^(?:[mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?(?![a-zA-Z])|m(?![a-zA-Z/]))/,
     zhPattern: /^(?:米(?!每秒|\/秒|／秒)|m(?![a-zA-Z/]))/,
   },
   // Power & Pressure
@@ -739,6 +739,42 @@ type SourceNumericExpectation = {
   unit?: UnitSpec;
 };
 
+function matchSourceUnit(
+  normalized: string,
+  index: number,
+  full: string,
+  numStr: string,
+): { spec: UnitSpec; rawUnit: string } | undefined {
+  const rawAfter = normalized.slice(index + full.length);
+  const hasWhitespace = /^\s+/.test(rawAfter);
+  const tail = rawAfter.replace(/^\s+/, "");
+  if (!tail) return undefined;
+  for (const spec of UNIT_SPECS) {
+    const unitMatch = spec.enPattern.exec(tail);
+    if (!unitMatch) continue;
+    const matched = unitMatch[0];
+    // Avoid misclassifying English decades (e.g. 1990s, the 80s) as seconds.
+    if (spec.id === "s" && matched === "s" && !hasWhitespace) {
+      const before = normalized.slice(0, index);
+      const isFourDigitDecade = /^(?:1\d{2}0|20\d0)$/.test(numStr);
+      const isTwoDigitDecade =
+        /^[2-9]0$/.test(numStr) && /\b(?:the|early|mid|late)\s+$/i.test(before);
+      if (isFourDigitDecade || isTwoDigitDecade) {
+        return undefined;
+      }
+    }
+    // Avoid misclassifying currency shorthand (e.g. $5m) as meters.
+    if (spec.id === "m" && matched === "m" && !hasWhitespace) {
+      const prevChar = index > 0 ? normalized[index - 1] : "";
+      if (prevChar === "$" || prevChar === "£" || prevChar === "€" || prevChar === "¥") {
+        return undefined;
+      }
+    }
+    return { spec, rawUnit: matched };
+  }
+  return undefined;
+}
+
 function extractSourceNumericExpectations(
   text: string,
 ): SourceNumericExpectation[] {
@@ -759,16 +795,7 @@ function extractSourceNumericExpectations(
         ? [baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]]
         : [baseVal];
 
-    const tail = normalized.slice(index + full.length).replace(/^\s+/, "");
-    let unit: UnitSpec | undefined;
-    if (tail) {
-      for (const spec of UNIT_SPECS) {
-        if (spec.enPattern.test(tail)) {
-          unit = spec;
-          break;
-        }
-      }
-    }
+    const unit = matchSourceUnit(normalized, index, full, numStr)?.spec;
 
     const key = `${acceptedValues.join("|")}|${unit?.id ?? ""}`;
     if (!seen.has(key)) {
@@ -803,21 +830,16 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
         ? baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]
         : baseVal;
 
-    const tail = normalized.slice(index + full.length).replace(/^\s+/, "");
-    if (!tail) continue;
-    for (const spec of UNIT_SPECS) {
-      const unitMatch = spec.enPattern.exec(tail);
-      if (unitMatch) {
-        const key = `${spec.id}|${value}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          results.push({
-            raw: `${full} ${unitMatch[0]}`.trim(),
-            value,
-            unit: spec,
-          });
-        }
-        break;
+    const matchedUnit = matchSourceUnit(normalized, index, full, numStr);
+    if (matchedUnit) {
+      const key = `${matchedUnit.spec.id}|${value}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push({
+          raw: `${full} ${matchedUnit.rawUnit}`.trim(),
+          value,
+          unit: matchedUnit.spec,
+        });
       }
     }
   }
@@ -1335,11 +1357,13 @@ export function checkTranslationFidelity(
         }
       }
 
-      // 2b. Negation polarity preservation check
-      if (EN_NEGATION_CUE_RE.test(sourceProse)) {
+      // 2b. Negation polarity preservation check (use stripCodeAndLatex so uppercase NOT/NEVER/NO are preserved)
+      const sourceNegationText = stripCodeAndLatex(sourceEnglish);
+      const transNegationText = stripCodeAndLatex(translation);
+      if (EN_NEGATION_CUE_RE.test(sourceNegationText)) {
         const hasNegation =
-          ZH_NEGATION_MARKER_RE.test(cleanedTranslation) ||
-          (cjkCount === 0 && EN_NEGATION_CUE_RE.test(cleanedTranslation));
+          ZH_NEGATION_MARKER_RE.test(transNegationText) ||
+          (cjkCount === 0 && EN_NEGATION_CUE_RE.test(transNegationText));
         if (!hasNegation) {
           issues.push({
             code: "negation_polarity_loss",

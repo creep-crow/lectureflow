@@ -33,7 +33,8 @@ const {
       ),
     )
   );
-const { displaySegments } = await import(semanticUrl);
+const { applyReloadTranslationErrors, displaySegments } =
+  await import(semanticUrl);
 const delay = () => new Promise((r) => setTimeout(r, 5));
 function fixture(
   overrides = {},
@@ -1569,9 +1570,154 @@ test("Standalone drafts failing fidelity validation route to refinement while va
   try {
     f2.append("u3", "Do not exceed 0.25 mg.");
     await f2.translator.finish();
+    assert.equal(f2.drafts.length, 0, "fidelityPassed: false must withhold draft from onDraft");
     assert.equal(f2.refines.length, 1, "fidelityPassed: false must mark standalone fragment dirty");
     assert.equal(f2.rows()[0].chinese, "切勿超过 0.25 毫克。");
   } finally {
     f2.translator.dispose();
+  }
+});
+
+test("Rejected drafts are withheld from saves and exports on interruption before refinement and on failed offline refinement", async () => {
+  // 1. Interruption (reload/dispose) before refinement runs
+  const savedBeforeRefine = [];
+  const fInterrupt = fixture(
+    {
+      translate: async () => ({
+        translation: "请超过25毫克。",
+        fidelityPassed: false,
+      }),
+      onDraft: (fragment, translation) => {
+        savedBeforeRefine.push({ id: fragment.id, chinese: translation });
+        fInterrupt.drafts.push(fragment.id);
+        fInterrupt.setRows(
+          fInterrupt.rows().map((r) =>
+            r.id === fragment.id
+              ? { ...r, chinese: translation, translation_group: [] }
+              : r,
+          ),
+        );
+      },
+    },
+    [],
+    { debounce: 500, maxWait: 1000 },
+  );
+  try {
+    fInterrupt.append("u1", "Do not exceed 0.25 mg.");
+    await delay();
+    // Interrupt before debounce fires refinement
+    fInterrupt.translator.dispose();
+
+    assert.equal(
+      savedBeforeRefine.length,
+      0,
+      "rejected draft must not be enqueued for normal save before refinement",
+    );
+    assert.equal(fInterrupt.refines.length, 0);
+    assert.equal(
+      fInterrupt.rows()[0].chinese,
+      "",
+      "rejected draft must not appear in segment state or exports",
+    );
+    const reloadedAfterInterrupt = applyReloadTranslationErrors(
+      fInterrupt.rows(),
+    );
+    assert.equal(reloadedAfterInterrupt[0].chinese, "");
+    assert.equal(
+      reloadedAfterInterrupt[0].translationError,
+      true,
+      "reloaded segment after interruption must be flagged retryable",
+    );
+  } finally {
+    fInterrupt.translator.dispose();
+  }
+
+  // 2. Failed offline refinement: rejected draft never saved, reload shows translationError=true, retry recovers
+  const events = [];
+  let offline = true;
+  const fOffline = fixture(
+    {
+      translate: async () => ({
+        translation: "请超过25毫克。",
+        fidelityPassed: false,
+      }),
+      onDraft: (fragment, translation) => {
+        events.push(`save:${translation}`);
+        fOffline.drafts.push(fragment.id);
+        fOffline.setRows(
+          fOffline.rows().map((r) =>
+            r.id === fragment.id
+              ? { ...r, chinese: translation, translation_group: [] }
+              : r,
+          ),
+        );
+      },
+      refine: async (window) => {
+        events.push("refine");
+        fOffline.refines.push(window);
+        if (offline) throw new Error("offline");
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "请勿超过 0.25 毫克。",
+          },
+        ];
+      },
+      onError: (message, ids, stage) => {
+        events.push(`error:${stage}`);
+        fOffline.errors.push([message, ids, stage]);
+        fOffline.setRows(
+          fOffline.rows().map((r) =>
+            ids.includes(r.id)
+              ? {
+                  ...r,
+                  ...(stage === "draft"
+                    ? { translationError: true }
+                    : { refinementError: true }),
+                }
+              : r,
+          ),
+        );
+      },
+    },
+    [],
+    { debounce: 1, maxWait: 10 },
+  );
+  try {
+    fOffline.append("u1", "Do not exceed 0.25 mg.");
+    await fOffline.translator.finish();
+
+    assert.deepEqual(
+      events,
+      ["refine", "error:draft"],
+      "must not save rejected draft before offline refinement failure",
+    );
+    assert.equal(fOffline.rows()[0].chinese, "");
+    assert.equal(fOffline.rows()[0].translationError, true);
+
+    // Reloading persisted rows keeps rejected translation out and preserves retryable error
+    const persisted = fOffline.rows().map(({ id, english, chinese, offset_ms, translation_group }) => ({
+      id,
+      english,
+      chinese,
+      offset_ms,
+      translation_group,
+    }));
+    const reloaded = applyReloadTranslationErrors(persisted);
+    assert.equal(reloaded[0].chinese, "");
+    assert.equal(reloaded[0].translationError, true);
+
+    // Exported display rows never contain the rejected translation
+    const exported = displaySegments(persisted);
+    assert.ok(!exported.some((row) => row.chinese.includes("请超过25毫克")));
+
+    // Coming back online and retrying produces the validated translation
+    offline = false;
+    fOffline.translator.retryRefinement("u1");
+    await fOffline.translator.finish();
+    assert.equal(fOffline.rows()[0].chinese, "请勿超过 0.25 毫克。");
+    assert.equal(fOffline.rows()[0].translationError, false);
+  } finally {
+    fOffline.translator.dispose();
   }
 });

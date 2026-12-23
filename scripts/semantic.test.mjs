@@ -885,3 +885,72 @@ test("Fidelity check validates value/unit pairs together, respects equivalent qu
     [],
   );
 });
+
+test("Fidelity check preserves uppercase negation cues and catches single-letter unit and prefix mismatches", () => {
+  // 1. Uppercase negation words (NOT, NEVER, NO) must not be stripped as acronyms
+  const upperNot = checkTranslationFidelity(
+    [{ id: "un1", text: "Do NOT exceed 0.25 mg." }],
+    [{ ids: ["un1"], translation: "请超过0.25毫克。" }],
+  );
+  assert.ok(
+    upperNot.some((i) => i.code === "negation_polarity_loss"),
+    "uppercase NOT must trigger negation_polarity_loss when dropped",
+  );
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "un1", text: "Do NOT exceed 0.25 mg." }],
+      [{ ids: ["un1"], translation: "请勿超过0.25毫克。" }],
+    ),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "un2", text: "NEVER add 5 mg." }],
+      [{ ids: ["un2"], translation: "加入5毫克。" }],
+    ).some((i) => i.code === "negation_polarity_loss"),
+  );
+
+  // 2. Single-letter units (s, m, h) and frequency prefix boundaries (MHz vs GHz)
+  const boundaryMismatches = [
+    { english: "Wait 5 s.", chinese: "等待5毫秒。" },
+    { english: "Wait 5s.", chinese: "等待5毫秒。" },
+    { english: "Move 5 m.", chinese: "移动5毫米。" },
+    { english: "Move 5m.", chinese: "移动5毫米。" },
+    { english: "Use 50 MHz.", chinese: "使用50千兆赫。" },
+    { english: "Use 50 MHz.", chinese: "使用50千兆赫兹。" },
+    { english: "Wait 2 h.", chinese: "等待2分钟。" },
+  ];
+  for (let i = 0; i < boundaryMismatches.length; i++) {
+    const { english, chinese } = boundaryMismatches[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `bm${i}`, text: english }],
+      [{ ids: [`bm${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Valid translations and non-unit word boundaries (decades, currency shorthand) pass
+  const boundaryValid = [
+    { english: "Wait 5 s.", chinese: "等待5秒。" },
+    { english: "Move 5 m.", chinese: "移动5米。" },
+    { english: "Use 50 MHz.", chinese: "使用50兆赫。" },
+    { english: "Wait 2 h.", chinese: "等待2小时。" },
+    { english: "Wait 2 h.", chinese: "等待120分钟。" },
+    { english: "In the 1990s there were 5 studies.", chinese: "在1990年代有5项研究。" },
+    { english: "The budget is $5m.", chinese: "预算是 $5m。" },
+  ];
+  for (let i = 0; i < boundaryValid.length; i++) {
+    const { english, chinese } = boundaryValid[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `bv${i}`, text: english }],
+        [{ ids: [`bv${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid boundary case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+});

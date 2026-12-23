@@ -851,6 +851,7 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     export async function translationFetch(_conn, _path, payload) {
       globalThis.__capturedTranslatePayloads.push(payload);
       const next = globalThis.__mockTranslateResponses?.shift();
+      if (next instanceof Error) throw next;
       const content = next ?? "因为其不可逆，仅译当前句";
       return { choices: [{ message: { content } }] };
     }
@@ -891,7 +892,9 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
   );
   const routeUsageStoreUrl = asModule(
     `export async function recordProviderUsage() { return false; }
-     export function scheduleProviderUsage() {}`,
+     export function scheduleProviderUsage(entry) {
+       globalThis.__capturedUsageCalls?.push(entry);
+     }`,
   );
   const translateRouteUrl = asModule(
     compile(
@@ -931,8 +934,10 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
       ),
   );
   const { POST } = await import(translateRouteUrl);
+  const usageCalls = [];
   globalThis.__capturedTranslatePayloads = captured;
   globalThis.__mockTranslateResponses = [];
+  globalThis.__capturedUsageCalls = usageCalls;
   try {
     // 1. Request with both completed context and in-flight English lookback
     const res = await POST(
@@ -1168,8 +1173,68 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
         (issue) => issue.code === "negation_polarity_loss",
       ),
     );
+
+    // 11. Failed retry preserves first successful call's token usage exactly once
+    captured.length = 0;
+    usageCalls.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "请超过0.25毫克。",
+      new Error("upstream retry rejected"),
+    ];
+    const resRetryRejected = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do NOT exceed 0.25 mg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.notEqual(resRetryRejected.status, 200);
+    assert.equal(captured.length, 2, "must attempt first call and one retry");
+    assert.equal(
+      usageCalls.length,
+      1,
+      "must record known first-call usage exactly once when retry rejects",
+    );
+    assert.deepEqual(usageCalls[0].usage, {
+      promptTokens: 10,
+      completionTokens: 5,
+      totalTokens: 15,
+      reasoningTokens: null,
+      audioTokens: null,
+    });
+
+    // 12. Successful retry records merged usage exactly once
+    captured.length = 0;
+    usageCalls.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "请超过0.25毫克。",
+      "请勿超过0.25毫克。",
+    ];
+    const resRetryMergedUsage = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do NOT exceed 0.25 mg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resRetryMergedUsage.status, 200);
+    assert.equal(usageCalls.length, 1);
+    assert.deepEqual(usageCalls[0].usage, {
+      promptTokens: 20,
+      completionTokens: 10,
+      totalTokens: 30,
+      reasoningTokens: null,
+      audioTokens: null,
+    });
   } finally {
     delete globalThis.__capturedTranslatePayloads;
     delete globalThis.__mockTranslateResponses;
+    delete globalThis.__capturedUsageCalls;
   }
 });

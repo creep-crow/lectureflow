@@ -101,76 +101,80 @@ export const POST = (req: Request) =>
         signal,
       );
       const firstResult = completionResult(firstData);
-      if (firstResult.text.length > 16000) throw new Error("Translation too long");
-
-      let finalText = firstResult.text;
       let totalUsage = firstResult.usage;
-      let finalIssues = checkTranslationFidelity(
-        [{ id: "draft", text: input.text }],
-        [{ ids: ["draft"], translation: finalText }],
-      );
-
-      if (finalIssues.length > 0) {
-        const retryData = await translationFetch(
-          connection,
-          "/chat/completions",
-          {
-            model: input.model,
-            messages: [
-              {
-                role: "system",
-                content:
-                  TRANSLATE_SYSTEM_PROMPT +
-                  " Your previous draft failed fidelity validation. Fix every issue listed in FIDELITY_ISSUES—preserving exact numbers, signs, measurement units, and negation polarity—and return only the corrected Simplified Chinese translation of CURRENT.",
-              },
-              {
-                role: "user",
-                content: JSON.stringify({
-                  ...baseUserPayload,
-                  PREVIOUS_DRAFT: finalText,
-                  FIDELITY_ISSUES: finalIssues.map((issue) => ({
-                    code: issue.code,
-                    detail: issue.detail,
-                  })),
-                }),
-              },
-            ],
-            ...requestOptions,
-          },
-          progress,
-          signal,
-        );
-        const retryResult = completionResult(retryData);
-        if (retryResult.text.length > 16000)
+      try {
+        if (firstResult.text.length > 16000)
           throw new Error("Translation too long");
-        totalUsage = mergeTokenUsage(totalUsage, retryResult.usage);
-        finalText = retryResult.text;
-        finalIssues = checkTranslationFidelity(
+
+        let finalText = firstResult.text;
+        let finalIssues = checkTranslationFidelity(
           [{ id: "draft", text: input.text }],
           [{ ids: ["draft"], translation: finalText }],
         );
-      }
 
-      scheduleProviderUsage({
-        owner,
-        classroomId: input.classroomId,
-        endpoint: "translate_draft",
-        provider: input.protocol,
-        model: input.model,
-        usage: totalUsage,
-        latencyMs: Date.now() - startedAt,
-      });
-      if (finalIssues.length > 0) {
-        return {
-          translation: finalText,
-          fidelityPassed: false,
-          fidelityIssues: finalIssues.map((issue) => ({
-            code: issue.code,
-            detail: issue.detail,
-          })),
-        };
+        if (finalIssues.length > 0) {
+          const retryData = await translationFetch(
+            connection,
+            "/chat/completions",
+            {
+              model: input.model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    TRANSLATE_SYSTEM_PROMPT +
+                    " Your previous draft failed fidelity validation. Fix every issue listed in FIDELITY_ISSUES—preserving exact numbers, signs, measurement units, and negation polarity—and return only the corrected Simplified Chinese translation of CURRENT.",
+                },
+                {
+                  role: "user",
+                  content: JSON.stringify({
+                    ...baseUserPayload,
+                    PREVIOUS_DRAFT: finalText,
+                    FIDELITY_ISSUES: finalIssues.map((issue) => ({
+                      code: issue.code,
+                      detail: issue.detail,
+                    })),
+                  }),
+                },
+              ],
+              ...requestOptions,
+            },
+            progress,
+            signal,
+          );
+          const retryResult = completionResult(retryData);
+          totalUsage = mergeTokenUsage(totalUsage, retryResult.usage);
+          if (retryResult.text.length > 16000)
+            throw new Error("Translation too long");
+          finalText = retryResult.text;
+          finalIssues = checkTranslationFidelity(
+            [{ id: "draft", text: input.text }],
+            [{ ids: ["draft"], translation: finalText }],
+          );
+        }
+
+        if (finalIssues.length > 0) {
+          return {
+            translation: finalText,
+            fidelityPassed: false,
+            fidelityIssues: finalIssues.map((issue) => ({
+              code: issue.code,
+              detail: issue.detail,
+            })),
+          };
+        }
+        return { translation: finalText };
+      } finally {
+        scheduleProviderUsage({
+          owner,
+          classroomId: input.classroomId,
+          endpoint: "translate_draft",
+          provider: input.protocol,
+          model: input.model,
+          usage: totalUsage,
+          latencyMs: Date.now() - startedAt,
+        });
       }
-      return { translation: finalText };
     };
     return input.stream ? translationStreamResponse(run) : json(await run());
   });
