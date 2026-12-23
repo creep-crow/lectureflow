@@ -699,6 +699,61 @@ try {
     ).status === 400,
     "unencrypted provider rejected",
   );
+  const ftsTranscript = await request(
+    `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("合并译文")}&scope=transcript`,
+  );
+  const ftsMatch = ftsTranscript.data?.classrooms?.find((c) => c.id === id);
+  check(
+    ftsTranscript.status === 200 &&
+      Boolean(ftsMatch) &&
+      ftsMatch.match_count >= 1 &&
+      ftsMatch.matches?.some(
+        (m) => m.source === "chinese" && typeof m.offset_ms === "number",
+      ),
+    "cross-class FTS5 search matches refined Chinese translation with offset_ms snippet",
+  );
+  const ftsNotes = await request(
+    `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("My own notes")}&scope=notes`,
+  );
+  check(
+    ftsNotes.status === 200 &&
+      ftsNotes.data?.classrooms?.some(
+        (c) =>
+          c.id === id && c.matches?.some((m) => m.source === "notes"),
+      ),
+    "cross-class FTS5 search filters by notes scope",
+  );
+  const ftsSummary = await request(
+    `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("grounded in")}&scope=summary`,
+  );
+  check(
+    ftsSummary.status === 200 &&
+      ftsSummary.data?.classrooms?.some(
+        (c) =>
+          c.id === id && c.matches?.some((m) => m.source === "summary"),
+      ),
+    "cross-class FTS5 search filters by summary scope",
+  );
+  const shortFallback = await request(
+    `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("合并")}&scope=transcript`,
+  );
+  check(
+    shortFallback.status === 200 &&
+      shortFallback.data?.classrooms?.some(
+        (c) =>
+          c.id === id &&
+          c.matches?.some((m) => m.source === "chinese" && m.offset_ms === 0),
+      ),
+    "cross-class search falls back to LIKE for <3 char CJK queries",
+  );
+  check(
+    (
+      await request(
+        `/api/classrooms?manage=1&view=active&q=test&scope=invalid`,
+      )
+    ).status === 400,
+    "invalid search scope rejected with 400",
+  );
   console.log(JSON.stringify({ checks, fixtureClassroom: id }));
 } catch (error) {
   testFailed = true;

@@ -876,3 +876,360 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
   }
 });
+
+test("RecordDetail reads q and t query params on load, pre-fills search input, and jumps to matched timestamp across paginated segments", async () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  class MiniNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this._listeners = new Map();
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, before) {
+      if (!before) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(before);
+      child.parentNode = this;
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v) this.appendChild(this.ownerDocument.createTextNode(String(v)));
+    }
+  }
+  class MiniText extends MiniNode {
+    constructor(v) {
+      super(3, "#text");
+      this._v = String(v);
+    }
+    get nodeValue() {
+      return this._v;
+    }
+    set nodeValue(v) {
+      this._v = String(v);
+    }
+    get textContent() {
+      return this._v;
+    }
+  }
+  class MiniElement extends MiniNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = this.nodeName;
+      this.attributes = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.className = "";
+      this.value = "";
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "class") this.className = val;
+      if (k === "disabled") this.disabled = true;
+      if (k === "value") this.value = val;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+  }
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  const fakeDoc = {
+    nodeType: 9,
+    title: "",
+    activeElement: null,
+    createElement(tag) {
+      const el = new MiniElement(tag);
+      el.ownerDocument = fakeDoc;
+      return el;
+    },
+    createTextNode(v) {
+      const t = new MiniText(v);
+      t.ownerDocument = fakeDoc;
+      return t;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+
+  class MiniIFrame extends MiniElement {}
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.document = fakeDoc;
+  globalThis.window = {
+    document: fakeDoc,
+    location: { search: "?q=backpropagation&t=12000" },
+    HTMLElement: MiniElement,
+    HTMLIFrameElement: MiniIFrame,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.HTMLElement = MiniElement;
+  globalThis.HTMLIFrameElement = MiniIFrame;
+
+  const { default: React, act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+  const h = React.createElement;
+
+  const transcriptProps = [];
+  globalThis.__testDeepLink = {
+    readImpl: async () => ({
+      classroom: makeClassroom(),
+      analyses: [],
+      segments: [],
+      nextCursor: null,
+    }),
+    onTranscriptProps: (props) => transcriptProps.push(props),
+  };
+
+  const clientShimUrl = asModule(`
+    export async function readFullClassroom(...args) {
+      return globalThis.__testDeepLink.readImpl(...args);
+    }
+    export function downloadClassroom() {}
+    export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
+    export function isAuthRecoveryError() { return false; }
+    export function toRecoveryError(e) { return { message: String(e?.message || e) }; }
+  `);
+  const nextNavShimUrl = asModule(`
+    export function useParams() { return { id: "cls-deep" }; }
+  `);
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, className }) {
+      return React.createElement("a", { href, className }, children);
+    }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) {
+      return React.createElement("div", { className: "shell" }, children);
+    }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor() {
+      return React.createElement("div", { className: "notes-stub" });
+    }
+  `);
+  const notesHookShimUrl = asModule(`
+    import { useCallback, useState } from ${JSON.stringify(reactUrl)};
+    export function useNotesAutosave() {
+      const [draft, setDraft] = useState("");
+      const loadClassroom = useCallback((cls) => setDraft(cls.notes || ""), []);
+      const hasPendingWork = useCallback(() => false, []);
+      const flush = useCallback(async () => true, []);
+      return {
+        draft, setDraft, saveState: "saved", dirty: false, error: "", conflict: null,
+        saveNow: () => {}, discard: () => {}, loadClassroom, hasPendingWork, flush,
+      };
+    }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch({ checked, onCheckedChange }) {
+      return React.createElement("button", { type: "button", onClick: () => onCheckedChange?.(!checked) });
+    }
+  `);
+  const summaryShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) {
+      return React.createElement("div", null, content);
+    }
+  `);
+  const mcpShimUrl = asModule(`export function McpSummaryDialog() { return null; }`);
+  const recoveryShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList(props) {
+      globalThis.__testDeepLink.onTranscriptProps({
+        highlightedSegmentId: props.highlightedSegmentId,
+        searchQuery: props.searchQuery,
+        scrollTarget: props.scrollTarget,
+      });
+      return React.createElement("div", { className: "transcript-stub" }, String(props.segments.length));
+    }
+  `);
+  const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
+  const transcriptSearchUrl = asModule(await compileTs("../lib/transcript-search.ts"));
+
+  let pageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  pageSource = pageSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
+    .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
+    .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
+    .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
+    .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
+    .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const compiledPage = ts.transpileModule(pageSource, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const { default: RecordDetail } = await import(
+    asModule(`import React from ${JSON.stringify(reactUrl)};\n${compiledPage}`)
+  );
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  try {
+    let resolvePage2;
+    globalThis.__testDeepLink.readImpl = async (_id, _signal, options) => {
+      const seg0 = {
+        seq: 1,
+        id: "seg-early",
+        offset_ms: 1000,
+        english: "Intro sentence.",
+        chinese: "开场白。",
+        translation_group: [],
+      };
+      const segTarget = {
+        seq: 2,
+        id: "seg-target",
+        offset_ms: 12000,
+        english: "We compute gradients using backpropagation here.",
+        chinese: "这里使用反向传播计算梯度。",
+        translation_group: [],
+      };
+      options?.onProgress?.(
+        {
+          classroom: makeClassroom({ id: "cls-deep" }),
+          analyses: [],
+          segments: [seg0],
+          nextCursor: 1,
+        },
+        { pagesLoaded: 1, complete: false },
+      );
+      await new Promise((resolve) => {
+        resolvePage2 = resolve;
+      });
+      const full = {
+        classroom: makeClassroom({ id: "cls-deep" }),
+        analyses: [],
+        segments: [seg0, segTarget],
+        nextCursor: null,
+      };
+      options?.onProgress?.(full, { pagesLoaded: 2, complete: true });
+      return full;
+    };
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(h(RecordDetail));
+    });
+
+    // Search input must be pre-filled with q=backpropagation
+    const searchInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        (n.type === "search" || n.getAttribute("type") === "search"),
+    )[0];
+    assert.ok(searchInput, "Expected transcript search input");
+    assert.equal(searchInput.value, "backpropagation");
+
+    // Target timestamp 12000ms has not arrived on page 1 yet (max offset is 1000ms)
+    const beforePage2 = transcriptProps.at(-1);
+    assert.equal(beforePage2?.searchQuery, "backpropagation");
+    assert.equal(beforePage2?.highlightedSegmentId, null);
+
+    // Page 2 arrives with offset_ms=12000 -> must highlight and scroll to seg-target
+    await act(async () => {
+      resolvePage2();
+    });
+
+    const afterPage2 = transcriptProps.at(-1);
+    assert.equal(afterPage2?.searchQuery, "backpropagation");
+    assert.equal(afterPage2?.highlightedSegmentId, "seg-target");
+    assert.equal(afterPage2?.scrollTarget?.segmentId, "seg-target");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    delete globalThis.__testDeepLink;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});

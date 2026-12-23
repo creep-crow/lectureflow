@@ -2,28 +2,543 @@ import { db, HttpError } from "./server";
 import type {
   Classroom,
   ClassroomRecord,
+  SearchMatchSnippet,
+  SearchMatchSource,
+  SearchScope,
   Segment,
   Analysis,
 } from "./classroom-types";
 import { validateGroups, type TranslationGroup } from "./semantic-translation";
 import type { TranslationSnapshot } from "./fast-translation";
+
+const MAX_SNIPPETS_PER_CLASSROOM = 3;
+const MAX_SNIPPET_LENGTH = 140;
+
+function isMissingFtsTableError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message : String(error ?? "");
+  return /no such table:\s*classroom_search_fts/i.test(message);
+}
+
+function scopeToSources(scope: SearchScope): SearchMatchSource[] {
+  switch (scope) {
+    case "transcript":
+      return ["english", "chinese"];
+    case "notes":
+      return ["notes"];
+    case "summary":
+      return ["summary"];
+    default:
+      return ["title", "english", "chinese", "notes", "summary"];
+  }
+}
+
+function escapeLikePattern(query: string): string {
+  return "%" + query.replace(/[\\%_]/g, "\\$&") + "%";
+}
+
+function escapeFtsPhrase(query: string): string {
+  return '"' + query.replace(/"/g, '""') + '"';
+}
+
+function formatAnalysisSearchContent(title: string, content: string): string {
+  const t = title.trim();
+  const c = content.trim();
+  if (t && c) return `${title}\n${content}`;
+  return c ? content : title;
+}
+
+export function buildContextSnippet(
+  content: string,
+  query: string,
+  maxLength = MAX_SNIPPET_LENGTH,
+): string {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxLength) return normalized;
+  const needle = query.trim();
+  const found = needle
+    ? normalized.toLowerCase().indexOf(needle.toLowerCase())
+    : -1;
+  if (found === -1) {
+    return normalized.slice(0, maxLength).trimEnd() + "...";
+  }
+  const lead = Math.max(24, Math.floor((maxLength - needle.length) * 0.35));
+  let start = Math.max(0, found - lead);
+  const end = Math.min(normalized.length, start + maxLength);
+  if (end === normalized.length) {
+    start = Math.max(0, end - maxLength);
+  }
+  const core = normalized.slice(start, end).trim();
+  return `${start > 0 ? "..." : ""}${core}${end < normalized.length ? "..." : ""}`;
+}
+
+async function runFtsStatements(
+  statements: ReturnType<ReturnType<typeof db>["prepare"]>[],
+) {
+  for (const stmt of statements) {
+    try {
+      await stmt.run();
+    } catch (error) {
+      if (isMissingFtsTableError(error)) return;
+      throw error;
+    }
+  }
+}
+
+async function syncClassroomFieldSearchIndex(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  sourceType: "title" | "notes",
+  content: string,
+) {
+  const statements = [
+    d1
+      .prepare(
+        "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type=? AND source_id=?",
+      )
+      .bind(owner, classroomId, sourceType, classroomId),
+  ];
+  if (content.trim().length > 0) {
+    statements.push(
+      d1
+        .prepare(
+          "INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content) VALUES (?,?,?,?,NULL,?)",
+        )
+        .bind(owner, classroomId, sourceType, classroomId, content),
+    );
+  }
+  await runFtsStatements(statements);
+}
+
+async function syncSegmentSearchIndex(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  segmentIds: string[],
+  chineseOnly = false,
+) {
+  if (!segmentIds.length) return;
+  const idsJson = JSON.stringify(segmentIds);
+  const statements = chineseOnly
+    ? [
+        d1
+          .prepare(
+            "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='chinese' AND source_id IN (SELECT value FROM json_each(?))",
+          )
+          .bind(owner, classroomId, idsJson),
+        d1
+          .prepare(
+            `INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content)
+            SELECT owner,classroom_id,'chinese',id,offset_ms,chinese
+            FROM segments
+            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+          )
+          .bind(idsJson, owner, classroomId),
+      ]
+    : [
+        d1
+          .prepare(
+            "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type IN ('english','chinese') AND source_id IN (SELECT value FROM json_each(?))",
+          )
+          .bind(owner, classroomId, idsJson),
+        d1
+          .prepare(
+            `INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content)
+            SELECT owner,classroom_id,'english',id,offset_ms,english
+            FROM segments
+            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(english))>0
+            UNION ALL
+            SELECT owner,classroom_id,'chinese',id,offset_ms,chinese
+            FROM segments
+            WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+          )
+          .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
+      ];
+  await runFtsStatements(statements);
+}
+
+async function syncAnalysisSearchIndex(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  analysisId: string,
+  title: string,
+  content: string,
+) {
+  const combined = formatAnalysisSearchContent(title, content);
+  const statements = [
+    d1
+      .prepare(
+        "DELETE FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='summary' AND source_id=?",
+      )
+      .bind(owner, classroomId, analysisId),
+  ];
+  if (combined.trim().length > 0) {
+    statements.push(
+      d1
+        .prepare(
+          "INSERT INTO classroom_search_fts(owner,classroom_id,source_type,source_id,offset_ms,content) VALUES (?,?,?,?,NULL,?)",
+        )
+        .bind(owner, classroomId, "summary", analysisId, combined),
+    );
+  }
+  await runFtsStatements(statements);
+}
+
+type SnippetRow = {
+  classroom_id: string;
+  source_type: SearchMatchSource;
+  offset_ms: number | null;
+  content: string;
+};
+
+function attachSnippets(
+  classrooms: ClassroomRecord[],
+  snippetRows: SnippetRow[],
+  query: string,
+): ClassroomRecord[] {
+  const byClassroom = new Map<string, SearchMatchSnippet[]>();
+  for (const row of snippetRows) {
+    const list = byClassroom.get(row.classroom_id) ?? [];
+    if (list.length < MAX_SNIPPETS_PER_CLASSROOM) {
+      list.push({
+        source: row.source_type,
+        text: buildContextSnippet(row.content, query),
+        offset_ms: row.offset_ms === null ? null : Number(row.offset_ms),
+      });
+      byClassroom.set(row.classroom_id, list);
+    }
+  }
+  return classrooms.map((c) => ({
+    ...c,
+    match_count: Number(c.match_count ?? 0),
+    matches: byClassroom.get(c.id) ?? [],
+  }));
+}
+
+async function searchClassroomsFts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  trash: boolean,
+  query: string,
+  offset: number,
+  scope: SearchScope,
+) {
+  const ftsPhrase = escapeFtsPhrase(query);
+  const sources = scopeToSources(scope);
+  const sourcePlaceholders = sources.map(() => "?").join(",");
+  const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
+  const orderDate = trash ? "c.deleted_at" : "c.created_at";
+
+  const countStmt = d1
+    .prepare(
+      `SELECT COUNT(DISTINCT c.id) AS n
+      FROM classroom_search_fts
+      JOIN classrooms AS c
+        ON c.id = classroom_search_fts.classroom_id AND c.owner = classroom_search_fts.owner
+      WHERE classroom_search_fts MATCH ?
+        AND classroom_search_fts.owner = ?
+        AND ${deletedCond}
+        AND classroom_search_fts.source_type IN (${sourcePlaceholders})`,
+    )
+    .bind(ftsPhrase, owner, ...sources);
+
+  const pageStmt = d1
+    .prepare(
+      `WITH fts_hits AS MATERIALIZED (
+        SELECT
+          classroom_id,
+          owner,
+          source_type,
+          bm25(classroom_search_fts) AS score
+        FROM classroom_search_fts
+        WHERE classroom_search_fts MATCH ?
+          AND owner = ?
+          AND source_type IN (${sourcePlaceholders})
+      ),
+      ranked AS (
+        SELECT
+          c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,
+          (length(c.notes)>0) AS has_notes,
+          COUNT(*) AS match_count,
+          SUM(
+            fts_hits.score * CASE fts_hits.source_type
+              WHEN 'title' THEN 3.0
+              WHEN 'notes' THEN 1.5
+              WHEN 'summary' THEN 1.3
+              ELSE 1.0
+            END
+          ) AS rank_score
+        FROM fts_hits
+        JOIN classrooms AS c
+          ON c.id = fts_hits.classroom_id AND c.owner = fts_hits.owner
+        WHERE ${deletedCond}
+        GROUP BY c.id
+        ORDER BY rank_score ASC, ${orderDate} DESC, c.id DESC
+        LIMIT 30 OFFSET ?
+      )
+      SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,match_count,
+        (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
+        (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
+        (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
+      FROM ranked`,
+    )
+    .bind(ftsPhrase, owner, ...sources, offset);
+
+  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+  const rawClassrooms = rowsResult.results as ClassroomRecord[];
+  if (!rawClassrooms.length) {
+    return {
+      classrooms: rawClassrooms,
+      total,
+      nextOffset: null,
+    };
+  }
+
+  const ids = rawClassrooms.map((c) => c.id);
+  const idPlaceholders = ids.map(() => "?").join(",");
+  const snippetRows = (
+    await d1
+      .prepare(
+        `WITH matched AS MATERIALIZED (
+          SELECT
+            classroom_id,
+            source_type,
+            offset_ms,
+            content,
+            bm25(classroom_search_fts) AS score
+          FROM classroom_search_fts
+          WHERE classroom_search_fts MATCH ?
+            AND owner = ?
+            AND classroom_id IN (${idPlaceholders})
+            AND source_type IN (${sourcePlaceholders})
+        ),
+        numbered AS (
+          SELECT
+            classroom_id,
+            source_type,
+            offset_ms,
+            content,
+            ROW_NUMBER() OVER (
+              PARTITION BY classroom_id
+              ORDER BY
+                CASE source_type
+                  WHEN 'english' THEN 1
+                  WHEN 'chinese' THEN 2
+                  WHEN 'notes' THEN 3
+                  WHEN 'summary' THEN 4
+                  ELSE 5
+                END ASC,
+                score ASC,
+                COALESCE(offset_ms, 0) ASC
+            ) AS rn
+          FROM matched
+        )
+        SELECT classroom_id,source_type,offset_ms,content
+        FROM numbered
+        WHERE rn <= ?
+        ORDER BY classroom_id, rn`,
+      )
+      .bind(ftsPhrase, owner, ...ids, ...sources, MAX_SNIPPETS_PER_CLASSROOM)
+      .all<SnippetRow>()
+  ).results;
+
+  const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
+  return {
+    classrooms,
+    total,
+    nextOffset:
+      offset + classrooms.length < total ? offset + classrooms.length : null,
+  };
+}
+
+async function searchClassroomsLike(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  trash: boolean,
+  query: string,
+  offset: number,
+  scope: SearchScope,
+) {
+  const pattern = escapeLikePattern(query);
+  const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
+  const orderDate = trash ? "c.deleted_at" : "c.created_at";
+
+  const branches: string[] = [];
+  const branchParams: (string | number)[] = [];
+
+  if (scope === "all") {
+    branches.push(
+      `SELECT c.id AS classroom_id, 'title' AS source_type, NULL AS offset_ms, c.title AS content, 3.0 AS weight, 5 AS source_order
+      FROM classrooms AS c
+      WHERE c.owner=? AND ${deletedCond} AND c.title LIKE ? ESCAPE '\\'`,
+    );
+    branchParams.push(owner, pattern);
+  }
+  if (scope === "all" || scope === "notes") {
+    branches.push(
+      `SELECT c.id AS classroom_id, 'notes' AS source_type, NULL AS offset_ms, c.notes AS content, 1.5 AS weight, 3 AS source_order
+      FROM classrooms AS c
+      WHERE c.owner=? AND ${deletedCond} AND length(trim(c.notes))>0 AND c.notes LIKE ? ESCAPE '\\'`,
+    );
+    branchParams.push(owner, pattern);
+  }
+  if (scope === "all" || scope === "transcript") {
+    branches.push(
+      `SELECT s.classroom_id AS classroom_id, 'english' AS source_type, s.offset_ms AS offset_ms, s.english AS content, 1.0 AS weight, 1 AS source_order
+      FROM segments AS s
+      JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+      WHERE s.owner=? AND ${deletedCond} AND s.english LIKE ? ESCAPE '\\'`,
+    );
+    branchParams.push(owner, pattern);
+    branches.push(
+      `SELECT s.classroom_id AS classroom_id, 'chinese' AS source_type, s.offset_ms AS offset_ms, s.chinese AS content, 1.0 AS weight, 2 AS source_order
+      FROM segments AS s
+      JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+      WHERE s.owner=? AND ${deletedCond} AND length(trim(s.chinese))>0 AND s.chinese LIKE ? ESCAPE '\\'`,
+    );
+    branchParams.push(owner, pattern);
+  }
+  if (scope === "all" || scope === "summary") {
+    branches.push(
+      `SELECT a.classroom_id AS classroom_id, 'summary' AS source_type, NULL AS offset_ms,
+        CASE
+          WHEN length(trim(a.title))>0 AND length(trim(a.content))>0 THEN a.title || char(10) || a.content
+          WHEN length(trim(a.content))>0 THEN a.content
+          ELSE a.title
+        END AS content,
+        1.3 AS weight, 4 AS source_order
+      FROM analyses AS a
+      JOIN classrooms AS c ON c.id=a.classroom_id AND c.owner=a.owner
+      WHERE a.owner=? AND ${deletedCond} AND (a.title LIKE ? ESCAPE '\\' OR a.content LIKE ? ESCAPE '\\')`,
+    );
+    branchParams.push(owner, pattern, pattern);
+  }
+
+  const hitsCte = branches.join("\nUNION ALL\n");
+
+  const countStmt = d1
+    .prepare(
+      `WITH hits AS (${hitsCte})
+      SELECT COUNT(DISTINCT classroom_id) AS n FROM hits`,
+    )
+    .bind(...branchParams);
+
+  const pageStmt = d1
+    .prepare(
+      `WITH hits AS (${hitsCte}),
+      agg AS (
+        SELECT classroom_id, COUNT(*) AS match_count, SUM(weight) AS rank_score
+        FROM hits
+        GROUP BY classroom_id
+      ),
+      ranked AS (
+        SELECT
+          c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,
+          (length(c.notes)>0) AS has_notes,
+          agg.match_count,
+          agg.rank_score
+        FROM agg
+        JOIN classrooms AS c ON c.id=agg.classroom_id AND c.owner=?
+        ORDER BY agg.rank_score DESC, ${orderDate} DESC, c.id DESC
+        LIMIT 30 OFFSET ?
+      )
+      SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,match_count,
+        (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
+        (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
+        (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
+      FROM ranked`,
+    )
+    .bind(...branchParams, owner, offset);
+
+  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+  const rawClassrooms = rowsResult.results as ClassroomRecord[];
+  if (!rawClassrooms.length) {
+    return {
+      classrooms: rawClassrooms,
+      total,
+      nextOffset: null,
+    };
+  }
+
+  const ids = rawClassrooms.map((c) => c.id);
+  const idPlaceholders = ids.map(() => "?").join(",");
+  const snippetRows = (
+    await d1
+      .prepare(
+        `WITH hits AS (${hitsCte}),
+        numbered AS (
+          SELECT
+            classroom_id,
+            source_type,
+            offset_ms,
+            content,
+            ROW_NUMBER() OVER (
+              PARTITION BY classroom_id
+              ORDER BY source_order ASC, COALESCE(offset_ms, 0) ASC
+            ) AS rn
+          FROM hits
+          WHERE classroom_id IN (${idPlaceholders})
+        )
+        SELECT classroom_id,source_type,offset_ms,content
+        FROM numbered
+        WHERE rn <= ?
+        ORDER BY classroom_id, rn`,
+      )
+      .bind(...branchParams, ...ids, MAX_SNIPPETS_PER_CLASSROOM)
+      .all<SnippetRow>()
+  ).results;
+
+  const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
+  return {
+    classrooms,
+    total,
+    nextOffset:
+      offset + classrooms.length < total ? offset + classrooms.length : null,
+  };
+}
+
 export async function managedClassrooms(
   owner: string,
   trash: boolean,
   query: string,
   offset: number,
+  scope: SearchScope = "all",
 ) {
-  const hasQuery = query.length > 0;
-  const filter = hasQuery
-    ? `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL AND title LIKE ? ESCAPE '\\'`
-    : `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL`;
-  const filterParams = hasQuery
-    ? [owner, "%" + query.replace(/[\\%_]/g, "\\$&") + "%"]
-    : [owner];
+  const trimmedQuery = query.trim();
   const d1 = db();
+  if (trimmedQuery.length > 0) {
+    if ([...trimmedQuery].length >= 3) {
+      try {
+        return await searchClassroomsFts(
+          d1,
+          owner,
+          trash,
+          trimmedQuery,
+          offset,
+          scope,
+        );
+      } catch (error) {
+        if (!isMissingFtsTableError(error)) throw error;
+      }
+    }
+    return searchClassroomsLike(
+      d1,
+      owner,
+      trash,
+      trimmedQuery,
+      offset,
+      scope,
+    );
+  }
+  const filter = `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL`;
   const countStmt = d1
     .prepare(`SELECT COUNT(*) AS n FROM classrooms WHERE ${filter}`)
-    .bind(...filterParams);
+    .bind(owner);
   const pageStmt = d1
     .prepare(
       `WITH page AS (
@@ -39,7 +554,7 @@ export async function managedClassrooms(
         (SELECT substr(english,1,220) FROM segments WHERE owner=page.owner AND classroom_id=page.id ORDER BY seq LIMIT 1) AS excerpt
       FROM page`,
     )
-    .bind(...filterParams, offset);
+    .bind(owner, offset);
   const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
   const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
   const classrooms = rowsResult.results as ClassroomRecord[];
@@ -57,7 +572,8 @@ export async function renameClassroom(
   revision: number,
 ) {
   await classroom(owner, id);
-  const result = await db()
+  const d1 = db();
+  const result = await d1
     .prepare(
       "UPDATE classrooms SET title=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
     )
@@ -65,6 +581,7 @@ export async function renameClassroom(
     .run();
   if (!result.meta.changes)
     throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  await syncClassroomFieldSearchIndex(d1, owner, id, "title", title);
   return classroom(owner, id);
 }
 export async function deleteClassroom(
@@ -122,12 +639,14 @@ export async function createClassroom(owner: string, title: string) {
     revision: 0,
     segments_revision: 0,
   };
-  await db()
+  const d1 = db();
+  await d1
     .prepare(
       "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
     )
     .bind(row.id, owner, title, row.created_at)
     .run();
+  await syncClassroomFieldSearchIndex(d1, owner, row.id, "title", title);
   return row;
 }
 type RawSegment = Omit<Segment, "translation_group"> & {
@@ -325,7 +844,8 @@ export async function saveNotes(
   revision: number,
 ) {
   await classroom(owner, id);
-  const result = await db()
+  const d1 = db();
+  const result = await d1
     .prepare(
       "UPDATE classrooms SET notes=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
     )
@@ -336,6 +856,7 @@ export async function saveNotes(
       409,
       "笔记已在其他窗口更新，请复制当前草稿后重新加载课堂。",
     );
+  await syncClassroomFieldSearchIndex(d1, owner, id, "notes", notes);
   return classroom(owner, id);
 }
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
@@ -381,6 +902,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       )
       .bind(id, owner);
     await d1.batch([insertStmt, bumpRevStmt]);
+    await syncSegmentSearchIndex(
+      d1,
+      owner,
+      id,
+      rows.map((r) => r.id),
+    );
     return { saved: rows.length };
   }
   const claimed = new Set<string>();
@@ -675,6 +1202,9 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   ]);
   if (updateResult.meta.changes !== memberUpdates.length)
     throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
+  await syncSegmentSearchIndex(d1, owner, id, [
+    ...new Set([...rows.map((r) => r.id), ...memberUpdates.map((u) => u.id)]),
+  ]);
   return { saved: rows.length };
 }
 /** Atomically replace a whole translated window only if its previous contents still match. */
@@ -856,6 +1386,7 @@ export async function refineTranslations(
       409,
       "译文已在其他窗口更新，保留当前译文，请重新载入课堂后整理。",
     );
+  await syncSegmentSearchIndex(d1, owner, id, ids, true);
   return { saved: ids.length };
 }
 export async function saveAnalysis(
@@ -866,13 +1397,14 @@ export async function saveAnalysis(
   content: string,
 ) {
   await classroom(owner, id);
-  await db()
+  const d1 = db();
+  await d1
     .prepare(
       "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(requestId, id, owner, title, content, new Date().toISOString())
     .run();
-  const result = await db()
+  const result = await d1
     .prepare(
       "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE id=? AND owner=? AND classroom_id=?",
     )
@@ -882,5 +1414,6 @@ export async function saveAnalysis(
     throw new HttpError(409, "操作标识冲突，请使用新的 request_id。");
   if (result.content !== content || result.title !== title)
     throw new HttpError(409, "该 request_id 已用于其他内容。");
+  await syncAnalysisSearchIndex(d1, owner, id, requestId, title, content);
   return result;
 }
