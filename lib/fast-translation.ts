@@ -1,5 +1,6 @@
 import type { Segment } from "./classroom-types";
 import {
+  checkTranslationFidelity,
   joinEnglishFragments,
   validateGroups,
   type Fragment,
@@ -32,10 +33,14 @@ function sameGroup(a?: string[], b?: string[]) {
   return true;
 }
 
-function findAnchorIndex(rows: Segment[], index: number) {
+function findAnchorIndex(
+  rows: Segment[],
+  index: number,
+  rejectedDrafts?: ReadonlyMap<string, string>,
+) {
   const row = rows[index];
   if (!row) return -1;
-  if (row.chinese) return index;
+  if (row.chinese || rejectedDrafts?.has(row.id)) return index;
   for (let k = index - 1; k >= 0; k--) {
     const candidate = rows[k];
     if (!candidate.chinese) continue;
@@ -149,6 +154,7 @@ function collectRefinementSlice(
   rows: Segment[],
   startAnchorIndex: number,
   dirty: Set<string>,
+  rejectedDrafts?: ReadonlyMap<string, string>,
 ) {
   const sliceEnd = Math.min(rows.length, startAnchorIndex + 20);
   const byId = new Map<string, Segment>();
@@ -166,7 +172,8 @@ function collectRefinementSlice(
       pos++;
       continue;
     }
-    if (!unit.chinese) break;
+    const unitChinese = unit.chinese || rejectedDrafts?.get(unit.id) || "";
+    if (!unitChinese) break;
     const ids = unit.translation_group?.length
       ? unit.translation_group
       : [unit.id];
@@ -184,7 +191,7 @@ function collectRefinementSlice(
       }
       sources.push(src);
       nextEnglishSize += src.english.length;
-      nextChineseSize += src.chinese.length;
+      nextChineseSize += (src.chinese || rejectedDrafts?.get(src.id) || "").length;
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
@@ -327,6 +334,7 @@ export function isStandaloneSentence(text: string): boolean {
 export function refinementWindow(
   rows: Segment[],
   dirty: Set<string>,
+  rejectedDrafts?: ReadonlyMap<string, string>,
 ): RefinementWindow | undefined {
   if (!dirty.size || !rows.length) return;
   const dirtyIndices: number[] = [];
@@ -337,7 +345,7 @@ export function refinementWindow(
   dirtyIndices.reverse();
   let firstAnchorIndex = -1;
   for (const idx of dirtyIndices) {
-    const anchor = findAnchorIndex(rows, idx);
+    const anchor = findAnchorIndex(rows, idx, rejectedDrafts);
     if (anchor >= 0) {
       firstAnchorIndex = anchor;
       break;
@@ -348,6 +356,7 @@ export function refinementWindow(
     rows,
     firstAnchorIndex,
     dirty,
+    rejectedDrafts,
   );
   if (!selected.length || !hasDirty) return;
   return {
@@ -358,11 +367,11 @@ export function refinementWindow(
       translation_group: r.translation_group || [],
     })),
     drafts: selected
-      .filter((r) => r.chinese)
+      .filter((r) => Boolean(r.chinese || rejectedDrafts?.has(r.id)))
       .map((r) => ({
         id: r.id,
         ids: r.translation_group?.length ? r.translation_group : [r.id],
-        translation: r.chinese,
+        translation: r.chinese || rejectedDrafts!.get(r.id)!,
       })),
     context: completedContext(rows, selected[0].id),
   };
@@ -414,6 +423,10 @@ export function applyRefinement(
   });
 }
 
+export type DraftTranslationResult =
+  | string
+  | { translation: string; fidelityPassed?: boolean };
+
 type Callbacks = {
   concurrency: () => number;
   snapshot: () => Segment[];
@@ -421,7 +434,7 @@ type Callbacks = {
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
-  ) => Promise<string>;
+  ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
   onRefined: (
@@ -442,6 +455,7 @@ export class FastTranslator {
   >();
   private tasks = new Set<Promise<void>>();
   private dirty = new Map<string, number>();
+  private rejectedDrafts = new Map<string, string>();
   private dirtySeq = 0;
   private refineTask?: Promise<boolean>;
   private timer?: ReturnType<typeof setTimeout>;
@@ -459,6 +473,8 @@ export class FastTranslator {
   }
   append(fragment: Fragment) {
     if (this.disposed || this.has(fragment.id)) return;
+    this.rejectedDrafts.delete(fragment.id);
+    this.dirty.delete(fragment.id);
     this.pending.set(fragment.id, { fragment, state: "queued" });
     this.pump();
     if (this.dirty.size) this.scheduleRefinement();
@@ -492,14 +508,35 @@ export class FastTranslator {
       );
       const task = (async () => {
         try {
-          const translation = await request;
+          const rawResult = await request;
           if (this.disposed) return;
+          const translation =
+            typeof rawResult === "string" ? rawResult : rawResult.translation;
+          const reportedFidelityFailed =
+            typeof rawResult !== "string" && rawResult.fidelityPassed === false;
           if (!translation.trim() || translation.length > 16000)
             throw new Error("初译内容为空或过长。");
-          this.callbacks.onDraft(item.fragment, translation);
+          const standalone = isStandaloneSentence(item.fragment.text);
+          const draftFidelityFailed =
+            reportedFidelityFailed ||
+            (standalone &&
+              typeof rawResult === "string" &&
+              checkTranslationFidelity(
+                [item.fragment],
+                [{ ids: [item.fragment.id], translation }],
+              ).some((issue) => issue.code !== "untranslated_passthrough"));
+          if (draftFidelityFailed) {
+            // Withhold fidelity-rejected drafts from normal saves, UI display, and exports
+            // until /api/translate/segments produces a validated translation.
+            this.rejectedDrafts.set(item.fragment.id, translation);
+          } else {
+            this.rejectedDrafts.delete(item.fragment.id);
+            this.callbacks.onDraft(item.fragment, translation);
+          }
           this.pending.delete(item.fragment.id);
           const rows = this.callbacks.snapshot();
           if (isAlreadyRefinedInRows(rows, item.fragment.id)) {
+            this.rejectedDrafts.delete(item.fragment.id);
             return;
           }
           const prev = previousDisplayUnit(rows, item.fragment.id);
@@ -519,10 +556,7 @@ export class FastTranslator {
             }
             this.markDirty(item.fragment.id);
             dirtied = true;
-          } else if (
-            currentUnfinished ||
-            !isStandaloneSentence(item.fragment.text)
-          ) {
+          } else if (currentUnfinished || !standalone || draftFidelityFailed) {
             this.markDirty(item.fragment.id);
             dirtied = true;
           }
@@ -588,6 +622,7 @@ export class FastTranslator {
     const window = refinementWindow(
       this.callbacks.snapshot(),
       new Set(this.dirty.keys()),
+      this.rejectedDrafts,
     );
     if (!window) return Promise.resolve(false); // A failed initial translation separates windows.
     const ids = window.fragments.map((f) => f.id);
@@ -615,6 +650,7 @@ export class FastTranslator {
           const version = dirtyVersions.get(id);
           if (version !== undefined && this.dirty.get(id) === version) {
             this.dirty.delete(id);
+            this.rejectedDrafts.delete(id);
           }
         }
         this.dirtySince = this.dirty.size ? Date.now() : 0;
@@ -623,10 +659,9 @@ export class FastTranslator {
       } catch (error) {
         if (this.disposed) return false;
         this.refineFailed = true;
-        this.callbacks.onError(
+        this.reportRefineFailure(
           error instanceof Error ? error.message : "译文整理失败。",
           ids,
-          "refine",
         );
         return false;
       }
@@ -639,14 +674,20 @@ export class FastTranslator {
     this.notify();
     return task;
   }
+  private reportRefineFailure(message: string, ids: string[]) {
+    const rejectedIds = ids.filter((id) => this.rejectedDrafts.has(id));
+    const normalIds = ids.filter((id) => !this.rejectedDrafts.has(id));
+    if (rejectedIds.length) {
+      this.callbacks.onError(message, rejectedIds, "draft");
+    }
+    if (normalIds.length) {
+      this.callbacks.onError(message, normalIds, "refine");
+    }
+  }
   private handleStalledRefine(ids: string[]) {
     if (++this.stalledRefines >= MAX_STALLED_REFINES) {
       this.refineFailed = true;
-      this.callbacks.onError(
-        "译文内容持续变化，暂未应用整理结果。",
-        ids,
-        "refine",
-      );
+      this.reportRefineFailure("译文内容持续变化，暂未应用整理结果。", ids);
     }
   }
   retryRefinement(id: string) {
@@ -676,6 +717,7 @@ export class FastTranslator {
           !refinementWindow(
             this.callbacks.snapshot(),
             new Set(this.dirty.keys()),
+            this.rejectedDrafts,
           )
         )
           break;

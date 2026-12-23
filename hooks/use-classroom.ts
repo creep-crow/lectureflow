@@ -701,7 +701,10 @@ export function useClassroom() {
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
         translate: async (fragment, context, lookback) => {
-          const result = await requestTranslation<{ translation: string }>(
+          const result = await requestTranslation<{
+            translation: string;
+            fidelityPassed?: boolean;
+          }>(
             "/api/translate",
             {
               text: fragment.text,
@@ -710,7 +713,9 @@ export function useClassroom() {
             },
             "draft",
           );
-          return result.translation;
+          return result.fidelityPassed === false
+            ? { translation: result.translation, fidelityPassed: false }
+            : result.translation;
         },
         refine: async (window) => {
           const result = await requestTranslation<{

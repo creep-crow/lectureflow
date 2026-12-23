@@ -25,6 +25,8 @@ import {
 } from "@/lib/translation-provider";
 import { translationStreamResponse } from "@/lib/translation-stream-response";
 import type { TranslationProgress } from "@/lib/translation-stream";
+import { checkTranslationFidelity } from "@/lib/semantic-translation";
+import { mergeTokenUsage } from "@/lib/provider-usage";
 import { scheduleProviderUsage } from "@/lib/usage-store";
 export const POST = (req: Request) =>
   handle(async () => {
@@ -60,12 +62,25 @@ export const POST = (req: Request) =>
       input.thinkingControl,
     );
     const normalizedContext = normalizeTranslationContext(input.context);
+    const baseUserPayload = {
+      CONTEXT: normalizedContext,
+      ...(input.lookback.length ? { LOOKBACK: input.lookback } : {}),
+      CURRENT: input.text,
+    };
+    const requestOptions = completionOptions(
+      input.protocol,
+      connection.baseUrl,
+      false,
+      input.stream,
+      draftThinking.thinking,
+      draftThinking.thinkingControl,
+    );
     const run = async (
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
     ) => {
       const startedAt = Date.now();
-      const data = await translationFetch(
+      const firstData = await translationFetch(
         connection,
         "/chat/completions",
         {
@@ -77,37 +92,89 @@ export const POST = (req: Request) =>
             },
             {
               role: "user",
-              content: JSON.stringify({
-                CONTEXT: normalizedContext,
-                ...(input.lookback.length ? { LOOKBACK: input.lookback } : {}),
-                CURRENT: input.text,
-              }),
+              content: JSON.stringify(baseUserPayload),
             },
           ],
-          ...completionOptions(
-            input.protocol,
-            connection.baseUrl,
-            false,
-            input.stream,
-            draftThinking.thinking,
-            draftThinking.thinkingControl,
-          ),
+          ...requestOptions,
         },
         progress,
         signal,
       );
-      const { text, usage } = completionResult(data);
-      if (text.length > 16000) throw new Error("Translation too long");
-      scheduleProviderUsage({
-        owner,
-        classroomId: input.classroomId,
-        endpoint: "translate_draft",
-        provider: input.protocol,
-        model: input.model,
-        usage,
-        latencyMs: Date.now() - startedAt,
-      });
-      return { translation: text };
+      const firstResult = completionResult(firstData);
+      let totalUsage = firstResult.usage;
+      try {
+        if (firstResult.text.length > 16000)
+          throw new Error("Translation too long");
+
+        let finalText = firstResult.text;
+        let finalIssues = checkTranslationFidelity(
+          [{ id: "draft", text: input.text }],
+          [{ ids: ["draft"], translation: finalText }],
+        );
+
+        if (finalIssues.length > 0) {
+          const retryData = await translationFetch(
+            connection,
+            "/chat/completions",
+            {
+              model: input.model,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    TRANSLATE_SYSTEM_PROMPT +
+                    " Your previous draft failed fidelity validation. Fix every issue listed in FIDELITY_ISSUES—preserving exact numbers, signs, measurement units, and negation polarity—and return only the corrected Simplified Chinese translation of CURRENT.",
+                },
+                {
+                  role: "user",
+                  content: JSON.stringify({
+                    ...baseUserPayload,
+                    PREVIOUS_DRAFT: finalText,
+                    FIDELITY_ISSUES: finalIssues.map((issue) => ({
+                      code: issue.code,
+                      detail: issue.detail,
+                    })),
+                  }),
+                },
+              ],
+              ...requestOptions,
+            },
+            progress,
+            signal,
+          );
+          const retryResult = completionResult(retryData);
+          totalUsage = mergeTokenUsage(totalUsage, retryResult.usage);
+          if (retryResult.text.length > 16000)
+            throw new Error("Translation too long");
+          finalText = retryResult.text;
+          finalIssues = checkTranslationFidelity(
+            [{ id: "draft", text: input.text }],
+            [{ ids: ["draft"], translation: finalText }],
+          );
+        }
+
+        if (finalIssues.length > 0) {
+          return {
+            translation: finalText,
+            fidelityPassed: false,
+            fidelityIssues: finalIssues.map((issue) => ({
+              code: issue.code,
+              detail: issue.detail,
+            })),
+          };
+        }
+        return { translation: finalText };
+      } finally {
+        scheduleProviderUsage({
+          owner,
+          classroomId: input.classroomId,
+          endpoint: "translate_draft",
+          provider: input.protocol,
+          model: input.model,
+          usage: totalUsage,
+          latencyMs: Date.now() - startedAt,
+        });
+      }
     };
     return input.stream ? translationStreamResponse(run) : json(await run());
   });
