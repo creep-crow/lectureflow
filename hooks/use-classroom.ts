@@ -1543,7 +1543,7 @@ export function useClassroom() {
   }, []);
   const retryLiveNow = useCallback(async (): Promise<boolean> => {
     const active = recorder.current;
-    if (!active) return false;
+    if (!active || statusRef.current !== "live") return false;
     return active.retryLiveNow();
   }, []);
   async function refreshDevices() {

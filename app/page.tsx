@@ -986,7 +986,7 @@ export default function Home() {
                       >
                         打开连接设置
                       </button>
-                    ) : (
+                    ) : c.status === "live" ? (
                       <button
                         type="button"
                         className="capture-retry-btn"
@@ -997,7 +997,7 @@ export default function Home() {
                           ? "正在重连…"
                           : "重试实时转写"}
                       </button>
-                    ))}
+                    ) : null)}
                   {c.captureAlert.kind === "fallback" && (
                     <button
                       type="button"
