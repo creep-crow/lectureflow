@@ -1,0 +1,203 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Analysis } from "@/lib/classroom-types";
+import { toRecoveryError, type RecoveryError } from "@/lib/classroom-client";
+import {
+  hasConfiguredSummaryKey,
+  isAbortError,
+  summarizeClassroom,
+  type SummarySettingsInput,
+} from "@/lib/summary-client";
+
+export type SummaryProgressState = {
+  characters: number;
+  thinking: boolean;
+  stage?: "single" | "chunk" | "synthesize";
+  chunkIndex?: number;
+  chunkTotal?: number;
+};
+
+type ScopedSummaryState = {
+  classroomId: string | null;
+  generating: boolean;
+  progress: SummaryProgressState;
+  error: RecoveryError | null;
+  missingKeyPrompt: boolean;
+};
+
+const EMPTY_PROGRESS: SummaryProgressState = {
+  characters: 0,
+  thinking: false,
+};
+
+function emptyState(classroomId: string | null): ScopedSummaryState {
+  return {
+    classroomId,
+    generating: false,
+    progress: EMPTY_PROGRESS,
+    error: null,
+    missingKeyPrompt: false,
+  };
+}
+
+export interface UseClassroomSummaryOptions {
+  classroomId: string | null | undefined;
+  canGenerate: boolean;
+  settings: SummarySettingsInput;
+  configured: { deepseek: boolean };
+  onBeforeGenerate?: () => Promise<void> | void;
+  onAnalysisSaved: (analysis: Analysis) => void;
+}
+
+export function useClassroomSummary({
+  classroomId,
+  canGenerate,
+  settings,
+  configured,
+  onBeforeGenerate,
+  onAnalysisSaved,
+}: UseClassroomSummaryOptions) {
+  const normalizedId = classroomId ?? null;
+  const [state, setState] = useState<ScopedSummaryState>(() =>
+    emptyState(normalizedId),
+  );
+
+  const abortRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef(0);
+  const onBeforeGenerateRef = useRef(onBeforeGenerate);
+  const onAnalysisSavedRef = useRef(onAnalysisSaved);
+
+  useEffect(() => {
+    onBeforeGenerateRef.current = onBeforeGenerate;
+    onAnalysisSavedRef.current = onAnalysisSaved;
+  }, [onBeforeGenerate, onAnalysisSaved]);
+
+  const hasKey = hasConfiguredSummaryKey(settings, configured);
+  const active =
+    state.classroomId === normalizedId ? state : emptyState(normalizedId);
+
+  const stop = useCallback(() => {
+    runIdRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setState((prev) => ({
+      ...prev,
+      generating: false,
+    }));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      runIdRef.current += 1;
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, [normalizedId]);
+
+  const start = useCallback(async () => {
+    if (!normalizedId || !canGenerate || active.generating) return;
+    if (!hasKey) {
+      setState({
+        classroomId: normalizedId,
+        generating: false,
+        progress: EMPTY_PROGRESS,
+        error: null,
+        missingKeyPrompt: true,
+      });
+      return;
+    }
+
+    setState({
+      classroomId: normalizedId,
+      generating: true,
+      progress: EMPTY_PROGRESS,
+      error: null,
+      missingKeyPrompt: false,
+    });
+
+    const runId = ++runIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      if (onBeforeGenerateRef.current) {
+        await Promise.resolve(onBeforeGenerateRef.current()).catch(() => {});
+      }
+      if (controller.signal.aborted || runId !== runIdRef.current) return;
+
+      const analysis = await summarizeClassroom({
+        classroomId: normalizedId,
+        settings,
+        signal: controller.signal,
+        onProgress: (event) => {
+          if (controller.signal.aborted || runId !== runIdRef.current) return;
+          setState((prev) => {
+            if (prev.classroomId !== normalizedId) return prev;
+            return {
+              ...prev,
+              progress: {
+                characters: prev.progress.characters + event.characters,
+                thinking: event.thinking,
+                stage: event.stage ?? prev.progress.stage,
+                chunkIndex: event.chunkIndex ?? prev.progress.chunkIndex,
+                chunkTotal: event.chunkTotal ?? prev.progress.chunkTotal,
+              },
+            };
+          });
+        },
+      });
+      if (controller.signal.aborted || runId !== runIdRef.current) return;
+      onAnalysisSavedRef.current(analysis);
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        runId !== runIdRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
+      setState((prev) =>
+        prev.classroomId === normalizedId
+          ? {
+              ...prev,
+              error: toRecoveryError(err, "生成课堂总结失败，请重试。"),
+            }
+          : prev,
+      );
+    } finally {
+      if (runId === runIdRef.current) {
+        abortRef.current = null;
+        setState((prev) =>
+          prev.classroomId === normalizedId
+            ? { ...prev, generating: false }
+            : prev,
+        );
+      }
+    }
+  }, [normalizedId, canGenerate, active.generating, hasKey, settings]);
+
+  return {
+    generating: active.generating,
+    progress: active.progress,
+    error: active.error,
+    missingKeyPrompt: active.missingKeyPrompt && !hasKey,
+    hasKey,
+    start,
+    stop,
+    clearError: () =>
+      setState((prev) =>
+        prev.classroomId === normalizedId ? { ...prev, error: null } : prev,
+      ),
+    clearMissingKeyPrompt: () =>
+      setState((prev) =>
+        prev.classroomId === normalizedId
+          ? { ...prev, missingKeyPrompt: false }
+          : prev,
+      ),
+  };
+}

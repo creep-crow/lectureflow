@@ -103,7 +103,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
 };
-const initialSettings: Settings = {
+export const initialSettings: Settings = {
   geminiKey: "",
   deepseekKey: "",
   translationKeys: [],
@@ -1878,6 +1878,13 @@ export function useClassroom() {
     }
     return restoredAll && saved;
   };
+  const prependAnalysis = useCallback((analysis: Analysis) => {
+    setAnalyses((prev) => {
+      const next = [analysis, ...prev.filter((item) => item.id !== analysis.id)];
+      analysesRef.current = next;
+      return next;
+    });
+  }, []);
   return {
     settings,
     setSettings,
@@ -1888,6 +1895,7 @@ export function useClassroom() {
     segments: visibleSegments,
     rawSegments: segments,
     analyses,
+    prependAnalysis,
     notes,
     setNotes,
     dirty,

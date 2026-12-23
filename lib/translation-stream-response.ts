@@ -10,6 +10,7 @@ export function translationStreamResponse<T>(
     emit: (event: TranslationProgress) => void,
     signal: AbortSignal,
   ) => Promise<T>,
+  fallbackError = "流式翻译未完成，原文已保留，请重试。",
 ) {
   const executionContext = getExecutionContext();
   const abort = new AbortController();
@@ -34,7 +35,7 @@ export function translationStreamResponse<T>(
           error:
             error instanceof HttpError
               ? error.message
-              : "流式翻译未完成，原文已保留，请重试。",
+              : fallbackError,
           ...(error instanceof HttpError && error.retryAfter
             ? { retryAfter: error.retryAfter }
             : {}),

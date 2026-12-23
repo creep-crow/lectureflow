@@ -2,6 +2,9 @@ export type TranslationProgress = {
   type: "progress";
   characters: number;
   thinking: boolean;
+  stage?: "single" | "chunk" | "synthesize";
+  chunkIndex?: number;
+  chunkTotal?: number;
 };
 
 /** Parse SSE incrementally, including UTF-8 and CRLF split across network packets. */
