@@ -1151,6 +1151,54 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
   `);
   const mcpShimUrl = asModule(`export function McpSummaryDialog() { return null; }`);
   const recoveryShimUrl = asModule(`export function RecoveryBanner() { return null; }`);
+  const dialogShimUrl = asModule(`
+    export function Dialog({ children }) { return children || null; }
+    export function DialogContent({ children }) { return children || null; }
+  `);
+  const connectionSettingsShimUrl = asModule(`
+    export function ConnectionSettings() { return null; }
+  `);
+  const summaryPanelActionsShimUrl = asModule(`
+    export function SummaryActionControls() { return null; }
+  `);
+  const classroomSummaryHookShimUrl = asModule(`
+    export function useClassroomSummary() {
+      return {
+        generating: false,
+        progress: { characters: 0, thinking: false },
+        error: null,
+        missingKeyPrompt: false,
+        hasKey: false,
+        start: async () => {},
+        stop: () => {},
+        clearError: () => {},
+        clearMissingKeyPrompt: () => {},
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = {
+      geminiKey: "",
+      deepseekKey: "",
+      translationKeys: [],
+      translationConcurrency: 2,
+      translationStream: false,
+      translationThinking: false,
+      translationThinkingControl: false,
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      liveModel: "gemini-3.5-transcribe-live",
+      translationModel: "deepseek-flash",
+      deviceId: "",
+      mode: "live",
+      chunkModel: "gemini-3.5-transcribe",
+    };
+  `);
+  const connectionPreferencesShimUrl = asModule(`
+    export function readConnectionSettings(_storage, defaults) { return { ...defaults }; }
+    export function saveConnectionSettings() {}
+    export function clearConnectionSettings() {}
+  `);
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList(props) {
@@ -1176,12 +1224,18 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
+    .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
+    .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
