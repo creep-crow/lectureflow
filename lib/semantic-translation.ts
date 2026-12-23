@@ -89,7 +89,7 @@ const EN_NEGATION_CUE_RE =
   /\b(?:not|never|cannot|can['’]t|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|mustn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|hasn['’]t|haven['’]t|hadn['’]t|needn['’]t|ain['’]t|neither|nor|nobody|nothing|nowhere|none|without)\b|\bno\b(?!\s*\.\s*\d)/i;
 
 const ZH_NEGATION_MARKER_RE =
-  /[不没沒非未别別勿莫否]|无(?!穷|限|尽|垠)|無(?!窮|限|盡|垠)|禁止|严禁|嚴禁|切忌|避免|杜绝|杜絕|拒绝|拒絕|缺少|缺乏|以免|免得|免于|免於|难怪|難怪/;
+  /[不勿否]|(?<![淹沉吞埋出隐隱湮])[没沒](?!收)|(?<!南|北|东|東|西|中)非(?!常|凡|洲|同)|未(?!来|來)|(?<![特分区區差类類级級性个個识識辨判鉴鑑告离離道送诀訣派组組种種版国國科职職])[别別](?!人|的|处|處|名|称|稱|样|樣|致|墅|针|針|字|具)|莫(?!斯科|比乌斯|尔|爾)|无(?!穷|限|尽|垠|比)|無(?!窮|限|盡|垠|比)|禁止|严禁|嚴禁|切忌|避免|杜绝|杜絕|拒绝|拒絕|缺少|缺乏|以免|免得|免于|免於|难怪|難怪/;
 
 const SUPERSCRIPT_SUBSCRIPT_MAP: Record<string, string> = {
   "⁰": "0",
@@ -258,63 +258,63 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "speed",
     siFactor: 1,
     enPattern: /^(?:m\/s|m·s\^-1|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
-    zhPattern: /(?:米每秒|米\/秒|米／秒|(?<![a-zA-Z])m\/s(?![a-zA-Z]))/i,
+    zhPattern: /^(?:米每秒|米\/秒|米／秒|m\/s(?![a-zA-Z]))/i,
   },
   {
     id: "km/h",
     dimension: "speed",
     siFactor: 1 / 3.6,
     enPattern: /^(?:km\/h|km\/hr|kph|kilometers?\s+per\s+hour|kilometres?\s+per\s+hour)(?![a-zA-Z])/i,
-    zhPattern: /(?:千米每小时|公里每小时|千米\/小时|公里\/小时|(?<![a-zA-Z])(?:km\/h|km\/hr|kph)(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千米每小时|公里每小时|千米\/小时|公里\/小时|(?:km\/h|km\/hr|kph)(?![a-zA-Z]))/i,
   },
   {
     id: "mph",
     dimension: "speed",
     siFactor: 0.44704,
     enPattern: /^(?:mph|miles?\s+per\s+hour)(?![a-zA-Z])/i,
-    zhPattern: /(?:英里每小时|英里\/小时|迈|(?<![a-zA-Z])mph(?![a-zA-Z]))/i,
+    zhPattern: /^(?:英里每小时|英里\/小时|迈|mph(?![a-zA-Z]))/i,
   },
   {
     id: "mg/mL",
     dimension: "concentration",
     siFactor: 1,
     enPattern: /^(?:mg\/m[lL])(?![a-zA-Z])/,
-    zhPattern: /(?:毫克每毫升|毫克\/毫升|(?<![a-zA-Z])mg\/m[lL](?![a-zA-Z]))/,
+    zhPattern: /^(?:毫克每毫升|毫克\/毫升|mg\/m[lL](?![a-zA-Z]))/,
   },
   {
     id: "mg/kg",
     dimension: "dosage",
     siFactor: 1,
     enPattern: /^(?:mg\/kg)(?![a-zA-Z])/,
-    zhPattern: /(?:毫克每千克|毫克\/千克|毫克每公斤|毫克\/公斤|(?<![a-zA-Z])mg\/kg(?![a-zA-Z]))/,
+    zhPattern: /^(?:毫克每千克|毫克\/千克|毫克每公斤|毫克\/公斤|mg\/kg(?![a-zA-Z]))/,
   },
   {
     id: "Gbps",
     dimension: "bitrate",
     siFactor: 1e9,
     enPattern: /^(?:Gbps|Gb\/s)(?![a-zA-Z])/,
-    zhPattern: /(?:吉比特每秒|千兆比特每秒|(?<![a-zA-Z])(?:Gbps|Gb\/s)(?![a-zA-Z]))/,
+    zhPattern: /^(?:吉比特每秒|千兆比特每秒|(?:Gbps|Gb\/s)(?![a-zA-Z]))/,
   },
   {
     id: "Mbps",
     dimension: "bitrate",
     siFactor: 1e6,
     enPattern: /^(?:Mbps|Mb\/s)(?![a-zA-Z])/,
-    zhPattern: /(?:兆比特每秒|(?<![a-zA-Z])(?:Mbps|Mb\/s)(?![a-zA-Z]))/,
+    zhPattern: /^(?:兆比特每秒|(?:Mbps|Mb\/s)(?![a-zA-Z]))/,
   },
   {
     id: "MB/s",
     dimension: "byterate",
     siFactor: 1e6,
     enPattern: /^(?:MB\/s)(?![a-zA-Z])/,
-    zhPattern: /(?:兆字节每秒|(?<![a-zA-Z])MB\/s(?![a-zA-Z]))/,
+    zhPattern: /^(?:兆字节每秒|MB\/s(?![a-zA-Z]))/,
   },
   {
     id: "KB/s",
     dimension: "byterate",
     siFactor: 1e3,
     enPattern: /^(?:[kK]B\/s)(?![a-zA-Z])/,
-    zhPattern: /(?:千字节每秒|(?<![a-zA-Z])[kK]B\/s(?![a-zA-Z]))/,
+    zhPattern: /^(?:千字节每秒|[kK]B\/s(?![a-zA-Z]))/,
   },
   // Mass
   {
@@ -322,28 +322,28 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "mass",
     siFactor: 1e-6,
     enPattern: /^(?:(?:[uμµ]g|mcg)|micrograms?)(?![a-zA-Z])/i,
-    zhPattern: /(?:微克|(?<![a-zA-Z])(?:[uμµ]g|mcg)(?![a-zA-Z]))/i,
+    zhPattern: /^(?:微克|(?:[uμµ]g|mcg)(?![a-zA-Z]))/i,
   },
   {
     id: "mg",
     dimension: "mass",
     siFactor: 1e-3,
     enPattern: /^(?:mg(?![a-zA-Z])|milligrams?(?![a-zA-Z]))/i,
-    zhPattern: /(?:毫克|(?<![a-zA-Z])mg(?![a-zA-Z]))/,
+    zhPattern: /^(?:毫克|mg(?![a-zA-Z]))/,
   },
   {
     id: "kg",
     dimension: "mass",
     siFactor: 1e3,
     enPattern: /^(?:kg(?![a-zA-Z])|kilograms?(?![a-zA-Z]))/i,
-    zhPattern: /(?:千克|公斤|(?<![a-zA-Z])kg(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千克|公斤|kg(?![a-zA-Z]))/i,
   },
   {
     id: "g",
     dimension: "mass",
     siFactor: 1,
     enPattern: /^(?:g(?![a-zA-Z/])|grams?(?![a-zA-Z]))/,
-    zhPattern: /(?:(?<![毫微千公])克|(?<![a-zA-Z])g(?![a-zA-Z/]))/,
+    zhPattern: /^(?:克|g(?![a-zA-Z/]))/,
   },
   // Volume
   {
@@ -351,21 +351,21 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "volume",
     siFactor: 1e-6,
     enPattern: /^(?:[uμµ][lL](?![a-zA-Z])|microlit(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:微升|(?<![a-zA-Z])[uμµ][lL](?![a-zA-Z]))/i,
+    zhPattern: /^(?:微升|[uμµ][lL](?![a-zA-Z]))/i,
   },
   {
     id: "mL",
     dimension: "volume",
     siFactor: 1e-3,
     enPattern: /^(?:m[lL](?![a-zA-Z])|millilit(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:毫升|(?<![a-zA-Z])m[lL](?![a-zA-Z]))/,
+    zhPattern: /^(?:毫升|m[lL](?![a-zA-Z]))/,
   },
   {
     id: "L",
     dimension: "volume",
     siFactor: 1,
     enPattern: /^(?:L(?![a-zA-Z/])|lit(?:er|re)s?(?![a-zA-Z]))/,
-    zhPattern: /(?:(?<![毫微千百])升|(?<![a-zA-Z])L(?![a-zA-Z/]))/,
+    zhPattern: /^(?:升|L(?![a-zA-Z/]))/,
   },
   // Time
   {
@@ -373,42 +373,42 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "time",
     siFactor: 1e-9,
     enPattern: /^(?:ns(?![a-zA-Z])|nanoseconds?(?![a-zA-Z]))/i,
-    zhPattern: /(?:纳秒|(?<![a-zA-Z])ns(?![a-zA-Z]))/,
+    zhPattern: /^(?:纳秒|ns(?![a-zA-Z]))/,
   },
   {
     id: "us",
     dimension: "time",
     siFactor: 1e-6,
     enPattern: /^(?:[uμµ]s(?![a-zA-Z])|microseconds?(?![a-zA-Z]))/i,
-    zhPattern: /(?:微秒|(?<![a-zA-Z])[uμµ]s(?![a-zA-Z]))/,
+    zhPattern: /^(?:微秒|[uμµ]s(?![a-zA-Z]))/,
   },
   {
     id: "ms",
     dimension: "time",
     siFactor: 1e-3,
     enPattern: /^(?:ms(?![a-zA-Z])|milliseconds?(?![a-zA-Z]))/i,
-    zhPattern: /(?:毫秒|(?<![a-zA-Z])ms(?![a-zA-Z]))/,
+    zhPattern: /^(?:毫秒|ms(?![a-zA-Z]))/,
   },
   {
     id: "min",
     dimension: "time",
     siFactor: 60,
     enPattern: /^(?:mins?(?![a-zA-Z])|minutes?(?![a-zA-Z]))/i,
-    zhPattern: /(?:分钟|分(?!之)|(?<![a-zA-Z])mins?(?![a-zA-Z]))/i,
+    zhPattern: /^(?:分钟|分(?!之)|mins?(?![a-zA-Z]))/i,
   },
   {
     id: "h",
     dimension: "time",
     siFactor: 3600,
     enPattern: /^(?:hrs?(?![a-zA-Z])|hours?(?![a-zA-Z]))/i,
-    zhPattern: /(?:小时|钟头|(?<![a-zA-Z])hrs?(?![a-zA-Z]))/i,
+    zhPattern: /^(?:(?:个)?小时|(?:个)?钟头|hrs?(?![a-zA-Z]))/i,
   },
   {
     id: "s",
     dimension: "time",
     siFactor: 1,
     enPattern: /^(?:secs?(?![a-zA-Z])|seconds?(?![a-zA-Z]))/i,
-    zhPattern: /(?:(?<![纳微毫每/／])秒|(?<![a-zA-Z])(?:secs?|s)(?![a-zA-Z/]))/i,
+    zhPattern: /^(?:秒钟?|secs?(?![a-zA-Z])|s(?![a-zA-Z/]))/i,
   },
   // Frequency
   {
@@ -416,28 +416,28 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "frequency",
     siFactor: 1e9,
     enPattern: /^(?:GHz(?![a-zA-Z])|gigahertz(?![a-zA-Z]))/i,
-    zhPattern: /(?:千兆赫兹?|吉赫兹?|(?<![a-zA-Z])GHz(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千兆赫兹?|吉赫兹?|GHz(?![a-zA-Z]))/i,
   },
   {
     id: "MHz",
     dimension: "frequency",
     siFactor: 1e6,
     enPattern: /^(?:MHz(?![a-zA-Z])|megahertz(?![a-zA-Z]))/i,
-    zhPattern: /(?:兆赫兹?|(?<![a-zA-Z])MHz(?![a-zA-Z]))/i,
+    zhPattern: /^(?:兆赫兹?|MHz(?![a-zA-Z]))/i,
   },
   {
     id: "kHz",
     dimension: "frequency",
     siFactor: 1e3,
     enPattern: /^(?:kHz(?![a-zA-Z])|kilohertz(?![a-zA-Z]))/i,
-    zhPattern: /(?:千赫兹?|(?<![a-zA-Z])kHz(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千赫兹?|kHz(?![a-zA-Z]))/i,
   },
   {
     id: "Hz",
     dimension: "frequency",
     siFactor: 1,
     enPattern: /^(?:Hz(?![a-zA-Z])|hertz(?![a-zA-Z]))/i,
-    zhPattern: /(?:(?<![千兆吉太毫微])赫兹?|(?<![a-zA-Z])Hz(?![a-zA-Z]))/i,
+    zhPattern: /^(?:赫兹?|Hz(?![a-zA-Z]))/i,
   },
   // Length
   {
@@ -445,42 +445,42 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "length",
     siFactor: 1e-9,
     enPattern: /^(?:nm(?![a-zA-Z])|nanomet(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:纳米|(?<![a-zA-Z])nm(?![a-zA-Z]))/,
+    zhPattern: /^(?:纳米|nm(?![a-zA-Z]))/,
   },
   {
     id: "um",
     dimension: "length",
     siFactor: 1e-6,
     enPattern: /^(?:[uμµ]m(?![a-zA-Z])|micromet(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:微米|(?<![a-zA-Z])[uμµ]m(?![a-zA-Z]))/,
+    zhPattern: /^(?:微米|[uμµ]m(?![a-zA-Z]))/,
   },
   {
     id: "mm",
     dimension: "length",
     siFactor: 1e-3,
     enPattern: /^(?:mm(?![a-zA-Z])|millimet(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:毫米|(?<![a-zA-Z])mm(?![a-zA-Z]))/,
+    zhPattern: /^(?:毫米|mm(?![a-zA-Z]))/,
   },
   {
     id: "cm",
     dimension: "length",
     siFactor: 1e-2,
     enPattern: /^(?:cm(?![a-zA-Z])|centimet(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:厘米|公分|(?<![a-zA-Z])cm(?![a-zA-Z]))/,
+    zhPattern: /^(?:厘米|公分|cm(?![a-zA-Z]))/,
   },
   {
     id: "km",
     dimension: "length",
     siFactor: 1e3,
     enPattern: /^(?:km(?![a-zA-Z/])|kilomet(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:千米|公里|(?<![a-zA-Z])km(?![a-zA-Z/]))/i,
+    zhPattern: /^(?:千米|公里|km(?![a-zA-Z/]))/i,
   },
   {
     id: "m",
     dimension: "length",
     siFactor: 1,
     enPattern: /^(?:met(?:er|re)s?(?![a-zA-Z]))/i,
-    zhPattern: /(?:(?<![纳微毫厘千平立])米(?!每秒|\/秒|／秒)|(?<![a-zA-Z])m(?![a-zA-Z/]))/,
+    zhPattern: /^(?:米(?!每秒|\/秒|／秒)|m(?![a-zA-Z/]))/,
   },
   // Power & Pressure
   {
@@ -488,35 +488,35 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "power",
     siFactor: 1e6,
     enPattern: /^(?:MW(?![a-zA-Z])|megawatts?(?![a-zA-Z]))/,
-    zhPattern: /(?:兆瓦特?|(?<![a-zA-Z])MW(?![a-zA-Z]))/,
+    zhPattern: /^(?:兆瓦特?|MW(?![a-zA-Z]))/,
   },
   {
     id: "kW",
     dimension: "power",
     siFactor: 1e3,
     enPattern: /^(?:kW(?![a-zA-Z])|kilowatts?(?![a-zA-Z]))/i,
-    zhPattern: /(?:千瓦特?|(?<![a-zA-Z])kW(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千瓦特?|kW(?![a-zA-Z]))/i,
   },
   {
     id: "W",
     dimension: "power",
     siFactor: 1,
     enPattern: /^(?:W(?![a-zA-Z/])|watts?(?![a-zA-Z]))/,
-    zhPattern: /(?:(?<![毫微千兆吉])瓦特?|(?<![a-zA-Z])W(?![a-zA-Z/]))/,
+    zhPattern: /^(?:瓦特?|W(?![a-zA-Z/]))/,
   },
   {
     id: "hPa",
     dimension: "pressure",
     siFactor: 1e2,
     enPattern: /^(?:hPa(?![a-zA-Z]))/i,
-    zhPattern: /(?:百帕(?:斯卡)?|(?<![a-zA-Z])hPa(?![a-zA-Z]))/i,
+    zhPattern: /^(?:百帕(?:斯卡)?|hPa(?![a-zA-Z]))/i,
   },
   {
     id: "kPa",
     dimension: "pressure",
     siFactor: 1e3,
     enPattern: /^(?:kPa(?![a-zA-Z]))/i,
-    zhPattern: /(?:千帕(?:斯卡)?|(?<![a-zA-Z])kPa(?![a-zA-Z]))/i,
+    zhPattern: /^(?:千帕(?:斯卡)?|kPa(?![a-zA-Z]))/i,
   },
   // Percentage
   {
@@ -524,9 +524,28 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "percent",
     siFactor: 1,
     enPattern: /^(?:%|percent(?![a-zA-Z])|per\s+cent(?![a-zA-Z]))/i,
-    zhPattern: /(?:[%％]|百分之|百分点|[一二两三四五六七八九十]成(?![功立为长本果员分熟绩交]))/,
+    zhPattern: /^(?:[%％]|(?:个)?百分点)/,
   },
 ];
+
+const PERCENT_UNIT_SPEC = UNIT_SPECS[UNIT_SPECS.length - 1];
+
+const CN_PERCENT_PREFIX_RE = new RegExp(
+  `((?:负|負|(?<![a-zA-Z0-9_.)\\]])-)?)\\s*百分之\\s*([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
+  "g",
+);
+
+const CN_MIXED_SCALE_START_RE =
+  /^\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])/;
+
+const EN_SCALE_START_RE =
+  /^\s+(hundred|thousand|million|billion|trillion)\b/i;
+
+const RANGE_CONNECTOR_START_RE = /^\s*(?:到|至|[-—~～])\s*/;
+
+const ARABIC_START_RE = new RegExp(
+  `^((?:负|負|零下)\\s*)?(?:[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?`,
+);
 
 function normalizeFullWidthDigits(text: string): string {
   return text
@@ -717,6 +736,7 @@ function parseSignedArabic(raw: string): number | null {
 type SourceNumericExpectation = {
   raw: string;
   acceptedValues: number[];
+  unit?: UnitSpec;
 };
 
 function extractSourceNumericExpectations(
@@ -728,6 +748,7 @@ function extractSourceNumericExpectations(
 
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
     const full = match[0];
+    const index = match.index ?? 0;
     const scaleWord = match[1]?.toLowerCase();
     const numStr = full.split(/\s+/)[0].replace(/,/g, "");
     const baseVal = Number(numStr);
@@ -738,10 +759,21 @@ function extractSourceNumericExpectations(
         ? [baseVal * ENGLISH_SCALE_MULTIPLIERS[scaleWord]]
         : [baseVal];
 
-    const key = acceptedValues.join("|");
+    const tail = normalized.slice(index + full.length).replace(/^\s+/, "");
+    let unit: UnitSpec | undefined;
+    if (tail) {
+      for (const spec of UNIT_SPECS) {
+        if (spec.enPattern.test(tail)) {
+          unit = spec;
+          break;
+        }
+      }
+    }
+
+    const key = `${acceptedValues.join("|")}|${unit?.id ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
-      results.push({ raw: full, acceptedValues });
+      results.push({ raw: full, acceptedValues, unit });
     }
   }
 
@@ -793,15 +825,226 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   return results;
 }
 
-function extractTranslationUnits(text: string): UnitSpec[] {
-  const cleaned = normalizeFullWidthDigits(stripCodeAndLatex(text));
-  const matched: UnitSpec[] = [];
+type TranslationUnitPair = {
+  value: number;
+  unit: UnitSpec;
+};
+
+function matchZhUnitAtStart(
+  tail: string,
+): { spec: UnitSpec; matchedLength: number } | null {
+  const leadingWs = /^\s*/.exec(tail)?.[0].length ?? 0;
+  const trimmed = tail.slice(leadingWs);
+  if (!trimmed) return null;
   for (const spec of UNIT_SPECS) {
-    if (spec.zhPattern.test(cleaned)) {
-      matched.push(spec);
+    const m = spec.zhPattern.exec(trimmed);
+    if (m) {
+      return { spec, matchedLength: leadingWs + m[0].length };
     }
   }
-  return matched;
+  return null;
+}
+
+function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
+  const pairs: TranslationUnitPair[] = [];
+  let remaining = normalizeFullWidthDigits(stripCodeAndLatex(text));
+
+  // 1. Scientific notation with × 10^n or × 10ⁿ followed by a unit
+  remaining = remaining.replace(
+    SCIENTIFIC_TEN_POWER_RE,
+    (full, mantissaRaw: string, expAscii?: string, expSup?: string, offset?: number) => {
+      const mantissa = parseSignedArabic(mantissaRaw);
+      const expStr =
+        expAscii ??
+        (expSup
+          ? [...expSup]
+              .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
+              .join("")
+          : "");
+      const exp = Number(expStr);
+      if (mantissa !== null && Number.isFinite(exp)) {
+        const val = mantissa * Math.pow(10, exp);
+        const tail = remaining.slice((offset ?? 0) + full.length);
+        const unitMatch = matchZhUnitAtStart(tail);
+        if (Number.isFinite(val) && unitMatch) {
+          pairs.push({ value: val, unit: unitMatch.spec });
+        }
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 2. Chinese prefix percentages (e.g. 百分之零点五 -> 0.5%, 百分之百 -> 100%, 百分之95 -> 95%)
+  remaining = remaining.replace(
+    CN_PERCENT_PREFIX_RE,
+    (full, signRaw: string, numRaw: string) => {
+      const val = parseArabicOrChineseToken(numRaw);
+      if (val !== null) {
+        pairs.push({
+          value: signRaw ? -Math.abs(val) : val,
+          unit: PERCENT_UNIT_SPEC,
+        });
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 3. Chinese 成 percentages (e.g. 三成 -> 30%)
+  remaining = remaining.replace(
+    CN_AMBIGUOUS_CHENG_RE,
+    (full, digitRaw: string) => {
+      const digit = parseChineseNumeral(digitRaw);
+      if (digit !== null) {
+        pairs.push({ value: digit * 10, unit: PERCENT_UNIT_SPEC });
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 4. Idiomatic Chinese plus-half + unit (e.g. 一个半小时 -> 1.5 h)
+  remaining = remaining.replace(
+    CN_AMBIGUOUS_PLUS_HALF_RE,
+    (full, unitPrefix?: string, barePrefix?: string, offset?: number) => {
+      const raw = unitPrefix || barePrefix || "";
+      const base = parseChineseNumeral(raw);
+      const tail = remaining.slice((offset ?? 0) + full.length);
+      const unitMatch = matchZhUnitAtStart(tail);
+      if (base !== null && unitMatch) {
+        pairs.push({ value: base + 0.5, unit: unitMatch.spec });
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 5. Idiomatic Chinese half + unit (e.g. 半小时 -> 0.5 h, 一半 -> 50%)
+  remaining = remaining.replace(
+    /(?:一半|半(?:个)?)/g,
+    (full, offset: number) => {
+      const tail = remaining.slice(offset + full.length);
+      const unitMatch = matchZhUnitAtStart(tail);
+      if (unitMatch) {
+        pairs.push({ value: 0.5, unit: unitMatch.spec });
+      } else if (full === "一半") {
+        pairs.push({ value: 50, unit: PERCENT_UNIT_SPEC });
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 6. Arabic numbers (+ optional Chinese/English scale word) followed by a unit
+  // Track consumed spans so metric unit prefixes like 千 in 2千米 are not re-parsed as Chinese numerals.
+  const consumedSpans: Array<[number, number]> = [];
+  for (const match of remaining.matchAll(ARABIC_NUMBER_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const val = parseSignedArabic(full);
+    if (val === null) continue;
+    const afterNum = index + full.length;
+    const tail = remaining.slice(afterNum);
+
+    const directUnit = matchZhUnitAtStart(tail);
+    if (directUnit) {
+      pairs.push({ value: val, unit: directUnit.spec });
+      consumedSpans.push([index, afterNum + directUnit.matchedLength]);
+      continue;
+    }
+
+    const cnScaleMatch = CN_MIXED_SCALE_START_RE.exec(tail);
+    if (cnScaleMatch) {
+      const mult = MIXED_CN_SCALES[cnScaleMatch[1]];
+      const afterScale = tail.slice(cnScaleMatch[0].length);
+      const scaledUnit = matchZhUnitAtStart(afterScale);
+      if (mult && scaledUnit) {
+        pairs.push({ value: val * mult, unit: scaledUnit.spec });
+        consumedSpans.push([
+          index,
+          afterNum + cnScaleMatch[0].length + scaledUnit.matchedLength,
+        ]);
+        continue;
+      }
+    }
+
+    const enScaleMatch = EN_SCALE_START_RE.exec(tail);
+    if (enScaleMatch) {
+      const mult = ENGLISH_SCALE_MULTIPLIERS[enScaleMatch[1].toLowerCase()];
+      const afterScale = tail.slice(enScaleMatch[0].length);
+      const scaledUnit = matchZhUnitAtStart(afterScale);
+      if (mult && scaledUnit) {
+        pairs.push({ value: val * mult, unit: scaledUnit.spec });
+        consumedSpans.push([
+          index,
+          afterNum + enScaleMatch[0].length + scaledUnit.matchedLength,
+        ]);
+        continue;
+      }
+    }
+
+    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+    if (rangeMatch) {
+      const afterConn = tail.slice(rangeMatch[0].length);
+      const nextNumMatch = ARABIC_START_RE.exec(afterConn);
+      if (nextNumMatch) {
+        const afterNextNum = afterConn.slice(nextNumMatch[0].length);
+        const rangeUnit = matchZhUnitAtStart(afterNextNum);
+        if (rangeUnit) {
+          pairs.push({ value: val, unit: rangeUnit.spec });
+        }
+      }
+    }
+  }
+
+  if (consumedSpans.length > 0) {
+    const chars = remaining.split("");
+    for (const [start, end] of consumedSpans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        chars[i] = " ";
+      }
+    }
+    remaining = chars.join("");
+  }
+
+  // 7. Chinese numerals followed by a unit (e.g. 两千米 -> 2 km / 2000 m, 五千瓦 -> 5 kW, 零点二五毫克 -> 0.25 mg)
+  for (const match of remaining.matchAll(CN_NUMERAL_RE)) {
+    const rawToken = match[0];
+    const negPrefix = /^(?:负|負|零下)\s*/.exec(rawToken);
+    const sign = negPrefix ? -1 : 1;
+    const token = negPrefix ? rawToken.slice(negPrefix[0].length) : rawToken;
+    const index = match.index ?? 0;
+    const tailAfter = remaining.slice(index + rawToken.length);
+    const tailFromLastChar = remaining.slice(index + rawToken.length - 1);
+
+    if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) {
+      const prefix = token.slice(0, -1);
+      if (!prefix) {
+        continue;
+      }
+      const unitFromLast = matchZhUnitAtStart(tailFromLastChar);
+      if (unitFromLast) {
+        const prefixVal = parseChineseNumeral(prefix);
+        if (prefixVal !== null) {
+          pairs.push({ value: sign * prefixVal, unit: unitFromLast.spec });
+        }
+      }
+      const unitAfter = matchZhUnitAtStart(tailAfter);
+      if (unitAfter) {
+        const fullVal = parseChineseNumeral(token);
+        if (fullVal !== null) {
+          pairs.push({ value: sign * fullVal, unit: unitAfter.spec });
+        }
+      }
+      continue;
+    }
+
+    const unitAfter = matchZhUnitAtStart(tailAfter);
+    if (unitAfter) {
+      const parsed = parseChineseNumeral(token);
+      if (parsed !== null) {
+        pairs.push({ value: sign * parsed, unit: unitAfter.spec });
+      }
+    }
+  }
+
+  return pairs;
 }
 
 function extractTranslationNumbers(text: string): number[] {
@@ -1051,17 +1294,37 @@ export function checkTranslationFidelity(
         }
       }
 
-      // 2. Missing numeric / equation tokens check (exact numeric value comparison)
+      // 2. Missing numeric / equation tokens check (exact numeric value or equivalent quantity comparison)
       const numericExpectations = extractSourceNumericExpectations(sourceEnglish);
-      let transValues: number[] | undefined;
+      const unitExpectations = extractSourceUnitExpectations(sourceEnglish);
+      const needsUnitPairs =
+        unitExpectations.length > 0 ||
+        numericExpectations.some((expected) => expected.unit !== undefined);
+      const transUnitPairs = needsUnitPairs
+        ? extractTranslationUnitPairs(translation)
+        : [];
       if (numericExpectations.length > 0) {
-        transValues = extractTranslationNumbers(translation);
-        const missing = numericExpectations.filter(
-          (expected) =>
-            !expected.acceptedValues.some((target) =>
-              transValues!.some((actual) => numbersEqual(actual, target)),
-            ),
-        );
+        const transValues = extractTranslationNumbers(translation);
+        const missing = numericExpectations.filter((expected) => {
+          const hasDirectNumber = expected.acceptedValues.some((target) =>
+            transValues.some((actual) => numbersEqual(actual, target)),
+          );
+          if (hasDirectNumber) return false;
+          if (expected.unit) {
+            const hasEquivalentQuantity = expected.acceptedValues.some(
+              (target) => {
+                const sourceSi = target * expected.unit!.siFactor;
+                return transUnitPairs.some(
+                  (pair) =>
+                    pair.unit.dimension === expected.unit!.dimension &&
+                    numbersEqual(pair.value * pair.unit.siFactor, sourceSi),
+                );
+              },
+            );
+            if (hasEquivalentQuantity) return false;
+          }
+          return true;
+        });
         if (missing.length > 0) {
           issues.push({
             code: "missing_numeric_token",
@@ -1088,24 +1351,15 @@ export function checkTranslationFidelity(
         }
       }
 
-      // 2c. Explicit measurement unit preservation check
-      const unitExpectations = extractSourceUnitExpectations(sourceEnglish);
+      // 2c. Explicit measurement unit preservation check (paired value + unit comparison)
       if (unitExpectations.length > 0) {
-        const transUnits = extractTranslationUnits(translation);
-        const transNumbers = transValues ?? extractTranslationNumbers(translation);
         const mismatchedUnits = unitExpectations.filter((expected) => {
-          if (transUnits.some((u) => u.id === expected.unit.id)) return false;
-          const sameDimension = transUnits.filter(
-            (u) => u.dimension === expected.unit.dimension,
+          const sourceSi = expected.value * expected.unit.siFactor;
+          return !transUnitPairs.some(
+            (pair) =>
+              pair.unit.dimension === expected.unit.dimension &&
+              numbersEqual(pair.value * pair.unit.siFactor, sourceSi),
           );
-          if (sameDimension.length > 0) {
-            const sourceSi = expected.value * expected.unit.siFactor;
-            const hasScaledEquivalent = sameDimension.some((u) =>
-              transNumbers.some((v) => numbersEqual(v * u.siFactor, sourceSi)),
-            );
-            if (hasScaledEquivalent) return false;
-          }
-          return true;
         });
         if (mismatchedUnits.length > 0) {
           issues.push({

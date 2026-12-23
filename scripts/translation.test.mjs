@@ -1093,6 +1093,81 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     assert.equal(sseEvent.type, "result");
     assert.equal(sseEvent.data.fidelityPassed, false);
     assert.equal(captured.length, 2);
+
+    // 8. Swapped value/unit pairs trigger retry with unit_mismatch and succeed once fixed
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "用 5 毫升加入 10 毫克。",
+      "用 10 毫升加入 5 毫克。",
+    ];
+    const resSwappedRetry = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Take 5 mg in 10 mL.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resSwappedRetry.status, 200);
+    assert.deepEqual(await resSwappedRetry.json(), {
+      translation: "用 10 毫升加入 5 毫克。",
+    });
+    assert.equal(captured.length, 2);
+    const swappedRetryPayload = JSON.parse(captured[1].messages[1].content);
+    assert.ok(
+      swappedRetryPayload.FIDELITY_ISSUES.some(
+        (issue) => issue.code === "unit_mismatch",
+      ),
+    );
+
+    // 9. Accepted equivalent unit conversion passes on first draft with zero retries
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = ["使用1000克。"];
+    const resEquivalentPass = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Use 1 kg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resEquivalentPass.status, 200);
+    assert.deepEqual(await resEquivalentPass.json(), {
+      translation: "使用1000克。",
+    });
+    assert.equal(captured.length, 1);
+
+    // 10. Positive word 非常 does not mask dropped negation; triggers retry with negation_polarity_loss
+    captured.length = 0;
+    globalThis.__mockTranslateResponses = [
+      "加入5毫克，非常重要。",
+      "不要加入5毫克，非常重要。",
+    ];
+    const resFalseNegRetry = await POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Do not add 5 mg.",
+          context: "[]",
+        }),
+      }),
+    );
+    assert.equal(resFalseNegRetry.status, 200);
+    assert.deepEqual(await resFalseNegRetry.json(), {
+      translation: "不要加入5毫克，非常重要。",
+    });
+    assert.equal(captured.length, 2);
+    const falseNegRetryPayload = JSON.parse(captured[1].messages[1].content);
+    assert.ok(
+      falseNegRetryPayload.FIDELITY_ISSUES.some(
+        (issue) => issue.code === "negation_polarity_loss",
+      ),
+    );
   } finally {
     delete globalThis.__capturedTranslatePayloads;
     delete globalThis.__mockTranslateResponses;

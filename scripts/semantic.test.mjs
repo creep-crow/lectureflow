@@ -780,3 +780,108 @@ test("Numeric extraction handles signed values, leading decimals, scientific not
     [],
   );
 });
+
+test("Fidelity check validates value/unit pairs together, respects equivalent quantities, and excludes positive words like 非常 from negation", () => {
+  // 1. Swapped units between values must fail with unit_mismatch
+  const swappedIssues = checkTranslationFidelity(
+    [{ id: "sw1", text: "Take 5 mg in 10 mL." }],
+    [{ ids: ["sw1"], translation: "用 5 毫升加入 10 毫克。" }],
+  );
+  assert.ok(
+    swappedIssues.some((i) => i.code === "unit_mismatch"),
+    "swapped units (5 mg / 10 mL -> 5 毫升 / 10 毫克) must fail unit_mismatch",
+  );
+  assert.throws(() =>
+    validateTranslationFidelity(
+      [{ id: "sw1", text: "Take 5 mg in 10 mL." }],
+      [{ ids: ["sw1"], translation: "用 5 毫升加入 10 毫克。" }],
+    ),
+  );
+  // Correctly paired units (even reordered or SI-converted) must pass
+  for (const validPaired of [
+    "用 10 毫升加入 5 毫克。",
+    "用 0.01 升加入 5000 微克。",
+  ]) {
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: "sw1", text: "Take 5 mg in 10 mL." }],
+        [{ ids: ["sw1"], translation: validPaired }],
+      ),
+      [],
+      `expected correctly paired translation to pass: "${validPaired}"`,
+    );
+  }
+
+  // 2. Numeric validation must accept equivalent converted quantities without missing_numeric_token
+  const equivalentQuantityCases = [
+    { english: "Use 1 kg.", chinese: "使用1000克。" },
+    { english: "Use 500 mg.", chinese: "使用 0.5 克。" },
+    { english: "Use 1 L of water.", chinese: "使用 1000 毫升水。" },
+    { english: "Wait 1.5 hours.", chinese: "等待 90 分钟。" },
+  ];
+  for (let i = 0; i < equivalentQuantityCases.length; i++) {
+    const { english, chinese } = equivalentQuantityCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `eq${i}`, text: english }],
+        [{ ids: [`eq${i}`], translation: chinese }],
+      ),
+      [],
+      `expected equivalent quantity conversion to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+  // Wrong converted quantity must still fail
+  const wrongConversion = checkTranslationFidelity(
+    [{ id: "eq-bad", text: "Use 1 kg." }],
+    [{ ids: ["eq-bad"], translation: "使用100克。" }],
+  );
+  assert.ok(wrongConversion.some((i) => i.code === "unit_mismatch"));
+  assert.ok(wrongConversion.some((i) => i.code === "missing_numeric_token"));
+  // Equivalent conversion for a unit-bearing number must not mask a missing unrelated unitless number
+  const mixedMissing = checkTranslationFidelity(
+    [{ id: "eq-mix", text: "Use 1 kg and 1 sample." }],
+    [{ ids: ["eq-mix"], translation: "使用 1000 克和 2 个样本。" }],
+  );
+  assert.ok(
+    mixedMissing.some((i) => i.code === "missing_numeric_token"),
+    "1 kg -> 1000 克 must not suppress missing_numeric_token for unitless 1",
+  );
+
+  // 3. Positive / non-negation words containing 非/别/未/无 (e.g. 非常, 特别, 未来, 无比) must not satisfy negation
+  for (const falseNegation of [
+    "加入5毫克，非常重要。",
+    "加入5毫克，特别重要。",
+    "加入5毫克，未来再检查。",
+    "加入5毫克，无比重要。",
+  ]) {
+    const issues = checkTranslationFidelity(
+      [{ id: "neg-pos", text: "Do not add 5 mg." }],
+      [{ ids: ["neg-pos"], translation: falseNegation }],
+    );
+    assert.ok(
+      issues.some((i) => i.code === "negation_polarity_loss"),
+      `expected negation_polarity_loss for positive-word phrasing: "${falseNegation}"`,
+    );
+  }
+  // Real negation alongside positive words still passes
+  for (const validNeg of [
+    "不要加入5毫克，非常重要。",
+    "别加入5毫克。",
+  ]) {
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: "neg-ok", text: "Do not add 5 mg." }],
+        [{ ids: ["neg-ok"], translation: validNeg }],
+      ),
+      [],
+      `expected genuine negation to pass: "${validNeg}"`,
+    );
+  }
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "neg-academic", text: "This problem is not linear." }],
+      [{ ids: ["neg-academic"], translation: "这个问题是非线性的。" }],
+    ),
+    [],
+  );
+});
