@@ -1,5 +1,6 @@
 "use client";
 import {
+  useEffect,
   useRef,
   useState,
   type FormEvent,
@@ -22,6 +23,7 @@ export type InlineTitleRenameProps = {
   disabled?: boolean;
   disabledReason?: string;
   reconnectHref?: string;
+  onBeforeRename?: () => Promise<number | null | undefined>;
   onRenamed: (updated: Classroom) => void;
   children: ReactNode;
   className?: string;
@@ -34,6 +36,7 @@ export function InlineTitleRename({
   disabled = false,
   disabledReason,
   reconnectHref = "/signin-with-chatgpt?return_to=%2F",
+  onBeforeRename,
   onRenamed,
   children,
   className,
@@ -44,6 +47,11 @@ export function InlineTitleRename({
   const [error, setError] = useState<RecoveryError | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const classroomIdRef = useRef<string | null>(classroomId);
+
+  useEffect(() => {
+    classroomIdRef.current = classroomId;
+  }, [classroomId]);
 
   const canEdit = Boolean(classroomId) && !disabled;
   const isEditing = canEdit && editingForId !== null && editingForId === classroomId;
@@ -75,7 +83,8 @@ export function InlineTitleRename({
   }
 
   async function submitTitle(targetRevision: number) {
-    if (!classroomId || saving) return;
+    const activeId = classroomId;
+    if (!activeId || saving) return;
     const trimmed = draft.trim();
     if (!trimmed) return;
     if (trimmed === title.trim() && targetRevision === revision) {
@@ -87,41 +96,56 @@ export function InlineTitleRename({
     setSaving(true);
     setError(null);
     try {
+      const preparedRevision = onBeforeRename
+        ? await onBeforeRename()
+        : undefined;
+      if (classroomIdRef.current !== activeId) return;
+      const effectiveRevision =
+        typeof preparedRevision === "number" ? preparedRevision : targetRevision;
       const updated = await api<Classroom>(
-        `/api/classrooms/${encodeURIComponent(classroomId)}`,
+        `/api/classrooms/${encodeURIComponent(activeId)}`,
         {
           method: "PUT",
           body: JSON.stringify({
             title: trimmed,
-            revision: targetRevision,
+            revision: effectiveRevision,
           }),
         },
       );
+      if (classroomIdRef.current !== activeId) return;
       onRenamed(updated);
       setEditingForId(null);
       setError(null);
       focusTrigger();
     } catch (e) {
-      setError(toRecoveryError(e, "重命名课堂失败，请重试。"));
+      if (classroomIdRef.current === activeId) {
+        setError(toRecoveryError(e, "重命名课堂失败，请重试。"));
+      }
     } finally {
       setSaving(false);
     }
   }
 
   async function handleRetry() {
-    if (!classroomId || saving) return;
+    const activeId = classroomId;
+    if (!activeId || saving) return;
     const trimmed = draft.trim();
     if (!trimmed) return;
     if (activeError?.status === 409) {
       setSaving(true);
       setError(null);
       try {
+        if (onBeforeRename) {
+          await onBeforeRename();
+          if (classroomIdRef.current !== activeId) return;
+        }
         const latest = await api<ClassroomData>(
-          `/api/classrooms/${encodeURIComponent(classroomId)}?segments=0`,
+          `/api/classrooms/${encodeURIComponent(activeId)}?segments=0`,
         );
+        if (classroomIdRef.current !== activeId) return;
         onRenamed(latest.classroom);
         const updated = await api<Classroom>(
-          `/api/classrooms/${encodeURIComponent(classroomId)}`,
+          `/api/classrooms/${encodeURIComponent(activeId)}`,
           {
             method: "PUT",
             body: JSON.stringify({
@@ -130,12 +154,15 @@ export function InlineTitleRename({
             }),
           },
         );
+        if (classroomIdRef.current !== activeId) return;
         onRenamed(updated);
         setEditingForId(null);
         setError(null);
         focusTrigger();
       } catch (e) {
-        setError(toRecoveryError(e, "刷新并重试重命名失败，请重试。"));
+        if (classroomIdRef.current === activeId) {
+          setError(toRecoveryError(e, "刷新并重试重命名失败，请重试。"));
+        }
       } finally {
         setSaving(false);
       }

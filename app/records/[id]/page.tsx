@@ -61,10 +61,12 @@ export default function RecordDetail() {
     [mcpOpen, setMcpOpen] = useState(false);
   const archiveScrollRef = useRef<HTMLDivElement>(null);
   const notesLoadedIdRef = useRef<string | null>(null);
+  const revisionRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
   const notes = useNotesAutosave({
     onSaved: (saved) => {
+      revisionRef.current = saved.revision;
       setData((prev) =>
         prev
           ? {
@@ -78,6 +80,7 @@ export default function RecordDetail() {
       );
     },
     onConflictLoaded: (latest) => {
+      revisionRef.current = latest.classroom.revision;
       setData((prev) =>
         prev
           ? {
@@ -103,6 +106,7 @@ export default function RecordDetail() {
         const isFirstForClassroom = notesLoadedIdRef.current !== id;
         if (isFirstForClassroom) {
           notesLoadedIdRef.current = id;
+          revisionRef.current = partial.classroom.revision;
           loadNotesForClassroom(partial.classroom);
         }
         setData((prev) => {
@@ -128,6 +132,7 @@ export default function RecordDetail() {
           setError(null);
           if (notesLoadedIdRef.current !== id) {
             notesLoadedIdRef.current = id;
+            revisionRef.current = result.classroom.revision;
             loadNotesForClassroom(result.classroom);
           }
           setData((prev) =>
@@ -185,6 +190,13 @@ export default function RecordDetail() {
   function beforeNavigate(): boolean | Promise<boolean> {
     if (!hasPendingWork()) return true;
     return notes.flush();
+  }
+  async function prepareRename(): Promise<number | null> {
+    if (!data) return null;
+    if (notes.hasPendingWork()) {
+      await notes.flush();
+    }
+    return revisionRef.current;
   }
   async function handleReauth() {
     if (reauthenticating) return;
@@ -389,7 +401,9 @@ export default function RecordDetail() {
                 title={data.classroom.title}
                 revision={data.classroom.revision}
                 reconnectHref={reconnectHref}
+                onBeforeRename={prepareRename}
                 onRenamed={(updated) => {
+                  revisionRef.current = updated.revision;
                   notes.syncFromServer(updated);
                   setData((prev) =>
                     prev && prev.classroom.id === updated.id
@@ -398,9 +412,7 @@ export default function RecordDetail() {
                           classroom: {
                             ...updated,
                             segments_revision:
-                              updated.segments_revision ??
-                              prev.classroom.segments_revision ??
-                              0,
+                              prev.classroom.segments_revision ?? 0,
                           },
                         }
                       : prev,

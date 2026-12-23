@@ -1098,20 +1098,41 @@ export function useClassroom() {
       }
     }
   }
+  const prepareRename = useCallback(async (): Promise<number | null> => {
+    const activeId = currentRef.current?.id;
+    if (!activeId) return null;
+    if (hasPendingNotes()) {
+      await flushNotes();
+    }
+    return currentRef.current?.id === activeId
+      ? currentRef.current.revision
+      : null;
+  }, [flushNotes, hasPendingNotes]);
   const applyRenamedClassroom = useCallback(
     (updated: Classroom) => {
-      const merged: Classroom = {
-        ...updated,
-        segments_revision:
-          updated.segments_revision ?? currentRef.current?.segments_revision ?? 0,
-      };
-      if (currentRef.current?.id === merged.id) {
+      if (currentRef.current?.id === updated.id) {
+        const merged: Classroom = {
+          ...updated,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
         syncNotesFromServer(merged);
         currentRef.current = merged;
         setCurrent(merged);
+        setClassrooms((prev) =>
+          prev.map((item) => (item.id === merged.id ? merged : item)),
+        );
+        return;
       }
       setClassrooms((prev) =>
-        prev.map((item) => (item.id === merged.id ? merged : item)),
+        prev.map((item) =>
+          item.id === updated.id
+            ? {
+                ...updated,
+                segments_revision:
+                  item.segments_revision ?? updated.segments_revision ?? 0,
+              }
+            : item,
+        ),
       );
     },
     [syncNotesFromServer],
@@ -1947,6 +1968,7 @@ export function useClassroom() {
     captureAlert,
     loadClassroom,
     newClassroom,
+    prepareRename,
     applyRenamedClassroom,
     start,
     cancelConnect,

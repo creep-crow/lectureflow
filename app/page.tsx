@@ -713,6 +713,7 @@ export default function Home() {
               disabled={renameDisabled}
               disabledReason={renameDisabledReason}
               reconnectHref={reconnectHref}
+              onBeforeRename={c.prepareRename}
               onRenamed={c.applyRenamedClassroom}
             >
               {c.classrooms.length > 0 ? (

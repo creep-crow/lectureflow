@@ -165,8 +165,8 @@ export default function RecordsPage() {
         >
           <Search size={17} aria-hidden="true" />
           <input
-            aria-label="搜索标题、转写、笔记或总结"
-            placeholder="搜索标题、转写、笔记或总结"
+            aria-label="搜索课堂名称"
+            placeholder="搜索课堂名称"
             value={query}
             maxLength={160}
             onChange={(e) => setQuery(e.target.value)}
@@ -223,7 +223,7 @@ export default function RecordsPage() {
           </h2>
           <p>
             {search
-              ? "试试其他关键词，支持搜索标题、转写、笔记与总结。"
+              ? "试试其他课程名称。"
               : view === "trash"
                 ? "移入回收站的课堂会出现在这里。"
                 : "开始听讲后，课堂原文和翻译会自动保存。"}
