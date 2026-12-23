@@ -61,6 +61,7 @@ const {
   findNearestDisplaySegmentByTimestamp,
   findMatchingSegmentIndices,
   splitTextByQuery,
+  parseRecordDetailSearchParams,
 } = await import(searchLibUrl);
 const { displaySegments } = await import(semanticLibUrl);
 const { buildWorkspaceSummaryPrompt } = await import(promptLibUrl);
@@ -338,4 +339,32 @@ test("Home and detail pages preserve 401 recovery alongside timestamp jump and g
   assert.match(homeSrc, /<McpSummaryDialog/);
 
   assert.match(detailSrc, /onError=\{\(message\) => setError\(\{ message \}\)\}/);
+});
+
+test("parseRecordDetailSearchParams parses q and t safely with 160-char cap and rejects invalid timestamps", () => {
+  assert.deepEqual(
+    parseRecordDetailSearchParams("?q=backpropagation&t=862000"),
+    { query: "backpropagation", timestampMs: 862000 },
+  );
+  assert.deepEqual(
+    parseRecordDetailSearchParams("?q=%20%E5%8F%8D%E5%90%91%E4%BC%A0%E6%92%AD%20&t=0"),
+    { query: "反向传播", timestampMs: 0 },
+  );
+  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=-5"), {
+    query: "gradient",
+    timestampMs: null,
+  });
+  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=abc"), {
+    query: "gradient",
+    timestampMs: null,
+  });
+  assert.deepEqual(parseRecordDetailSearchParams(""), {
+    query: "",
+    timestampMs: null,
+  });
+  const longQuery = "a".repeat(200);
+  assert.equal(
+    parseRecordDetailSearchParams(`?q=${longQuery}`).query.length,
+    160,
+  );
 });

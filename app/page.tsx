@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AudioLines,
@@ -40,6 +40,7 @@ import {
 import { AppShell } from "@/components/app-shell";
 import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { InlineTitleRename } from "@/components/inline-title-rename";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
@@ -52,7 +53,11 @@ import {
   TranscriptList,
   type TranscriptScrollTarget,
 } from "@/components/transcript-list";
-import { findNearestDisplaySegmentByTimestamp } from "@/lib/transcript-search";
+import { TranscriptSearchBar } from "@/components/transcript-search-bar";
+import {
+  findMatchingSegmentIndices,
+  findNearestDisplaySegmentByTimestamp,
+} from "@/lib/transcript-search";
 import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import {
   missingConnectionKeys,
@@ -107,6 +112,11 @@ export default function Home() {
     [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
       null,
     ),
+    [searchState, setSearchState] = useState<{
+      sessionKey: string | null;
+      query: string;
+      matchIndex: number;
+    }>({ sessionKey: null, query: "", matchIndex: 0 }),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [dismissedNotesError, setDismissedNotesError] =
       useState<RecoveryError | null>(null),
@@ -337,13 +347,41 @@ export default function Home() {
     encodeURIComponent(
       c.current && !c.demo ? `/?classroom=${c.current.id}` : "/",
     );
-  function handleTimestampJump(offsetMs: number) {
-    const target = findNearestDisplaySegmentByTimestamp(
-      c.rawSegments,
-      c.segments,
-      offsetMs,
-    );
-    if (!target) return;
+  const searchQuery =
+    searchState.sessionKey === announcementSessionKey ? searchState.query : "";
+  const matchIndex =
+    searchState.sessionKey === announcementSessionKey
+      ? searchState.matchIndex
+      : 0;
+  const trimmedSearch = searchQuery.trim();
+  const matchedIndices = useMemo(
+    () => findMatchingSegmentIndices(c.segments, trimmedSearch),
+    [c.segments, trimmedSearch],
+  );
+  const clampedMatchIndex = matchedIndices.length
+    ? Math.min(matchIndex, matchedIndices.length - 1)
+    : 0;
+  const renameDisabled =
+    c.demo ||
+    !c.current ||
+    c.busy ||
+    c.status === "connecting" ||
+    c.status === "stopping";
+  const renameDisabledReason = c.demo
+    ? "演示模式不支持重命名"
+    : !c.current
+      ? "请先创建或开始一堂课"
+      : c.status === "connecting"
+        ? "正在连接课堂，请稍候重命名"
+        : c.status === "stopping"
+          ? "正在收尾录音，请稍候重命名"
+          : c.busy
+            ? "正在加载课堂数据，请稍候重命名"
+            : undefined;
+  function jumpToSegment(
+    segmentId: string,
+    options?: { timestampMs?: number | null; autoClearHighlight?: boolean },
+  ) {
     if (scrollFrame.current !== null) {
       cancelAnimationFrame(scrollFrame.current);
       scrollFrame.current = null;
@@ -359,16 +397,81 @@ export default function Home() {
     timestampScrollTimer.current = setTimeout(clearTimestampScrollGuard, 700);
     followRef.current = false;
     setFollow(false);
-    setActiveTimestampMs(offsetMs);
-    setHighlightedSegmentId(target.id);
+    setActiveTimestampMs(options?.timestampMs ?? null);
+    setHighlightedSegmentId(segmentId);
     scrollSeqRef.current += 1;
-    setScrollTarget({ segmentId: target.id, seq: scrollSeqRef.current });
-    if (highlightTimer.current) clearTimeout(highlightTimer.current);
-    highlightTimer.current = setTimeout(() => {
+    setScrollTarget({ segmentId, seq: scrollSeqRef.current });
+    if (highlightTimer.current) {
+      clearTimeout(highlightTimer.current);
+      highlightTimer.current = null;
+    }
+    if (options?.autoClearHighlight !== false) {
+      highlightTimer.current = setTimeout(() => {
+        setHighlightedSegmentId(null);
+        setActiveTimestampMs(null);
+        highlightTimer.current = null;
+      }, 3500);
+    }
+  }
+  function handleTimestampJump(offsetMs: number) {
+    const target = findNearestDisplaySegmentByTimestamp(
+      c.rawSegments,
+      c.segments,
+      offsetMs,
+    );
+    if (!target) return;
+    jumpToSegment(target.id, { timestampMs: offsetMs, autoClearHighlight: true });
+  }
+  function handleSearchChange(nextQuery: string) {
+    setSearchState({
+      sessionKey: announcementSessionKey,
+      query: nextQuery,
+      matchIndex: 0,
+    });
+    const nextTrimmed = nextQuery.trim();
+    if (!nextTrimmed) {
+      if (highlightTimer.current) {
+        clearTimeout(highlightTimer.current);
+        highlightTimer.current = null;
+      }
       setHighlightedSegmentId(null);
       setActiveTimestampMs(null);
-      highlightTimer.current = null;
-    }, 3500);
+      if (searchQuery.trim()) {
+        jumpToLatest();
+      }
+      return;
+    }
+    const nextMatches = findMatchingSegmentIndices(c.segments, nextTrimmed);
+    if (nextMatches.length > 0) {
+      const target = c.segments[nextMatches[0]];
+      if (target) {
+        jumpToSegment(target.id, {
+          timestampMs: null,
+          autoClearHighlight: false,
+        });
+      }
+    } else {
+      setHighlightedSegmentId(null);
+      setActiveTimestampMs(null);
+    }
+  }
+  function stepSearchMatch(delta: number) {
+    if (!matchedIndices.length) return;
+    const nextPos =
+      (clampedMatchIndex + delta + matchedIndices.length) %
+      matchedIndices.length;
+    setSearchState({
+      sessionKey: announcementSessionKey,
+      query: searchQuery,
+      matchIndex: nextPos,
+    });
+    const target = c.segments[matchedIndices[nextPos]];
+    if (target) {
+      jumpToSegment(target.id, {
+        timestampMs: null,
+        autoClearHighlight: false,
+      });
+    }
   }
   async function create() {
     if (!(await c.flushNotes())) {
@@ -577,25 +680,30 @@ export default function Home() {
               )}
               {assistantCollapsed ? "展开助手" : "收起助手"}
               {assistantCollapsed &&
-                (c.dirty ||
-                  c.notesSaveState === "error" ||
-                  c.notesConflict) && (
-                  <span
-                    className="unsaved-dot"
-                    style={
-                      c.notesSaveState === "error" || c.notesConflict
-                        ? { background: "var(--destructive)" }
-                        : undefined
-                    }
-                    aria-label={
-                      c.notesConflict
-                        ? "笔记存在版本冲突"
-                        : c.notesSaveState === "error"
-                          ? "笔记保存失败"
-                          : "有未保存笔记"
-                    }
-                  />
-                )}
+                (() => {
+                  const statusLabel = c.notesConflict
+                    ? "笔记存在版本冲突"
+                    : c.notesSaveState === "error"
+                      ? "笔记保存失败"
+                      : c.dirty
+                        ? "有未保存笔记"
+                        : null;
+                  if (!statusLabel) return null;
+                  return (
+                    <>
+                      <span
+                        className="unsaved-dot"
+                        style={
+                          c.notesSaveState === "error" || c.notesConflict
+                            ? { background: "var(--destructive)" }
+                            : undefined
+                        }
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（{statusLabel}）</span>
+                    </>
+                  );
+                })()}
             </button>
           </div>
         </section>
@@ -632,39 +740,50 @@ export default function Home() {
             <BookOpen size={21} aria-hidden="true" />
           </div>
           <div className="session-name">
-            {c.classrooms.length > 0 ? (
-              <Select
-                value={c.demo ? "demo" : c.current?.id || "none"}
-                onValueChange={(id) => void switchClassroom(id)}
-                disabled={locked}
-              >
-                <SelectTrigger
-                  className="classroom-select"
-                  aria-label="选择课堂"
+            <InlineTitleRename
+              classroomId={c.demo ? null : (c.current?.id ?? null)}
+              title={c.current?.title ?? ""}
+              revision={c.current?.revision ?? 0}
+              disabled={renameDisabled}
+              disabledReason={renameDisabledReason}
+              reconnectHref={reconnectHref}
+              onBeforeRename={c.prepareRename}
+              onRenamed={c.applyRenamedClassroom}
+            >
+              {c.classrooms.length > 0 ? (
+                <Select
+                  value={c.demo ? "demo" : c.current?.id || "none"}
+                  onValueChange={(id) => void switchClassroom(id)}
+                  disabled={locked}
                 >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none" disabled>
-                    选择一堂课
-                  </SelectItem>
-                  {c.demo && (
-                    <SelectItem value="demo" disabled>
-                      Introduction to Machine Learning · 演示
+                  <SelectTrigger
+                    className="classroom-select"
+                    aria-label="选择课堂"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none" disabled>
+                      选择一堂课
                     </SelectItem>
-                  )}
-                  {c.classrooms.map((x) => (
-                    <SelectItem key={x.id} value={x.id}>
-                      {x.title}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : (
-              <strong>
-                {c.demo ? "Introduction to Machine Learning" : "我的英语课堂"}
-              </strong>
-            )}
+                    {c.demo && (
+                      <SelectItem value="demo" disabled>
+                        Introduction to Machine Learning · 演示
+                      </SelectItem>
+                    )}
+                    {c.classrooms.map((x) => (
+                      <SelectItem key={x.id} value={x.id}>
+                        {x.title}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <strong>
+                  {c.demo ? "Introduction to Machine Learning" : "我的英语课堂"}
+                </strong>
+              )}
+            </InlineTitleRename>
             <span>
               {c.demo
                 ? "示例课堂 · 预置内容，不采集音频"
@@ -742,6 +861,17 @@ export default function Home() {
                 />
               </label>
             </div>
+            {c.segments.length > 0 && (
+              <TranscriptSearchBar
+                className="live-transcript-search"
+                query={searchQuery}
+                onQueryChange={handleSearchChange}
+                matchCount={matchedIndices.length}
+                activeMatchIndex={clampedMatchIndex}
+                onStepMatch={stepSearchMatch}
+                placeholder="搜索双语课堂内容..."
+              />
+            )}
             <div className="transcript-toolbar">
               <LiveStatusRegion as="span">
                 <span
@@ -827,6 +957,7 @@ export default function Home() {
                       scrollContainerRef={scroll}
                       onContentResize={handleTranscriptContentResize}
                       highlightedSegmentId={highlightedSegmentId}
+                      searchQuery={trimmedSearch}
                       scrollTarget={scrollTarget}
                     />
                   ) : (

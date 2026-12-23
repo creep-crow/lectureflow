@@ -1156,6 +1156,45 @@ export function useClassroom() {
       }
     }
   }
+  const prepareRename = useCallback(async (): Promise<number | null> => {
+    const activeId = currentRef.current?.id;
+    if (!activeId) return null;
+    if (hasPendingNotes()) {
+      await flushNotes();
+    }
+    return currentRef.current?.id === activeId
+      ? currentRef.current.revision
+      : null;
+  }, [flushNotes, hasPendingNotes]);
+  const applyRenamedClassroom = useCallback(
+    (updated: Classroom) => {
+      if (currentRef.current?.id === updated.id) {
+        const merged: Classroom = {
+          ...updated,
+          segments_revision: currentRef.current.segments_revision ?? 0,
+        };
+        syncNotesFromServer(merged);
+        currentRef.current = merged;
+        setCurrent(merged);
+        setClassrooms((prev) =>
+          prev.map((item) => (item.id === merged.id ? merged : item)),
+        );
+        return;
+      }
+      setClassrooms((prev) =>
+        prev.map((item) =>
+          item.id === updated.id
+            ? {
+                ...updated,
+                segments_revision:
+                  item.segments_revision ?? updated.segments_revision ?? 0,
+              }
+            : item,
+        ),
+      );
+    },
+    [syncNotesFromServer],
+  );
   async function newClassroom(title: string) {
     if (status !== "idle" || unsaved || translationPending)
       throw new Error("请先停止听讲，并等待同步完成。");
@@ -2028,6 +2067,8 @@ export function useClassroom() {
     captureAlert,
     loadClassroom,
     newClassroom,
+    prepareRename,
+    applyRenamedClassroom,
     start,
     cancelConnect,
     stop,
