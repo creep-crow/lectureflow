@@ -461,6 +461,7 @@ async function mountUseClassroom({
   downloadClassroomImpl,
   downloadImpl,
   refreshImpl,
+  flushSegmentBatchImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
 }) {
@@ -512,6 +513,7 @@ async function mountUseClassroom({
     export function downloadClassroom(data, options) {
       if (downloadFn) return downloadFn(data, options);
     }
+    export function downloadGroupedClassroomBackup() {}
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
@@ -642,12 +644,15 @@ async function mountUseClassroom({
   `);
 
   const saveQueueStubUrl = asModule(`
+    let flushImpl = null;
+    export function __setFlushImpl(fn) { flushImpl = fn; }
     export function clampSegmentOffset(ms) { return Math.max(0, Math.min(86400000, Math.floor(ms))); }
     export async function drainSaves(getQueue, flushFn) {
       if (getQueue && flushFn && getQueue().size > 0) await flushFn();
       return true;
     }
     export async function flushSegmentBatch(opts) {
+      if (flushImpl) return flushImpl(opts);
       if (opts?.queue && opts?.onAck) {
         for (const item of [...opts.queue.values()]) {
           await opts.onAck(item);
@@ -824,13 +829,13 @@ async function mountUseClassroom({
     `);
   }
 
+  const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
   const exportRecoveryStubUrl = asModule(
     (await compileTs("../lib/export-recovery.ts")).replace(
       'from "./classroom-client"',
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
-
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -862,6 +867,7 @@ async function mountUseClassroom({
       'from "@/lib/segment-journal"',
       `from ${JSON.stringify(segmentJournalStubUrl)}`,
     ],
+    ['from "@/lib/sync-scope"', `from ${JSON.stringify(syncScopeUrl)}`],
     [
       'from "@/lib/translation-config"',
       `from ${JSON.stringify(translationConfigStubUrl)}`,
@@ -891,6 +897,10 @@ async function mountUseClassroom({
   const resolvedDownload = downloadClassroomImpl ?? downloadImpl;
   if (resolvedRefresh) clientMod.__setRefresh(resolvedRefresh);
   if (resolvedDownload) clientMod.__setDownload(resolvedDownload);
+  if (flushSegmentBatchImpl) {
+    const saveQueueMod = await import(saveQueueStubUrl);
+    saveQueueMod.__setFlushImpl(flushSegmentBatchImpl);
+  }
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -3081,5 +3091,180 @@ test("useClassroom scopes export recovery to classroom across newClassroom switc
     assert.equal(downloads.length, 0);
   } finally {
     h.unmount();
+  }
+});
+
+test("useClassroom keeps leave guard active on preview/filtered exports, unlocks on full backup of latest pending revision, and re-locks on newer edits", async () => {
+  const env = setupBrowserEnv();
+  const downloads = [];
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const classroomA = {
+    id: "cls-guard",
+    title: "Guard Course",
+    notes: "My important notes",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: liveStubUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomA;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomA] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-guard", model: "gemini-live-test" };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom,
+      segments,
+      analyses,
+    }),
+    flushSegmentBatchImpl: async () => ({
+      ok: false,
+      pauseSync: true,
+      classroomId: classroomA.id,
+      quarantinedCount: 0,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Guard Course");
+    await tick();
+
+    // Start recording and emit a memory-only paused revision
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    liveStub.__emitFinal("First paused utterance.", 1000);
+    await tick();
+    await h.current.drainPendingSaves();
+    await tick();
+    h.flushRender();
+
+    assert.equal(h.current.activeUnsaved, 1);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(
+      h.current.blockingUnsaved,
+      1,
+      "memory-only paused revision must activate leave guard",
+    );
+
+    // 1. No-op preview callback (opening/closing preview dialog) must NOT clear blockingUnsaved
+    let previewPayloadV1 = null;
+    await h.current.exportClassroom((payload) => {
+      previewPayloadV1 = payload;
+    });
+    await tick();
+    h.flushRender();
+    assert.ok(previewPayloadV1);
+    assert.equal(downloads.length, 0);
+    assert.equal(
+      h.current.blockingUnsaved,
+      1,
+      "preview callback must keep leave guard active",
+    );
+
+    // 2. Direct full backup download (recovery drawer / storage banner) unlocks leave guard
+    await h.current.exportClassroom();
+    await tick();
+    h.flushRender();
+    assert.equal(downloads.length, 1);
+    assert.equal(
+      h.current.blockingUnsaved,
+      0,
+      "full backup download of latest pending revision must unlock leave guard",
+    );
+
+    // 3. A newer edit while still paused must immediately re-lock the leave guard
+    liveStub.__emitFinal("Second paused utterance.", 2000);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.activeUnsaved, 2);
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "newer edit after backup must re-lock the leave guard",
+    );
+
+    // 4. Stale markBackupExported from v1 preview must NOT unlock v2
+    previewPayloadV1.markBackupExported?.();
+    await tick();
+    h.flushRender();
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "marking an older revision exported must not unlock a newer pending revision",
+    );
+
+    // 5. Previewing v2 keeps leave guard active until explicit complete durable download marks it
+    let previewPayloadV2 = null;
+    await h.current.exportClassroom((payload) => {
+      previewPayloadV2 = payload;
+    });
+    await tick();
+    h.flushRender();
+    assert.ok(previewPayloadV2);
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "opening v2 preview must keep leave guard active",
+    );
+
+    // Explicit complete durable backup download from dialog unlocks v2
+    previewPayloadV2.markBackupExported?.();
+    await tick();
+    h.flushRender();
+    assert.equal(
+      h.current.blockingUnsaved,
+      0,
+      "complete durable backup of v2 must unlock leave guard",
+    );
+  } finally {
+    h.unmount();
+    env.restore();
   }
 });

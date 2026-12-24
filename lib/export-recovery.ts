@@ -8,6 +8,7 @@ import {
 export type ExportPreparedPayload = {
   data: ClassroomExportData;
   options?: ClassroomExportOptions;
+  markBackupExported?: () => void;
 };
 
 export type ExportDeliveryHandler = (payload: ExportPreparedPayload) => void;

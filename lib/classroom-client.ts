@@ -1404,6 +1404,23 @@ export function downloadClassroom(
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+export function isCompleteDurableBackupOptions(
+  options?: ClassroomExportOptions,
+): boolean {
+  if (!options) return true;
+  if (options.partial) return false;
+  const format = options.format ?? "md";
+  if (EXPORT_FORMAT_META[format].subtitleOnly) return false;
+  const language = options.language ?? "bilingual";
+  if (language !== "bilingual") return false;
+  const sections = options.sections;
+  if (sections) {
+    if (!sections.transcript || !sections.notes || !sections.summaries) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function printClassroomExport(
   data: ClassroomExportData,
@@ -1449,4 +1466,42 @@ export function printClassroomExport(
   win.print();
   setTimeout(cleanup, 60000);
   return true;
+}
+
+export type GroupedClassroomExportSection = {
+  classroomId: string;
+  title?: string;
+  segments: ClassroomData["segments"];
+};
+export type GroupedClassroomExportData = {
+  title: string;
+  groups: readonly GroupedClassroomExportSection[];
+};
+export function buildGroupedClassroomExport(data: GroupedClassroomExportData) {
+  const sections = data.groups.map((group) => {
+    const heading = group.title
+      ? `${group.title} (${group.classroomId})`
+      : `课堂 (${group.classroomId})`;
+    const body = displaySegments(group.segments)
+      .map((s) => `[${formatTime(s.offset_ms)}] ${s.english}\n\n${s.chinese}`)
+      .join("\n\n");
+    return `## ${heading}\n\n${body}`;
+  });
+  const content = `# ${data.title}\n\n${sections.join("\n\n")}\n`;
+  const safeTitle = data.title.replace(/[<>:"/\\|?*]/g, "-");
+  const filename = `${safeTitle}.md`;
+  return { filename, content };
+}
+export function downloadGroupedClassroomBackup(
+  data: GroupedClassroomExportData,
+) {
+  const { filename, content } = buildGroupedClassroomExport(data);
+  const url = URL.createObjectURL(
+    new Blob([content], { type: "text/markdown;charset=utf-8" }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

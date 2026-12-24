@@ -42,6 +42,7 @@ const {
   buildClassroomExport,
   formatTranscriptForCopy,
   formatSubtitleTimestamp,
+  isCompleteDurableBackupOptions,
   sanitizeExportFilename,
   escapeCsvField,
   escapeHtml,
@@ -3070,6 +3071,96 @@ test("api() classifies caller TimeoutError aborts as retryable ApiError(0), pres
     AbortSignal.timeout = origTimeout;
     globalThis.fetch = origFetch;
   }
+});
+
+test("isCompleteDurableBackupOptions only returns true for complete bilingual durable backups", () => {
+  assert.equal(isCompleteDurableBackupOptions(undefined), true);
+  assert.equal(isCompleteDurableBackupOptions({}), true);
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      includeTimestamps: true,
+      partial: false,
+      stale: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "json",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      stale: true,
+    }),
+    true,
+    "stale full local snapshot still contains all local pending revisions",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: false, notes: true, summaries: false },
+      language: "bilingual",
+    }),
+    false,
+    "exporting only notes must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: false, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "omitting notes must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: false },
+      language: "bilingual",
+    }),
+    false,
+    "omitting summaries must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "en",
+    }),
+    false,
+    "single-language export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "srt",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "subtitle-only SRT export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "vtt",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "subtitle-only WebVTT export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      partial: true,
+    }),
+    false,
+    "partial export must not qualify as a complete backup",
+  );
 });
 
 
