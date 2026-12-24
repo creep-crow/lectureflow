@@ -6,6 +6,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
 } from "react";
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
@@ -53,6 +54,10 @@ import {
   toRecoveryError,
   type RecoveryError,
 } from "@/lib/classroom-client";
+import {
+  ClassroomExportController,
+  type ExportDeliveryHandler,
+} from "@/lib/export-recovery";
 import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import {
@@ -77,8 +82,6 @@ export default function RecordDetail() {
   const [data, setData] = useState<ClassroomData | null>(null),
     [loading, setLoading] = useState(true),
     [loadingMore, setLoadingMore] = useState(false),
-    [exporting, setExporting] = useState(false),
-    [exportError, setExportError] = useState<RecoveryError | null>(null),
     [error, setError] = useState<RecoveryError | null>(null),
     [dismissedNotesError, setDismissedNotesError] =
       useState<RecoveryError | null>(null),
@@ -126,7 +129,19 @@ export default function RecordDetail() {
   const summaryTitleRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
-  const exportingRef = useRef(false);
+  const [exportController] = useState(
+    () => new ClassroomExportController({ initialScopeId: id }),
+  );
+  const exportState = useSyncExternalStore(
+    exportController.subscribe,
+    exportController.getSnapshot,
+    exportController.getSnapshot,
+  );
+  const exporting = exportState.exporting;
+  const exportError = exportState.error;
+  useEffect(() => {
+    exportController.setScope(id);
+  }, [exportController, id]);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
   const summaryScrollSeqRef = useRef(0);
@@ -469,7 +484,7 @@ export default function RecordDetail() {
         return;
       }
       setError(null);
-      setExportError(null);
+      exportController.clearError();
       setDismissedNotesError(null);
       if (!data || isIncomplete) {
         retryLoad();
@@ -481,83 +496,87 @@ export default function RecordDetail() {
       setReauthenticating(false);
     }
   }
-  function exportLocalSnapshot() {
-    if (!data || loadingMore || exportingRef.current) return;
+  const clearExportError = useCallback(() => {
+    exportController.clearError();
+  }, [exportController]);
+  const retryExport = useCallback(() => {
+    if (loadingMore) return Promise.resolve(null);
+    return exportController.retryExport();
+  }, [exportController, loadingMore]);
+  const exportLocalSnapshot = useCallback(() => {
+    if (loadingMore) return false;
+    return exportController.exportLocalSnapshot();
+  }, [exportController, loadingMore]);
+  async function exportRecord(onPrepared?: ExportDeliveryHandler) {
+    if (!data || loadingMore) return null;
+    const deliver: ExportDeliveryHandler =
+      onPrepared ??
+      ((payload) => downloadClassroom(payload.data, payload.options));
     const snapshot = data;
+    const draftNotes = notes.draft;
     const snapshotIncomplete = snapshot.nextCursor !== null;
-    setExportError(null);
-    downloadClassroom(
-      {
+    const fallback = {
+      data: {
         ...snapshot,
-        classroom: { ...snapshot.classroom, notes: notes.draft },
+        classroom: { ...snapshot.classroom, notes: draftNotes },
       },
-      { partial: snapshotIncomplete, stale: true },
-    );
-  }
-  async function exportRecord() {
-    if (!data || loadingMore || exportingRef.current) return;
-    exportingRef.current = true;
-    setExporting(true);
-    setExportError(null);
-    const snapshot = data;
-    try {
-      const refreshed = await refreshClassroomIfStale({
-        classroom: snapshot.classroom,
-        segments: snapshot.segments,
-        analyses: snapshot.analyses,
-      });
-      const nextCursor = refreshed.segmentsReloaded
-        ? null
-        : snapshot.nextCursor;
-      const partial = nextCursor !== null;
-      if (refreshed.changed) {
-        if (refreshed.segmentsReloaded) {
-          setError(null);
+      options: { partial: snapshotIncomplete, stale: true },
+    };
+    return exportController.runExport({
+      classroomId: snapshot.classroom.id,
+      fallback,
+      deliver,
+      refresh: async (isCurrent) => {
+        const refreshed = await refreshClassroomIfStale({
+          classroom: snapshot.classroom,
+          segments: snapshot.segments,
+          analyses: snapshot.analyses,
+        });
+        if (!isCurrent()) {
+          return fallback;
         }
-        setData((prev) =>
-          prev && prev.classroom.id === refreshed.classroom.id
-            ? {
-                ...prev,
-                classroom: {
-                  ...prev.classroom,
-                  title: refreshed.classroom.title,
-                  segments_revision: refreshed.segmentsReloaded
-                    ? (refreshed.classroom.segments_revision ?? 0)
-                    : (prev.classroom.segments_revision ?? 0),
-                },
-                segments: refreshed.segments,
-                analyses: refreshed.analyses,
-                nextCursor: refreshed.segmentsReloaded ? null : prev.nextCursor,
-              }
-            : prev,
-        );
-      }
-      downloadClassroom(
-        {
-          classroom: {
-            title: refreshed.classroom.title,
-            notes: notes.draft,
+        const nextCursor = refreshed.segmentsReloaded
+          ? null
+          : snapshot.nextCursor;
+        const partial = nextCursor !== null;
+        if (refreshed.changed && isCurrent()) {
+          if (refreshed.segmentsReloaded) {
+            setError(null);
+          }
+          setData((prev) =>
+            prev && prev.classroom.id === refreshed.classroom.id
+              ? {
+                  ...prev,
+                  classroom: {
+                    ...prev.classroom,
+                    title: refreshed.classroom.title,
+                    segments_revision: refreshed.segmentsReloaded
+                      ? (refreshed.classroom.segments_revision ?? 0)
+                      : (prev.classroom.segments_revision ?? 0),
+                  },
+                  segments: refreshed.segments,
+                  analyses: refreshed.analyses,
+                  nextCursor: refreshed.segmentsReloaded
+                    ? null
+                    : prev.nextCursor,
+                }
+              : prev,
+          );
+        }
+        return {
+          data: {
+            classroom: {
+              title: refreshed.classroom.title,
+              notes: draftNotes,
+            },
+            segments: refreshed.segments,
+            analyses: refreshed.analyses,
+            nextCursor,
           },
-          segments: refreshed.segments,
-          analyses: refreshed.analyses,
-          nextCursor,
-        },
-        { partial },
-      );
-    } catch (e) {
-      const parsed = toRecoveryError(e);
-      const detail =
-        parsed.message && parsed.message !== "操作未完成，请重试。"
-          ? `（${parsed.message}）`
-          : "";
-      setExportError({
-        ...parsed,
-        message: `同步最新课堂数据失败${detail}，尚未导出文件。可重试同步，或直接导出当前本地快照（将注明可能非最新）。`,
-      });
-    } finally {
-      exportingRef.current = false;
-      setExporting(false);
-    }
+          options: { partial },
+        };
+      },
+    });
   }
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
@@ -723,7 +742,7 @@ export default function RecordDetail() {
         retryDisabled={exportBannerActive ? exporting : undefined}
         onRetry={
           exportBannerActive
-            ? () => void exportRecord()
+            ? () => void retryExport()
             : canRetryLoad
               ? retryLoad
               : undefined
@@ -739,7 +758,7 @@ export default function RecordDetail() {
         onSecondaryAction={exportBannerActive ? exportLocalSnapshot : undefined}
         onDismiss={() => {
           if (exportBannerActive) {
-            setExportError(null);
+            clearExportError();
           } else {
             if (error) setError(null);
             if (notesAuthError) setDismissedNotesError(notesAuthError);

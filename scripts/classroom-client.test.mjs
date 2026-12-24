@@ -29,13 +29,20 @@ const clientCode = (await compileTs("../lib/classroom-client.ts"))
     'from "./semantic-translation"',
     "from " + JSON.stringify(semanticUrl),
   );
+const clientUrl = asModule(clientCode);
+const exportRecoveryUrl = asModule(
+  (await compileTs("../lib/export-recovery.ts")).replace(
+    'from "./classroom-client"',
+    "from " + JSON.stringify(clientUrl),
+  ),
+);
 const {
   api,
   readFullClassroom,
   buildClassroomExport,
   refreshClassroomIfStale,
   ApiError,
-} = await import(asModule(clientCode));
+} = await import(clientUrl);
 
 function makeClassroom() {
   return {
@@ -826,6 +833,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
@@ -1446,6 +1454,7 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
@@ -1799,6 +1808,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))

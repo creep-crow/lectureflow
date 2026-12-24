@@ -809,7 +809,7 @@ export default function Home() {
           }
           retryDisabled={exportBannerActive ? c.exporting : undefined}
           onRetry={
-            exportBannerActive ? () => void c.exportClassroom() : undefined
+            exportBannerActive ? () => void c.retryExport() : undefined
           }
           secondaryLabel={exportBannerActive ? "仍导出本地快照" : undefined}
           secondaryDisabled={exportBannerActive ? c.exporting : undefined}
