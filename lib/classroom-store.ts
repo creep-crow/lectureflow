@@ -8,7 +8,11 @@ import type {
   Segment,
   Analysis,
 } from "./classroom-types";
-import { validateGroups, type TranslationGroup } from "./semantic-translation";
+import {
+  joinEnglishFragments,
+  validateGroups,
+  type TranslationGroup,
+} from "./semantic-translation";
 import type { TranslationSnapshot } from "./fast-translation";
 
 const MAX_SNIPPETS_PER_CLASSROOM = 3;
@@ -176,54 +180,54 @@ function buildClassroomFieldFtsStmts(
   };
 }
 
+type GroupEnglishFtsSync = {
+  overrides: { id: string; translation_group: string; content: string }[];
+  removedIds: string[];
+};
+
 function buildSegmentUpsertFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
   classroomId: string,
   segmentIds: string[],
+  groupEnglish?: GroupEnglishFtsSync,
 ): PreparedStatement[] {
   if (!segmentIds.length) return [];
   const idsJson = JSON.stringify(segmentIds);
-  return [
-    d1
-      .prepare(
-        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
-        SELECT owner,classroom_id,'english',id
-        FROM segments
-        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(english))>0
-        UNION ALL
-        SELECT owner,classroom_id,'chinese',id
-        FROM segments
-        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
-      )
-      .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
-    d1
-      .prepare(
-        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
-        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
-        FROM segments AS s
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.english))>0
-        UNION ALL
-        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
-        FROM segments AS s
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
-      )
-      .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
-  ];
-}
-
-function buildRefineChineseFtsStmts(
-  d1: ReturnType<typeof db>,
-  owner: string,
-  classroomId: string,
-  segmentIds: string[],
-): PreparedStatement[] {
-  if (!segmentIds.length) return [];
-  const idsJson = JSON.stringify(segmentIds);
+  if (!groupEnglish) {
+    return [
+      d1
+        .prepare(
+          `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+          SELECT owner,classroom_id,'english',id
+          FROM segments
+          WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
+          UNION ALL
+          SELECT owner,classroom_id,'chinese',id
+          FROM segments
+          WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(chinese))>0`,
+        )
+        .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
+      d1
+        .prepare(
+          `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+          SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+          WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
+          UNION ALL
+          SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+          WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.chinese))>0`,
+        )
+        .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
+    ];
+  }
+  const overridesJson = JSON.stringify(groupEnglish.overrides);
+  const removedJson = JSON.stringify(groupEnglish.removedIds);
   return [
     d1
       .prepare(
@@ -236,27 +240,150 @@ function buildRefineChineseFtsStmts(
           WHERE s.id IN (SELECT value FROM json_each(?))
             AND +s.owner=? AND +s.classroom_id=?
             AND length(trim(s.chinese))=0
+          UNION ALL
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND s.translation_anchor_id IS NOT NULL
+            AND s.translation_anchor_id<>s.id
         )`,
       )
-      .bind(idsJson, owner, classroomId),
+      .bind(idsJson, owner, classroomId, removedJson, owner, classroomId),
     d1
       .prepare(
         `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        SELECT owner,classroom_id,'english',id
+        FROM segments
+        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
+        UNION ALL
+        SELECT s.owner,s.classroom_id,'english',s.id
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
         SELECT owner,classroom_id,'chinese',id
         FROM segments
         WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
       )
-      .bind(idsJson, owner, classroomId),
+      .bind(
+        idsJson,
+        owner,
+        classroomId,
+        overridesJson,
+        owner,
+        classroomId,
+        idsJson,
+        owner,
+        classroomId,
+      ),
     d1
       .prepare(
         `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
+        UNION ALL
+        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
         SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
         FROM segments AS s
         JOIN classroom_search_fts_keys AS k
           ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
         WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
       )
-      .bind(idsJson, owner, classroomId),
+      .bind(
+        idsJson,
+        owner,
+        classroomId,
+        overridesJson,
+        owner,
+        classroomId,
+        idsJson,
+        owner,
+        classroomId,
+      ),
+  ];
+}
+
+function buildRefineChineseFtsStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  segmentIds: string[],
+  groupEnglish: GroupEnglishFtsSync,
+): PreparedStatement[] {
+  if (!segmentIds.length) return [];
+  const idsJson = JSON.stringify(segmentIds);
+  const overridesJson = JSON.stringify(groupEnglish.overrides);
+  const removedJson = JSON.stringify(groupEnglish.removedIds);
+  return [
+    d1
+      .prepare(
+        `DELETE FROM classroom_search_fts
+        WHERE rowid IN (
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND length(trim(s.chinese))=0
+          UNION ALL
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND s.translation_anchor_id IS NOT NULL
+            AND s.translation_anchor_id<>s.id
+        )`,
+      )
+      .bind(idsJson, owner, classroomId, removedJson, owner, classroomId),
+    d1
+      .prepare(
+        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        SELECT s.owner,s.classroom_id,'english',s.id
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
+        SELECT owner,classroom_id,'chinese',id
+        FROM segments
+        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+      )
+      .bind(overridesJson, owner, classroomId, idsJson, owner, classroomId),
+    d1
+      .prepare(
+        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
+        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
+      )
+      .bind(overridesJson, owner, classroomId, idsJson, owner, classroomId),
   ];
 }
 
@@ -505,9 +632,67 @@ async function searchClassroomsLike(
       `SELECT s.classroom_id AS classroom_id, 'english' AS source_type, s.offset_ms AS offset_ms, s.english AS content, 1.0 AS weight, 1 AS source_order
       FROM segments AS s
       JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
-      WHERE s.owner=? AND ${deletedCond} AND s.english LIKE ? ESCAPE '\\'`,
+      WHERE s.owner=? AND ${deletedCond} AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0 AND s.english LIKE ? ESCAPE '\\'`,
     );
     branchParams.push(owner, pattern);
+
+    const compactPattern = escapeLikePattern(query.replace(/ /g, ""));
+    const candidateGroups = (
+      await d1
+        .prepare(
+          `SELECT
+            s.classroom_id,
+            COALESCE(MIN(CASE WHEN s.id = s.translation_anchor_id THEN s.offset_ms END), MIN(s.offset_ms)) AS offset_ms,
+            json_group_array(s.english ORDER BY s.seq) AS parts_json
+          FROM segments AS s
+          JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+          WHERE s.owner=? AND ${deletedCond} AND s.translation_anchor_id IS NOT NULL AND length(trim(s.english))>0
+          GROUP BY s.classroom_id, s.translation_anchor_id
+          HAVING replace(group_concat(s.english, '' ORDER BY s.seq), ' ', '') LIKE ? ESCAPE '\\'`,
+        )
+        .bind(owner, compactPattern)
+        .all<{
+          classroom_id: string;
+          offset_ms: number;
+          parts_json: string;
+        }>()
+    ).results;
+    const lowerQuery = query.toLowerCase();
+    const groupedEnglishHits: {
+      classroom_id: string;
+      offset_ms: number;
+      content: string;
+    }[] = [];
+    for (const group of candidateGroups) {
+      let parts: string[];
+      try {
+        parts = JSON.parse(group.parts_json) as string[];
+      } catch {
+        continue;
+      }
+      const content = joinEnglishFragments(parts);
+      if (content.toLowerCase().includes(lowerQuery)) {
+        groupedEnglishHits.push({
+          classroom_id: group.classroom_id,
+          offset_ms: Number(group.offset_ms),
+          content,
+        });
+      }
+    }
+    if (groupedEnglishHits.length > 0) {
+      branches.push(
+        `SELECT
+          json_extract(value, '$.classroom_id') AS classroom_id,
+          'english' AS source_type,
+          json_extract(value, '$.offset_ms') AS offset_ms,
+          json_extract(value, '$.content') AS content,
+          1.0 AS weight,
+          1 AS source_order
+        FROM json_each(?)`,
+      );
+      branchParams.push(JSON.stringify(groupedEnglishHits));
+    }
+
     branches.push(
       `SELECT s.classroom_id AS classroom_id, 'chinese' AS source_type, s.offset_ms AS offset_ms, s.chinese AS content, 1.0 AS weight, 2 AS source_order
       FROM segments AS s
@@ -1050,7 +1235,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   const lookupIds = [...new Set([...rows.map((row) => row.id), ...claimed])];
   const existingRows = await d1
     .prepare(
-      "SELECT id,classroom_id,owner,seq,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
+      "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
     )
     .bind(JSON.stringify(lookupIds))
     .all<{
@@ -1058,6 +1243,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       classroom_id: string;
       owner: string;
       seq: number;
+      english: string;
       translation_group: string;
       translation_anchor_id: string | null;
     }>();
@@ -1067,6 +1253,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       .filter((r) => r.classroom_id === id && r.owner === owner)
       .map((r) => [r.id, r]),
   );
+  const incomingById = new Map(rows.map((r) => [r.id, r]));
   const newRowIndexById = new Map<string, number>();
   let nextNewIndex = 0;
   for (const row of rows) {
@@ -1076,6 +1263,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   }
   const ranges: { min: number; max: number; count: number }[] = [];
   const mustBeLastSeqs: number[] = [];
+  const englishOverrides: {
+    id: string;
+    translation_group: string;
+    content: string;
+  }[] = [];
+  const removedEnglishIds: string[] = [];
   const memberUpdates: {
     id: string;
     anchor_id: string;
@@ -1121,6 +1314,18 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       }
     }
     const groupJson = JSON.stringify(ids);
+    englishOverrides.push({
+      id: s.id,
+      translation_group: groupJson,
+      content: joinEnglishFragments(
+        ids.map(
+          (memberId) =>
+            existingById.get(memberId)?.english ??
+            incomingById.get(memberId)?.english ??
+            "",
+        ),
+      ),
+    });
     memberUpdates.push({
       id: s.id,
       anchor_id: s.id,
@@ -1130,12 +1335,13 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       translation_group: groupJson,
     });
     for (const memberId of ids.slice(1)) {
+      removedEnglishIds.push(memberId);
       memberUpdates.push({
         id: memberId,
         anchor_id: s.id,
         is_anchor: 0,
         expected_new: existingById.has(memberId) ? 0 : 1,
-        chinese: null,
+        chinese: "",
         translation_group: null,
       });
     }
@@ -1324,12 +1530,21 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     d1,
     [insertStmt, updateStmt, bumpRevStmt],
     {
-      after: buildSegmentUpsertFtsStmts(d1, owner, id, [
-        ...new Set([
-          ...rows.map((r) => r.id),
-          ...memberUpdates.map((u) => u.id),
-        ]),
-      ]),
+      after: buildSegmentUpsertFtsStmts(
+        d1,
+        owner,
+        id,
+        [
+          ...new Set([
+            ...rows.map((r) => r.id),
+            ...memberUpdates.map((u) => u.id),
+          ]),
+        ],
+        {
+          overrides: englishOverrides,
+          removedIds: removedEnglishIds,
+        },
+      ),
     },
   );
   if (updateResult.meta.changes !== memberUpdates.length)
@@ -1368,6 +1583,7 @@ export async function refineTranslations(
         c.id AS classroom_id,
         s.id,
         s.seq,
+        s.english,
         s.chinese,
         s.translation_group,
         s.translation_anchor_id
@@ -1384,6 +1600,7 @@ export async function refineTranslations(
       classroom_id: string;
       id: string | null;
       seq: number | null;
+      english: string | null;
       chinese: string | null;
       translation_group: string | null;
       translation_anchor_id: string | null;
@@ -1396,6 +1613,7 @@ export async function refineTranslations(
       classroom_id: string;
       id: string;
       seq: number;
+      english: string;
       chinese: string;
       translation_group: string;
       translation_anchor_id: string | null;
@@ -1509,8 +1727,30 @@ export async function refineTranslations(
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
     .bind(id, owner, ids.length);
+  const englishById = new Map(sources.map((r) => [r.id, r.english]));
+  const englishOverrides: {
+    id: string;
+    translation_group: string;
+    content: string;
+  }[] = [];
+  const removedEnglishIds: string[] = [];
+  for (const g of groups) {
+    englishOverrides.push({
+      id: g.ids[0],
+      translation_group: JSON.stringify(g.ids),
+      content: joinEnglishFragments(
+        g.ids.map((memberId) => englishById.get(memberId) ?? ""),
+      ),
+    });
+    for (const memberId of g.ids.slice(1)) {
+      removedEnglishIds.push(memberId);
+    }
+  }
   const [result] = await batchWithFtsFallback(d1, [updateStmt, bumpRevStmt], {
-    after: buildRefineChineseFtsStmts(d1, owner, id, ids),
+    after: buildRefineChineseFtsStmts(d1, owner, id, ids, {
+      overrides: englishOverrides,
+      removedIds: removedEnglishIds,
+    }),
   });
   if (result.meta.changes !== ids.length)
     throw new HttpError(

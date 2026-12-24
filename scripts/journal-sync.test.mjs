@@ -722,6 +722,24 @@ test("NotesEditor claims local draft protection only when IndexedDB persistence 
   );
   assert.match(unavailableHtml, /本地存储不可用/);
   assert.match(unavailableHtml, /导出 Markdown/);
+
+  const exportingHtml = renderToStaticMarkup(
+    React.createElement(NotesEditor, {
+      value: "草稿内容",
+      onChange: () => {},
+      saveState: "error",
+      localDraftState: "unavailable",
+      dirty: true,
+      error: "网络连接失败",
+      onSave: () => {},
+      onDiscard: () => {},
+      onExport: () => {},
+      exporting: true,
+    }),
+  );
+  assert.match(exportingHtml, /aria-busy="true"/);
+  assert.match(exportingHtml, /disabled=""/);
+  assert.match(exportingHtml, /正在导出…/);
 });
 
 test("reauthenticateInline refreshes local session silently without reloading", async () => {

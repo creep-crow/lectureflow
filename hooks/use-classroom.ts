@@ -18,6 +18,10 @@ import {
   toRecoveryError,
   type RecoveryError,
 } from "@/lib/classroom-client";
+import {
+  ClassroomExportController,
+  type ExportDeliveryHandler,
+} from "@/lib/export-recovery";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import {
   localJournal,
@@ -237,6 +241,20 @@ export function useClassroom() {
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null);
+  const [exportController] = useState(
+    () =>
+      new ClassroomExportController({
+        getActiveClassroomId: () =>
+          demoRef.current ? null : (currentRef.current?.id ?? null),
+      }),
+  );
+  const exportState = useSyncExternalStore(
+    exportController.subscribe,
+    exportController.getSnapshot,
+    exportController.getSnapshot,
+  );
+  const exporting = exportState.exporting;
+  const exportError = exportState.error;
   const keyPool = useRef<{
     signature: string;
     pool: TranslationKeyPool;
@@ -574,6 +592,7 @@ export function useClassroom() {
     (data: ClassroomData) => {
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
+      exportController.setScope(data.classroom.id);
       const pending = pendingForClassroom(data.classroom.id);
       pruneSupersededPending(data.classroom.id, data.segments, pending);
       const merged = mergePendingSegments(
@@ -587,6 +606,7 @@ export function useClassroom() {
     },
     [
       applyAnalyses,
+      exportController,
       loadNotesForClassroom,
       pendingForClassroom,
       pruneSupersededPending,
@@ -771,9 +791,7 @@ export function useClassroom() {
             path,
             {
               method: "POST",
-              signal: AbortSignal.timeout(
-                config.translationStream || thinking ? 180000 : 55000,
-              ),
+              timeoutMs: config.translationStream || thinking ? 180000 : 55000,
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
                 ...payload,
@@ -1317,13 +1335,14 @@ export function useClassroom() {
       }
     }
     currentRef.current = row;
+    setDemo(false);
+    exportController.setScope(row.id);
     resetSemantic();
     setCurrent(row);
     updateSegments(() => []);
     loadNotesForClassroom(row);
     applyAnalyses([]);
     setElapsedBoundary(0);
-    setDemo(false);
     return row;
   }
   async function start() {
@@ -1618,6 +1637,7 @@ export function useClassroom() {
         }
         return;
       }
+      translator.resume();
       const list = await navigator.mediaDevices.enumerateDevices();
       if (startRunRef.current === runId)
         setDevices(list.filter((d) => d.kind === "audioinput"));
@@ -1801,6 +1821,7 @@ export function useClassroom() {
     resetSemantic();
     setError("");
     currentRef.current = null;
+    exportController.setScope(null);
     setCurrent(null);
     loadNotesForClassroom(null);
     applyAnalyses([]);
@@ -1949,108 +1970,143 @@ export function useClassroom() {
     },
     [getJournal, report, syncQuarantinedState, syncQueueState],
   );
-  async function exportClassroom() {
+  const clearExportError = useCallback(() => {
+    exportController.clearError();
+  }, [exportController]);
+  const retryExport = useCallback(() => {
+    return exportController.retryExport();
+  }, [exportController]);
+  const exportLocalSnapshot = useCallback(() => {
+    return exportController.exportLocalSnapshot();
+  }, [exportController]);
+  async function exportClassroom(onPrepared?: ExportDeliveryHandler) {
+    const deliver: ExportDeliveryHandler =
+      onPrepared ??
+      ((payload) => downloadClassroom(payload.data, payload.options));
     const active = currentRef.current;
     const draftNotes = notes;
     if (demoRef.current || !active) {
-      downloadClassroom({
-        classroom: {
-          title: demoRef.current ? "示例课堂" : "课堂",
-          notes: draftNotes,
+      exportController.clearError();
+      const payload = {
+        data: {
+          classroom: {
+            title: demoRef.current ? "示例课堂" : "课堂",
+            notes: draftNotes,
+          },
+          segments: [...segmentsRef.current],
+          analyses: [...analysesRef.current],
         },
-        segments: segmentsRef.current,
-        analyses: analysesRef.current,
-      });
-      return;
+      };
+      deliver(payload);
+      return payload;
     }
-    try {
-      const refreshed = await refreshClassroomIfStale({
-        classroom: active,
-        segments: segmentsRef.current,
-        analyses: analysesRef.current,
-      });
-      const pending = pendingForClassroom(active.id);
-      if (refreshed.segmentsReloaded) {
-        pruneSupersededPending(active.id, refreshed.segments, pending);
-      }
-      const pendingIds = new Set(pending.map((item) => item.segment.id));
-      const quarantinedEntries: PendingJournalEntry[] =
-        filterQuarantinedForClassroom(quarantinedRef.current, active.id)
-          .filter((item) => !pendingIds.has(item.segment.id))
-          .map((item, idx) => ({
-            key: item.key,
-            classroomId: item.classroomId,
-            segment: item.segment,
-            version: 0,
-            seq: -1000000 + idx,
-            updatedAt: item.quarantinedAt,
-          }));
-      const exportSegments = mergePendingSegments(refreshed.segments, [
-        ...quarantinedEntries,
-        ...pending,
-      ]);
-      if (
-        refreshed.changed &&
-        currentRef.current?.id === active.id &&
-        !demoRef.current
-      ) {
-        applyAnalyses(refreshed.analyses);
-        if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
-          const syncedSegments = mergePendingSegments(
-            refreshed.segments,
-            pendingForClassroom(active.id),
-          );
-          updateSegments(() => syncedSegments);
-          setElapsedBoundary(
-            clampSegmentOffset(
-              Math.max(elapsedRef.current, maxSegmentOffset(syncedSegments)),
-            ),
-          );
-          const merged: Classroom = {
-            ...currentRef.current,
-            title: refreshed.classroom.title,
-            segments_revision: refreshed.classroom.segments_revision ?? 0,
-          };
-          currentRef.current = merged;
-          setCurrent(merged);
-        }
-      }
-      downloadClassroom({
-        classroom: {
-          title: refreshed.classroom.title || active.title || "课堂",
-          notes: draftNotes,
-        },
-        segments: exportSegments,
-        analyses: refreshed.analyses,
-      });
-      markPendingExported(active.id, pending);
-    } catch {
-      const pending = pendingForClassroom(active.id);
-      const existingIds = new Set(segmentsRef.current.map((s) => s.id));
-      const extraQuarantined = filterQuarantinedForClassroom(
-        quarantinedRef.current,
-        active.id,
-      )
-        .filter((item) => !existingIds.has(item.segment.id))
-        .map((item) => item.segment);
-      const fallbackBase = extraQuarantined.length
-        ? [...segmentsRef.current, ...extraQuarantined].sort(
-            (a, b) => a.offset_ms - b.offset_ms,
-          )
-        : segmentsRef.current;
-      const fallbackSegments = pending.length
-        ? mergePendingSegments(fallbackBase, pending)
-        : fallbackBase;
-      downloadClassroom({
+    const capturedSegments = [...segmentsRef.current];
+    const capturedAnalyses = [...analysesRef.current];
+    const capturedPending = pendingForClassroom(active.id);
+    const existingIds = new Set(capturedSegments.map((s) => s.id));
+    const extraQuarantined = filterQuarantinedForClassroom(
+      quarantinedRef.current,
+      active.id,
+    )
+      .filter((item) => !existingIds.has(item.segment.id))
+      .map((item) => item.segment);
+    const fallbackBase = extraQuarantined.length
+      ? [...capturedSegments, ...extraQuarantined].sort(
+          (a, b) => a.offset_ms - b.offset_ms,
+        )
+      : capturedSegments;
+    const fallbackSegments = capturedPending.length
+      ? mergePendingSegments(fallbackBase, capturedPending)
+      : fallbackBase;
+    const fallback = {
+      data: {
         classroom: {
           title: active.title || "课堂",
           notes: draftNotes,
         },
         segments: fallbackSegments,
-        analyses: analysesRef.current,
-      });
-      markPendingExported(active.id, pending);
-    }
+        analyses: capturedAnalyses,
+      },
+      options: { stale: true },
+    };
+    let exportedPending = capturedPending;
+    const deliverAndMarkExported: ExportDeliveryHandler = (payload) => {
+      deliver(payload);
+      markPendingExported(active.id, exportedPending);
+    };
+    return exportController.runExport({
+      classroomId: active.id,
+      fallback,
+      deliver: deliverAndMarkExported,
+      refresh: async (isCurrent) => {
+        const refreshed = await refreshClassroomIfStale({
+          classroom: active,
+          segments: capturedSegments,
+          analyses: capturedAnalyses,
+        });
+        if (!isCurrent()) {
+          return fallback;
+        }
+        const pending = pendingForClassroom(active.id);
+        if (refreshed.segmentsReloaded) {
+          pruneSupersededPending(active.id, refreshed.segments, pending);
+        }
+        const pendingIds = new Set(pending.map((item) => item.segment.id));
+        const quarantinedEntries: PendingJournalEntry[] =
+          filterQuarantinedForClassroom(quarantinedRef.current, active.id)
+            .filter((item) => !pendingIds.has(item.segment.id))
+            .map((item, idx) => ({
+              key: item.key,
+              classroomId: item.classroomId,
+              segment: item.segment,
+              version: 0,
+              seq: -1000000 + idx,
+              updatedAt: item.quarantinedAt,
+            }));
+        const exportSegments = mergePendingSegments(refreshed.segments, [
+          ...quarantinedEntries,
+          ...pending,
+        ]);
+        if (
+          refreshed.changed &&
+          isCurrent() &&
+          currentRef.current?.id === active.id &&
+          !demoRef.current
+        ) {
+          applyAnalyses(refreshed.analyses);
+          if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
+            const syncedSegments = mergePendingSegments(
+              refreshed.segments,
+              pendingForClassroom(active.id),
+            );
+            updateSegments(() => syncedSegments);
+            setElapsedBoundary(
+              clampSegmentOffset(
+                Math.max(elapsedRef.current, maxSegmentOffset(syncedSegments)),
+              ),
+            );
+            const merged: Classroom = {
+              ...currentRef.current,
+              title: refreshed.classroom.title,
+              segments_revision: refreshed.classroom.segments_revision ?? 0,
+            };
+            currentRef.current = merged;
+            setCurrent(merged);
+          }
+        }
+        exportedPending = pending;
+        return {
+          data: {
+            classroom: {
+              title: refreshed.classroom.title || active.title || "课堂",
+              notes: draftNotes,
+            },
+            segments: exportSegments,
+            analyses: refreshed.analyses,
+          },
+        };
+      },
+    });
   }
   function exportOrphanedQuarantined(targetClassroomId?: string) {
     const orphanedItems = quarantinedRef.current.filter(
@@ -2223,6 +2279,7 @@ export function useClassroom() {
         return false;
       }
       setError("");
+      exportController.clearError();
       if (!classrooms.length) {
         try {
           const list = await api<{ classrooms: Classroom[] }>("/api/classrooms");
@@ -2364,7 +2421,12 @@ export function useClassroom() {
     discardNotes,
     hasPendingNotes,
     showDemo,
+    exporting,
+    exportError,
+    clearExportError,
+    retryExport,
     exportClassroom,
+    exportLocalSnapshot,
     exportOrphanedQuarantined,
     exportBackgroundRetryableQuarantined,
     retryQuarantinedGroup,

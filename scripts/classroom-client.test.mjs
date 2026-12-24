@@ -29,13 +29,20 @@ const clientCode = (await compileTs("../lib/classroom-client.ts"))
     'from "./semantic-translation"',
     "from " + JSON.stringify(semanticUrl),
   );
+const clientUrl = asModule(clientCode);
+const exportRecoveryUrl = asModule(
+  (await compileTs("../lib/export-recovery.ts")).replace(
+    'from "./classroom-client"',
+    "from " + JSON.stringify(clientUrl),
+  ),
+);
 const {
   api,
   readFullClassroom,
   buildClassroomExport,
   refreshClassroomIfStale,
   ApiError,
-} = await import(asModule(clientCode));
+} = await import(clientUrl);
 
 function makeClassroom() {
   return {
@@ -356,8 +363,29 @@ test("buildClassroomExport distinguishes complete and partial exports in filenam
     { partial: true },
   );
   assert.equal(partialByOption.partial, true);
+  assert.equal(partialByOption.stale, false);
   assert.equal(partialByOption.filename, "Algorithms 101-部分.md");
   assert.match(partialByOption.content, /尚未完整读取/);
+
+  const staleOnly = buildClassroomExport(
+    { ...base, nextCursor: null },
+    { stale: true },
+  );
+  assert.equal(staleOnly.partial, false);
+  assert.equal(staleOnly.stale, true);
+  assert.equal(staleOnly.filename, "Algorithms 101-本地快照.md");
+  assert.match(staleOnly.content, /^# Algorithms 101\n\n> 注意：导出前同步最新课堂数据失败/);
+  assert.doesNotMatch(staleOnly.content, /尚未完整读取/);
+
+  const partialAndStale = buildClassroomExport(
+    { ...base, nextCursor: 2 },
+    { stale: true },
+  );
+  assert.equal(partialAndStale.partial, true);
+  assert.equal(partialAndStale.stale, true);
+  assert.equal(partialAndStale.filename, "Algorithms 101-部分-本地快照.md");
+  assert.match(partialAndStale.content, /尚未完整读取/);
+  assert.match(partialAndStale.content, /导出前同步最新课堂数据失败/);
 });
 
 function createFakeDom() {
@@ -805,6 +833,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
@@ -950,9 +979,98 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     });
     assert.equal(downloads.length, 3);
     assert.equal(downloads[2].built.partial, false);
+    assert.equal(downloads[2].built.stale, false);
     assert.equal(downloads[2].built.filename, "Algorithms 101.md");
     assert.doesNotMatch(downloads[2].built.content, /尚未完整读取/);
     assert.match(downloads[2].built.content, /Line 3/);
+
+    // Slow refresh disables export button and blocks re-entrant clicks.
+    let resolveSlowPoll;
+    const pollsBeforeSlow = pollCalls;
+    globalThis.__testRecordDetail.setPollImpl(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowPoll = resolve;
+        }),
+    );
+    await act(async () => {
+      exportBtn.click();
+    });
+    const busyExportBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("正在导出"),
+    )[0];
+    assert.ok(busyExportBtn, "expected busy export button while exporting");
+    assert.equal(busyExportBtn.disabled, true, "export button must disable while exporting");
+    assert.equal(busyExportBtn.getAttribute("aria-busy"), "true");
+    await act(async () => {
+      busyExportBtn.click();
+    });
+    assert.equal(pollCalls, pollsBeforeSlow + 1, "re-entrant click must not trigger duplicate poll");
+    await act(async () => {
+      resolveSlowPoll({ unchanged: true });
+    });
+    exportBtn = findExportBtn();
+    assert.equal(exportBtn.disabled, false, "export button restores after export finishes");
+    assert.equal(downloads.length, 4);
+
+    // Refresh failure stops automatic download and renders inline recovery banner with retry, local snapshot, and dismiss.
+    globalThis.__testRecordDetail.setPollImpl(async () => {
+      throw new ApiError(504, "请求超时，请重试。");
+    });
+    await act(async () => {
+      exportBtn.click();
+    });
+    assert.equal(downloads.length, 4, "refresh failure must not silently download");
+    const findRetryExportBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("重试导出"))[0];
+    const findLocalSnapshotBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("仍导出本地快照"))[0];
+    const findDismissBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "关闭提示")[0];
+
+    const retryExportBtn = findRetryExportBtn();
+    const localSnapshotBtn = findLocalSnapshotBtn();
+    assert.ok(retryExportBtn, "expected retry export button in RecoveryBanner");
+    assert.ok(localSnapshotBtn, "expected local snapshot button in RecoveryBanner");
+    assert.ok(findDismissBtn(), "expected dismiss button in RecoveryBanner");
+
+    // Clicking retry re-runs refreshClassroomIfStale and clears the banner on success.
+    globalThis.__testRecordDetail.setPollImpl(async () => ({ unchanged: true }));
+    await act(async () => {
+      retryExportBtn.click();
+    });
+    assert.equal(downloads.length, 5);
+    assert.equal(downloads[4].built.stale, false);
+    assert.equal(findRetryExportBtn(), undefined, "retry banner should clear after successful retry");
+
+    // On failure, clicking local snapshot downloads stale-marked Markdown and clears banner.
+    globalThis.__testRecordDetail.setPollImpl(async () => {
+      throw new ApiError(503, "服务暂时不可用");
+    });
+    await act(async () => {
+      findExportBtn().click();
+    });
+    assert.equal(downloads.length, 5);
+    await act(async () => {
+      findLocalSnapshotBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    assert.equal(downloads[5].built.stale, true);
+    assert.equal(downloads[5].built.filename, "Algorithms 101-本地快照.md");
+    assert.match(downloads[5].built.content, /^# Algorithms 101\n\n> 注意：导出前同步最新课堂数据失败/);
+    assert.equal(findLocalSnapshotBtn(), undefined, "banner should clear after local snapshot download");
+
+    // On failure, clicking dismiss hides the banner without downloading.
+    await act(async () => {
+      findExportBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    await act(async () => {
+      findDismissBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    assert.equal(findRetryExportBtn(), undefined, "dismiss should hide the export recovery banner");
   } finally {
     if (root) {
       await act(async () => {
@@ -1336,6 +1454,7 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
@@ -1689,6 +1808,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
@@ -2203,4 +2323,151 @@ test("api() keeps cancellation active through response.json() for stalled bodies
     }
   }
 });
+
+test("api() classifies caller TimeoutError aborts as retryable ApiError(0), preserves AbortError for user cancels, and honors timeoutMs budgets", async () => {
+  const origFetch = globalThis.fetch;
+  const origTimeout = AbortSignal.timeout;
+
+  const waitForAbort = (signal) =>
+    new Promise((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      // AbortSignal.timeout() timers are unref'd in Node.js; keep the event loop alive until abort fires.
+      const keepAlive = setTimeout(() => {}, 5000);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(keepAlive);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+
+  try {
+    // 1. Caller AbortSignal.timeout() during fetch throws ApiError(0), not AbortError.
+    globalThis.fetch = async (_url, init) => waitForAbort(init.signal);
+
+    await assert.rejects(
+      () => api("/api/translate", { signal: AbortSignal.timeout(20) }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    // 2. Pre-aborted caller TimeoutError signal throws ApiError(0) without calling fetch.
+    const expiredSignal = AbortSignal.timeout(5);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    let preAbortedFetchCalls = 0;
+    globalThis.fetch = async () => {
+      preAbortedFetchCalls++;
+      return jsonResponse({ ok: true });
+    };
+    await assert.rejects(
+      () => api("/api/translate", { signal: expiredSignal }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+    assert.equal(preAbortedFetchCalls, 0);
+
+    // 3. Caller TimeoutError firing while reading response.json() throws ApiError(0).
+    globalThis.fetch = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+      json: () => waitForAbort(init.signal),
+    });
+    await assert.rejects(
+      () => api("/api/translate", { signal: AbortSignal.timeout(20) }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    // 4. Composed AbortSignal.any([userSignal, AbortSignal.timeout(...)]) distinguishes timeout vs user cancel.
+    globalThis.fetch = async (_url, init) => waitForAbort(init.signal);
+
+    const pollControllerTimeout = new AbortController();
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/cls-1", {
+          signal: AbortSignal.any([
+            pollControllerTimeout.signal,
+            AbortSignal.timeout(20),
+          ]),
+        }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    const pollControllerCancel = new AbortController();
+    setTimeout(() => pollControllerCancel.abort(), 10);
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/cls-1", {
+          signal: AbortSignal.any([
+            pollControllerCancel.signal,
+            AbortSignal.timeout(5000),
+          ]),
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+
+    // 5. Plain user AbortController.abort() still throws AbortError.
+    const userController = new AbortController();
+    setTimeout(() => userController.abort(), 10);
+    await assert.rejects(
+      () => api("/api/translate", { signal: userController.signal }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+
+    // 6. timeoutMs overrides the 55000ms cap, invalid values fall back to 55000ms, and timeoutMs never leaks to fetch().
+    const seenTimeouts = [];
+    const seenInits = [];
+    AbortSignal.timeout = (ms) => {
+      seenTimeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    };
+    globalThis.fetch = async (_url, init) => {
+      seenInits.push(init);
+      return jsonResponse({ ok: true });
+    };
+
+    assert.deepEqual(
+      await api("/api/translate", { method: "POST", timeoutMs: 180000 }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      await api("/api/translate/models", { method: "POST", timeoutMs: 25000 }),
+      { ok: true },
+    );
+    for (const invalid of [undefined, 0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.deepEqual(
+        await api("/api/translate", { timeoutMs: invalid }),
+        { ok: true },
+      );
+    }
+
+    assert.deepEqual(seenTimeouts, [180000, 25000, 55000, 55000, 55000, 55000, 55000]);
+    for (const init of seenInits) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(init, "timeoutMs"),
+        false,
+        "timeoutMs must be stripped before calling fetch()",
+      );
+    }
+  } finally {
+    AbortSignal.timeout = origTimeout;
+    globalThis.fetch = origFetch;
+  }
+});
+
 

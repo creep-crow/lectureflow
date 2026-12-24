@@ -985,6 +985,18 @@ h1 > span {
   font-size: 12px;
   padding: 5px 10px;
 }
+.error-banner .record-retry-btn {
+  border-color: #d99f90;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-warm-error);
+}
+.error-banner .record-retry-btn:hover:not(:disabled) {
+  background: #ffffff;
+}
+.error-banner .record-retry-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .notes-editor {
   min-height: 290px;
   resize: vertical;

@@ -11,6 +11,7 @@ export type QuarantineRecoveryDrawerProps = {
   backgroundRetryableItems: QuarantinedSegment[];
   orphaned404Items: QuarantinedSegment[];
   onExportActiveClassroom: () => void;
+  exporting?: boolean;
   onRetryActiveGroup: () => void | Promise<unknown>;
   onExportBackgroundRetryable: () => void;
   onRetryBackgroundGroup: () => void | Promise<unknown>;
@@ -32,6 +33,7 @@ export function QuarantineRecoveryDrawer({
   backgroundRetryableItems,
   orphaned404Items,
   onExportActiveClassroom,
+  exporting = false,
   onRetryActiveGroup,
   onExportBackgroundRetryable,
   onRetryBackgroundGroup,
@@ -104,9 +106,11 @@ export function QuarantineRecoveryDrawer({
                 <button
                   type="button"
                   className="recovery-btn"
+                  disabled={exporting}
+                  aria-busy={exporting || undefined}
                   onClick={onExportActiveClassroom}
                 >
-                  导出备份
+                  {exporting ? "正在导出…" : "导出备份"}
                 </button>
                 <button
                   type="button"

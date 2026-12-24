@@ -2604,3 +2604,167 @@ test("maxSegmentOffset and computeResumeBase return max offset on unsorted and l
     "hooks/use-classroom.ts must not derive elapsed boundary from .at(-1)?.offset_ms",
   );
 });
+
+test("mergePendingSegments preserves non-empty server draft chinese when ungrouped pending chinese is empty", () => {
+  const serverSegments = [
+    {
+      id: "j1",
+      offset_ms: 1000,
+      english: "Do not exceed the recommended dose.",
+      chinese: "不要超过推荐剂量。",
+      translation_group: [],
+    },
+    {
+      id: "j2",
+      offset_ms: 2000,
+      english: "Monitor patient response closely.",
+      chinese: "密切观察患者反应。",
+      translation_group: [],
+    },
+    {
+      id: "j3",
+      offset_ms: 3000,
+      english: "Record any side effects.",
+      chinese: "记录任何副作用。",
+      translation_group: [],
+    },
+  ];
+  const pending = [
+    {
+      key: journalKey("cls-1", "j1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "j1",
+        offset_ms: 1000,
+        english: "Do not exceed the recommended dose.",
+        chinese: "",
+        translation_group: [],
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("cls-1", "j2"),
+      classroomId: "cls-1",
+      segment: {
+        id: "j2",
+        offset_ms: 2000,
+        english: "Monitor patient response closely.",
+        chinese: "   ",
+        translation_group: [],
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    },
+    {
+      key: journalKey("cls-1", "j3"),
+      classroomId: "cls-1",
+      segment: {
+        id: "j3",
+        offset_ms: 3000,
+        english: "Record any side effects.",
+        chinese: "记录所有不良反应。",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 3,
+      updatedAt: 300,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.chinese, s.translationError]),
+    [
+      ["j1", "不要超过推荐剂量。", false],
+      ["j2", "密切观察患者反应。", false],
+      ["j3", "记录所有不良反应。", false],
+    ],
+  );
+});
+
+test("mergePendingSegments orders earlier quarantined and unmatched segments chronologically by offset_ms with seq tie-breaking", () => {
+  const serverSegments = [
+    {
+      id: "q2",
+      offset_ms: 2000,
+      english: "Second sentence.",
+      chinese: "第二句。",
+      translation_group: [],
+    },
+    {
+      id: "q3",
+      offset_ms: 3000,
+      english: "Third sentence.",
+      chinese: "第三句。",
+      translation_group: [],
+    },
+  ];
+  const pending = [
+    {
+      key: journalKey("cls-1", "q1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "q1",
+        offset_ms: 1000,
+        english: "First quarantined sentence.",
+        chinese: "第一句。",
+        translation_group: [],
+      },
+      version: 0,
+      seq: -1000000,
+      updatedAt: 100,
+    },
+    {
+      key: journalKey("cls-1", "q2b"),
+      classroomId: "cls-1",
+      segment: {
+        id: "q2b",
+        offset_ms: 2000,
+        english: "Tie second.",
+        chinese: "同时间二。",
+        translation_group: [],
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    },
+    {
+      key: journalKey("cls-1", "q2a"),
+      classroomId: "cls-1",
+      segment: {
+        id: "q2a",
+        offset_ms: 2000,
+        english: "Tie first.",
+        chinese: "同时间一。",
+        translation_group: [],
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 150,
+    },
+    {
+      key: journalKey("cls-1", "q4"),
+      classroomId: "cls-1",
+      segment: {
+        id: "q4",
+        offset_ms: 4000,
+        english: "Fourth sentence.",
+        chinese: "第四句。",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 3,
+      updatedAt: 300,
+    },
+  ];
+
+  const merged = mergePendingSegments(serverSegments, pending);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ["q1", "q2", "q2a", "q2b", "q3", "q4"],
+  );
+});
+

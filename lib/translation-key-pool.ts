@@ -228,7 +228,30 @@ export class TranslationKeyPool {
       const idle = candidates.filter(
         (s) => !s.active && s.cooldown <= currentTime,
       );
-      if (this.active >= this.concurrency || !idle.length) {
+      if (this.active >= this.concurrency) {
+        i++;
+        continue;
+      }
+      if (!idle.length) {
+        const cooling = candidates.filter(
+          (s) => !s.active && s.cooldown > currentTime,
+        );
+        if (cooling.length > 0) {
+          const soonest = Math.min(...cooling.map((s) => s.cooldown));
+          if (currentTime >= waiter.deadline) {
+            this.waiting.splice(i, 1);
+            waiter.reject(
+              new TranslationKeyPoolError(COOLDOWN_ERROR_MESSAGE, {
+                status: 429,
+                retryable: true,
+                retryAt: soonest,
+                retryAfterMs: Math.max(0, soonest - currentTime),
+              }),
+            );
+            continue;
+          }
+          nextWakeAt = Math.min(nextWakeAt, Math.min(soonest, waiter.deadline));
+        }
         i++;
         continue;
       }
@@ -361,18 +384,30 @@ export class TranslationKeyPool {
                 : jittered;
             const currentTime = this.now();
             const remaining = requestDeadline - currentTime;
+            const canFailoverToUntriedIdle =
+              tried.size < this.slots.length &&
+              this.hasIdleCandidate(nextExclude);
+            let sleepDelay = delay;
             if (remaining < 0 || delay > remaining) {
-              if (last && typeof last === "object" && !("retryAt" in last)) {
-                Object.assign(last, {
-                  retryAt: currentTime + delay,
-                  retryAfterMs: delay,
-                  retryable: true,
-                });
+              if (
+                remaining >= 0 &&
+                canFailoverToUntriedIdle &&
+                jittered <= remaining
+              ) {
+                sleepDelay = jittered;
+              } else {
+                if (last && typeof last === "object" && !("retryAt" in last)) {
+                  Object.assign(last, {
+                    retryAt: currentTime + delay,
+                    retryAfterMs: delay,
+                    retryable: true,
+                  });
+                }
+                break;
               }
-              break;
             }
-            if (delay > 0) {
-              await this.sleep(delay);
+            if (sleepDelay > 0) {
+              await this.sleep(sleepDelay);
               if (this.disposed || this.now() > requestDeadline) {
                 break;
               }
