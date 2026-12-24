@@ -20,6 +20,7 @@ import {
   ArrowDown,
   PanelRightClose,
   PanelRightOpen,
+  FileUp,
 } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
@@ -39,6 +40,7 @@ import {
 import { AppShell } from "@/components/app-shell";
 import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
@@ -99,6 +101,7 @@ export default function Home() {
     ),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
+    [importOpen, setImportOpen] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
@@ -326,34 +329,41 @@ export default function Home() {
     isLiveCapture = recording && !c.demo,
     locked =
       recording ||
+      c.importing ||
       c.busy ||
       summary.generating ||
       c.unsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
     startDisabled =
-      c.busy || (c.translationPending > 0 && !canResumeDuringTranslation),
+      c.busy ||
+      c.importing ||
+      (c.translationPending > 0 && !canResumeDuringTranslation),
     recordDisabledReason =
       c.status === "stopping"
         ? "正在收尾当前录音，请稍候…"
-        : !recording && c.busy
-          ? "正在加载课堂数据，请稍候…"
-          : !recording &&
-              c.translationPending > 0 &&
-              !canResumeDuringTranslation
-            ? "正在等待翻译同步完成…"
-            : "",
+        : c.importing
+          ? "正在导入音视频，请等待完成或取消…"
+          : !recording && c.busy
+            ? "正在加载课堂数据，请稍候…"
+            : !recording &&
+                c.translationPending > 0 &&
+                !canResumeDuringTranslation
+              ? "正在等待翻译同步完成…"
+              : "",
     navigationLockedReason = recording
       ? "正在录音，请先停止听讲再离开当前页面。"
-      : c.busy
-        ? "正在加载课堂数据，请稍候再离开当前页面。"
-        : summary.generating
-          ? summaryGeneratingGuardMessage
-          : c.translationPending > 0
-            ? "正在等待翻译同步完成，请稍候再离开当前页面。"
-            : c.unsaved > 0
-              ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
-              : "";
+      : c.importing
+        ? "正在导入音视频，请等待完成或取消后再离开当前页面。"
+        : c.busy
+          ? "正在加载课堂数据，请稍候再离开当前页面。"
+          : summary.generating
+            ? summaryGeneratingGuardMessage
+            : c.translationPending > 0
+              ? "正在等待翻译同步完成，请稍候再离开当前页面。"
+              : c.unsaved > 0
+                ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
+                : "";
   if (
     !announcementTracker.state.initialized ||
     announcementTracker.sessionKey !== announcementSessionKey ||
@@ -409,6 +419,7 @@ export default function Home() {
     c.demo ||
     !c.current ||
     c.busy ||
+    c.importing ||
     c.status === "connecting" ||
     c.status === "stopping";
   const renameDisabledReason = c.demo
@@ -541,7 +552,7 @@ export default function Home() {
   }
   function beforeNavigate(): boolean | Promise<boolean> {
     return guardClassroomLeave({
-      recording,
+      recording: recording || c.importing,
       busy: c.busy,
       summaryGenerating: summary.generating,
       unsaved: c.unsaved,
@@ -555,7 +566,7 @@ export default function Home() {
   }
   async function openRecords() {
     const allowed = await guardClassroomLeave({
-      recording,
+      recording: recording || c.importing,
       busy: c.busy,
       summaryGenerating: summary.generating,
       unsaved: c.unsaved,
@@ -1341,6 +1352,17 @@ export default function Home() {
                   baseMs={c.elapsedBase}
                   startedAt={c.recordingStartedAt}
                 />
+                {!recording && (
+                  <button
+                    type="button"
+                    className="outline-btn import-trigger-btn"
+                    disabled={c.importing || c.busy || summary.generating}
+                    onClick={() => setImportOpen(true)}
+                  >
+                    <FileUp size={16} aria-hidden="true" />
+                    导入音视频
+                  </button>
+                )}
                 {c.status === "connecting" ? (
                   <button
                     type="button"
@@ -1597,6 +1619,19 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
+      <ImportMediaDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        currentClassroomTitle={c.demo ? null : c.current?.title}
+        canAppendCurrent={Boolean(c.current && !c.demo)}
+        missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
+        onOpenSettings={openConnectionSettings}
+        resolvePreviewChinese={(segmentId) =>
+          c.rawSegments.find((s) => s.id === segmentId)?.chinese
+        }
+        onRunImport={c.importMedia}
+        onCancelImport={c.cancelImport}
+      />
       <McpSummaryDialog
         open={mcpOpen}
         onOpenChange={openMcp}

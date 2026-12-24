@@ -85,6 +85,16 @@ import {
   snapshotMatches,
 } from "@/lib/fast-translation";
 import {
+  decodeAndResampleMedia,
+  isAbortError,
+  slicePcmIntoChunks,
+  transcribeMediaChunks,
+  type ImportDestination,
+  type ImportPreview,
+  type ImportProgressEvent,
+  type ImportRunResult,
+} from "@/lib/media-import";
+import {
   LIVE_MODEL,
   TRANSLATION_MODEL,
   type Classroom,
@@ -190,7 +200,8 @@ export function useClassroom() {
     [thinkingActive, setThinkingActive] = useState(false),
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
     [capturePaused, setCapturePaused] = useState(false),
-    [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null);
+    [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
+    [importing, setImporting] = useState(false);
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -225,7 +236,9 @@ export function useClassroom() {
     activeDeviceIdRef = useRef(""),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
-    stopPromiseRef = useRef<Promise<void> | null>(null);
+    stopPromiseRef = useRef<Promise<void> | null>(null),
+    importingRef = useRef(false),
+    importAbortRef = useRef<AbortController | null>(null);
   const keyPool = useRef<{
     signature: string;
     pool: TranslationKeyPool;
@@ -944,6 +957,7 @@ export function useClassroom() {
         queue.current.size ||
         hasPendingNotes() ||
         recorder.current ||
+        importingRef.current ||
         pendingRef.current
       ) {
         e.preventDefault();
@@ -958,6 +972,7 @@ export function useClassroom() {
       abort.abort();
       loadAbort.current?.abort();
       connectAbortRef.current?.abort();
+      importAbortRef.current?.abort();
       clearInterval(timer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
@@ -1171,8 +1186,8 @@ export function useClassroom() {
     updateSegments,
   ]);
   async function loadClassroom(id: string): Promise<boolean> {
-    if (status !== "idle" || unsaved || translationPending) {
-      setError("请先停止听讲，并等待转写与翻译同步完成。");
+    if (status !== "idle" || importingRef.current || unsaved || translationPending) {
+      setError("请先停止听讲或等待导入、转写与翻译同步完成。");
       return false;
     }
     if (id === currentRef.current?.id && !demoRef.current) return true;
@@ -1248,8 +1263,8 @@ export function useClassroom() {
     [syncNotesFromServer],
   );
   async function newClassroom(title: string) {
-    if (status !== "idle" || unsaved || translationPending)
-      throw new Error("请先停止听讲，并等待同步完成。");
+    if (status !== "idle" || importingRef.current || unsaved || translationPending)
+      throw new Error("请先停止听讲或等待导入与同步完成。");
     if (!(await flushNotes()))
       throw new Error("当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。");
     const row = await api<Classroom>("/api/classrooms", {
@@ -1275,7 +1290,13 @@ export function useClassroom() {
     return row;
   }
   async function start() {
-    if (busy || status !== "idle" || cancellingConnectRef.current) return;
+    if (
+      busy ||
+      status !== "idle" ||
+      importingRef.current ||
+      cancellingConnectRef.current
+    )
+      return;
     const runId = ++startRunRef.current;
     cancellingConnectRef.current = false;
     clearCaptureHealth();
@@ -1736,8 +1757,8 @@ export function useClassroom() {
     [semanticFor, updateSegments],
   );
   async function showDemo(): Promise<boolean> {
-    if (status !== "idle" || unsaved || translationPending) {
-      setError("请先停止听讲并等待同步完成。");
+    if (status !== "idle" || importingRef.current || unsaved || translationPending) {
+      setError("请先停止听讲或等待导入与同步完成。");
       return false;
     }
     while (hasPendingNotes()) {
@@ -2130,6 +2151,213 @@ export function useClassroom() {
     }
     return restoredAll && saved;
   };
+  const cancelImport = useCallback(() => {
+    importAbortRef.current?.abort();
+  }, []);
+  async function importMedia(params: {
+    file: File;
+    title: string;
+    destination: ImportDestination;
+    onProgress: (event: ImportProgressEvent) => void;
+  }): Promise<ImportRunResult> {
+    if (
+      importingRef.current ||
+      statusRef.current !== "idle" ||
+      cancellingConnectRef.current
+    ) {
+      throw new Error("当前正在录音或导入，请等待完成后再试。");
+    }
+    const abortController = new AbortController();
+    importAbortRef.current = abortController;
+    importingRef.current = true;
+    setImporting(true);
+    setError("");
+    let targetId: string | null = null;
+    let savedSegments = 0;
+    let latestPreview: ImportPreview | undefined;
+    try {
+      params.onProgress({
+        phase: "decoding",
+        completedChunks: 0,
+        currentChunk: 0,
+        totalChunks: 0,
+        savedSegments: 0,
+      });
+      const decoded = await decodeAndResampleMedia(params.file, {
+        signal: abortController.signal,
+      });
+      const chunks = slicePcmIntoChunks(decoded.pcm, {
+        sampleRate: decoded.sampleRate,
+      });
+      if (abortController.signal.aborted) {
+        return { classroomId: null, savedSegments: 0, cancelled: true };
+      }
+
+      let targetClassroom = currentRef.current;
+      let baseOffsetMs = 0;
+      if (
+        params.destination === "new" ||
+        !targetClassroom ||
+        demoRef.current
+      ) {
+        if (!(await flushNotes())) {
+          throw new Error(
+            "当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。",
+          );
+        }
+        const created = await api<Classroom>("/api/classrooms", {
+          method: "POST",
+          signal: abortController.signal,
+          body: JSON.stringify({
+            title: params.title.trim() || "导入的英语课堂",
+          }),
+        });
+        setClassrooms((prev) => [created, ...prev]);
+        currentRef.current = created;
+        resetSemantic();
+        setCurrent(created);
+        updateSegments(() => []);
+        loadNotesForClassroom(created);
+        applyAnalyses([]);
+        setElapsedBoundary(0);
+        setDemo(false);
+        targetClassroom = created;
+        baseOffsetMs = 0;
+      } else {
+        baseOffsetMs = computeResumeBase(
+          segmentsRef.current,
+          elapsedRef.current,
+          false,
+        );
+      }
+
+      targetId = targetClassroom.id;
+      const classroomId = targetId;
+      const translator = semanticFor(classroomId);
+
+      const summary = await transcribeMediaChunks({
+        chunks,
+        sampleRate: decoded.sampleRate,
+        signal: abortController.signal,
+        transcribe: async (audio, previousTranscript, reqSignal) => {
+          const s = settingsRef.current;
+          const result = await api<{ text: string }>("/api/gemini/transcribe", {
+            method: "POST",
+            signal: reqSignal,
+            headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
+            body: JSON.stringify({
+              audio,
+              model: s.chunkModel,
+              classroomId,
+              ...(previousTranscript ? { previousTranscript } : {}),
+            }),
+          });
+          return result.text;
+        },
+        onProgress: (info) => {
+          params.onProgress({
+            phase: "transcribing",
+            durationSeconds: decoded.durationSeconds,
+            completedChunks: info.completedChunks,
+            currentChunk: info.currentChunk,
+            totalChunks: info.totalChunks,
+            retrying: info.retrying,
+            classroomId,
+            savedSegments,
+            preview: latestPreview,
+          });
+        },
+        onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
+          const lastOffset = maxSegmentOffset(segmentsRef.current);
+          const nextOffset = clampSegmentOffset(
+            Math.max(elapsedRef.current, lastOffset, baseOffsetMs + offsetMs),
+          );
+          const parts = splitFinalizedUtterance(text, nextOffset);
+          if (!parts.length) return;
+          const finalOffset = parts[parts.length - 1].offset_ms;
+          setElapsedBoundary(finalOffset);
+          updateSegments((rows) => [...rows, ...parts]);
+          savedSegments += parts.length;
+          const lastPart = parts[parts.length - 1];
+          latestPreview = {
+            segmentId: lastPart.id,
+            offsetMs: lastPart.offset_ms,
+            english: lastPart.english,
+            chinese: "",
+          };
+          for (const segment of parts) {
+            enqueue(classroomId, segment);
+            translator.append({ id: segment.id, text: segment.english });
+          }
+          void flush();
+          params.onProgress({
+            phase: "transcribing",
+            durationSeconds: decoded.durationSeconds,
+            completedChunks: chunkIndex,
+            currentChunk: chunkIndex,
+            totalChunks,
+            classroomId,
+            savedSegments,
+            preview: latestPreview,
+          });
+        },
+      });
+
+      if (savedSegments > 0) {
+        params.onProgress({
+          phase: "translating",
+          durationSeconds: decoded.durationSeconds,
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          totalChunks: summary.totalChunks,
+          classroomId,
+          savedSegments,
+          preview: latestPreview,
+        });
+        await translator.finish();
+        await drainAllSaves();
+      }
+
+      params.onProgress({
+        phase: summary.cancelled ? "cancelled" : "completed",
+        durationSeconds: decoded.durationSeconds,
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+        classroomId,
+        savedSegments,
+        preview: latestPreview,
+      });
+
+      return {
+        classroomId,
+        savedSegments,
+        cancelled: summary.cancelled,
+      };
+    } catch (err) {
+      if (isAbortError(err) || abortController.signal.aborted) {
+        if (savedSegments > 0) {
+          await semantic.current?.finish().catch(() => {});
+          await drainAllSaves().catch(() => {});
+        }
+        return {
+          classroomId: targetId,
+          savedSegments,
+          cancelled: true,
+        };
+      }
+      if (savedSegments > 0) {
+        await drainAllSaves().catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (importAbortRef.current === abortController) {
+        importAbortRef.current = null;
+      }
+      importingRef.current = false;
+      setImporting(false);
+    }
+  }
   const prependAnalysis = useCallback((analysis: Analysis) => {
     setAnalyses((prev) => {
       const next = [analysis, ...prev.filter((item) => item.id !== analysis.id)];
@@ -2166,6 +2394,7 @@ export function useClassroom() {
     setError,
     setErrorInfo,
     busy,
+    importing,
     status,
     activeMode: status === "idle" ? settings.mode : activeMode,
     fallbackActive,
@@ -2193,6 +2422,8 @@ export function useClassroom() {
     prepareRename,
     applyRenamedClassroom,
     start,
+    importMedia,
+    cancelImport,
     cancelConnect,
     stop,
     resumeCapture,

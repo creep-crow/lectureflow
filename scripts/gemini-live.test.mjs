@@ -801,6 +801,20 @@ async function mountUseClassroom({
     `);
   }
 
+  const mediaImportStubUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return { pcm: new Uint8Array(0), sampleRate: 16000, durationSeconds: 0, sampleCount: 0 };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks() {
+      return [];
+    }
+    export async function transcribeMediaChunks() {
+      return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
+    }
+  `);
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -813,6 +827,7 @@ async function mountUseClassroom({
     ['from "@/lib/gemini-failover"', `from ${JSON.stringify(failoverStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
+    ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
     ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
     [
       'from "@/lib/connection-preferences"',
