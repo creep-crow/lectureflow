@@ -40,6 +40,7 @@ import {
   splitTextByQuery,
   type RecordListView,
 } from "@/lib/transcript-search";
+import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
   classrooms: ClassroomRecord[];
   total: number;
@@ -667,16 +668,32 @@ export default function RecordsPage() {
               className="primary-btn danger-btn"
               disabled={action}
               onClick={() => {
-                if (remove)
+                if (remove) {
+                  const removedId = remove.id;
+                  const removedRevision = remove.revision;
                   void mutate(
-                    () =>
-                      api(`/api/classrooms/${remove.id}`, {
+                    async () => {
+                      await api(`/api/classrooms/${removedId}`, {
                         method: "DELETE",
-                        body: JSON.stringify({ revision: remove.revision }),
-                      }),
+                        body: JSON.stringify({ revision: removedRevision }),
+                      });
+                      const journal = createSegmentJournal();
+                      try {
+                        await journal.quarantinePendingForClassroom(
+                          removedId,
+                          404,
+                          "课堂已移入回收站。",
+                        );
+                      } catch {
+                        // Best-effort local journal cleanup after server soft-delete succeeds.
+                      } finally {
+                        journal.close();
+                      }
+                    },
                     "课堂已移入回收站，可随时恢复。",
                     { inDialog: true },
                   );
+                }
               }}
             >
               {action ? "处理中…" : "移入回收站"}
