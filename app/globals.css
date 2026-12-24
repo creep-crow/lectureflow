@@ -2728,6 +2728,10 @@ details summary {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
 }
+.summary-timestamp-chip .summary-search-mark {
+  padding: 0 2px;
+  border-radius: 2px;
+}
 .live-transcript-search {
   margin: 10px 20px 0;
   background: #fafcf9;

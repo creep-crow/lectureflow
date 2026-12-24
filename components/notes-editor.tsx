@@ -64,13 +64,6 @@ export function NotesEditor({
     if (typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "center", behavior: "smooth" });
     }
-    if (typeof el.focus === "function") {
-      try {
-        el.focus({ preventScroll: true });
-      } catch {
-        el.focus();
-      }
-    }
     if (typeof el.setSelectionRange === "function") {
       el.setSelectionRange(activeMatchRange.start, activeMatchRange.end);
     }

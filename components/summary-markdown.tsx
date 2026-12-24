@@ -109,6 +109,7 @@ function renderInlineNodes(
         const chipClass = isActive
           ? "summary-timestamp-chip is-active"
           : "summary-timestamp-chip";
+        const labelNode = renderHighlightedText(node.label, key, highlight);
         if (onTimestampClick) {
           return (
             <button
@@ -119,13 +120,13 @@ function renderInlineNodes(
               aria-label={`跳转到 ${node.label}`}
               title={`跳转到课堂原文 ${node.label}`}
             >
-              {node.label}
+              {labelNode}
             </button>
           );
         }
         return (
           <span key={key} className={chipClass}>
-            {node.label}
+            {labelNode}
           </span>
         );
       }
@@ -273,10 +274,9 @@ export function SummaryMarkdown({
     if (!scrollSeq || activeMatchIndex === null || !trimmedQuery) return;
     const root = rootRef.current;
     if (!root) return;
-    const target =
-      root.querySelector<HTMLElement>(
-        `mark[data-summary-match-index="${activeMatchIndex}"]`,
-      ) ?? root.querySelector<HTMLElement>("mark.summary-search-mark");
+    const target = root.querySelector<HTMLElement>(
+      `mark[data-summary-match-index="${activeMatchIndex}"]`,
+    );
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ block: "center", behavior: "smooth" });
     }

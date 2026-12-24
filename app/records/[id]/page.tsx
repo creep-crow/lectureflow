@@ -67,11 +67,12 @@ import {
 import type { ClassroomData, SearchMatchSource } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
-  const [initialSearchParams] = useState(() =>
-    typeof window !== "undefined"
-      ? parseRecordDetailSearchParams(window.location?.search ?? "")
-      : { query: "", timestampMs: null, source: null, returnTo: null },
-  );
+  const [initialSearchParams, setInitialSearchParams] = useState<{
+    query: string;
+    timestampMs: number | null;
+    source: SearchMatchSource | null;
+    returnTo: string | null;
+  }>({ query: "", timestampMs: null, source: null, returnTo: null });
   const [data, setData] = useState<ClassroomData | null>(null),
     [loading, setLoading] = useState(true),
     [loadingMore, setLoadingMore] = useState(false),
@@ -81,7 +82,7 @@ export default function RecordDetail() {
     [reauthenticating, setReauthenticating] = useState(false),
     [reloadSeq, setReloadSeq] = useState(0),
     [translation, setTranslation] = useState(true),
-    [searchQuery, setSearchQuery] = useState(initialSearchParams.query),
+    [searchQuery, setSearchQuery] = useState(""),
     [matchIndex, setMatchIndex] = useState(0),
     [summaryScrollSeq, setSummaryScrollSeq] = useState(0),
     [notesMatchRange, setNotesMatchRange] =
@@ -232,6 +233,18 @@ export default function RecordDetail() {
     },
     [triggerRowHighlight],
   );
+  useEffect(() => {
+    let active = true;
+    const parsed = parseRecordDetailSearchParams(window.location?.search ?? "");
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setInitialSearchParams(parsed);
+      setSearchQuery(parsed.query);
+    });
+    return () => {
+      active = false;
+    };
+  }, [id]);
   useEffect(() => {
     const abort = new AbortController();
     if (deepLinkRef.current.classroomId !== id) {

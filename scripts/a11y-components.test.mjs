@@ -48,10 +48,23 @@ const classroomTypesDataUrl =
   "data:text/javascript;base64," +
   Buffer.from(classroomTypesCompiled).toString("base64");
 
-const transcriptSearchSource = await readFile(
-  new URL("../lib/transcript-search.ts", import.meta.url),
+const summaryMarkdownSource = await readFile(
+  new URL("../lib/summary-markdown.ts", import.meta.url),
   "utf8",
 );
+const summaryMarkdownCompiled = ts.transpileModule(summaryMarkdownSource, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+  },
+}).outputText;
+const summaryMarkdownDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(summaryMarkdownCompiled).toString("base64");
+
+const transcriptSearchSource = (
+  await readFile(new URL("../lib/transcript-search.ts", import.meta.url), "utf8")
+).replaceAll("@/lib/summary-markdown", summaryMarkdownDataUrl);
 const transcriptSearchCompiled = ts.transpileModule(transcriptSearchSource, {
   compilerOptions: {
     target: ts.ScriptTarget.ES2022,

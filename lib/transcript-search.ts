@@ -4,6 +4,7 @@ import type {
   SearchScope,
   Segment,
 } from "@/lib/classroom-types";
+import { collectSummaryMarkdownTextRuns } from "@/lib/summary-markdown";
 
 /**
  * Finds the segment whose `offset_ms` is closest to `targetMs`.
@@ -322,6 +323,19 @@ export type DetailSearchResult = {
   firstIndexByPanel: Record<DetailSearchPanel, number>;
 };
 
+export function countSummaryMarkdownMatches(
+  content: string,
+  query: string,
+): number {
+  const needle = query.trim();
+  if (!needle || !content) return 0;
+  let total = 0;
+  for (const run of collectSummaryMarkdownTextRuns(content)) {
+    total += findTextMatchRanges(run, needle).length;
+  }
+  return total;
+}
+
 export function buildDetailSearchMatches(params: {
   segments: readonly Segment[];
   analyses: readonly Pick<Analysis, "id" | "title" | "content">[];
@@ -363,7 +377,10 @@ export function buildDetailSearchMatches(params: {
 
   for (const analysis of params.analyses) {
     const titleMatches = findTextMatchRanges(analysis.title, needle).length;
-    const contentMatches = findTextMatchRanges(analysis.content, needle).length;
+    const contentMatches = countSummaryMarkdownMatches(
+      analysis.content,
+      needle,
+    );
     const totalForAnalysis = titleMatches + contentMatches;
     if (totalForAnalysis > 0) {
       if (firstIndexByPanel.summary === -1) {

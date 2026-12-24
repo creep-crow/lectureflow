@@ -34,7 +34,9 @@ async function compileModule(relativePath, replacements = [], isTsx = false) {
 }
 
 const markdownLibUrl = await compileModule("../lib/summary-markdown.ts");
-const searchLibUrl = await compileModule("../lib/transcript-search.ts");
+const searchLibUrl = await compileModule("../lib/transcript-search.ts", [
+  ["@/lib/summary-markdown", markdownLibUrl],
+]);
 const semanticLibUrl = await compileModule("../lib/semantic-translation.ts");
 const promptLibUrl = await compileModule("../lib/mcp-prompt.ts");
 const protocolLibUrl = await compileModule("../lib/mcp-protocol.ts");
@@ -56,14 +58,17 @@ const bilingualRowUrl = await compileModule(
   true,
 );
 
-const { parseSummaryMarkdown, parseTimestampToMs } = await import(
-  markdownLibUrl
-);
+const {
+  parseSummaryMarkdown,
+  parseTimestampToMs,
+  collectSummaryMarkdownTextRuns,
+} = await import(markdownLibUrl);
 const {
   findNearestSegmentByTimestamp,
   findNearestDisplaySegmentByTimestamp,
   findMatchingSegmentIndices,
   findTextMatchRanges,
+  countSummaryMarkdownMatches,
   splitTextByQuery,
   validateRecordReturnTo,
   parseRecordListSearchParams,
@@ -519,4 +524,159 @@ test("SummaryMarkdown highlights query matches with active class and sequential 
     html,
     /<mark data-summary-match-index="1" class="summary-search-mark is-active">attention<\/mark>/,
   );
+});
+
+test("summary Markdown search counts and rendered marks stay 1:1 across timestamps, syntax markers, and every next/previous step", () => {
+  const countRenderedMarks = (html) => [
+    ...html.matchAll(
+      /<mark data-summary-match-index="(\d+)" class="(summary-search-mark(?: is-active)?)">([^<]*)<\/mark>/g,
+    ),
+  ];
+
+  // Case 1: Timestamp chip + plain text occurrence of "04:38"
+  const timestampAndBody = "[04:38] 保存，然后 04:38 执行下一个任务";
+  assert.deepEqual(collectSummaryMarkdownTextRuns(timestampAndBody), [
+    "04:38",
+    " 保存，然后 04:38 执行下一个任务",
+  ]);
+  const res1 = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a1", title: "总结", content: timestampAndBody }],
+    notes: "",
+    query: "04:38",
+  });
+  assert.equal(res1.counts.summary, 2);
+  assert.equal(countSummaryMarkdownMatches(timestampAndBody, "04:38"), 2);
+
+  // Step forward (next) and backward (previous) across all matches; every step must map to a visible active mark.
+  const forwardSteps = [];
+  for (let step = 0; step < res1.matches.length; step++) {
+    forwardSteps.push(step);
+  }
+  const backwardSteps = [];
+  for (let step = res1.matches.length - 1; step >= 0; step--) {
+    backwardSteps.push(step);
+  }
+  for (const stepIndex of [...forwardSteps, ...backwardSteps]) {
+    const active = res1.matches[stepIndex];
+    assert.equal(active.panel, "summary");
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: timestampAndBody,
+        onTimestampClick: () => {},
+        searchQuery: "04:38",
+        activeMatchIndex: active.matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, res1.counts.summary);
+    const activeMarks = marks.filter((m) => m[2].includes("is-active"));
+    assert.equal(activeMarks.length, 1);
+    assert.equal(Number(activeMarks[0][1]), active.matchIndex);
+    assert.equal(activeMarks[0][3], "04:38");
+  }
+
+  // Verify the first match is rendered inside the clickable timestamp chip.
+  const firstActiveHtml = renderToStaticMarkup(
+    React.createElement(SummaryMarkdown, {
+      content: timestampAndBody,
+      onTimestampClick: () => {},
+      searchQuery: "04:38",
+      activeMatchIndex: 0,
+    }),
+  );
+  assert.match(
+    firstActiveHtml,
+    /<button type="button" class="summary-timestamp-chip"[^>]*><mark data-summary-match-index="0" class="summary-search-mark is-active">04:38<\/mark><\/button>/,
+  );
+
+  // Case 2: "[04:38]" alone with query "04:38" counts 1 and emits 1 visible active mark (both button and span forms).
+  const res2 = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a2", title: "", content: "[04:38]" }],
+    notes: "",
+    query: "04:38",
+  });
+  assert.equal(res2.counts.summary, 1);
+  for (const withHandler of [true, false]) {
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: "[04:38]",
+        onTimestampClick: withHandler ? () => {} : undefined,
+        searchQuery: "04:38",
+        activeMatchIndex: res2.matches[0].matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, 1);
+    assert.equal(marks[0][2], "summary-search-mark is-active");
+    assert.equal(marks[0][3], "04:38");
+  }
+
+  // Case 3: Searching invisible Markdown syntax ("**" in "**关键词**", "[04:38]" brackets) yields 0 counts and 0 marks.
+  const syntaxCases = [
+    { content: "**关键词**", query: "**" },
+    { content: "[04:38]", query: "[04:38]" },
+    { content: "## 标题\n\n`code`", query: "##" },
+    { content: "## 标题\n\n`code`", query: "`" },
+  ];
+  for (const { content, query } of syntaxCases) {
+    const res = buildDetailSearchMatches({
+      segments: [],
+      analyses: [{ id: "a-syn", title: "", content }],
+      notes: "",
+      query,
+    });
+    assert.equal(res.counts.summary, 0, `Expected 0 hits for "${query}" in "${content}"`);
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content,
+        onTimestampClick: () => {},
+        searchQuery: query,
+        activeMatchIndex: 0,
+      }),
+    );
+    assert.equal(countRenderedMarks(html).length, 0);
+  }
+
+  // Case 4: Complex Markdown with padded timestamp [1:02:05] -> "01:02:05", bold, italic, blockquote, inline code, and code block.
+  const complexMd = [
+    "### 核心要点 [1:02:05]",
+    "",
+    "- **01:02:05** 处讲解 *01:02:05* 和 `01:02:05`",
+    "",
+    "> 引用中的 [01:02:05]",
+    "",
+    "```txt",
+    "log 01:02:05",
+    "```",
+  ].join("\n");
+  const complexRes = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a-complex", title: "回放", content: complexMd }],
+    notes: "",
+    query: "01:02:05",
+  });
+  assert.equal(complexRes.counts.summary, 6);
+  // Simulate full next/previous wrap-around stepping
+  let cursor = 0;
+  for (let i = 0; i < complexRes.matches.length * 2; i++) {
+    const delta = i < complexRes.matches.length ? 1 : -1;
+    cursor =
+      (cursor + delta + complexRes.matches.length) % complexRes.matches.length;
+    const active = complexRes.matches[cursor];
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: complexMd,
+        onTimestampClick: () => {},
+        searchQuery: "01:02:05",
+        activeMatchIndex: active.matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, complexRes.counts.summary);
+    const activeMarks = marks.filter((m) => m[2].includes("is-active"));
+    assert.equal(activeMarks.length, 1);
+    assert.equal(Number(activeMarks[0][1]), active.matchIndex);
+  }
 });

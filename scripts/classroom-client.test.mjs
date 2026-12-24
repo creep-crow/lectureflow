@@ -17,6 +17,9 @@ async function compileTs(relativePath) {
 }
 
 const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+const summaryMarkdownLibUrl = asModule(
+  await compileTs("../lib/summary-markdown.ts"),
+);
 const pollingUrl = asModule(await compileTs("../lib/classroom-polling.ts"));
 const semanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
 const clientCode = (await compileTs("../lib/classroom-client.ts"))
@@ -677,7 +680,10 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   `);
   const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
   const transcriptSearchUrl = asModule(
-    await compileTs("../lib/transcript-search.ts"),
+    (await compileTs("../lib/transcript-search.ts")).replaceAll(
+      "@/lib/summary-markdown",
+      summaryMarkdownLibUrl,
+    ),
   );
   const switchShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
@@ -1295,7 +1301,12 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     export function clearConnectionSettings() {}
   `);
   const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
-  const transcriptSearchUrl = asModule(await compileTs("../lib/transcript-search.ts"));
+  const transcriptSearchUrl = asModule(
+    (await compileTs("../lib/transcript-search.ts")).replaceAll(
+      "@/lib/summary-markdown",
+      summaryMarkdownLibUrl,
+    ),
+  );
 
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
@@ -1643,7 +1654,12 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     }
   `);
   const reauthUrl = asModule(await compileTs("../lib/reauth.ts"));
-  const transcriptSearchUrl = asModule(await compileTs("../lib/transcript-search.ts"));
+  const transcriptSearchUrl = asModule(
+    (await compileTs("../lib/transcript-search.ts")).replaceAll(
+      "@/lib/summary-markdown",
+      summaryMarkdownLibUrl,
+    ),
+  );
 
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),

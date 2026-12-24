@@ -85,29 +85,18 @@ function buildRecordHref(
     returnTo,
   });
 }
-function readInitialListUrlState() {
-  if (typeof window === "undefined") {
-    return {
-      view: "active" as RecordListView,
-      scope: "all" as SearchScope,
-      search: "",
-      offset: 0,
-    };
-  }
-  return parseRecordListSearchParams(window.location?.search ?? "");
-}
 export default function RecordsPage() {
-  const [initialUrlState] = useState(readInitialListUrlState);
+  const [urlHydrated, setUrlHydrated] = useState(false);
   const [page, setPage] = useState<Page>({
       classrooms: [],
       total: 0,
       nextOffset: null,
     }),
-    [view, setView] = useState<RecordListView>(initialUrlState.view),
-    [scope, setScope] = useState<SearchScope>(initialUrlState.scope),
-    [query, setQuery] = useState(initialUrlState.search),
-    [search, setSearch] = useState(initialUrlState.search),
-    [offset, setOffset] = useState(initialUrlState.offset),
+    [view, setView] = useState<RecordListView>("active"),
+    [scope, setScope] = useState<SearchScope>("all"),
+    [query, setQuery] = useState(""),
+    [search, setSearch] = useState(""),
+    [offset, setOffset] = useState(0),
     [refresh, setRefresh] = useState(0),
     [loading, setLoading] = useState(true),
     [error, setError] = useState<RecoveryError | null>(null),
@@ -129,12 +118,28 @@ export default function RecordsPage() {
     reload();
   }
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    let active = true;
+    const next = parseRecordListSearchParams(window.location?.search ?? "");
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setView(next.view);
+      setScope(next.scope);
+      setQuery(next.search);
+      setSearch(next.search);
+      setOffset(next.offset);
+      setUrlHydrated(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!urlHydrated || typeof window === "undefined") return;
     const current = `${window.location.pathname}${window.location.search}`;
     if (current !== currentListUrl) {
       window.history.replaceState(null, "", currentListUrl);
     }
-  }, [currentListUrl]);
+  }, [urlHydrated, currentListUrl]);
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onPopState = () => {
@@ -152,6 +157,7 @@ export default function RecordsPage() {
   }, []);
   const activeQueryScope: SearchScope = search ? scope : "all";
   useEffect(() => {
+    if (!urlHydrated) return;
     const abort = new AbortController();
     void api<Page>(
       `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}&scope=${activeQueryScope}`,
@@ -172,7 +178,7 @@ export default function RecordsPage() {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [view, activeQueryScope, offset, search, refresh]);
+  }, [urlHydrated, view, activeQueryScope, offset, search, refresh]);
   async function mutate(
     task: () => Promise<unknown>,
     message: string,
