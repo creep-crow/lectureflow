@@ -11,6 +11,7 @@ import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import {
   Download,
+  Loader2,
   Mic,
   BookOpen,
   Sparkles,
@@ -76,6 +77,8 @@ export default function RecordDetail() {
   const [data, setData] = useState<ClassroomData | null>(null),
     [loading, setLoading] = useState(true),
     [loadingMore, setLoadingMore] = useState(false),
+    [exporting, setExporting] = useState(false),
+    [exportError, setExportError] = useState<RecoveryError | null>(null),
     [error, setError] = useState<RecoveryError | null>(null),
     [dismissedNotesError, setDismissedNotesError] =
       useState<RecoveryError | null>(null),
@@ -123,6 +126,7 @@ export default function RecordDetail() {
   const summaryTitleRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
+  const exportingRef = useRef(false);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
   const summaryScrollSeqRef = useRef(0);
@@ -465,6 +469,7 @@ export default function RecordDetail() {
         return;
       }
       setError(null);
+      setExportError(null);
       setDismissedNotesError(null);
       if (!data || isIncomplete) {
         retryLoad();
@@ -476,10 +481,25 @@ export default function RecordDetail() {
       setReauthenticating(false);
     }
   }
-  async function exportRecord() {
-    if (!data || loadingMore) return;
+  function exportLocalSnapshot() {
+    if (!data || loadingMore || exportingRef.current) return;
     const snapshot = data;
     const snapshotIncomplete = snapshot.nextCursor !== null;
+    setExportError(null);
+    downloadClassroom(
+      {
+        ...snapshot,
+        classroom: { ...snapshot.classroom, notes: notes.draft },
+      },
+      { partial: snapshotIncomplete, stale: true },
+    );
+  }
+  async function exportRecord() {
+    if (!data || loadingMore || exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    setExportError(null);
+    const snapshot = data;
     try {
       const refreshed = await refreshClassroomIfStale({
         classroom: snapshot.classroom,
@@ -524,14 +544,19 @@ export default function RecordDetail() {
         },
         { partial },
       );
-    } catch {
-      downloadClassroom(
-        {
-          ...snapshot,
-          classroom: { ...snapshot.classroom, notes: notes.draft },
-        },
-        { partial: snapshotIncomplete },
-      );
+    } catch (e) {
+      const parsed = toRecoveryError(e);
+      const detail =
+        parsed.message && parsed.message !== "操作未完成，请重试。"
+          ? `（${parsed.message}）`
+          : "";
+      setExportError({
+        ...parsed,
+        message: `同步最新课堂数据失败${detail}，尚未导出文件。可重试同步，或直接导出当前本地快照（将注明可能非最新）。`,
+      });
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
     }
   }
   const rawSegments = data?.segments;
@@ -657,14 +682,15 @@ export default function RecordDetail() {
     initialSearchParams.returnTo && initialSearchParams.returnTo !== "/records",
   );
   const isIncomplete = data !== null && data.nextCursor !== null;
-  const exportDisabled = loadingMore;
+  const exportDisabled = loadingMore || exporting;
   const notesAuthError =
     notes.errorInfo &&
     isAuthRecoveryError(notes.errorInfo) &&
     notes.errorInfo !== dismissedNotesError
       ? notes.errorInfo
       : null;
-  const bannerError = error ?? notesAuthError;
+  const exportBannerActive = Boolean(exportError);
+  const bannerError = exportError ?? error ?? notesAuthError;
   const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
@@ -685,11 +711,39 @@ export default function RecordDetail() {
         reconnectHref={reconnectHref}
         reauthenticating={reauthenticating}
         onReconnect={() => void handleReauth()}
-        retryLabel={isIncomplete ? "重试加载完整内容" : "重试加载"}
-        onRetry={canRetryLoad ? retryLoad : undefined}
+        retryLabel={
+          exportBannerActive
+            ? exporting
+              ? "正在重试…"
+              : "重试导出"
+            : isIncomplete
+              ? "重试加载完整内容"
+              : "重试加载"
+        }
+        retryDisabled={exportBannerActive ? exporting : undefined}
+        onRetry={
+          exportBannerActive
+            ? () => void exportRecord()
+            : canRetryLoad
+              ? retryLoad
+              : undefined
+        }
+        secondaryLabel={
+          exportBannerActive
+            ? isIncomplete
+              ? "仍导出部分本地快照"
+              : "仍导出本地快照"
+            : undefined
+        }
+        secondaryDisabled={exportBannerActive ? exportDisabled : undefined}
+        onSecondaryAction={exportBannerActive ? exportLocalSnapshot : undefined}
         onDismiss={() => {
-          if (error) setError(null);
-          if (notesAuthError) setDismissedNotesError(notesAuthError);
+          if (exportBannerActive) {
+            setExportError(null);
+          } else {
+            if (error) setError(null);
+            if (notesAuthError) setDismissedNotesError(notesAuthError);
+          }
         }}
       />
       {!data && loading ? (
@@ -749,21 +803,34 @@ export default function RecordDetail() {
                 type="button"
                 className="outline-btn"
                 disabled={exportDisabled}
+                aria-busy={exporting || undefined}
                 title={
-                  loadingMore
-                    ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
-                    : isIncomplete
-                      ? "后续转写未加载完成，将导出当前已加载的部分内容"
-                      : undefined
+                  exporting
+                    ? "正在同步最新课堂数据并准备导出 Markdown…"
+                    : loadingMore
+                      ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
+                      : isIncomplete
+                        ? "后续转写未加载完成，将导出当前已加载的部分内容"
+                        : undefined
                 }
                 onClick={() => void exportRecord()}
               >
-                <Download size={16} aria-hidden="true" />
-                {loadingMore
-                  ? "导出 Markdown（读取中）"
-                  : isIncomplete
-                    ? "导出部分 Markdown"
-                    : "导出 Markdown"}
+                {exporting ? (
+                  <Loader2
+                    size={16}
+                    className="summary-spinner"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Download size={16} aria-hidden="true" />
+                )}
+                {exporting
+                  ? "正在导出…"
+                  : loadingMore
+                    ? "导出 Markdown（读取中）"
+                    : isIncomplete
+                      ? "导出部分 Markdown"
+                      : "导出 Markdown"}
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />
@@ -968,6 +1035,7 @@ export default function RecordDetail() {
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
                   onExport={() => void exportRecord()}
+                  exporting={exportDisabled}
                   activeMatchRange={notesMatchRange}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />

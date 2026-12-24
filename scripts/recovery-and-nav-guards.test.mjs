@@ -182,6 +182,54 @@ test("RecoveryBanner renders reconnect link on typed auth errors, retry button, 
   );
   assert.doesNotMatch(nonAuthHtml, /signin-with-chatgpt/);
   assert.match(nonAuthHtml, /aria-label="关闭提示"/);
+
+  // Secondary action button + disabled states for export failure recovery
+  const exportHtml = renderToStaticMarkup(
+    React.createElement(RecoveryBanner, {
+      error: {
+        message: "同步最新课堂数据失败，尚未导出文件。",
+        status: 504,
+      },
+      retryLabel: "重试导出",
+      retryDisabled: true,
+      onRetry: () => {},
+      secondaryLabel: "仍导出本地快照",
+      secondaryDisabled: true,
+      onSecondaryAction: () => {},
+      onDismiss: () => {},
+    }),
+  );
+  assert.match(exportHtml, />重试导出<\/button>/);
+  assert.match(exportHtml, />仍导出本地快照<\/button>/);
+  assert.match(exportHtml, /recovery-secondary-btn/);
+  assert.match(exportHtml, /disabled=""/);
+});
+
+test("Shared export state guards live workspace and hook against re-entrancy and silent stale downloads", async () => {
+  const [hookSrc, homeSrc, detailSrc] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(hookSrc, /exportingRef = useRef\(false\)/);
+  assert.match(hookSrc, /if \(exportingRef\.current\) return;/);
+  assert.match(hookSrc, /function exportLocalSnapshot\(/);
+  assert.match(hookSrc, /\{ stale: true \}/);
+  assert.match(hookSrc, /const parsed = toRecoveryError\(e\)/);
+  assert.doesNotMatch(hookSrc, /catch\s*\{\s*const existingIds/);
+
+  const exportingRefsInHome = homeSrc.match(/c\.exporting/g) || [];
+  assert.ok(
+    exportingRefsInHome.length >= 10,
+    `Expected all live workspace export controls and banner to bind c.exporting; found ${exportingRefsInHome.length}`,
+  );
+  assert.match(homeSrc, /secondaryLabel=\{exportBannerActive \? "仍导出本地快照" : undefined\}/);
+  assert.match(homeSrc, /onSecondaryAction=\{\s*exportBannerActive \? \(\) => c\.exportLocalSnapshot\(\) : undefined/);
+  assert.match(homeSrc, /<NotesEditor[\s\S]*exporting=\{c\.exporting\}/);
+
+  assert.match(detailSrc, /const exportDisabled = loadingMore \|\| exporting;/);
+  assert.match(detailSrc, /<NotesEditor[\s\S]*exporting=\{exportDisabled\}/);
 });
 
 test("guardClassroomLeave enforces busy state alongside recording, translationPending, and unsaved", () => {

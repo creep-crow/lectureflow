@@ -526,15 +526,26 @@ export async function refreshClassroomIfStale({
 }
 export type ClassroomExportOptions = {
   partial?: boolean;
+  stale?: boolean;
 };
 export function buildClassroomExport(
   data: ClassroomExportData,
   options: ClassroomExportOptions = {},
 ) {
   const partial = options.partial ?? data.nextCursor != null;
-  const notice = partial
-    ? `> 注意：课堂转写尚未完整读取，以下仅包含已加载的前 ${data.segments.length} 段原文。\n\n`
-    : "";
+  const stale = options.stale ?? false;
+  const notices: string[] = [];
+  if (partial) {
+    notices.push(
+      `> 注意：课堂转写尚未完整读取，以下仅包含已加载的前 ${data.segments.length} 段原文。`,
+    );
+  }
+  if (stale) {
+    notices.push(
+      "> 注意：导出前同步最新课堂数据失败，以下内容为当前本地快照，可能不是最新版本。",
+    );
+  }
+  const notice = notices.length ? `${notices.join("\n>\n")}\n\n` : "";
   const content =
     `# ${data.classroom.title}\n\n` +
     notice +
@@ -544,8 +555,9 @@ export function buildClassroomExport(
     `\n\n## 我的笔记\n\n${data.classroom.notes}\n\n` +
     data.analyses.map((a) => `## ${a.title}\n\n${a.content}`).join("\n\n");
   const safeTitle = data.classroom.title.replace(/[<>:"/\\|?*]/g, "-");
-  const filename = `${safeTitle}${partial ? "-部分" : ""}.md`;
-  return { filename, content, partial };
+  const suffix = `${partial ? "-部分" : ""}${stale ? "-本地快照" : ""}`;
+  const filename = `${safeTitle}${suffix}.md`;
+  return { filename, content, partial, stale };
 }
 export function formatClassroomMarkdown(
   data: ClassroomExportData,

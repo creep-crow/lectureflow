@@ -356,8 +356,29 @@ test("buildClassroomExport distinguishes complete and partial exports in filenam
     { partial: true },
   );
   assert.equal(partialByOption.partial, true);
+  assert.equal(partialByOption.stale, false);
   assert.equal(partialByOption.filename, "Algorithms 101-部分.md");
   assert.match(partialByOption.content, /尚未完整读取/);
+
+  const staleOnly = buildClassroomExport(
+    { ...base, nextCursor: null },
+    { stale: true },
+  );
+  assert.equal(staleOnly.partial, false);
+  assert.equal(staleOnly.stale, true);
+  assert.equal(staleOnly.filename, "Algorithms 101-本地快照.md");
+  assert.match(staleOnly.content, /^# Algorithms 101\n\n> 注意：导出前同步最新课堂数据失败/);
+  assert.doesNotMatch(staleOnly.content, /尚未完整读取/);
+
+  const partialAndStale = buildClassroomExport(
+    { ...base, nextCursor: 2 },
+    { stale: true },
+  );
+  assert.equal(partialAndStale.partial, true);
+  assert.equal(partialAndStale.stale, true);
+  assert.equal(partialAndStale.filename, "Algorithms 101-部分-本地快照.md");
+  assert.match(partialAndStale.content, /尚未完整读取/);
+  assert.match(partialAndStale.content, /导出前同步最新课堂数据失败/);
 });
 
 function createFakeDom() {
@@ -950,9 +971,98 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     });
     assert.equal(downloads.length, 3);
     assert.equal(downloads[2].built.partial, false);
+    assert.equal(downloads[2].built.stale, false);
     assert.equal(downloads[2].built.filename, "Algorithms 101.md");
     assert.doesNotMatch(downloads[2].built.content, /尚未完整读取/);
     assert.match(downloads[2].built.content, /Line 3/);
+
+    // Slow refresh disables export button and blocks re-entrant clicks.
+    let resolveSlowPoll;
+    const pollsBeforeSlow = pollCalls;
+    globalThis.__testRecordDetail.setPollImpl(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowPoll = resolve;
+        }),
+    );
+    await act(async () => {
+      exportBtn.click();
+    });
+    const busyExportBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("正在导出"),
+    )[0];
+    assert.ok(busyExportBtn, "expected busy export button while exporting");
+    assert.equal(busyExportBtn.disabled, true, "export button must disable while exporting");
+    assert.equal(busyExportBtn.getAttribute("aria-busy"), "true");
+    await act(async () => {
+      busyExportBtn.click();
+    });
+    assert.equal(pollCalls, pollsBeforeSlow + 1, "re-entrant click must not trigger duplicate poll");
+    await act(async () => {
+      resolveSlowPoll({ unchanged: true });
+    });
+    exportBtn = findExportBtn();
+    assert.equal(exportBtn.disabled, false, "export button restores after export finishes");
+    assert.equal(downloads.length, 4);
+
+    // Refresh failure stops automatic download and renders inline recovery banner with retry, local snapshot, and dismiss.
+    globalThis.__testRecordDetail.setPollImpl(async () => {
+      throw new ApiError(504, "请求超时，请重试。");
+    });
+    await act(async () => {
+      exportBtn.click();
+    });
+    assert.equal(downloads.length, 4, "refresh failure must not silently download");
+    const findRetryExportBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("重试导出"))[0];
+    const findLocalSnapshotBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("仍导出本地快照"))[0];
+    const findDismissBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "关闭提示")[0];
+
+    const retryExportBtn = findRetryExportBtn();
+    const localSnapshotBtn = findLocalSnapshotBtn();
+    assert.ok(retryExportBtn, "expected retry export button in RecoveryBanner");
+    assert.ok(localSnapshotBtn, "expected local snapshot button in RecoveryBanner");
+    assert.ok(findDismissBtn(), "expected dismiss button in RecoveryBanner");
+
+    // Clicking retry re-runs refreshClassroomIfStale and clears the banner on success.
+    globalThis.__testRecordDetail.setPollImpl(async () => ({ unchanged: true }));
+    await act(async () => {
+      retryExportBtn.click();
+    });
+    assert.equal(downloads.length, 5);
+    assert.equal(downloads[4].built.stale, false);
+    assert.equal(findRetryExportBtn(), undefined, "retry banner should clear after successful retry");
+
+    // On failure, clicking local snapshot downloads stale-marked Markdown and clears banner.
+    globalThis.__testRecordDetail.setPollImpl(async () => {
+      throw new ApiError(503, "服务暂时不可用");
+    });
+    await act(async () => {
+      findExportBtn().click();
+    });
+    assert.equal(downloads.length, 5);
+    await act(async () => {
+      findLocalSnapshotBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    assert.equal(downloads[5].built.stale, true);
+    assert.equal(downloads[5].built.filename, "Algorithms 101-本地快照.md");
+    assert.match(downloads[5].built.content, /^# Algorithms 101\n\n> 注意：导出前同步最新课堂数据失败/);
+    assert.equal(findLocalSnapshotBtn(), undefined, "banner should clear after local snapshot download");
+
+    // On failure, clicking dismiss hides the banner without downloading.
+    await act(async () => {
+      findExportBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    await act(async () => {
+      findDismissBtn().click();
+    });
+    assert.equal(downloads.length, 6);
+    assert.equal(findRetryExportBtn(), undefined, "dismiss should hide the export recovery banner");
   } finally {
     if (root) {
       await act(async () => {
