@@ -25,8 +25,13 @@ async function loadTsModule(relativePath, replacements = {}) {
 }
 
 const micUrl = asModule(await compileTsModule("../lib/mic-capture.ts"));
+const retryAfterUrl = asModule(await compileTsModule("../lib/retry-after.ts"));
 const micImport = {
   'from "./mic-capture"': "from " + JSON.stringify(micUrl),
+};
+const chunksImports = {
+  ...micImport,
+  'from "./retry-after"': "from " + JSON.stringify(retryAfterUrl),
 };
 
 const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom, resolveFollowOnScroll } =
@@ -34,7 +39,7 @@ const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom, resolveFollowOnScroll } =
 const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts", micImport);
 const { GeminiChunks } = await loadTsModule(
   "../lib/gemini-chunks.ts",
-  micImport,
+  chunksImports,
 );
 
 test("isNearBottom pauses follow above threshold and resumes at bottom", () => {
