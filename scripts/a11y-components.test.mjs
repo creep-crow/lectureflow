@@ -48,10 +48,23 @@ const classroomTypesDataUrl =
   "data:text/javascript;base64," +
   Buffer.from(classroomTypesCompiled).toString("base64");
 
-const transcriptSearchSource = await readFile(
-  new URL("../lib/transcript-search.ts", import.meta.url),
+const summaryMarkdownSource = await readFile(
+  new URL("../lib/summary-markdown.ts", import.meta.url),
   "utf8",
 );
+const summaryMarkdownCompiled = ts.transpileModule(summaryMarkdownSource, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+  },
+}).outputText;
+const summaryMarkdownDataUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(summaryMarkdownCompiled).toString("base64");
+
+const transcriptSearchSource = (
+  await readFile(new URL("../lib/transcript-search.ts", import.meta.url), "utf8")
+).replaceAll("@/lib/summary-markdown", summaryMarkdownDataUrl);
 const transcriptSearchCompiled = ts.transpileModule(transcriptSearchSource, {
   compilerOptions: {
     target: ts.ScriptTarget.ES2022,
@@ -525,6 +538,28 @@ test("TranscriptSearchBar and InlineTitleRename render accessible controls and m
   );
   assert.match(zeroHtml, />0\/0<\/span>/);
   assert.match(zeroHtml, /aria-label="清除搜索"/);
+
+  const unifiedHtml = renderToStaticMarkup(
+    React.createElement(TranscriptSearchBar, {
+      query: "attention",
+      onQueryChange: () => {},
+      matchCount: 3,
+      activeMatchIndex: 0,
+      onStepMatch: () => {},
+      className: "record-unified-search",
+      panelCounts: [
+        { id: "transcript", label: "原文", count: 0, active: false, onSelect: () => {} },
+        { id: "summary", label: "总结", count: 2, active: true, onSelect: () => {} },
+        { id: "notes", label: "笔记", count: 1, active: false, onSelect: () => {} },
+      ],
+    }),
+  );
+  assert.match(unifiedHtml, /class="record-transcript-search record-unified-search"/);
+  assert.match(unifiedHtml, /aria-label="各面板匹配数量"/);
+  assert.match(unifiedHtml, /class="record-search-pill is-empty"[^>]*disabled=""[^>]*>原文 0<\/button>/);
+  assert.match(unifiedHtml, /class="record-search-pill is-active"[^>]*aria-pressed="true"[^>]*>总结 2<\/button>/);
+  assert.match(unifiedHtml, /class="record-search-pill"[^>]*aria-pressed="false"[^>]*>笔记 1<\/button>/);
+  assert.match(unifiedHtml, />1\/3<\/span>/);
 
   const stubClientUrl =
     "data:text/javascript;base64," +

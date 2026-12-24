@@ -1,4 +1,5 @@
 "use client";
+import { useEffect, useRef } from "react";
 import { Download, RotateCcw, Save } from "lucide-react";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import {
@@ -6,6 +7,12 @@ import {
   type NotesLocalDraftState,
   type NotesSaveState,
 } from "@/lib/notes-autosave";
+
+export type NotesMatchSelection = {
+  start: number;
+  end: number;
+  seq: number;
+};
 
 export type NotesEditorProps = {
   value: string;
@@ -23,6 +30,7 @@ export type NotesEditorProps = {
   helpText?: string;
   ariaLabel?: string;
   placeholder?: string;
+  activeMatchRange?: NotesMatchSelection | null;
 };
 
 export function NotesEditor({
@@ -41,7 +49,34 @@ export function NotesEditor({
   helpText,
   ariaLabel = "我的课堂笔记",
   placeholder = "记下疑问、关键词，或你的理解…",
+  activeMatchRange = null,
 }: NotesEditorProps) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastAppliedSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!activeMatchRange || activeMatchRange.seq === lastAppliedSeqRef.current) {
+      return;
+    }
+    const el = textareaRef.current;
+    if (!el || value.length < activeMatchRange.end) return;
+    lastAppliedSeqRef.current = activeMatchRange.seq;
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+    if (typeof el.setSelectionRange === "function") {
+      el.setSelectionRange(activeMatchRange.start, activeMatchRange.end);
+    }
+    // Scroll textarea internally toward the matched line when content overflows.
+    if (el.scrollHeight > el.clientHeight && value.length > 0) {
+      const ratio = activeMatchRange.start / value.length;
+      el.scrollTop = Math.max(
+        0,
+        Math.round(ratio * el.scrollHeight - el.clientHeight / 2),
+      );
+    }
+  }, [activeMatchRange, value]);
+
   const overLimit = value.length > maxLength;
   const saving = saveState === "saving";
   const hasError = saveState === "error" || overLimit;
@@ -77,6 +112,7 @@ export function NotesEditor({
   return (
     <div className="notes-editor-wrap">
       <textarea
+        ref={textareaRef}
         className="notes-editor"
         aria-label={ariaLabel}
         placeholder={placeholder}

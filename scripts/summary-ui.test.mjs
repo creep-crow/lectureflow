@@ -279,8 +279,16 @@ const translationConfigUrl = asModule(
 const connectionPreferencesUrl = asModule(
   await compileModule("lib/connection-preferences.ts"),
 );
+const summaryMarkdownUrl = asModule(
+  await compileModule("lib/summary-markdown.ts"),
+);
 const transcriptSearchUrl = asModule(
-  await compileModule("lib/transcript-search.ts"),
+  await compileModule("lib/transcript-search.ts", [
+    [
+      'from "@/lib/summary-markdown"',
+      `from ${JSON.stringify(summaryMarkdownUrl)}`,
+    ],
+  ]),
 );
 const transcriptScrollUrl = asModule(
   await compileModule("lib/transcript-scroll.ts"),

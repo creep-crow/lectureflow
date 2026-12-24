@@ -2733,6 +2733,11 @@ details summary {
   background: white;
   border-radius: 12px;
   min-width: 0;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.record-detail-panel.is-search-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px rgba(1, 58, 41, 0.14);
 }
 .record-detail-panel h2 {
   font-size: 18px;
@@ -2763,6 +2768,69 @@ details summary {
   border: 1px solid var(--border-control);
   border-radius: 9px;
   background: #fff;
+}
+.record-unified-search {
+  padding: 10px 16px;
+  margin-bottom: 20px;
+  border-color: #d6dfd9;
+  border-radius: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.record-search-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-left: 1px solid #e0e6e1;
+  padding-left: 10px;
+}
+.record-search-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid #d6dfd9;
+  background: #fff;
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.record-search-pill:hover:not(:disabled) {
+  background: #edf4f0;
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.record-search-pill.is-active {
+  background: #b9eed5;
+  border-color: #9ed2ba;
+  color: var(--primary);
+  font-weight: 600;
+}
+.record-search-pill.is-empty {
+  background: #f4f4f1;
+  border-color: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
+.summary-search-mark {
+  background: #f2e580;
+  color: #201c00;
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 500;
+}
+.summary-search-mark.is-active {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.summary-timestamp-chip .summary-search-mark {
+  padding: 0 2px;
+  border-radius: 2px;
 }
 .live-transcript-search {
   margin: 10px 20px 0;

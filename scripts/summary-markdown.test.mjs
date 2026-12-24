@@ -34,14 +34,19 @@ async function compileModule(relativePath, replacements = [], isTsx = false) {
 }
 
 const markdownLibUrl = await compileModule("../lib/summary-markdown.ts");
-const searchLibUrl = await compileModule("../lib/transcript-search.ts");
+const searchLibUrl = await compileModule("../lib/transcript-search.ts", [
+  ["@/lib/summary-markdown", markdownLibUrl],
+]);
 const semanticLibUrl = await compileModule("../lib/semantic-translation.ts");
 const promptLibUrl = await compileModule("../lib/mcp-prompt.ts");
 const protocolLibUrl = await compileModule("../lib/mcp-protocol.ts");
 const classroomTypesUrl = await compileModule("../lib/classroom-types.ts");
 const summaryComponentUrl = await compileModule(
   "../components/summary-markdown.tsx",
-  [["@/lib/summary-markdown", markdownLibUrl]],
+  [
+    ["@/lib/summary-markdown", markdownLibUrl],
+    ["@/lib/transcript-search", searchLibUrl],
+  ],
   true,
 );
 const bilingualRowUrl = await compileModule(
@@ -53,15 +58,25 @@ const bilingualRowUrl = await compileModule(
   true,
 );
 
-const { parseSummaryMarkdown, parseTimestampToMs } = await import(
-  markdownLibUrl
-);
+const {
+  parseSummaryMarkdown,
+  parseTimestampToMs,
+  collectSummaryMarkdownTextRuns,
+} = await import(markdownLibUrl);
 const {
   findNearestSegmentByTimestamp,
   findNearestDisplaySegmentByTimestamp,
   findMatchingSegmentIndices,
+  findTextMatchRanges,
+  countSummaryMarkdownMatches,
   splitTextByQuery,
+  validateRecordReturnTo,
+  parseRecordListSearchParams,
+  buildRecordListUrl,
+  buildRecordDetailHref,
   parseRecordDetailSearchParams,
+  buildDetailSearchMatches,
+  resolveInitialDetailMatchIndex,
 } = await import(searchLibUrl);
 const { displaySegments } = await import(semanticLibUrl);
 const { buildWorkspaceSummaryPrompt } = await import(promptLibUrl);
@@ -341,30 +356,327 @@ test("Home and detail pages preserve 401 recovery alongside timestamp jump and g
   assert.match(detailSrc, /onError=\{\(message\) => setError\(\{ message \}\)\}/);
 });
 
-test("parseRecordDetailSearchParams parses q and t safely with 160-char cap and rejects invalid timestamps", () => {
+test("parseRecordDetailSearchParams parses q, t, source, and validated returnTo safely", () => {
   assert.deepEqual(
-    parseRecordDetailSearchParams("?q=backpropagation&t=862000"),
-    { query: "backpropagation", timestampMs: 862000 },
+    parseRecordDetailSearchParams(
+      "?q=backpropagation&t=862000&source=english&returnTo=%2Frecords%3Fq%3Dbackpropagation%26scope%3Dtranscript%26offset%3D30",
+    ),
+    {
+      query: "backpropagation",
+      timestampMs: 862000,
+      source: "english",
+      returnTo: "/records?q=backpropagation&scope=transcript&offset=30",
+    },
   );
   assert.deepEqual(
-    parseRecordDetailSearchParams("?q=%20%E5%8F%8D%E5%90%91%E4%BC%A0%E6%92%AD%20&t=0"),
-    { query: "反向传播", timestampMs: 0 },
+    parseRecordDetailSearchParams(
+      "?q=%20%E5%8F%8D%E5%90%91%E4%BC%A0%E6%92%AD%20&t=0&source=summary",
+    ),
+    {
+      query: "反向传播",
+      timestampMs: 0,
+      source: "summary",
+      returnTo: null,
+    },
   );
-  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=-5"), {
+  assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=-5&source=bogus"), {
     query: "gradient",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   assert.deepEqual(parseRecordDetailSearchParams("?q=gradient&t=abc"), {
     query: "gradient",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   assert.deepEqual(parseRecordDetailSearchParams(""), {
     query: "",
     timestampMs: null,
+    source: null,
+    returnTo: null,
   });
   const longQuery = "a".repeat(200);
   assert.equal(
     parseRecordDetailSearchParams(`?q=${longQuery}`).query.length,
     160,
   );
+});
+
+test("validateRecordReturnTo strictly enforces same-origin /records paths and blocks open redirects", () => {
+  assert.equal(validateRecordReturnTo("/records"), "/records");
+  assert.equal(
+    validateRecordReturnTo("/records?view=trash&scope=notes&q=abc&offset=30"),
+    "/records?view=trash&scope=notes&q=abc&offset=30",
+  );
+  assert.equal(validateRecordReturnTo("https://evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("//evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("/\\evil.example/records"), null);
+  assert.equal(validateRecordReturnTo("/records-evil?q=1"), null);
+  assert.equal(validateRecordReturnTo("/records/123"), null);
+  assert.equal(validateRecordReturnTo("javascript:alert(1)"), null);
+  assert.equal(validateRecordReturnTo("/records\r\nSet-Cookie: a=b"), null);
+});
+
+test("parseRecordListSearchParams, buildRecordListUrl, and buildRecordDetailHref round-trip list filters and snippet sources", () => {
+  const parsed = parseRecordListSearchParams(
+    "?view=trash&scope=summary&q=%20attention%20&offset=60",
+  );
+  assert.deepEqual(parsed, {
+    view: "trash",
+    scope: "summary",
+    search: "attention",
+    offset: 60,
+  });
+  const url = buildRecordListUrl(parsed);
+  assert.equal(url, "/records?view=trash&scope=summary&q=attention&offset=60");
+  assert.equal(
+    buildRecordListUrl({ view: "active", scope: "all", search: "", offset: 0 }),
+    "/records",
+  );
+  assert.deepEqual(
+    parseRecordListSearchParams("?view=other&scope=invalid&offset=-10"),
+    { view: "active", scope: "all", search: "", offset: 0 },
+  );
+
+  const summaryHref = buildRecordDetailHref("cls-1", {
+    search: "attention",
+    offsetMs: null,
+    source: "summary",
+    returnTo: "/records?scope=summary&q=attention&offset=30",
+  });
+  assert.equal(
+    summaryHref,
+    "/records/cls-1?q=attention&source=summary&returnTo=%2Frecords%3Fscope%3Dsummary%26q%3Dattention%26offset%3D30",
+  );
+  // Bare /records returnTo is omitted to keep plain links clean; unsafe returnTo is dropped.
+  assert.equal(
+    buildRecordDetailHref("cls-1", {
+      search: "attention",
+      source: "notes",
+      returnTo: "/records",
+    }),
+    "/records/cls-1?q=attention&source=notes",
+  );
+  assert.equal(
+    buildRecordDetailHref("cls-1", {
+      search: "attention",
+      returnTo: "https://evil.example/records",
+    }),
+    "/records/cls-1?q=attention",
+  );
+});
+
+test("buildDetailSearchMatches and resolveInitialDetailMatchIndex unify matches across panels and prioritize source", () => {
+  const segments = [
+    { id: "s1", offset_ms: 1000, english: "Intro to networks", chinese: "网络简介" },
+    { id: "s2", offset_ms: 2000, english: "Scaled dot-product attention", chinese: "缩放点积注意力" },
+  ];
+  const analyses = [
+    {
+      id: "a1",
+      title: "Attention Overview",
+      content: "- Self-attention aggregates context.\n- Multi-head attention splits dimensions.",
+    },
+  ];
+  const notes = "Review self-attention scaling factor.";
+
+  const result = buildDetailSearchMatches({
+    segments,
+    analyses,
+    notes,
+    query: "attention",
+  });
+  assert.deepEqual(result.counts, { transcript: 1, summary: 3, notes: 1 });
+  assert.equal(result.matches.length, 5);
+  assert.equal(result.firstIndexByPanel.transcript, 0);
+  assert.equal(result.firstIndexByPanel.summary, 1);
+  assert.equal(result.firstIndexByPanel.notes, 4);
+
+  assert.equal(resolveInitialDetailMatchIndex(result, { source: "summary" }), 1);
+  assert.equal(resolveInitialDetailMatchIndex(result, { source: "notes" }), 4);
+  assert.equal(
+    resolveInitialDetailMatchIndex(result, {
+      source: "english",
+      timestampSegmentId: "s2",
+    }),
+    0,
+  );
+  assert.deepEqual(findTextMatchRanges(notes, "attention"), [
+    { start: 12, end: 21 },
+  ]);
+});
+
+test("SummaryMarkdown highlights query matches with active class and sequential match indices", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(SummaryMarkdown, {
+      content: "- First attention match\n- Second `attention` match",
+      searchQuery: "attention",
+      activeMatchIndex: 1,
+    }),
+  );
+  assert.match(
+    html,
+    /<mark data-summary-match-index="0" class="summary-search-mark">attention<\/mark>/,
+  );
+  assert.match(
+    html,
+    /<mark data-summary-match-index="1" class="summary-search-mark is-active">attention<\/mark>/,
+  );
+});
+
+test("summary Markdown search counts and rendered marks stay 1:1 across timestamps, syntax markers, and every next/previous step", () => {
+  const countRenderedMarks = (html) => [
+    ...html.matchAll(
+      /<mark data-summary-match-index="(\d+)" class="(summary-search-mark(?: is-active)?)">([^<]*)<\/mark>/g,
+    ),
+  ];
+
+  // Case 1: Timestamp chip + plain text occurrence of "04:38"
+  const timestampAndBody = "[04:38] 保存，然后 04:38 执行下一个任务";
+  assert.deepEqual(collectSummaryMarkdownTextRuns(timestampAndBody), [
+    "04:38",
+    " 保存，然后 04:38 执行下一个任务",
+  ]);
+  const res1 = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a1", title: "总结", content: timestampAndBody }],
+    notes: "",
+    query: "04:38",
+  });
+  assert.equal(res1.counts.summary, 2);
+  assert.equal(countSummaryMarkdownMatches(timestampAndBody, "04:38"), 2);
+
+  // Step forward (next) and backward (previous) across all matches; every step must map to a visible active mark.
+  const forwardSteps = [];
+  for (let step = 0; step < res1.matches.length; step++) {
+    forwardSteps.push(step);
+  }
+  const backwardSteps = [];
+  for (let step = res1.matches.length - 1; step >= 0; step--) {
+    backwardSteps.push(step);
+  }
+  for (const stepIndex of [...forwardSteps, ...backwardSteps]) {
+    const active = res1.matches[stepIndex];
+    assert.equal(active.panel, "summary");
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: timestampAndBody,
+        onTimestampClick: () => {},
+        searchQuery: "04:38",
+        activeMatchIndex: active.matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, res1.counts.summary);
+    const activeMarks = marks.filter((m) => m[2].includes("is-active"));
+    assert.equal(activeMarks.length, 1);
+    assert.equal(Number(activeMarks[0][1]), active.matchIndex);
+    assert.equal(activeMarks[0][3], "04:38");
+  }
+
+  // Verify the first match is rendered inside the clickable timestamp chip.
+  const firstActiveHtml = renderToStaticMarkup(
+    React.createElement(SummaryMarkdown, {
+      content: timestampAndBody,
+      onTimestampClick: () => {},
+      searchQuery: "04:38",
+      activeMatchIndex: 0,
+    }),
+  );
+  assert.match(
+    firstActiveHtml,
+    /<button type="button" class="summary-timestamp-chip"[^>]*><mark data-summary-match-index="0" class="summary-search-mark is-active">04:38<\/mark><\/button>/,
+  );
+
+  // Case 2: "[04:38]" alone with query "04:38" counts 1 and emits 1 visible active mark (both button and span forms).
+  const res2 = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a2", title: "", content: "[04:38]" }],
+    notes: "",
+    query: "04:38",
+  });
+  assert.equal(res2.counts.summary, 1);
+  for (const withHandler of [true, false]) {
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: "[04:38]",
+        onTimestampClick: withHandler ? () => {} : undefined,
+        searchQuery: "04:38",
+        activeMatchIndex: res2.matches[0].matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, 1);
+    assert.equal(marks[0][2], "summary-search-mark is-active");
+    assert.equal(marks[0][3], "04:38");
+  }
+
+  // Case 3: Searching invisible Markdown syntax ("**" in "**关键词**", "[04:38]" brackets) yields 0 counts and 0 marks.
+  const syntaxCases = [
+    { content: "**关键词**", query: "**" },
+    { content: "[04:38]", query: "[04:38]" },
+    { content: "## 标题\n\n`code`", query: "##" },
+    { content: "## 标题\n\n`code`", query: "`" },
+  ];
+  for (const { content, query } of syntaxCases) {
+    const res = buildDetailSearchMatches({
+      segments: [],
+      analyses: [{ id: "a-syn", title: "", content }],
+      notes: "",
+      query,
+    });
+    assert.equal(res.counts.summary, 0, `Expected 0 hits for "${query}" in "${content}"`);
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content,
+        onTimestampClick: () => {},
+        searchQuery: query,
+        activeMatchIndex: 0,
+      }),
+    );
+    assert.equal(countRenderedMarks(html).length, 0);
+  }
+
+  // Case 4: Complex Markdown with padded timestamp [1:02:05] -> "01:02:05", bold, italic, blockquote, inline code, and code block.
+  const complexMd = [
+    "### 核心要点 [1:02:05]",
+    "",
+    "- **01:02:05** 处讲解 *01:02:05* 和 `01:02:05`",
+    "",
+    "> 引用中的 [01:02:05]",
+    "",
+    "```txt",
+    "log 01:02:05",
+    "```",
+  ].join("\n");
+  const complexRes = buildDetailSearchMatches({
+    segments: [],
+    analyses: [{ id: "a-complex", title: "回放", content: complexMd }],
+    notes: "",
+    query: "01:02:05",
+  });
+  assert.equal(complexRes.counts.summary, 6);
+  // Simulate full next/previous wrap-around stepping
+  let cursor = 0;
+  for (let i = 0; i < complexRes.matches.length * 2; i++) {
+    const delta = i < complexRes.matches.length ? 1 : -1;
+    cursor =
+      (cursor + delta + complexRes.matches.length) % complexRes.matches.length;
+    const active = complexRes.matches[cursor];
+    const html = renderToStaticMarkup(
+      React.createElement(SummaryMarkdown, {
+        content: complexMd,
+        onTimestampClick: () => {},
+        searchQuery: "01:02:05",
+        activeMatchIndex: active.matchIndex,
+      }),
+    );
+    const marks = countRenderedMarks(html);
+    assert.equal(marks.length, complexRes.counts.summary);
+    const activeMarks = marks.filter((m) => m[2].includes("is-active"));
+    assert.equal(activeMarks.length, 1);
+    assert.equal(Number(activeMarks[0][1]), active.matchIndex);
+  }
 });

@@ -434,4 +434,70 @@ export function parseSummaryMarkdown(input: string): MarkdownBlock[] {
   return blocks;
 }
 
+function collectInlineTextRuns(
+  nodes: readonly InlineNode[],
+  runs: string[],
+): void {
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+      case "code":
+        runs.push(node.value);
+        break;
+      case "timestamp":
+        runs.push(node.label);
+        break;
+      case "strong":
+      case "em":
+        collectInlineTextRuns(node.children, runs);
+        break;
+      case "break":
+        break;
+    }
+  }
+}
+
+function collectBlockTextRuns(
+  blocks: readonly MarkdownBlock[],
+  runs: string[],
+): void {
+  for (const block of blocks) {
+    switch (block.type) {
+      case "heading":
+      case "paragraph":
+        collectInlineTextRuns(block.children, runs);
+        break;
+      case "unordered-list":
+      case "ordered-list":
+        for (const item of block.items) {
+          collectInlineTextRuns(item, runs);
+        }
+        break;
+      case "blockquote":
+        collectBlockTextRuns(block.blocks, runs);
+        break;
+      case "code-block":
+        runs.push(block.code);
+        break;
+      case "hr":
+        break;
+    }
+  }
+}
+
+/**
+ * Extracts visible text runs emitted by `SummaryMarkdown` in render order,
+ * including timestamp labels, inline code, and fenced code blocks, while
+ * excluding non-rendered Markdown syntax markers.
+ */
+export function collectSummaryMarkdownTextRuns(
+  input: string | readonly MarkdownBlock[],
+): string[] {
+  const blocks =
+    typeof input === "string" ? parseSummaryMarkdown(input) : input;
+  const runs: string[] = [];
+  collectBlockTextRuns(blocks, runs);
+  return runs;
+}
+
 export { TIMESTAMP_PATTERN };
