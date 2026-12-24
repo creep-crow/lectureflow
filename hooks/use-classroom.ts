@@ -1341,6 +1341,7 @@ export function useClassroom() {
       setRecordingStartedAt(startTime);
       const connectAbort = new AbortController();
       connectAbortRef.current = connectAbort;
+      let instanceStopped = false;
       const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
         onFinal: (text: string, at?: number) => {
           if (startRunRef.current !== runId) return;
@@ -1371,7 +1372,13 @@ export function useClassroom() {
           setInterim(text);
         },
         onLevel: (level: number) => {
-          if (startRunRef.current !== runId) return;
+          if (
+            startRunRef.current !== runId ||
+            instanceStopped ||
+            (live !== null && recorder.current !== live)
+          ) {
+            return;
+          }
           publishLevel(level);
         },
         onError: (message: string) => {
@@ -1385,7 +1392,12 @@ export function useClassroom() {
           probeState: nextProbeState,
           reason,
         }) => {
-          if (startRunRef.current !== runId || cancellingConnectRef.current)
+          if (
+            startRunRef.current !== runId ||
+            cancellingConnectRef.current ||
+            instanceStopped ||
+            (live !== null && recorder.current !== live)
+          )
             return;
           setActiveMode(nextMode);
           setFallbackActive(nextFallback);
@@ -1408,13 +1420,26 @@ export function useClassroom() {
           }
         },
         onCaptureHealth: (event: CaptureHealthEvent) => {
-          if (startRunRef.current !== runId || cancellingConnectRef.current)
+          if (
+            startRunRef.current !== runId ||
+            cancellingConnectRef.current ||
+            instanceStopped ||
+            (live !== null && recorder.current !== live)
+          )
             return;
           handleCaptureHealth(event);
         },
         onState: (s) => {
-          if (startRunRef.current !== runId || cancellingConnectRef.current)
+          if (
+            startRunRef.current !== runId ||
+            cancellingConnectRef.current ||
+            instanceStopped ||
+            (live !== null && recorder.current !== live)
+          )
             return;
+          if (s === "stopped") {
+            instanceStopped = true;
+          }
           updateStatus(s === "stopped" ? "idle" : s);
           if (s === "reconnecting") {
             setInterim("");

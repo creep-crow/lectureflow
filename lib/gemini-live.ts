@@ -392,6 +392,8 @@ export class GeminiLive {
   private deferredFinals: { text: string; at: number }[] = [];
   private active = false;
   private stopping = false;
+  private flushingForStop = false;
+  private stopped = true;
   private ready = false;
   private detached = false;
   private reconnecting = false;
@@ -602,7 +604,7 @@ export class GeminiLive {
     rawLevel = 0,
     isSpeech = false,
   ) {
-    if (!this.active || this.stopping) return;
+    if (!this.active || (this.stopping && !this.flushingForStop)) return;
     const packet = JSON.stringify({
       realtimeInput: {
         audio: {
@@ -684,7 +686,7 @@ export class GeminiLive {
         this.callbacks.onCaptureHealth?.(event);
       },
       onFrame: (bytes: Uint8Array, level: number, rawLevel: number) => {
-        if (!this.active || this.stopping) return;
+        if (!this.active || (this.stopping && !this.flushingForStop)) return;
         this.callbacks.onLevel(level);
         if (rawLevel > this.silenceThreshold) {
           if (!this.speaking) {
@@ -693,7 +695,8 @@ export class GeminiLive {
             this.preRoll = [];
             for (const frame of buffered) {
               this.sendAudioFrame(frame.bytes, 0, frame.rawLevel, false);
-              if (!this.active || this.stopping) return;
+              if (!this.active || (this.stopping && !this.flushingForStop))
+                return;
             }
           }
           this.silenceBytes = 0;
@@ -755,6 +758,8 @@ export class GeminiLive {
     this.active = true;
     this.detached = false;
     this.stopping = false;
+    this.flushingForStop = false;
+    this.stopped = false;
     this.stopSocketFinalized = false;
     this.socketState.clear();
     this.socketUsage.clear();
@@ -1497,7 +1502,7 @@ export class GeminiLive {
                 this.pendingSpeechAt = null;
               }
               this.ready = true;
-              this.startWatchdog();
+              if (!this.stopping) this.startWatchdog();
               if (emitLive && !this.stopping) this.callbacks.onState("live");
               const buffered = this.ringBuffer.drain();
               if (this.reconnecting || buffered.length > 0) {
@@ -2065,21 +2070,44 @@ export class GeminiLive {
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     if (this.cleanupPromise) return this.cleanupPromise;
-    if (!this.active) return Promise.resolve();
+    if (!this.active) {
+      if (!this.detached && !this.stopped && this.mic.isRunning()) {
+        return this.cleanup();
+      }
+      return Promise.resolve();
+    }
+    this.stopping = true;
+    this.flushingForStop = true;
     const run = (async () => {
-      await this.mic.flush();
+      try {
+        await this.mic.flush();
+      } finally {
+        this.flushingForStop = false;
+      }
       this.mic.stopTracks();
-      if (!this.active) return;
-      this.stopping = true;
-      const hasBufferedWhileOffline =
+      if (!this.active) {
+        if (this.cleanupPromise) {
+          await this.cleanupPromise;
+        } else if (!this.detached && !this.stopped) {
+          await this.cleanup();
+        }
+        return;
+      }
+      if (
         this.ringBuffer.length > 0 &&
-        (!this.ready || this.socket?.readyState !== WebSocket.OPEN);
+        this.ready &&
+        this.socket?.readyState === WebSocket.OPEN
+      ) {
+        this.flushPackets(this.socket, this.ringBuffer.drain());
+      }
+      const hasBufferedWhileOffline = this.ringBuffer.length > 0;
       if (hasBufferedWhileOffline) {
         const flushed = await this.waitForPendingFlush();
         this.abortStandby();
         if (!flushed) {
           if (!this.active) {
             if (this.cleanupPromise) await this.cleanupPromise;
+            else if (!this.detached && !this.stopped) await this.cleanup();
             return;
           }
           const message = "重连未能完成，停止前缓存的部分语音未能发送。";
@@ -2131,6 +2159,7 @@ export class GeminiLive {
   private async performCleanup(reason?: string) {
     this.active = false;
     this.stopping = false;
+    this.flushingForStop = false;
     this.stopSocketFinalized = false;
     this.ready = false;
     this.clearTeardownTimers();
@@ -2139,11 +2168,13 @@ export class GeminiLive {
     this.abortPendingAndCloseSockets(
       new Error(reason ?? this.terminalError ?? "连接已取消。"),
     );
-    if (!this.detached) {
+    const shouldReleaseAndEmit = !this.detached && !this.stopped;
+    if (shouldReleaseAndEmit) {
+      this.stopped = true;
       await this.mic.release();
     }
     this.clearTeardownState();
-    if (!this.detached) {
+    if (shouldReleaseAndEmit) {
       this.callbacks.onInterim("");
       this.callbacks.onState("stopped");
     }

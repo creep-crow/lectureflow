@@ -3119,3 +3119,989 @@ test("GeminiFailoverController recovery probes time out stalled token requests w
 });
 
 
+
+test("Stopping during Live reconnect 80ms mic.flush() window blocks tryFallback, releases AudioContext/worklet/listeners/watchdogs, and reports unsent buffered PCM via onError", async () => {
+  const windowListeners = new Map();
+  const docListeners = new Map();
+  let audioCloseCalls = 0;
+  let workletDisconnectCalls = 0;
+  let getUserMediaCalls = 0;
+
+  const track = {
+    stopped: false,
+    onended: null,
+    onmute: null,
+    onunmute: null,
+    stop() {
+      this.stopped = true;
+    },
+  };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  let audio;
+  let capture;
+  const sockets = [];
+  let wsMode = "ok";
+
+  class AudioContext {
+    constructor() {
+      audio = this; // eslint-disable-line @typescript-eslint/no-this-alias -- Capture fake browser instance.
+      this.state = "running";
+      this.sampleRate = 16000;
+      this.destination = {};
+      this.audioWorklet = { addModule: async () => {} };
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {}, disconnect() {} };
+    }
+    async resume() {}
+    async close() {
+      audioCloseCalls++;
+      this.state = "closed";
+    }
+  }
+  class AudioWorkletNode {
+    constructor() {
+      capture = this; // eslint-disable-line @typescript-eslint/no-this-alias -- Capture fake browser instance.
+      this.port = {
+        onmessage: null,
+        postMessage(msg) {
+          if (msg === "flush" && this.onmessage) {
+            // Simulate trailing worklet PCM frames arriving during the 80ms flush window.
+            const buf = new Uint8Array(3200);
+            buf.fill(0x22);
+            this.onmessage({
+              data: { buffer: buf.buffer, rate: 16000, level: 0.03 },
+            });
+          }
+        },
+      };
+    }
+    connect() {}
+    disconnect() {
+      workletDisconnectCalls++;
+    }
+  }
+  class WebSocket {
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      sockets.push(this);
+      if (wsMode === "fail-connect") {
+        queueMicrotask(() => {
+          this.readyState = 3;
+          this.onerror?.();
+        });
+      } else {
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) }),
+        );
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  const originals = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    WebSocket: globalThis.WebSocket,
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+  Object.assign(globalThis, {
+    AudioContext,
+    AudioWorkletNode,
+    WebSocket,
+    window: {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn);
+      },
+    },
+    document: {
+      visibilityState: "visible",
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          getUserMediaCalls++;
+          return stream;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    },
+  });
+
+  const states = [];
+  const errors = [];
+  const healthEvents = [];
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls > 1) {
+          const err = new Error("503 Service Unavailable");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "live-token-1",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "should-not-run",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+      onCaptureHealth: (ev) => healthEvents.push(ev),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 3,
+      probeIntervalsMs: [10],
+      liveOptions: {
+        ringBufferCapacity: 2,
+        reconnectBaseDelayMs: 5,
+        reconnectMaxDelayMs: 10,
+        reconnectFlushTimeoutMs: 30,
+        finalizationTimeoutMs: 20,
+        micOptions: {
+          stallThresholdMs: 20,
+          stallCheckIntervalMs: 15,
+        },
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.lifecycleState, "live");
+    assert.equal(getUserMediaCalls, 1);
+
+    // Drop the active Live WebSocket so reconnect loop begins while offline.
+    wsMode = "fail-connect";
+    sockets[0].close();
+    await tick();
+
+    // Buffer offline PCM frames while reconnecting.
+    const buf = new Uint8Array(3200);
+    buf.fill(0x11);
+    capture.port.onmessage({
+      data: { buffer: buf.buffer, rate: 16000, level: 0.03 },
+    });
+
+    // Call stop() — during the 80ms mic.flush() window, extra frames exceed ringBufferCapacity
+    // and reconnect attempts exhaust. tryFallback() MUST NOT fire.
+    const stopPromise = controller.stop();
+    assert.equal(controller.lifecycleState, "stopping");
+    for (let i = 0; i < 4; i++) {
+      const extra = new Uint8Array(3200);
+      extra.fill(0x33);
+      capture.port.onmessage({
+        data: { buffer: extra.buffer, rate: 16000, level: 0.03 },
+      });
+    }
+    await stopPromise;
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(audioCloseCalls, 1, "AudioContext.close() must be called once");
+    assert.equal(audio.state, "closed");
+    assert.ok(
+      workletDisconnectCalls >= 1,
+      "AudioWorkletNode.disconnect() must be called",
+    );
+    assert.equal(track.stopped, true);
+    const leakedWindowListeners = [...windowListeners.values()].reduce(
+      (n, set) => n + set.size,
+      0,
+    );
+    const leakedDocListeners = [...docListeners.values()].reduce(
+      (n, set) => n + set.size,
+      0,
+    );
+    assert.equal(leakedWindowListeners, 0, "no leaked window listeners");
+    assert.equal(leakedDocListeners, 0, "no leaked document listeners");
+    assert.ok(
+      errors.some((msg) => msg.includes("未能发送")),
+      `expected unsent-audio error warning, got: ${JSON.stringify(errors)}`,
+    );
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+
+    // Calling stop() again after stopped must be a no-op without duplicate stopped emissions.
+    await controller.stop();
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "second stop() must not emit duplicate stopped",
+    );
+
+    // Verify zero post-stop watchdog health events after waiting > stallCheckIntervalMs.
+    const healthCountAfterStop = healthEvents.length;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      healthEvents.length,
+      healthCountAfterStop,
+      "zero post-stop watchdog callbacks expected",
+    );
+  } finally {
+    await controller.cleanup();
+    Object.assign(globalThis, {
+      AudioContext: originals.AudioContext,
+      AudioWorkletNode: originals.AudioWorkletNode,
+      WebSocket: originals.WebSocket,
+      window: originals.window,
+      document: originals.document,
+    });
+    if (originals.navigator) {
+      Object.defineProperty(globalThis, "navigator", originals.navigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
+test("Rejected onFallback handoff during stopping releases handoff.mic immediately and emits unsent bufferedPcm error", async () => {
+  const errors = [];
+  let micReleased = 0;
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => ({
+        token: "unused",
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { preferredMode: "live" },
+  );
+
+  // Move controller into stopping state and invoke rejectFallbackHandoff path via enterFallback.
+  controller.state = "stopping";
+  const fakeMic = {
+    isRunning: () => true,
+    async release() {
+      micReleased++;
+    },
+  };
+  await controller.enterFallback({
+    mic: fakeMic,
+    bufferedPcm: [{ bytes: new Uint8Array(3200), rawLevel: 0.05, at: 100 }],
+    reason: "offline",
+  });
+
+  assert.equal(micReleased, 1, "rejected handoff must release handoff.mic immediately");
+  assert.ok(
+    errors.some((msg) => msg.includes("未能发送")),
+    "rejected handoff with bufferedPcm must report unsent audio via onError",
+  );
+  await controller.cleanup();
+});
+
+test("Internal chunked stop during fallback (mic disconnect, 180s MAX_BUFFERED_BYTES ceiling, and chunk auth failure) cancels pending probes immediately and never emits live after stopped", async () => {
+  // Scenario 1: Mic disconnect (track.onended) during fallback
+  {
+    const fake = setupFakeBrowser();
+    const states = [];
+    const errors = [];
+    const probeSignals = [];
+    const probeResolvers = [];
+    let allowLive = false;
+
+    const controller = new GeminiFailoverController(
+      {
+        token: async () => {
+          if (!allowLive) {
+            const err = new Error("503");
+            err.status = 503;
+            throw err;
+          }
+          return {
+            token: "live-probe-token",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        },
+        transcribe: async () => "chunk text",
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        preferredMode: "live",
+        maxProbes: 3,
+        probeIntervalsMs: [1000],
+        sleep: (_ms, signal) => {
+          probeSignals.push(signal);
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+            probeResolvers.push(resolve);
+          });
+        },
+      },
+    );
+
+    try {
+      await controller.start();
+      assert.equal(controller.lifecycleState, "fallback");
+      assert.equal(probeSignals.length, 1);
+      assert.equal(probeSignals[0].aborted, false);
+
+      const socketsBeforeDisconnect = fake.sockets.length;
+      allowLive = true;
+
+      // Trigger microphone disconnect while probe is sleeping.
+      fake.track.onended?.();
+      assert.equal(
+        probeSignals[0].aborted,
+        true,
+        "mic disconnect must abort pending probe immediately",
+      );
+
+      // Wait for chunks.stop() (80ms mic.flush) to finish and emit stopped.
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(controller.lifecycleState, "stopped");
+      assert.equal(controller.isFallbackActive, false);
+      assert.equal(states.at(-1), "stopped");
+
+      // Resolving probe sleep must NOT open a Live socket or emit live.
+      probeResolvers.forEach((r) => r());
+      await tick();
+      await tick();
+      assert.equal(
+        fake.sockets.length,
+        socketsBeforeDisconnect,
+        "no orphaned Live WebSocket may open after mic disconnect",
+      );
+      assert.equal(states.at(-1), "stopped");
+      assert.equal(
+        states.filter((s) => s === "stopped").length,
+        1,
+        "stopped must be emitted once",
+      );
+    } finally {
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Scenario 2: 180-second MAX_BUFFERED_BYTES ceiling during fallback
+  {
+    const fake = setupFakeBrowser();
+    const states = [];
+    const errors = [];
+    const probeSignals = [];
+    const transcribeResolvers = [];
+    let allowLive = false;
+
+    const controller = new GeminiFailoverController(
+      {
+        token: async () => {
+          if (!allowLive) {
+            const err = new Error("503");
+            err.status = 503;
+            throw err;
+          }
+          return {
+            token: "live-probe-token-ceiling",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        },
+        transcribe: () =>
+          new Promise((resolve) => {
+            transcribeResolvers.push(resolve);
+          }),
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        preferredMode: "live",
+        maxProbes: 3,
+        probeIntervalsMs: [1000],
+        chunkOptions: { coalesce: false },
+        sleep: (_ms, signal) => {
+          probeSignals.push(signal);
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      },
+    );
+
+    try {
+      await controller.start();
+      assert.equal(controller.lifecycleState, "fallback");
+      assert.equal(probeSignals.length, 1);
+      const socketsBeforeCeiling = fake.sockets.length;
+      allowLive = true;
+
+      // Push > 180 seconds of PCM (> 5_760_000 bytes; each frame is 3200 bytes = 0.1s).
+      // Stop as soon as MAX_BUFFERED_BYTES releases the mic (which clears capture.port.onmessage).
+      for (
+        let frame = 0;
+        frame < 2400 && typeof fake.capture.port.onmessage === "function";
+        frame++
+      ) {
+        fake.sendSpeechFrames(1, 0x15);
+      }
+
+      // Probe must be cancelled immediately upon hitting MAX_BUFFERED_BYTES, even before pump drains!
+      assert.equal(
+        probeSignals[0].aborted,
+        true,
+        "MAX_BUFFERED_BYTES ceiling must cancel pending probe immediately",
+      );
+      assert.equal(fake.audio.state, "closed", "mic must be released on ceiling");
+      assert.ok(
+        errors.some((e) => e.includes("暂停采集")),
+        "ceiling error must be surfaced",
+      );
+
+      // Drain all queued transcribe jobs so internal stopped fires.
+      while (transcribeResolvers.length > 0) {
+        const resolve = transcribeResolvers.shift();
+        resolve("drained");
+        await tick();
+      }
+      await tick();
+
+      assert.equal(controller.lifecycleState, "stopped");
+      assert.equal(controller.isFallbackActive, false);
+      assert.equal(states.at(-1), "stopped");
+      assert.equal(
+        fake.sockets.length,
+        socketsBeforeCeiling,
+        "no orphaned Live WebSocket may open on ceiling stop",
+      );
+    } finally {
+      while (transcribeResolvers.length > 0) transcribeResolvers.shift()("");
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Scenario 3: Chunk auth failure (401) during fallback
+  {
+    const fake = setupFakeBrowser();
+    const states = [];
+    const errors = [];
+    const probeSignals = [];
+    let allowLive = false;
+
+    const controller = new GeminiFailoverController(
+      {
+        token: async () => {
+          if (!allowLive) {
+            const err = new Error("503");
+            err.status = 503;
+            throw err;
+          }
+          return {
+            token: "live-probe-token-auth",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        },
+        transcribe: async () => {
+          const err = new Error("401 Unauthorized");
+          err.status = 401;
+          throw err;
+        },
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      {
+        preferredMode: "live",
+        maxProbes: 3,
+        probeIntervalsMs: [1000],
+        sleep: (_ms, signal) => {
+          probeSignals.push(signal);
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      },
+    );
+
+    try {
+      await controller.start();
+      assert.equal(controller.lifecycleState, "fallback");
+      assert.equal(probeSignals.length, 1);
+      const socketsBeforeAuthFail = fake.sockets.length;
+      allowLive = true;
+
+      // Trigger one chunk transcription which fails with 401 auth failure.
+      fake.sendSpeechFrames(60, 0x25);
+      await tick();
+      await tick();
+
+      assert.equal(
+        probeSignals[0].aborted,
+        true,
+        "chunk auth failure must cancel pending probe immediately",
+      );
+      assert.equal(controller.lifecycleState, "stopped");
+      assert.equal(controller.isFallbackActive, false);
+      assert.equal(states.at(-1), "stopped");
+      assert.equal(
+        fake.sockets.length,
+        socketsBeforeAuthFail,
+        "no orphaned Live WebSocket may open after chunk auth failure",
+      );
+      assert.ok(errors.some((e) => e.includes("401")));
+    } finally {
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("Live recovery probe never calls attachMic or emits live when mic.isRunning() is false", async () => {
+  const fake = setupFakeBrowser();
+  const states = [];
+  let releaseProbeToken;
+  let tokenAttempt = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: () => {
+        tokenAttempt++;
+        if (tokenAttempt === 1) {
+          const err = new Error("503");
+          err.status = 503;
+          return Promise.reject(err);
+        }
+        return new Promise((resolve) => {
+          releaseProbeToken = () =>
+            resolve({
+              token: "probe-token",
+              model: "gemini-3.5-transcribe-live",
+              config: {},
+            });
+        });
+      },
+      transcribe: async () => "chunk",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 2,
+      probeIntervalsMs: [1],
+      sleep: async () => {},
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+    await tick();
+    assert.equal(typeof releaseProbeToken, "function");
+
+    // Simulate mic closing while candidate Live probe is connecting.
+    await controller.activeChunks.mic.release();
+    assert.equal(controller.activeChunks.isCaptureActive(), false);
+
+    // Now allow candidate Live probe token + WebSocket to resolve.
+    const statesBefore = states.length;
+    releaseProbeToken();
+    await tick();
+    await tick();
+    await tick();
+
+    // Candidate Live socket must be closed (cleaned up), never attached, and never emit "live".
+    const newStates = states.slice(statesBefore);
+    assert.equal(
+      newStates.includes("live"),
+      false,
+      "probe must never emit live when mic.isRunning() is false",
+    );
+    for (const ws of fake.sockets) {
+      assert.equal(ws.readyState, 3, "candidate WebSocket must be closed");
+    }
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Internal Live disconnect (track.onended) while chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let allowLive = false;
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (!allowLive) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          resolveChunkA();
+          finishChunkA = resolve;
+        }),
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    // 1. Trigger 503 failover to chunked mode
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 2. Leave chunk A pending
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    // 3. Complete retryLiveNow
+    allowLive = true;
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+    assert.equal(controller.lifecycleState, "live");
+
+    // 4. Queue Live final B behind pending chunk A
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+    assert.deepEqual(events, [], "neither A nor B should emit before A resolves");
+
+    // 5. Fire track.onended (internal disconnect stop)
+    fake.track.onended?.();
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "controller must remain stopping while chunk A drain is pending",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not fire before pending chunk A and queued Live final B",
+    );
+
+    // 6. Calling external stop() concurrently joins the same drain without duplicate STOPPED
+    const stopPromise = controller.stop();
+
+    // 7. Resolve chunk A -> A, B, STOPPED must fire in strict order
+    finishChunkA("A");
+    await stopPromise;
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Internal Live auth stop (401) while chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let tokenStage = "503";
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (tokenStage === "503") {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        if (tokenStage === "401") {
+          const err = new Error("Gemini：密钥无效或没有模型访问权限（401）。");
+          err.status = 401;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          resolveChunkA();
+          finishChunkA = resolve;
+        }),
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    tokenStage = "ok";
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+
+    // Trigger Live reconnect which fails fast with 401 auth failure
+    tokenStage = "401";
+    liveSocket.close();
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "internal auth stop must wait for pending chunk A drain",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not emit before A and B flush on auth stop",
+    );
+
+    finishChunkA("A");
+    await controller.stop();
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Internal Chunked auth stop during a second fallback while earlier chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let tokenStage = "503";
+  let transcribeCall = 0;
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (tokenStage === "503") {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () => {
+        transcribeCall++;
+        if (transcribeCall === 1) {
+          return new Promise((resolve) => {
+            resolveChunkA();
+            finishChunkA = resolve;
+          });
+        }
+        const err = new Error("401 Unauthorized");
+        err.status = 401;
+        return Promise.reject(err);
+      },
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { ringBufferCapacity: 2 },
+    },
+  );
+
+  try {
+    // 1. Trigger 503 failover to first chunked instance
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 2. Leave chunk A pending on first chunked instance
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    // 3. Complete retryLiveNow
+    tokenStage = "ok";
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+
+    // 4. Queue Live final B behind pending chunk A
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+
+    // 5. Force Live into second fallback (offline ring buffer overflow -> chunks2)
+    tokenStage = "503";
+    liveSocket.close();
+    fake.sendSpeechFrames(3, 0x22);
+    await tick();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 6. Trigger 401 auth failure on chunks2 while chunks1 (chunk A) is still pending
+    fake.sendSpeechFrames(60, 0x33);
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "internal chunked stop must wait for earlier pending chunk A drain",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not emit before A and B flush on internal chunked stop",
+    );
+
+    // 7. Resolve chunk A -> A, B, STOPPED must fire in strict order
+    finishChunkA("A");
+    await controller.stop();
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+
+
