@@ -457,8 +457,11 @@ async function mountUseClassroom({
   geminiLiveModuleUrl = geminiLiveUrl,
   geminiChunksModuleUrl,
   readFullClassroomImpl,
+  refreshClassroomIfStaleImpl,
+  downloadClassroomImpl,
   downloadImpl,
   refreshImpl,
+  flushSegmentBatchImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
 }) {
@@ -587,7 +590,10 @@ async function mountUseClassroom({
   const pollingStubUrl = asModule(`
     let activePoll = null;
     const controlled = ${JSON.stringify(Boolean(enablePollingControl))};
-    export function analysesChanged() { return false; }
+    export function analysesChanged(prev, next) {
+      if (prev.length !== next.length) return true;
+      return prev.some((a, i) => a.id !== next[i]?.id || a.title !== next[i]?.title || a.content !== next[i]?.content);
+    }
     export function buildClassroomPollPath(id) { return "/api/classrooms/" + id; }
     export function hasNewerRevision(known, next) {
       if (!controlled) return false;
@@ -638,12 +644,15 @@ async function mountUseClassroom({
   `);
 
   const saveQueueStubUrl = asModule(`
+    let flushImpl = null;
+    export function __setFlushImpl(fn) { flushImpl = fn; }
     export function clampSegmentOffset(ms) { return Math.max(0, Math.min(86400000, Math.floor(ms))); }
     export async function drainSaves(getQueue, flushFn) {
       if (getQueue && flushFn && getQueue().size > 0) await flushFn();
       return true;
     }
     export async function flushSegmentBatch(opts) {
+      if (flushImpl) return flushImpl(opts);
       if (opts?.queue && opts?.onAck) {
         for (const item of [...opts.queue.values()]) {
           await opts.onAck(item);
@@ -884,8 +893,14 @@ async function mountUseClassroom({
   const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
   if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
-  if (downloadImpl) clientMod.__setDownload(downloadImpl);
-  if (refreshImpl) clientMod.__setRefresh(refreshImpl);
+  const resolvedRefresh = refreshClassroomIfStaleImpl ?? refreshImpl;
+  const resolvedDownload = downloadClassroomImpl ?? downloadImpl;
+  if (resolvedRefresh) clientMod.__setRefresh(resolvedRefresh);
+  if (resolvedDownload) clientMod.__setDownload(resolvedDownload);
+  if (flushSegmentBatchImpl) {
+    const saveQueueMod = await import(saveQueueStubUrl);
+    saveQueueMod.__setFlushImpl(flushSegmentBatchImpl);
+  }
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -2738,6 +2753,204 @@ test("abortStandby() clears handoffInProgress and starts reconnect() if active a
   }
 });
 
+test("useClassroom cancels stale exports on classroom switch and unmount, and binds explicit fallback snapshots to the original classroom", async () => {
+  const classroomA = {
+    id: "cls-a",
+    title: "Course A",
+    notes: "Notes A",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const classroomB = {
+    id: "cls-b",
+    title: "Course B",
+    notes: "Notes B",
+    created_at: "2026-01-02T00:00:00Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const classroomC = {
+    id: "cls-c",
+    title: "Course C",
+    notes: "",
+    created_at: "2026-01-03T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+  const dataById = {
+    "cls-a": {
+      classroom: classroomA,
+      segments: [
+        { id: "a1", offset_ms: 1000, english: "Alpha", chinese: "甲" },
+      ],
+      analyses: [
+        {
+          id: "an-a",
+          classroom_id: "cls-a",
+          title: "Analysis A",
+          content: "Only in A",
+          created_at: "2026-01-01T00:05:00Z",
+        },
+      ],
+      nextCursor: null,
+    },
+    "cls-b": {
+      classroom: classroomB,
+      segments: [
+        { id: "b1", offset_ms: 2000, english: "Beta", chinese: "乙" },
+      ],
+      analyses: [
+        {
+          id: "an-b",
+          classroom_id: "cls-b",
+          title: "Analysis B",
+          content: "Only in B",
+          created_at: "2026-01-02T00:05:00Z",
+        },
+      ],
+      nextCursor: null,
+    },
+  };
+
+  const pendingRefreshes = [];
+  const downloads = [];
+  const dialogPayloads = [];
+
+  const harness = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomC;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomA, classroomB] };
+      }
+      throw new Error("unexpected api path: " + path);
+    },
+    readFullClassroomImpl: async (id) => {
+      const found = dataById[id];
+      if (!found) throw new Error("missing classroom: " + id);
+      return structuredClone(found);
+    },
+    refreshClassroomIfStaleImpl: ({ classroom, signal }) =>
+      new Promise((resolve, reject) => {
+        pendingRefreshes.push({ classroomId: classroom.id, signal, resolve, reject });
+      }),
+    downloadClassroomImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+  });
+
+  try {
+    await harness.current.loadClassroom("cls-a");
+    await tick(2);
+    assert.equal(harness.current.current?.id, "cls-a");
+
+    // 1. Start dialog export on A, switch to B, then reject A's refresh request.
+    const exportAPromise = harness.current.exportClassroom((payload) => {
+      dialogPayloads.push(payload);
+    });
+    await tick();
+    assert.equal(pendingRefreshes.length, 1);
+    assert.equal(pendingRefreshes[0].classroomId, "cls-a");
+    assert.equal(pendingRefreshes[0].signal?.aborted, false);
+
+    const switched = await harness.current.loadClassroom("cls-b");
+    await tick(2);
+    assert.equal(switched, true);
+    assert.equal(harness.current.current?.id, "cls-b");
+    assert.equal(
+      pendingRefreshes[0].signal?.aborted,
+      true,
+      "switching to B must abort A's in-flight export request",
+    );
+
+    pendingRefreshes[0].reject(new Error("network failed"));
+    const staleResult = await exportAPromise;
+    await tick();
+    assert.equal(
+      staleResult,
+      null,
+      "stale export for A must resolve to null instead of returning B's analyses under A's title",
+    );
+    assert.equal(dialogPayloads.length, 0);
+    assert.equal(harness.current.exportError, null);
+    assert.equal(harness.current.exportLocalSnapshot(), false);
+
+    // 2. Start exportClassroom() on B, switch to newClassroom("Course C"), reject B's refresh.
+    const downloadBPromise = harness.current.exportClassroom();
+    await tick();
+    assert.equal(pendingRefreshes.length, 2);
+    assert.equal(pendingRefreshes[1].classroomId, "cls-b");
+
+    await harness.current.newClassroom("Course C");
+    await tick(2);
+    assert.equal(harness.current.current?.id, "cls-c");
+    assert.equal(
+      pendingRefreshes[1].signal?.aborted,
+      true,
+      "newClassroom must abort B's in-flight export request",
+    );
+
+    pendingRefreshes[1].reject(new Error("timeout"));
+    await downloadBPromise;
+    assert.equal(
+      downloads.length,
+      0,
+      "cancelled exportClassroom must not trigger a download",
+    );
+
+    // 3. Switch back to B, stay on B, reject refresh -> requires explicit confirmation via exportLocalSnapshot.
+    await harness.current.loadClassroom("cls-b");
+    await tick(2);
+    const fallbackBPromise = harness.current.exportClassroom((payload) => {
+      dialogPayloads.push(payload);
+    });
+    await tick();
+    assert.equal(pendingRefreshes.length, 3);
+    assert.equal(pendingRefreshes[2].classroomId, "cls-b");
+
+    pendingRefreshes[2].reject(new Error("offline"));
+    const failedResult = await fallbackBPromise;
+    await tick();
+    assert.equal(failedResult, null, "refresh failure must not silently deliver stale data");
+    assert.equal(dialogPayloads.length, 0, "dialog must not open without explicit stale confirmation");
+    assert.ok(harness.current.exportError, "exportError must be set so user can retry or confirm local snapshot");
+
+    assert.equal(harness.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(dialogPayloads.length, 1);
+    const fallbackB = dialogPayloads[0];
+    assert.equal(fallbackB.data.classroom.title, "Course B");
+    assert.equal(fallbackB.options?.stale, true);
+    assert.deepEqual(
+      fallbackB.data.segments.map((s) => s.id),
+      ["b1"],
+    );
+    assert.deepEqual(
+      fallbackB.data.analyses.map((a) => a.title),
+      ["Analysis B"],
+    );
+
+    // 4. Start export on B, then unmount -> must abort in-flight signal.
+    const unmountPromise = harness.current.exportClassroom();
+    await tick();
+    assert.equal(pendingRefreshes.length, 4);
+    assert.equal(pendingRefreshes[3].signal?.aborted, false);
+    harness.unmount();
+    assert.equal(
+      pendingRefreshes[3].signal?.aborted,
+      true,
+      "unmount must abort in-flight export request",
+    );
+    pendingRefreshes[3].reject(new Error("aborted"));
+    await unmountPromise;
+    assert.equal(downloads.length, 0);
+  } finally {
+    harness.unmount();
+  }
+});
+
 test("useClassroom scopes export recovery to classroom across newClassroom switch, late completion, and reusable delivery", async () => {
   const downloads = [];
   let refreshMode = "fail";
@@ -2878,5 +3091,180 @@ test("useClassroom scopes export recovery to classroom across newClassroom switc
     assert.equal(downloads.length, 0);
   } finally {
     h.unmount();
+  }
+});
+
+test("useClassroom keeps leave guard active on preview/filtered exports, unlocks on full backup of latest pending revision, and re-locks on newer edits", async () => {
+  const env = setupBrowserEnv();
+  const downloads = [];
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const classroomA = {
+    id: "cls-guard",
+    title: "Guard Course",
+    notes: "My important notes",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: liveStubUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomA;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomA] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-guard", model: "gemini-live-test" };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom,
+      segments,
+      analyses,
+    }),
+    flushSegmentBatchImpl: async () => ({
+      ok: false,
+      pauseSync: true,
+      classroomId: classroomA.id,
+      quarantinedCount: 0,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Guard Course");
+    await tick();
+
+    // Start recording and emit a memory-only paused revision
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    liveStub.__emitFinal("First paused utterance.", 1000);
+    await tick();
+    await h.current.drainPendingSaves();
+    await tick();
+    h.flushRender();
+
+    assert.equal(h.current.activeUnsaved, 1);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(
+      h.current.blockingUnsaved,
+      1,
+      "memory-only paused revision must activate leave guard",
+    );
+
+    // 1. No-op preview callback (opening/closing preview dialog) must NOT clear blockingUnsaved
+    let previewPayloadV1 = null;
+    await h.current.exportClassroom((payload) => {
+      previewPayloadV1 = payload;
+    });
+    await tick();
+    h.flushRender();
+    assert.ok(previewPayloadV1);
+    assert.equal(downloads.length, 0);
+    assert.equal(
+      h.current.blockingUnsaved,
+      1,
+      "preview callback must keep leave guard active",
+    );
+
+    // 2. Direct full backup download (recovery drawer / storage banner) unlocks leave guard
+    await h.current.exportClassroom();
+    await tick();
+    h.flushRender();
+    assert.equal(downloads.length, 1);
+    assert.equal(
+      h.current.blockingUnsaved,
+      0,
+      "full backup download of latest pending revision must unlock leave guard",
+    );
+
+    // 3. A newer edit while still paused must immediately re-lock the leave guard
+    liveStub.__emitFinal("Second paused utterance.", 2000);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.activeUnsaved, 2);
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "newer edit after backup must re-lock the leave guard",
+    );
+
+    // 4. Stale markBackupExported from v1 preview must NOT unlock v2
+    previewPayloadV1.markBackupExported?.();
+    await tick();
+    h.flushRender();
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "marking an older revision exported must not unlock a newer pending revision",
+    );
+
+    // 5. Previewing v2 keeps leave guard active until explicit complete durable download marks it
+    let previewPayloadV2 = null;
+    await h.current.exportClassroom((payload) => {
+      previewPayloadV2 = payload;
+    });
+    await tick();
+    h.flushRender();
+    assert.ok(previewPayloadV2);
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "opening v2 preview must keep leave guard active",
+    );
+
+    // Explicit complete durable backup download from dialog unlocks v2
+    previewPayloadV2.markBackupExported?.();
+    await tick();
+    h.flushRender();
+    assert.equal(
+      h.current.blockingUnsaved,
+      0,
+      "complete durable backup of v2 must unlock leave guard",
+    );
+  } finally {
+    h.unmount();
+    env.restore();
   }
 });

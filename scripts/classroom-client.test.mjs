@@ -40,6 +40,14 @@ const {
   api,
   readFullClassroom,
   buildClassroomExport,
+  formatTranscriptForCopy,
+  formatSubtitleTimestamp,
+  isCompleteDurableBackupOptions,
+  sanitizeExportFilename,
+  escapeCsvField,
+  escapeHtml,
+  escapeVttCueText,
+  DEFAULT_CUE_DURATION_MS,
   refreshClassroomIfStale,
   ApiError,
 } = await import(clientUrl);
@@ -738,6 +746,34 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       return null;
     }
   `);
+  const exportDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function ClassroomExportDialog({ open, onOpenChange, data, partial, stale, onDownload }) {
+      if (!open || !data) return null;
+      return React.createElement(
+        "div",
+        { className: "export-dialog-stub", "data-stale": stale ? "true" : "false" },
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            className: "export-dialog-download-stub",
+            onClick: () => {
+              onDownload?.(data, { partial, stale });
+              onOpenChange?.(false);
+            },
+          },
+          "确认下载",
+        ),
+      );
+    }
+  `);
+  const copyTranscriptShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function CopyTranscriptButton({ disabled }) {
+      return React.createElement("button", { type: "button", disabled }, "复制转写");
+    }
+  `);
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList({ segments }) {
@@ -818,7 +854,9 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
@@ -876,7 +914,9 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
 
     // While page 2 is still loading, export button must be disabled.
     const findExportBtn = () =>
-      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("Markdown"))[0];
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("导出"))[0];
+    const findConfirmDownloadBtn = () =>
+      findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("确认下载"))[0];
     const findRetryBtn = () =>
       findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("重试加载"))[0];
 
@@ -895,7 +935,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     const retryBtn = findRetryBtn();
     assert.ok(exportBtn, "expected export button after page 2 failure");
     assert.equal(exportBtn.disabled, false, "partial export should be explicitly available after failure");
-    assert.match(exportBtn.textContent, /导出部分 Markdown/);
+    assert.match(exportBtn.textContent, /导出部分内容/);
     assert.ok(retryBtn, "expected retry button when subsequent page fails");
 
     // Server revision/segments_revision unchanged -> must still export as partial, never full.
@@ -904,6 +944,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       exportBtn.click();
     });
     assert.equal(pollCalls, 1, "export should poll for newer revisions");
+    let confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to open");
+    await act(async () => {
+      confirmDownloadBtn.click();
+    });
     assert.equal(downloads.length, 1);
     assert.equal(downloads[0].built.partial, true);
     assert.equal(downloads[0].built.filename, "Algorithms 101-部分.md");
@@ -928,6 +973,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       exportBtn.click();
     });
     assert.equal(pollCalls, 2);
+    confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to remain available");
+    await act(async () => {
+      confirmDownloadBtn.click();
+    });
     assert.equal(downloads.length, 2);
     assert.equal(downloads[1].built.partial, true);
     assert.equal(downloads[1].built.filename, "Algorithms 101-部分.md");
@@ -971,11 +1021,16 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     });
     exportBtn = findExportBtn();
     assert.equal(exportBtn.disabled, false, "full export must be enabled after retry recovery");
-    assert.equal(exportBtn.textContent.trim(), "导出 Markdown");
+    assert.equal(exportBtn.textContent.trim(), "导出");
     assert.equal(findRetryBtn(), undefined, "retry button should disappear after recovery");
 
     await act(async () => {
       exportBtn.click();
+    });
+    confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to open for full export");
+    await act(async () => {
+      confirmDownloadBtn.click();
     });
     assert.equal(downloads.length, 3);
     assert.equal(downloads[2].built.partial, false);
@@ -1012,9 +1067,14 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     });
     exportBtn = findExportBtn();
     assert.equal(exportBtn.disabled, false, "export button restores after export finishes");
+    confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to open after slow refresh");
+    await act(async () => {
+      confirmDownloadBtn.click();
+    });
     assert.equal(downloads.length, 4);
 
-    // Refresh failure stops automatic download and renders inline recovery banner with retry, local snapshot, and dismiss.
+    // Refresh failure stops automatic dialog/download and renders inline recovery banner with retry, local snapshot, and dismiss.
     globalThis.__testRecordDetail.setPollImpl(async () => {
       throw new ApiError(504, "请求超时，请重试。");
     });
@@ -1022,6 +1082,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       exportBtn.click();
     });
     assert.equal(downloads.length, 4, "refresh failure must not silently download");
+    assert.equal(findConfirmDownloadBtn(), undefined, "refresh failure must not silently open export dialog");
     const findRetryExportBtn = () =>
       findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("重试导出"))[0];
     const findLocalSnapshotBtn = () =>
@@ -1035,16 +1096,21 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     assert.ok(localSnapshotBtn, "expected local snapshot button in RecoveryBanner");
     assert.ok(findDismissBtn(), "expected dismiss button in RecoveryBanner");
 
-    // Clicking retry re-runs refreshClassroomIfStale and clears the banner on success.
+    // Clicking retry re-runs refreshClassroomIfStale, opens dialog with fresh data, and clears the banner on success.
     globalThis.__testRecordDetail.setPollImpl(async () => ({ unchanged: true }));
     await act(async () => {
       retryExportBtn.click();
     });
+    assert.equal(findRetryExportBtn(), undefined, "retry banner should clear after successful retry");
+    confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to open after successful retry");
+    await act(async () => {
+      confirmDownloadBtn.click();
+    });
     assert.equal(downloads.length, 5);
     assert.equal(downloads[4].built.stale, false);
-    assert.equal(findRetryExportBtn(), undefined, "retry banner should clear after successful retry");
 
-    // On failure, clicking local snapshot downloads stale-marked Markdown and clears banner.
+    // On failure, clicking local snapshot opens dialog with stale-marked snapshot and clears banner.
     globalThis.__testRecordDetail.setPollImpl(async () => {
       throw new ApiError(503, "服务暂时不可用");
     });
@@ -1052,16 +1118,22 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       findExportBtn().click();
     });
     assert.equal(downloads.length, 5);
+    assert.equal(findConfirmDownloadBtn(), undefined, "refresh failure must require explicit local snapshot confirmation");
     await act(async () => {
       findLocalSnapshotBtn().click();
+    });
+    assert.equal(findLocalSnapshotBtn(), undefined, "banner should clear after local snapshot confirmation");
+    confirmDownloadBtn = findConfirmDownloadBtn();
+    assert.ok(confirmDownloadBtn, "expected export dialog to open with stale snapshot");
+    await act(async () => {
+      confirmDownloadBtn.click();
     });
     assert.equal(downloads.length, 6);
     assert.equal(downloads[5].built.stale, true);
     assert.equal(downloads[5].built.filename, "Algorithms 101-本地快照.md");
     assert.match(downloads[5].built.content, /^# Algorithms 101\n\n> 注意：导出前同步最新课堂数据失败/);
-    assert.equal(findLocalSnapshotBtn(), undefined, "banner should clear after local snapshot download");
 
-    // On failure, clicking dismiss hides the banner without downloading.
+    // On failure, clicking dismiss hides the banner without opening dialog or downloading.
     await act(async () => {
       findExportBtn().click();
     });
@@ -1070,6 +1142,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       findDismissBtn().click();
     });
     assert.equal(downloads.length, 6);
+    assert.equal(findConfirmDownloadBtn(), undefined);
     assert.equal(findRetryExportBtn(), undefined, "dismiss should hide the export recovery banner");
   } finally {
     if (root) {
@@ -1427,6 +1500,23 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     ),
   );
 
+  const exportDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function ClassroomExportDialog({ open, data, partial, onDownload }) {
+      if (!open || !data) return null;
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => onDownload?.(data, { partial }),
+        },
+        "确认下载",
+      );
+    }
+  `);
+  const copyTranscriptShimUrl = asModule(`
+    export function CopyTranscriptButton() { return null; }
+  `);
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
     "utf8",
@@ -1439,7 +1529,9 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(realInlineRenameUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
@@ -1572,10 +1664,15 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     assert.equal(capturedNotesProps.conflict, false);
 
     // Export must poll with known.segmentsRevision === 1 (NOT 4!) and reload the unseen segment!
-    const exportBtn = findBtn((b) => b.textContent.includes("导出 Markdown"));
+    const exportBtn = findBtn((b) => b.textContent.trim() === "导出");
     assert.ok(exportBtn, "expected export button");
     await act(async () => {
       exportBtn.click();
+    });
+    const confirmBtn = findBtn((b) => b.textContent.includes("确认下载"));
+    assert.ok(confirmBtn, "expected export dialog confirm download button");
+    await act(async () => {
+      confirmBtn.click();
     });
 
     const pollEntry = apiLog.find((e) => e.method === "POLL");
@@ -1781,6 +1878,12 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     ),
   );
 
+  const exportDialogShimUrl = asModule(`
+    export function ClassroomExportDialog() { return null; }
+  `);
+  const copyTranscriptShimUrl = asModule(`
+    export function CopyTranscriptButton() { return null; }
+  `);
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
     "utf8",
@@ -1793,7 +1896,9 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
+    .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
@@ -2324,6 +2429,504 @@ test("api() keeps cancellation active through response.json() for stalled bodies
   }
 });
 
+test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HTML with filtering, escaping, cue ordering, and partial notices", () => {
+  const sampleData = {
+    classroom: {
+      title: 'CS 101: Quicksort <script>alert("x")</script>',
+      notes: 'Focus on O(n log n), "pivot", & <in-place>\nLine 2',
+    },
+    segments: [
+      {
+        id: "seg-2",
+        offset_ms: 17100,
+        english: "In the average case, it runs in O(n log n) time.",
+        chinese: "在平均情况下，它的运行时间为 O(n log n)。",
+      },
+      {
+        id: "seg-1",
+        offset_ms: 12400,
+        english: 'Today we\'ll analyze "quicksort" & mergesort.',
+        chinese: "今天我们来分析快速排序与归并排序。",
+      },
+      {
+        id: "seg-3",
+        offset_ms: 3661500,
+        english: "Finally, worst case is O(n^2).",
+        chinese: "最后，最坏情况为 O(n^2)。",
+      },
+    ],
+    analyses: [
+      {
+        id: "a-1",
+        classroom_id: "cls-1",
+        title: "AI Summary <1>",
+        content: 'Key point: "divide, conquer" & pivot',
+        created_at: "2026-01-01T00:10:00Z",
+      },
+    ],
+    nextCursor: null,
+  };
+
+  // Filename sanitization
+  assert.equal(
+    sanitizeExportFilename('CS 101: "Test"/A?B*.. ', "srt", false),
+    "CS 101- -Test--A-B-.srt",
+  );
+  assert.equal(sanitizeExportFilename("   ", "md", true), "课堂导出-部分.md");
+
+  // Subtitle timestamp formatting
+  assert.equal(formatSubtitleTimestamp(12400, ","), "00:00:12,400");
+  assert.equal(formatSubtitleTimestamp(3661500, "."), "01:01:01.500");
+  assert.equal(formatSubtitleTimestamp(-500, ","), "00:00:00,000");
+
+  // 1. Markdown: section filtering + language + timestamp toggle
+  const mdNotesAndSummaryOnly = buildClassroomExport(sampleData, {
+    format: "md",
+    sections: { transcript: false, notes: true, summaries: true },
+  });
+  assert.equal(mdNotesAndSummaryOnly.extension, "md");
+  assert.doesNotMatch(mdNotesAndSummaryOnly.content, /Today we'll analyze/);
+  assert.match(mdNotesAndSummaryOnly.content, /## 我的笔记/);
+  assert.match(mdNotesAndSummaryOnly.content, /## AI Summary <1>/);
+
+  const mdEnNoTs = buildClassroomExport(sampleData, {
+    format: "md",
+    sections: { transcript: true, notes: false, summaries: false },
+    language: "en",
+    includeTimestamps: false,
+  });
+  assert.match(mdEnNoTs.content, /Today we'll analyze/);
+  assert.doesNotMatch(mdEnNoTs.content, /今天我们来分析/);
+  assert.doesNotMatch(mdEnNoTs.content, /\[00:12\]/);
+  assert.doesNotMatch(mdEnNoTs.content, /## 我的笔记/);
+
+  // 2. Plain text
+  const txtPartial = buildClassroomExport(sampleData, {
+    format: "txt",
+    language: "zh",
+    includeTimestamps: true,
+    partial: true,
+  });
+  assert.equal(txtPartial.extension, "txt");
+  assert.match(txtPartial.filename, /-部分\.txt$/);
+  assert.match(txtPartial.content, /尚未完整读取/);
+  assert.match(txtPartial.content, /\[00:12\] 今天我们来分析快速排序与归并排序。/);
+  assert.doesNotMatch(txtPartial.content, /Today we'll analyze/);
+  assert.match(txtPartial.content, /=== 我的笔记 ===/);
+  assert.match(txtPartial.content, /=== AI Summary <1> ===/);
+
+  // 3. SRT: sorted by offset_ms, end from next segment, deterministic fallback for final cue
+  const srt = buildClassroomExport(sampleData, {
+    format: "srt",
+    language: "bilingual",
+  });
+  assert.equal(srt.extension, "srt");
+  assert.equal(srt.mimeType, "application/x-subrip;charset=utf-8");
+  const srtBlocks = srt.content.split("\n\n");
+  assert.equal(srtBlocks.length, 3);
+  assert.match(
+    srtBlocks[0],
+    /^1\n00:00:12,400 --> 00:00:17,100\nToday we'll analyze "quicksort" & mergesort\.\n今天我们来分析快速排序与归并排序。$/,
+  );
+  assert.match(
+    srtBlocks[1],
+    /^2\n00:00:17,100 --> 01:01:01,500\nIn the average case/,
+  );
+  assert.match(
+    srtBlocks[2],
+    new RegExp(
+      `^3\\n01:01:01,500 --> ${formatSubtitleTimestamp(3661500 + DEFAULT_CUE_DURATION_MS, ",")}\\nFinally, worst case`,
+    ),
+  );
+
+  // 4. WebVTT: WEBVTT header, dot ms, partial NOTE block, English-only cues
+  const vtt = buildClassroomExport(sampleData, {
+    format: "vtt",
+    language: "en",
+    partial: true,
+  });
+  assert.equal(vtt.extension, "vtt");
+  assert.ok(vtt.content.startsWith("WEBVTT\n\nNOTE 注意：课堂转写尚未完整读取"));
+  assert.match(vtt.content, /00:00:12\.400 --> 00:00:17\.100/);
+  assert.doesNotMatch(vtt.content, /今天我们来分析/);
+
+  // 5. CSV: RFC 4180 escaping for commas, quotes, and newlines + partial notice row
+  assert.equal(escapeCsvField('a, "b"\nc'), '"a, ""b""\nc"');
+  const csv = buildClassroomExport(sampleData, {
+    format: "csv",
+    partial: true,
+  });
+  assert.equal(csv.extension, "csv");
+  assert.match(csv.content, /^section,timestamp,offset_ms,english,chinese,title,content\n/);
+  assert.match(csv.content, /\nnotice,.*尚未完整读取/);
+  assert.match(csv.content, /"Today we'll analyze ""quicksort"" & mergesort\."/);
+  assert.match(csv.content, /"Focus on O\(n log n\), ""pivot"", & <in-place>\nLine 2"/);
+
+  // 6. JSON: deterministic structure, section & language filtering
+  const jsonResult = buildClassroomExport(sampleData, {
+    format: "json",
+    sections: { transcript: true, notes: false, summaries: true },
+    language: "en",
+    includeTimestamps: false,
+    partial: true,
+  });
+  assert.equal(jsonResult.extension, "json");
+  const parsed = JSON.parse(jsonResult.content);
+  assert.equal(parsed.partial, true);
+  assert.match(parsed.notice, /尚未完整读取/);
+  assert.equal(parsed.notes, undefined);
+  assert.equal(parsed.summaries.length, 1);
+  assert.equal(parsed.transcript.length, 3);
+  assert.equal(parsed.transcript[0].offset_ms, undefined);
+  assert.equal(parsed.transcript[0].chinese, undefined);
+  assert.ok(parsed.transcript[0].english);
+
+  // 7. Printable HTML: escapes script tags & entities, includes print CSS, respects section toggles
+  assert.equal(escapeHtml('<script>"&\'</script>'), "&lt;script&gt;&quot;&amp;&#39;&lt;/script&gt;");
+  const htmlResult = buildClassroomExport(sampleData, {
+    format: "html",
+    sections: { transcript: false, notes: true, summaries: true },
+    partial: true,
+  });
+  assert.equal(htmlResult.extension, "html");
+  assert.match(htmlResult.content, /<!DOCTYPE html>/);
+  assert.match(htmlResult.content, /@media print/);
+  assert.match(htmlResult.content, /@page/);
+  assert.match(htmlResult.content, /class="notice"/);
+  assert.doesNotMatch(htmlResult.content, /<script>alert/);
+  assert.match(htmlResult.content, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/);
+  assert.doesNotMatch(htmlResult.content, /<h2>课堂原文<\/h2>/);
+  assert.match(htmlResult.content, /<h2>我的笔记<\/h2>/);
+  assert.match(htmlResult.content, /<h2>AI 总结<\/h2>/);
+
+  // 8. formatTranscriptForCopy
+  const copiedBi = formatTranscriptForCopy(sampleData.segments, {
+    language: "bilingual",
+    includeTimestamps: true,
+  });
+  assert.match(copiedBi, /\[00:12\] Today we'll analyze "quicksort" & mergesort\.\n今天我们来分析快速排序与归并排序。/);
+  const copiedEn = formatTranscriptForCopy(sampleData.segments, {
+    language: "en",
+    includeTimestamps: false,
+  });
+  assert.doesNotMatch(copiedEn, /\[00:12\]/);
+  assert.doesNotMatch(copiedEn, /今天我们来分析/);
+});
+
+test("CopyTranscriptButton copies filtered transcript to clipboard and announces completion", async () => {
+  const { act, createElement: h } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } = createFakeDom();
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const prevNavigator = globalThis.navigator;
+
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const copiedTexts = [];
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (text) => {
+          copiedTexts.push(text);
+        },
+      },
+    },
+  });
+
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+  const liveStatusUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(
+        (
+          await readFile(
+            new URL("../components/live-status-region.tsx", import.meta.url),
+            "utf8",
+          )
+        )
+          .replace(/^"use client";\s*/m, "")
+          .replaceAll('"react"', JSON.stringify(reactUrl)),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+            jsx: ts.JsxEmit.React,
+          },
+        },
+      ).outputText,
+  );
+  const clientModUrl = asModule(clientCode);
+
+  const copyBtnSource = (
+    await readFile(
+      new URL("../components/copy-transcript-button.tsx", import.meta.url),
+      "utf8",
+    )
+  )
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"@/components/live-status-region"', JSON.stringify(liveStatusUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientModUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const { CopyTranscriptButton } = await import(
+    asModule(
+      `import React from ${JSON.stringify(reactUrl)};\n` +
+        ts.transpileModule(copyBtnSource, {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+            jsx: ts.JsxEmit.React,
+          },
+        }).outputText,
+    )
+  );
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  try {
+    root = createRoot(container);
+    const segs = [
+      { id: "s1", offset_ms: 1000, english: "Hello world", chinese: "你好世界" },
+    ];
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: segs,
+          showTranslation: true,
+        }),
+      );
+    });
+
+    const btn = findAll(container, (n) => n.tagName === "BUTTON")[0];
+    assert.ok(btn);
+    assert.match(btn.textContent, /复制转写/);
+
+    await act(async () => {
+      btn.click();
+    });
+
+    assert.equal(copiedTexts.length, 1);
+    assert.equal(copiedTexts[0], "[00:01] Hello world\n你好世界");
+    assert.match(btn.textContent, /已复制/);
+
+    const statusRegion = findAll(
+      container,
+      (n) => n.getAttribute?.("role") === "status",
+    )[0];
+    assert.ok(statusRegion, "expected live status region for screen reader announcement");
+    assert.match(statusRegion.textContent, /已复制双语转写内容/);
+
+    // Switch to English-only mode
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: segs,
+          showTranslation: false,
+        }),
+      );
+    });
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(copiedTexts.length, 2);
+    assert.equal(copiedTexts[1], "[00:01] Hello world");
+    assert.match(statusRegion.textContent, /已复制英文转写内容/);
+
+    // Cancelled resolveSegments (returns null) must not copy stale segments or report an error
+    const errors = [];
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: segs,
+          showTranslation: true,
+          resolveSegments: async () => null,
+          onError: (msg) => errors.push(msg),
+        }),
+      );
+    });
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(copiedTexts.length, 2, "cancelled resolve must not write to clipboard");
+    assert.deepEqual(errors, [], "cancelled resolve must not trigger onError");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: prevNavigator,
+    });
+  }
+});
+
+function parseWebVttToCues(vtt) {
+  const blocks = vtt.trim().split(/\r?\n[ \t]*\r?\n/);
+  assert.ok(blocks.length >= 1 && blocks[0].startsWith("WEBVTT"), "expected WEBVTT header");
+  const cues = [];
+  for (let i = 1; i < blocks.length; i++) {
+    const lines = blocks[i].split(/\r?\n/);
+    if (lines[0].startsWith("NOTE")) {
+      for (const noteLine of lines) {
+        assert.ok(
+          !noteLine.includes("-->"),
+          `NOTE block must not contain literal '-->': ${noteLine}`,
+        );
+      }
+      continue;
+    }
+    let idx = 0;
+    if (!lines[idx].includes("-->")) {
+      idx++;
+    }
+    const timingLine = lines[idx];
+    assert.ok(timingLine, `expected timing line in block ${i}: ${blocks[i]}`);
+    const match = timingLine.match(
+      /^(\d{2}:\d{2}:\d{2}\.\d{3}) --> (\d{2}:\d{2}:\d{2}\.\d{3})$/,
+    );
+    assert.ok(match, `invalid WebVTT timing line: ${timingLine}`);
+    const payloadLines = lines.slice(idx + 1);
+    assert.ok(payloadLines.length > 0, `cue ${cues.length + 1} must have payload text`);
+    const decodedLines = payloadLines.map((line) => {
+      assert.ok(
+        !line.includes("-->"),
+        `WebVTT cue payload must not contain literal '-->': ${line}`,
+      );
+      // Strip WebVTT cue span tags (<...>) like ffprobe / WebVTT-to-SRT converters do,
+      // then decode standard WebVTT character references.
+      return line
+        .replace(/<[^>]*>/g, "")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&");
+    });
+    cues.push({
+      start: match[1],
+      end: match[2],
+      text: decodedLines.join("\n"),
+    });
+  }
+  return cues;
+}
+
+test("WebVTT export normalizes blank lines, escapes reserved cue text, and round-trips through a WebVTT parser", () => {
+  assert.equal(
+    escapeVttCueText("Let x < y & y > z --> done"),
+    "Let x &lt; y &amp; y &gt; z --&gt; done",
+  );
+
+  const data = {
+    classroom: {
+      title: "Discrete Math",
+      notes: "",
+    },
+    segments: [
+      {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Let x < y and y > z.\n\nThen continue.",
+        chinese: "设 x < y 且 y > z。\r\n\r\n然后继续。",
+      },
+      {
+        id: "seg-2",
+        offset_ms: 5000,
+        english: "Step A --> Step B.",
+        chinese: "步骤 A --> 步骤 B。",
+      },
+      {
+        id: "seg-3",
+        offset_ms: 9000,
+        english: "Plain text & summary.",
+        chinese: "纯文本与总结。",
+      },
+    ],
+    analyses: [],
+    nextCursor: null,
+  };
+
+  // English-only WebVTT round-trip (reproduces the exact 3-segment scenario)
+  const vttEn = buildClassroomExport(data, {
+    format: "vtt",
+    language: "en",
+  });
+  const cuesEn = parseWebVttToCues(vttEn.content);
+  assert.equal(cuesEn.length, 3);
+  assert.deepEqual(cuesEn, [
+    {
+      start: "00:00:01.000",
+      end: "00:00:05.000",
+      text: "Let x < y and y > z.\nThen continue.",
+    },
+    {
+      start: "00:00:05.000",
+      end: "00:00:09.000",
+      text: "Step A --> Step B.",
+    },
+    {
+      start: "00:00:09.000",
+      end: "00:00:13.000",
+      text: "Plain text & summary.",
+    },
+  ]);
+
+  // Bilingual WebVTT with both partial and stale notices also parses all 3 cues cleanly
+  const vttBilingual = buildClassroomExport(data, {
+    format: "vtt",
+    language: "bilingual",
+    partial: true,
+    stale: true,
+  });
+  assert.equal(vttBilingual.partial, true);
+  assert.equal(vttBilingual.stale, true);
+  assert.equal(vttBilingual.filename, "Discrete Math-部分-本地快照.vtt");
+  const cuesBi = parseWebVttToCues(vttBilingual.content);
+  assert.equal(cuesBi.length, 3);
+  assert.equal(
+    cuesBi[0].text,
+    "Let x < y and y > z.\nThen continue.\n设 x < y 且 y > z。\n然后继续。",
+  );
+  assert.equal(cuesBi[1].text, "Step A --> Step B.\n步骤 A --> 步骤 B。");
+  assert.equal(cuesBi[2].text, "Plain text & summary.\n纯文本与总结。");
+
+  // SRT also normalizes internal blank lines so cue blocks never split prematurely
+  const srt = buildClassroomExport(data, { format: "srt", language: "en" });
+  const srtBlocks = srt.content.split("\n\n");
+  assert.equal(srtBlocks.length, 3);
+  assert.match(srtBlocks[0], /Let x < y and y > z\.\nThen continue\.$/);
+
+  // Stale snapshot disclosure across Markdown / JSON
+  const mdStale = buildClassroomExport(data, { format: "md", stale: true });
+  assert.equal(mdStale.filename, "Discrete Math-本地快照.md");
+  assert.equal(mdStale.stale, true);
+  assert.match(mdStale.content, /本地快照/);
+  const jsonStale = JSON.parse(
+    buildClassroomExport(data, { format: "json", stale: true }).content,
+  );
+  assert.equal(jsonStale.stale, true);
+  assert.match(jsonStale.notice, /本地快照/);
+});
+
 test("api() classifies caller TimeoutError aborts as retryable ApiError(0), preserves AbortError for user cancels, and honors timeoutMs budgets", async () => {
   const origFetch = globalThis.fetch;
   const origTimeout = AbortSignal.timeout;
@@ -2468,6 +3071,96 @@ test("api() classifies caller TimeoutError aborts as retryable ApiError(0), pres
     AbortSignal.timeout = origTimeout;
     globalThis.fetch = origFetch;
   }
+});
+
+test("isCompleteDurableBackupOptions only returns true for complete bilingual durable backups", () => {
+  assert.equal(isCompleteDurableBackupOptions(undefined), true);
+  assert.equal(isCompleteDurableBackupOptions({}), true);
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      includeTimestamps: true,
+      partial: false,
+      stale: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "json",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      stale: true,
+    }),
+    true,
+    "stale full local snapshot still contains all local pending revisions",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: false, notes: true, summaries: false },
+      language: "bilingual",
+    }),
+    false,
+    "exporting only notes must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: false, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "omitting notes must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: false },
+      language: "bilingual",
+    }),
+    false,
+    "omitting summaries must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "en",
+    }),
+    false,
+    "single-language export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "srt",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "subtitle-only SRT export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "vtt",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+    }),
+    false,
+    "subtitle-only WebVTT export must not qualify as a complete backup",
+  );
+  assert.equal(
+    isCompleteDurableBackupOptions({
+      format: "md",
+      sections: { transcript: true, notes: true, summaries: true },
+      language: "bilingual",
+      partial: true,
+    }),
+    false,
+    "partial export must not qualify as a complete backup",
+  );
 });
 
 
