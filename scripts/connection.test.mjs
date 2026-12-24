@@ -200,26 +200,40 @@ test("Rate-limit failure switches keys, cools the failed key, and does not retry
   );
   assert.equal(tries, 1);
 });
-test("All-key failure is bounded and cooled keys fail promptly without losing the caller's task", async () => {
-  const pool = new TranslationKeyPool(["a", "b", "c", "d"], 4);
-  let attempts = 0;
-  await assert.rejects(
-    pool.run(async () => {
-      attempts++;
-      throw Object.assign(new Error("offline"), { status: 502 });
-    }),
-    /offline/,
-  );
-  assert.equal(attempts, 3);
-  await assert.rejects(
-    pool.run(async () => {
-      throw Object.assign(new Error("last key"), { status: 429 });
-    }),
-  );
-  await assert.rejects(
-    pool.run(async () => "never"),
-    /密钥/,
-  );
+test("All-key failure is bounded and cooled keys exceeding wait budget fail promptly with retryAt", async () => {
+  const pool = new TranslationKeyPool(["a", "b", "c", "d"], 4, 30_000, {
+    initialCooldownMs: 5_000,
+    maxWaitMs: 50,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    let attempts = 0;
+    await assert.rejects(
+      pool.run(async () => {
+        attempts++;
+        throw Object.assign(new Error("offline"), { status: 502 });
+      }),
+      /offline/,
+    );
+    assert.equal(attempts, 3);
+    await assert.rejects(
+      pool.run(async () => {
+        throw Object.assign(new Error("last key"), { status: 429 });
+      }),
+      /last key/,
+    );
+    await assert.rejects(
+      pool.run(async () => "never"),
+      (err) =>
+        /密钥/.test(err.message) &&
+        err.retryable === true &&
+        typeof err.retryAt === "number" &&
+        err.retryAt > Date.now(),
+    );
+  } finally {
+    pool.dispose();
+  }
 });
 test("TranslationKeyPool applies bounded exponential backoff with jitter between failover attempts and respects Retry-After", async () => {
   // Exponential backoff with deterministic jitter across 3 failing keys; no sleep after final attempt.
@@ -377,6 +391,188 @@ test("Switching translation presets or protocols preserves entered API keys", ()
   assert.equal(switchedProtocol.translationModel, "custom-model");
   assert.equal(switchedProtocol.deepseekKey, draft.deepseekKey);
   assert.deepEqual(switchedProtocol.translationKeys, draft.translationKeys);
+});
+
+test("TranslationKeyPool honors Retry-After below 30s without imposing a 30s floor", async () => {
+  let clock = 100_000;
+  const pool = new TranslationKeyPool(["only"], 1, 30_000, {
+    maxWaitMs: 0,
+    now: () => clock,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    await assert.rejects(
+      pool.run(async () => {
+        throw Object.assign(new Error("rate limited"), {
+          status: 429,
+          headers: new Headers({ "Retry-After": "2" }),
+        });
+      }),
+      (err) => err.status === 429 && err.retryAt === clock + 2_000,
+    );
+    assert.equal(pool.nextAvailableAt(), clock + 2_000);
+
+    // After 2s (well below 30s), the slot is immediately available again.
+    clock += 2_000;
+    assert.equal(pool.nextAvailableAt(), 0);
+    assert.equal(await pool.run(async (key) => "ok:" + key), "ok:only");
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("TranslationKeyPool escalates progressive cooldown on consecutive failures up to 30s cap and resets on success", async () => {
+  let clock = 500_000;
+  const pool = new TranslationKeyPool(["k1"], 1, 30_000, {
+    maxAttempts: 1,
+    maxWaitMs: 0,
+    now: () => clock,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const expectedCooldowns = [2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+    for (const expected of expectedCooldowns) {
+      await assert.rejects(
+        pool.run(async () => {
+          throw Object.assign(new Error("blip"), { status: 503 });
+        }),
+        /blip/,
+      );
+      assert.equal(pool.nextAvailableAt(), clock + expected);
+      clock += expected;
+    }
+
+    // A successful call resets the failure counter back to 0 (next failure starts at 2s again).
+    assert.equal(await pool.run(async () => "recovered"), "recovered");
+    await assert.rejects(
+      pool.run(async () => {
+        throw Object.assign(new Error("blip again"), { status: 503 });
+      }),
+      /blip again/,
+    );
+    assert.equal(pool.nextAvailableAt(), clock + 2_000);
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("TranslationKeyPool supports bounded retries on single-key pools and recovers after short cooldown", async () => {
+  const pool = new TranslationKeyPool(["single"], 1, 30_000, {
+    initialCooldownMs: 30,
+    maxWaitMs: 500,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    let attempts = 0;
+    const result = await pool.run(async (key) => {
+      attempts++;
+      if (attempts === 1) {
+        throw Object.assign(new Error("429"), {
+          status: 429,
+          headers: new Headers({ "Retry-After": "0.03" }),
+        });
+      }
+      return "translated:" + key;
+    });
+    assert.equal(result, "translated:single");
+    assert.equal(attempts, 2);
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("TranslationKeyPool drain() queues waiters during cooldown and dispose() cancels timers and rejects waiters immediately", async () => {
+  const pool = new TranslationKeyPool(["k1"], 1, 30_000, {
+    initialCooldownMs: 10_000,
+    maxWaitMs: 20_000,
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  await assert.rejects(
+    pool.run(async () => {
+      throw Object.assign(new Error("503"), { status: 503 });
+    }),
+    /503/,
+  );
+
+  // Queue two waiters while slot is in 10s cooldown (within 20s wait budget).
+  const startedAt = Date.now();
+  const w1 = pool.run(async () => "should-not-run-1");
+  const w2 = pool.run(async () => "should-not-run-2");
+
+  // Disposing immediately clears wake-up timer and rejects queued waiters without waiting 10s.
+  pool.dispose();
+  await assert.rejects(
+    w1,
+    (err) => err.disposed === true && err.retryable === true && typeof err.retryAt === "number",
+  );
+  await assert.rejects(
+    w2,
+    (err) => err.disposed === true && err.retryable === true && typeof err.retryAt === "number",
+  );
+  assert.ok(Date.now() - startedAt < 1_000, "dispose must reject waiters promptly");
+
+  // Non-retryable 400/401/403 errors fail fast with zero cooldown or retries even on single-key pool.
+  const fastFailPool = new TranslationKeyPool(["k1"], 1, 30_000, {
+    initialCooldownMs: 50,
+    maxWaitMs: 500,
+  });
+  try {
+    for (const status of [400, 401, 403]) {
+      let calls = 0;
+      await assert.rejects(
+        fastFailPool.run(async () => {
+          calls++;
+          throw Object.assign(new Error(`http ${status}`), { status });
+        }),
+        new RegExp(`http ${status}`),
+      );
+      assert.equal(calls, 1);
+      assert.equal(fastFailPool.nextAvailableAt(), 0);
+    }
+  } finally {
+    fastFailPool.dispose();
+  }
+});
+
+test("TranslationKeyPool enforces maxWaitMs deadline across backoff and Retry-After on multi-key failover", async () => {
+  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+    maxWaitMs: 10,
+  });
+  const startedKeys = [];
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      pool.run(async (key) => {
+        startedKeys.push(key);
+        throw Object.assign(new Error("rate limited"), {
+          status: 429,
+          retryAfterMs: 150,
+        });
+      }),
+      (err) =>
+        err.status === 429 &&
+        err.retryable === true &&
+        typeof err.retryAt === "number" &&
+        err.retryAt >= startedAt + 150,
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(
+      startedKeys,
+      ["key-a"],
+      "key-b must not start when backoff/Retry-After exceeds maxWaitMs",
+    );
+    assert.ok(
+      elapsed < 100,
+      `pool.run() must fail promptly within maxWaitMs instead of waiting for retryAfterMs, took ${elapsed}ms`,
+    );
+  } finally {
+    pool.dispose();
+  }
 });
 
 test("parseRetryAfterMs parses retryAfterMs, numeric retryAfter, Headers, plain-object headers, HTTP dates, and invalid values", () => {

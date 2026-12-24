@@ -611,6 +611,7 @@ async function mountUseClassroom({
   const keyPoolStubUrl = asModule(`
     export class TranslationKeyPool {
       constructor() {}
+      dispose() {}
     }
   `);
 

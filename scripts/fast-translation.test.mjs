@@ -16,6 +16,15 @@ async function compile(path) {
   ).outputText;
 }
 const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
+const retryAfterUrl = moduleUrl(await compile("../lib/retry-after.ts"));
+const { TranslationKeyPool } = await import(
+  moduleUrl(
+    (await compile("../lib/translation-key-pool.ts")).replace(
+      'from "./retry-after"',
+      "from " + JSON.stringify(retryAfterUrl),
+    ),
+  )
+);
 const {
   FastTranslator,
   completedContext,
@@ -27,10 +36,15 @@ const {
   isStandaloneSentence,
 } = await import(
     moduleUrl(
-      (await compile("../lib/fast-translation.ts")).replace(
-        'from "./semantic-translation"',
-        "from " + JSON.stringify(semanticUrl),
-      ),
+      (await compile("../lib/fast-translation.ts"))
+        .replace(
+          'from "./semantic-translation"',
+          "from " + JSON.stringify(semanticUrl),
+        )
+        .replace(
+          'from "./retry-after"',
+          "from " + JSON.stringify(retryAfterUrl),
+        ),
     )
   );
 const { applyReloadTranslationErrors, displaySegments } =
@@ -2107,3 +2121,562 @@ test("previousDisplayUnit joins split abbreviations before hasCompleteSentenceEn
     g.translator.dispose();
   }
 });
+
+test("FastTranslator schedules automatic post-cooldown recovery for retryable errors, keeps pending non-zero, and fast-fails 4xx", async () => {
+  let attempts = 0;
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: async (fragment) => {
+        if (fragment.id === "fatal") {
+          throw Object.assign(new Error("bad request"), { status: 400 });
+        }
+        attempts++;
+        if (attempts === 1) {
+          throw Object.assign(new Error("rate limited"), {
+            status: 429,
+            retryAfterMs: 30,
+          });
+        }
+        return "自动恢复译文";
+      },
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 20, recoveryMaxMs: 200, maxAutoRetries: 3 },
+  );
+  try {
+    f.append("fatal", "Bad request sentence.");
+    await delay();
+    assert.equal(f.errors.length, 1);
+    assert.deepEqual(f.errors[0][1], ["fatal"]);
+    assert.equal(f.errors[0][2], "draft");
+
+    f.append("ok1", "Transient rate limit sentence.");
+    await delay();
+    // While awaiting automatic recovery, pending draft count stays non-zero and no terminal error is emitted.
+    assert.equal(f.counts.at(-1)[0], 1);
+    assert.equal(f.errors.length, 1);
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(f.rows().find((r) => r.id === "ok1")?.chinese, "自动恢复译文");
+    assert.equal(attempts, 2);
+    assert.equal(f.counts.at(-1)[0], 0);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Scenario 1A: Single-key pool with HTTP 429 Retry-After completes all 25 burst segments with 0 permanent drops", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 300,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  let injected429 = false;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (!injected429) {
+            injected429 = true;
+            throw Object.assign(new Error("Too Many Requests"), {
+              status: 429,
+              headers: new Headers({ "Retry-After": "0.04" }),
+            });
+          }
+          const num = fragment.id.slice(1);
+          return `第 ${num} 段是完整句子。`;
+        }),
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 25, recoveryMaxMs: 200, finishDrainBudgetMs: 1_000 },
+  );
+  try {
+    const startedAt = Date.now();
+    for (let i = 1; i <= 25; i++) {
+      f.append(`s${i}`, `Segment number ${i} is a complete sentence.`);
+    }
+    await f.translator.finish();
+    const elapsed = Date.now() - startedAt;
+    assert.equal(injected429, true);
+    assert.equal(f.rows().length, 25);
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 25 segments must be translated with 0 permanent drops",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+    assert.ok(elapsed < 2_000, `expected recovery well under 30s blackout, got ${elapsed}ms`);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Scenario 1B: finish() called during HTTP 503 cooldown waits for recovery and completes all 6 segments with 0 gaps", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 20, // Force pool to reject into FastTranslator scheduled recovery
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const outageUntil = Date.now() + 90;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (Date.now() < outageUntil) {
+            throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+          }
+          const num = fragment.id.slice(1);
+          return `第 ${num} 句课堂恢复译文。`;
+        }),
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 30,
+      recoveryMaxMs: 200,
+      maxAutoRetries: 5,
+      finishDrainBudgetMs: 1_000,
+    },
+  );
+  try {
+    for (let i = 1; i <= 6; i++) {
+      f.append(`b${i}`, `Lecture sentence ${i} finishes cleanly.`);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    // During cooldown before finish(), pending count must stay non-zero (navigation guard active).
+    assert.ok(f.counts.at(-1)[0] > 0, "pending drafts must stay non-zero during cooldown recovery");
+
+    await f.translator.finish();
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 6 segments must be translated before finish() resolves",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+    assert.equal(f.counts.at(-1)[0], 0);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Scenario 1C: Two-key pool with 503 blip completes all 25 burst segments with 0 permanent drops", async () => {
+  const pool = new TranslationKeyPool(["k1", "k2"], 2, 30_000, {
+    initialCooldownMs: 40,
+    maxWaitMs: 300,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const blipUntil = Date.now() + 45;
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: (fragment) =>
+        pool.run(async () => {
+          if (Date.now() < blipUntil) {
+            throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+          }
+          const num = fragment.id.slice(1);
+          return `双密钥第 ${num} 句译文。`;
+        }),
+    },
+    [],
+    { debounce: 5, maxWait: 20, recoveryBaseMs: 25, recoveryMaxMs: 200, finishDrainBudgetMs: 1_000 },
+  );
+  try {
+    for (let i = 1; i <= 25; i++) {
+      f.append(`m${i}`, `Multi-key sentence ${i} is complete.`);
+    }
+    await f.translator.finish();
+    assert.equal(f.rows().length, 25);
+    assert.equal(
+      f.rows().filter((r) => !r.chinese).length,
+      0,
+      "all 25 segments must complete with 0 permanent drops",
+    );
+    assert.equal(
+      displaySegments(f.rows()).filter((r) => !r.chinese).length,
+      0,
+    );
+    assert.equal(f.errors.length, 0);
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("Prolonged outage exceeding finishDrainBudgetMs resolves within budget, sets translationError, and reports via onError", async () => {
+  const pool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    initialCooldownMs: 35,
+    maxWaitMs: 20,
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  const reportedIds = new Set();
+  const f = fixture(
+    {
+      concurrency: () => pool.concurrency,
+      translate: () =>
+        pool.run(async () => {
+          throw Object.assign(new Error("Provider down"), { status: 503 });
+        }),
+      onError: (message, ids, stage) => {
+        f.errors.push([message, ids, stage]);
+        for (const id of ids) reportedIds.add(id);
+        f.setRows(
+          f.rows().map((row) =>
+            ids.includes(row.id) ? { ...row, translationError: true } : row,
+          ),
+        );
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 30,
+      recoveryMaxMs: 200,
+      maxAutoRetries: 10,
+      finishDrainBudgetMs: 110,
+    },
+  );
+  try {
+    f.append("p1", "First outage sentence.");
+    f.append("p2", "Second outage sentence.");
+    f.append("p3", "Third outage sentence.");
+    await delay();
+
+    const finishStartedAt = Date.now();
+    await f.translator.finish();
+    const finishDuration = Date.now() - finishStartedAt;
+
+    assert.ok(
+      finishDuration < 500,
+      `finish() must resolve within bounded drain budget, took ${finishDuration}ms`,
+    );
+    assert.ok(f.errors.length > 0, "onError must be invoked when drain budget expires");
+    assert.deepEqual([...reportedIds].sort(), ["p1", "p2", "p3"]);
+    assert.ok(
+      f.rows().every((row) => row.translationError === true && row.chinese === ""),
+      "all untranslated segments must preserve translationError: true",
+    );
+    assert.ok(
+      ["p1", "p2", "p3"].every((id) => f.translator.has(id)),
+      "failed items remain tracked for explicit retry",
+    );
+  } finally {
+    f.translator.dispose();
+    pool.dispose();
+  }
+});
+
+test("FastTranslator.dispose() cancels active recovery timers and unblocks in-flight finish()", async () => {
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: async () => {
+        throw Object.assign(new Error("Service Unavailable"), {
+          status: 503,
+          retryAfterMs: 10_000,
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      recoveryBaseMs: 10_000,
+      recoveryMaxMs: 20_000,
+      maxAutoRetries: 3,
+      finishDrainBudgetMs: 15_000,
+    },
+  );
+  f.append("d1", "Disposed while recovering.");
+  await delay();
+  const startedAt = Date.now();
+  const finishing = f.translator.finish();
+  await delay();
+  f.translator.dispose();
+  await finishing;
+  assert.ok(
+    Date.now() - startedAt < 500,
+    "dispose() must unblock finish() immediately without waiting for recovery timer",
+  );
+});
+
+test("finish() bounds stalled in-flight recovery work, suppresses late writes, and reports timed-out IDs once", async () => {
+  // Case 1: stalled recovery resolves late after finishDrainBudgetMs
+  let calls = 0;
+  let resolveStalled;
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: () => {
+        calls++;
+        if (calls === 1) {
+          return Promise.reject(
+            Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 20,
+            }),
+          );
+        }
+        return new Promise((resolve) => {
+          resolveStalled = resolve;
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 65,
+    },
+  );
+  try {
+    f.append("r1", "Stalled recovery sentence.");
+    const startedAt = Date.now();
+    const finishPromise = f.translator.finish();
+    const outcome = await Promise.race([
+      finishPromise.then(() => "finished"),
+      new Promise((r) => setTimeout(() => r("timed-out-waiting"), 250)),
+    ]);
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(outcome, "finished", "finish() must settle within finishDrainBudgetMs");
+    assert.ok(elapsed < 220, `finish() took too long: ${elapsed}ms`);
+    assert.equal(calls, 2, "recovery attempt must have started before deadline");
+    assert.deepEqual(
+      f.counts.at(-1),
+      [0, false],
+      "onPending must drop to [0, false] once timed out",
+    );
+    assert.equal(f.errors.length, 1, "onError must fire once for timed-out ID");
+    assert.deepEqual(f.errors[0][1], ["r1"]);
+    assert.equal(f.errors[0][2], "draft");
+    assert.equal(f.drafts.length, 0);
+    assert.equal(f.rows()[0].chinese, "");
+
+    // Late resolution after timeout must be suppressed (no draft write, no extra error).
+    resolveStalled("迟到的恢复译文。");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(f.drafts.length, 0, "late response must not save a draft");
+    assert.equal(f.rows()[0].chinese, "", "late response must not mutate row chinese");
+    assert.equal(f.errors.length, 1, "onError must still have fired only once");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+
+  // Case 2: stalled recovery rejects late after finishDrainBudgetMs (must not duplicate onError)
+  let calls2 = 0;
+  let rejectStalled;
+  const g = fixture(
+    {
+      concurrency: () => 1,
+      translate: () => {
+        calls2++;
+        if (calls2 === 1) {
+          return Promise.reject(
+            Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 20,
+            }),
+          );
+        }
+        return new Promise((_, reject) => {
+          rejectStalled = reject;
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 65,
+    },
+  );
+  try {
+    g.append("r2", "Stalled recovery rejection sentence.");
+    await g.translator.finish();
+    assert.equal(calls2, 2);
+    assert.equal(g.errors.length, 1);
+    assert.deepEqual(g.errors[0][1], ["r2"]);
+
+    rejectStalled(Object.assign(new Error("late 503"), { status: 503 }));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      g.errors.length,
+      1,
+      "late rejection must not report timed-out ID a second time",
+    );
+    assert.deepEqual(g.counts.at(-1), [0, false]);
+  } finally {
+    g.translator.dispose();
+  }
+});
+
+test("finish() drains healthy slow bursts exceeding finishDrainBudgetMs without spurious timeout errors", async () => {
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        await new Promise((r) => setTimeout(r, 35));
+        const num = fragment.id.replace(/\D+/g, "");
+        return `第 ${num} 段慢速译文已完成。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 40,
+    },
+  );
+  try {
+    for (let i = 1; i <= 6; i++) {
+      f.append(`slow-${i}`, `Healthy slow segment ${i} finishes cleanly.`);
+    }
+    await f.translator.finish();
+    assert.equal(
+      f.errors.length,
+      0,
+      "Healthy slow drafts with zero failures must not be aborted by finishDrainBudgetMs",
+    );
+    assert.equal(f.rows().length, 6);
+    assert.ok(
+      f.rows().every((row) => row.chinese.includes("慢速译文已完成")),
+      "All healthy slow drafts must persist their translations",
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("finish() clears finishDeadline once transient recovery succeeds and keeps draining healthy backlog", async () => {
+  let rejectedFirst = false;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (!rejectedFirst && fragment.id === "0") {
+          rejectedFirst = true;
+          throw Object.assign(new Error("rate limited"), {
+            status: 429,
+            retryAfterMs: 8,
+          });
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        return `第 ${fragment.id} 句正常译文。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 114,
+    },
+  );
+  try {
+    for (let i = 0; i < 12; i++) {
+      f.append(String(i), `Standalone lecture sentence number ${i}.`);
+    }
+    await f.translator.finish();
+    assert.equal(rejectedFirst, true);
+    assert.equal(
+      f.errors.length,
+      0,
+      "transient recovery must not leave finishDeadline active to time out healthy items",
+    );
+    assert.equal(f.rows().length, 12);
+    assert.ok(
+      f.rows().every((row) => row.chinese === `第 ${row.id} 句正常译文。`),
+      "all 12 sentences including recovered ID 0 and healthy IDs 4-11 must persist",
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("finish() times out only stalled recovering work while continuing to drain healthy backlog", async () => {
+  let id0Calls = 0;
+  let resolveStalled;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (fragment.id === "0") {
+          id0Calls++;
+          if (id0Calls === 1) {
+            throw Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 10,
+            });
+          }
+          return new Promise((resolve) => {
+            resolveStalled = resolve;
+          });
+        }
+        await new Promise((r) => setTimeout(r, 35));
+        return `健康句 ${fragment.id} 译文。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 90,
+    },
+  );
+  try {
+    for (let i = 0; i < 8; i++) {
+      f.append(String(i), `Mixed backlog sentence number ${i}.`);
+    }
+    await f.translator.finish();
+    assert.equal(id0Calls, 2, "recovering item 0 must have started its retry");
+    assert.equal(
+      f.errors.length,
+      1,
+      "only the stalled recovering item should report an error",
+    );
+    assert.deepEqual(f.errors[0][1], ["0"]);
+    assert.equal(f.errors[0][2], "draft");
+    assert.equal(f.rows().find((r) => r.id === "0")?.chinese, "");
+    for (let i = 1; i < 8; i++) {
+      assert.equal(
+        f.rows().find((r) => r.id === String(i))?.chinese,
+        `健康句 ${i} 译文。`,
+        `healthy item ${i} must still drain cleanly`,
+      );
+    }
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    // Late resolution for timed-out recovering item 0 must still be suppressed.
+    resolveStalled("迟到的译文。");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(f.rows().find((r) => r.id === "0")?.chinese, "");
+    assert.equal(f.errors.length, 1);
+  } finally {
+    f.translator.dispose();
+  }
+});
+

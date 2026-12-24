@@ -196,9 +196,9 @@ async function loadModules() {
     .replaceAll('"./gemini-chunks"', JSON.stringify(geminiChunksUrl))
     .replaceAll('"./gemini-live"', JSON.stringify(geminiLiveUrl))
     .replaceAll('"./mic-capture"', JSON.stringify(micUrl));
-  const fastTranslationCode = (
-    await compileTs("lib/fast-translation.ts")
-  ).replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl));
+  const fastTranslationCode = (await compileTs("lib/fast-translation.ts"))
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl));
   const saveQueueCode = await compileTs("lib/save-queue.ts");
 
   globalThis.__ENDURANCE_TEST_DB__ = () => activeDb;
@@ -2901,6 +2901,7 @@ async function createSimulatedMatrixScenario({
     logMatrixReport,
     async cleanup() {
       translator.dispose();
+      keyPool.dispose();
       journal.close();
       await controller.cleanup();
       fake.restore();
@@ -3259,7 +3260,8 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 2 (Fault: Slow Translation Burst
 // ---------------------------------------------------------------------------
 // MATRIX 3 (Fault 3): Isolated HTTP 429 and 500 translation error burst
 // ---------------------------------------------------------------------------
-test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Translation Burst): exercises TranslationKeyPool rotation, cooldown exhaustion visibility, and post-cooldown recovery`, async () => {
+test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Translation Burst): exercises TranslationKeyPool rotation, transient cooldown recovery without terminal error, and budget-exceeded error visibility`, async () => {
+  // Part 1: Transient cooldown within wait/drain budget recovers automatically without a terminal draft error.
   let injectBurstErrors = true;
   let error429Injected = 0;
   let error500Injected = 0;
@@ -3293,8 +3295,8 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
     await ctx.controller.start();
     await ctx.clock.flushMicrotasks(12);
 
-    // Phase A: Both keys hit 429/500 during burst -> TranslationKeyPool cools down all keys,
-    // surfacing real failed translations in FastTranslator without masking them.
+    // Phase A: Both keys hit 429/500 during transient burst -> TranslationKeyPool cools down
+    // and FastTranslator retries automatically without surfacing a premature terminal draft error.
     const TOTAL_SEGMENTS = 12;
     for (let i = 0; i < 6; i++) {
       await ctx.clock.advance(400);
@@ -3308,22 +3310,20 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
       });
       await ctx.clock.flushMicrotasks(12);
     }
-    await ctx.clock.advance(3_000);
-    await ctx.clock.flushMicrotasks(16);
 
-    const failedDuringCooldown = ctx.translatorErrors.filter(
-      (e) => e.stage === "draft",
-    ).length;
     assert.ok(error429Injected >= 1, "HTTP 429 must be injected into TranslationKeyPool");
     assert.ok(error500Injected >= 1, "HTTP 500 must be injected into TranslationKeyPool");
-    assert.ok(
-      failedDuringCooldown >= 1,
-      "Cooldown exhaustion must surface real draft translation errors instead of masking them",
+    assert.equal(
+      ctx.translatorErrors.filter((e) => e.stage === "draft").length,
+      0,
+      "Transient cooldown within wait/retry budget must not surface a premature terminal draft error",
     );
 
-    // Phase B: Provider recovers and cooldown expires -> new segments translate and finish() recovers failed drafts
+    // Phase B: Provider recovers and cooldown expires -> queued/retrying segments recover automatically
+    // and post-burst segments translate cleanly without terminal errors.
     injectBurstErrors = false;
-    await ctx.clock.advance(11_000);
+    await ctx.clock.advance(3_000);
+    await ctx.clock.flushMicrotasks(16);
     for (let i = 6; i < TOTAL_SEGMENTS; i++) {
       await ctx.clock.advance(500);
       ctx.fake.emitFrame(0.35);
@@ -3345,6 +3345,9 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
     await ctx.clock.advance(2_000);
     assert.equal(await ctx.drainAllSaves(), true);
 
+    const transientDraftErrors = ctx.translatorErrors.filter(
+      (e) => e.stage === "draft",
+    ).length;
     const pendingJournalAtStop = (
       await ctx.journal.listPendingForClassroom(ctx.classroom.id)
     ).length;
@@ -3371,7 +3374,7 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
       peakQueueDepth: metrics.peakQueueDepth,
       peakDraftBacklog: metrics.peakDraftBacklog,
       reconnectRecoveryMs: null,
-      failedTranslations: failedDuringCooldown,
+      failedTranslations: transientDraftErrors,
       failedRecoveries: untranslatedAfterRecovery + (reopen.ok ? 0 : 1),
       quarantinedSegments: metrics.quarantinedCountTotal,
       pendingJournalAtStop,
@@ -3382,9 +3385,22 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
     assert.equal(report.reopenedSqliteSegments, TOTAL_SEGMENTS);
     assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
     assert.equal(
+      report.failedTranslations,
+      0,
+      "Transient cooldown recovery must succeed without reporting a terminal draft error",
+    );
+    assert.equal(
       report.failedRecoveries,
       0,
-      "All failed translations must recover via translator.finish() after cooldown expires",
+      "All transient 429/500 drafts must recover automatically after cooldown expires",
+    );
+    assert.ok(
+      reopen.dbRows.every(
+        (row) =>
+          row.chinese.startsWith("恢复译文：") ||
+          row.chinese.startsWith("润色"),
+      ),
+      "Every segment must persist its recovered translation after transient cooldown",
     );
     assert.equal(report.pendingJournalAtStop, 0);
     assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
@@ -3392,6 +3408,94 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
     ctx.logMatrixReport(report);
   } finally {
     await ctx.cleanup();
+  }
+
+  // Part 2: Cooldown exceeding wait/drain budget must still surface a real draft translation error.
+  let budget429Injected = 0;
+  let budget503Injected = 0;
+  const budgetCtx = await createSimulatedMatrixScenario({
+    name: "translation-cooldown-budget-exceeded",
+    seed: 0x20031,
+    translationKeys: ["budget-key-1", "budget-key-2"],
+    translationConcurrency: 2,
+    translationCooldownMs: 30_000,
+    translateHandler: async ({ key }) => {
+      if (key === "budget-key-1") {
+        budget429Injected++;
+        const err = new Error("Simulated prolonged HTTP 429 rate limit");
+        err.status = 429;
+        err.headers = { "Retry-After": "25" };
+        throw err;
+      }
+      budget503Injected++;
+      const err = new Error("Simulated prolonged HTTP 503 outage");
+      err.status = 503;
+      err.headers = { "Retry-After": "25" };
+      throw err;
+    },
+  });
+
+  try {
+    await budgetCtx.controller.start();
+    await budgetCtx.clock.flushMicrotasks(12);
+
+    const BUDGET_SEGMENTS = 4;
+    for (let i = 0; i < BUDGET_SEGMENTS; i++) {
+      await budgetCtx.clock.advance(400);
+      budgetCtx.fake.emitFrame(0.35);
+      budgetCtx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Cooldown budget segment ${i + 1}: Provider Retry-After exceeds wait and finish drain budgets.`,
+          },
+        },
+      });
+      await budgetCtx.clock.flushMicrotasks(12);
+    }
+
+    await awaitWithClock(budgetCtx.clock, budgetCtx.controller.stop(), {
+      stepMs: 200,
+    });
+    await awaitWithClock(budgetCtx.clock, budgetCtx.translator.finish(), {
+      stepMs: 200,
+      maxVirtualMs: 30_000,
+    });
+    await budgetCtx.clock.advance(1_000);
+    assert.equal(await budgetCtx.drainAllSaves(), true);
+
+    const exhaustedDraftErrors = budgetCtx.translatorErrors.filter(
+      (e) => e.stage === "draft",
+    );
+    const failedSegmentCount = budgetCtx
+      .getSegments()
+      .filter((s) => s.translationError === true).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: budgetCtx.sqliteSession,
+      owner: budgetCtx.owner,
+      classroomId: budgetCtx.classroom.id,
+      captured: budgetCtx.captured,
+      acknowledgedById: budgetCtx.acknowledgedById,
+    });
+
+    assert.ok(budget429Injected >= 1, "HTTP 429 must be injected in budget-exceeded scenario");
+    assert.ok(budget503Injected >= 1, "HTTP 503 must be injected in budget-exceeded scenario");
+    assert.ok(
+      exhaustedDraftErrors.length >= 1,
+      "Cooldown exceeding wait/drain budget must surface real draft translation errors instead of masking them",
+    );
+    assert.ok(
+      exhaustedDraftErrors.some((e) => e.ids.length > 0 && Boolean(e.message)),
+      "Surfaced draft error must include affected segment IDs and a non-empty message",
+    );
+    assert.equal(
+      failedSegmentCount,
+      BUDGET_SEGMENTS,
+      "All untranslated segments exceeding cooldown budget must be marked with translationError: true",
+    );
+    assert.equal(reopen.sqliteTotalRows, BUDGET_SEGMENTS);
+    assert.equal(reopen.ok, true, reopen.mismatches.join("; "));
+  } finally {
+    await budgetCtx.cleanup();
   }
 });
 
