@@ -156,18 +156,52 @@ export async function runRecordsMediaImport(
   let segments: Segment[] = [];
   let lastOffset = 0;
   const acknowledgedIds = new Set<string>();
-  const pendingSaveIds = new Set<string>();
+  const recoverablePendingIds = new Set<string>();
+  const inFlightSaveIds = new Set<string>();
   const failedTranslationIds = new Set<string>();
+  const unpersistedTranslationIds = new Set<string>();
+  const unpersistedSegmentIds = new Set<string>();
   let latestPreview: ImportPreview | undefined;
   let currentChunk = 0;
   let completedChunks = 0;
 
-  const getCounts = () => ({
-    savedSegments: acknowledgedIds.size,
-    queuedSegments: pendingSaveIds.size,
-    failedTranslations: failedTranslationIds.size,
-    transcribedSegments: segments.length,
-  });
+  const canPersistToReloadableJournal = async (): Promise<boolean> => {
+    if (!ownsJournal) return true;
+    if (typeof activeJournal.isDurable !== "function") return false;
+    try {
+      return await activeJournal.isDurable();
+    } catch {
+      return false;
+    }
+  };
+
+  const hasUnacknowledgedSave = (id: string): boolean =>
+    recoverablePendingIds.has(id) ||
+    inFlightSaveIds.has(id) ||
+    unpersistedTranslationIds.has(id) ||
+    unpersistedSegmentIds.has(id);
+
+  const getCounts = (options?: { includeInFlight?: boolean }) => {
+    const includeInFlight = options?.includeInFlight ?? true;
+    const queued = new Set<string>(recoverablePendingIds);
+    if (includeInFlight) {
+      for (const id of inFlightSaveIds) {
+        queued.add(id);
+      }
+    }
+    const failed = new Set<string>(failedTranslationIds);
+    for (const id of unpersistedTranslationIds) {
+      failed.add(id);
+    }
+    return {
+      savedSegments: acknowledgedIds.size,
+      queuedSegments: queued.size,
+      failedTranslations: failed.size,
+      unpersistedTranslations: unpersistedTranslationIds.size,
+      unpersistedSegments: unpersistedSegmentIds.size,
+      transcribedSegments: segments.length,
+    };
+  };
 
   const keys = translationKeys(settings);
   const pool = new TranslationKeyPool(
@@ -186,7 +220,9 @@ export async function runRecordsMediaImport(
         seqById.set(normalized.id, seq);
       }
       latestVersionById.set(normalized.id, version);
-      pendingSaveIds.add(normalized.id);
+      inFlightSaveIds.add(normalized.id);
+      unpersistedTranslationIds.delete(normalized.id);
+      unpersistedSegmentIds.delete(normalized.id);
       return {
         key: journalKey(classroomId, normalized.id),
         classroomId,
@@ -196,36 +232,87 @@ export async function runRecordsMediaImport(
         updatedAt: Date.now(),
       };
     });
+    const persistedById = new Map<string, boolean>();
     const persistPromise = trackJournalOp(
-      Promise.all(
-        entries.map((entry) =>
-          activeJournal.putPending(entry).catch(() => undefined),
-        ),
-      ),
+      (async () => {
+        const reloadable = await canPersistToReloadableJournal();
+        await Promise.all(
+          entries.map(async (entry) => {
+            if (!reloadable) {
+              persistedById.set(entry.segment.id, false);
+              if (latestVersionById.get(entry.segment.id) === entry.version) {
+                recoverablePendingIds.delete(entry.segment.id);
+              }
+              return;
+            }
+            try {
+              await activeJournal.putPending(entry);
+              persistedById.set(entry.segment.id, true);
+              if (latestVersionById.get(entry.segment.id) === entry.version) {
+                recoverablePendingIds.add(entry.segment.id);
+              }
+            } catch {
+              persistedById.set(entry.segment.id, false);
+              if (latestVersionById.get(entry.segment.id) === entry.version) {
+                recoverablePendingIds.delete(entry.segment.id);
+              }
+            }
+          }),
+        );
+      })(),
     );
     const step = saveChain
       .catch(() => {})
       .then(async () => {
         await persistPromise;
-        await saveSegmentBatch(
-          classroomId,
-          entries.map((entry) => entry.segment),
-          signal,
-        );
-        await trackJournalOp(
-          Promise.all(
-            entries.map((entry) =>
-              activeJournal
-                .ackPending(classroomId, entry.segment.id, entry.version)
-                .catch(() => undefined),
+        try {
+          await saveSegmentBatch(
+            classroomId,
+            entries.map((entry) => entry.segment),
+            signal,
+          );
+          await trackJournalOp(
+            Promise.all(
+              entries.map((entry) =>
+                persistedById.get(entry.segment.id)
+                  ? activeJournal
+                      .ackPending(classroomId, entry.segment.id, entry.version)
+                      .catch(() => undefined)
+                  : Promise.resolve(),
+              ),
             ),
-          ),
-        );
-        for (const entry of entries) {
-          if (latestVersionById.get(entry.segment.id) === entry.version) {
-            pendingSaveIds.delete(entry.segment.id);
+          );
+          for (const entry of entries) {
+            if (latestVersionById.get(entry.segment.id) === entry.version) {
+              recoverablePendingIds.delete(entry.segment.id);
+              unpersistedTranslationIds.delete(entry.segment.id);
+              unpersistedSegmentIds.delete(entry.segment.id);
+            }
+            acknowledgedIds.add(entry.segment.id);
           }
-          acknowledgedIds.add(entry.segment.id);
+        } catch (err) {
+          for (const entry of entries) {
+            if (latestVersionById.get(entry.segment.id) === entry.version) {
+              if (!persistedById.get(entry.segment.id)) {
+                recoverablePendingIds.delete(entry.segment.id);
+                if (
+                  acknowledgedIds.has(entry.segment.id) &&
+                  Boolean(entry.segment.chinese)
+                ) {
+                  unpersistedTranslationIds.add(entry.segment.id);
+                } else if (!acknowledgedIds.has(entry.segment.id)) {
+                  unpersistedSegmentIds.add(entry.segment.id);
+                }
+              }
+            }
+          }
+          throw err;
+        } finally {
+          for (const entry of entries) {
+            if (latestVersionById.get(entry.segment.id) === entry.version) {
+              inFlightSaveIds.delete(entry.segment.id);
+            }
+          }
         }
       });
     saveChain = step;
@@ -344,7 +431,7 @@ export async function runRecordsMediaImport(
       if (!snapshotMatches(segments, window.expected)) return false;
       await saveChain.catch(() => {});
       if (signal.aborted) return false;
-      if (window.expected.some((row) => pendingSaveIds.has(row.id))) {
+      if (window.expected.some((row) => hasUnacknowledgedSave(row.id))) {
         throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
       }
       if (!snapshotMatches(segments, window.expected)) return false;
@@ -476,10 +563,12 @@ export async function runRecordsMediaImport(
     if (cancelled) {
       translator.dispose();
     }
-    const finalCounts = getCounts();
+    const finalCounts = getCounts({ includeInFlight: false });
     const finalPhase: "completed" | "partial" | "cancelled" = cancelled
       ? "cancelled"
-      : finalCounts.queuedSegments > 0 || finalCounts.failedTranslations > 0
+      : finalCounts.queuedSegments > 0 ||
+          finalCounts.failedTranslations > 0 ||
+          finalCounts.unpersistedSegments > 0
         ? "partial"
         : "completed";
 
@@ -503,7 +592,7 @@ export async function runRecordsMediaImport(
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
       translator.dispose();
-      const cancelCounts = getCounts();
+      const cancelCounts = getCounts({ includeInFlight: false });
       onProgress({
         phase: "cancelled",
         durationSeconds: decoded.durationSeconds,

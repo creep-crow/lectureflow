@@ -3342,3 +3342,348 @@ test("useClassroom importMedia({destination:'new'}) refuses switching when class
     h.unmount();
   }
 });
+
+test("useClassroom.importMedia guards append when translation is pending, preserves translator on early cancel, and does not block on unrelated classroom saves", async () => {
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const deferredMediaImportUrl = asModule(`
+    export function isAbortError(err) {
+      return Boolean(err && (err.name === "AbortError" || err.code === "ABORT_ERR"));
+    }
+    export async function decodeAndResampleMedia() {
+      if (typeof globalThis.__onAppendDecode === "function") {
+        await globalThis.__onAppendDecode();
+      }
+      return {
+        pcm: new Uint8Array(16000 * 2),
+        sampleRate: 16000,
+        durationSeconds: 1,
+      };
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          startSample: 0,
+          endSample: pcm.length / 2,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm,
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ signal }) {
+      if (typeof globalThis.__onAppendTranscribe === "function") {
+        return await globalThis.__onAppendTranscribe(signal);
+      }
+      return {
+        totalChunks: 1,
+        completedChunks: 1,
+        cancelled: false,
+        emittedChunks: 0,
+      };
+    }
+  `);
+
+  const trackingTranslatorUrl = asModule(`
+    globalThis.__appendTranslatorDisposed = 0;
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        this.pending = 0;
+        this.ids = new Set();
+      }
+      has(id) {
+        return this.ids.has(id);
+      }
+      append(frag) {
+        this.ids.add(frag.id);
+        this.pending++;
+        this.opts.onPending(this.pending, false);
+        Promise.resolve(this.opts.translate(frag, [], [])).then(
+          (res) => {
+            if (this.disposed) return;
+            const text = typeof res === "string" ? res : res.translation;
+            this.opts.onDraft(frag, text);
+            this.pending = Math.max(0, this.pending - 1);
+            this.opts.onPending(this.pending, false);
+          },
+          () => {
+            if (this.disposed) return;
+            this.pending = Math.max(0, this.pending - 1);
+            this.opts.onPending(this.pending, false);
+          },
+        );
+      }
+      finish() {
+        return Promise.resolve();
+      }
+      retry(frag) {
+        this.append(frag);
+      }
+      retryRefinement(id) {
+        this.opts.onPending(this.pending, true);
+        Promise.resolve(
+          this.opts.refine({
+            fragments: [{ id, text: "Ongoing retranslation in classroom A." }],
+            drafts: ["课堂 A 正在进行的译文。"],
+            context: [],
+            expected: [],
+          }),
+        ).then(
+          () => {
+            if (this.disposed) return;
+            this.opts.onPending(this.pending, false);
+          },
+          () => {
+            if (this.disposed) return;
+            this.opts.onPending(this.pending, false);
+          },
+        );
+      }
+      dispose() {
+        this.disposed = true;
+        globalThis.__appendTranslatorDisposed++;
+      }
+    }
+    export function applyRefinement(rows) { return rows; }
+    export function snapshotMatches() { return true; }
+  `);
+
+  const unrelatedPendingJournalUrl = asModule(`
+    export function journalKey(classroomId, segmentId) {
+      return classroomId + ":" + segmentId;
+    }
+    export function filterQuarantinedForClassroom(list, classroomId) {
+      return list.filter((item) => item.classroomId === classroomId);
+    }
+    export function findSupersededPendingEntries() { return []; }
+    export function groupOrphanedQuarantined() { return []; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function createSegmentJournal() {
+      const pending = [
+        {
+          key: "cls-unrelated:seg-u1",
+          classroomId: "cls-unrelated",
+          segment: {
+            id: "seg-u1",
+            english: "Pending in unrelated classroom",
+            chinese: "",
+            offset_ms: 1000,
+          },
+          version: 1,
+          seq: 1,
+          updatedAt: Date.now(),
+        },
+      ];
+      return {
+        async putPending() {},
+        async ackPending() {},
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return pending; },
+        async listPendingForClassroom(id) {
+          return pending.filter((p) => p.classroomId === id);
+        },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+
+  let resolveTranslationA;
+  let createdCount = 0;
+  const classroomA = {
+    id: "cls-A",
+    title: "Classroom A",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const segA = {
+    id: "seg-a1",
+    offset_ms: 1000,
+    english: "Ongoing retranslation in classroom A.",
+    chinese: "",
+    translationError: true,
+  };
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: deferredMediaImportUrl,
+    fastTranslationModuleUrl: trackingTranslatorUrl,
+    segmentJournalModuleUrl: unrelatedPendingJournalUrl,
+    readFullClassroomImpl: async (id) => {
+      if (id === "cls-A") {
+        return {
+          classroom: { ...classroomA },
+          segments: [{ ...segA }],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return { classroom: null, segments: [], analyses: [], nextCursor: null };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        createdCount++;
+        return {
+          id: `cls-new-${createdCount}`,
+          title: "New Classroom",
+          notes: "",
+          revision: 1,
+        };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [{ ...classroomA }] };
+      }
+      if (path.includes("/cls-unrelated/segments")) {
+        throw Object.assign(new Error("offline"), { status: 503 });
+      }
+      return { ok: true };
+    },
+    translationApiImpl: async (path) => {
+      if (path === "/api/translate") {
+        return new Promise((resolve) => {
+          resolveTranslationA = () =>
+            resolve({ translation: "课堂 A 正在进行的译文。" });
+        });
+      }
+      if (path === "/api/translate/segments") {
+        return new Promise((resolve) => {
+          resolveTranslationA = () => resolve({ groups: [] });
+        });
+      }
+      return { groups: [] };
+    },
+  });
+
+  try {
+    await tick();
+    await tick();
+    h.flushRender();
+    globalThis.__appendTranslatorDisposed = 0;
+
+    // Load classroom A even though unrelated classroom has a pending save in queue.current.
+    const loaded = await h.current.loadClassroom("cls-A");
+    assert.equal(loaded, true, "unrelated classroom pending save must not block loading classroom A");
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.current.id, "cls-A");
+
+    // 1. Start ongoing retranslation in classroom A -> translationPending = 1.
+    h.current.retryTranslation(h.current.rawSegments[0]);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 1);
+
+    // Appending to classroom A while translation is pending must be refused at entry.
+    await assert.rejects(
+      () =>
+        h.current.importMedia({
+          file: { name: "append.mp3", size: 1024, type: "audio/mpeg" },
+          title: "Append",
+          destination: "current",
+          onProgress: () => {},
+        }),
+      /翻译任务/,
+    );
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 1);
+    assert.equal(globalThis.__appendTranslatorDisposed, 0);
+
+    // Finish A's translation cleanly.
+    resolveTranslationA();
+    await tick();
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 0);
+
+    // 2. Retranslation starts during async decode of an append import -> refused before transcribing without disposing translator!
+    let releaseDecode;
+    globalThis.__onAppendDecode = () =>
+      new Promise((resolve) => {
+        releaseDecode = resolve;
+      });
+    const appendPromise = h.current.importMedia({
+      file: { name: "append-mid.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Append Mid",
+      destination: "current",
+      onProgress: () => {},
+    });
+    await tick();
+    h.flushRender();
+    h.current.retryTranslation(h.current.rawSegments[0]);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 1);
+    releaseDecode();
+    await assert.rejects(() => appendPromise, /翻译任务/);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 1);
+    assert.equal(globalThis.__appendTranslatorDisposed, 0);
+
+    resolveTranslationA();
+    await tick();
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 0);
+
+    // 3. Cancel append before first chunk returns (transcribedSegments=0) must NOT dispose existing classroom translator.
+    delete globalThis.__onAppendDecode;
+    globalThis.__onAppendTranscribe = (signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () =>
+            resolve({
+              totalChunks: 1,
+              completedChunks: 0,
+              cancelled: true,
+              emittedChunks: 0,
+            }),
+          { once: true },
+        );
+      });
+    const cancelAppendPromise = h.current.importMedia({
+      file: { name: "append-cancel.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Append Cancel",
+      destination: "current",
+      onProgress: () => {},
+    });
+    await tick();
+    h.current.cancelImport();
+    const cancelAppendRes = await cancelAppendPromise;
+    assert.equal(cancelAppendRes.phase, "cancelled");
+    assert.equal(cancelAppendRes.transcribedSegments, 0);
+    assert.equal(
+      globalThis.__appendTranslatorDisposed,
+      0,
+      "cancelling before first chunk returns must not dispose classroom translator",
+    );
+
+    // 4. Unrelated classroom pending save must NOT block importMedia({ destination: "new" }) from classroom A.
+    delete globalThis.__onAppendTranscribe;
+    const newImportRes = await h.current.importMedia({
+      file: { name: "new-ok.mp3", size: 1024, type: "audio/mpeg" },
+      title: "New Allowed",
+      destination: "new",
+      onProgress: () => {},
+    });
+    assert.equal(newImportRes.phase, "completed");
+    assert.equal(newImportRes.classroomId, "cls-new-1");
+    assert.equal(createdCount, 1);
+  } finally {
+    delete globalThis.__onAppendDecode;
+    delete globalThis.__onAppendTranscribe;
+    delete globalThis.__appendTranslatorDisposed;
+    h.unmount();
+  }
+});

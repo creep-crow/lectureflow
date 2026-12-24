@@ -470,8 +470,12 @@ export type ImportProgressEvent = {
   savedSegments: number;
   /** Segments transcribed locally and queued for sync, not yet acknowledged. */
   queuedSegments?: number;
-  /** Segments whose draft or refinement translation failed. */
+  /** Segments whose draft or refinement translation failed or could not be persisted. */
   failedTranslations?: number;
+  /** Segments whose English text is saved on the server but whose translation could not be persisted to server or reloadable local storage. */
+  unpersistedTranslations?: number;
+  /** Segments that failed server save and could not be persisted to reloadable local storage. */
+  unpersistedSegments?: number;
   /** Total segments transcribed so far. */
   transcribedSegments?: number;
   preview?: ImportPreview;
@@ -482,10 +486,14 @@ export type ImportRunResult = {
   phase: "completed" | "partial" | "cancelled";
   /** Segments acknowledged by POST /api/classrooms/[id]/segments. */
   savedSegments: number;
-  /** Segments still queued for sync and not yet acknowledged by the server. */
+  /** Segments still queued for sync in a reloadable journal and not yet acknowledged by the server. */
   queuedSegments: number;
-  /** Segments whose draft or refinement translation failed. */
+  /** Segments whose draft or refinement translation failed or could not be persisted. */
   failedTranslations: number;
+  /** Segments whose English text is saved on the server but whose translation could not be persisted to server or reloadable local storage. */
+  unpersistedTranslations?: number;
+  /** Segments that failed server save and could not be persisted to reloadable local storage. */
+  unpersistedSegments?: number;
   /** Total segments transcribed during this import run. */
   transcribedSegments: number;
   cancelled: boolean;

@@ -39,6 +39,7 @@ export type ImportMediaDialogProps = {
   onOpenChange: (open: boolean) => void;
   currentClassroomTitle?: string | null;
   canAppendCurrent?: boolean;
+  appendCurrentDisabledReason?: string;
   canCreateNew?: boolean;
   createNewDisabledReason?: string;
   missingGeminiKey?: boolean;
@@ -66,6 +67,8 @@ export type ImportProgressState = {
   savedSegments: number;
   queuedSegments: number;
   failedTranslations: number;
+  unpersistedTranslations?: number;
+  unpersistedSegments?: number;
   transcribedSegments: number;
   preview?: ImportPreview;
 };
@@ -78,6 +81,8 @@ const INITIAL_PROGRESS: ImportProgressState = {
   savedSegments: 0,
   queuedSegments: 0,
   failedTranslations: 0,
+  unpersistedTranslations: 0,
+  unpersistedSegments: 0,
   transcribedSegments: 0,
 };
 
@@ -116,6 +121,9 @@ function buildOutcomeBreakdown(progress: ImportProgressState): string[] {
   }
   if (progress.queuedSegments > 0) {
     parts.push(`待同步 ${progress.queuedSegments} 段`);
+  }
+  if ((progress.unpersistedSegments ?? 0) > 0) {
+    parts.push(`未保存 ${progress.unpersistedSegments} 段`);
   }
   if (progress.failedTranslations > 0) {
     parts.push(`翻译失败 ${progress.failedTranslations} 段`);
@@ -165,6 +173,17 @@ export function progressStatusCopy(progress: ImportProgressState): string {
 
 export function progressWarningNotice(progress: ImportProgressState): string {
   if (progress.phase !== "partial") return "";
+  const unpersistedTranslations = progress.unpersistedTranslations ?? 0;
+  const unpersistedSegments = progress.unpersistedSegments ?? 0;
+  if (unpersistedTranslations > 0) {
+    if (progress.queuedSegments > 0) {
+      return "部分片段已暂存本地同步队列，另有部分片段的英文原文已保存到服务端，但中文译文未能保存且本地存储不可用。请在恢复连接后重试同步，并在课堂中重新翻译缺失译文。";
+    }
+    return "英文原文已保存到服务端，但部分中文译文未能保存且本地存储不可用，无法自动重试同步。请打开课堂后点击重新翻译。";
+  }
+  if (unpersistedSegments > 0) {
+    return "部分片段未能保存到服务端，且浏览器本地存储不可用，无法暂存本地重试队列。请恢复网络后重新导入。";
+  }
   if (progress.queuedSegments > 0 && progress.failedTranslations > 0) {
     return "部分片段尚未确认保存到服务端，已暂存本地同步队列，另有部分译文生成失败。原文均已保留，请在恢复网络后重试同步或重试翻译。";
   }
@@ -182,10 +201,7 @@ export function resolveEffectiveImportDestination(
   canCreateNew: boolean,
   canAppendCurrent: boolean,
 ): ImportDestination {
-  if (destination === "new" && !canCreateNew && canAppendCurrent) {
-    return "current";
-  }
-  if (destination === "current" && !canAppendCurrent) {
+  if (destination === "current" && !canAppendCurrent && canCreateNew) {
     return "new";
   }
   return destination;
@@ -196,6 +212,7 @@ export function ImportMediaDialog({
   onOpenChange,
   currentClassroomTitle,
   canAppendCurrent = false,
+  appendCurrentDisabledReason,
   canCreateNew = true,
   createNewDisabledReason,
   missingGeminiKey = false,
@@ -226,9 +243,13 @@ export function ImportMediaDialog({
     canAppendCurrent,
   );
   const createNewBlocked = effectiveDestination === "new" && !canCreateNew;
+  const appendCurrentBlocked =
+    effectiveDestination === "current" && !canAppendCurrent;
   const transitionGuardMessage =
     createNewDisabledReason ||
     "当前课堂仍有未保存内容或进行中的翻译任务，请等待同步完成后再新建课堂。";
+  const appendGuardMessage =
+    appendCurrentDisabledReason || "当前页面没有可追加的活跃课堂";
 
   function resetDialogState() {
     setSelectedFile(null);
@@ -279,6 +300,10 @@ export function ImportMediaDialog({
       setErrorMessage(transitionGuardMessage);
       return;
     }
+    if (appendCurrentBlocked) {
+      setErrorMessage(appendGuardMessage);
+      return;
+    }
     if (effectiveDestination === "new" && !title.trim()) {
       setErrorMessage("请填写课堂标题。");
       return;
@@ -307,6 +332,8 @@ export function ImportMediaDialog({
             savedSegments: event.savedSegments,
             queuedSegments: event.queuedSegments ?? 0,
             failedTranslations: event.failedTranslations ?? 0,
+            unpersistedTranslations: event.unpersistedTranslations ?? 0,
+            unpersistedSegments: event.unpersistedSegments ?? 0,
             transcribedSegments: event.transcribedSegments ?? event.savedSegments,
             preview: event.preview,
           });
@@ -317,7 +344,8 @@ export function ImportMediaDialog({
         ? "cancelled"
         : result.phase === "partial" ||
             result.queuedSegments > 0 ||
-            result.failedTranslations > 0
+            result.failedTranslations > 0 ||
+            (result.unpersistedSegments ?? 0) > 0
           ? "partial"
           : "completed";
       setProgress((prev) => ({
@@ -327,6 +355,8 @@ export function ImportMediaDialog({
         savedSegments: result.savedSegments,
         queuedSegments: result.queuedSegments,
         failedTranslations: result.failedTranslations,
+        unpersistedTranslations: result.unpersistedTranslations ?? 0,
+        unpersistedSegments: result.unpersistedSegments ?? 0,
         transcribedSegments: result.transcribedSegments,
       }));
       if (nextPhase === "completed" || nextPhase === "partial") {
@@ -351,6 +381,7 @@ export function ImportMediaDialog({
     showProgress &&
     (progress.savedSegments > 0 ||
       progress.queuedSegments > 0 ||
+      (progress.unpersistedSegments ?? 0) > 0 ||
       progress.failedTranslations > 0);
   const preview = progress.preview;
   const resolvedChinese = preview
@@ -368,6 +399,7 @@ export function ImportMediaDialog({
     !selectedFile ||
     isRunning ||
     createNewBlocked ||
+    appendCurrentBlocked ||
     (effectiveDestination === "new" && !title.trim());
 
   return (
@@ -527,7 +559,7 @@ export function ImportMediaDialog({
                   title={
                     canAppendCurrent
                       ? `追加到当前课堂：${currentClassroomTitle || ""}`
-                      : "当前页面没有可追加的活跃课堂"
+                      : appendGuardMessage
                   }
                   onClick={() => {
                     if (canAppendCurrent) setDestination("current");
@@ -540,18 +572,22 @@ export function ImportMediaDialog({
           </div>
 
           {/* Classroom Transition Guard Notice */}
-          {!canCreateNew && !isRunning && !errorMessage && (
-            <div className="import-alert is-warning" role="status">
-              <AlertCircle size={16} aria-hidden="true" />
-              <div className="import-alert-copy">
-                <span>
-                  {canAppendCurrent
-                    ? `${transitionGuardMessage} 当前可先追加到现有课堂。`
-                    : transitionGuardMessage}
-                </span>
+          {(createNewBlocked || appendCurrentBlocked) &&
+            !isRunning &&
+            !errorMessage && (
+              <div className="import-alert is-warning" role="status">
+                <AlertCircle size={16} aria-hidden="true" />
+                <div className="import-alert-copy">
+                  <span>
+                    {appendCurrentBlocked
+                      ? appendGuardMessage
+                      : canAppendCurrent
+                        ? `${transitionGuardMessage} 如需立即导入，可手动切换为“追加到当前课堂”。`
+                        : transitionGuardMessage}
+                  </span>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
           {/* Missing Gemini Key Notice */}
           {missingGeminiKey && !errorMessage && (
@@ -660,6 +696,11 @@ export function ImportMediaDialog({
                   {progress.queuedSegments > 0 && (
                     <span className="import-status-chip is-queued">
                       待同步 {progress.queuedSegments} 段
+                    </span>
+                  )}
+                  {(progress.unpersistedSegments ?? 0) > 0 && (
+                    <span className="import-status-chip is-failed">
+                      未保存 {progress.unpersistedSegments} 段
                     </span>
                   )}
                   {progress.failedTranslations > 0 && (

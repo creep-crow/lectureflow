@@ -335,7 +335,25 @@ export default function Home() {
       c.unsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
-    canAppendImportToCurrent = Boolean(c.current && !c.demo),
+    canAppendImportToCurrent = Boolean(
+      c.current &&
+        !c.demo &&
+        !recording &&
+        !c.importing &&
+        !c.busy &&
+        c.translationPending === 0,
+    ),
+    appendCurrentImportDisabledReason = !c.current || c.demo
+      ? "当前页面没有可追加的活跃课堂"
+      : recording
+        ? "正在录音，请先停止听讲后再追加导入。"
+        : c.importing
+          ? "正在导入音视频，请等待完成或取消。"
+          : c.busy
+            ? "正在加载课堂数据，请稍候再试。"
+            : c.translationPending > 0
+              ? "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。"
+              : "",
     importTransitionDisabledReason = recording
       ? "正在录音，请先停止听讲后再新建课堂导入。"
       : c.importing
@@ -1648,6 +1666,7 @@ export default function Home() {
         onOpenChange={setImportOpen}
         currentClassroomTitle={c.demo ? null : c.current?.title}
         canAppendCurrent={canAppendImportToCurrent}
+        appendCurrentDisabledReason={appendCurrentImportDisabledReason}
         canCreateNew={!locked}
         createNewDisabledReason={importTransitionDisabledReason}
         missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}

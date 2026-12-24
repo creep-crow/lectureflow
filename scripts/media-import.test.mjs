@@ -942,10 +942,30 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   assert.match(progressStatusCopy(translationOnly), /翻译失败 1 段/);
   assert.match(progressWarningNotice(translationOnly), /重试翻译/);
 
-  // Classroom transition guard destination resolution
-  assert.equal(resolveEffectiveImportDestination("new", false, true), "current");
+  const unpersistedTranslation = {
+    phase: "partial",
+    completedChunks: 1,
+    currentChunk: 1,
+    totalChunks: 1,
+    savedSegments: 1,
+    queuedSegments: 0,
+    failedTranslations: 1,
+    unpersistedTranslations: 1,
+    unpersistedSegments: 0,
+    transcribedSegments: 1,
+  };
+  assert.match(progressStatusCopy(unpersistedTranslation), /已确认保存 1 段/);
+  assert.match(progressStatusCopy(unpersistedTranslation), /翻译失败 1 段/);
+  assert.doesNotMatch(progressStatusCopy(unpersistedTranslation), /待同步/);
+  assert.match(progressWarningNotice(unpersistedTranslation), /英文原文已保存到服务端/);
+  assert.match(progressWarningNotice(unpersistedTranslation), /重新翻译/);
+  assert.doesNotMatch(progressWarningNotice(unpersistedTranslation), /已暂存本地同步队列/);
+
+  // Classroom transition guard destination resolution (never silently flips "new" to "current")
+  assert.equal(resolveEffectiveImportDestination("new", false, true), "new");
   assert.equal(resolveEffectiveImportDestination("new", false, false), "new");
   assert.equal(resolveEffectiveImportDestination("new", true, true), "new");
+  assert.equal(resolveEffectiveImportDestination("current", false, false), "current");
   assert.equal(resolveEffectiveImportDestination("current", true, false), "new");
 });
 
@@ -1070,13 +1090,17 @@ test("runRecordsMediaImport honors cancellation during translating and saving wh
       });
     };
 
+    const { createSegmentJournal } = await loadRecordsMediaImport();
+    const cancelSaveJournal = createSegmentJournal(null);
     const saveResult = await runRecordsMediaImport({
       file: env.file,
       title: "Cancel Save",
       settings: baseImportSettings,
       signal: abortSave.signal,
       onProgress: (ev) => saveEvents.push(ev),
+      journal: cancelSaveJournal,
     });
+    cancelSaveJournal.close();
     const saveElapsed = Date.now() - delayedSaveStartedAt;
 
     assert.ok(delayedSaveStartedAt > 0, "expected delayed draft save to start");
@@ -1185,6 +1209,206 @@ test("runRecordsMediaImport persists translated revision in SegmentJournal when 
     assert.equal(merged[0].chinese, "我们认为这些真理是不言而喻的。");
   } finally {
     journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport handles unavailable IndexedDB (SecurityError) and rejected journal writes without promising local retry", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  const env = createFakeAudioEnv(2);
+
+  try {
+    // 1. indexedDB.open throws SecurityError -> English POST 200, translated POST 503
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    let postCount = 0;
+    const serverSegments = [];
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-sec-err", title: "SecurityError Import" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Server keeps English only when storage is blocked." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-sec-err/segments") {
+        postCount++;
+        const payload = JSON.parse(init.body);
+        if (postCount === 1) {
+          serverSegments.push(...payload.segments);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "存储受限时服务端仅保留英文原文。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const secResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "SecurityError Import",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    assert.equal(postCount, 2);
+    assert.equal(serverSegments.length, 1);
+    assert.equal(serverSegments[0].chinese, "");
+    assert.equal(secResult.phase, "partial");
+    assert.equal(secResult.savedSegments, 1);
+    assert.equal(
+      secResult.queuedSegments,
+      0,
+      "unreloadable private in-memory fallback must not be counted as queued",
+    );
+    assert.equal(secResult.failedTranslations, 1);
+    assert.equal(secResult.unpersistedTranslations, 1);
+
+    const freshJournal = createSegmentJournal();
+    assert.equal(await freshJournal.isDurable(), false);
+    assert.deepEqual(
+      await freshJournal.listPendingForClassroom("cls-sec-err"),
+      [],
+      "fresh journal must be empty when IndexedDB threw SecurityError",
+    );
+    freshJournal.close();
+
+    // 2. Rejected journal.putPending() (e.g. QuotaExceededError) -> English POST 200, translated POST 503
+    let quotaPostCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-quota-err", title: "QuotaError Import" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Rejected journal write must not promise retry." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-quota-err/segments") {
+        quotaPostCount++;
+        if (quotaPostCount === 1) {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "写入失败时不应承诺本地重试。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const rejectingJournal = {
+      async putPending() {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      },
+      async ackPending() {},
+      async quarantinePending() {
+        return false;
+      },
+      async quarantinePendingForClassroom() {
+        return [];
+      },
+      async restoreQuarantined() {
+        return { restored: false };
+      },
+      async listAllPending() {
+        return [];
+      },
+      async listPendingForClassroom() {
+        return [];
+      },
+      async putQuarantined() {},
+      async deleteQuarantined() {},
+      async listAllQuarantined() {
+        return [];
+      },
+      async listQuarantinedForClassroom() {
+        return [];
+      },
+      async isDurable() {
+        return true;
+      },
+      close() {},
+    };
+
+    const quotaResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "QuotaError Import",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal: rejectingJournal,
+    });
+
+    assert.equal(quotaPostCount, 2);
+    assert.equal(quotaResult.phase, "partial");
+    assert.equal(quotaResult.savedSegments, 1);
+    assert.equal(
+      quotaResult.queuedSegments,
+      0,
+      "rejected journal write must not be counted as queued",
+    );
+    assert.equal(quotaResult.failedTranslations, 1);
+    assert.equal(quotaResult.unpersistedTranslations, 1);
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
     globalThis.fetch = origFetch;
     env.restore();
   }

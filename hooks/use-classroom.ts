@@ -1190,6 +1190,16 @@ export function useClassroom() {
     syncNotesFromServer,
     updateSegments,
   ]);
+  function hasActiveClassroomPendingSaves(): boolean {
+    const activeId = currentRef.current?.id;
+    if (!activeId) return false;
+    for (const item of queue.current.values()) {
+      if (item.classroomId === activeId) {
+        return true;
+      }
+    }
+    return false;
+  }
   function hasClassroomTransitionBlocker(options?: {
     ignoreImporting?: boolean;
   }): boolean {
@@ -1198,8 +1208,7 @@ export function useClassroom() {
       status !== "idle" ||
       cancellingConnectRef.current ||
       (!options?.ignoreImporting && importingRef.current) ||
-      queue.current.size > 0 ||
-      unsaved > 0 ||
+      hasActiveClassroomPendingSaves() ||
       pendingRef.current > 0 ||
       translationPending > 0
     );
@@ -2188,8 +2197,12 @@ export function useClassroom() {
     }
     const willSwitchClassroom = () =>
       params.destination === "new" || !currentRef.current || demoRef.current;
-    if (willSwitchClassroom() && hasClassroomTransitionBlocker()) {
-      throw new Error("请先停止听讲或等待导入与同步完成。");
+    if (willSwitchClassroom()) {
+      if (hasClassroomTransitionBlocker()) {
+        throw new Error("请先停止听讲或等待导入与同步完成。");
+      }
+    } else if (pendingRef.current > 0 || translationPending > 0) {
+      throw new Error("当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。");
     }
     const waitWithAbort = <T,>(
       promise: Promise<T>,
@@ -2350,6 +2363,9 @@ export function useClassroom() {
         targetClassroom = created;
         baseOffsetMs = 0;
       } else {
+        if (pendingRef.current > 0 || translationPending > 0) {
+          throw new Error("当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。");
+        }
         baseOffsetMs = computeResumeBase(
           segmentsRef.current,
           elapsedRef.current,
@@ -2484,7 +2500,7 @@ export function useClassroom() {
       }
 
       const cancelled = summary.cancelled || abortController.signal.aborted;
-      if (cancelled) {
+      if (cancelled && importedSegmentIds.size > 0) {
         if (semantic.current === translator) {
           resetSemantic();
         } else {
@@ -2526,7 +2542,11 @@ export function useClassroom() {
       };
     } catch (err) {
       if (isAbortError(err) || abortController.signal.aborted) {
-        if (targetId && semanticId.current === targetId) {
+        if (
+          importedSegmentIds.size > 0 &&
+          targetId &&
+          semanticId.current === targetId
+        ) {
           resetSemantic();
         }
         const cancelCounts = getImportCounts(targetId);
