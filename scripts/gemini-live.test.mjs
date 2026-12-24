@@ -3268,3 +3268,185 @@ test("useClassroom keeps leave guard active on preview/filtered exports, unlocks
     env.restore();
   }
 });
+
+test("useClassroom stale local fallback after delivery error marks only captured v1 and keeps v2 blocking", async () => {
+  const env = setupBrowserEnv();
+  const downloads = [];
+  let shouldThrowOnDownload = false;
+  let resolveRefresh = null;
+
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const classroomA = {
+    id: "cls-stale-fallback",
+    title: "Stale Fallback Course",
+    notes: "Draft notes",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: liveStubUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomA;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomA] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-stale", model: "gemini-live-test" };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      if (shouldThrowOnDownload) {
+        shouldThrowOnDownload = false;
+        throw new Error("Simulated download failure");
+      }
+      downloads.push({ data, options });
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      if (resolveRefresh === "pending") {
+        await new Promise((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return {
+        changed: false,
+        segmentsReloaded: false,
+        classroom,
+        segments,
+        analyses,
+      };
+    },
+    flushSegmentBatchImpl: async () => ({
+      ok: false,
+      pauseSync: true,
+      classroomId: classroomA.id,
+      quarantinedCount: 0,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Stale Fallback Course");
+    await tick();
+
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    // Start with v1 pending & paused
+    liveStub.__emitFinal("Version 1 utterance.", 1000);
+    await tick();
+    await h.current.drainPendingSaves();
+    await tick();
+    h.flushRender();
+
+    assert.equal(h.current.activeUnsaved, 1);
+    assert.equal(h.current.blockingUnsaved, 1);
+
+    // Start exportClassroom while refresh is held open, and make the refreshed delivery throw
+    resolveRefresh = "pending";
+    shouldThrowOnDownload = true;
+    const exportPromise = h.current.exportClassroom();
+    await tick();
+
+    // Queue v2 while refresh is in-flight
+    liveStub.__emitFinal("Version 2 utterance.", 2000);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.activeUnsaved, 2);
+    assert.equal(h.current.blockingUnsaved, 2);
+
+    // Let refresh succeed, then download throws so controller enters recovery with captured v1 fallback
+    assert.equal(typeof resolveRefresh, "function");
+    resolveRefresh();
+    await exportPromise;
+    await tick();
+    h.flushRender();
+
+    assert.equal(downloads.length, 0);
+    assert.ok(h.current.exportError);
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "failed delivery must keep leave guard active for v2",
+    );
+
+    // Explicitly choose local fallback (which only contains captured v1)
+    const exportedFallback = h.current.exportLocalSnapshot();
+    await tick();
+    h.flushRender();
+
+    assert.equal(exportedFallback, true);
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].options?.stale, true);
+    assert.equal(
+      downloads[0].data.segments.some((s) => s.english === "Version 1 utterance."),
+      true,
+      "local fallback backup should include v1",
+    );
+    assert.equal(
+      downloads[0].data.segments.some((s) => s.english === "Version 2 utterance."),
+      false,
+      "local fallback backup should not include v2 queued after capture",
+    );
+    assert.equal(
+      h.current.blockingUnsaved,
+      2,
+      "v2 must still block leaving after exporting a captured v1 local fallback",
+    );
+
+    // Exporting a fresh full backup that includes v2 unlocks the leave guard
+    resolveRefresh = null;
+    await h.current.exportClassroom();
+    await tick();
+    h.flushRender();
+
+    assert.equal(downloads.length, 2);
+    assert.equal(
+      downloads[1].data.segments.some((s) => s.english === "Version 2 utterance."),
+      true,
+    );
+    assert.equal(
+      h.current.blockingUnsaved,
+      0,
+      "full backup containing v1 and v2 must unlock the leave guard",
+    );
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});

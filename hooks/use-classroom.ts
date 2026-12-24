@@ -2070,6 +2070,9 @@ export function useClassroom() {
           if (refreshed.segmentsReloaded) {
             pruneSupersededPending(active.id, refreshed.segments, pending);
           }
+          const remainingPending = refreshed.segmentsReloaded
+            ? pendingForClassroom(active.id)
+            : pending;
           const pendingIds = new Set(pending.map((item) => item.segment.id));
           const quarantinedEntries: PendingJournalEntry[] =
             filterQuarantinedForClassroom(quarantinedRef.current, active.id)
@@ -2125,7 +2128,8 @@ export function useClassroom() {
               segments: exportSegments,
               analyses: refreshed.analyses,
             },
-            markBackupExported: () => markPendingExported(active.id, pending),
+            markBackupExported: () =>
+              markPendingExported(active.id, remainingPending),
           };
         } finally {
           if (exportAbortRef.current === abort) {
