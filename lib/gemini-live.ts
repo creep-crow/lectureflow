@@ -61,18 +61,21 @@ const NEGATION_WORDS = new Set([
   "without",
 ]);
 
-const IRREGULAR_CONTRACTIONS: Record<string, string[][]> = {
-  "won't": [["will", "not"]],
-  "can't": [["cannot"], ["can", "not"]],
-  "shan't": [["shall", "not"]],
-  "ain't": [
-    ["am", "not"],
-    ["is", "not"],
-    ["are", "not"],
+const IRREGULAR_CONTRACTIONS = new Map<string, string[][]>([
+  ["won't", [["will", "not"]]],
+  ["can't", [["cannot"], ["can", "not"]]],
+  ["shan't", [["shall", "not"]]],
+  [
+    "ain't",
+    [
+      ["am", "not"],
+      ["is", "not"],
+      ["are", "not"],
+    ],
   ],
-  "let's": [["let", "us"]],
-  "i'm": [["i", "am"]],
-};
+  ["let's", [["let", "us"]]],
+  ["i'm", [["i", "am"]]],
+]);
 
 function normalizeApostrophe(word: string): string {
   return word.replace(/’/g, "'");
@@ -85,8 +88,9 @@ function isNegationToken(word: string): boolean {
 
 function expandContraction(word: string): string[][] {
   const norm = normalizeApostrophe(word);
-  if (IRREGULAR_CONTRACTIONS[norm]) {
-    return IRREGULAR_CONTRACTIONS[norm];
+  const irregular = IRREGULAR_CONTRACTIONS.get(norm);
+  if (irregular) {
+    return irregular;
   }
   if (norm.endsWith("n't") && norm.length > 3) {
     return [[norm.slice(0, -3), "not"]];
@@ -136,11 +140,21 @@ function normalizeFinalText(text: string): string {
   return tokens.map((t) => t.norm).join(" ");
 }
 
-function isCompletedClauseRevision(
+type ClauseDiff = {
+  shared: number;
+  prevDiffTokens: WordToken[];
+  nextDiffTokens: WordToken[];
+  prevDiff: number;
+  nextDiff: number;
+  maxDiff: number;
+  sharedRatio: number;
+};
+
+function computeClauseDiff(
   prevTokens: WordToken[],
   nextTokens: WordToken[],
   lcp: number,
-): boolean {
+): ClauseDiff {
   let lcs = 0;
   const maxSuffix = Math.min(prevTokens.length - lcp, nextTokens.length - lcp);
   while (
@@ -159,6 +173,27 @@ function isCompletedClauseRevision(
   const maxDiff = Math.max(prevDiff, nextDiff);
   const maxWords = Math.max(prevTokens.length, nextTokens.length);
   const sharedRatio = shared / maxWords;
+
+  return {
+    shared,
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    maxDiff,
+    sharedRatio,
+  };
+}
+
+function isExplicitClauseRevision(diff: ClauseDiff): boolean {
+  const {
+    shared,
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    sharedRatio,
+  } = diff;
 
   // Contraction expansion or contraction edit with identical surrounding tokens
   // (e.g. "Don't exceed 0.25 mg." <-> "Do not exceed 0.25 mg.").
@@ -186,6 +221,28 @@ function isCompletedClauseRevision(
   ) {
     return true;
   }
+
+  return false;
+}
+
+function isCompletedClauseRevision(
+  prevTokens: WordToken[],
+  nextTokens: WordToken[],
+  lcp: number,
+): boolean {
+  const diff = computeClauseDiff(prevTokens, nextTokens, lcp);
+  if (isExplicitClauseRevision(diff)) {
+    return true;
+  }
+
+  const {
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    maxDiff,
+    sharedRatio,
+  } = diff;
 
   // Localized single-token edit on a high-overlap clause (e.g. 4/5 or 5/6 tokens shared).
   if (maxDiff <= 1 && sharedRatio >= 0.8) {
@@ -254,7 +311,7 @@ export function mergeIncremental(prev: string, next: string): string {
   } else if (
     prevTokens.length >= 2 &&
     nextTokens.length >= 2 &&
-    isCompletedClauseRevision(prevTokens, nextTokens, lcp)
+    isExplicitClauseRevision(computeClauseDiff(prevTokens, nextTokens, lcp))
   ) {
     return next;
   }

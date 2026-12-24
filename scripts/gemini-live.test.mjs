@@ -1908,6 +1908,10 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     "Do not exceed 0.25 mg.",
   );
   assert.equal(
+    mergeIncremental("Do not exceed 0.25 mg.", "Do exceed 0.25 mg."),
+    "Do exceed 0.25 mg.",
+  );
+  assert.equal(
     mergeIncremental("Don't exceed 0.25 mg.", "Do not exceed 0.25 mg."),
     "Do not exceed 0.25 mg.",
   );
@@ -1916,12 +1920,41 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     "Don't exceed 0.25 mg.",
   );
   assert.equal(
+    mergeIncremental("We won't exceed 0.25 mg.", "We will not exceed 0.25 mg."),
+    "We will not exceed 0.25 mg.",
+  );
+  assert.equal(
     mergeIncremental("It is true.", "It is not true."),
     "It is not true.",
   );
   assert.equal(
     mergeIncremental("It is not true.", "It is true."),
     "It is true.",
+  );
+
+  // Distinct sentences with low prefix overlap (including Object.prototype property names)
+  // must preserve both sentences rather than throwing or dropping the first sentence.
+  assert.equal(
+    mergeIncremental("The constructor is called.", "The method is called."),
+    "The constructor is called. The method is called.",
+  );
+  assert.equal(
+    mergeIncremental("The toString is called.", "The valueOf is called."),
+    "The toString is called. The valueOf is called.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "Oxygen is essential for life.",
+      "Water is essential for life.",
+    ),
+    "Oxygen is essential for life. Water is essential for life.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "The first sample is ready.",
+      "The second sample is ready.",
+    ),
+    "The first sample is ready. The second sample is ready.",
   );
 
   // Split decimal, contraction apostrophe, and hyphenated deltas join without stray spaces.
