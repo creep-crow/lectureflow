@@ -1566,6 +1566,7 @@ export function useClassroom() {
         }
         return;
       }
+      translator.resume();
       const list = await navigator.mediaDevices.enumerateDevices();
       if (startRunRef.current === runId)
         setDevices(list.filter((d) => d.kind === "audioinput"));

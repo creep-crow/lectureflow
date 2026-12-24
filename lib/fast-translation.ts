@@ -497,6 +497,7 @@ export class FastTranslator {
   private disposed = false;
   private finishing?: Promise<void>;
   private finishDeadline?: number;
+  private finishGeneration = 0;
   private readonly recoveryBaseMs: number;
   private readonly recoveryMaxMs: number;
   private readonly maxAutoRetries: number;
@@ -523,6 +524,7 @@ export class FastTranslator {
   }
   append(fragment: Fragment) {
     if (this.disposed || this.has(fragment.id)) return;
+    this.resume();
     this.rejectedDrafts.delete(fragment.id);
     this.dirty.delete(fragment.id);
     this.pending.set(fragment.id, {
@@ -662,7 +664,8 @@ export class FastTranslator {
         resolve();
       };
       const onWake = () => {
-        if (this.disposed || this.hasRecoveringItems()) done();
+        if (this.disposed || !this.finishing || this.hasRecoveringItems())
+          done();
       };
       this.recoveryWaiters.add(onWake);
       Promise.all(pendingTasks).then(done, done);
@@ -683,7 +686,8 @@ export class FastTranslator {
         resolve(outcome);
       };
       const onWake = () => {
-        if (this.disposed || !this.hasRecoveringItems()) done("settled");
+        if (this.disposed || !this.finishing || !this.hasRecoveringItems())
+          done("settled");
       };
       this.recoveryWaiters.add(onWake);
       const timer = setTimeout(() => done("timeout"), remaining);
@@ -952,9 +956,26 @@ export class FastTranslator {
     this.stalledRefines = 0;
     void this.polish();
   }
+  resume() {
+    if (
+      this.disposed ||
+      (this.finishing === undefined && this.finishDeadline === undefined)
+    ) {
+      return;
+    }
+    this.finishGeneration++;
+    this.finishing = undefined;
+    this.finishDeadline = undefined;
+    this.wakeRecoveryWaiters();
+    this.scheduleRecovery();
+    this.scheduleRefinement();
+    this.notify();
+  }
   finish() {
     if (this.finishing) return this.finishing;
+    const generation = ++this.finishGeneration;
     clearTimeout(this.timer);
+    this.timer = undefined;
     const currentTime = this.now();
     for (const item of this.pending.values()) {
       if (item.state === "failed") {
@@ -971,7 +992,10 @@ export class FastTranslator {
       : undefined;
     this.pump();
     this.finishing = (async () => {
+      const isCancelled = () =>
+        this.disposed || this.finishGeneration !== generation;
       const failRecoveringOnDeadline = () => {
+        if (isCancelled()) return;
         this.clearRecoveryTimer();
         const remainingIds: string[] = [];
         let lastMessage = "翻译冷却等待超时，部分译文未能完成。";
@@ -997,7 +1021,7 @@ export class FastTranslator {
         }
         this.notify();
       };
-      while (!this.disposed) {
+      while (!isCancelled()) {
         if (!this.hasRecoveringItems()) {
           this.finishDeadline = undefined;
         }
@@ -1006,13 +1030,13 @@ export class FastTranslator {
             const deadline = (this.finishDeadline ??=
               this.now() + this.finishDrainBudgetMs);
             const outcome = await this.waitForAnyTaskUntil(deadline);
-            if (this.disposed) break;
+            if (isCancelled()) break;
             if (outcome === "timeout") {
               failRecoveringOnDeadline();
             }
           } else {
             await this.waitForTasks();
-            if (this.disposed) break;
+            if (isCancelled()) break;
           }
           continue;
         }
@@ -1052,15 +1076,16 @@ export class FastTranslator {
           }
           this.scheduleRecovery();
           await this.waitForRecoveryStep(Math.min(earliestRetryAt, deadline));
-          if (this.disposed) break;
+          if (isCancelled()) break;
           this.flushRecovery();
           continue;
         }
         break;
       }
+      if (isCancelled()) return;
       await this.refineTask;
       // Failed initial translations and failed polishing are retried explicitly.
-      while (this.dirty.size && !this.refineFailed && !this.disposed) {
+      while (this.dirty.size && !this.refineFailed && !isCancelled()) {
         if (
           !refinementWindow(
             this.callbacks.snapshot(),
@@ -1072,13 +1097,15 @@ export class FastTranslator {
         await this.polish();
       }
     })().finally(() => {
-      this.finishDeadline = undefined;
-      this.finishing = undefined;
-      if (!this.disposed) {
-        this.scheduleRefinement();
-        this.scheduleRecovery();
+      if (this.finishGeneration === generation) {
+        this.finishDeadline = undefined;
+        this.finishing = undefined;
+        if (!this.disposed) {
+          this.scheduleRefinement();
+          this.scheduleRecovery();
+        }
+        this.notify();
       }
-      this.notify();
     });
     return this.finishing;
   }
