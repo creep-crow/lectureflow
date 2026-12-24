@@ -19,6 +19,7 @@ async function compile(path) {
 }
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const liveUrl = asModule(
   (await compile("../lib/gemini-live.ts")).replace(
     'from "./mic-capture"',
@@ -26,10 +27,9 @@ const liveUrl = asModule(
   ),
 );
 const chunksUrl = asModule(
-  (await compile("../lib/gemini-chunks.ts")).replace(
-    'from "./mic-capture"',
-    "from " + JSON.stringify(micUrl),
-  ),
+  (await compile("../lib/gemini-chunks.ts"))
+    .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
 const failoverUrl = asModule(
   (await compile("../lib/gemini-failover.ts"))
@@ -2790,7 +2790,12 @@ test("ConnectionSettings unlocks only Gemini API key, visibility toggle, and ret
       "from " + JSON.stringify(translationConfigUrl),
     ),
   );
-  const keyPoolUrl = asModule(await compile("../lib/translation-key-pool.ts"));
+  const keyPoolUrl = asModule(
+    (await compile("../lib/translation-key-pool.ts")).replace(
+      'from "./retry-after"',
+      "from " + JSON.stringify(retryAfterUrl),
+    ),
+  );
   const clientStubUrl = asModule(`export async function api() { return { models: [] }; }`);
 
   let settingsSrc = await readFile(
@@ -3027,6 +3032,86 @@ test("GeminiFailoverController retries Live with updated key after auth_failed w
     assert.ok(!states.includes("stopped"));
     assert.equal(modeEvents.at(-1).activeMode, "live");
     assert.equal(modeEvents.at(-1).fallbackActive, false);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController recovery probes time out stalled token requests within connectTimeoutMs, clean up candidate, and retry on next interval", async () => {
+  const fake = setupFakeBrowser();
+  const modeStates = [];
+  const probeSignals = [];
+  let tokenAttempts = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: (signal) => {
+        tokenAttempts++;
+        if (tokenAttempts === 1) {
+          // Initial live start fails transiently to enter chunked fallback.
+          const err = new Error("503 Service Unavailable");
+          err.status = 503;
+          return Promise.reject(err);
+        }
+        probeSignals.push(signal);
+        if (tokenAttempts === 2) {
+          // First recovery probe stalls indefinitely; must time out within connectTimeoutMs.
+          return new Promise(() => {});
+        }
+        // Second recovery probe succeeds.
+        return Promise.resolve({
+          token: "recovered-live-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        });
+      },
+      transcribe: async () => "fallback chunk",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (state) => modeStates.push(state),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [10, 10],
+      maxProbes: 2,
+      liveOptions: {
+        connectTimeoutMs: 35,
+        finalizationTimeoutMs: 20,
+      },
+      sleep: async () => {},
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.isFallbackActive, true);
+
+    const deadline = performance.now() + 2000;
+    while (controller.isFallbackActive && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(
+      controller.isFallbackActive,
+      false,
+      "expected second probe to recover to Live mode after first probe timed out",
+    );
+    assert.equal(tokenAttempts, 3);
+    assert.equal(
+      probeSignals[0]?.aborted,
+      true,
+      "stalled probe token signal must be aborted on connectTimeoutMs",
+    );
+    assert.equal(
+      modeStates.some((s) => s.probeState === "auth_failed"),
+      false,
+      "token timeout must not be classified as auth_failed",
+    );
+    assert.equal(modeStates.at(-1)?.activeMode, "live");
   } finally {
     await controller.cleanup();
     fake.restore();
