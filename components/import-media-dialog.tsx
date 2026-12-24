@@ -39,6 +39,8 @@ export type ImportMediaDialogProps = {
   onOpenChange: (open: boolean) => void;
   currentClassroomTitle?: string | null;
   canAppendCurrent?: boolean;
+  canCreateNew?: boolean;
+  createNewDisabledReason?: string;
   missingGeminiKey?: boolean;
   onOpenSettings?: () => void;
   resolvePreviewChinese?: (segmentId: string) => string | undefined;
@@ -175,11 +177,27 @@ export function progressWarningNotice(progress: ImportProgressState): string {
   return "部分内容尚未完成服务端确认，请在课堂中检查并重试。";
 }
 
+export function resolveEffectiveImportDestination(
+  destination: ImportDestination,
+  canCreateNew: boolean,
+  canAppendCurrent: boolean,
+): ImportDestination {
+  if (destination === "new" && !canCreateNew && canAppendCurrent) {
+    return "current";
+  }
+  if (destination === "current" && !canAppendCurrent) {
+    return "new";
+  }
+  return destination;
+}
+
 export function ImportMediaDialog({
   open,
   onOpenChange,
   currentClassroomTitle,
   canAppendCurrent = false,
+  canCreateNew = true,
+  createNewDisabledReason,
   missingGeminiKey = false,
   onOpenSettings,
   resolvePreviewChinese,
@@ -202,9 +220,15 @@ export function ImportMediaDialog({
     progress.phase === "decoding" ||
     progress.phase === "transcribing" ||
     progress.phase === "translating";
-  const effectiveDestination: ImportDestination = canAppendCurrent
-    ? destination
-    : "new";
+  const effectiveDestination = resolveEffectiveImportDestination(
+    destination,
+    canCreateNew,
+    canAppendCurrent,
+  );
+  const createNewBlocked = effectiveDestination === "new" && !canCreateNew;
+  const transitionGuardMessage =
+    createNewDisabledReason ||
+    "当前课堂仍有未保存内容或进行中的翻译任务，请等待同步完成后再新建课堂。";
 
   function resetDialogState() {
     setSelectedFile(null);
@@ -249,6 +273,10 @@ export function ImportMediaDialog({
     if (!selectedFile || isRunning) return;
     if (missingGeminiKey) {
       setErrorMessage("请先在连接设置中配置 Gemini API Key，再导入音视频文件。");
+      return;
+    }
+    if (createNewBlocked) {
+      setErrorMessage(transitionGuardMessage);
       return;
     }
     if (effectiveDestination === "new" && !title.trim()) {
@@ -339,6 +367,7 @@ export function ImportMediaDialog({
   const startDisabled =
     !selectedFile ||
     isRunning ||
+    createNewBlocked ||
     (effectiveDestination === "new" && !title.trim());
 
   return (
@@ -479,8 +508,11 @@ export function ImportMediaDialog({
                     (effectiveDestination === "new" ? "is-active" : "")
                   }
                   aria-pressed={effectiveDestination === "new"}
-                  disabled={isRunning}
-                  onClick={() => setDestination("new")}
+                  disabled={isRunning || !canCreateNew}
+                  title={!canCreateNew ? transitionGuardMessage : undefined}
+                  onClick={() => {
+                    if (canCreateNew) setDestination("new");
+                  }}
                 >
                   新建课堂
                 </button>
@@ -506,6 +538,20 @@ export function ImportMediaDialog({
               </div>
             </div>
           </div>
+
+          {/* Classroom Transition Guard Notice */}
+          {!canCreateNew && !isRunning && !errorMessage && (
+            <div className="import-alert is-warning" role="status">
+              <AlertCircle size={16} aria-hidden="true" />
+              <div className="import-alert-copy">
+                <span>
+                  {canAppendCurrent
+                    ? `${transitionGuardMessage} 当前可先追加到现有课堂。`
+                    : transitionGuardMessage}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Missing Gemini Key Notice */}
           {missingGeminiKey && !errorMessage && (

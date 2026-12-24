@@ -157,13 +157,13 @@ export async function refreshLocalSession(
 }
 
 const API_TIMEOUT_MS = 55000;
-const API_TIMEOUT_MESSAGE = "请求超时，请检查网络后重试。";
+export const API_TIMEOUT_MESSAGE = "请求超时，请检查网络后重试。";
 
 export type ApiRequestInit = RequestInit & {
   timeoutMs?: number;
 };
 
-function resolveTimeoutMs(
+export function resolveTimeoutMs(
   timeoutMs: number | undefined,
   fallbackMs: number,
 ): number {
@@ -174,7 +174,9 @@ function resolveTimeoutMs(
     : fallbackMs;
 }
 
-function isTimeoutAbortSignal(signal: AbortSignal | null | undefined): boolean {
+export function isTimeoutAbortSignal(
+  signal: AbortSignal | null | undefined,
+): boolean {
   return (
     Boolean(signal?.aborted) &&
     (signal?.reason as { name?: unknown } | null | undefined)?.name ===
@@ -182,7 +184,21 @@ function isTimeoutAbortSignal(signal: AbortSignal | null | undefined): boolean {
   );
 }
 
-function composeFetchSignal(
+function createAbortError(): Error {
+  const err = new Error("请求已取消。");
+  err.name = "AbortError";
+  return err;
+}
+
+export function createCallerAbortError(
+  signal: AbortSignal | null | undefined,
+): Error {
+  return isTimeoutAbortSignal(signal)
+    ? new ApiError(0, API_TIMEOUT_MESSAGE)
+    : createAbortError();
+}
+
+export function composeFetchSignal(
   callerSignal: AbortSignal | null | undefined,
   timeoutMs = API_TIMEOUT_MS,
 ): {
@@ -242,15 +258,6 @@ export async function api<T>(
 ): Promise<T> {
   const { timeoutMs: rawTimeoutMs, ...fetchOptions } = options;
   const timeoutMs = resolveTimeoutMs(rawTimeoutMs, API_TIMEOUT_MS);
-  const createAbortError = () => {
-    const err = new Error("请求已取消。");
-    err.name = "AbortError";
-    return err;
-  };
-  const createCallerAbortError = (signal: AbortSignal | null | undefined) =>
-    isTimeoutAbortSignal(signal)
-      ? new ApiError(0, API_TIMEOUT_MESSAGE)
-      : createAbortError();
   type FetchAttempt = {
     response: Response;
     didTimeout: () => boolean;

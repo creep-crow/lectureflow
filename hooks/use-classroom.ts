@@ -1190,8 +1190,22 @@ export function useClassroom() {
     syncNotesFromServer,
     updateSegments,
   ]);
+  function hasClassroomTransitionBlocker(options?: {
+    ignoreImporting?: boolean;
+  }): boolean {
+    return (
+      statusRef.current !== "idle" ||
+      status !== "idle" ||
+      cancellingConnectRef.current ||
+      (!options?.ignoreImporting && importingRef.current) ||
+      queue.current.size > 0 ||
+      unsaved > 0 ||
+      pendingRef.current > 0 ||
+      translationPending > 0
+    );
+  }
   async function loadClassroom(id: string): Promise<boolean> {
-    if (status !== "idle" || importingRef.current || unsaved || translationPending) {
+    if (hasClassroomTransitionBlocker()) {
       setError("请先停止听讲或等待导入、转写与翻译同步完成。");
       return false;
     }
@@ -1268,7 +1282,7 @@ export function useClassroom() {
     [syncNotesFromServer],
   );
   async function newClassroom(title: string) {
-    if (status !== "idle" || importingRef.current || unsaved || translationPending)
+    if (hasClassroomTransitionBlocker())
       throw new Error("请先停止听讲或等待导入与同步完成。");
     if (!(await flushNotes()))
       throw new Error("当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。");
@@ -1762,7 +1776,7 @@ export function useClassroom() {
     [semanticFor, updateSegments],
   );
   async function showDemo(): Promise<boolean> {
-    if (status !== "idle" || importingRef.current || unsaved || translationPending) {
+    if (hasClassroomTransitionBlocker()) {
       setError("请先停止听讲或等待导入与同步完成。");
       return false;
     }
@@ -2172,6 +2186,11 @@ export function useClassroom() {
     ) {
       throw new Error("当前正在录音或导入，请等待完成后再试。");
     }
+    const willSwitchClassroom = () =>
+      params.destination === "new" || !currentRef.current || demoRef.current;
+    if (willSwitchClassroom() && hasClassroomTransitionBlocker()) {
+      throw new Error("请先停止听讲或等待导入与同步完成。");
+    }
     const waitWithAbort = <T,>(
       promise: Promise<T>,
       signal: AbortSignal,
@@ -2291,10 +2310,16 @@ export function useClassroom() {
         !targetClassroom ||
         demoRef.current
       ) {
+        if (hasClassroomTransitionBlocker({ ignoreImporting: true })) {
+          throw new Error("请先停止听讲或等待导入与同步完成。");
+        }
         if (!(await flushNotes())) {
           throw new Error(
             "当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。",
           );
+        }
+        if (hasClassroomTransitionBlocker({ ignoreImporting: true })) {
+          throw new Error("请先停止听讲或等待导入与同步完成。");
         }
         const created = await api<Classroom>("/api/classrooms", {
           method: "POST",
@@ -2304,6 +2329,16 @@ export function useClassroom() {
           }),
         });
         setClassrooms((prev) => [created, ...prev]);
+        while (hasPendingNotes()) {
+          if (!(await flushNotes())) {
+            throw new Error(
+              "当前课堂笔记尚未保存，请先重试保存或放弃更改后再切换到新建课堂。",
+            );
+          }
+        }
+        if (hasClassroomTransitionBlocker({ ignoreImporting: true })) {
+          throw new Error("请先停止听讲或等待导入与同步完成。");
+        }
         currentRef.current = created;
         resetSemantic();
         setCurrent(created);

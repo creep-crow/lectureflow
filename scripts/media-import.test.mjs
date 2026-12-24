@@ -434,6 +434,12 @@ async function loadRecordsMediaImport() {
     ),
   );
   const saveQueueUrl = asModule(await compile("../lib/save-queue.ts"));
+  const segmentJournalUrl = asModule(
+    (await compile("../lib/segment-journal.ts")).replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(semanticUrl),
+    ),
+  );
   const segmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
   const fastTranslationUrl = asModule(
     (await compile("../lib/fast-translation.ts"))
@@ -465,6 +471,10 @@ async function loadRecordsMediaImport() {
     )
     .replace('from "@/lib/save-queue"', "from " + JSON.stringify(saveQueueUrl))
     .replace(
+      'from "@/lib/segment-journal"',
+      "from " + JSON.stringify(segmentJournalUrl),
+    )
+    .replace(
       'from "@/lib/segment-sync"',
       "from " + JSON.stringify(segmentSyncUrl),
     )
@@ -480,7 +490,11 @@ async function loadRecordsMediaImport() {
       'from "@/lib/translation-key-pool"',
       "from " + JSON.stringify(keyPoolUrl),
     );
-  return import(asModule(recordsImportCode));
+  const [recordsMod, journalMod] = await Promise.all([
+    import(asModule(recordsImportCode)),
+    import(segmentJournalUrl),
+  ]);
+  return { ...recordsMod, ...journalMod };
 }
 
 function createFakeAudioEnv(durationSeconds = 2) {
@@ -879,9 +893,11 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
     .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
     .replaceAll('from "@/lib/media-import"', "from " + JSON.stringify(mediaImportUrl));
 
-  const { progressStatusCopy, progressWarningNotice } = await import(
-    asModule(helpersOnly)
-  );
+  const {
+    progressStatusCopy,
+    progressWarningNotice,
+    resolveEffectiveImportDestination,
+  } = await import(asModule(helpersOnly));
 
   const queuedOnly = {
     phase: "partial",
@@ -925,6 +941,12 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   assert.match(progressStatusCopy(translationOnly), /已确认保存 1 段/);
   assert.match(progressStatusCopy(translationOnly), /翻译失败 1 段/);
   assert.match(progressWarningNotice(translationOnly), /重试翻译/);
+
+  // Classroom transition guard destination resolution
+  assert.equal(resolveEffectiveImportDestination("new", false, true), "current");
+  assert.equal(resolveEffectiveImportDestination("new", false, false), "new");
+  assert.equal(resolveEffectiveImportDestination("new", true, true), "new");
+  assert.equal(resolveEffectiveImportDestination("current", true, false), "new");
 });
 
 test("runRecordsMediaImport honors cancellation during translating and saving while retaining already acknowledged segments", async () => {
@@ -1066,6 +1088,103 @@ test("runRecordsMediaImport honors cancellation during translating and saving wh
     assert.ok(saveElapsed < 120, `expected prompt cancellation during saving (<120ms), took ${saveElapsed}ms`);
     assert.equal(saveEvents.at(-1)?.phase, "cancelled");
   } finally {
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport persists translated revision in SegmentJournal when English POST succeeds and translated POST returns 503", async () => {
+  const {
+    runRecordsMediaImport,
+    createSegmentJournal,
+    mergePendingSegments,
+  } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+  const journal = createSegmentJournal(null);
+  const serverSegments = [];
+  let postCount = 0;
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-second-503", title: "Second POST 503" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "We hold this truth to be self evident." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-second-503/segments") {
+        postCount++;
+        const payload = JSON.parse(init.body);
+        if (postCount === 1) {
+          serverSegments.push(...payload.segments);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "我们认为这些真理是不言而喻的。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Second POST 503",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+    });
+
+    assert.equal(postCount, 2, "expected initial English POST and second translated POST");
+    assert.equal(result.classroomId, "cls-rec-second-503");
+    assert.equal(result.phase, "partial");
+    assert.equal(result.queuedSegments, 1);
+    assert.equal(result.failedTranslations, 0);
+    assert.equal(result.transcribedSegments, 1);
+
+    // Server only has English-only segment after second POST failed with 503.
+    assert.equal(serverSegments.length, 1);
+    assert.equal(serverSegments[0].chinese, "");
+
+    // Retryable SegmentJournal MUST contain the pending translated revision.
+    const pendingEntries = await journal.listPendingForClassroom(
+      "cls-rec-second-503",
+    );
+    assert.equal(pendingEntries.length, 1);
+    assert.equal(pendingEntries[0].segment.id, serverSegments[0].id);
+    assert.equal(
+      pendingEntries[0].segment.chinese,
+      "我们认为这些真理是不言而喻的。",
+    );
+    assert.equal(pendingEntries[0].version, 2);
+
+    // Hydrating classroom with mergePendingSegments recovers the Chinese translation.
+    const merged = mergePendingSegments(serverSegments, pendingEntries);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].chinese, "我们认为这些真理是不言而喻的。");
+  } finally {
+    journal.close();
     globalThis.fetch = origFetch;
     env.restore();
   }

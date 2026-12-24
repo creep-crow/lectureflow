@@ -17,6 +17,11 @@ import {
   type ImportRunResult,
 } from "@/lib/media-import";
 import { clampSegmentOffset, normalizeSegmentForSave } from "@/lib/save-queue";
+import {
+  createSegmentJournal,
+  journalKey,
+  type SegmentJournal,
+} from "@/lib/segment-journal";
 import { splitFinalizedUtterance } from "@/lib/segment-sync";
 import type { TranslationGroup } from "@/lib/semantic-translation";
 import { translationApi } from "@/lib/translation-client";
@@ -34,6 +39,7 @@ export type RecordsImportParams = {
   settings: Settings;
   signal: AbortSignal;
   onProgress: (event: ImportProgressEvent) => void;
+  journal?: SegmentJournal;
 };
 
 async function waitWithAbort<T>(
@@ -133,6 +139,20 @@ export async function runRecordsMediaImport(
   });
 
   const classroomId = classroom.id;
+  const activeJournal = params.journal ?? createSegmentJournal();
+  const ownsJournal = !params.journal;
+  const journalOps = new Set<Promise<unknown>>();
+  const trackJournalOp = <T,>(op: Promise<T>): Promise<T> => {
+    journalOps.add(op);
+    void op.finally(() => {
+      journalOps.delete(op);
+    });
+    return op;
+  };
+  let nextVersion = 0;
+  let nextSeq = 0;
+  const seqById = new Map<string, number>();
+  const latestVersionById = new Map<string, number>();
   let segments: Segment[] = [];
   let lastOffset = 0;
   const acknowledgedIds = new Set<string>();
@@ -157,17 +177,55 @@ export async function runRecordsMediaImport(
 
   let saveChain: Promise<void> = Promise.resolve();
   const queueSave = (toSave: Segment[]) => {
-    const snapshot = toSave.slice();
-    for (const seg of snapshot) {
-      pendingSaveIds.add(seg.id);
-    }
+    const entries = toSave.map((seg) => {
+      const normalized = normalizeSegmentForSave(seg);
+      const version = ++nextVersion;
+      let seq = seqById.get(normalized.id);
+      if (seq === undefined) {
+        seq = ++nextSeq;
+        seqById.set(normalized.id, seq);
+      }
+      latestVersionById.set(normalized.id, version);
+      pendingSaveIds.add(normalized.id);
+      return {
+        key: journalKey(classroomId, normalized.id),
+        classroomId,
+        segment: normalized,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      };
+    });
+    const persistPromise = trackJournalOp(
+      Promise.all(
+        entries.map((entry) =>
+          activeJournal.putPending(entry).catch(() => undefined),
+        ),
+      ),
+    );
     const step = saveChain
       .catch(() => {})
       .then(async () => {
-        await saveSegmentBatch(classroomId, snapshot, signal);
-        for (const seg of snapshot) {
-          pendingSaveIds.delete(seg.id);
-          acknowledgedIds.add(seg.id);
+        await persistPromise;
+        await saveSegmentBatch(
+          classroomId,
+          entries.map((entry) => entry.segment),
+          signal,
+        );
+        await trackJournalOp(
+          Promise.all(
+            entries.map((entry) =>
+              activeJournal
+                .ackPending(classroomId, entry.segment.id, entry.version)
+                .catch(() => undefined),
+            ),
+          ),
+        );
+        for (const entry of entries) {
+          if (latestVersionById.get(entry.segment.id) === entry.version) {
+            pendingSaveIds.delete(entry.segment.id);
+          }
+          acknowledgedIds.add(entry.segment.id);
         }
       });
     saveChain = step;
@@ -471,5 +529,11 @@ export async function runRecordsMediaImport(
     signal.removeEventListener("abort", onAbort);
     translator.dispose();
     pool.dispose?.();
+    if (journalOps.size > 0) {
+      await Promise.allSettled([...journalOps]);
+    }
+    if (ownsJournal) {
+      activeJournal.close();
+    }
   }
 }

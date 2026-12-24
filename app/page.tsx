@@ -335,6 +335,20 @@ export default function Home() {
       c.unsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
+    canAppendImportToCurrent = Boolean(c.current && !c.demo),
+    importTransitionDisabledReason = recording
+      ? "正在录音，请先停止听讲后再新建课堂导入。"
+      : c.importing
+        ? "正在导入音视频，请等待完成或取消。"
+        : c.busy
+          ? "正在加载课堂数据，请稍候再试。"
+          : summary.generating
+            ? summaryGeneratingGuardMessage
+            : c.translationPending > 0
+              ? "当前课堂仍有待完成的翻译任务，请等待翻译完成后再新建课堂。"
+              : c.unsaved > 0
+                ? "当前课堂仍有未保存的转写，请等待同步完成后再新建课堂。"
+                : "",
     startDisabled =
       c.busy ||
       c.importing ||
@@ -1356,7 +1370,17 @@ export default function Home() {
                   <button
                     type="button"
                     className="outline-btn import-trigger-btn"
-                    disabled={c.importing || c.busy || summary.generating}
+                    disabled={
+                      c.importing ||
+                      c.busy ||
+                      summary.generating ||
+                      (!canAppendImportToCurrent && locked)
+                    }
+                    title={
+                      !canAppendImportToCurrent && locked
+                        ? importTransitionDisabledReason
+                        : undefined
+                    }
                     onClick={() => setImportOpen(true)}
                   >
                     <FileUp size={16} aria-hidden="true" />
@@ -1623,13 +1647,23 @@ export default function Home() {
         open={importOpen}
         onOpenChange={setImportOpen}
         currentClassroomTitle={c.demo ? null : c.current?.title}
-        canAppendCurrent={Boolean(c.current && !c.demo)}
+        canAppendCurrent={canAppendImportToCurrent}
+        canCreateNew={!locked}
+        createNewDisabledReason={importTransitionDisabledReason}
         missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
         onOpenSettings={openConnectionSettings}
         resolvePreviewChinese={(segmentId) =>
           c.rawSegments.find((s) => s.id === segmentId)?.chinese
         }
-        onRunImport={c.importMedia}
+        onRunImport={(params) => {
+          if (
+            (params.destination === "new" || !canAppendImportToCurrent) &&
+            summary.generating
+          ) {
+            return Promise.reject(new Error(summaryGeneratingGuardMessage));
+          }
+          return c.importMedia(params);
+        }}
         onCancelImport={c.cancelImport}
       />
       <McpSummaryDialog
