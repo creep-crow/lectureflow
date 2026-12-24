@@ -1,5 +1,6 @@
 "use client";
-import { Fragment, useState, useEffect } from "react";
+import { Fragment, useRef, useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
 import Link from "@/components/classroom-link";
 import {
   Search,
@@ -9,8 +10,10 @@ import {
   RotateCcw,
   Download,
   RefreshCw,
+  FileUp,
   X,
 } from "lucide-react";
+import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
@@ -41,6 +44,9 @@ import {
   splitTextByQuery,
   type RecordListView,
 } from "@/lib/transcript-search";
+import { initialSettings, type Settings } from "@/hooks/use-classroom";
+import { readConnectionSettings } from "@/lib/connection-preferences";
+import { runRecordsMediaImport } from "@/lib/records-media-import";
 import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
   classrooms: ClassroomRecord[];
@@ -88,6 +94,8 @@ function buildRecordHref(
   });
 }
 export default function RecordsPage() {
+  const router = useRouter();
+  const importAbortRef = useRef<AbortController | null>(null);
   const [urlHydrated, setUrlHydrated] = useState(false);
   const [page, setPage] = useState<Page>({
       classrooms: [],
@@ -108,7 +116,27 @@ export default function RecordsPage() {
     [title, setTitle] = useState(""),
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
     [exportData, setExportData] = useState<ClassroomExportData | null>(null),
-    [notice, setNotice] = useState("");
+    [notice, setNotice] = useState(""),
+    [importOpen, setImportOpen] = useState(false),
+    [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
+    [importSettings, setImportSettings] = useState<Settings>(initialSettings);
+  useEffect(() => {
+    void fetch("/api/config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setConfigured(data as { gemini: boolean; deepseek: boolean });
+      })
+      .catch(() => {});
+  }, []);
+  function openImportDialog() {
+    try {
+      setImportSettings(readConnectionSettings(localStorage, initialSettings));
+    } catch {
+      setImportSettings(initialSettings);
+    }
+    setExportData(null);
+    setImportOpen(true);
+  }
   const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
   function reload() {
     setLoading(true);
@@ -218,14 +246,26 @@ export default function RecordsPage() {
           <h1>课堂记录</h1>
           <p>回看每一次听讲，整理你的笔记与总结。</p>
         </div>
-        <button
-          className="outline-btn"
-          onClick={() => void reload()}
-          disabled={loading || action}
-        >
-          <RefreshCw size={16} aria-hidden="true" />
-          刷新
-        </button>
+        <div className="records-heading-actions">
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={openImportDialog}
+            disabled={action}
+          >
+            <FileUp size={16} aria-hidden="true" />
+            导入音视频
+          </button>
+          <button
+            type="button"
+            className="outline-btn"
+            onClick={() => void reload()}
+            disabled={loading || action}
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+            刷新
+          </button>
+        </div>
       </div>
       <div className="records-toolbar">
         <div className="record-view-tabs" role="group" aria-label="记录范围">
@@ -704,6 +744,47 @@ export default function RecordsPage() {
           </div>
         </DialogContent>
       </Dialog>
+      <ImportMediaDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        canAppendCurrent={false}
+        missingGeminiKey={!importSettings.geminiKey.trim() && !configured.gemini}
+        onOpenSettings={() => router.push("/")}
+        onRunImport={async ({ file, title: nextTitle, onProgress }) => {
+          const abort = new AbortController();
+          importAbortRef.current = abort;
+          try {
+            const result = await runRecordsMediaImport({
+              file,
+              title: nextTitle,
+              settings: importSettings,
+              signal: abort.signal,
+              onProgress,
+            });
+            if (result.cancelled && result.classroomId) {
+              reload();
+            }
+            return result;
+          } finally {
+            if (importAbortRef.current === abort) {
+              importAbortRef.current = null;
+            }
+          }
+        }}
+        onCancelImport={() => {
+          importAbortRef.current?.abort();
+        }}
+        onCompleted={(result) => {
+          reload();
+          if (result.phase === "completed" && result.classroomId) {
+            setImportOpen(false);
+            router.push(`/?classroom=${encodeURIComponent(result.classroomId)}`);
+          }
+        }}
+        onOpenClassroom={(classroomId) => {
+          router.push(`/?classroom=${encodeURIComponent(classroomId)}`);
+        }}
+      />
       <ClassroomExportDialog
         open={exportData !== null}
         onOpenChange={(open) => {

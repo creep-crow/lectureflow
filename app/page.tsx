@@ -20,6 +20,7 @@ import {
   ArrowDown,
   PanelRightClose,
   PanelRightOpen,
+  FileUp,
 } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
@@ -40,6 +41,7 @@ import { AppShell } from "@/components/app-shell";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { LiveStatusRegion } from "@/components/live-status-region";
@@ -104,6 +106,7 @@ export default function Home() {
     ),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
+    [importOpen, setImportOpen] = useState(false),
     [exportDialog, setExportDialog] = useState<{
       sessionKey: string | null;
       data: ClassroomExportData | null;
@@ -347,36 +350,77 @@ export default function Home() {
       recoveryDrawerOpen && c.syncScope.totalQuarantinedCount > 0,
     locked =
       recording ||
+      c.importing ||
       c.busy ||
       summary.generating ||
       blockingUnsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
+    canAppendImportToCurrent = Boolean(
+      c.current &&
+        !c.demo &&
+        !recording &&
+        !c.importing &&
+        !c.busy &&
+        c.translationPending === 0,
+    ),
+    appendCurrentImportDisabledReason = !c.current || c.demo
+      ? "当前页面没有可追加的活跃课堂"
+      : recording
+        ? "正在录音，请先停止听讲后再追加导入。"
+        : c.importing
+          ? "正在导入音视频，请等待完成或取消。"
+          : c.busy
+            ? "正在加载课堂数据，请稍候再试。"
+            : c.translationPending > 0
+              ? "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。"
+              : "",
+    importTransitionDisabledReason = recording
+      ? "正在录音，请先停止听讲后再新建课堂导入。"
+      : c.importing
+        ? "正在导入音视频，请等待完成或取消。"
+        : c.busy
+          ? "正在加载课堂数据，请稍候再试。"
+          : summary.generating
+            ? summaryGeneratingGuardMessage
+            : c.translationPending > 0
+              ? "当前课堂仍有待完成的翻译任务，请等待翻译完成后再新建课堂。"
+              : blockingUnsaved > 0
+                ? c.activeSyncPaused
+                  ? "当前课堂自动保存已暂停，请重试同步或导出备份后再新建课堂。"
+                  : "当前课堂仍有未保存的转写，请等待同步完成后再新建课堂。"
+                : "",
     startDisabled =
-      c.busy || (c.translationPending > 0 && !canResumeDuringTranslation),
+      c.busy ||
+      c.importing ||
+      (c.translationPending > 0 && !canResumeDuringTranslation),
     recordDisabledReason =
       c.status === "stopping"
         ? "正在收尾当前录音，请稍候…"
-        : !recording && c.busy
-          ? "正在加载课堂数据，请稍候…"
-          : !recording &&
-              c.translationPending > 0 &&
-              !canResumeDuringTranslation
-            ? "正在等待翻译同步完成…"
-            : "",
+        : c.importing
+          ? "正在导入音视频，请等待完成或取消…"
+          : !recording && c.busy
+            ? "正在加载课堂数据，请稍候…"
+            : !recording &&
+                c.translationPending > 0 &&
+                !canResumeDuringTranslation
+              ? "正在等待翻译同步完成…"
+              : "",
     navigationLockedReason = recording
       ? "正在录音，请先停止听讲再离开当前页面。"
-      : c.busy
-        ? "正在加载课堂数据，请稍候再离开当前页面。"
-        : summary.generating
-          ? summaryGeneratingGuardMessage
-          : c.translationPending > 0
-            ? "正在等待翻译同步完成，请稍候再离开当前页面。"
-            : blockingUnsaved > 0
-              ? c.activeSyncPaused
-                ? "当前课堂自动保存已暂停，请重试同步或导出备份后再离开。"
-                : "仍有未保存的课堂转写，请等待同步完成后再离开。"
-              : "";
+      : c.importing
+        ? "正在导入音视频，请等待完成或取消后再离开当前页面。"
+        : c.busy
+          ? "正在加载课堂数据，请稍候再离开当前页面。"
+          : summary.generating
+            ? summaryGeneratingGuardMessage
+            : c.translationPending > 0
+              ? "正在等待翻译同步完成，请稍候再离开当前页面。"
+              : blockingUnsaved > 0
+                ? c.activeSyncPaused
+                  ? "当前课堂自动保存已暂停，请重试同步或导出备份后再离开。"
+                  : "仍有未保存的课堂转写，请等待同步完成后再离开。"
+                : "";
   if (
     !announcementTracker.state.initialized ||
     announcementTracker.sessionKey !== announcementSessionKey ||
@@ -433,6 +477,7 @@ export default function Home() {
     c.demo ||
     !c.current ||
     c.busy ||
+    c.importing ||
     c.status === "connecting" ||
     c.status === "stopping";
   const renameDisabledReason = c.demo
@@ -565,7 +610,7 @@ export default function Home() {
   }
   function beforeNavigate(): boolean | Promise<boolean> {
     return guardClassroomLeave({
-      recording,
+      recording: recording || c.importing,
       busy: c.busy,
       summaryGenerating: summary.generating,
       unsaved: blockingUnsaved,
@@ -579,7 +624,7 @@ export default function Home() {
   }
   async function openRecords() {
     const allowed = await guardClassroomLeave({
-      recording,
+      recording: recording || c.importing,
       busy: c.busy,
       summaryGenerating: summary.generating,
       unsaved: blockingUnsaved,
@@ -1339,6 +1384,27 @@ export default function Home() {
                   baseMs={c.elapsedBase}
                   startedAt={c.recordingStartedAt}
                 />
+                {!recording && (
+                  <button
+                    type="button"
+                    className="outline-btn import-trigger-btn"
+                    disabled={
+                      c.importing ||
+                      c.busy ||
+                      summary.generating ||
+                      (!canAppendImportToCurrent && locked)
+                    }
+                    title={
+                      !canAppendImportToCurrent && locked
+                        ? importTransitionDisabledReason
+                        : undefined
+                    }
+                    onClick={() => setImportOpen(true)}
+                  >
+                    <FileUp size={16} aria-hidden="true" />
+                    导入音视频
+                  </button>
+                )}
                 {c.status === "connecting" ? (
                   <button
                     type="button"
@@ -1616,6 +1682,33 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
+      <ImportMediaDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        currentClassroomTitle={c.demo ? null : c.current?.title}
+        canAppendCurrent={canAppendImportToCurrent}
+        appendCurrentDisabledReason={appendCurrentImportDisabledReason}
+        canCreateNew={!locked}
+        createNewDisabledReason={importTransitionDisabledReason}
+        missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
+        onOpenSettings={openConnectionSettings}
+        resolvePreviewChinese={(segmentId) =>
+          c.rawSegments.find((s) => s.id === segmentId)?.chinese
+        }
+        onRunImport={(params) => {
+          if (
+            (params.destination === "new" || !canAppendImportToCurrent) &&
+            summary.generating
+          ) {
+            return Promise.reject(new Error(summaryGeneratingGuardMessage));
+          }
+          if (params.destination === "new" || !c.current || c.demo) {
+            setExportDialog({ sessionKey: null, data: null });
+          }
+          return c.importMedia(params);
+        }}
+        onCancelImport={c.cancelImport}
+      />
       <ClassroomExportDialog
         open={Boolean(
           exportDialog.data &&

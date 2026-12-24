@@ -1033,6 +1033,11 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
       return React.createElement("span", null, title);
     }
   `);
+  const importMediaDialogShimUrl = asModule(`
+    export function ImportMediaDialog() {
+      return null;
+    }
+  `);
   const transcriptSearchBarShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptSearchBar() {
@@ -1064,6 +1069,7 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl)],
         ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/import-media-dialog"', JSON.stringify(importMediaDialogShimUrl)],
         ['"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl)],
         ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
         ['"@/components/live-status-region"', JSON.stringify(liveStatusShimUrl)],

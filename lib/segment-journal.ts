@@ -259,6 +259,8 @@ export interface SegmentJournal {
   listQuarantinedForClassroom(
     classroomId: string,
   ): Promise<QuarantinedSegment[]>;
+  /** Returns true when backed by durable IndexedDB storage rather than an ephemeral in-memory fallback. */
+  isDurable?(): Promise<boolean>;
   close(): void;
 }
 
@@ -796,6 +798,10 @@ export function createSegmentJournal(
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.quarantinedAt - b.quarantinedAt),
       );
+    },
+
+    async isDurable() {
+      return Boolean(await openDb());
     },
 
     close() {
