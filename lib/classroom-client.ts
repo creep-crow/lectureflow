@@ -619,3 +619,40 @@ export function downloadClassroom(
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+export type GroupedClassroomExportSection = {
+  classroomId: string;
+  title?: string;
+  segments: ClassroomData["segments"];
+};
+export type GroupedClassroomExportData = {
+  title: string;
+  groups: readonly GroupedClassroomExportSection[];
+};
+export function buildGroupedClassroomExport(data: GroupedClassroomExportData) {
+  const sections = data.groups.map((group) => {
+    const heading = group.title
+      ? `${group.title} (${group.classroomId})`
+      : `课堂 (${group.classroomId})`;
+    const body = displaySegments(group.segments)
+      .map((s) => `[${formatTime(s.offset_ms)}] ${s.english}\n\n${s.chinese}`)
+      .join("\n\n");
+    return `## ${heading}\n\n${body}`;
+  });
+  const content = `# ${data.title}\n\n${sections.join("\n\n")}\n`;
+  const safeTitle = data.title.replace(/[<>:"/\\|?*]/g, "-");
+  const filename = `${safeTitle}.md`;
+  return { filename, content };
+}
+export function downloadGroupedClassroomBackup(
+  data: GroupedClassroomExportData,
+) {
+  const { filename, content } = buildGroupedClassroomExport(data);
+  const url = URL.createObjectURL(
+    new Blob([content], { type: "text/markdown;charset=utf-8" }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

@@ -463,6 +463,7 @@ async function mountUseClassroom({
   enablePollingControl = false,
   useRealNotesAutosave = false,
   saveQueueModuleUrl,
+  segmentJournalModuleUrl,
   mediaImportModuleUrl,
   fastTranslationModuleUrl,
 }) {
@@ -514,6 +515,7 @@ async function mountUseClassroom({
     export function downloadClassroom(data, options) {
       if (downloadFn) return downloadFn(data, options);
     }
+    export function downloadGroupedClassroomBackup() {}
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
@@ -844,7 +846,7 @@ async function mountUseClassroom({
       return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
     }
   `);
-
+  const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
   const exportRecoveryStubUrl = asModule(
     (await compileTs("../lib/export-recovery.ts")).replace(
       'from "./classroom-client"',
@@ -881,8 +883,9 @@ async function mountUseClassroom({
     ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueModuleUrl ?? saveQueueStubUrl)}`],
     [
       'from "@/lib/segment-journal"',
-      `from ${JSON.stringify(segmentJournalStubUrl)}`,
+      `from ${JSON.stringify(segmentJournalModuleUrl ?? segmentJournalStubUrl)}`,
     ],
+    ['from "@/lib/sync-scope"', `from ${JSON.stringify(syncScopeUrl)}`],
     [
       'from "@/lib/translation-config"',
       `from ${JSON.stringify(translationConfigStubUrl)}`,
@@ -3549,6 +3552,7 @@ test("useClassroom.importMedia guards append when translation is pending, preser
     export function journalKey(classroomId, segmentId) {
       return classroomId + ":" + segmentId;
     }
+    export function collectRefinedSegmentIds() { return new Set(); }
     export function filterQuarantinedForClassroom(list, classroomId) {
       return list.filter((item) => item.classroomId === classroomId);
     }
@@ -3639,7 +3643,7 @@ test("useClassroom.importMedia guards append when translation is pending, preser
         return { classrooms: [{ ...classroomA }] };
       }
       if (path.includes("/cls-unrelated/segments")) {
-        throw Object.assign(new Error("offline"), { status: 503 });
+        throw Object.assign(new Error("Classroom not found"), { status: 404 });
       }
       return { ok: true };
     },
@@ -3998,3 +4002,296 @@ test("useClassroom importMedia into a new classroom clears prior classroom 504 e
     h.unmount();
   }
 });
+
+test("useClassroom reconciles paused backup blockingUnsaved policy with synchronous mid-import and newer unbacked revision guards", async () => {
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realFastTranslationUrl = asModule(`
+    export class FastTranslator {
+      constructor(opts) { this.opts = opts; this.items = []; }
+      append(item) { this.items.push(item); }
+      resume() {}
+      has(id) { return this.items.some((i) => i.id === id); }
+      async finish() {
+        const batch = this.items.splice(0);
+        for (const item of batch) {
+          await this.opts.onDraft?.(item, "课堂 A 暂停后的新译文修订。");
+        }
+      }
+      dispose() { this.items = []; }
+      retryRefinement() {}
+    }
+    export function applyRefinement(s) { return s; }
+    export function snapshotMatches() { return true; }
+  `);
+  const deferredMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      if (typeof globalThis.__onPausedGuardDecode === "function") {
+        await globalThis.__onPausedGuardDecode();
+      }
+      return { pcm: new Uint8Array(32000), sampleRate: 16000, durationSeconds: 1, sampleCount: 16000 };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks() {
+      return [{ index: 0, pcm: new Uint8Array(32000), offsetMs: 0, hasOverlap: false }];
+    }
+    export async function transcribeMediaChunks({ chunks, onChunkTranscript }) {
+      await onChunkTranscript({ text: "Imported after backup.", offsetMs: 0, chunkIndex: 0, totalChunks: chunks.length });
+      return { completedChunks: chunks.length, totalChunks: chunks.length, emittedCount: 1, cancelled: false };
+    }
+  `);
+
+  const pausedPendingJournalUrl = asModule(`
+    export function journalKey(classroomId, segmentId) {
+      return classroomId + ":" + segmentId;
+    }
+    export function collectRefinedSegmentIds() { return new Set(); }
+    export function findSupersededPendingEntries() { return []; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function filterQuarantinedForClassroom(q, id) {
+      return q.filter((item) => item.classroomId === id);
+    }
+    export function groupOrphanedQuarantined() { return []; }
+    export function createSegmentJournal() {
+      const pending = new Map([
+        [
+          "cls-A:seg-p1",
+          {
+            key: "cls-A:seg-p1",
+            classroomId: "cls-A",
+            segment: {
+              id: "seg-p1",
+              offset_ms: 1000,
+              english: "Paused pending segment in classroom A.",
+              chinese: "",
+            },
+            version: 1,
+            seq: 1,
+            updatedAt: 1000,
+          },
+        ],
+      ]);
+      return {
+        async putPending(entry) { pending.set(entry.key, entry); },
+        async ackPending(classroomId, segmentId, version) {
+          const k = classroomId + ":" + segmentId;
+          const cur = pending.get(k);
+          if (cur && cur.version <= version) pending.delete(k);
+        },
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return [...pending.values()]; },
+        async listPendingForClassroom(id) {
+          return [...pending.values()].filter((p) => p.classroomId === id);
+        },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+
+  const classroomA = {
+    id: "cls-A",
+    title: "CourseA",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const classroomB = {
+    id: "cls-B",
+    title: "CourseB",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 0,
+  };
+  const downloads = [];
+  let createdCount = 0;
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: deferredMediaImportUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    segmentJournalModuleUrl: pausedPendingJournalUrl,
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    readFullClassroomImpl: async (id) => {
+      if (id === "cls-A") {
+        return {
+          classroom: { ...classroomA },
+          segments: [
+            {
+              id: "seg-p1",
+              offset_ms: 1000,
+              english: "Paused pending segment in classroom A.",
+              chinese: "",
+              translationError: true,
+            },
+          ],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      if (id === "cls-B") {
+        return {
+          classroom: { ...classroomB },
+          segments: [],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return { classroom: null, segments: [], analyses: [], nextCursor: null };
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom,
+      segments,
+      analyses,
+    }),
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        createdCount++;
+        return {
+          id: `cls-created-${createdCount}`,
+          title: body.title,
+          notes: "",
+          created_at: "2026-01-01T00:00:00.000Z",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [{ ...classroomA }, { ...classroomB }] };
+      }
+      if (path.includes("/cls-A/segments")) {
+        throw Object.assign(new Error("Classroom not found"), { status: 404 });
+      }
+      return { ok: true };
+    },
+    translationApiImpl: async (path) => {
+      if (path === "/api/translate") {
+        return { translation: "课堂 A 暂停后的新译文修订。" };
+      }
+      return { groups: [] };
+    },
+  });
+
+  try {
+    await tick();
+    await tick();
+    h.flushRender();
+
+    // Load cls-A; initial flush hits 403 and pauses cls-A with seg-p1:v1 pending.
+    assert.equal(await h.current.loadClassroom("cls-A"), true);
+    await tick();
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.current?.id, "cls-A");
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(h.current.unsaved, 1);
+    assert.equal(h.current.blockingUnsaved, 1);
+
+    // 1. Before backup: paused current classroom still blocks all classroom transitions.
+    assert.equal(await h.current.loadClassroom("cls-B"), false);
+    assert.equal(await h.current.showDemo(), false);
+    await assert.rejects(() => h.current.newClassroom("Blocked"), /同步完成/);
+    await assert.rejects(
+      () =>
+        h.current.importMedia({
+          file: { name: "blocked.mp3", size: 1024, type: "audio/mpeg" },
+          title: "Blocked Import",
+          destination: "new",
+          onProgress: () => {},
+        }),
+      /同步完成/,
+    );
+
+    // 2. Back up latest revision (seg-p1:v1) -> blockingUnsaved drops to 0 and transitions succeed.
+    await h.current.exportClassroom();
+    await tick();
+    h.flushRender();
+    assert.equal(downloads.length, 1);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(h.current.unsaved, 1);
+    assert.equal(h.current.blockingUnsaved, 0);
+
+    const importRes = await h.current.importMedia({
+      file: { name: "allowed.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Allowed After Backup",
+      destination: "new",
+      onProgress: () => {},
+    });
+    await tick();
+    h.flushRender();
+    assert.equal(importRes.phase, "completed");
+    assert.equal(h.current.current?.id, importRes.classroomId);
+    assert.equal(h.current.exportError, null);
+
+    // 3. Return to cls-A (still paused & backed up at seg-p1:v1).
+    assert.equal(await h.current.loadClassroom("cls-A"), true);
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.blockingUnsaved, 0);
+
+    // Start importMedia({ destination: "new" }), then during async decode enqueue a newer
+    // unbacked revision (seg-p1:v2) via retryTranslation -> synchronous guard must block switch!
+    let releaseDecode;
+    globalThis.__onPausedGuardDecode = () =>
+      new Promise((resolve) => {
+        releaseDecode = resolve;
+      });
+    const guardedImportPromise = h.current.importMedia({
+      file: { name: "mid-revision.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Blocked By Newer Revision",
+      destination: "new",
+      onProgress: () => {},
+    });
+    await tick();
+
+    // Retranslate seg-p1 so it completes and enqueues version 2 into queue.current while decode is in flight.
+    h.current.retryTranslation(h.current.rawSegments[0]);
+    await tick();
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.translationPending, 0);
+    assert.equal(h.current.blockingUnsaved, 1);
+
+    releaseDecode();
+    await assert.rejects(() => guardedImportPromise, /同步完成/);
+    await tick();
+    h.flushRender();
+    assert.equal(
+      h.current.current?.id,
+      "cls-A",
+      "newer unbacked revision must block switching away from paused classroom A",
+    );
+
+    // loadClassroom and newClassroom must also be blocked on the newer unbacked revision.
+    assert.equal(await h.current.loadClassroom("cls-B"), false);
+    await assert.rejects(() => h.current.newClassroom("BlockedV2"), /同步完成/);
+
+    // 4. Export a fresh backup covering seg-p1:v2 -> blockingUnsaved returns to 0 and newClassroom succeeds.
+    await h.current.exportClassroom();
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.blockingUnsaved, 0);
+    const created = await h.current.newClassroom("AllowedAfterV2Backup");
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.current?.id, created.id);
+  } finally {
+    delete globalThis.__onPausedGuardDecode;
+    h.unmount();
+  }
+});
+

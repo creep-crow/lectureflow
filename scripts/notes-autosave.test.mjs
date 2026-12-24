@@ -501,7 +501,7 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
   assert.ok(lockedMatch, "locked expression should exist in app/page.tsx");
   assert.doesNotMatch(lockedMatch[1], /\bc\.dirty\b/);
   assert.match(lockedMatch[1], /\brecording\b/);
-  assert.match(lockedMatch[1], /\bc\.unsaved\b/);
+  assert.match(lockedMatch[1], /\bblockingUnsaved\b/);
   assert.match(lockedMatch[1], /\bc\.translationPending\b/);
 
   assert.match(homeSource, /<NotesEditor\b[\s\S]*disabled=\{c\.busy\}/);
