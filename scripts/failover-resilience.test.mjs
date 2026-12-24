@@ -2790,7 +2790,12 @@ test("ConnectionSettings unlocks only Gemini API key, visibility toggle, and ret
       "from " + JSON.stringify(translationConfigUrl),
     ),
   );
-  const keyPoolUrl = asModule(await compile("../lib/translation-key-pool.ts"));
+  const keyPoolUrl = asModule(
+    (await compile("../lib/translation-key-pool.ts")).replace(
+      'from "./retry-after"',
+      "from " + JSON.stringify(retryAfterUrl),
+    ),
+  );
   const clientStubUrl = asModule(`export async function api() { return { models: [] }; }`);
 
   let settingsSrc = await readFile(

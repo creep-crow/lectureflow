@@ -171,7 +171,9 @@ async function loadModules() {
   const retryAfterUrl = asDataUrl(await compileTs("lib/retry-after.ts"));
   const semanticUrl = asDataUrl(await compileTs("lib/semantic-translation.ts"));
   const translationKeyPoolUrl = asDataUrl(
-    await compileTs("lib/translation-key-pool.ts"),
+    (await compileTs("lib/translation-key-pool.ts"))
+      .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl))
+      .replaceAll("'./retry-after'", JSON.stringify(retryAfterUrl)),
   );
   const segmentJournalUrl = asDataUrl(
     (await compileTs("lib/segment-journal.ts"))
