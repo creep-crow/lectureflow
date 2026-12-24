@@ -11,12 +11,20 @@ export type TranslationProgress = {
 export async function readEventStream(
   response: Response,
   receive: (data: string) => void,
+  signal?: AbortSignal,
 ) {
   if (!response.body) throw new Error("流式接口未返回内容。");
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error("请求已取消。");
+  }
   const reader = response.body.getReader(),
     decoder = new TextDecoder();
   let buffer = "",
     lines: string[] = [];
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const dispatch = () => {
     if (lines.length) receive(lines.join("\n"));
     lines = [];
@@ -31,7 +39,13 @@ export async function readEventStream(
   };
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error("请求已取消。");
+      }
       const chunk = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error("请求已取消。");
+      }
       buffer += decoder.decode(chunk.value, { stream: !chunk.done });
       let end: number;
       while ((end = buffer.indexOf("\n")) >= 0) {
@@ -46,6 +60,7 @@ export async function readEventStream(
       }
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }

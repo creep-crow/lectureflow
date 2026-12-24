@@ -538,3 +538,246 @@ test("translationApi forwards timeoutMs in non-streaming mode and strips/applies
   }
 });
 
+test("translationApi streaming preserves caller cancellation as non-retryable without key rotation or cooldown, separately from budget expiry", async (t) => {
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
+  const { TranslationKeyPool } = await import(
+    asModule(
+      (await compile("../lib/translation-key-pool.ts")).replace(
+        'from "./retry-after"',
+        "from " + JSON.stringify(retryAfterUrl),
+      ),
+    )
+  );
+
+  const waitForAbort = (signal) =>
+    new Promise((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const keepAlive = setTimeout(() => {}, 5000);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(keepAlive);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+
+  // Verify neither key "a" nor "b" is on cooldown by leasing both concurrently with maxWaitMs: 0.
+  const assertBothKeysImmediatelyAvailable = async (pool) => {
+    assert.equal(pool.nextAvailableAt(), 0);
+    let releaseFirst;
+    const firstHeld = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered;
+    const waitFirstEntered = new Promise((resolve) => {
+      firstEntered = resolve;
+    });
+    const leased = [];
+    const first = pool.run(async (key) => {
+      leased.push(key);
+      firstEntered();
+      await firstHeld;
+      return key;
+    });
+    await waitFirstEntered;
+    const second = await pool.run(async (key) => {
+      leased.push(key);
+      return key;
+    });
+    releaseFirst();
+    const firstKey = await first;
+    assert.deepEqual([firstKey, second].sort(), ["a", "b"]);
+    assert.deepEqual(leased.slice().sort(), ["a", "b"]);
+  };
+
+  // 1. Pre-cancelled caller signal before fetch: throws AbortError, does not call fetch, no key rotation, no cooldown.
+  const preCancelPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    maxWaitMs: 0,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const preCancelled = new AbortController();
+    preCancelled.abort();
+    const seenKeys = [];
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return packets(event({ type: "result", data: { ok: true } }));
+    };
+
+    await assert.rejects(
+      () =>
+        preCancelPool.run((key) => {
+          seenKeys.push(key);
+          return translationApi(
+            "/api/translate",
+            {
+              method: "POST",
+              headers: { "x-translation-key": key },
+              signal: preCancelled.signal,
+            },
+            true,
+            () => {},
+          );
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(seenKeys, ["a"]);
+    await assertBothKeysImmediatelyAvailable(preCancelPool);
+  } finally {
+    preCancelPool.dispose();
+  }
+
+  // 2. Caller cancellation during SSE body reading: throws AbortError, no key rotation, no cooldown.
+  const bodyCancelPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    maxWaitMs: 0,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const bodyController = new AbortController();
+    const seenKeys = [];
+    let progressCount = 0;
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                event({ type: "progress", characters: 4, thinking: false }),
+              ),
+            );
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+
+    await assert.rejects(
+      () =>
+        bodyCancelPool.run((key) => {
+          seenKeys.push(key);
+          return translationApi(
+            "/api/translate",
+            {
+              method: "POST",
+              headers: { "x-translation-key": key },
+              signal: bodyController.signal,
+              timeoutMs: 5_000,
+            },
+            true,
+            () => {
+              progressCount++;
+              bodyController.abort();
+            },
+          );
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+    assert.equal(progressCount, 1);
+    assert.deepEqual(seenKeys, ["a"]);
+    await assertBothKeysImmediatelyAvailable(bodyCancelPool);
+  } finally {
+    bodyCancelPool.dispose();
+  }
+
+  // 3. Budget expiry (timeoutMs) during fetch: throws retryable ApiError(0) and fails over to backup key.
+  const fetchTimeoutPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const seenKeys = [];
+    globalThis.fetch = async (_url, init) => {
+      const key = init.headers["x-translation-key"];
+      seenKeys.push(key);
+      if (key === "a") {
+        return waitForAbort(init.signal);
+      }
+      return packets(event({ type: "result", data: { recovered: "fetch" } }));
+    };
+
+    const res = await fetchTimeoutPool.run((key) =>
+      translationApi(
+        "/api/translate",
+        {
+          method: "POST",
+          headers: { "x-translation-key": key },
+          timeoutMs: 25,
+        },
+        true,
+        () => {},
+      ),
+    );
+    assert.deepEqual(res, { recovered: "fetch" });
+    assert.deepEqual(seenKeys, ["a", "b"]);
+  } finally {
+    fetchTimeoutPool.dispose();
+  }
+
+  // 4. Budget expiry (timeoutMs) during SSE body reading: throws retryable ApiError(0) and fails over to backup key.
+  const bodyTimeoutPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const seenKeys = [];
+    globalThis.fetch = async (_url, init) => {
+      const key = init.headers["x-translation-key"];
+      seenKeys.push(key);
+      if (key === "a") {
+        // Keep the event loop alive while waiting for AbortSignal.timeout(25) to fire.
+        const keepAlive = setTimeout(() => {}, 5000);
+        init.signal.addEventListener("abort", () => clearTimeout(keepAlive), {
+          once: true,
+        });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  event({ type: "progress", characters: 2, thinking: true }),
+                ),
+              );
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return packets(event({ type: "result", data: { recovered: "body" } }));
+    };
+
+    const res = await bodyTimeoutPool.run((key) =>
+      translationApi(
+        "/api/translate",
+        {
+          method: "POST",
+          headers: { "x-translation-key": key },
+          timeoutMs: 25,
+        },
+        true,
+        () => {},
+      ),
+    );
+    assert.deepEqual(res, { recovered: "body" });
+    assert.deepEqual(seenKeys, ["a", "b"]);
+  } finally {
+    bodyTimeoutPool.dispose();
+  }
+});
+
