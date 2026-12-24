@@ -14,9 +14,12 @@ export async function readEventStream(
   signal?: AbortSignal,
 ) {
   if (!response.body) throw new Error("流式接口未返回内容。");
-  if (signal?.aborted) {
-    throw signal.reason ?? new Error("请求已取消。");
-  }
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error("请求已取消。");
+    }
+  };
+  throwIfAborted();
   const reader = response.body.getReader(),
     decoder = new TextDecoder();
   let buffer = "",
@@ -26,6 +29,7 @@ export async function readEventStream(
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const dispatch = () => {
+    throwIfAborted();
     if (lines.length) receive(lines.join("\n"));
     lines = [];
   };
@@ -39,19 +43,17 @@ export async function readEventStream(
   };
   try {
     while (true) {
-      if (signal?.aborted) {
-        throw signal.reason ?? new Error("请求已取消。");
-      }
+      throwIfAborted();
       const chunk = await reader.read();
-      if (signal?.aborted) {
-        throw signal.reason ?? new Error("请求已取消。");
-      }
+      throwIfAborted();
       buffer += decoder.decode(chunk.value, { stream: !chunk.done });
       let end: number;
       while ((end = buffer.indexOf("\n")) >= 0) {
+        throwIfAborted();
         consume(buffer.slice(0, end));
         buffer = buffer.slice(end + 1);
       }
+      throwIfAborted();
       if (buffer.length > 1000000) throw new Error("流式事件过大。");
       if (chunk.done) {
         if (buffer) consume(buffer);

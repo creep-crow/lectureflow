@@ -694,7 +694,116 @@ test("translationApi streaming preserves caller cancellation as non-retryable wi
     bodyCancelPool.dispose();
   }
 
-  // 3. Budget expiry (timeoutMs) during fetch: throws retryable ApiError(0) and fails over to backup key.
+  // 3. Single chunk containing progress, progress, error(status=429) aborted in first progress callback:
+  //    delivers only 1 progress notification, throws AbortError, no retry, and no key cooldown.
+  const multiEventCancelPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    maxWaitMs: 0,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const multiEventController = new AbortController();
+    const seenKeys = [];
+    let fetchCalls = 0;
+    let progressCount = 0;
+    const singleChunkPayload =
+      event({ type: "progress", characters: 4, thinking: false }) +
+      event({ type: "progress", characters: 8, thinking: false }) +
+      event({ type: "error", status: 429, error: "rate limited" });
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(singleChunkPayload));
+            controller.close();
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    };
+
+    await assert.rejects(
+      () =>
+        multiEventCancelPool.run((key) => {
+          seenKeys.push(key);
+          return translationApi(
+            "/api/translate",
+            {
+              method: "POST",
+              headers: { "x-translation-key": key },
+              signal: multiEventController.signal,
+              timeoutMs: 5_000,
+            },
+            true,
+            () => {
+              progressCount++;
+              multiEventController.abort();
+            },
+          );
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+    assert.equal(progressCount, 1);
+    assert.equal(fetchCalls, 1);
+    assert.deepEqual(seenKeys, ["a"]);
+    await assertBothKeysImmediatelyAvailable(multiEventCancelPool);
+  } finally {
+    multiEventCancelPool.dispose();
+  }
+
+  // 4. Caller abort takes priority over ApiError in the streaming catch block.
+  const abortOverApiErrorPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
+    initialCooldownMs: 2_000,
+    maxWaitMs: 0,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  try {
+    const controller = new AbortController();
+    const seenKeys = [];
+    let fetchCalls = 0;
+    let progressCount = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return packets(
+        event({ type: "progress", characters: 4, thinking: false }),
+        256,
+      );
+    };
+
+    await assert.rejects(
+      () =>
+        abortOverApiErrorPool.run((key) => {
+          seenKeys.push(key);
+          return translationApi(
+            "/api/translate",
+            {
+              method: "POST",
+              headers: { "x-translation-key": key },
+              signal: controller.signal,
+              timeoutMs: 5_000,
+            },
+            true,
+            () => {
+              progressCount++;
+              controller.abort();
+              throw new ApiError(429, "rate limited");
+            },
+          );
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+    assert.equal(progressCount, 1);
+    assert.equal(fetchCalls, 1);
+    assert.deepEqual(seenKeys, ["a"]);
+    await assertBothKeysImmediatelyAvailable(abortOverApiErrorPool);
+  } finally {
+    abortOverApiErrorPool.dispose();
+  }
+
+  // 5. Budget expiry (timeoutMs) during fetch: throws retryable ApiError(0) and fails over to backup key.
   const fetchTimeoutPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
     initialCooldownMs: 2_000,
     backoffBaseMs: 0,
@@ -729,7 +838,7 @@ test("translationApi streaming preserves caller cancellation as non-retryable wi
     fetchTimeoutPool.dispose();
   }
 
-  // 4. Budget expiry (timeoutMs) during SSE body reading: throws retryable ApiError(0) and fails over to backup key.
+  // 6. Budget expiry (timeoutMs) during SSE body reading: throws retryable ApiError(0) and fails over to backup key.
   const bodyTimeoutPool = new TranslationKeyPool(["a", "b"], 2, 30_000, {
     initialCooldownMs: 2_000,
     backoffBaseMs: 0,

@@ -142,10 +142,10 @@ export async function translationApi<T>(
         signal,
       );
     } catch (error) {
-      if (error instanceof ApiError) throw error;
       if (fetchOptions.signal?.aborted) {
         throw createCallerAbortError(fetchOptions.signal);
       }
+      if (error instanceof ApiError) throw error;
       if (didTimeout() || (error as Error)?.name === "TimeoutError") {
         throw new ApiError(0, API_TIMEOUT_MESSAGE);
       }
