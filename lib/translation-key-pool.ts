@@ -62,7 +62,6 @@ export type TranslationKeyPoolOptions = {
 
 const COOLDOWN_ERROR_MESSAGE =
   "可用翻译密钥暂时不足，请稍后重试或检查密钥额度。";
-
 /** Browser-local pool: one in-flight request per key, bounded parallelism, least-used idle key. */
 export class TranslationKeyPool {
   private slots: KeySlot[];

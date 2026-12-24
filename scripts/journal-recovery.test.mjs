@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { readFile, readdir } from "node:fs/promises";
 import ts from "typescript";
 
 const asModule = (code) =>
@@ -68,7 +69,8 @@ const clientUrl = asModule(
     ],
   ]),
 );
-const { api, ApiError, isLocalOrigin } = await import(clientUrl);
+const { api, ApiError, computeResumeBase, isLocalOrigin } =
+  await import(clientUrl);
 
 const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
 const fastTranslationUrl = asModule(
@@ -350,10 +352,10 @@ test("IndexedDB write-ahead journal persists across simulated reload, merges wit
   const replayed = await journal2.listPendingForClassroom("cls-1");
   assert.equal(replayed.length, 2);
   assert.deepEqual(
-    replayed.map((r) => [r.segment.id, r.segment.chinese, r.version]),
+    replayed.map((r) => [r.segment.id, r.segment.chinese, r.version, r.seq]),
     [
-      ["seg-2", "世界", 2],
-      ["seg-1", "你好", 3],
+      ["seg-1", "你好", 3, 1],
+      ["seg-2", "世界", 2, 2],
     ],
   );
 
@@ -1529,6 +1531,328 @@ test("hooks/use-classroom.ts guards onDraft against refined rows and prunes supe
   assert.ok(
     pruneCalls.length >= 3,
     `Expected pruneSupersededPending to be called on load, idle poll, and export; found ${pruneCalls.length}`,
+  );
+});
+
+test("SegmentJournal.putPending preserves original seq and ignores stale lower-version writes in both IndexedDB and memory fallback", async () => {
+  const cases = [
+    { name: "IndexedDB", factory: () => createSegmentJournal(createFakeIndexedDB()) },
+    { name: "memory fallback", factory: () => createSegmentJournal(null) },
+  ];
+
+  for (const { name, factory } of cases) {
+    const journal = factory();
+    const key1 = journalKey("cls-seq", "seg-1");
+    const key2 = journalKey("cls-seq", "seg-2");
+
+    await journal.putPending({
+      key: key1,
+      classroomId: "cls-seq",
+      segment: { id: "seg-1", offset_ms: 10000, english: "First", chinese: "" },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    });
+    await journal.putPending({
+      key: key2,
+      classroomId: "cls-seq",
+      segment: { id: "seg-2", offset_ms: 20000, english: "Second", chinese: "" },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    });
+
+    // Direct putPending with higher seq must preserve original seq=1
+    await journal.putPending({
+      key: key1,
+      classroomId: "cls-seq",
+      segment: {
+        id: "seg-1",
+        offset_ms: 10000,
+        english: "First",
+        chinese: "第一句",
+      },
+      version: 3,
+      seq: 99,
+      updatedAt: 300,
+    });
+
+    // Stale lower-version write must NOT overwrite newer content or version
+    await journal.putPending({
+      key: key1,
+      classroomId: "cls-seq",
+      segment: {
+        id: "seg-1",
+        offset_ms: 10000,
+        english: "First",
+        chinese: "过期草稿",
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 400,
+    });
+
+    const pending = await journal.listAllPending();
+    assert.deepEqual(
+      pending.map((entry) => ({
+        id: entry.segment.id,
+        chinese: entry.segment.chinese,
+        version: entry.version,
+        seq: entry.seq,
+      })),
+      [
+        { id: "seg-1", chinese: "第一句", version: 3, seq: 1 },
+        { id: "seg-2", chinese: "", version: 2, seq: 2 },
+      ],
+      `${name}: pending entries must retain original seq and reject stale versions`,
+    );
+    journal.close();
+  }
+});
+
+test("Draft re-enqueue during outage preserves chronological order, elapsedBoundary, and SQLite flush order across reload", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal1 = createSegmentJournal(fakeIdb);
+
+  // Mirror enqueue() seq-preservation logic from hooks/use-classroom.ts
+  const queue1 = new Map();
+  let nextVersion = 0;
+  let nextSeq = 0;
+  const enqueue = async (classroomId, segment) => {
+    const version = ++nextVersion;
+    const existing = queue1.get(segment.id);
+    const sameClassroom = existing?.classroomId === classroomId;
+    const seq = sameClassroom ? existing.seq : ++nextSeq;
+    if (existing && !sameClassroom) {
+      queue1.delete(segment.id);
+    }
+    queue1.set(segment.id, { classroomId, segment, version, seq });
+    await journal1.putPending({
+      key: journalKey(classroomId, segment.id),
+      classroomId,
+      segment,
+      version,
+      seq,
+      updatedAt: Date.now(),
+    });
+  };
+
+  // Enqueue seg-1@10000ms, seg-2@20000ms, then draft update for seg-1@10000ms
+  await enqueue("cls-outage", {
+    id: "seg-1",
+    offset_ms: 10000,
+    english: "First sentence",
+    chinese: "",
+  });
+  await enqueue("cls-outage", {
+    id: "seg-2",
+    offset_ms: 20000,
+    english: "Second sentence",
+    chinese: "",
+  });
+  await enqueue("cls-outage", {
+    id: "seg-1",
+    offset_ms: 10000,
+    english: "First sentence",
+    chinese: "第一句",
+  });
+
+  // In-memory queue retains seq=1 and chronological iteration order
+  assert.equal(queue1.get("seg-1").seq, 1);
+  assert.equal(queue1.get("seg-1").version, 3);
+  assert.equal(queue1.get("seg-2").seq, 2);
+  assert.deepEqual([...queue1.keys()], ["seg-1", "seg-2"]);
+  journal1.close();
+
+  // Simulate reload against the same IndexedDB
+  const journal2 = createSegmentJournal(fakeIdb);
+  const replayed = await journal2.listAllPending();
+  assert.deepEqual(
+    replayed.map((e) => [e.segment.id, e.segment.offset_ms, e.seq, e.version]),
+    [
+      ["seg-1", 10000, 1, 3],
+      ["seg-2", 20000, 2, 2],
+    ],
+  );
+
+  const merged = mergePendingSegments([], replayed);
+  assert.deepEqual(
+    merged.map((s) => [s.id, s.offset_ms, s.chinese]),
+    [
+      ["seg-1", 10000, "第一句"],
+      ["seg-2", 20000, ""],
+    ],
+  );
+
+  // Compute elapsedBoundary sequentially (matching maxSegmentOffset in hooks/use-classroom.ts)
+  let elapsedBoundary = 0;
+  for (const seg of merged) {
+    const offset = clampSegmentOffset(seg.offset_ms);
+    if (offset > elapsedBoundary) elapsedBoundary = offset;
+  }
+  assert.equal(elapsedBoundary, 20000);
+
+  // Hydrate reloaded queue and flush into real SQLite via classroom-store.saveSegments()
+  const sqlite = new DatabaseSync(":memory:");
+  const migrationDir = new URL("../drizzle/", import.meta.url);
+  const migrations = (await readdir(migrationDir))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of migrations) {
+    sqlite.exec(await readFile(new URL(file, migrationDir), "utf8"));
+  }
+  const d1 = {
+    prepare(sql) {
+      return {
+        _sql: sql,
+        _params: [],
+        bind(...params) {
+          this._params = params;
+          return this;
+        },
+        async first() {
+          return sqlite.prepare(this._sql).get(...this._params) ?? null;
+        },
+        async all() {
+          return { results: sqlite.prepare(this._sql).all(...this._params) };
+        },
+        async run() {
+          const info = sqlite.prepare(this._sql).run(...this._params);
+          return { meta: { changes: Number(info.changes) } };
+        },
+      };
+    },
+    async batch(stmts) {
+      const results = [];
+      sqlite.exec("BEGIN");
+      try {
+        for (const s of stmts) {
+          const isWrite = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+            s._sql,
+          );
+          if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+            results.push({ results: sqlite.prepare(s._sql).all(...s._params) });
+          } else {
+            const info = sqlite.prepare(s._sql).run(...s._params);
+            results.push({ meta: { changes: Number(info.changes) } });
+          }
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+      return results;
+    },
+  };
+  globalThis.__TEST_JOURNAL_RECOVERY_DB__ = () => d1;
+  const serverStubUrl = asModule(`
+    export class HttpError extends Error {
+      constructor(status, message) { super(message); this.status = status; }
+    }
+    export function db() { return globalThis.__TEST_JOURNAL_RECOVERY_DB__(); }
+  `);
+  const storeUrl = asModule(
+    await compileTs("../lib/classroom-store.ts", [
+      [/from\s+["']\.\/server["']/g, `from ${JSON.stringify(serverStubUrl)}`],
+      [
+        /from\s+["']\.\/semantic-translation["']/g,
+        `from ${JSON.stringify(semanticUrl)}`,
+      ],
+    ]),
+  );
+  const { createClassroom, readClassroom, saveSegments } =
+    await import(storeUrl);
+
+  const created = await createClassroom("owner-1", "Outage Recovery Lecture");
+  const queue2 = new Map(
+    replayed.map((entry) => [
+      entry.segment.id,
+      {
+        classroomId: created.id,
+        segment: entry.segment,
+        version: entry.version,
+        seq: entry.seq,
+      },
+    ]),
+  );
+
+  const flushResult = await flushSegmentBatch({
+    queue: queue2,
+    postBatch: async (classroomId, batchSegments) => {
+      await saveSegments("owner-1", classroomId, batchSegments);
+    },
+    onAck: async (item) => {
+      await journal2.ackPending("cls-outage", item.segment.id, item.version);
+      queue2.delete(item.segment.id);
+    },
+    onQuarantine: () => false,
+  });
+  assert.equal(flushResult.ok, true);
+  assert.equal(queue2.size, 0);
+  assert.deepEqual(await journal2.listAllPending(), []);
+
+  const persisted = await readClassroom("owner-1", created.id);
+  assert.deepEqual(
+    persisted.segments.map((s) => [s.id, s.offset_ms, s.chinese]),
+    [
+      ["seg-1", 10000, "第一句"],
+      ["seg-2", 20000, ""],
+    ],
+  );
+  journal2.close();
+  sqlite.close();
+  delete globalThis.__TEST_JOURNAL_RECOVERY_DB__;
+});
+
+test("maxSegmentOffset and computeResumeBase return max offset on unsorted and large segment lists, and hooks/use-classroom.ts wires seq and boundary guards", async () => {
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+
+  // Extract and execute the real maxSegmentOffset implementation from hooks/use-classroom.ts
+  const fnMatch = hookSource.match(
+    /export function maxSegmentOffset\([\s\S]*?\n\}/,
+  );
+  assert.ok(fnMatch, "maxSegmentOffset must be exported from hooks/use-classroom.ts");
+  const maxOffsetUrl = asModule(
+    ts.transpileModule(
+      `import { clampSegmentOffset } from ${JSON.stringify(saveQueueUrl)};\n${fnMatch[0]}`,
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+        },
+      },
+    ).outputText,
+  );
+  const { maxSegmentOffset } = await import(maxOffsetUrl);
+
+  // Intentionally unsorted list [seg-2@20000ms, seg-1@10000ms]
+  const unsorted = [
+    { id: "seg-2", offset_ms: 20000 },
+    { id: "seg-1", offset_ms: 10000 },
+  ];
+  assert.equal(maxSegmentOffset(unsorted), 20000);
+  assert.equal(computeResumeBase(unsorted, 0, false), 21000);
+  assert.equal(maxSegmentOffset([]), 0);
+
+  // Large multi-hour segment list must not exceed call-stack limits
+  const large = Array.from({ length: 200_000 }, (_, i) => ({
+    offset_ms: i === 123_456 ? 9_500_000 : i * 10,
+  }));
+  assert.equal(maxSegmentOffset(large), 9_500_000);
+  assert.equal(computeResumeBase(large, 0, false), 9_501_000);
+
+  // Verify hooks/use-classroom.ts preserves existing.seq in enqueue() and uses maxSegmentOffset
+  assert.match(hookSource, /const existing = queue\.current\.get\(normalized\.id\);/);
+  assert.match(hookSource, /existing\?\.classroomId === classroomId/);
+  assert.match(hookSource, /setElapsedBoundary\(maxSegmentOffset\(merged\)\)/);
+  assert.doesNotMatch(
+    hookSource,
+    /\.at\(-1\)\?\.(?:segment\.)?offset_ms/,
+    "hooks/use-classroom.ts must not derive elapsed boundary from .at(-1)?.offset_ms",
   );
 });
 
