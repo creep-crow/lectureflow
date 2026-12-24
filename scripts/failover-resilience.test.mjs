@@ -3695,4 +3695,328 @@ test("Live recovery probe never calls attachMic or emits live when mic.isRunning
   }
 });
 
+test("Internal Live disconnect (track.onended) while chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let allowLive = false;
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (!allowLive) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          resolveChunkA();
+          finishChunkA = resolve;
+        }),
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    // 1. Trigger 503 failover to chunked mode
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 2. Leave chunk A pending
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    // 3. Complete retryLiveNow
+    allowLive = true;
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+    assert.equal(controller.lifecycleState, "live");
+
+    // 4. Queue Live final B behind pending chunk A
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+    assert.deepEqual(events, [], "neither A nor B should emit before A resolves");
+
+    // 5. Fire track.onended (internal disconnect stop)
+    fake.track.onended?.();
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "controller must remain stopping while chunk A drain is pending",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not fire before pending chunk A and queued Live final B",
+    );
+
+    // 6. Calling external stop() concurrently joins the same drain without duplicate STOPPED
+    const stopPromise = controller.stop();
+
+    // 7. Resolve chunk A -> A, B, STOPPED must fire in strict order
+    finishChunkA("A");
+    await stopPromise;
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Internal Live auth stop (401) while chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let tokenStage = "503";
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (tokenStage === "503") {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        if (tokenStage === "401") {
+          const err = new Error("Gemini：密钥无效或没有模型访问权限（401）。");
+          err.status = 401;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          resolveChunkA();
+          finishChunkA = resolve;
+        }),
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    tokenStage = "ok";
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+
+    // Trigger Live reconnect which fails fast with 401 auth failure
+    tokenStage = "401";
+    liveSocket.close();
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "internal auth stop must wait for pending chunk A drain",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not emit before A and B flush on auth stop",
+    );
+
+    finishChunkA("A");
+    await controller.stop();
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Internal Chunked auth stop during a second fallback while earlier chunk A is draining and Live final B is queued emits A, B, then STOPPED once", async () => {
+  const fake = setupFakeBrowser();
+  const events = [];
+  const states = [];
+  let tokenStage = "503";
+  let transcribeCall = 0;
+  let resolveChunkA;
+  const chunkAStarted = new Promise((r) => {
+    resolveChunkA = r;
+  });
+  let finishChunkA;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (tokenStage === "503") {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: () => {
+        transcribeCall++;
+        if (transcribeCall === 1) {
+          return new Promise((resolve) => {
+            resolveChunkA();
+            finishChunkA = resolve;
+          });
+        }
+        const err = new Error("401 Unauthorized");
+        err.status = 401;
+        return Promise.reject(err);
+      },
+      onFinal: (text) => events.push(text),
+      onInterim() {},
+      onState: (s) => {
+        states.push(s);
+        if (s === "stopped") events.push("STOPPED");
+      },
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: { ringBufferCapacity: 2 },
+    },
+  );
+
+  try {
+    // 1. Trigger 503 failover to first chunked instance
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 2. Leave chunk A pending on first chunked instance
+    fake.sendSpeechFrames(60, 0x11);
+    await chunkAStarted;
+
+    // 3. Complete retryLiveNow
+    tokenStage = "ok";
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+
+    // 4. Queue Live final B behind pending chunk A
+    const liveSocket = fake.sockets.at(-1);
+    liveSocket.message({
+      serverContent: { inputTranscription: { text: "B" } },
+    });
+    await tick();
+
+    // 5. Force Live into second fallback (offline ring buffer overflow -> chunks2)
+    tokenStage = "503";
+    liveSocket.close();
+    fake.sendSpeechFrames(3, 0x22);
+    await tick();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    // 6. Trigger 401 auth failure on chunks2 while chunks1 (chunk A) is still pending
+    fake.sendSpeechFrames(60, 0x33);
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.lifecycleState,
+      "stopping",
+      "internal chunked stop must wait for earlier pending chunk A drain",
+    );
+    assert.deepEqual(
+      events,
+      [],
+      "STOPPED must not emit before A and B flush on internal chunked stop",
+    );
+
+    // 7. Resolve chunk A -> A, B, STOPPED must fire in strict order
+    finishChunkA("A");
+    await controller.stop();
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.deepEqual(events, ["A", "B", "STOPPED"]);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted exactly once",
+    );
+  } finally {
+    if (finishChunkA) finishChunkA("");
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+
 

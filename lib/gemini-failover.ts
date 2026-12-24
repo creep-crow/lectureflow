@@ -264,6 +264,59 @@ export class GeminiFailoverController {
     return this.state === "disposed";
   }
 
+  private getPendingDrainPromises(): Promise<void>[] {
+    return this.outputQueue
+      .filter(
+        (entry): entry is DrainBarrier =>
+          entry.kind === "chunks" && !entry.settled && entry.done !== null,
+      )
+      .map((entry) => entry.done!);
+  }
+
+  private finishStop(emitModeReset: boolean) {
+    for (const entry of this.outputQueue) {
+      if (entry.kind === "chunks") entry.settled = true;
+    }
+    this.flushOutputQueue();
+    this.outputQueue = [];
+    if (this.state === "disposed" || this.state === "stopped") {
+      return;
+    }
+    this.state = "stopped";
+    this.callbacks.onInterim("");
+    if (emitModeReset) {
+      this.emitModeChange({
+        activeMode: this.preferredMode,
+        fallbackActive: false,
+        probeState: "idle",
+      });
+    }
+    this.callbacks.onState("stopped");
+  }
+
+  private handleInternalStop(emitModeReset: boolean) {
+    this.activeLive = null;
+    this.activeChunks = null;
+    this.fallbackCaptureReady = false;
+    this.fallbackReason = undefined;
+    this.probeState = "idle";
+    this.cancelProbes();
+    this.cancelManualRetry();
+
+    if (this.getPendingDrainPromises().length === 0) {
+      this.finishStop(emitModeReset);
+      return;
+    }
+
+    if (this.stopPromise || this.cleanupPromise) {
+      return;
+    }
+    const run = this.performStop().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+  }
+
   private flushOutputQueue() {
     if (this.isDisposed()) {
       this.outputQueue = [];
@@ -340,11 +393,8 @@ export class GeminiFailoverController {
             return;
           }
           if (state === "stopped") {
-            this.activeLive = null;
-            this.fallbackReason = undefined;
-            this.state = "stopped";
-            this.cancelProbes();
-            this.cancelManualRetry();
+            this.handleInternalStop(false);
+            return;
           }
           this.callbacks.onState(state);
         },
@@ -431,19 +481,9 @@ export class GeminiFailoverController {
             this.fallbackCaptureReady = false;
             if (state === "stopped") {
               const wasFallback = this.state === "fallback";
-              this.activeChunks = null;
-              this.fallbackReason = undefined;
-              this.state = "stopped";
-              this.cancelProbes();
-              this.cancelManualRetry();
               this.settleChunksBarrier(chunks);
-              if (wasFallback) {
-                this.emitModeChange({
-                  activeMode: this.preferredMode,
-                  fallbackActive: false,
-                  probeState: "idle",
-                });
-              }
+              this.handleInternalStop(wasFallback);
+              return;
             }
           }
           this.callbacks.onState(state);
@@ -576,19 +616,32 @@ export class GeminiFailoverController {
     if (!mic.isRunning()) {
       void mic.release();
       void candidate.cleanup();
-      this.activeChunks = null;
-      this.fallbackCaptureReady = false;
-      this.fallbackReason = undefined;
-      this.state = "stopped";
-      this.cancelProbes();
-      this.cancelManualRetry();
-      this.settleChunksBarrier(previousChunks);
-      this.emitModeChange({
-        activeMode: this.preferredMode,
-        fallbackActive: false,
-        probeState: "idle",
-      });
-      this.callbacks.onState("stopped");
+      if (previousChunks.queuedCount > 0) {
+        let barrier = this.outputQueue.find(
+          (entry): entry is DrainBarrier =>
+            entry.kind === "chunks" && entry.instance === previousChunks,
+        );
+        if (!barrier) {
+          barrier = {
+            kind: "chunks",
+            instance: previousChunks,
+            done: drain,
+            settled: false,
+            finals: [],
+          };
+          this.outputQueue.push(barrier);
+        } else {
+          barrier.done = drain;
+        }
+        const currentBarrier = barrier;
+        void drain.finally(() => {
+          currentBarrier.settled = true;
+          this.flushOutputQueue();
+        });
+      } else {
+        this.settleChunksBarrier(previousChunks);
+      }
+      this.handleInternalStop(true);
       return false;
     }
 
@@ -826,12 +879,7 @@ export class GeminiFailoverController {
     this.manualRetryingLive = null;
     const live = this.activeLive;
     const chunks = this.activeChunks;
-    const drainingPromises = this.outputQueue
-      .filter(
-        (entry): entry is DrainBarrier =>
-          entry.kind === "chunks" && entry.done !== null,
-      )
-      .map((entry) => entry.done!);
+    const drainingPromises = this.getPendingDrainPromises();
     this.activeLive = null;
     this.activeChunks = null;
     this.stoppingLive = live;
@@ -841,7 +889,7 @@ export class GeminiFailoverController {
     this.probeState = "idle";
 
     try {
-      await Promise.all([
+      await Promise.allSettled([
         live?.stop(),
         chunks?.stop(),
         ...drainingPromises,
