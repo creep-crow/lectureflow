@@ -2934,4 +2934,121 @@ test("Stalled refinement isolates only the stalled window so subsequent dirty fr
   }
 });
 
+test("Retrying a failed multi-segment group via its translated anchor clears failed state for the full group without retrying unrelated failed groups", async () => {
+  const initial = [
+    {
+      id: "a",
+      english: "When we compute the",
+      chinese: "旧润色:a+b",
+      offset_ms: 0,
+      translation_group: ["a", "b"],
+    },
+    {
+      id: "b",
+      english: "gradient of the loss.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+    {
+      id: "c",
+      english: "Then we update the",
+      chinese: "旧润色:c+d",
+      offset_ms: 2000,
+      translation_group: ["c", "d"],
+    },
+    {
+      id: "d",
+      english: "weights with momentum.",
+      chinese: "",
+      offset_ms: 3000,
+      translation_group: [],
+    },
+  ];
+  let failA = true;
+  let failC = true;
+  const f = fixture(
+    {
+      refine: async (window) => {
+        f.refines.push(window);
+        const ids = window.fragments.map((frag) => frag.id);
+        if (
+          (failA && (ids.includes("a") || ids.includes("b"))) ||
+          (failC && (ids.includes("c") || ids.includes("d")))
+        ) {
+          throw Object.assign(new Error("HTTP 502 Bad Gateway"), {
+            status: 502,
+          });
+        }
+        return [
+          {
+            ids,
+            translation: "新润色:" + ids.join("+"),
+          },
+        ];
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // Fail both grouped windows [a, b] and [c, d] via their translated anchors.
+    f.translator.retryRefinement("a");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["a", "b"],
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    f.translator.retryRefinement("c");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 2);
+    assert.deepEqual(
+      f.refines[1].fragments.map((frag) => frag.id),
+      ["c", "d"],
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    // Retrying anchor "a" clears failed state for both "a" and "b", recovers [a, b],
+    // settles onPending to (0, false), and does not retry unrelated failed group [c, d].
+    failA = false;
+    f.translator.retryRefinement("a");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 3);
+    assert.deepEqual(
+      f.refines[2].fragments.map((frag) => frag.id),
+      ["a", "b"],
+    );
+    assert.equal(f.rows().find((r) => r.id === "a")?.chinese, "新润色:a+b");
+    assert.deepEqual(f.rows().find((r) => r.id === "a")?.translation_group, [
+      "a",
+      "b",
+    ]);
+    assert.equal(f.rows().find((r) => r.id === "b")?.chinese, "");
+    assert.equal(f.rows().find((r) => r.id === "c")?.chinese, "旧润色:c+d");
+    assert.deepEqual(f.rows().find((r) => r.id === "c")?.translation_group, [
+      "c",
+      "d",
+    ]);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    // Explicitly retrying the remaining failed group [c, d] via its anchor also recovers cleanly.
+    failC = false;
+    f.translator.retryRefinement("c");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 4);
+    assert.deepEqual(
+      f.refines[3].fragments.map((frag) => frag.id),
+      ["c", "d"],
+    );
+    assert.equal(f.rows().find((r) => r.id === "c")?.chinese, "新润色:c+d");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+
 

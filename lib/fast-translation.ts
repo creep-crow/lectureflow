@@ -573,6 +573,33 @@ export class FastTranslator {
     }
     this.dirtySince = this.hasActiveDirty() ? this.now() : 0;
   }
+  private resolveRetryIds(ids: string[]) {
+    const clearFailed = new Set<string>(ids);
+    const toMarkDirty = new Set<string>(ids);
+    const rows = this.callbacks.snapshot();
+    if (!rows.length) return { clearFailed, toMarkDirty };
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < rows.length; i++) {
+      indexById.set(rows[i].id, i);
+    }
+    for (const id of ids) {
+      const idx = indexById.get(id);
+      if (idx === undefined) continue;
+      const anchorIdx = findAnchorIndex(rows, idx, this.rejectedDrafts);
+      if (anchorIdx < 0) continue;
+      const anchor = rows[anchorIdx];
+      const groupIds = anchor.translation_group?.length
+        ? anchor.translation_group
+        : [anchor.id];
+      for (const memberId of groupIds) {
+        clearFailed.add(memberId);
+        if (indexById.has(memberId)) {
+          toMarkDirty.add(memberId);
+        }
+      }
+    }
+    return { clearFailed, toMarkDirty };
+  }
   private notify() {
     if (this.disposed) return;
     this.callbacks.onPending(
@@ -986,10 +1013,13 @@ export class FastTranslator {
   }
   retryRefinements(ids: string[]) {
     if (this.disposed || !ids.length) return;
-    ids.forEach((id) => {
+    const { clearFailed, toMarkDirty } = this.resolveRetryIds(ids);
+    for (const id of clearFailed) {
       this.failedRefines.delete(id);
+    }
+    for (const id of toMarkDirty) {
       this.markDirty(id);
-    });
+    }
     this.dirtySince ||= this.now();
     this.stalledRefines = 0;
     void this.polish();
