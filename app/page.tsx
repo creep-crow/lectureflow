@@ -836,7 +836,14 @@ export default function Home() {
             className="icon-btn"
             title="导出 Markdown"
             aria-label="导出课堂"
-            disabled={!c.segments.length && !c.notes && !c.quarantined.length}
+            disabled={
+              !c.segments.length &&
+              !c.notes &&
+              !(
+                c.current &&
+                c.quarantined.some((item) => item.classroomId === c.current?.id)
+              )
+            }
             onClick={c.exportClassroom}
           >
             <Download size={18} aria-hidden="true" />
@@ -1037,8 +1044,16 @@ export default function Home() {
                     · 重试同步
                   </button>
                 )}
-                {c.quarantined.length > 0 && (
-                  <button onClick={c.exportClassroom}>导出备份</button>
+                {c.current &&
+                  c.quarantined.some(
+                    (item) => item.classroomId === c.current?.id,
+                  ) && <button onClick={c.exportClassroom}>导出备份</button>}
+                {c.quarantined.some(
+                  (item) => !c.current || item.classroomId !== c.current.id,
+                ) && (
+                  <button onClick={() => c.exportOrphanedQuarantined()}>
+                    导出已删课堂备份
+                  </button>
                 )}
                 {c.translationPending > 0 && (
                   <span>
@@ -1060,14 +1075,33 @@ export default function Home() {
                   <strong>
                     {c.quarantined.length} 段转写未能同步（已本地隔离，其余内容继续同步）
                   </strong>
-                  <button
-                    type="button"
-                    className="outline-btn"
-                    onClick={c.exportClassroom}
-                  >
-                    <Download size={13} aria-hidden="true" />
-                    导出备份
-                  </button>
+                  <div className="dead-letter-actions">
+                    {c.current &&
+                      c.quarantined.some(
+                        (item) => item.classroomId === c.current?.id,
+                      ) && (
+                        <button
+                          type="button"
+                          className="outline-btn"
+                          onClick={c.exportClassroom}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          导出当前课堂备份
+                        </button>
+                      )}
+                    {c.quarantined.some(
+                      (item) => !c.current || item.classroomId !== c.current.id,
+                    ) && (
+                      <button
+                        type="button"
+                        className="outline-btn"
+                        onClick={() => c.exportOrphanedQuarantined()}
+                      >
+                        <Download size={13} aria-hidden="true" />
+                        导出已删课堂备份
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <ul className="dead-letter-list">
                   {c.quarantined.map((item) => (
@@ -1087,6 +1121,18 @@ export default function Home() {
                         </p>
                       </div>
                       <div className="dead-letter-actions">
+                        {(!c.current || item.classroomId !== c.current.id) && (
+                          <button
+                            type="button"
+                            className="outline-btn"
+                            onClick={() =>
+                              c.exportOrphanedQuarantined(item.classroomId)
+                            }
+                          >
+                            <Download size={13} aria-hidden="true" />
+                            导出备份
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="outline-btn"
