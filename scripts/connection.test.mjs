@@ -656,3 +656,145 @@ test("parseRetryAfterMs parses retryAfterMs, numeric retryAfter, Headers, plain-
   assert.equal(parseRetryAfterMs({ retryAfter: {} }, now), undefined);
 });
 
+test("TranslationKeyPool fails over to backup key when api() hits caller timeout or timeoutMs, but aborts fast on user cancel", async () => {
+  const typesUrl = asModule(await compileAt("../lib/classroom-types.ts"));
+  const pollingUrl = asModule(await compileAt("../lib/classroom-polling.ts"));
+  const semanticUrl = asModule(
+    await compileAt("../lib/semantic-translation.ts"),
+  );
+  const { api, ApiError } = await moduleAt("../lib/classroom-client.ts", {
+    'from "./classroom-types"': "from " + JSON.stringify(typesUrl),
+    'from "./classroom-polling"': "from " + JSON.stringify(pollingUrl),
+    'from "./semantic-translation"': "from " + JSON.stringify(semanticUrl),
+  });
+
+  const waitForAbort = (signal) =>
+    new Promise((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      // AbortSignal.timeout() timers are unref'd in Node.js; keep the event loop alive until abort fires.
+      const keepAlive = setTimeout(() => {}, 5000);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(keepAlive);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Caller AbortSignal.timeout() on first key fails over to healthy backup key.
+    const seenCallerTimeout = [];
+    globalThis.fetch = async (_url, init) => {
+      const key = init.headers["x-translation-key"];
+      seenCallerTimeout.push(key);
+      if (key === "slow-key") {
+        return waitForAbort(init.signal);
+      }
+      return new Response(JSON.stringify({ models: ["deepseek-chat"] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const callerTimeoutPool = new TranslationKeyPool(
+      ["slow-key", "healthy-key"],
+      2,
+      30_000,
+      { backoffBaseMs: 0, backoffMaxMs: 0 },
+    );
+    try {
+      const res = await callerTimeoutPool.run((key) =>
+        api("/api/translate/models", {
+          method: "POST",
+          headers: { "x-translation-key": key },
+          signal: AbortSignal.timeout(20),
+        }),
+      );
+      assert.deepEqual(res, { models: ["deepseek-chat"] });
+      assert.deepEqual(seenCallerTimeout, ["slow-key", "healthy-key"]);
+    } finally {
+      callerTimeoutPool.dispose();
+    }
+
+    // 2. timeoutMs budget expiring on first key fails over to healthy backup key.
+    const seenBudgetTimeout = [];
+    globalThis.fetch = async (_url, init) => {
+      const key = init.headers["x-translation-key"];
+      seenBudgetTimeout.push(key);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(init, "timeoutMs"),
+        false,
+      );
+      if (key === "slow-key") {
+        return waitForAbort(init.signal);
+      }
+      return new Response(JSON.stringify({ translation: "已恢复" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const budgetPool = new TranslationKeyPool(
+      ["slow-key", "healthy-key"],
+      2,
+      30_000,
+      { backoffBaseMs: 0, backoffMaxMs: 0 },
+    );
+    try {
+      const res = await budgetPool.run((key) =>
+        api("/api/translate", {
+          method: "POST",
+          headers: { "x-translation-key": key },
+          timeoutMs: 20,
+        }),
+      );
+      assert.deepEqual(res, { translation: "已恢复" });
+      assert.deepEqual(seenBudgetTimeout, ["slow-key", "healthy-key"]);
+    } finally {
+      budgetPool.dispose();
+    }
+
+    // 3. User AbortController.abort() throws AbortError and does not fail over to backup key.
+    const seenUserAbort = [];
+    const userController = new AbortController();
+    globalThis.fetch = async (_url, init) => {
+      const key = init.headers["x-translation-key"];
+      seenUserAbort.push(key);
+      setTimeout(() => userController.abort(), 10);
+      return waitForAbort(init.signal);
+    };
+
+    const abortPool = new TranslationKeyPool(
+      ["first-key", "backup-key"],
+      2,
+      30_000,
+      { backoffBaseMs: 0, backoffMaxMs: 0 },
+    );
+    try {
+      await assert.rejects(
+        () =>
+          abortPool.run((key) =>
+            api("/api/translate", {
+              method: "POST",
+              headers: { "x-translation-key": key },
+              signal: userController.signal,
+            }),
+          ),
+        (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+      );
+      assert.deepEqual(seenUserAbort, ["first-key"]);
+    } finally {
+      abortPool.dispose();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+
