@@ -2571,3 +2571,112 @@ test("finish() drains healthy slow bursts exceeding finishDrainBudgetMs without 
   }
 });
 
+test("finish() clears finishDeadline once transient recovery succeeds and keeps draining healthy backlog", async () => {
+  let rejectedFirst = false;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (!rejectedFirst && fragment.id === "0") {
+          rejectedFirst = true;
+          throw Object.assign(new Error("rate limited"), {
+            status: 429,
+            retryAfterMs: 8,
+          });
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        return `第 ${fragment.id} 句正常译文。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 114,
+    },
+  );
+  try {
+    for (let i = 0; i < 12; i++) {
+      f.append(String(i), `Standalone lecture sentence number ${i}.`);
+    }
+    await f.translator.finish();
+    assert.equal(rejectedFirst, true);
+    assert.equal(
+      f.errors.length,
+      0,
+      "transient recovery must not leave finishDeadline active to time out healthy items",
+    );
+    assert.equal(f.rows().length, 12);
+    assert.ok(
+      f.rows().every((row) => row.chinese === `第 ${row.id} 句正常译文。`),
+      "all 12 sentences including recovered ID 0 and healthy IDs 4-11 must persist",
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("finish() times out only stalled recovering work while continuing to drain healthy backlog", async () => {
+  let id0Calls = 0;
+  let resolveStalled;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (fragment.id === "0") {
+          id0Calls++;
+          if (id0Calls === 1) {
+            throw Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 10,
+            });
+          }
+          return new Promise((resolve) => {
+            resolveStalled = resolve;
+          });
+        }
+        await new Promise((r) => setTimeout(r, 35));
+        return `健康句 ${fragment.id} 译文。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 90,
+    },
+  );
+  try {
+    for (let i = 0; i < 8; i++) {
+      f.append(String(i), `Mixed backlog sentence number ${i}.`);
+    }
+    await f.translator.finish();
+    assert.equal(id0Calls, 2, "recovering item 0 must have started its retry");
+    assert.equal(
+      f.errors.length,
+      1,
+      "only the stalled recovering item should report an error",
+    );
+    assert.deepEqual(f.errors[0][1], ["0"]);
+    assert.equal(f.errors[0][2], "draft");
+    assert.equal(f.rows().find((r) => r.id === "0")?.chinese, "");
+    for (let i = 1; i < 8; i++) {
+      assert.equal(
+        f.rows().find((r) => r.id === String(i))?.chinese,
+        `健康句 ${i} 译文。`,
+        `healthy item ${i} must still drain cleanly`,
+      );
+    }
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+
+    // Late resolution for timed-out recovering item 0 must still be suppressed.
+    resolveStalled("迟到的译文。");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(f.rows().find((r) => r.id === "0")?.chinese, "");
+    assert.equal(f.errors.length, 1);
+  } finally {
+    f.translator.dispose();
+  }
+});
+

@@ -636,12 +636,15 @@ export class FastTranslator {
     }
     return false;
   }
+  private isRecoveringItem(item: PendingItem) {
+    return (
+      item.state !== "failed" &&
+      (item.recovering || item.state === "retrying" || item.retries > 0)
+    );
+  }
   private hasRecoveringItems() {
     for (const item of this.pending.values()) {
-      if (
-        item.state !== "failed" &&
-        (item.recovering || item.state === "retrying" || item.retries > 0)
-      ) {
+      if (this.isRecoveringItem(item)) {
         return true;
       }
     }
@@ -659,13 +662,13 @@ export class FastTranslator {
         resolve();
       };
       const onWake = () => {
-        if (this.disposed) done();
+        if (this.disposed || this.hasRecoveringItems()) done();
       };
       this.recoveryWaiters.add(onWake);
       Promise.all(pendingTasks).then(done, done);
     });
   }
-  private waitForTasksUntil(deadline: number): Promise<"settled" | "timeout"> {
+  private waitForAnyTaskUntil(deadline: number): Promise<"settled" | "timeout"> {
     const pendingTasks = [...this.tasks];
     if (!pendingTasks.length) return Promise.resolve("settled");
     const remaining = deadline - this.now();
@@ -680,11 +683,11 @@ export class FastTranslator {
         resolve(outcome);
       };
       const onWake = () => {
-        if (this.disposed) done("settled");
+        if (this.disposed || !this.hasRecoveringItems()) done("settled");
       };
       this.recoveryWaiters.add(onWake);
       const timer = setTimeout(() => done("timeout"), remaining);
-      Promise.all(pendingTasks).then(
+      Promise.race(pendingTasks).then(
         () => done("settled"),
         () => done("settled"),
       );
@@ -811,16 +814,22 @@ export class FastTranslator {
               item.recovering = true;
               item.state = "retrying";
               this.scheduleRecovery();
+              this.wakeRecoveryWaiters();
               return;
             }
           }
           item.state = "failed";
+          item.recovering = false;
           this.callbacks.onError(message, [item.fragment.id], "draft");
         }
       })().finally(() => {
         const wasCurrent = item.attempt === attempt;
         if (item.task === task) item.task = undefined;
         this.tasks.delete(task);
+        if (!this.hasRecoveringItems()) {
+          this.finishDeadline = undefined;
+          this.wakeRecoveryWaiters();
+        }
         if (!this.disposed && (wasCurrent || this.hasQueuedItems())) {
           this.pump();
           this.scheduleRefinement();
@@ -962,13 +971,14 @@ export class FastTranslator {
       : undefined;
     this.pump();
     this.finishing = (async () => {
-      const failRemainingOnDeadline = () => {
+      const failRecoveringOnDeadline = () => {
         this.clearRecoveryTimer();
         const remainingIds: string[] = [];
         let lastMessage = "翻译冷却等待超时，部分译文未能完成。";
         for (const item of this.pending.values()) {
-          if (item.state !== "failed") {
+          if (this.isRecoveringItem(item)) {
             item.state = "failed";
+            item.recovering = false;
             item.attempt++;
             if (item.task) {
               this.tasks.delete(item.task);
@@ -978,21 +988,27 @@ export class FastTranslator {
             if (item.lastError) lastMessage = item.lastError;
           }
         }
+        this.finishDeadline = undefined;
         if (remainingIds.length) {
           this.callbacks.onError(lastMessage, remainingIds, "draft");
+        }
+        if (!this.disposed && this.hasQueuedItems()) {
+          this.pump();
         }
         this.notify();
       };
       while (!this.disposed) {
+        if (!this.hasRecoveringItems()) {
+          this.finishDeadline = undefined;
+        }
         if (this.tasks.size) {
-          if (this.hasRecoveringItems() || this.finishDeadline !== undefined) {
+          if (this.hasRecoveringItems()) {
             const deadline = (this.finishDeadline ??=
               this.now() + this.finishDrainBudgetMs);
-            const outcome = await this.waitForTasksUntil(deadline);
+            const outcome = await this.waitForAnyTaskUntil(deadline);
             if (this.disposed) break;
             if (outcome === "timeout") {
-              failRemainingOnDeadline();
-              break;
+              failRecoveringOnDeadline();
             }
           } else {
             await this.waitForTasks();
@@ -1001,20 +1017,27 @@ export class FastTranslator {
           continue;
         }
         let hasQueued = false;
+        let hasRecoveringQueued = false;
         let earliestRetryAt = Infinity;
         for (const item of this.pending.values()) {
-          if (item.state === "queued") hasQueued = true;
-          else if (item.state === "retrying" && item.retryAt < earliestRetryAt) {
+          if (item.state === "queued") {
+            hasQueued = true;
+            if (this.isRecoveringItem(item)) hasRecoveringQueued = true;
+          } else if (
+            item.state === "retrying" &&
+            item.retryAt < earliestRetryAt
+          ) {
             earliestRetryAt = item.retryAt;
           }
         }
         if (hasQueued) {
           if (
+            hasRecoveringQueued &&
             this.finishDeadline !== undefined &&
             this.now() >= this.finishDeadline
           ) {
-            failRemainingOnDeadline();
-            break;
+            failRecoveringOnDeadline();
+            continue;
           }
           this.pump();
           continue;
@@ -1024,8 +1047,8 @@ export class FastTranslator {
             this.now() + this.finishDrainBudgetMs);
           const now = this.now();
           if (earliestRetryAt > deadline || now >= deadline) {
-            failRemainingOnDeadline();
-            break;
+            failRecoveringOnDeadline();
+            continue;
           }
           this.scheduleRecovery();
           await this.waitForRecoveryStep(Math.min(earliestRetryAt, deadline));
