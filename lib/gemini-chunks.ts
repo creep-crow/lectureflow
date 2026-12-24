@@ -209,6 +209,7 @@ function isRetryableChunkError(error: unknown): boolean {
 export class GeminiChunks {
   private mic: MicCapture;
   private active = false;
+  private stopping = false;
   private detached = false;
   private aborted = false;
   private stopped = true;
@@ -320,6 +321,16 @@ export class GeminiChunks {
     return this.backpressurePaused;
   }
 
+  isCaptureActive(): boolean {
+    return (
+      this.active &&
+      !this.stopping &&
+      !this.detached &&
+      !this.stopped &&
+      this.mic.isRunning()
+    );
+  }
+
   private get waitingBytes(): number {
     return this.jobs.reduce((n, j) => n + j.size, 0);
   }
@@ -337,8 +348,9 @@ export class GeminiChunks {
   private micCallbacks() {
     return {
       onEnded: () => {
+        const stopTask = this.stop();
         this.callbacks.onError("麦克风已断开。");
-        void this.stop();
+        void stopTask;
       },
       onHealth: (event: CaptureHealthEvent) => {
         if (!this.active) return;
@@ -386,6 +398,7 @@ export class GeminiChunks {
 
   async start(deviceId = "") {
     this.stopped = false;
+    this.stopping = false;
     this.callbacks.onState("connecting");
     this.active = true;
     this.detached = false;
@@ -410,6 +423,7 @@ export class GeminiChunks {
   startWithMic(mic: MicCapture, bufferedPcm: BufferedPcmFrame[] = []) {
     this.mic = mic;
     this.stopped = false;
+    this.stopping = false;
     this.active = true;
     this.detached = false;
     this.aborted = false;
@@ -523,11 +537,11 @@ export class GeminiChunks {
         );
       }
     } else if (this.active && this.waitingBytes > MAX_BUFFERED_BYTES) {
+      this.active = false;
+      void this.mic.release();
       this.callbacks.onError(
         "转写速度落后于录音，已暂停采集并处理剩余音频。处理完成后可继续听讲。",
       );
-      this.active = false;
-      void this.mic.release();
     }
     this.pump();
   }
@@ -675,6 +689,7 @@ export class GeminiChunks {
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     if (this.stopped) return Promise.resolve();
+    this.stopping = true;
     const run = (async () => {
       if (!this.detached) {
         if (this.active) {
@@ -700,6 +715,7 @@ export class GeminiChunks {
 
   async cleanup() {
     this.active = false;
+    this.stopping = true;
     this.aborted = true;
     this.backpressurePaused = false;
     this.abortController.abort();

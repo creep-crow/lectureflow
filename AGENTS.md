@@ -58,9 +58,9 @@ npm test
 - On Linux/macOS, Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs` are skipped automatically (`process.platform !== 'win32'`).
 - On Windows (`windows-latest`), the full unit test suite executes, including the Windows-only PowerShell uninstall tests in `scripts/installers.test.mjs`.
 
-### 3. Endurance Suite (`endurance-tests` on `ubuntu-latest` and `windows-latest`)
+### 3. Simulated Endurance Suite (`endurance-tests` on `ubuntu-latest` and `windows-latest`)
 
-Runs the accelerated 2.5-hour endurance suite in `scripts/endurance.test.mjs` (4 accelerated virtual-clock tests running offline without external API keys):
+Runs the accelerated simulated 2.5-hour endurance and interruption-matrix suite in `scripts/endurance.test.mjs` (clean baseline plus five isolated single-fault scenarios over real failover, key-pool, journal, save-queue, and disposable file-backed SQLite reopen paths, running offline without external API keys):
 
 ```sh
 npm run test:endurance
