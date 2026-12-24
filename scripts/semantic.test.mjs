@@ -1180,3 +1180,169 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
     ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 });
+
+test("Fidelity check handles source scientific notation (× 10^n), uppercase acronyms, spoken negatives, and 禁用/停用/无线 negation rules", () => {
+  // 1. Source scientific notation with × 10^n and × 10^-n (and superscripts)
+  const validScientificCases = [
+    {
+      english: "The speed of light is 3 × 10^8 m/s.",
+      chinese: "光速是 3 × 10^8 米每秒。",
+    },
+    {
+      english: "The speed of light is 3 × 10^8 m/s.",
+      chinese: "光速是 3e8 米/秒。",
+    },
+    {
+      english: "The speed of light is 3 × 10⁸ m/s.",
+      chinese: "光速是 3亿 米每秒。",
+    },
+    {
+      english: "Administer 5 × 10^-3 mg of the compound.",
+      chinese: "给予 5 × 10^-3 毫克该化合物。",
+    },
+    {
+      english: "Administer 5 × 10^-3 mg of the compound.",
+      chinese: "给予 0.005 毫克该化合物。",
+    },
+    {
+      english: "Administer 5 × 10^-3 mg of the compound.",
+      chinese: "给予 5 微克该化合物。",
+    },
+  ];
+  for (let i = 0; i < validScientificCases.length; i++) {
+    const { english, chinese } = validScientificCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `sci${i}`, text: english }],
+        [{ ids: [`sci${i}`], translation: chinese }],
+      ),
+      [],
+      `expected scientific notation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+  const badScientific = checkTranslationFidelity(
+    [{ id: "sci-bad", text: "The speed of light is 3 × 10^8 m/s." }],
+    [{ ids: ["sci-bad"], translation: "光速是 3 × 10^6 米每秒。" }],
+  );
+  assert.ok(
+    badScientific.some((i) => i.code === "missing_numeric_token"),
+    "wrong exponent in scientific notation must fail missing_numeric_token",
+  );
+  assert.ok(
+    badScientific.some((i) => i.code === "unit_mismatch"),
+    "wrong scientific value+unit must fail unit_mismatch",
+  );
+
+  // 2. Uppercase acronyms (US, ML, H, MG, MS, UG) must not trigger false unit_mismatch
+  const acronymCases = [
+    {
+      english: "We surveyed 10 US universities.",
+      chinese: "我们调查了 10 所美国大学。",
+    },
+    {
+      english: "The course covers 3 ML architectures.",
+      chinese: "这门课涵盖 3 种机器学习架构。",
+    },
+    {
+      english: "Methane contains 4 H atoms.",
+      chinese: "甲烷含有 4 个氢原子。",
+    },
+    {
+      english: "Compare 5 MG models and 20 MS papers from 5 UG labs.",
+      chinese: "比较来自 5 个本科实验室的 5 个 MG 模型和 20 篇硕士论文。",
+    },
+    {
+      english: "Wait 10 Microseconds and add 3 Milliliters over 4 Hours.",
+      chinese: "等待 10 微秒并在 4 小时内加入 3 毫升。",
+    },
+  ];
+  for (let i = 0; i < acronymCases.length; i++) {
+    const { english, chinese } = acronymCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `acr${i}`, text: english }],
+        [{ ids: [`acr${i}`], translation: chinese }],
+      ),
+      [],
+      `expected acronym or full unit name to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+  // Real lowercase SI symbols still enforce strict unit checks
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "si-us", text: "Latency is 10 us." }],
+      [{ ids: ["si-us"], translation: "延迟是 10 毫秒。" }],
+    ).some((i) => i.code === "unit_mismatch"),
+  );
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "si-ml", text: "Add 3 mL of buffer." }],
+      [{ ids: ["si-ml"], translation: "加入 3 升缓冲液。" }],
+    ).some((i) => i.code === "unit_mismatch"),
+  );
+
+  // 3. Spoken English negative prefixes (minus, negative)
+  const validSpokenNegatives = [
+    { english: "The temperature is minus 5 degrees.", chinese: "温度是 -5 度。" },
+    { english: "The temperature is minus 5 degrees.", chinese: "温度是零下五度。" },
+    { english: "The offset is negative 0.25.", chinese: "偏移量是 -0.25。" },
+    { english: "The offset is negative 0.25.", chinese: "偏移量是负0.25。" },
+    { english: "Choose a non-negative 5.", chinese: "选择一个非负的 5。" },
+    { english: "Compute 10 minus 5.", chinese: "计算 10 减 5。" },
+  ];
+  for (let i = 0; i < validSpokenNegatives.length; i++) {
+    const { english, chinese } = validSpokenNegatives[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `spn${i}`, text: english }],
+        [{ ids: [`spn${i}`], translation: chinese }],
+      ),
+      [],
+      `expected spoken negative case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "spn-bad1", text: "The temperature is minus 5 degrees." }],
+      [{ ids: ["spn-bad1"], translation: "温度是 5 度。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+    "dropping polarity on spoken minus 5 must fail",
+  );
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "spn-bad2", text: "The offset is negative 0.25." }],
+      [{ ids: ["spn-bad2"], translation: "偏移量是 0.25。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+    "dropping polarity on spoken negative 0.25 must fail",
+  );
+
+  // 4. 禁用 and 停用 satisfy negation; 无线/無線 must not mask dropped negation
+  for (const chinese of ["禁用缓存功能。", "停用缓存功能。"]) {
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: "neg-disable", text: "Do not enable the cache feature." }],
+        [{ ids: ["neg-disable"], translation: chinese }],
+      ),
+      [],
+      `expected "${chinese}" to satisfy negation`,
+    );
+  }
+  for (const invertedWireless of ["连接到无线网络。", "連接到無線網路。"]) {
+    const issues = checkTranslationFidelity(
+      [{ id: "neg-wireless", text: "Do not connect to the wireless network." }],
+      [{ ids: ["neg-wireless"], translation: invertedWireless }],
+    );
+    assert.ok(
+      issues.some((i) => i.code === "negation_polarity_loss"),
+      `expected negation_polarity_loss for "${invertedWireless}"`,
+    );
+  }
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "neg-wireless-ok", text: "Do not connect to the wireless network." }],
+      [{ ids: ["neg-wireless-ok"], translation: "不要连接到无线网络。" }],
+    ),
+    [],
+  );
+});
+
