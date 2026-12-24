@@ -172,17 +172,23 @@ export function progressStatusCopy(progress: ImportProgressState): string {
 }
 
 export function progressWarningNotice(progress: ImportProgressState): string {
-  if (progress.phase !== "partial") return "";
+  if (progress.phase !== "partial" && progress.phase !== "error") return "";
   const unpersistedTranslations = progress.unpersistedTranslations ?? 0;
   const unpersistedSegments = progress.unpersistedSegments ?? 0;
+  if (unpersistedSegments > 0 && unpersistedTranslations > 0) {
+    return "部分英文原文片段未能保存到服务端，另有部分中文译文未能保存，且浏览器本地存储不可用，无法自动重试同步。请恢复网络后重新导入未保存的原文片段，并在课堂中重新翻译缺失译文。";
+  }
+  if (unpersistedSegments > 0) {
+    if (progress.queuedSegments > 0) {
+      return "部分片段已暂存本地同步队列，另有英文原文片段未能保存到服务端且浏览器本地存储不可用，无法自动重试。请恢复网络后重试同步，并重新导入未保存的原文片段。";
+    }
+    return "英文原文片段未能保存到服务端，且浏览器本地存储不可用，无法暂存本地重试队列。请恢复网络后重新导入。";
+  }
   if (unpersistedTranslations > 0) {
     if (progress.queuedSegments > 0) {
       return "部分片段已暂存本地同步队列，另有部分片段的英文原文已保存到服务端，但中文译文未能保存且本地存储不可用。请在恢复连接后重试同步，并在课堂中重新翻译缺失译文。";
     }
     return "英文原文已保存到服务端，但部分中文译文未能保存且本地存储不可用，无法自动重试同步。请打开课堂后点击重新翻译。";
-  }
-  if (unpersistedSegments > 0) {
-    return "部分片段未能保存到服务端，且浏览器本地存储不可用，无法暂存本地重试队列。请恢复网络后重新导入。";
   }
   if (progress.queuedSegments > 0 && progress.failedTranslations > 0) {
     return "部分片段尚未确认保存到服务端，已暂存本地同步队列，另有部分译文生成失败。原文均已保留，请在恢复网络后重试同步或重试翻译。";
@@ -193,6 +199,7 @@ export function progressWarningNotice(progress: ImportProgressState): string {
   if (progress.failedTranslations > 0) {
     return "原文已确认保存，但部分片段中文译文生成失败。可在课堂中点击重试翻译。";
   }
+  if (progress.phase === "error") return "";
   return "部分内容尚未完成服务端确认，请在课堂中检查并重试。";
 }
 
@@ -369,7 +376,9 @@ export function ImportMediaDialog({
       }
       const recovered = toRecoveryError(err, "导入失败，请检查文件或网络后重试。");
       setErrorMessage(recovered.message);
-      setProgress((prev) => ({ ...prev, phase: "error" }));
+      setProgress((prev) =>
+        prev.phase === "error" ? prev : { ...prev, phase: "error" },
+      );
     }
   }
 

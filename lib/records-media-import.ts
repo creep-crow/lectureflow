@@ -613,6 +613,17 @@ export async function runRecordsMediaImport(
     if (segments.length > 0) {
       await saveChain.catch(() => {});
     }
+    const errorCounts = getCounts({ includeInFlight: false });
+    onProgress({
+      phase: "error",
+      durationSeconds: decoded.durationSeconds,
+      completedChunks,
+      currentChunk,
+      totalChunks: chunks.length,
+      classroomId,
+      ...errorCounts,
+      preview: latestPreview,
+    });
     throw err;
   } finally {
     signal.removeEventListener("abort", onAbort);

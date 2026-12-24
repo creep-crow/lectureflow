@@ -961,6 +961,39 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   assert.match(progressWarningNotice(unpersistedTranslation), /重新翻译/);
   assert.doesNotMatch(progressWarningNotice(unpersistedTranslation), /已暂存本地同步队列/);
 
+  const unpersistedOriginalOnError = {
+    phase: "error",
+    completedChunks: 0,
+    currentChunk: 1,
+    totalChunks: 1,
+    savedSegments: 0,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    unpersistedTranslations: 0,
+    unpersistedSegments: 1,
+    transcribedSegments: 1,
+  };
+  assert.equal(progressStatusCopy(unpersistedOriginalOnError), "导入中断 · 未保存 1 段");
+  assert.doesNotMatch(progressStatusCopy(unpersistedOriginalOnError), /待同步/);
+  assert.match(progressWarningNotice(unpersistedOriginalOnError), /英文原文片段未能保存到服务端/);
+  assert.match(progressWarningNotice(unpersistedOriginalOnError), /重新导入/);
+  assert.doesNotMatch(progressWarningNotice(unpersistedOriginalOnError), /已暂存本地同步队列/);
+
+  const genericError = {
+    phase: "error",
+    completedChunks: 0,
+    currentChunk: 0,
+    totalChunks: 0,
+    savedSegments: 0,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    unpersistedTranslations: 0,
+    unpersistedSegments: 0,
+    transcribedSegments: 0,
+  };
+  assert.equal(progressStatusCopy(genericError), "导入失败");
+  assert.equal(progressWarningNotice(genericError), "");
+
   // Classroom transition guard destination resolution (never silently flips "new" to "current")
   assert.equal(resolveEffectiveImportDestination("new", false, true), "new");
   assert.equal(resolveEffectiveImportDestination("new", false, false), "new");
@@ -1413,4 +1446,108 @@ test("runRecordsMediaImport handles unavailable IndexedDB (SecurityError) and re
     env.restore();
   }
 });
+
+test("runRecordsMediaImport emits final non-in-flight error counts before throwing on first (English) POST 503 with IndexedDB disabled", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  const env = createFakeAudioEnv(2);
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    let postCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-first-503", title: "First POST 503" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Original English segment that fails first POST." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-first-503/segments") {
+        postCount++;
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const events = [];
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "First POST 503",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+        }),
+      /offline|503/i,
+    );
+
+    assert.equal(postCount, 1, "expected only the initial English POST to run");
+    // Earlier in-flight transcribing event had queuedSegments=1 while save was in-flight
+    assert.ok(
+      events.some((ev) => ev.phase === "transcribing" && ev.queuedSegments === 1),
+      "expected in-flight transcribing progress event before 503",
+    );
+
+    // Final emitted progress event before throwing must have non-in-flight error counts
+    const finalEvent = events.at(-1);
+    assert.ok(finalEvent, "expected final error progress event before throw");
+    assert.equal(finalEvent.phase, "error");
+    assert.equal(finalEvent.savedSegments, 0);
+    assert.equal(
+      finalEvent.queuedSegments,
+      0,
+      "stale in-flight queuedSegments must be cleared before throwing",
+    );
+    assert.equal(finalEvent.unpersistedSegments, 1);
+    assert.equal(finalEvent.unpersistedTranslations, 0);
+    assert.equal(finalEvent.failedTranslations, 0);
+    assert.equal(finalEvent.transcribedSegments, 1);
+
+    const freshJournal = createSegmentJournal();
+    assert.equal(await freshJournal.isDurable(), false);
+    assert.deepEqual(
+      await freshJournal.listPendingForClassroom("cls-first-503"),
+      [],
+      "fresh journal must be empty when IndexedDB is disabled",
+    );
+    freshJournal.close();
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
 
