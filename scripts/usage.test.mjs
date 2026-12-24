@@ -712,8 +712,8 @@ test("GeminiLive preserves capture health and counts interleaved goAway handoff 
   assert.deepEqual(errors, []);
   assert.deepEqual(finals, [
     "Pre-handoff.",
-    "New socket part one.",
     "Old socket tail.",
+    "New socket part one.",
     "New socket part two.",
   ]);
 });
@@ -1284,8 +1284,8 @@ test("GeminiLive standby resumption rejection falls back to fresh session, attri
   assert.deepEqual(errors, []);
   assert.deepEqual(finals, [
     "Initial segment.",
-    "Fresh standby line.",
     "Old socket final line.",
+    "Fresh standby line.",
   ]);
 });
 

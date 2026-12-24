@@ -1001,11 +1001,16 @@ test("GeminiFailoverController ignores late malformed and error frames from drai
       },
     });
     await tick();
-    assert.deepEqual(finals, ["New connection continues normally."]);
+    assert.deepEqual(
+      finals,
+      [],
+      "new socket final stays queued while draining old socket remains open",
+    );
 
-    // Closing old draining socket afterward must not disrupt the new socket either.
+    // Closing old draining socket afterward flushes deferred finals without disrupting the new socket.
     oldSocket.close();
     await tick();
+    assert.deepEqual(finals, ["New connection continues normally."]);
     oldSocket.onmessage?.({ data: "{late-after-close" });
     await tick();
     assert.equal(controller.isFallbackActive, false);

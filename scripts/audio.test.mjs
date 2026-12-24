@@ -1663,6 +1663,7 @@ test("GeminiLive goAway handoff preserves draining old-socket trailing sentences
     first.message({
       serverContent: {
         inputTranscription: { text: "The first topic ends." },
+        turnComplete: true,
       },
     });
     await tick();
@@ -3981,6 +3982,7 @@ test("GeminiLive goAway proactively opens replacement socket before old closes, 
           text: "Today we cover gradient descent",
           finished: true,
         },
+        turnComplete: true,
       },
     });
     second.message({
@@ -4273,6 +4275,7 @@ test("GeminiLive isolates pendingInput, interim display, and speechAt per socket
     first.message({
       serverContent: {
         inputTranscription: { text: "The first topic ends." },
+        turnComplete: true,
       },
     });
     await tick();
@@ -4436,6 +4439,7 @@ test("GeminiLive defers new socket finals until draining old socket finishes its
     first.message({
       serverContent: {
         inputTranscription: { text: "ends.", finished: true },
+        turnComplete: true,
       },
     });
     await tick();
@@ -4609,6 +4613,7 @@ test("GeminiLive defers new socket finals when draining old socket detected spee
           text: "The first topic ends.",
           finished: true,
         },
+        turnComplete: true,
       },
     });
     await tick();
@@ -5111,4 +5116,394 @@ test("Forced 6-second chunk cut preserves genuinely repeated words while trimmin
     fake.restore();
   }
 });
+
+test("GeminiLive goAway handoff preserves 1-word boundary words and clears dedupeUntil once overlap is consumed", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { watchdogIntervalMs: 1000, handoffDrainMs: 120 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "Check the data.", finished: true },
+        turnComplete: true,
+      },
+    });
+    await tick();
+
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // Draining socket finishes cleanly before new socket delivers boundary utterances.
+    first.message({ serverContent: { turnComplete: true } });
+    await tick();
+
+    // 1-word overlap ("data") must NOT strip "Data", and subsequent "Threshold." must NOT be dropped.
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Data shows a 0.25 mg threshold.",
+          finished: true,
+        },
+      },
+    });
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Threshold.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "Check the data.",
+      "Data shows a 0.25 mg threshold.",
+      "Threshold.",
+    ]);
+
+    // Also verify that consuming a >= 2 word overlap clears dedupeUntil once draining is empty.
+    second.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 3);
+    const third = fake.sockets[2];
+    second.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Review the threshold value.",
+          finished: true,
+        },
+        turnComplete: true,
+      },
+    });
+    await tick();
+
+    third.message({
+      serverContent: {
+        inputTranscription: {
+          text: "threshold value determines safety.",
+          finished: true,
+        },
+      },
+    });
+    third.message({
+      serverContent: {
+        inputTranscription: {
+          text: "Safety.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "Check the data.",
+      "Data shows a 0.25 mg threshold.",
+      "Threshold.",
+      "Review the threshold value.",
+      "determines safety.",
+      "Safety.",
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive goAway handoff preserves strict order across multi-clause draining and early new-socket finals", async () => {
+  const fake = setup();
+  let tokens = 0;
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-" + ++tokens,
+        model: "gemini-3.5-transcribe-live",
+        config: {},
+      }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    { watchdogIntervalMs: 1000, handoffDrainMs: 1000 },
+  );
+  try {
+    await live.start();
+    const first = fake.sockets[0];
+
+    first.message({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(fake.sockets.length, 2);
+    const second = fake.sockets[1];
+
+    // Draining socket emits clause 1 (still open in this.draining, no turnComplete yet).
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "Utterance 1", finished: true },
+      },
+    });
+    // New socket emits clause 3 early while old socket is still draining.
+    second.message({
+      serverContent: {
+        inputTranscription: { text: "Utterance 3", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(
+      finals,
+      ["Utterance 1"],
+      "new socket final must stay queued until draining socket finishes all clauses",
+    );
+
+    // Draining socket emits clause 2 and turnComplete -> flushes deferred Utterance 3 in strict order.
+    first.message({
+      serverContent: {
+        inputTranscription: { text: "Utterance 2", finished: true },
+        turnComplete: true,
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, ["Utterance 1", "Utterance 2", "Utterance 3"]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiLive.stop waits for multiple finished:true clauses before turnComplete and resolves via post-final quiet window", async () => {
+  // Case 1: Two finished:true clauses arrive before turnComplete -> both emit before socket closes.
+  {
+    const fake = setup();
+    const finals = [];
+    const errors = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "stop-multi-1",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (text) => finals.push(text),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (e) => errors.push(e),
+      },
+      { finalizationTimeoutMs: 1500 },
+    );
+    try {
+      await live.start();
+      const ws = fake.sockets[0];
+      let sawStreamEnd = false;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+          sawStreamEnd = true;
+        }
+      };
+
+      let stopResolved = false;
+      const startedStop = performance.now();
+      const stopPromise = live.stop().then(() => {
+        stopResolved = true;
+      });
+      for (let i = 0; i < 20 && !sawStreamEnd; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(sawStreamEnd, true);
+
+      ws.message({
+        serverContent: {
+          inputTranscription: { text: "First closing clause.", finished: true },
+        },
+      });
+      await tick();
+      assert.equal(
+        stopResolved,
+        false,
+        "stop() must wait briefly after first finished:true instead of closing immediately",
+      );
+      assert.equal(ws.readyState, 1);
+
+      await new Promise((r) => setTimeout(r, 40));
+      ws.message({
+        serverContent: {
+          inputTranscription: { text: "Second closing clause.", finished: true },
+        },
+      });
+      await tick();
+      assert.equal(ws.readyState, 1);
+
+      ws.message({
+        serverContent: {
+          turnComplete: true,
+        },
+      });
+      await stopPromise;
+      const elapsed = performance.now() - startedStop;
+      assert.ok(elapsed < 1000, `Expected prompt stop after turnComplete, took ${elapsed}ms`);
+      assert.deepEqual(finals, [
+        "First closing clause.",
+        "Second closing clause.",
+      ]);
+      assert.deepEqual(errors, []);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Case 2: No turnComplete arrives -> quiet window resolves promptly well before finalizationTimeoutMs.
+  {
+    const fake = setup();
+    const finals = [];
+    const live = new GeminiLive(
+      {
+        token: async () => ({
+          token: "stop-multi-2",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        }),
+        onFinal: (text) => finals.push(text),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError() {},
+      },
+      { finalizationTimeoutMs: 1500 },
+    );
+    try {
+      await live.start();
+      const ws = fake.sockets[0];
+      const origSend = ws.send.bind(ws);
+      ws.send = (data) => {
+        origSend(data);
+        if (JSON.parse(data).realtimeInput?.audioStreamEnd) {
+          queueMicrotask(() => {
+            ws.message({
+              serverContent: {
+                inputTranscription: { text: "Single closing clause.", finished: true },
+              },
+            });
+          });
+        }
+      };
+
+      const startedStop = performance.now();
+      await live.stop();
+      const elapsed = performance.now() - startedStop;
+      assert.ok(
+        elapsed < 900,
+        `Expected quiet-window resolution well before 1500ms timeout, took ${elapsed}ms`,
+      );
+      assert.deepEqual(finals, ["Single closing clause."]);
+    } finally {
+      await live.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("GeminiLive suppresses duplicate same-turn finals without intervening audio while preserving genuine spoken repeats", async () => {
+  const fake = setup();
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "dup-turn",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text) => finals.push(text),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const ws = fake.sockets[0];
+
+    // Utterance 1 with outbound audio, followed by an identical same-turn duplicate final without audio.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["Do not exceed 0.25 mg."]);
+
+    // Genuine spoken repeat separated by new outbound audio emits a second time.
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "Do not exceed 0.25 mg.",
+    ]);
+
+    // Genuine repeat separated by turnComplete also emits.
+    ws.message({
+      serverContent: { turnComplete: true },
+    });
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Do not exceed 0.25 mg.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [
+      "Do not exceed 0.25 mg.",
+      "Do not exceed 0.25 mg.",
+      "Do not exceed 0.25 mg.",
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
 

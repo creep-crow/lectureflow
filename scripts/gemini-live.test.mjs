@@ -1901,6 +1901,41 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
   const step3 = mergeIncremental(step2, "important.");
   assert.equal(step3, "very very important.");
   assert.equal(mergeIncremental("This is very", "very"), "This is very very");
+
+  // Early-word negation and contraction revisions replace prior clause without duplication.
+  assert.equal(
+    mergeIncremental("Do exceed 0.25 mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Don't exceed 0.25 mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25 mg.", "Don't exceed 0.25 mg."),
+    "Don't exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("It is true.", "It is not true."),
+    "It is not true.",
+  );
+  assert.equal(
+    mergeIncremental("It is not true.", "It is true."),
+    "It is true.",
+  );
+
+  // Split decimal, contraction apostrophe, and hyphenated deltas join without stray spaces.
+  assert.equal(
+    mergeIncremental("Do not exceed 0.", "25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(mergeIncremental("don'", "t"), "don't");
+  assert.equal(mergeIncremental("state-", "of-the-art"), "state-of-the-art");
+  // Non-decimal sentence-ending period before a number still keeps a space.
+  assert.equal(
+    mergeIncremental("First sentence.", "25 students arrived."),
+    "First sentence. 25 students arrived.",
+  );
 });
 
 test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {
