@@ -221,6 +221,7 @@ export function useClassroom() {
     levelListeners = useRef(new Set<() => void>()),
     loading = useRef(0),
     loadAbort = useRef<AbortController | null>(null),
+    exportAbortRef = useRef<AbortController | null>(null),
     queue = useRef(new Map<string, QueuedSegmentItem>()),
     journalRef = useRef<SegmentJournal | null>(null),
     quarantinedRef = useRef<QuarantinedSegment[]>([]),
@@ -588,8 +589,14 @@ export function useClassroom() {
     },
     [getJournal, syncQueueState],
   );
+  const cancelPendingExports = useCallback(() => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    exportController.setScope(null);
+  }, [exportController]);
   const applyClassroomData = useCallback(
     (data: ClassroomData) => {
+      cancelPendingExports();
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
       exportController.setScope(data.classroom.id);
@@ -606,6 +613,7 @@ export function useClassroom() {
     },
     [
       applyAnalyses,
+      cancelPendingExports,
       exportController,
       loadNotesForClassroom,
       pendingForClassroom,
@@ -1027,6 +1035,9 @@ export function useClassroom() {
       startRun.current++;
       abort.abort();
       loadAbort.current?.abort();
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      exportController.setScope(null);
       connectAbortRef.current?.abort();
       clearInterval(timer);
       window.removeEventListener("online", handleOnline);
@@ -1039,6 +1050,7 @@ export function useClassroom() {
     };
   }, [
     applyClassroomData,
+    exportController,
     flush,
     hasPendingNotes,
     hydrateJournal,
@@ -1250,6 +1262,7 @@ export function useClassroom() {
       return false;
     }
     loadAbort.current?.abort();
+    cancelPendingExports();
     const abort = new AbortController();
     loadAbort.current = abort;
     const version = ++loading.current;
@@ -1334,6 +1347,7 @@ export function useClassroom() {
         );
       }
     }
+    cancelPendingExports();
     currentRef.current = row;
     setDemo(false);
     exportController.setScope(row.id);
@@ -1817,6 +1831,7 @@ export function useClassroom() {
         return false;
       }
     }
+    cancelPendingExports();
     setDemo(true);
     resetSemantic();
     setError("");
@@ -1982,7 +1997,10 @@ export function useClassroom() {
   async function exportClassroom(onPrepared?: ExportDeliveryHandler) {
     const deliver: ExportDeliveryHandler =
       onPrepared ??
-      ((payload) => downloadClassroom(payload.data, payload.options));
+      ((payload) => {
+        downloadClassroom(payload.data, payload.options);
+        payload.markBackupExported?.();
+      });
     const active = currentRef.current;
     const draftNotes = notes;
     if (demoRef.current || !active) {
@@ -2028,83 +2046,92 @@ export function useClassroom() {
         analyses: capturedAnalyses,
       },
       options: { stale: true },
-    };
-    let exportedPending = capturedPending;
-    const deliverAndMarkExported: ExportDeliveryHandler = (payload) => {
-      deliver(payload);
-      markPendingExported(active.id, exportedPending);
+      markBackupExported: () => markPendingExported(active.id, capturedPending),
     };
     return exportController.runExport({
       classroomId: active.id,
       fallback,
-      deliver: deliverAndMarkExported,
+      deliver,
       refresh: async (isCurrent) => {
-        const refreshed = await refreshClassroomIfStale({
-          classroom: active,
-          segments: capturedSegments,
-          analyses: capturedAnalyses,
-        });
-        if (!isCurrent()) {
-          return fallback;
-        }
-        const pending = pendingForClassroom(active.id);
-        if (refreshed.segmentsReloaded) {
-          pruneSupersededPending(active.id, refreshed.segments, pending);
-        }
-        const pendingIds = new Set(pending.map((item) => item.segment.id));
-        const quarantinedEntries: PendingJournalEntry[] =
-          filterQuarantinedForClassroom(quarantinedRef.current, active.id)
-            .filter((item) => !pendingIds.has(item.segment.id))
-            .map((item, idx) => ({
-              key: item.key,
-              classroomId: item.classroomId,
-              segment: item.segment,
-              version: 0,
-              seq: -1000000 + idx,
-              updatedAt: item.quarantinedAt,
-            }));
-        const exportSegments = mergePendingSegments(refreshed.segments, [
-          ...quarantinedEntries,
-          ...pending,
-        ]);
-        if (
-          refreshed.changed &&
-          isCurrent() &&
-          currentRef.current?.id === active.id &&
-          !demoRef.current
-        ) {
-          applyAnalyses(refreshed.analyses);
-          if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
-            const syncedSegments = mergePendingSegments(
-              refreshed.segments,
-              pendingForClassroom(active.id),
-            );
-            updateSegments(() => syncedSegments);
-            setElapsedBoundary(
-              clampSegmentOffset(
-                Math.max(elapsedRef.current, maxSegmentOffset(syncedSegments)),
-              ),
-            );
-            const merged: Classroom = {
-              ...currentRef.current,
-              title: refreshed.classroom.title,
-              segments_revision: refreshed.classroom.segments_revision ?? 0,
-            };
-            currentRef.current = merged;
-            setCurrent(merged);
+        exportAbortRef.current?.abort();
+        const abort = new AbortController();
+        exportAbortRef.current = abort;
+        try {
+          const refreshed = await refreshClassroomIfStale({
+            classroom: active,
+            segments: capturedSegments,
+            analyses: capturedAnalyses,
+            signal: abort.signal,
+          });
+          if (!isCurrent() || abort.signal.aborted) {
+            return fallback;
+          }
+          const pending = pendingForClassroom(active.id);
+          if (refreshed.segmentsReloaded) {
+            pruneSupersededPending(active.id, refreshed.segments, pending);
+          }
+          const pendingIds = new Set(pending.map((item) => item.segment.id));
+          const quarantinedEntries: PendingJournalEntry[] =
+            filterQuarantinedForClassroom(quarantinedRef.current, active.id)
+              .filter((item) => !pendingIds.has(item.segment.id))
+              .map((item, idx) => ({
+                key: item.key,
+                classroomId: item.classroomId,
+                segment: item.segment,
+                version: 0,
+                seq: -1000000 + idx,
+                updatedAt: item.quarantinedAt,
+              }));
+          const exportSegments = mergePendingSegments(refreshed.segments, [
+            ...quarantinedEntries,
+            ...pending,
+          ]);
+          if (
+            refreshed.changed &&
+            isCurrent() &&
+            currentRef.current?.id === active.id &&
+            !demoRef.current
+          ) {
+            applyAnalyses(refreshed.analyses);
+            if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
+              const syncedSegments = mergePendingSegments(
+                refreshed.segments,
+                pendingForClassroom(active.id),
+              );
+              updateSegments(() => syncedSegments);
+              setElapsedBoundary(
+                clampSegmentOffset(
+                  Math.max(
+                    elapsedRef.current,
+                    maxSegmentOffset(syncedSegments),
+                  ),
+                ),
+              );
+              const merged: Classroom = {
+                ...currentRef.current,
+                title: refreshed.classroom.title,
+                segments_revision: refreshed.classroom.segments_revision ?? 0,
+              };
+              currentRef.current = merged;
+              setCurrent(merged);
+            }
+          }
+          return {
+            data: {
+              classroom: {
+                title: refreshed.classroom.title || active.title || "课堂",
+                notes: draftNotes,
+              },
+              segments: exportSegments,
+              analyses: refreshed.analyses,
+            },
+            markBackupExported: () => markPendingExported(active.id, pending),
+          };
+        } finally {
+          if (exportAbortRef.current === abort) {
+            exportAbortRef.current = null;
           }
         }
-        exportedPending = pending;
-        return {
-          data: {
-            classroom: {
-              title: refreshed.classroom.title || active.title || "课堂",
-              notes: draftNotes,
-            },
-            segments: exportSegments,
-            analyses: refreshed.analyses,
-          },
-        };
       },
     });
   }

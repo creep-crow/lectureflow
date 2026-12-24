@@ -19,7 +19,9 @@ import {
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import {
@@ -52,6 +54,7 @@ import {
   refreshClassroomIfStale,
   isAuthRecoveryError,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 import {
@@ -101,6 +104,12 @@ export default function RecordDetail() {
       null,
     ),
     [mcpOpen, setMcpOpen] = useState(false),
+    [exportDialog, setExportDialog] = useState<{
+      classroomId: string | null;
+      data: ClassroomExportData | null;
+      partial?: boolean;
+      stale?: boolean;
+    }>({ classroomId: null, data: null }),
     [settingsOpen, setSettingsOpen] = useState(false),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [settings, setSettingsState] = useState<Settings>(initialSettings),
@@ -129,6 +138,7 @@ export default function RecordDetail() {
   const summaryTitleRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () => new ClassroomExportController({ initialScopeId: id }),
   );
@@ -140,7 +150,14 @@ export default function RecordDetail() {
   const exporting = exportState.exporting;
   const exportError = exportState.error;
   useEffect(() => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
     exportController.setScope(id);
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      exportController.setScope(null);
+    };
   }, [exportController, id]);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollSeqRef = useRef(0);
@@ -527,55 +544,77 @@ export default function RecordDetail() {
       fallback,
       deliver,
       refresh: async (isCurrent) => {
-        const refreshed = await refreshClassroomIfStale({
-          classroom: snapshot.classroom,
-          segments: snapshot.segments,
-          analyses: snapshot.analyses,
-        });
-        if (!isCurrent()) {
-          return fallback;
-        }
-        const nextCursor = refreshed.segmentsReloaded
-          ? null
-          : snapshot.nextCursor;
-        const partial = nextCursor !== null;
-        if (refreshed.changed && isCurrent()) {
-          if (refreshed.segmentsReloaded) {
-            setError(null);
+        exportAbortRef.current?.abort();
+        const abort = new AbortController();
+        exportAbortRef.current = abort;
+        try {
+          const refreshed = await refreshClassroomIfStale({
+            classroom: snapshot.classroom,
+            segments: snapshot.segments,
+            analyses: snapshot.analyses,
+            signal: abort.signal,
+          });
+          if (!isCurrent() || abort.signal.aborted) {
+            return fallback;
           }
-          setData((prev) =>
-            prev && prev.classroom.id === refreshed.classroom.id
-              ? {
-                  ...prev,
-                  classroom: {
-                    ...prev.classroom,
-                    title: refreshed.classroom.title,
-                    segments_revision: refreshed.segmentsReloaded
-                      ? (refreshed.classroom.segments_revision ?? 0)
-                      : (prev.classroom.segments_revision ?? 0),
-                  },
-                  segments: refreshed.segments,
-                  analyses: refreshed.analyses,
-                  nextCursor: refreshed.segmentsReloaded
-                    ? null
-                    : prev.nextCursor,
-                }
-              : prev,
-          );
-        }
-        return {
-          data: {
-            classroom: {
-              title: refreshed.classroom.title,
-              notes: draftNotes,
+          const nextCursor = refreshed.segmentsReloaded
+            ? null
+            : snapshot.nextCursor;
+          const partial = nextCursor !== null;
+          if (refreshed.changed && isCurrent()) {
+            if (refreshed.segmentsReloaded) {
+              setError(null);
+            }
+            setData((prev) =>
+              prev && prev.classroom.id === refreshed.classroom.id
+                ? {
+                    ...prev,
+                    classroom: {
+                      ...prev.classroom,
+                      title: refreshed.classroom.title,
+                      segments_revision: refreshed.segmentsReloaded
+                        ? (refreshed.classroom.segments_revision ?? 0)
+                        : (prev.classroom.segments_revision ?? 0),
+                    },
+                    segments: refreshed.segments,
+                    analyses: refreshed.analyses,
+                    nextCursor: refreshed.segmentsReloaded
+                      ? null
+                      : prev.nextCursor,
+                  }
+                : prev,
+            );
+          }
+          return {
+            data: {
+              classroom: {
+                title: refreshed.classroom.title,
+                notes: draftNotes,
+              },
+              segments: refreshed.segments,
+              analyses: refreshed.analyses,
+              nextCursor,
             },
-            segments: refreshed.segments,
-            analyses: refreshed.analyses,
-            nextCursor,
-          },
-          options: { partial },
-        };
+            options: { partial },
+          };
+        } finally {
+          if (exportAbortRef.current === abort) {
+            exportAbortRef.current = null;
+          }
+        }
       },
+    });
+  }
+  function openExportDialog() {
+    if (!data || loadingMore || exporting) return;
+    const targetId = data.classroom.id;
+    void exportRecord((payload) => {
+      setExportDialog({
+        classroomId: targetId,
+        data: payload.data,
+        partial: Boolean(payload.options?.partial),
+        stale: Boolean(payload.options?.stale),
+      });
     });
   }
   const rawSegments = data?.segments;
@@ -825,14 +864,14 @@ export default function RecordDetail() {
                 aria-busy={exporting || undefined}
                 title={
                   exporting
-                    ? "正在同步最新课堂数据并准备导出 Markdown…"
+                    ? "正在同步最新课堂数据并准备导出…"
                     : loadingMore
-                      ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
+                      ? "正在分页读取完整转写，读取完成后可导出完整内容"
                       : isIncomplete
                         ? "后续转写未加载完成，将导出当前已加载的部分内容"
                         : undefined
                 }
-                onClick={() => void exportRecord()}
+                onClick={() => openExportDialog()}
               >
                 {exporting ? (
                   <Loader2
@@ -846,10 +885,10 @@ export default function RecordDetail() {
                 {exporting
                   ? "正在导出…"
                   : loadingMore
-                    ? "导出 Markdown（读取中）"
+                    ? "导出（读取中）"
                     : isIncomplete
-                      ? "导出部分 Markdown"
-                      : "导出 Markdown"}
+                      ? "导出部分内容"
+                      : "导出"}
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />
@@ -881,13 +920,21 @@ export default function RecordDetail() {
                   <BookOpen size={18} aria-hidden="true" />
                   课堂原文
                 </h2>
-                <label className="toggle-label">
-                  显示中文
-                  <Switch
-                    checked={translation}
-                    onCheckedChange={setTranslation}
+                <div className="record-panel-actions">
+                  <CopyTranscriptButton
+                    segments={data.segments}
+                    showTranslation={translation}
+                    disabled={loadingMore}
+                    onError={(message) => setError({ message })}
                   />
-                </label>
+                  <label className="toggle-label">
+                    显示中文
+                    <Switch
+                      checked={translation}
+                      onCheckedChange={setTranslation}
+                    />
+                  </label>
+                </div>
               </div>
               {loadingMore && (
                 <p role="status" className="record-loading-more">
@@ -1061,6 +1108,26 @@ export default function RecordDetail() {
               </section>
             </aside>
           </div>
+          <ClassroomExportDialog
+            open={Boolean(
+              exportDialog.data && exportDialog.classroomId === id,
+            )}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) {
+                setExportDialog({ classroomId: null, data: null });
+              }
+            }}
+            data={exportDialog.classroomId === id ? exportDialog.data : null}
+            partial={
+              exportDialog.classroomId === id ? exportDialog.partial : undefined
+            }
+            stale={
+              exportDialog.classroomId === id ? exportDialog.stale : undefined
+            }
+            defaultLanguage={translation ? "bilingual" : "en"}
+            onDownload={downloadClassroom}
+            onError={(message) => setError({ message })}
+          />
           <McpSummaryDialog
             open={mcpOpen}
             onOpenChange={setMcpOpen}
