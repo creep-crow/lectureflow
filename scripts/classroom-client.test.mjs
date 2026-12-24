@@ -2204,3 +2204,150 @@ test("api() keeps cancellation active through response.json() for stalled bodies
   }
 });
 
+test("api() classifies caller TimeoutError aborts as retryable ApiError(0), preserves AbortError for user cancels, and honors timeoutMs budgets", async () => {
+  const origFetch = globalThis.fetch;
+  const origTimeout = AbortSignal.timeout;
+
+  const waitForAbort = (signal) =>
+    new Promise((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      // AbortSignal.timeout() timers are unref'd in Node.js; keep the event loop alive until abort fires.
+      const keepAlive = setTimeout(() => {}, 5000);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(keepAlive);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+
+  try {
+    // 1. Caller AbortSignal.timeout() during fetch throws ApiError(0), not AbortError.
+    globalThis.fetch = async (_url, init) => waitForAbort(init.signal);
+
+    await assert.rejects(
+      () => api("/api/translate", { signal: AbortSignal.timeout(20) }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    // 2. Pre-aborted caller TimeoutError signal throws ApiError(0) without calling fetch.
+    const expiredSignal = AbortSignal.timeout(5);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    let preAbortedFetchCalls = 0;
+    globalThis.fetch = async () => {
+      preAbortedFetchCalls++;
+      return jsonResponse({ ok: true });
+    };
+    await assert.rejects(
+      () => api("/api/translate", { signal: expiredSignal }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+    assert.equal(preAbortedFetchCalls, 0);
+
+    // 3. Caller TimeoutError firing while reading response.json() throws ApiError(0).
+    globalThis.fetch = async (_url, init) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+      json: () => waitForAbort(init.signal),
+    });
+    await assert.rejects(
+      () => api("/api/translate", { signal: AbortSignal.timeout(20) }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    // 4. Composed AbortSignal.any([userSignal, AbortSignal.timeout(...)]) distinguishes timeout vs user cancel.
+    globalThis.fetch = async (_url, init) => waitForAbort(init.signal);
+
+    const pollControllerTimeout = new AbortController();
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/cls-1", {
+          signal: AbortSignal.any([
+            pollControllerTimeout.signal,
+            AbortSignal.timeout(20),
+          ]),
+        }),
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 0 &&
+        err.message === "请求超时，请检查网络后重试。",
+    );
+
+    const pollControllerCancel = new AbortController();
+    setTimeout(() => pollControllerCancel.abort(), 10);
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/cls-1", {
+          signal: AbortSignal.any([
+            pollControllerCancel.signal,
+            AbortSignal.timeout(5000),
+          ]),
+        }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+
+    // 5. Plain user AbortController.abort() still throws AbortError.
+    const userController = new AbortController();
+    setTimeout(() => userController.abort(), 10);
+    await assert.rejects(
+      () => api("/api/translate", { signal: userController.signal }),
+      (err) => !(err instanceof ApiError) && err?.name === "AbortError",
+    );
+
+    // 6. timeoutMs overrides the 55000ms cap, invalid values fall back to 55000ms, and timeoutMs never leaks to fetch().
+    const seenTimeouts = [];
+    const seenInits = [];
+    AbortSignal.timeout = (ms) => {
+      seenTimeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    };
+    globalThis.fetch = async (_url, init) => {
+      seenInits.push(init);
+      return jsonResponse({ ok: true });
+    };
+
+    assert.deepEqual(
+      await api("/api/translate", { method: "POST", timeoutMs: 180000 }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      await api("/api/translate/models", { method: "POST", timeoutMs: 25000 }),
+      { ok: true },
+    );
+    for (const invalid of [undefined, 0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.deepEqual(
+        await api("/api/translate", { timeoutMs: invalid }),
+        { ok: true },
+      );
+    }
+
+    assert.deepEqual(seenTimeouts, [180000, 25000, 55000, 55000, 55000, 55000, 55000]);
+    for (const init of seenInits) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(init, "timeoutMs"),
+        false,
+        "timeoutMs must be stripped before calling fetch()",
+      );
+    }
+  } finally {
+    AbortSignal.timeout = origTimeout;
+    globalThis.fetch = origFetch;
+  }
+});
+
+

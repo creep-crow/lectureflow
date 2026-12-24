@@ -477,3 +477,64 @@ test("Concurrent 401 responses across api() and translationApi() share single-fl
   assert.equal(callCounts.api, 2);
   assert.equal(callCounts.stream, 2);
 });
+
+test("translationApi forwards timeoutMs in non-streaming mode and strips/applies timeoutMs in streaming mode", async (t) => {
+  const savedFetch = globalThis.fetch;
+  const savedTimeout = AbortSignal.timeout;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+    AbortSignal.timeout = savedTimeout;
+  });
+
+  const seenTimeouts = [];
+  const seenInits = [];
+  AbortSignal.timeout = (ms) => {
+    seenTimeouts.push(ms);
+    return savedTimeout.call(AbortSignal, ms);
+  };
+  globalThis.fetch = async (_url, init) => {
+    seenInits.push(init);
+    if (init.headers["x-mode"] === "stream") {
+      return packets(event({ type: "result", data: { ok: "stream" } }));
+    }
+    return Response.json({ ok: "json" });
+  };
+
+  assert.deepEqual(
+    await translationApi(
+      "/api/translate",
+      { method: "POST", timeoutMs: 180000, headers: { "x-mode": "json" } },
+      false,
+      () => {},
+    ),
+    { ok: "json" },
+  );
+  assert.deepEqual(
+    await translationApi(
+      "/api/translate",
+      { method: "POST", timeoutMs: 45000, headers: { "x-mode": "stream" } },
+      true,
+      () => {},
+    ),
+    { ok: "stream" },
+  );
+  assert.deepEqual(
+    await translationApi(
+      "/api/translate",
+      { method: "POST", timeoutMs: 0, headers: { "x-mode": "stream" } },
+      true,
+      () => {},
+    ),
+    { ok: "stream" },
+  );
+
+  assert.deepEqual(seenTimeouts, [180000, 45000, 180000]);
+  for (const init of seenInits) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(init, "timeoutMs"),
+      false,
+      "timeoutMs must not leak to fetch()",
+    );
+  }
+});
+

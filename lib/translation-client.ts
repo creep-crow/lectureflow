@@ -1,5 +1,6 @@
 import {
   ApiError,
+  type ApiRequestInit,
   api,
   isLocalOrigin,
   isSameOriginPath,
@@ -12,22 +13,37 @@ import {
   type TranslationProgress,
 } from "./translation-stream";
 
+const STREAM_TIMEOUT_MS = 180000;
+
 export async function translationApi<T>(
   path: string,
-  options: RequestInit,
+  options: ApiRequestInit,
   streaming: boolean,
   progress: (event: TranslationProgress) => void,
 ): Promise<T> {
   if (!streaming) return api<T>(path, options);
+  const { timeoutMs: rawTimeoutMs, ...fetchOptions } = options;
+  const streamTimeoutMs =
+    typeof rawTimeoutMs === "number" &&
+    Number.isFinite(rawTimeoutMs) &&
+    rawTimeoutMs > 0
+      ? rawTimeoutMs
+      : STREAM_TIMEOUT_MS;
   const performFetch = async (): Promise<Response> => {
     try {
       return await fetch(path, {
-        ...options,
-        credentials: options.credentials ?? "same-origin",
-        headers: { "Content-Type": "application/json", ...options.headers },
-        signal: options.signal
-          ? AbortSignal.any([options.signal, AbortSignal.timeout(180000)])
-          : AbortSignal.timeout(180000),
+        ...fetchOptions,
+        credentials: fetchOptions.credentials ?? "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          ...fetchOptions.headers,
+        },
+        signal: fetchOptions.signal
+          ? AbortSignal.any([
+              fetchOptions.signal,
+              AbortSignal.timeout(streamTimeoutMs),
+            ])
+          : AbortSignal.timeout(streamTimeoutMs),
       });
     } catch {
       throw new ApiError(0, "流式连接失败，请检查网络后重试。");

@@ -719,9 +719,7 @@ export function useClassroom() {
             path,
             {
               method: "POST",
-              signal: AbortSignal.timeout(
-                config.translationStream || thinking ? 180000 : 55000,
-              ),
+              timeoutMs: config.translationStream || thinking ? 180000 : 55000,
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
                 ...payload,
