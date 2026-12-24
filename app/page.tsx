@@ -38,9 +38,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AppShell } from "@/components/app-shell";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
+import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
@@ -78,8 +80,11 @@ import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import {
+  downloadClassroom,
   isAuthRecoveryError,
+  isCompleteDurableBackupOptions,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 
@@ -102,6 +107,13 @@ export default function Home() {
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [importOpen, setImportOpen] = useState(false),
+    [exportDialog, setExportDialog] = useState<{
+      sessionKey: string | null;
+      data: ClassroomExportData | null;
+      partial?: boolean;
+      stale?: boolean;
+      markBackupExported?: () => void;
+    }>({ sessionKey: null, data: null }),
     [newOpen, setNewOpen] = useState(false),
     [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
@@ -1005,7 +1017,7 @@ export default function Home() {
           </button>
           <button
             className="icon-btn"
-            title={c.exporting ? "正在导出 Markdown…" : "导出 Markdown"}
+            title={c.exporting ? "正在导出…" : "导出课堂"}
             aria-label={c.exporting ? "正在导出课堂" : "导出课堂"}
             aria-busy={c.exporting || undefined}
             disabled={
@@ -1018,7 +1030,18 @@ export default function Home() {
                   c.quarantined.some((item) => item.classroomId === c.current?.id)
                 ))
             }
-            onClick={() => void c.exportClassroom()}
+            onClick={() => {
+              const targetSessionKey = announcementSessionKey;
+              void c.exportClassroom((payload) => {
+                setExportDialog({
+                  sessionKey: targetSessionKey,
+                  data: payload.data,
+                  partial: payload.options?.partial,
+                  stale: payload.options?.stale,
+                  markBackupExported: payload.markBackupExported,
+                });
+              });
+            }}
           >
             {c.exporting ? (
               <Loader2
@@ -1042,13 +1065,20 @@ export default function Home() {
                 <AudioLines size={18} aria-hidden="true" />
                 实时课堂
               </h2>
-              <label className="toggle-label">
-                显示中文
-                <Switch
-                  checked={translation}
-                  onCheckedChange={setTranslation}
+              <div className="panel-heading-actions">
+                <CopyTranscriptButton
+                  segments={c.segments}
+                  showTranslation={translation}
+                  onError={c.setError}
                 />
-              </label>
+                <label className="toggle-label">
+                  显示中文
+                  <Switch
+                    checked={translation}
+                    onCheckedChange={setTranslation}
+                  />
+                </label>
+              </div>
             </div>
             {c.segments.length > 0 && (
               <TranscriptSearchBar
@@ -1672,9 +1702,49 @@ export default function Home() {
           ) {
             return Promise.reject(new Error(summaryGeneratingGuardMessage));
           }
+          if (params.destination === "new" || !c.current || c.demo) {
+            setExportDialog({ sessionKey: null, data: null });
+          }
           return c.importMedia(params);
         }}
         onCancelImport={c.cancelImport}
+      />
+      <ClassroomExportDialog
+        open={Boolean(
+          exportDialog.data &&
+            exportDialog.sessionKey === announcementSessionKey,
+        )}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            setExportDialog({ sessionKey: null, data: null });
+          }
+        }}
+        data={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.data
+            : null
+        }
+        partial={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.partial
+            : undefined
+        }
+        stale={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.stale
+            : undefined
+        }
+        defaultLanguage={translation ? "bilingual" : "en"}
+        onError={c.setError}
+        onDownload={(data, options) => {
+          downloadClassroom(data, options);
+          if (
+            exportDialog.sessionKey === announcementSessionKey &&
+            isCompleteDurableBackupOptions(options)
+          ) {
+            exportDialog.markBackupExported?.();
+          }
+        }}
       />
       <McpSummaryDialog
         open={mcpOpen}

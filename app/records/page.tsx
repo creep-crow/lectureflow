@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { RecoveryBanner } from "@/components/recovery-banner";
@@ -26,8 +27,8 @@ import {
 import {
   api,
   readFullClassroom,
-  downloadClassroom,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 import {
@@ -114,6 +115,7 @@ export default function RecordsPage() {
     [edit, setEdit] = useState<ClassroomRecord | null>(null),
     [title, setTitle] = useState(""),
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
+    [exportData, setExportData] = useState<ClassroomExportData | null>(null),
     [notice, setNotice] = useState(""),
     [importOpen, setImportOpen] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
@@ -132,6 +134,7 @@ export default function RecordsPage() {
     } catch {
       setImportSettings(initialSettings);
     }
+    setExportData(null);
     setImportOpen(true);
   }
   const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
@@ -560,7 +563,8 @@ export default function RecordsPage() {
                       onClick={async () => {
                         setAction(true);
                         try {
-                          downloadClassroom(await readFullClassroom(row.id));
+                          const loaded = await readFullClassroom(row.id);
+                          setExportData(loaded);
                         } catch (e) {
                           setError(toRecoveryError(e));
                         } finally {
@@ -780,6 +784,14 @@ export default function RecordsPage() {
         onOpenClassroom={(classroomId) => {
           router.push(`/?classroom=${encodeURIComponent(classroomId)}`);
         }}
+      />
+      <ClassroomExportDialog
+        open={exportData !== null}
+        onOpenChange={(open) => {
+          if (!open) setExportData(null);
+        }}
+        data={exportData}
+        onError={(message) => setError({ message })}
       />
     </RecordsShell>
   );

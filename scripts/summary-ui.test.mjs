@@ -663,6 +663,12 @@ test("archived record view blocks summary generation when notes.flush() returns 
       return React.createElement("div", null);
     }
   `);
+  const exportDialogShimUrl = asModule(`
+    export function ClassroomExportDialog() { return null; }
+  `);
+  const copyTranscriptShimUrl = asModule(`
+    export function CopyTranscriptButton() { return null; }
+  `);
 
   const exportRecoveryUrl = asModule(
     await compileModule("lib/export-recovery.ts", [
@@ -678,7 +684,9 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
         ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
         ['"@/components/ui/dialog"', JSON.stringify(dialogShimUrl)],
+        ['"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl)],
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
+        ['"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl)],
         ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
         ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
@@ -993,6 +1001,11 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         loadClassroom: async () => true,
         newClassroom: async () => {},
         showDemo: async () => true,
+        prepareExportData: async () => ({
+          classroom: { title: "Physics 201", notes: "" },
+          segments: [],
+          analyses: [],
+        }),
         exportClassroom: () => {},
         exportOrphanedQuarantined: () => false,
         exportBackgroundRetryableQuarantined: () => false,
@@ -1031,6 +1044,12 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
       return React.createElement("div", null);
     }
   `);
+  const exportDialogShimUrl = asModule(`
+    export function ClassroomExportDialog() { return null; }
+  `);
+  const copyTranscriptShimUrl = asModule(`
+    export function CopyTranscriptButton() { return null; }
+  `);
   const quarantineDrawerShimUrl = asModule(`
     export function QuarantineRecoveryDrawer() {
       return null;
@@ -1047,9 +1066,11 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
         ['"@/components/ui/select"', JSON.stringify(selectShimUrl)],
         ['"@/components/app-shell"', JSON.stringify(appShellShimUrl)],
+        ['"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl)],
         ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
         ['"@/components/import-media-dialog"', JSON.stringify(importMediaDialogShimUrl)],
+        ['"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl)],
         ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
         ['"@/components/live-status-region"', JSON.stringify(liveStatusShimUrl)],
         ['"@/components/live-telemetry"', JSON.stringify(liveTelemetryShimUrl)],
