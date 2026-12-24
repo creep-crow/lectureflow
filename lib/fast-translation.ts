@@ -462,6 +462,7 @@ type PendingItem = {
   retries: number;
   retryAt: number;
   attempt: number;
+  recovering: boolean;
   task?: Promise<void>;
   lastError?: string;
 };
@@ -530,6 +531,7 @@ export class FastTranslator {
       retries: 0,
       retryAt: 0,
       attempt: 0,
+      recovering: false,
     });
     this.pump();
     if (this.dirty.size) this.scheduleRefinement();
@@ -633,6 +635,35 @@ export class FastTranslator {
       if (item.state === "queued") return true;
     }
     return false;
+  }
+  private hasRecoveringItems() {
+    for (const item of this.pending.values()) {
+      if (
+        item.state !== "failed" &&
+        (item.recovering || item.state === "retrying" || item.retries > 0)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private waitForTasks(): Promise<void> {
+    const pendingTasks = [...this.tasks];
+    if (!pendingTasks.length) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.recoveryWaiters.delete(onWake);
+        resolve();
+      };
+      const onWake = () => {
+        if (this.disposed) done();
+      };
+      this.recoveryWaiters.add(onWake);
+      Promise.all(pendingTasks).then(done, done);
+    });
   }
   private waitForTasksUntil(deadline: number): Promise<"settled" | "timeout"> {
     const pendingTasks = [...this.tasks];
@@ -767,6 +798,9 @@ export class FastTranslator {
           if (retryable && item.retries < this.maxAutoRetries) {
             const nextRetries = item.retries + 1;
             const retryAt = this.computeRetryAt(error, nextRetries);
+            if (this.finishing && this.finishDeadline === undefined) {
+              this.finishDeadline = this.now() + this.finishDrainBudgetMs;
+            }
             if (
               this.finishDeadline === undefined ||
               (this.now() < this.finishDeadline &&
@@ -774,6 +808,7 @@ export class FastTranslator {
             ) {
               item.retries = nextRetries;
               item.retryAt = retryAt;
+              item.recovering = true;
               item.state = "retrying";
               this.scheduleRecovery();
               return;
@@ -911,18 +946,20 @@ export class FastTranslator {
   finish() {
     if (this.finishing) return this.finishing;
     clearTimeout(this.timer);
-    const deadline = this.now() + this.finishDrainBudgetMs;
-    this.finishDeadline = deadline;
     const currentTime = this.now();
     for (const item of this.pending.values()) {
       if (item.state === "failed") {
         item.state = "queued";
         item.retries = 0;
         item.retryAt = 0;
+        item.recovering = true;
       } else if (item.state === "retrying" && item.retryAt <= currentTime) {
         item.state = "queued";
       }
     }
+    this.finishDeadline = this.hasRecoveringItems()
+      ? currentTime + this.finishDrainBudgetMs
+      : undefined;
     this.pump();
     this.finishing = (async () => {
       const failRemainingOnDeadline = () => {
@@ -948,11 +985,18 @@ export class FastTranslator {
       };
       while (!this.disposed) {
         if (this.tasks.size) {
-          const outcome = await this.waitForTasksUntil(deadline);
-          if (this.disposed) break;
-          if (outcome === "timeout") {
-            failRemainingOnDeadline();
-            break;
+          if (this.hasRecoveringItems() || this.finishDeadline !== undefined) {
+            const deadline = (this.finishDeadline ??=
+              this.now() + this.finishDrainBudgetMs);
+            const outcome = await this.waitForTasksUntil(deadline);
+            if (this.disposed) break;
+            if (outcome === "timeout") {
+              failRemainingOnDeadline();
+              break;
+            }
+          } else {
+            await this.waitForTasks();
+            if (this.disposed) break;
           }
           continue;
         }
@@ -965,7 +1009,10 @@ export class FastTranslator {
           }
         }
         if (hasQueued) {
-          if (this.now() >= deadline) {
+          if (
+            this.finishDeadline !== undefined &&
+            this.now() >= this.finishDeadline
+          ) {
             failRemainingOnDeadline();
             break;
           }
@@ -973,6 +1020,8 @@ export class FastTranslator {
           continue;
         }
         if (earliestRetryAt < Infinity) {
+          const deadline = (this.finishDeadline ??=
+            this.now() + this.finishDrainBudgetMs);
           const now = this.now();
           if (earliestRetryAt > deadline || now >= deadline) {
             failRemainingOnDeadline();

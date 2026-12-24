@@ -2532,3 +2532,42 @@ test("finish() bounds stalled in-flight recovery work, suppresses late writes, a
     g.translator.dispose();
   }
 });
+
+test("finish() drains healthy slow bursts exceeding finishDrainBudgetMs without spurious timeout errors", async () => {
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        await new Promise((r) => setTimeout(r, 35));
+        const num = fragment.id.replace(/\D+/g, "");
+        return `第 ${num} 段慢速译文已完成。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 40,
+    },
+  );
+  try {
+    for (let i = 1; i <= 6; i++) {
+      f.append(`slow-${i}`, `Healthy slow segment ${i} finishes cleanly.`);
+    }
+    await f.translator.finish();
+    assert.equal(
+      f.errors.length,
+      0,
+      "Healthy slow drafts with zero failures must not be aborted by finishDrainBudgetMs",
+    );
+    assert.equal(f.rows().length, 6);
+    assert.ok(
+      f.rows().every((row) => row.chinese.includes("慢速译文已完成")),
+      "All healthy slow drafts must persist their translations",
+    );
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
