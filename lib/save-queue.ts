@@ -60,6 +60,9 @@ export type FlushBatchResult = {
   ok: boolean;
   progressed: boolean;
   quarantinedCount: number;
+  quarantined404Count?: number;
+  classroomId?: string;
+  deferredClassrooms?: string[];
   pauseSync: boolean;
   error?: unknown;
 };
@@ -76,6 +79,7 @@ export async function flushSegmentBatch(options: {
     status: number,
     reason: string,
   ) => Promise<boolean | void> | boolean | void;
+  pausedClassrooms?: ReadonlySet<string>;
   maxBatchSize?: number;
   maxBatchBytes?: number;
   maxSingleProbes?: number;
@@ -85,6 +89,7 @@ export async function flushSegmentBatch(options: {
     postBatch,
     onAck,
     onQuarantine,
+    pausedClassrooms,
     maxBatchSize = MAX_SAVE_BATCH_SIZE,
     maxBatchBytes = MAX_SAVE_BATCH_BYTES,
     maxSingleProbes = MAX_SINGLE_PROBES_PER_FLUSH,
@@ -92,177 +97,233 @@ export async function flushSegmentBatch(options: {
   if (!queue.size) {
     return { ok: true, progressed: false, quarantinedCount: 0, pauseSync: false };
   }
-  const first = [...queue.values()][0];
-  const classroomId = first.classroomId;
-  const candidates = [...queue.values()].filter(
-    (item) => item.classroomId === classroomId,
-  );
-  const batch: QueuedSegmentItem[] = [];
-  let runningBytes = BATCH_ENVELOPE_BYTES;
-  for (const item of candidates) {
-    if (batch.length >= maxBatchSize) break;
-    const itemBytes =
-      utf8ByteLength(JSON.stringify(normalizeSegmentForSave(item.segment))) +
-      (batch.length > 0 ? 1 : 0);
-    if (batch.length > 0 && runningBytes + itemBytes > maxBatchBytes) {
-      break;
-    }
-    batch.push(item);
-    runningBytes += itemBytes;
-  }
 
-  let singleProbes = 0;
+  const skippedClassrooms = new Set<string>(pausedClassrooms);
+  const deferredClassrooms: string[] = [];
   let quarantinedCount = 0;
+  let quarantined404Count = 0;
+  let lastClassroomId: string | undefined;
 
-  const buildPayload = (slice: QueuedSegmentItem[]) => {
-    const included = new Set(slice.map((item) => item.segment.id));
-    const deferred = new Set(
-      slice
-        .filter((item) =>
-          item.segment.translation_group?.some(
-            (source) => queue.has(source) && !included.has(source),
-          ),
-        )
-        .map((item) => item.segment.id),
+  while (true) {
+    const first = [...queue.values()].find(
+      (item) => !skippedClassrooms.has(item.classroomId),
     );
-    const payload = slice.map((item) => {
-      const normalized = normalizeSegmentForSave(item.segment);
-      return deferred.has(item.segment.id)
-        ? { ...normalized, chinese: "", translation_group: undefined }
-        : normalized;
-    });
-    return { deferred, payload };
-  };
+    if (!first) {
+      return {
+        ok: true,
+        progressed: false,
+        quarantinedCount,
+        ...(quarantined404Count > 0 ? { quarantined404Count } : {}),
+        ...(deferredClassrooms.length > 0 ? { deferredClassrooms } : {}),
+        ...(lastClassroomId ? { classroomId: lastClassroomId } : {}),
+        pauseSync: false,
+      };
+    }
+    const classroomId = first.classroomId;
+    lastClassroomId = classroomId;
+    const candidates = [...queue.values()].filter(
+      (item) => item.classroomId === classroomId,
+    );
+    const batch: QueuedSegmentItem[] = [];
+    let runningBytes = BATCH_ENVELOPE_BYTES;
+    for (const item of candidates) {
+      if (batch.length >= maxBatchSize) break;
+      const itemBytes =
+        utf8ByteLength(JSON.stringify(normalizeSegmentForSave(item.segment))) +
+        (batch.length > 0 ? 1 : 0);
+      if (batch.length > 0 && runningBytes + itemBytes > maxBatchBytes) {
+        break;
+      }
+      batch.push(item);
+      runningBytes += itemBytes;
+    }
 
-  type SliceOutcome = {
-    ok: boolean;
-    progressed: boolean;
-    pauseSync: boolean;
-    error?: unknown;
-  };
+    let singleProbes = 0;
+    let classroomQuarantined = false;
 
-  const sendSlice = async (
-    slice: QueuedSegmentItem[],
-  ): Promise<SliceOutcome> => {
-    const { deferred, payload } = buildPayload(slice);
-    try {
-      await postBatch(classroomId, payload);
-      let progressed = false;
-      for (const item of slice) {
-        if (!deferred.has(item.segment.id)) {
-          await onAck(item);
-          progressed = true;
+    type SliceOutcome = {
+      ok: boolean;
+      progressed: boolean;
+      pauseSync: boolean;
+      deferred?: boolean;
+      error?: unknown;
+    };
+
+    const quarantineClassroom = async (err: unknown): Promise<SliceOutcome> => {
+      classroomQuarantined = true;
+      const reason = errorMessage(err);
+      const remaining = [...queue.values()].filter(
+        (item) => item.classroomId === classroomId,
+      );
+      let movedAny = false;
+      let skippedAny = false;
+      for (const item of remaining) {
+        const quarantined = await onQuarantine(item, 404, reason);
+        if (quarantined !== false) {
+          quarantinedCount++;
+          quarantined404Count++;
+          movedAny = true;
+        } else {
+          skippedAny = true;
         }
       }
-      return { ok: true, progressed, pauseSync: false };
-    } catch (error) {
-      const status = errorStatus(error);
-      if (status === 404) {
-        return { ok: false, progressed: false, pauseSync: true, error };
-      }
-      if (status === undefined || !SPLITTABLE_STATUSES.has(status)) {
-        return { ok: false, progressed: false, pauseSync: false, error };
-      }
+      return {
+        ok: true,
+        progressed: movedAny,
+        pauseSync: false,
+        deferred: skippedAny,
+      };
+    };
 
-      if (slice.length > 1) {
-        const mid = Math.floor(slice.length / 2);
-        const left = await sendSlice(slice.slice(0, mid));
-        if (!left.ok) {
-          return left;
-        }
-        const right = await sendSlice(slice.slice(mid));
-        return {
-          ok: right.ok,
-          progressed: left.progressed || right.progressed,
-          pauseSync: right.pauseSync,
-          error: right.error,
-        };
-      }
+    const buildPayload = (slice: QueuedSegmentItem[]) => {
+      const included = new Set(slice.map((item) => item.segment.id));
+      const deferred = new Set(
+        slice
+          .filter((item) =>
+            item.segment.translation_group?.some(
+              (source) => queue.has(source) && !included.has(source),
+            ),
+          )
+          .map((item) => item.segment.id),
+      );
+      const payload = slice.map((item) => {
+        const normalized = normalizeSegmentForSave(item.segment);
+        return deferred.has(item.segment.id)
+          ? { ...normalized, chinese: "", translation_group: undefined }
+          : normalized;
+      });
+      return { deferred, payload };
+    };
 
-      // Single-segment isolation
-      if (singleProbes >= maxSingleProbes) {
-        return { ok: false, progressed: false, pauseSync: false, error };
-      }
-      singleProbes++;
-      const item = slice[0];
-
-      if (status === 409) {
-        if (item.segment.translation_group?.length) {
-          const stripped: PersistedSegment = {
-            ...normalizeSegmentForSave(item.segment),
-            translation_group: undefined,
-          };
-          try {
-            await postBatch(classroomId, [stripped]);
+    const sendSlice = async (
+      slice: QueuedSegmentItem[],
+    ): Promise<SliceOutcome> => {
+      const { deferred, payload } = buildPayload(slice);
+      try {
+        await postBatch(classroomId, payload);
+        let progressed = false;
+        for (const item of slice) {
+          if (!deferred.has(item.segment.id)) {
             await onAck(item);
-            return { ok: true, progressed: true, pauseSync: false };
-          } catch (retryError) {
-            const retryStatus = errorStatus(retryError);
-            if (retryStatus === 404) {
+            progressed = true;
+          }
+        }
+        return { ok: true, progressed, pauseSync: false };
+      } catch (error) {
+        const status = errorStatus(error);
+        if (status === 404) {
+          return quarantineClassroom(error);
+        }
+        if (status === undefined || !SPLITTABLE_STATUSES.has(status)) {
+          return { ok: false, progressed: false, pauseSync: false, error };
+        }
+
+        if (slice.length > 1) {
+          const mid = Math.floor(slice.length / 2);
+          const left = await sendSlice(slice.slice(0, mid));
+          if (!left.ok || classroomQuarantined) {
+            return left;
+          }
+          const right = await sendSlice(slice.slice(mid));
+          return {
+            ok: right.ok,
+            progressed: left.progressed || right.progressed,
+            pauseSync: right.pauseSync,
+            deferred: left.deferred || right.deferred,
+            error: right.error,
+          };
+        }
+
+        // Single-segment isolation
+        if (singleProbes >= maxSingleProbes) {
+          return { ok: false, progressed: false, pauseSync: false, error };
+        }
+        singleProbes++;
+        const item = slice[0];
+
+        if (status === 409) {
+          if (item.segment.translation_group?.length) {
+            const stripped: PersistedSegment = {
+              ...normalizeSegmentForSave(item.segment),
+              translation_group: undefined,
+            };
+            try {
+              await postBatch(classroomId, [stripped]);
+              await onAck(item);
+              return { ok: true, progressed: true, pauseSync: false };
+            } catch (retryError) {
+              const retryStatus = errorStatus(retryError);
+              if (retryStatus === 404) {
+                return quarantineClassroom(retryError);
+              }
+              if (
+                retryStatus !== undefined &&
+                SPLITTABLE_STATUSES.has(retryStatus)
+              ) {
+                const quarantined = await onQuarantine(
+                  item,
+                  retryStatus,
+                  errorMessage(retryError),
+                );
+                if (quarantined !== false) {
+                  quarantinedCount++;
+                }
+                return { ok: true, progressed: true, pauseSync: false };
+              }
               return {
                 ok: false,
                 progressed: false,
-                pauseSync: true,
+                pauseSync: false,
                 error: retryError,
               };
             }
-            if (
-              retryStatus !== undefined &&
-              SPLITTABLE_STATUSES.has(retryStatus)
-            ) {
-              const quarantined = await onQuarantine(
-                item,
-                retryStatus,
-                errorMessage(retryError),
-              );
-              if (quarantined !== false) {
-                quarantinedCount++;
-              }
-              return { ok: true, progressed: true, pauseSync: false };
-            }
-            return {
-              ok: false,
-              progressed: false,
-              pauseSync: false,
-              error: retryError,
-            };
           }
+          const quarantined = await onQuarantine(
+            item,
+            status,
+            errorMessage(error),
+          );
+          if (quarantined !== false) {
+            quarantinedCount++;
+          }
+          return { ok: true, progressed: true, pauseSync: false };
         }
-        const quarantined = await onQuarantine(
-          item,
-          status,
-          errorMessage(error),
-        );
-        if (quarantined !== false) {
-          quarantinedCount++;
-        }
-        return { ok: true, progressed: true, pauseSync: false };
-      }
 
-      if (QUARANTINE_STATUSES.has(status)) {
-        const quarantined = await onQuarantine(
-          item,
-          status,
-          errorMessage(error),
-        );
-        if (quarantined !== false) {
-          quarantinedCount++;
+        if (QUARANTINE_STATUSES.has(status)) {
+          const quarantined = await onQuarantine(
+            item,
+            status,
+            errorMessage(error),
+          );
+          if (quarantined !== false) {
+            quarantinedCount++;
+          }
+          return { ok: true, progressed: true, pauseSync: false };
         }
-        return { ok: true, progressed: true, pauseSync: false };
-      }
 
-      return { ok: false, progressed: false, pauseSync: false, error };
+        return { ok: false, progressed: false, pauseSync: false, error };
+      }
+    };
+
+    const outcome = await sendSlice(batch);
+    if (outcome.deferred) {
+      deferredClassrooms.push(classroomId);
+      skippedClassrooms.add(classroomId);
+      if (!outcome.progressed) {
+        continue;
+      }
     }
-  };
-
-  const outcome = await sendSlice(batch);
-  return {
-    ok: outcome.ok,
-    progressed: outcome.progressed,
-    quarantinedCount,
-    pauseSync: outcome.pauseSync,
-    error: outcome.error,
-  };
+    return {
+      ok: outcome.ok,
+      progressed: outcome.progressed,
+      quarantinedCount,
+      ...(quarantined404Count > 0 ? { quarantined404Count } : {}),
+      ...(deferredClassrooms.length > 0 ? { deferredClassrooms } : {}),
+      classroomId,
+      pauseSync: outcome.pauseSync,
+      error: outcome.error,
+    };
+  }
 }
 
 /** A shared save may contain an older draft. Drain again before committing post-edits. */

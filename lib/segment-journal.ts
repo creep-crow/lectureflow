@@ -22,7 +22,83 @@ export type QuarantinedSegment = {
   status: number;
   reason: string;
   quarantinedAt: number;
+  sourceVersion?: number;
 };
+
+export type OrphanedQuarantineGroup = {
+  classroomId: string;
+  items: QuarantinedSegment[];
+};
+
+function segmentsEqual(a: PersistedSegment, b: PersistedSegment): boolean {
+  if (
+    a.id !== b.id ||
+    a.english !== b.english ||
+    a.chinese !== b.chinese ||
+    a.offset_ms !== b.offset_ms
+  ) {
+    return false;
+  }
+  const ag = a.translation_group ?? [];
+  const bg = b.translation_group ?? [];
+  if (ag.length !== bg.length) return false;
+  for (let i = 0; i < ag.length; i++) {
+    if (ag[i] !== bg[i]) return false;
+  }
+  return true;
+}
+
+function isExactQuarantinedMatch(
+  existing: QuarantinedSegment,
+  incoming: QuarantinedSegment,
+  expectedVersion: number,
+): boolean {
+  return (
+    existing.classroomId === incoming.classroomId &&
+    segmentsEqual(existing.segment, incoming.segment) &&
+    (existing.sourceVersion === undefined ||
+      existing.sourceVersion === expectedVersion)
+  );
+}
+
+export function filterQuarantinedForClassroom(
+  quarantined: readonly QuarantinedSegment[],
+  classroomId: string,
+): QuarantinedSegment[] {
+  return quarantined.filter((item) => item.classroomId === classroomId);
+}
+
+export function groupOrphanedQuarantined(
+  quarantined: readonly QuarantinedSegment[],
+  activeClassroomId?: string | null,
+  targetClassroomId?: string,
+): OrphanedQuarantineGroup[] {
+  const filtered = targetClassroomId
+    ? quarantined.filter((item) => item.classroomId === targetClassroomId)
+    : activeClassroomId
+      ? quarantined.filter(
+          (item) =>
+            item.classroomId !== activeClassroomId && item.status === 404,
+        )
+      : [...quarantined];
+  const byClassroom = new Map<string, QuarantinedSegment[]>();
+  for (const item of filtered) {
+    const list = byClassroom.get(item.classroomId);
+    if (list) {
+      list.push(item);
+    } else {
+      byClassroom.set(item.classroomId, [item]);
+    }
+  }
+  return [...byClassroom.entries()].map(([classroomId, items]) => ({
+    classroomId,
+    items: [...items].sort(
+      (a, b) =>
+        a.segment.offset_ms - b.segment.offset_ms ||
+        a.quarantinedAt - b.quarantinedAt,
+    ),
+  }));
+}
 
 const DB_NAME = "lectureflow-segment-journal";
 const DB_VERSION = 1;
@@ -138,6 +214,11 @@ export interface SegmentJournal {
     entry: QuarantinedSegment,
     expectedVersion: number,
   ): Promise<boolean>;
+  quarantinePendingForClassroom(
+    classroomId: string,
+    status: number,
+    reason: string,
+  ): Promise<QuarantinedSegment[]>;
   restoreQuarantined(
     entry: PendingJournalEntry,
   ): Promise<RestoreQuarantinedResult>;
@@ -325,15 +406,29 @@ export function createSegmentJournal(
     },
 
     async quarantinePending(entry, expectedVersion) {
+      const nextEntry: QuarantinedSegment = {
+        ...entry,
+        sourceVersion: expectedVersion,
+      };
       const db = await openDb();
       if (!db) {
         const existing = memoryPending.get(entry.key);
-        if (!existing || existing.version !== expectedVersion) {
-          return false;
+        if (existing) {
+          if (existing.version !== expectedVersion) {
+            return false;
+          }
+          memoryPending.delete(entry.key);
+          memoryQuarantine.set(entry.key, nextEntry);
+          return true;
         }
-        memoryPending.delete(entry.key);
-        memoryQuarantine.set(entry.key, entry);
-        return true;
+        const existingQuarantine = memoryQuarantine.get(entry.key);
+        if (
+          existingQuarantine &&
+          isExactQuarantinedMatch(existingQuarantine, entry, expectedVersion)
+        ) {
+          return true;
+        }
+        return false;
       }
       const tx = db.transaction([PENDING_STORE, QUARANTINE_STORE], "readwrite");
       const done = transactionDone(tx);
@@ -341,20 +436,53 @@ export function createSegmentJournal(
       const quarantineStore = tx.objectStore(QUARANTINE_STORE);
       let txError: unknown = null;
       let moved = false;
+      let reconciledEntry: QuarantinedSegment | null = null;
 
       const getReq = pendingStore.get(entry.key);
       getReq.onsuccess = () => {
         try {
           const stored = getReq.result as PendingJournalEntry | undefined;
-          if (!stored || stored.version !== expectedVersion) {
+          if (stored) {
+            if (stored.version !== expectedVersion) {
+              return;
+            }
+            pendingStore.delete(entry.key);
+            quarantineStore.put(nextEntry);
+            moved = true;
             return;
           }
-          pendingStore.delete(entry.key);
-          quarantineStore.put(entry);
-          moved = true;
+          const getQReq = quarantineStore.get(entry.key);
+          getQReq.onsuccess = () => {
+            try {
+              const existingQuarantine = getQReq.result as
+                | QuarantinedSegment
+                | undefined;
+              if (
+                existingQuarantine &&
+                isExactQuarantinedMatch(
+                  existingQuarantine,
+                  entry,
+                  expectedVersion,
+                )
+              ) {
+                reconciledEntry = existingQuarantine;
+                moved = true;
+              }
+            } catch (err) {
+              txError = err;
+              moved = false;
+              reconciledEntry = null;
+              try {
+                tx.abort();
+              } catch {
+                // ignore if already aborting
+              }
+            }
+          };
         } catch (err) {
           txError = err;
           moved = false;
+          reconciledEntry = null;
           try {
             tx.abort();
           } catch {
@@ -375,6 +503,85 @@ export function createSegmentJournal(
         if (existingMem && existingMem.version === expectedVersion) {
           memoryPending.delete(entry.key);
         }
+        memoryQuarantine.set(entry.key, reconciledEntry ?? nextEntry);
+      }
+      return moved;
+    },
+
+    async quarantinePendingForClassroom(classroomId, status, reason) {
+      const now = Date.now();
+      const db = await openDb();
+      if (!db) {
+        const entries = [...memoryPending.values()]
+          .filter((item) => item.classroomId === classroomId)
+          .sort((a, b) => a.seq - b.seq);
+        const moved: QuarantinedSegment[] = [];
+        for (const item of entries) {
+          const entry: QuarantinedSegment = {
+            key: item.key,
+            classroomId: item.classroomId,
+            segment: item.segment,
+            status,
+            reason,
+            quarantinedAt: now,
+            sourceVersion: item.version,
+          };
+          memoryPending.delete(item.key);
+          memoryQuarantine.set(item.key, entry);
+          moved.push(entry);
+        }
+        return moved;
+      }
+
+      const tx = db.transaction([PENDING_STORE, QUARANTINE_STORE], "readwrite");
+      const done = transactionDone(tx);
+      const pendingStore = tx.objectStore(PENDING_STORE);
+      const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+      let txError: unknown = null;
+      let moved: QuarantinedSegment[] = [];
+
+      const getAllReq = pendingStore.index(CLASSROOM_INDEX).getAll(classroomId);
+      getAllReq.onsuccess = () => {
+        try {
+          const rows = (
+            (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
+          ).sort((a, b) => a.seq - b.seq);
+          const nextMoved: QuarantinedSegment[] = [];
+          for (const row of rows) {
+            const entry: QuarantinedSegment = {
+              key: row.key,
+              classroomId: row.classroomId,
+              segment: row.segment,
+              status,
+              reason,
+              quarantinedAt: now,
+              sourceVersion: row.version,
+            };
+            pendingStore.delete(row.key);
+            quarantineStore.put(entry);
+            nextMoved.push(entry);
+          }
+          moved = nextMoved;
+        } catch (err) {
+          txError = err;
+          moved = [];
+          try {
+            tx.abort();
+          } catch {
+            // ignore if already aborting
+          }
+        }
+      };
+
+      try {
+        await done;
+      } catch (err) {
+        throw txError ?? err;
+      }
+      if (txError) throw txError;
+
+      for (const entry of moved) {
+        memoryPending.delete(entry.key);
         memoryQuarantine.set(entry.key, entry);
       }
       return moved;

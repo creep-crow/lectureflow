@@ -222,7 +222,9 @@ async function loadModules() {
     {
       collectRefinedSegmentIds,
       createSegmentJournal,
+      filterQuarantinedForClassroom,
       findSupersededPendingEntries,
+      groupOrphanedQuarantined,
       journalKey,
       mergePendingSegments,
     },
@@ -260,7 +262,9 @@ async function loadModules() {
     TranslationKeyPool,
     collectRefinedSegmentIds,
     createSegmentJournal,
+    filterQuarantinedForClassroom,
     findSupersededPendingEntries,
+    groupOrphanedQuarantined,
     journalKey,
     mergePendingSegments,
     displaySegments,
@@ -2527,7 +2531,7 @@ async function createSimulatedMatrixScenario({
     },
   );
 
-  function enqueue(segment) {
+  function enqueue(segment, targetClassroomId = classroom.id) {
     const normalized = modules.normalizeSegmentForSave({
       id: segment.id,
       english: segment.english,
@@ -2537,9 +2541,9 @@ async function createSimulatedMatrixScenario({
     });
     const version = ++nextVersion;
     const seq = ++nextSeq;
-    const key = modules.journalKey(classroom.id, normalized.id);
+    const key = modules.journalKey(targetClassroomId, normalized.id);
     saveQueue.set(normalized.id, {
-      classroomId: classroom.id,
+      classroomId: targetClassroomId,
       segment: normalized,
       version,
       seq,
@@ -2551,7 +2555,7 @@ async function createSimulatedMatrixScenario({
     void journal
       .putPending({
         key,
-        classroomId: classroom.id,
+        classroomId: targetClassroomId,
         segment: normalized,
         version,
         seq,
@@ -2591,7 +2595,9 @@ async function createSimulatedMatrixScenario({
           if (saveQueue.get(item.segment.id)?.version === item.version) {
             saveQueue.delete(item.segment.id);
           }
-          acknowledgedById.set(item.segment.id, item.segment);
+          if (item.classroomId === classroom.id) {
+            acknowledgedById.set(item.segment.id, item.segment);
+          }
         },
         onQuarantine: async (item, statusCode, reason) => {
           if (saveQueue.get(item.segment.id)?.version !== item.version) {
@@ -2861,6 +2867,7 @@ async function createSimulatedMatrixScenario({
     fake,
     owner,
     classroom,
+    fakeIdb,
     journal,
     keyPool,
     translator,
@@ -3389,11 +3396,11 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Transla
 });
 
 // ---------------------------------------------------------------------------
-// MATRIX 4 (Fault 4): Save failure + HTTP 404 pause-sync + 400/409/422 quarantine
+// MATRIX 4 (Fault 4): Save failure + HTTP 404 quarantine + 400/409/422 quarantine
 // ---------------------------------------------------------------------------
-test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Pause-Sync, & 400/409/422 Quarantine): verifies journal durability, split isolation, refinement drain fault handling, and quarantine restore`, async () => {
+test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Quarantine, & 400/409/422 Quarantine): verifies journal durability, split isolation, refinement drain fault handling, and quarantine restore`, async () => {
   let injectTransient503 = false;
-  let inject404 = false;
+  let inject404ClassroomId = null;
   let rejectBadPayloadId = null;
   let reject409GroupOnceId = null;
   let transient503Hits = 0;
@@ -3405,8 +3412,8 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Pause-Sy
     name: "save-fault-404-quarantine",
     seed: 0x2004,
     failOnRefinedDrain: true,
-    postBatchWrapper: async ({ batchSegments, runSave }) => {
-      if (inject404) {
+    postBatchWrapper: async ({ classroomId, batchSegments, runSave }) => {
+      if (inject404ClassroomId && classroomId === inject404ClassroomId) {
         status404Hits++;
         const err = new Error("Classroom not found (simulated 404)");
         err.status = 404;
@@ -3448,34 +3455,139 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Pause-Sy
     await ctx.controller.start();
     await ctx.clock.flushMicrotasks(12);
 
-    // 1. Inject HTTP 404 -> verify flushSegmentBatch pauses sync while preserving pending journal entries
-    inject404 = true;
+    // 1. Inject HTTP 404 on ctx.classroom while an unrelated live classroom also has pending saves ->
+    //    verify flushSegmentBatch quarantines the missing classroom's batch across reopening,
+    //    does not pause global sync, prevents wrong-classroom replay/export, and uploads the unrelated classroom.
+    const unrelatedClassroom = await modules.store.createClassroom(
+      ctx.owner,
+      `[${SIMULATION_LABEL}] Unrelated Live Classroom`,
+    );
+    inject404ClassroomId = ctx.classroom.id;
+    ctx.setSyncPaused(true);
     await ctx.clock.advance(500);
     ctx.fake.activeSocket().receive({
       serverContent: {
         inputTranscription: {
-          text: "Segment 1 captured while classroom returns 404 pause-sync.",
+          text: "Segment 1 captured while classroom returns 404 quarantine.",
         },
       },
     });
     await ctx.clock.advance(300);
     await ctx.clock.flushMicrotasks(16);
 
-    assert.ok(status404Hits >= 1, "HTTP 404 fault must be hit");
-    assert.equal(ctx.getSyncPaused(), true, "HTTP 404 must trigger pauseSync");
-    const pendingDuring404 = await ctx.journal.listPendingForClassroom(
-      ctx.classroom.id,
+    ctx.enqueue(
+      {
+        id: "unrelated-seg-1",
+        english: "Unrelated live classroom segment should upload despite 404.",
+        chinese: "无关在线课堂字幕应在 404 隔离后继续上传。",
+        offset_ms: 1000,
+      },
+      unrelatedClassroom.id,
     );
-    assert.equal(
-      pendingDuring404.length,
-      1,
-      "Pending segment must remain durable in createSegmentJournal while sync is paused",
-    );
+    await ctx.clock.flushMicrotasks(12);
 
-    // Clear 404 and resume sync -> segment 1 persists cleanly
-    inject404 = false;
     ctx.setSyncPaused(false);
     assert.equal(await ctx.drainAllSaves(), true);
+
+    assert.ok(status404Hits >= 1, "HTTP 404 fault must be hit");
+    assert.equal(
+      ctx.getSyncPaused(),
+      false,
+      "HTTP 404 must quarantine the missing classroom without pausing global sync",
+    );
+    assert.equal(
+      ctx.saveQueue.size,
+      0,
+      "Save queue must drain completely once 404 classroom is quarantined and unrelated classroom uploads",
+    );
+
+    const unrelatedPersisted = await modules.store.readClassroom(
+      ctx.owner,
+      unrelatedClassroom.id,
+    );
+    assert.deepEqual(
+      unrelatedPersisted.segments.map((s) => s.id),
+      ["unrelated-seg-1"],
+      "Unrelated live classroom must continue uploading while deleted classroom is quarantined",
+    );
+
+    // Reopen journal against the same IndexedDB to verify quarantine durability and classroom isolation
+    const reopenedJournal = modules.createSegmentJournal(ctx.fakeIdb);
+    try {
+      const reopenedDeletedPending =
+        await reopenedJournal.listPendingForClassroom(ctx.classroom.id);
+      const reopenedUnrelatedPending =
+        await reopenedJournal.listPendingForClassroom(unrelatedClassroom.id);
+      const reopenedDeletedQuarantined =
+        await reopenedJournal.listQuarantinedForClassroom(ctx.classroom.id);
+      const reopenedUnrelatedQuarantined =
+        await reopenedJournal.listQuarantinedForClassroom(unrelatedClassroom.id);
+      const reopenedAllQuarantined =
+        await reopenedJournal.listAllQuarantined();
+
+      assert.equal(
+        reopenedDeletedPending.length,
+        0,
+        "Quarantined 404 segment must not remain in pending after reopening",
+      );
+      assert.equal(
+        reopenedUnrelatedPending.length,
+        0,
+        "Unrelated classroom must have no leftover pending segments after upload",
+      );
+      assert.equal(
+        reopenedDeletedQuarantined.length,
+        1,
+        "HTTP 404 segment must persist in quarantine across reopening",
+      );
+      assert.equal(reopenedDeletedQuarantined[0].segment.id, "seg-0001");
+      assert.equal(reopenedDeletedQuarantined[0].status, 404);
+      assert.equal(
+        reopenedUnrelatedQuarantined.length,
+        0,
+        "Unrelated classroom must not receive deleted classroom quarantined entries",
+      );
+      assert.deepEqual(
+        modules.filterQuarantinedForClassroom(
+          reopenedAllQuarantined,
+          unrelatedClassroom.id,
+        ),
+        [],
+        "Export filter for unrelated classroom must exclude deleted classroom 404 entries",
+      );
+      const orphanedGroups = modules.groupOrphanedQuarantined(
+        reopenedAllQuarantined,
+        unrelatedClassroom.id,
+      );
+      assert.equal(orphanedGroups.length, 1);
+      assert.equal(orphanedGroups[0].classroomId, ctx.classroom.id);
+      assert.deepEqual(
+        orphanedGroups[0].items.map((item) => item.segment.id),
+        ["seg-0001"],
+      );
+      const unrelatedReplayed = modules.mergePendingSegments(
+        unrelatedPersisted.segments,
+        reopenedUnrelatedPending,
+      );
+      assert.deepEqual(
+        unrelatedReplayed.map((s) => s.id),
+        ["unrelated-seg-1"],
+        "Deleted classroom 404 segments must not replay into unrelated classroom",
+      );
+    } finally {
+      reopenedJournal.close();
+    }
+
+    // Clear 404 (simulate classroom restoration) and retry quarantined segment 1 -> persists cleanly
+    inject404ClassroomId = null;
+    await ctx.requeueQuarantined();
+    assert.equal(await ctx.drainAllSaves(), true);
+    assert.equal(
+      (await ctx.journal.listQuarantinedForClassroom(ctx.classroom.id)).length,
+      0,
+      "Quarantine store must be empty after restoring 404 classroom segment",
+    );
+    assert.ok(ctx.acknowledgedById.has("seg-0001"));
 
     // 2. Inject splittable 422 on one segment inside a multi-segment batch ->
     //    verify flushSegmentBatch binary-splits, acknowledges healthy siblings, and quarantines only the bad segment
@@ -3599,7 +3711,7 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Pause-Sy
     assert.equal(report.capturedSegments, 6);
     assert.equal(report.reopenedSqliteSegments, 6);
     assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
-    assert.equal(report.quarantinedSegments, 1);
+    assert.equal(report.quarantinedSegments, 2);
     assert.equal(report.failedRecoveries, 0);
     assert.equal(report.pendingJournalAtStop, 0);
     assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));

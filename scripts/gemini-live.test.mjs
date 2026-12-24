@@ -655,6 +655,23 @@ async function mountUseClassroom({
       return pendingEntries.filter((entry) => !entry.segment.translation_group?.length && refined.has(entry.segment.id));
     }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function filterQuarantinedForClassroom(quarantined, classroomId) {
+      return quarantined.filter((item) => item.classroomId === classroomId);
+    }
+    export function groupOrphanedQuarantined(quarantined, activeClassroomId, targetClassroomId) {
+      const filtered = targetClassroomId
+        ? quarantined.filter((item) => item.classroomId === targetClassroomId)
+        : activeClassroomId
+          ? quarantined.filter((item) => item.classroomId !== activeClassroomId && item.status === 404)
+          : [...quarantined];
+      const byClassroom = new Map();
+      for (const item of filtered) {
+        const list = byClassroom.get(item.classroomId);
+        if (list) list.push(item);
+        else byClassroom.set(item.classroomId, [item]);
+      }
+      return [...byClassroom.entries()].map(([classroomId, items]) => ({ classroomId, items }));
+    }
     export function createSegmentJournal() {
       return {
         async putPending() {},
