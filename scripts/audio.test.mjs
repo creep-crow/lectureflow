@@ -56,6 +56,7 @@ async function compile(path) {
   ).outputText;
 }
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const { MicCapture, mapMicError, subscribeAudioDeviceChanges } =
   await import(micUrl);
 const { GeminiLive, AudioRingBuffer } = await import(
@@ -75,10 +76,9 @@ const {
   MAX_JOB_PCM_BYTES,
 } = await import(
   asModule(
-    (await compile("../lib/gemini-chunks.ts")).replace(
-      'from "./mic-capture"',
-      "from " + JSON.stringify(micUrl),
-    ),
+    (await compile("../lib/gemini-chunks.ts"))
+      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
   )
 );
 const cloudflareWorkersStubUrl = asModule("export const env = {};");

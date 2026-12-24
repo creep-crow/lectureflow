@@ -448,8 +448,14 @@ export function computeResumeBase(
   elapsedMs: number,
   fresh: boolean,
 ): number {
-  const last = segments.at(-1)?.offset_ms;
-  return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
+  if (fresh || segments.length === 0) return 0;
+  let maxOffset = 0;
+  for (const segment of segments) {
+    if (Number.isFinite(segment.offset_ms) && segment.offset_ms > maxOffset) {
+      maxOffset = segment.offset_ms;
+    }
+  }
+  return Math.max(maxOffset + 1000, elapsedMs);
 }
 export async function refreshClassroomIfStale({
   classroom,
