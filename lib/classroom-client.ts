@@ -157,8 +157,48 @@ export async function refreshLocalSession(
 }
 
 const API_TIMEOUT_MS = 55000;
+export const API_TIMEOUT_MESSAGE = "请求超时，请检查网络后重试。";
 
-function composeFetchSignal(
+export type ApiRequestInit = RequestInit & {
+  timeoutMs?: number;
+};
+
+export function resolveTimeoutMs(
+  timeoutMs: number | undefined,
+  fallbackMs: number,
+): number {
+  return typeof timeoutMs === "number" &&
+    Number.isFinite(timeoutMs) &&
+    timeoutMs > 0
+    ? timeoutMs
+    : fallbackMs;
+}
+
+export function isTimeoutAbortSignal(
+  signal: AbortSignal | null | undefined,
+): boolean {
+  return (
+    Boolean(signal?.aborted) &&
+    (signal?.reason as { name?: unknown } | null | undefined)?.name ===
+      "TimeoutError"
+  );
+}
+
+function createAbortError(): Error {
+  const err = new Error("请求已取消。");
+  err.name = "AbortError";
+  return err;
+}
+
+export function createCallerAbortError(
+  signal: AbortSignal | null | undefined,
+): Error {
+  return isTimeoutAbortSignal(signal)
+    ? new ApiError(0, API_TIMEOUT_MESSAGE)
+    : createAbortError();
+}
+
+export function composeFetchSignal(
   callerSignal: AbortSignal | null | undefined,
   timeoutMs = API_TIMEOUT_MS,
 ): {
@@ -196,7 +236,7 @@ function composeFetchSignal(
   }
   const timer = setTimeout(() => {
     timedOut = true;
-    const timeoutErr = new Error("请求超时，请检查网络后重试。");
+    const timeoutErr = new Error(API_TIMEOUT_MESSAGE);
     timeoutErr.name = "TimeoutError";
     controller.abort(timeoutErr);
   }, timeoutMs);
@@ -214,43 +254,43 @@ function composeFetchSignal(
 
 export async function api<T>(
   path: string,
-  options: RequestInit = {},
+  options: ApiRequestInit = {},
 ): Promise<T> {
-  const createAbortError = () => {
-    const err = new Error("请求已取消。");
-    err.name = "AbortError";
-    return err;
-  };
+  const { timeoutMs: rawTimeoutMs, ...fetchOptions } = options;
+  const timeoutMs = resolveTimeoutMs(rawTimeoutMs, API_TIMEOUT_MS);
   type FetchAttempt = {
     response: Response;
     didTimeout: () => boolean;
     cleanup: () => void;
   };
   const performFetch = async (): Promise<FetchAttempt> => {
-    if (options.signal?.aborted) {
-      throw createAbortError();
+    if (fetchOptions.signal?.aborted) {
+      throw createCallerAbortError(fetchOptions.signal);
     }
     const { signal, didTimeout, cleanup } = composeFetchSignal(
-      options.signal,
-      API_TIMEOUT_MS,
+      fetchOptions.signal,
+      timeoutMs,
     );
     try {
       const response = await fetch(path, {
-        ...options,
-        credentials: options.credentials ?? "same-origin",
-        headers: { "Content-Type": "application/json", ...options.headers },
+        ...fetchOptions,
+        credentials: fetchOptions.credentials ?? "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          ...fetchOptions.headers,
+        },
         signal,
       });
       return { response, didTimeout, cleanup };
     } catch (e) {
       cleanup();
-      if (options.signal?.aborted) {
-        throw createAbortError();
+      if (fetchOptions.signal?.aborted) {
+        throw createCallerAbortError(fetchOptions.signal);
       }
       throw new ApiError(
         0,
         didTimeout() || (e as Error)?.name === "TimeoutError"
-          ? "请求超时，请检查网络后重试。"
+          ? API_TIMEOUT_MESSAGE
           : "网络连接失败，请检查网络后重试。",
       );
     }
@@ -266,12 +306,12 @@ export async function api<T>(
       attempt.cleanup();
       attempt = await performFetch();
     }
-    if (options.signal?.aborted) {
-      throw createAbortError();
+    if (fetchOptions.signal?.aborted) {
+      throw createCallerAbortError(fetchOptions.signal);
     }
     const { response, didTimeout } = attempt;
     if (didTimeout()) {
-      throw new ApiError(0, "请求超时，请检查网络后重试。");
+      throw new ApiError(0, API_TIMEOUT_MESSAGE);
     }
     let data:
       | (T & {
@@ -284,11 +324,11 @@ export async function api<T>(
     try {
       data = await response.json();
     } catch (e) {
-      if (options.signal?.aborted) {
-        throw createAbortError();
+      if (fetchOptions.signal?.aborted) {
+        throw createCallerAbortError(fetchOptions.signal);
       }
       if (didTimeout() || (e as Error)?.name === "TimeoutError") {
-        throw new ApiError(0, "请求超时，请检查网络后重试。");
+        throw new ApiError(0, API_TIMEOUT_MESSAGE);
       }
       /* Gateways may return non-JSON. */
     }

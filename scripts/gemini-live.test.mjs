@@ -17,10 +17,13 @@ async function compileTs(relativePath) {
 }
 
 const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
-const geminiLiveCode = (await compileTs("../lib/gemini-live.ts")).replace(
-  'from "./mic-capture"',
-  "from " + JSON.stringify(micUrl),
-);
+const providerUsageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
+const geminiLiveCode = (await compileTs("../lib/gemini-live.ts"))
+  .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+  .replace(
+    'from "./provider-usage"',
+    "from " + JSON.stringify(providerUsageUrl),
+  );
 const geminiLiveUrl = asModule(geminiLiveCode);
 const { GeminiLive, mergeIncremental } = await import(geminiLiveUrl);
 
@@ -718,6 +721,7 @@ async function mountUseClassroom({
   const fastTranslationStubUrl = asModule(`
     export class FastTranslator {
       append() {}
+      resume() {}
       async finish() {}
       dispose() {}
       has() { return false; }
@@ -1916,6 +1920,74 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
   const step3 = mergeIncremental(step2, "important.");
   assert.equal(step3, "very very important.");
   assert.equal(mergeIncremental("This is very", "very"), "This is very very");
+
+  // Early-word negation and contraction revisions replace prior clause without duplication.
+  assert.equal(
+    mergeIncremental("Do exceed 0.25 mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25 mg.", "Do exceed 0.25 mg."),
+    "Do exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Don't exceed 0.25 mg.", "Do not exceed 0.25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("Do not exceed 0.25 mg.", "Don't exceed 0.25 mg."),
+    "Don't exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("We won't exceed 0.25 mg.", "We will not exceed 0.25 mg."),
+    "We will not exceed 0.25 mg.",
+  );
+  assert.equal(
+    mergeIncremental("It is true.", "It is not true."),
+    "It is not true.",
+  );
+  assert.equal(
+    mergeIncremental("It is not true.", "It is true."),
+    "It is true.",
+  );
+
+  // Distinct sentences with low prefix overlap (including Object.prototype property names)
+  // must preserve both sentences rather than throwing or dropping the first sentence.
+  assert.equal(
+    mergeIncremental("The constructor is called.", "The method is called."),
+    "The constructor is called. The method is called.",
+  );
+  assert.equal(
+    mergeIncremental("The toString is called.", "The valueOf is called."),
+    "The toString is called. The valueOf is called.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "Oxygen is essential for life.",
+      "Water is essential for life.",
+    ),
+    "Oxygen is essential for life. Water is essential for life.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "The first sample is ready.",
+      "The second sample is ready.",
+    ),
+    "The first sample is ready. The second sample is ready.",
+  );
+
+  // Split decimal, contraction apostrophe, and hyphenated deltas join without stray spaces.
+  assert.equal(
+    mergeIncremental("Do not exceed 0.", "25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(mergeIncremental("don'", "t"), "don't");
+  assert.equal(mergeIncremental("state-", "of-the-art"), "state-of-the-art");
+  // Non-decimal sentence-ending period before a number still keeps a space.
+  assert.equal(
+    mergeIncremental("First sentence.", "25 students arrived."),
+    "First sentence. 25 students arrived.",
+  );
 });
 
 test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {

@@ -274,7 +274,7 @@ export function ConnectionSettings({
             protocol: draft.translationProtocol,
             baseUrl,
           }),
-          signal: AbortSignal.timeout(25000),
+          timeoutMs: 25000,
         }),
       );
       if (version !== requestVersion.current) return;

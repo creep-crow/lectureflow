@@ -8,6 +8,13 @@ import {
   type CaptureHealthEvent,
   type MicCaptureOptions,
 } from "./mic-capture";
+import {
+  emptyTokenUsage,
+  extractGeminiUsage,
+  hasAnyTokenUsage,
+  mergeTokenUsage,
+  type NormalizedTokenUsage,
+} from "./provider-usage";
 
 export type LiveFallbackHandoff = {
   mic?: MicCapture;
@@ -20,8 +27,10 @@ const SPEECH_LEVEL_THRESHOLD = 0.004;
 const PCM_BYTES_PER_SECOND = 16000 * 2;
 const RECONNECT_DEDUPE_WINDOW_MS = 8000;
 const STOP_DRAIN_MS = 1500;
+const STOP_POST_FINAL_QUIET_MS = 200;
 const HANDOFF_DRAIN_MS = 1500;
 const CONNECT_TIMEOUT_MS = 15000;
+const MIN_OVERLAP_WORDS = 2;
 
 type WordToken = { norm: string; start: number };
 
@@ -46,11 +55,111 @@ function isWordBoundaryPrefix(full: string, prefix: string): boolean {
 
 const SENTENCE_END_RE = /[.!?]["')\]]*$/;
 
-function isCompletedClauseRevision(
+const NEGATION_WORDS = new Set([
+  "not",
+  "no",
+  "never",
+  "neither",
+  "nor",
+  "none",
+  "nothing",
+  "nobody",
+  "nowhere",
+  "without",
+]);
+
+const IRREGULAR_CONTRACTIONS = new Map<string, string[][]>([
+  ["won't", [["will", "not"]]],
+  ["can't", [["cannot"], ["can", "not"]]],
+  ["shan't", [["shall", "not"]]],
+  [
+    "ain't",
+    [
+      ["am", "not"],
+      ["is", "not"],
+      ["are", "not"],
+    ],
+  ],
+  ["let's", [["let", "us"]]],
+  ["i'm", [["i", "am"]]],
+]);
+
+function normalizeApostrophe(word: string): string {
+  return word.replace(/’/g, "'");
+}
+
+function isNegationToken(word: string): boolean {
+  const norm = normalizeApostrophe(word);
+  return NEGATION_WORDS.has(norm) || /n't$/.test(norm);
+}
+
+function expandContraction(word: string): string[][] {
+  const norm = normalizeApostrophe(word);
+  const irregular = IRREGULAR_CONTRACTIONS.get(norm);
+  if (irregular) {
+    return irregular;
+  }
+  if (norm.endsWith("n't") && norm.length > 3) {
+    return [[norm.slice(0, -3), "not"]];
+  }
+  if (norm.endsWith("'re") && norm.length > 3) {
+    return [[norm.slice(0, -3), "are"]];
+  }
+  if (norm.endsWith("'ve") && norm.length > 3) {
+    return [[norm.slice(0, -3), "have"]];
+  }
+  if (norm.endsWith("'ll") && norm.length > 3) {
+    return [[norm.slice(0, -3), "will"]];
+  }
+  if (norm.endsWith("'s") && norm.length > 2) {
+    const stem = norm.slice(0, -2);
+    return [
+      [stem, "is"],
+      [stem, "has"],
+    ];
+  }
+  if (norm.endsWith("'d") && norm.length > 2) {
+    const stem = norm.slice(0, -2);
+    return [
+      [stem, "would"],
+      [stem, "had"],
+    ];
+  }
+  return [];
+}
+
+function isContractionEdit(a: string[], b: string[]): boolean {
+  const matchesExpansion = (contracted: string[], expanded: string[]) => {
+    if (contracted.length !== 1) return false;
+    const candidates = expandContraction(contracted[0]);
+    return candidates.some(
+      (candidate) =>
+        candidate.length === expanded.length &&
+        candidate.every((token, idx) => token === expanded[idx]),
+    );
+  };
+  return matchesExpansion(a, b) || matchesExpansion(b, a);
+}
+
+function normalizeFinalText(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+type ClauseDiff = {
+  shared: number;
+  prevDiffTokens: WordToken[];
+  nextDiffTokens: WordToken[];
+  prevDiff: number;
+  nextDiff: number;
+  maxDiff: number;
+  sharedRatio: number;
+};
+
+function computeClauseDiff(
   prevTokens: WordToken[],
   nextTokens: WordToken[],
   lcp: number,
-): boolean {
+): ClauseDiff {
   let lcs = 0;
   const maxSuffix = Math.min(prevTokens.length - lcp, nextTokens.length - lcp);
   while (
@@ -62,11 +171,83 @@ function isCompletedClauseRevision(
   }
 
   const shared = lcp + lcs;
-  const prevDiff = prevTokens.length - shared;
-  const nextDiff = nextTokens.length - shared;
+  const prevDiffTokens = prevTokens.slice(lcp, prevTokens.length - lcs);
+  const nextDiffTokens = nextTokens.slice(lcp, nextTokens.length - lcs);
+  const prevDiff = prevDiffTokens.length;
+  const nextDiff = nextDiffTokens.length;
   const maxDiff = Math.max(prevDiff, nextDiff);
   const maxWords = Math.max(prevTokens.length, nextTokens.length);
   const sharedRatio = shared / maxWords;
+
+  return {
+    shared,
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    maxDiff,
+    sharedRatio,
+  };
+}
+
+function isExplicitClauseRevision(diff: ClauseDiff): boolean {
+  const {
+    shared,
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    sharedRatio,
+  } = diff;
+
+  // Contraction expansion or contraction edit with identical surrounding tokens
+  // (e.g. "Don't exceed 0.25 mg." <-> "Do not exceed 0.25 mg.").
+  if (
+    shared >= 1 &&
+    isContractionEdit(
+      prevDiffTokens.map((t) => t.norm),
+      nextDiffTokens.map((t) => t.norm),
+    )
+  ) {
+    return true;
+  }
+
+  // Localized negation insertion or deletion (e.g. "It is true." -> "It is not true.",
+  // "Do exceed 0.25 mg." -> "Do not exceed 0.25 mg.").
+  if (
+    shared >= 3 &&
+    sharedRatio >= 0.75 &&
+    ((prevDiff === 0 &&
+      nextDiff === 1 &&
+      isNegationToken(nextDiffTokens[0].norm)) ||
+      (nextDiff === 0 &&
+        prevDiff === 1 &&
+        isNegationToken(prevDiffTokens[0].norm)))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isCompletedClauseRevision(
+  prevTokens: WordToken[],
+  nextTokens: WordToken[],
+  lcp: number,
+): boolean {
+  const diff = computeClauseDiff(prevTokens, nextTokens, lcp);
+  if (isExplicitClauseRevision(diff)) {
+    return true;
+  }
+
+  const {
+    prevDiffTokens,
+    nextDiffTokens,
+    prevDiff,
+    nextDiff,
+    maxDiff,
+    sharedRatio,
+  } = diff;
 
   // Localized single-token edit on a high-overlap clause (e.g. 4/5 or 5/6 tokens shared).
   if (maxDiff <= 1 && sharedRatio >= 0.8) {
@@ -76,13 +257,9 @@ function isCompletedClauseRevision(
   // Localized numeric/unit correction (e.g. "Give 50 milliliters." -> "Give 50 ml.",
   // "Do not exceed 0.25mg." -> "Do not exceed 0.25 mg.", "We need 5 liters." -> "We need 50 liters.").
   const hasNumericContext =
-    /\d/.test(prevTokens[lcp - 1].norm) ||
-    prevTokens
-      .slice(lcp, prevTokens.length - lcs)
-      .some((t) => /\d/.test(t.norm)) ||
-    nextTokens
-      .slice(lcp, nextTokens.length - lcs)
-      .some((t) => /\d/.test(t.norm));
+    (lcp > 0 && /\d/.test(prevTokens[lcp - 1].norm)) ||
+    prevDiffTokens.some((t) => /\d/.test(t.norm)) ||
+    nextDiffTokens.some((t) => /\d/.test(t.norm));
   if (hasNumericContext && maxDiff <= 2 && sharedRatio >= 0.6) {
     return true;
   }
@@ -136,6 +313,12 @@ export function mergeIncremental(prev: string, next: string): string {
     } else {
       return next;
     }
+  } else if (
+    prevTokens.length >= 2 &&
+    nextTokens.length >= 2 &&
+    isExplicitClauseRevision(computeClauseDiff(prevTokens, nextTokens, lcp))
+  ) {
+    return next;
   }
 
   if (prevTokens.length === 1 && lcp === 1) {
@@ -150,7 +333,9 @@ export function mergeIncremental(prev: string, next: string): string {
 
   if (
     /\s$/.test(prev) ||
-    /^[,.;:!?'"\])]/.test(next)
+    /^[,.;:!?'"\])]/.test(next) ||
+    /['’\-]$/.test(prev) ||
+    (/(?:^|[\s\d])\.$/.test(prev) && /^\d/.test(next))
   ) {
     return prev + next;
   }
@@ -161,32 +346,19 @@ type SocketTranscriptState = {
   latestInterim: string;
   pendingInput: string;
   speechAt: number | null;
-};
-
-type LiveUsageTotals = {
-  promptTokens: number | null;
-  completionTokens: number | null;
-  totalTokens: number | null;
-  reasoningTokens: number | null;
-  audioTokens: number | null;
+  audioFrameSeq: number;
+  lastFinalNorm: string;
+  lastFinalAudioSeq: number;
+  turnCompletedSinceFinal: boolean;
+  hadInterimSinceFinal: boolean;
 };
 
 type SocketUsageState = {
   model: string;
   windowStart: number;
   frames: number;
-  totals: LiveUsageTotals;
+  totals: NormalizedTokenUsage;
 };
-
-function emptyLiveUsageTotals(): LiveUsageTotals {
-  return {
-    promptTokens: null,
-    completionTokens: null,
-    totalTokens: null,
-    reasoningTokens: null,
-    audioTokens: null,
-  };
-}
 
 export type LiveUsageReport = {
   endpoint: "gemini_live";
@@ -213,37 +385,6 @@ type Callbacks = {
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
-function toLiveTokenInt(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
-    return null;
-  return Math.round(value);
-}
-
-function addLiveToken(a: number | null, b: number | null): number | null {
-  if (a === null && b === null) return null;
-  return (a ?? 0) + (b ?? 0);
-}
-
-function sumAudioTokens(details: unknown): number | null {
-  if (!Array.isArray(details)) return null;
-  let sum = 0;
-  let found = false;
-  for (const item of details) {
-    if (!item || typeof item !== "object") continue;
-    const entry = item as Record<string, unknown>;
-    if (
-      typeof entry.modality === "string" &&
-      entry.modality.toUpperCase() === "AUDIO"
-    ) {
-      const count = toLiveTokenInt(entry.tokenCount);
-      if (count !== null) {
-        sum += count;
-        found = true;
-      }
-    }
-  }
-  return found ? sum : null;
-}
 
 export type GeminiLiveOptions = {
   ringBufferCapacity?: number;
@@ -411,6 +552,7 @@ export class GeminiLive {
   private usageTimer?: ReturnType<typeof setInterval>;
   private standbyTimer?: ReturnType<typeof setTimeout>;
   private finalizationTimer?: ReturnType<typeof setTimeout>;
+  private stopQuietTimer?: ReturnType<typeof setTimeout>;
   private resolveFinalization?: () => void;
   private stopSocketFinalized = false;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -511,48 +653,17 @@ export class GeminiLive {
       model,
       windowStart: 0,
       frames: 0,
-      totals: emptyLiveUsageTotals(),
+      totals: emptyTokenUsage(),
     });
   }
   private recordUsageMetadata(ws: WebSocket, raw: unknown) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const state = this.socketUsage.get(ws);
     if (!state) return;
-    const meta = raw as Record<string, unknown>;
-    const promptTokens = toLiveTokenInt(meta.promptTokenCount);
-    const completionTokens =
-      toLiveTokenInt(meta.candidatesTokenCount) ??
-      toLiveTokenInt(meta.responseTokenCount);
-    const totalTokens = toLiveTokenInt(meta.totalTokenCount);
-    const reasoningTokens = toLiveTokenInt(meta.thoughtsTokenCount);
-    const audioTokens = addLiveToken(
-      sumAudioTokens(meta.promptTokensDetails),
-      sumAudioTokens(meta.candidatesTokensDetails) ??
-        sumAudioTokens(meta.responseTokensDetails),
-    );
-    if (
-      promptTokens === null &&
-      completionTokens === null &&
-      totalTokens === null &&
-      reasoningTokens === null &&
-      audioTokens === null
-    )
-      return;
+    const usage = extractGeminiUsage(raw);
+    if (!hasAnyTokenUsage(usage)) return;
     if (!state.windowStart) state.windowStart = this.now();
     state.frames++;
-    state.totals = {
-      promptTokens: addLiveToken(state.totals.promptTokens, promptTokens),
-      completionTokens: addLiveToken(
-        state.totals.completionTokens,
-        completionTokens,
-      ),
-      totalTokens: addLiveToken(state.totals.totalTokens, totalTokens),
-      reasoningTokens: addLiveToken(
-        state.totals.reasoningTokens,
-        reasoningTokens,
-      ),
-      audioTokens: addLiveToken(state.totals.audioTokens, audioTokens),
-    };
+    state.totals = mergeTokenUsage(state.totals, usage);
   }
   private flushSocketUsage(ws: WebSocket, remove = false) {
     const state = this.socketUsage.get(ws);
@@ -560,7 +671,7 @@ export class GeminiLive {
     const { model, frames, windowStart, totals } = state;
     state.frames = 0;
     state.windowStart = 0;
-    state.totals = emptyLiveUsageTotals();
+    state.totals = emptyTokenUsage();
     if (remove) this.socketUsage.delete(ws);
     if (!frames || !model || !this.callbacks.onUsage) return;
     const report: LiveUsageReport = {
@@ -586,7 +697,16 @@ export class GeminiLive {
   private getSocketState(ws: WebSocket): SocketTranscriptState {
     let state = this.socketState.get(ws);
     if (!state) {
-      state = { latestInterim: "", pendingInput: "", speechAt: null };
+      state = {
+        latestInterim: "",
+        pendingInput: "",
+        speechAt: null,
+        audioFrameSeq: 0,
+        lastFinalNorm: "",
+        lastFinalAudioSeq: 0,
+        turnCompletedSinceFinal: false,
+        hadInterimSinceFinal: false,
+      };
       this.socketState.set(ws, state);
     }
     return state;
@@ -618,6 +738,7 @@ export class GeminiLive {
       if (this.sendPacket(this.socket, packet)) {
         if (isSpeech) {
           const state = this.getSocketState(this.socket);
+          state.audioFrameSeq++;
           if (state.speechAt === null) {
             state.speechAt = Math.max(0, this.now() - frameMs);
           }
@@ -776,10 +897,32 @@ export class GeminiLive {
     this.reconnectTimestamps = [];
   }
 
+  private clearStopQuietTimer() {
+    if (this.stopQuietTimer !== undefined) {
+      clearTimeout(this.stopQuietTimer);
+      this.stopQuietTimer = undefined;
+    }
+  }
+
+  private armStopQuietTimer() {
+    if (!this.resolveFinalization || this.stopSocketFinalized) return;
+    this.clearStopQuietTimer();
+    const quietMs = Math.min(
+      STOP_POST_FINAL_QUIET_MS,
+      this.finalizationTimeoutMs,
+    );
+    this.stopQuietTimer = setTimeout(() => {
+      this.stopQuietTimer = undefined;
+      this.stopSocketFinalized = true;
+      this.maybeResolveFinalization();
+    }, quietMs);
+  }
+
   private clearTeardownTimers() {
     this.stopWatchdog();
     this.abortStandby();
     this.cancelReconnectSleep();
+    this.clearStopQuietTimer();
     clearTimeout(this.timer);
     this.timer = undefined;
     if (this.usageTimer) {
@@ -985,37 +1128,28 @@ export class GeminiLive {
         if (overlap === nextTokens.length) {
           return { emitted: "", hadOverlap: true };
         }
-        return {
-          emitted: trimmed.slice(nextTokens[overlap].start).trim(),
-          hadOverlap: true,
-        };
+        if (overlap >= MIN_OVERLAP_WORDS) {
+          return {
+            emitted: trimmed.slice(nextTokens[overlap].start).trim(),
+            hadOverlap: true,
+          };
+        }
       }
     }
     return { emitted: trimmed, hadOverlap: false };
   }
 
   private hasDrainingUnfinalized(): boolean {
-    for (const ws of this.draining.keys()) {
-      const state = this.socketState.get(ws);
-      if (
-        state &&
-        (state.pendingInput.trim() ||
-          state.latestInterim.trim() ||
-          state.speechAt !== null)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return this.draining.size > 0;
   }
 
   private commitFinal(text: string, at?: number): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    const { emitted, hadOverlap } = this.deduplicateFinal(trimmed);
+    const { emitted } = this.deduplicateFinal(trimmed);
     if (!emitted) return;
     this.lastFinalText = trimmed;
-    if (!hadOverlap && this.draining.size === 0) {
+    if (this.draining.size === 0) {
       this.dedupeUntil = 0;
     }
     this.callbacks.onFinal(emitted, at ?? this.now());
@@ -1056,6 +1190,20 @@ export class GeminiLive {
       }
       return;
     }
+    const norm = normalizeFinalText(trimmed);
+    if (
+      state.audioFrameSeq > 0 &&
+      state.audioFrameSeq === state.lastFinalAudioSeq &&
+      !state.turnCompletedSinceFinal &&
+      !state.hadInterimSinceFinal &&
+      norm === state.lastFinalNorm
+    ) {
+      return;
+    }
+    state.lastFinalNorm = norm;
+    state.lastFinalAudioSeq = state.audioFrameSeq;
+    state.turnCompletedSinceFinal = false;
+    state.hadInterimSinceFinal = false;
     if (!isDraining && this.hasDrainingUnfinalized()) {
       this.deferredFinals.push({ text: trimmed, at });
       return;
@@ -1110,6 +1258,7 @@ export class GeminiLive {
       if (interimText.trim()) {
         if (state.speechAt === null) state.speechAt = this.now();
         state.latestInterim = interimText;
+        state.hadInterimSinceFinal = true;
       }
       if (!isDraining && this.socket === ws) {
         this.pendingInterim = "";
@@ -1124,6 +1273,7 @@ export class GeminiLive {
           if (state.pendingInput.trim()) {
             if (state.speechAt === null) state.speechAt = this.now();
             state.latestInterim = state.pendingInput;
+            state.hadInterimSinceFinal = true;
           }
           if (!isDraining && this.socket === ws) {
             this.pendingInterim = "";
@@ -1144,6 +1294,7 @@ export class GeminiLive {
       if (candidate) {
         this.emitFinal(ws, candidate, isDraining);
       }
+      state.turnCompletedSinceFinal = true;
     }
   }
 
@@ -1328,30 +1479,29 @@ export class GeminiLive {
 
     if (content) {
       this.handleServerContent(ws, content, isDraining);
-      const finalizedEvent = Boolean(
-        content.turnComplete ||
-          (content.inputTranscription &&
-            content.inputTranscription.finished !== false &&
-            (content.inputTranscription.finished === true ||
-              Boolean(content.inputTranscription.text?.trim()))),
+      const hasFinishedInput = Boolean(
+        content.inputTranscription &&
+          content.inputTranscription.finished !== false &&
+          (content.inputTranscription.finished === true ||
+            Boolean(content.inputTranscription.text?.trim())),
       );
-      if (finalizedEvent) {
-        if (!isDraining && this.socket === ws) {
+      const hasUnfinishedInput = Boolean(
+        content.interimInputTranscription?.text?.trim() ||
+          (content.inputTranscription?.finished === false &&
+            content.inputTranscription.text?.trim()),
+      );
+      if (!isDraining && this.socket === ws) {
+        if (content.turnComplete) {
+          this.clearStopQuietTimer();
           this.stopSocketFinalized = true;
-        } else if (isDraining && content.turnComplete) {
-          const state = this.socketState.get(ws);
-          if (
-            state &&
-            !state.pendingInput.trim() &&
-            !state.latestInterim.trim()
-          ) {
-            state.speechAt = null;
-            if (!this.hasDrainingUnfinalized()) {
-              this.flushDeferredFinals();
-            }
-          }
+          this.maybeResolveFinalization();
+        } else if (hasFinishedInput) {
+          this.armStopQuietTimer();
+        } else if (hasUnfinishedInput) {
+          this.clearStopQuietTimer();
         }
-        this.maybeResolveFinalization();
+      } else if (isDraining && content.turnComplete) {
+        this.finishDrainingSocket(ws, true);
       }
     }
     if (
@@ -2029,6 +2179,7 @@ export class GeminiLive {
   private waitForFinalization(): Promise<void> {
     return new Promise<void>((resolve) => {
       this.resolveFinalization = () => {
+        this.clearStopQuietTimer();
         clearTimeout(this.finalizationTimer);
         this.finalizationTimer = undefined;
         this.resolveFinalization = undefined;
