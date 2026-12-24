@@ -16,8 +16,14 @@ async function compile(path) {
   ).outputText;
 }
 const semanticUrl = moduleUrl(await compile("../lib/semantic-translation.ts"));
+const retryAfterUrl = moduleUrl(await compile("../lib/retry-after.ts"));
 const { TranslationKeyPool } = await import(
-  moduleUrl(await compile("../lib/translation-key-pool.ts"))
+  moduleUrl(
+    (await compile("../lib/translation-key-pool.ts")).replace(
+      'from "./retry-after"',
+      "from " + JSON.stringify(retryAfterUrl),
+    ),
+  )
 );
 const {
   FastTranslator,
@@ -30,10 +36,15 @@ const {
   isStandaloneSentence,
 } = await import(
     moduleUrl(
-      (await compile("../lib/fast-translation.ts")).replace(
-        'from "./semantic-translation"',
-        "from " + JSON.stringify(semanticUrl),
-      ),
+      (await compile("../lib/fast-translation.ts"))
+        .replace(
+          'from "./semantic-translation"',
+          "from " + JSON.stringify(semanticUrl),
+        )
+        .replace(
+          'from "./retry-after"',
+          "from " + JSON.stringify(retryAfterUrl),
+        ),
     )
   );
 const { applyReloadTranslationErrors, displaySegments } =
@@ -2408,4 +2419,116 @@ test("FastTranslator.dispose() cancels active recovery timers and unblocks in-fl
     Date.now() - startedAt < 500,
     "dispose() must unblock finish() immediately without waiting for recovery timer",
   );
+});
+
+test("finish() bounds stalled in-flight recovery work, suppresses late writes, and reports timed-out IDs once", async () => {
+  // Case 1: stalled recovery resolves late after finishDrainBudgetMs
+  let calls = 0;
+  let resolveStalled;
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: () => {
+        calls++;
+        if (calls === 1) {
+          return Promise.reject(
+            Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 20,
+            }),
+          );
+        }
+        return new Promise((resolve) => {
+          resolveStalled = resolve;
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 65,
+    },
+  );
+  try {
+    f.append("r1", "Stalled recovery sentence.");
+    const startedAt = Date.now();
+    const finishPromise = f.translator.finish();
+    const outcome = await Promise.race([
+      finishPromise.then(() => "finished"),
+      new Promise((r) => setTimeout(() => r("timed-out-waiting"), 250)),
+    ]);
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(outcome, "finished", "finish() must settle within finishDrainBudgetMs");
+    assert.ok(elapsed < 220, `finish() took too long: ${elapsed}ms`);
+    assert.equal(calls, 2, "recovery attempt must have started before deadline");
+    assert.deepEqual(
+      f.counts.at(-1),
+      [0, false],
+      "onPending must drop to [0, false] once timed out",
+    );
+    assert.equal(f.errors.length, 1, "onError must fire once for timed-out ID");
+    assert.deepEqual(f.errors[0][1], ["r1"]);
+    assert.equal(f.errors[0][2], "draft");
+    assert.equal(f.drafts.length, 0);
+    assert.equal(f.rows()[0].chinese, "");
+
+    // Late resolution after timeout must be suppressed (no draft write, no extra error).
+    resolveStalled("迟到的恢复译文。");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(f.drafts.length, 0, "late response must not save a draft");
+    assert.equal(f.rows()[0].chinese, "", "late response must not mutate row chinese");
+    assert.equal(f.errors.length, 1, "onError must still have fired only once");
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+
+  // Case 2: stalled recovery rejects late after finishDrainBudgetMs (must not duplicate onError)
+  let calls2 = 0;
+  let rejectStalled;
+  const g = fixture(
+    {
+      concurrency: () => 1,
+      translate: () => {
+        calls2++;
+        if (calls2 === 1) {
+          return Promise.reject(
+            Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 20,
+            }),
+          );
+        }
+        return new Promise((_, reject) => {
+          rejectStalled = reject;
+        });
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 65,
+    },
+  );
+  try {
+    g.append("r2", "Stalled recovery rejection sentence.");
+    await g.translator.finish();
+    assert.equal(calls2, 2);
+    assert.equal(g.errors.length, 1);
+    assert.deepEqual(g.errors[0][1], ["r2"]);
+
+    rejectStalled(Object.assign(new Error("late 503"), { status: 503 }));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(
+      g.errors.length,
+      1,
+      "late rejection must not report timed-out ID a second time",
+    );
+    assert.deepEqual(g.counts.at(-1), [0, false]);
+  } finally {
+    g.translator.dispose();
+  }
 });

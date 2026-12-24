@@ -1,4 +1,5 @@
 import type { Segment } from "./classroom-types";
+import { parseRetryAfterMs } from "./retry-after";
 import {
   checkTranslationFidelity,
   joinEnglishFragments,
@@ -460,47 +461,10 @@ type PendingItem = {
   state: "queued" | "active" | "retrying" | "failed";
   retries: number;
   retryAt: number;
+  attempt: number;
+  task?: Promise<void>;
   lastError?: string;
 };
-
-function parseErrorRetryAfterMs(error: unknown, now: number): number | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const record = error as {
-    retryAfterMs?: unknown;
-    retryAfter?: unknown;
-    headers?: Headers | Record<string, string | undefined>;
-  };
-  if (
-    typeof record.retryAfterMs === "number" &&
-    Number.isFinite(record.retryAfterMs) &&
-    record.retryAfterMs >= 0
-  )
-    return record.retryAfterMs;
-  let raw: unknown = record.retryAfter;
-  if (raw === undefined && record.headers) {
-    if (typeof (record.headers as Headers).get === "function") {
-      raw = (record.headers as Headers).get("retry-after") ?? undefined;
-    } else {
-      for (const [k, v] of Object.entries(record.headers)) {
-        if (k.toLowerCase() === "retry-after") {
-          raw = v;
-          break;
-        }
-      }
-    }
-  }
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0)
-    return Math.round(raw * 1000);
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
-    if (/^\d+(\.\d+)?$/.test(trimmed))
-      return Math.round(Number(trimmed) * 1000);
-    const parsed = Date.parse(trimmed);
-    if (Number.isFinite(parsed)) return Math.max(0, parsed - now);
-  }
-  return undefined;
-}
 
 function isRetryableDraftError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -565,6 +529,7 @@ export class FastTranslator {
       state: "queued",
       retries: 0,
       retryAt: 0,
+      attempt: 0,
     });
     this.pump();
     if (this.dirty.size) this.scheduleRefinement();
@@ -606,7 +571,7 @@ export class FastTranslator {
         );
       }
     }
-    const retryAfterMs = parseErrorRetryAfterMs(error, currentTime);
+    const retryAfterMs = parseRetryAfterMs(error, currentTime);
     if (retryAfterMs !== undefined) {
       return currentTime + Math.min(this.recoveryMaxMs, Math.max(0, retryAfterMs));
     }
@@ -646,6 +611,10 @@ export class FastTranslator {
   private flushRecovery() {
     if (this.disposed) return;
     const currentTime = this.now();
+    if (this.finishDeadline !== undefined && currentTime >= this.finishDeadline) {
+      this.wakeRecoveryWaiters();
+      return;
+    }
     let requeued = false;
     for (const item of this.pending.values()) {
       if (item.state === "retrying" && item.retryAt <= currentTime) {
@@ -658,6 +627,37 @@ export class FastTranslator {
       this.pump();
     }
     this.scheduleRecovery();
+  }
+  private hasQueuedItems() {
+    for (const item of this.pending.values()) {
+      if (item.state === "queued") return true;
+    }
+    return false;
+  }
+  private waitForTasksUntil(deadline: number): Promise<"settled" | "timeout"> {
+    const pendingTasks = [...this.tasks];
+    if (!pendingTasks.length) return Promise.resolve("settled");
+    const remaining = deadline - this.now();
+    if (remaining <= 0) return Promise.resolve("timeout");
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (outcome: "settled" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.recoveryWaiters.delete(onWake);
+        resolve(outcome);
+      };
+      const onWake = () => {
+        if (this.disposed) done("settled");
+      };
+      this.recoveryWaiters.add(onWake);
+      const timer = setTimeout(() => done("timeout"), remaining);
+      Promise.all(pendingTasks).then(
+        () => done("settled"),
+        () => done("settled"),
+      );
+    });
   }
   private waitForRecoveryStep(targetAt: number): Promise<void> {
     return new Promise((resolve) => {
@@ -681,6 +681,7 @@ export class FastTranslator {
       if (this.tasks.size >= limit) break;
       if (item.state !== "queued") continue;
       item.state = "active";
+      const attempt = ++item.attempt;
       const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
@@ -691,10 +692,14 @@ export class FastTranslator {
         completed,
         lookback,
       );
+      const isStale = () =>
+        this.disposed ||
+        this.pending.get(item.fragment.id) !== item ||
+        item.attempt !== attempt;
       const task = (async () => {
         try {
           const rawResult = await request;
-          if (this.disposed) return;
+          if (isStale()) return;
           const translation =
             typeof rawResult === "string" ? rawResult : rawResult.translation;
           const reportedFidelityFailed =
@@ -755,7 +760,7 @@ export class FastTranslator {
             this.stalledRefines = 0;
           }
         } catch (error) {
-          if (this.disposed) return;
+          if (isStale()) return;
           const message = error instanceof Error ? error.message : "翻译失败。";
           item.lastError = message;
           const retryable = isRetryableDraftError(error);
@@ -764,7 +769,8 @@ export class FastTranslator {
             const retryAt = this.computeRetryAt(error, nextRetries);
             if (
               this.finishDeadline === undefined ||
-              retryAt <= this.finishDeadline
+              (this.now() < this.finishDeadline &&
+                retryAt <= this.finishDeadline)
             ) {
               item.retries = nextRetries;
               item.retryAt = retryAt;
@@ -777,13 +783,16 @@ export class FastTranslator {
           this.callbacks.onError(message, [item.fragment.id], "draft");
         }
       })().finally(() => {
+        const wasCurrent = item.attempt === attempt;
+        if (item.task === task) item.task = undefined;
         this.tasks.delete(task);
-        if (!this.disposed) {
+        if (!this.disposed && (wasCurrent || this.hasQueuedItems())) {
           this.pump();
           this.scheduleRefinement();
           this.notify();
         }
       });
+      item.task = task;
       this.tasks.add(task);
     }
     this.notify();
@@ -916,9 +925,35 @@ export class FastTranslator {
     }
     this.pump();
     this.finishing = (async () => {
+      const failRemainingOnDeadline = () => {
+        this.clearRecoveryTimer();
+        const remainingIds: string[] = [];
+        let lastMessage = "翻译冷却等待超时，部分译文未能完成。";
+        for (const item of this.pending.values()) {
+          if (item.state !== "failed") {
+            item.state = "failed";
+            item.attempt++;
+            if (item.task) {
+              this.tasks.delete(item.task);
+              item.task = undefined;
+            }
+            remainingIds.push(item.fragment.id);
+            if (item.lastError) lastMessage = item.lastError;
+          }
+        }
+        if (remainingIds.length) {
+          this.callbacks.onError(lastMessage, remainingIds, "draft");
+        }
+        this.notify();
+      };
       while (!this.disposed) {
         if (this.tasks.size) {
-          await Promise.all([...this.tasks]);
+          const outcome = await this.waitForTasksUntil(deadline);
+          if (this.disposed) break;
+          if (outcome === "timeout") {
+            failRemainingOnDeadline();
+            break;
+          }
           continue;
         }
         let hasQueued = false;
@@ -930,30 +965,22 @@ export class FastTranslator {
           }
         }
         if (hasQueued) {
+          if (this.now() >= deadline) {
+            failRemainingOnDeadline();
+            break;
+          }
           this.pump();
           continue;
         }
         if (earliestRetryAt < Infinity) {
           const now = this.now();
           if (earliestRetryAt > deadline || now >= deadline) {
-            this.clearRecoveryTimer();
-            const remainingIds: string[] = [];
-            let lastMessage = "翻译冷却等待超时，部分译文未能完成。";
-            for (const item of this.pending.values()) {
-              if (item.state === "retrying") {
-                item.state = "failed";
-                remainingIds.push(item.fragment.id);
-                if (item.lastError) lastMessage = item.lastError;
-              }
-            }
-            if (remainingIds.length) {
-              this.callbacks.onError(lastMessage, remainingIds, "draft");
-            }
-            this.notify();
+            failRemainingOnDeadline();
             break;
           }
           this.scheduleRecovery();
           await this.waitForRecoveryStep(Math.min(earliestRetryAt, deadline));
+          if (this.disposed) break;
           this.flushRecovery();
           continue;
         }

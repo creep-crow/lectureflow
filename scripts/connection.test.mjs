@@ -2,19 +2,32 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
-async function moduleAt(path) {
+const asModule = (code) =>
+  "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+async function compileAt(path) {
   const source = await readFile(new URL(path, import.meta.url), "utf8");
-  const code = ts.transpileModule(source, {
+  return ts.transpileModule(source, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ES2022,
     },
   }).outputText;
-  return import(
-    "data:text/javascript;base64," + Buffer.from(code).toString("base64")
-  );
 }
-const { TranslationKeyPool } = await moduleAt("../lib/translation-key-pool.ts");
+async function moduleAt(path, replacements = {}) {
+  let code = await compileAt(path);
+  for (const [from, to] of Object.entries(replacements)) {
+    code = code.replace(from, to);
+  }
+  return import(asModule(code));
+}
+const retryAfterUrl = asModule(await compileAt("../lib/retry-after.ts"));
+const { parseRetryAfterMs } = await import(retryAfterUrl);
+const { TranslationKeyPool } = await moduleAt(
+  "../lib/translation-key-pool.ts",
+  {
+    'from "./retry-after"': "from " + JSON.stringify(retryAfterUrl),
+  },
+);
 const {
   readConnectionSettings,
   saveConnectionSettings,
@@ -524,5 +537,122 @@ test("TranslationKeyPool drain() queues waiters during cooldown and dispose() ca
   } finally {
     fastFailPool.dispose();
   }
+});
+
+test("TranslationKeyPool enforces maxWaitMs deadline across backoff and Retry-After on multi-key failover", async () => {
+  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+    maxWaitMs: 10,
+  });
+  const startedKeys = [];
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      pool.run(async (key) => {
+        startedKeys.push(key);
+        throw Object.assign(new Error("rate limited"), {
+          status: 429,
+          retryAfterMs: 150,
+        });
+      }),
+      (err) =>
+        err.status === 429 &&
+        err.retryable === true &&
+        typeof err.retryAt === "number" &&
+        err.retryAt >= startedAt + 150,
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(
+      startedKeys,
+      ["key-a"],
+      "key-b must not start when backoff/Retry-After exceeds maxWaitMs",
+    );
+    assert.ok(
+      elapsed < 100,
+      `pool.run() must fail promptly within maxWaitMs instead of waiting for retryAfterMs, took ${elapsed}ms`,
+    );
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("parseRetryAfterMs parses retryAfterMs, numeric retryAfter, Headers, plain-object headers, HTTP dates, and invalid values", () => {
+  const now = 1_700_000_000_000;
+
+  // retryAfterMs (ms) takes precedence when finite and non-negative
+  assert.equal(
+    parseRetryAfterMs(
+      { retryAfterMs: 1250, retryAfter: 99, headers: { "Retry-After": "60" } },
+      now,
+    ),
+    1250,
+  );
+  assert.equal(parseRetryAfterMs({ retryAfterMs: 0 }, now), 0);
+  assert.equal(
+    parseRetryAfterMs({ retryAfterMs: -5, retryAfter: 2 }, now),
+    2000,
+  );
+  assert.equal(
+    parseRetryAfterMs({ retryAfterMs: Number.NaN, retryAfter: 1.5 }, now),
+    1500,
+  );
+  assert.equal(
+    parseRetryAfterMs({ retryAfterMs: Number.POSITIVE_INFINITY }, now),
+    undefined,
+  );
+
+  // Numeric and string-numeric retryAfter (seconds -> ms)
+  assert.equal(parseRetryAfterMs({ retryAfter: 0 }, now), 0);
+  assert.equal(parseRetryAfterMs({ retryAfter: 2.3456 }, now), 2346);
+  assert.equal(parseRetryAfterMs({ retryAfter: " 3.5 " }, now), 3500);
+  assert.equal(parseRetryAfterMs({ retryAfter: -1 }, now), undefined);
+  assert.equal(parseRetryAfterMs({ retryAfter: Number.NaN }, now), undefined);
+  assert.equal(parseRetryAfterMs({ retryAfter: "   " }, now), undefined);
+
+  // Headers instance (case-insensitive)
+  assert.equal(
+    parseRetryAfterMs({ headers: new Headers({ "Retry-After": "4" }) }, now),
+    4000,
+  );
+  assert.equal(
+    parseRetryAfterMs({ headers: new Headers({ "x-other": "1" }) }, now),
+    undefined,
+  );
+
+  // Plain-object headers (case-insensitive)
+  assert.equal(
+    parseRetryAfterMs({ headers: { "RETRY-AFTER": "2.5" } }, now),
+    2500,
+  );
+  assert.equal(
+    parseRetryAfterMs({ headers: { "Retry-After": "0" } }, now),
+    0,
+  );
+  assert.equal(
+    parseRetryAfterMs({ headers: { "retry-after": undefined } }, now),
+    undefined,
+  );
+
+  // HTTP dates (future relative to now, past clamped to 0)
+  const futureDate = new Date(now + 12_000).toUTCString();
+  const pastDate = new Date(now - 5_000).toUTCString();
+  assert.equal(parseRetryAfterMs({ retryAfter: futureDate }, now), 12_000);
+  assert.equal(
+    parseRetryAfterMs({ headers: new Headers({ "Retry-After": pastDate }) }, now),
+    0,
+  );
+  assert.equal(
+    parseRetryAfterMs({ headers: { "Retry-After": futureDate } }, now),
+    12_000,
+  );
+
+  // Invalid values
+  assert.equal(parseRetryAfterMs(null, now), undefined);
+  assert.equal(parseRetryAfterMs(undefined, now), undefined);
+  assert.equal(parseRetryAfterMs("429", now), undefined);
+  assert.equal(parseRetryAfterMs(429, now), undefined);
+  assert.equal(parseRetryAfterMs({}, now), undefined);
+  assert.equal(parseRetryAfterMs({ retryAfter: "not-a-date" }, now), undefined);
+  assert.equal(parseRetryAfterMs({ retryAfter: "abc123" }, now), undefined);
+  assert.equal(parseRetryAfterMs({ retryAfter: {} }, now), undefined);
 });
 

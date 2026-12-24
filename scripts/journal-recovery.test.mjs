@@ -70,6 +70,7 @@ const clientUrl = asModule(
 );
 const { api, ApiError, isLocalOrigin } = await import(clientUrl);
 
+const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
 const fastTranslationUrl = asModule(
   await compileTs("../lib/fast-translation.ts", [
     [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
@@ -77,6 +78,7 @@ const fastTranslationUrl = asModule(
       /from\s+"\.\/semantic-translation"/g,
       `from ${JSON.stringify(semanticUrl)}`,
     ],
+    [/from\s+"\.\/retry-after"/g, `from ${JSON.stringify(retryAfterUrl)}`],
   ]),
 );
 const { FastTranslator } = await import(fastTranslationUrl);

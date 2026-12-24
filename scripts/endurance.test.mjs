@@ -130,6 +130,7 @@ let activeDb;
 
 async function loadModules() {
   const micUrl = asDataUrl(await compileTs("lib/mic-capture.ts"));
+  const retryAfterUrl = asDataUrl(await compileTs("lib/retry-after.ts"));
   const semanticUrl = asDataUrl(await compileTs("lib/semantic-translation.ts"));
 
   const geminiLiveUrl = asDataUrl(
@@ -139,18 +140,17 @@ async function loadModules() {
     ),
   );
   const geminiChunksUrl = asDataUrl(
-    (await compileTs("lib/gemini-chunks.ts")).replaceAll(
-      '"./mic-capture"',
-      JSON.stringify(micUrl),
-    ),
+    (await compileTs("lib/gemini-chunks.ts"))
+      .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
+      .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl)),
   );
   const geminiFailoverCode = (await compileTs("lib/gemini-failover.ts"))
     .replaceAll('"./gemini-chunks"', JSON.stringify(geminiChunksUrl))
     .replaceAll('"./gemini-live"', JSON.stringify(geminiLiveUrl))
     .replaceAll('"./mic-capture"', JSON.stringify(micUrl));
-  const fastTranslationCode = (
-    await compileTs("lib/fast-translation.ts")
-  ).replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl));
+  const fastTranslationCode = (await compileTs("lib/fast-translation.ts"))
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl));
   const saveQueueCode = await compileTs("lib/save-queue.ts");
 
   globalThis.__ENDURANCE_TEST_DB__ = () => activeDb;

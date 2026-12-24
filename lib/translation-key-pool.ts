@@ -1,3 +1,7 @@
+import { parseRetryAfterMs } from "./retry-after";
+
+export { parseRetryAfterMs };
+
 type KeySlot = {
   key: string;
   active: boolean;
@@ -58,48 +62,6 @@ export type TranslationKeyPoolOptions = {
 
 const COOLDOWN_ERROR_MESSAGE =
   "可用翻译密钥暂时不足，请稍后重试或检查密钥额度。";
-
-export function parseRetryAfterMs(
-  error: unknown,
-  now: number,
-): number | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const record = error as {
-    retryAfterMs?: unknown;
-    retryAfter?: unknown;
-    headers?: Headers | Record<string, string | undefined>;
-  };
-  if (
-    typeof record.retryAfterMs === "number" &&
-    Number.isFinite(record.retryAfterMs) &&
-    record.retryAfterMs >= 0
-  )
-    return record.retryAfterMs;
-  let raw: unknown = record.retryAfter;
-  if (raw === undefined && record.headers) {
-    if (typeof (record.headers as Headers).get === "function") {
-      raw = (record.headers as Headers).get("retry-after") ?? undefined;
-    } else {
-      for (const [k, v] of Object.entries(record.headers)) {
-        if (k.toLowerCase() === "retry-after") {
-          raw = v;
-          break;
-        }
-      }
-    }
-  }
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0)
-    return Math.round(raw * 1000);
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return undefined;
-    if (/^\d+(\.\d+)?$/.test(trimmed))
-      return Math.round(Number(trimmed) * 1000);
-    const parsed = Date.parse(trimmed);
-    if (Number.isFinite(parsed)) return Math.max(0, parsed - now);
-  }
-  return undefined;
-}
 
 /** Browser-local pool: one in-flight request per key, bounded parallelism, least-used idle key. */
 export class TranslationKeyPool {
@@ -344,6 +306,9 @@ export class TranslationKeyPool {
     const requestDeadline = this.now() + this.maxWaitMs;
     let last: unknown;
     for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
+      if (attempt > 0 && (this.disposed || this.now() > requestDeadline)) {
+        break;
+      }
       const exclude = tried.size < this.slots.length ? tried : new Set<string>();
       let lease: Lease;
       try {
@@ -395,7 +360,24 @@ export class TranslationKeyPool {
                     Math.min(this.retryAfterMaxMs, retryAfterMs),
                   )
                 : jittered;
-            if (delay > 0) await this.sleep(delay);
+            const currentTime = this.now();
+            const remaining = requestDeadline - currentTime;
+            if (remaining < 0 || delay > remaining) {
+              if (last && typeof last === "object" && !("retryAt" in last)) {
+                Object.assign(last, {
+                  retryAt: currentTime + delay,
+                  retryAfterMs: delay,
+                  retryable: true,
+                });
+              }
+              break;
+            }
+            if (delay > 0) {
+              await this.sleep(delay);
+              if (this.disposed || this.now() > requestDeadline) {
+                break;
+              }
+            }
           }
         }
       }
