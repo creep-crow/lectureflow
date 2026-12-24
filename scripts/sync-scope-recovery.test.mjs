@@ -34,6 +34,29 @@ async function compileTs(relativePath, replacements = [], isTsx = false) {
 }
 
 const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+const semanticUrl = asModule(
+  await compileTs("../lib/semantic-translation.ts", [
+    ['"./classroom-types"', JSON.stringify(typesUrl)],
+  ]),
+);
+const pollingUrl = asModule(
+  await compileTs("../lib/classroom-polling.ts", [
+    ['"./classroom-types"', JSON.stringify(typesUrl)],
+  ]),
+);
+const clientUrl = asModule(
+  await compileTs("../lib/classroom-client.ts", [
+    ['"./classroom-types"', JSON.stringify(typesUrl)],
+    ['"./classroom-polling"', JSON.stringify(pollingUrl)],
+    ['"./semantic-translation"', JSON.stringify(semanticUrl)],
+  ]),
+);
+const journalUrl = asModule(
+  await compileTs("../lib/segment-journal.ts", [
+    ['"./semantic-translation"', JSON.stringify(semanticUrl)],
+  ]),
+);
+const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
 const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
 const drawerUrl = asModule(
@@ -47,6 +70,9 @@ const drawerUrl = asModule(
 const { summarizeWorkspaceSyncScope } = await import(syncScopeUrl);
 const { guardClassroomLeave } = await import(navGuardUrl);
 const { QuarantineRecoveryDrawer } = await import(drawerUrl);
+const { createSegmentJournal, journalKey } = await import(journalUrl);
+const { flushSegmentBatch } = await import(saveQueueUrl);
+const { buildGroupedClassroomExport } = await import(clientUrl);
 
 function makeQuarantined(overrides) {
   return {
@@ -152,7 +178,7 @@ test("summarizeWorkspaceSyncScope excludes orphaned 404-only items from retry bu
   assert.equal(scope.blockingUnsaved, 0);
 });
 
-test("summarizeWorkspaceSyncScope blocks navigation only when active classroom has unpaused saves", () => {
+test("summarizeWorkspaceSyncScope keeps leave guard for unexported paused active classroom and releases after explicit export", () => {
   const activeFlushing = summarizeWorkspaceSyncScope({
     activeClassroomId: "cls-active",
     unsavedByClassroom: { "cls-active": 2 },
@@ -164,22 +190,218 @@ test("summarizeWorkspaceSyncScope blocks navigation only when active classroom h
   assert.equal(activeFlushing.pendingSyncLabel, "2 段待保存");
   assert.equal(activeFlushing.primaryRetryLabel, "重试同步");
 
-  const activePaused = summarizeWorkspaceSyncScope({
+  const activePausedUnexported = summarizeWorkspaceSyncScope({
     activeClassroomId: "cls-active",
     unsavedByClassroom: { "cls-active": 2, "cls-bg": 1 },
     pausedClassrooms: ["cls-active", "cls-bg"],
     quarantined: [],
   });
-  assert.equal(activePaused.blockingUnsaved, 0);
-  assert.equal(activePaused.syncPaused, true);
-  assert.equal(activePaused.activeSyncPaused, true);
-  assert.equal(activePaused.pausedClassroomCount, 2);
-  assert.equal(activePaused.backgroundPausedCount, 1);
+  assert.equal(activePausedUnexported.blockingUnsaved, 2);
+  assert.equal(activePausedUnexported.syncPaused, true);
+  assert.equal(activePausedUnexported.activeSyncPaused, true);
+  assert.equal(activePausedUnexported.pausedClassroomCount, 2);
+  assert.equal(activePausedUnexported.backgroundPausedCount, 1);
   assert.equal(
-    activePaused.pendingSyncLabel,
+    activePausedUnexported.pendingSyncLabel,
     "3 段待保存（当前及 1 个后台课堂已暂停）",
   );
-  assert.equal(activePaused.primaryRetryLabel, "恢复全部同步");
+  assert.equal(activePausedUnexported.primaryRetryLabel, "恢复全部同步");
+
+  const activePausedExported = summarizeWorkspaceSyncScope({
+    activeClassroomId: "cls-active",
+    unsavedByClassroom: { "cls-active": 2, "cls-bg": 1 },
+    pausedClassrooms: ["cls-active", "cls-bg"],
+    quarantined: [],
+    activeClassroomExported: true,
+  });
+  assert.equal(activePausedExported.blockingUnsaved, 0);
+  assert.equal(activePausedExported.activeSyncPaused, true);
+});
+
+test("in-memory journal paused on 404 stale revision keeps leave guard until explicit export while unrelated saved classroom proceeds", async () => {
+  const journal = createSegmentJournal(null);
+  const classroomId = "cls-active";
+  const segmentId = "seg-1";
+  const key = journalKey(classroomId, segmentId);
+
+  // Hold newer revision v2 in the in-memory journal
+  await journal.putPending({
+    key,
+    classroomId,
+    segment: {
+      id: segmentId,
+      offset_ms: 0,
+      english: "Newer unpersisted revision",
+      chinese: "较新的未保存译文",
+    },
+    version: 2,
+    seq: 1,
+    updatedAt: 2000,
+  });
+
+  // Flush an older revision v1 that returns 404; quarantine refuses v1 because v2 is held
+  const staleQueue = new Map([
+    [
+      segmentId,
+      {
+        classroomId,
+        segment: {
+          id: segmentId,
+          offset_ms: 0,
+          english: "Older revision",
+          chinese: "",
+        },
+        version: 1,
+        seq: 1,
+      },
+    ],
+  ]);
+
+  const paused = new Set();
+  const result = await flushSegmentBatch({
+    queue: staleQueue,
+    pausedClassrooms: paused,
+    postBatch: async () => {
+      const err = new Error("Classroom not found");
+      err.status = 404;
+      throw err;
+    },
+    onAck: async () => {},
+    onQuarantine: async (item, status, reason) =>
+      journal.quarantinePending(
+        {
+          key: journalKey(item.classroomId, item.segment.id),
+          classroomId: item.classroomId,
+          segment: item.segment,
+          status,
+          reason,
+          quarantinedAt: 3000,
+        },
+        item.version,
+      ),
+  });
+
+  assert.equal(result.quarantinedCount, 0);
+  assert.deepEqual(result.deferredClassrooms, [classroomId]);
+  for (const id of result.deferredClassrooms ?? []) {
+    paused.add(id);
+  }
+
+  const remainingPending = await journal.listAllPending();
+  assert.equal(remainingPending.length, 1);
+  assert.equal(remainingPending[0].version, 2);
+
+  const scope = summarizeWorkspaceSyncScope({
+    activeClassroomId: classroomId,
+    unsavedByClassroom: { [classroomId]: remainingPending.length },
+    pausedClassrooms: [...paused],
+    quarantined: await journal.listAllQuarantined(),
+  });
+  assert.equal(scope.unsaved, 1);
+  assert.equal(scope.activeSyncPaused, true);
+  assert.equal(scope.blockingUnsaved, 1);
+
+  let blockedMessage = "";
+  const allowedBeforeExport = await guardClassroomLeave({
+    recording: false,
+    busy: false,
+    summaryGenerating: false,
+    unsaved: scope.blockingUnsaved,
+    translationPending: 0,
+    hasPendingNotes: () => false,
+    flushSaves: async () => false,
+    flushNotes: async () => true,
+    onBlocked: (msg) => {
+      blockedMessage = msg;
+    },
+  });
+  assert.equal(allowedBeforeExport, false);
+  assert.match(blockedMessage, /导出备份/);
+
+  // Explicit backup export releases the paused leave guard for that revision
+  const scopeAfterExport = summarizeWorkspaceSyncScope({
+    activeClassroomId: classroomId,
+    unsavedByClassroom: { [classroomId]: remainingPending.length },
+    pausedClassrooms: [...paused],
+    quarantined: await journal.listAllQuarantined(),
+    activeClassroomExported: true,
+  });
+  assert.equal(scopeAfterExport.blockingUnsaved, 0);
+  const allowedAfterExport = guardClassroomLeave({
+    recording: false,
+    busy: false,
+    summaryGenerating: false,
+    unsaved: scopeAfterExport.blockingUnsaved,
+    translationPending: 0,
+    hasPendingNotes: () => false,
+    flushSaves: async () => false,
+    flushNotes: async () => true,
+  });
+  assert.equal(allowedAfterExport, true);
+
+  // Unrelated saved classroom is still permitted to navigate freely
+  const unrelatedScope = summarizeWorkspaceSyncScope({
+    activeClassroomId: "cls-saved",
+    unsavedByClassroom: { [classroomId]: remainingPending.length },
+    pausedClassrooms: [...paused],
+    quarantined: [],
+  });
+  assert.equal(unrelatedScope.unsaved, 1);
+  assert.equal(unrelatedScope.activeUnsaved, 0);
+  assert.equal(unrelatedScope.blockingUnsaved, 0);
+  const unrelatedAllowed = guardClassroomLeave({
+    recording: false,
+    busy: false,
+    summaryGenerating: false,
+    unsaved: unrelatedScope.blockingUnsaved,
+    translationPending: 0,
+    hasPendingNotes: () => false,
+    flushSaves: async () => false,
+    flushNotes: async () => true,
+  });
+  assert.equal(unrelatedAllowed, true);
+});
+
+test("buildGroupedClassroomExport separates deleted classrooms at 00:00 with source classroom IDs", () => {
+  const { filename, content } = buildGroupedClassroomExport({
+    title: "已删除课堂备份 (2 个课堂)",
+    groups: [
+      {
+        classroomId: "cls-deleted-alpha",
+        segments: [
+          {
+            id: "seg-a1",
+            offset_ms: 0,
+            english: "Alpha opening remark.",
+            chinese: "阿尔法开场白。",
+          },
+        ],
+      },
+      {
+        classroomId: "cls-deleted-beta",
+        title: "Linear Algebra",
+        segments: [
+          {
+            id: "seg-b1",
+            offset_ms: 0,
+            english: "Beta opening remark.",
+            chinese: "贝塔开场白。",
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(filename, "已删除课堂备份 (2 个课堂).md");
+  const alphaHeadingIdx = content.indexOf("## 课堂 (cls-deleted-alpha)");
+  const alphaTextIdx = content.indexOf("[00:00] Alpha opening remark.");
+  const betaHeadingIdx = content.indexOf("## Linear Algebra (cls-deleted-beta)");
+  const betaTextIdx = content.indexOf("[00:00] Beta opening remark.");
+
+  assert.ok(alphaHeadingIdx >= 0, "expected section heading for cls-deleted-alpha");
+  assert.ok(betaHeadingIdx >= 0, "expected section heading for cls-deleted-beta");
+  assert.ok(alphaHeadingIdx < alphaTextIdx && alphaTextIdx < betaHeadingIdx);
+  assert.ok(betaHeadingIdx < betaTextIdx);
 });
 
 test("QuarantineRecoveryDrawer renders grouped active retryable and 404 sections with batch and per-row controls", () => {

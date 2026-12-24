@@ -11,6 +11,7 @@ import {
   api,
   computeResumeBase,
   downloadClassroom,
+  downloadGroupedClassroomBackup,
   isAuthRecoveryError,
   readFullClassroom,
   refreshClassroomIfStale,
@@ -183,6 +184,12 @@ export function useClassroom() {
     [unsaved, setUnsaved] = useState(0),
     [unsavedByClassroom, setUnsavedByClassroom] = useState<
       Record<string, number>
+    >({}),
+    [pendingSignatureByClassroom, setPendingSignatureByClassroom] = useState<
+      Record<string, string>
+    >({}),
+    [exportedPendingByClassroom, setExportedPendingByClassroom] = useState<
+      Record<string, string>
     >({}),
     [quarantined, setQuarantined] = useState<QuarantinedSegment[]>([]),
     [pausedClassrooms, setPausedClassrooms] = useState<string[]>([]),
@@ -444,12 +451,40 @@ export function useClassroom() {
   }, []);
   const syncQueueState = useCallback(() => {
     const counts: Record<string, number> = {};
+    const versionsByClassroom = new Map<string, string[]>();
     for (const item of queue.current.values()) {
       counts[item.classroomId] = (counts[item.classroomId] ?? 0) + 1;
+      const list = versionsByClassroom.get(item.classroomId);
+      const token = `${item.segment.id}:${item.version}`;
+      if (list) {
+        list.push(token);
+      } else {
+        versionsByClassroom.set(item.classroomId, [token]);
+      }
+    }
+    const signatures: Record<string, string> = {};
+    for (const [classroomId, tokens] of versionsByClassroom.entries()) {
+      signatures[classroomId] = tokens.sort().join("|");
     }
     setUnsaved(queue.current.size);
     setUnsavedByClassroom(counts);
+    setPendingSignatureByClassroom(signatures);
   }, []);
+  const markPendingExported = useCallback(
+    (classroomId: string, pending: readonly PendingJournalEntry[]) => {
+      if (!pending.length) return;
+      const signature = pending
+        .map((item) => `${item.segment.id}:${item.version}`)
+        .sort()
+        .join("|");
+      setExportedPendingByClassroom((prev) =>
+        prev[classroomId] === signature
+          ? prev
+          : { ...prev, [classroomId]: signature },
+      );
+    },
+    [],
+  );
   const pauseClassroom = useCallback((classroomId: string) => {
     if (pausedClassroomsRef.current.has(classroomId)) return;
     pausedClassroomsRef.current.add(classroomId);
@@ -1807,25 +1842,36 @@ export function useClassroom() {
       ),
     [segments],
   );
-  const syncScope = useMemo(
-    () =>
-      summarizeWorkspaceSyncScope({
-        activeClassroomId: current?.id ?? null,
-        unsavedByClassroom,
-        pausedClassrooms,
-        quarantined,
-        hasTranslationErrors,
-        translationPending,
-      }),
-    [
-      current,
+  const syncScope = useMemo(() => {
+    const activeClassroomId = current?.id ?? null;
+    const activePendingSignature = activeClassroomId
+      ? (pendingSignatureByClassroom[activeClassroomId] ?? "")
+      : "";
+    const activeClassroomExported = Boolean(
+      activeClassroomId &&
+        activePendingSignature &&
+        exportedPendingByClassroom[activeClassroomId] ===
+          activePendingSignature,
+    );
+    return summarizeWorkspaceSyncScope({
+      activeClassroomId,
       unsavedByClassroom,
       pausedClassrooms,
       quarantined,
       hasTranslationErrors,
       translationPending,
-    ],
-  );
+      activeClassroomExported,
+    });
+  }, [
+    current,
+    unsavedByClassroom,
+    pendingSignatureByClassroom,
+    exportedPendingByClassroom,
+    pausedClassrooms,
+    quarantined,
+    hasTranslationErrors,
+    translationPending,
+  ]);
   const syncPaused = syncScope.syncPaused;
   const requeueQuarantined = useCallback(
     async (
@@ -1977,7 +2023,9 @@ export function useClassroom() {
         segments: exportSegments,
         analyses: refreshed.analyses,
       });
+      markPendingExported(active.id, pending);
     } catch {
+      const pending = pendingForClassroom(active.id);
       const existingIds = new Set(segmentsRef.current.map((s) => s.id));
       const extraQuarantined = filterQuarantinedForClassroom(
         quarantinedRef.current,
@@ -1985,11 +2033,14 @@ export function useClassroom() {
       )
         .filter((item) => !existingIds.has(item.segment.id))
         .map((item) => item.segment);
-      const fallbackSegments = extraQuarantined.length
+      const fallbackBase = extraQuarantined.length
         ? [...segmentsRef.current, ...extraQuarantined].sort(
             (a, b) => a.offset_ms - b.offset_ms,
           )
         : segmentsRef.current;
+      const fallbackSegments = pending.length
+        ? mergePendingSegments(fallbackBase, pending)
+        : fallbackBase;
       downloadClassroom({
         classroom: {
           title: active.title || "课堂",
@@ -1998,6 +2049,7 @@ export function useClassroom() {
         segments: fallbackSegments,
         analyses: analysesRef.current,
       });
+      markPendingExported(active.id, pending);
     }
   }
   function exportOrphanedQuarantined(targetClassroomId?: string) {
@@ -2012,56 +2064,40 @@ export function useClassroom() {
       targetClassroomId,
     );
     if (!groups.length) return false;
-    if (groups.length === 1) {
-      const group = groups[0];
-      const knownTitle = classrooms.find(
-        (item) => item.id === group.classroomId,
-      )?.title;
-      const title =
-        knownTitle || `已删除课堂备份 (${group.classroomId.slice(0, 8)})`;
-      downloadClassroom({
-        classroom: {
-          title,
-          notes: "",
-        },
-        segments: group.items.map((item) => item.segment),
-        analyses: [],
-      });
-      return true;
-    }
-    downloadClassroom({
-      classroom: {
-        title: `已删除课堂备份 (${groups.length} 个课堂)`,
-        notes: "",
-      },
-      segments: groups.flatMap((group) =>
-        group.items.map((item) => item.segment),
-      ),
-      analyses: [],
-    });
+    const sections = groups.map((group) => ({
+      classroomId: group.classroomId,
+      title: classrooms.find((item) => item.id === group.classroomId)?.title,
+      segments: group.items.map((item) => item.segment),
+    }));
+    const title =
+      sections.length === 1
+        ? sections[0].title
+          ? `${sections[0].title} (${sections[0].classroomId})`
+          : `已删除课堂备份 (${sections[0].classroomId})`
+        : `已删除课堂备份 (${sections.length} 个课堂)`;
+    downloadGroupedClassroomBackup({ title, groups: sections });
     return true;
   }
   function exportBackgroundRetryableQuarantined() {
     const activeId = currentRef.current?.id ?? null;
-    const items = quarantinedRef.current
-      .filter(
-        (item) =>
-          item.status !== 404 && (!activeId || item.classroomId !== activeId),
-      )
-      .sort(
-        (a, b) =>
-          a.segment.offset_ms - b.segment.offset_ms ||
-          a.quarantinedAt - b.quarantinedAt,
-      );
-    if (!items.length) return false;
-    downloadClassroom({
-      classroom: {
-        title: "其他课堂异常分段备份",
-        notes: "",
-      },
-      segments: items.map((item) => item.segment),
-      analyses: [],
-    });
+    const backgroundItems = quarantinedRef.current.filter(
+      (item) =>
+        item.status !== 404 && (!activeId || item.classroomId !== activeId),
+    );
+    const groups = groupOrphanedQuarantined(backgroundItems, null);
+    if (!groups.length) return false;
+    const sections = groups.map((group) => ({
+      classroomId: group.classroomId,
+      title: classrooms.find((item) => item.id === group.classroomId)?.title,
+      segments: group.items.map((item) => item.segment),
+    }));
+    const title =
+      sections.length === 1
+        ? sections[0].title
+          ? `${sections[0].title} (${sections[0].classroomId})`
+          : `其他课堂异常分段备份 (${sections[0].classroomId})`
+        : `其他课堂异常分段备份 (${sections.length} 个课堂)`;
+    downloadGroupedClassroomBackup({ title, groups: sections });
     return true;
   }
   async function retryQuarantinedGroup(scope: "active" | "background") {

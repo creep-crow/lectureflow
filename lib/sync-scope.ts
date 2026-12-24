@@ -7,13 +7,18 @@ export type WorkspaceSyncScopeInput = {
   quarantined: readonly QuarantinedSegment[];
   hasTranslationErrors?: boolean;
   translationPending?: number;
+  /** True only when the active classroom's current unpersisted revisions have been explicitly exported. */
+  activeClassroomExported?: boolean;
 };
 
 export type WorkspaceSyncScope = {
   unsaved: number;
   activeUnsaved: number;
   backgroundUnsaved: number;
-  /** Pending segments in the active classroom that are actively flushing (not paused). */
+  /**
+   * Pending segments in the active classroom that still require either a successful flush
+   * or (when active sync is paused) an explicit backup export before leaving.
+   */
   blockingUnsaved: number;
   syncPaused: boolean;
   activeSyncPaused: boolean;
@@ -42,6 +47,7 @@ export function summarizeWorkspaceSyncScope(
     quarantined,
     hasTranslationErrors = false,
     translationPending = 0,
+    activeClassroomExported = false,
   } = input;
 
   let unsaved = 0;
@@ -67,7 +73,8 @@ export function summarizeWorkspaceSyncScope(
     pausedClassroomCount - (activeSyncPaused ? 1 : 0),
   );
   const syncPaused = pausedClassroomCount > 0;
-  const blockingUnsaved = activeSyncPaused ? 0 : activeUnsaved;
+  const blockingUnsaved =
+    activeSyncPaused && activeClassroomExported ? 0 : activeUnsaved;
 
   const activeRetryableQuarantined: QuarantinedSegment[] = [];
   const backgroundRetryableQuarantined: QuarantinedSegment[] = [];

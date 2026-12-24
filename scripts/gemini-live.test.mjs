@@ -495,6 +495,7 @@ async function mountUseClassroom({
     }
     export function api(path, options) { return apiFn(path, options); }
     export function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);

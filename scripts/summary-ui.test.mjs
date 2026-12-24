@@ -643,6 +643,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
       };
     }
     export function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
     export function isAuthRecoveryError() { return false; }
     export function toRecoveryError(e, fb = "error") {

@@ -361,7 +361,9 @@ export default function Home() {
           : c.translationPending > 0
             ? "正在等待翻译同步完成，请稍候再离开当前页面。"
             : blockingUnsaved > 0
-              ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
+              ? c.activeSyncPaused
+                ? "当前课堂自动保存已暂停，请重试同步或导出备份后再离开。"
+                : "仍有未保存的课堂转写，请等待同步完成后再离开。"
               : "";
   if (
     !announcementTracker.state.initialized ||
@@ -932,6 +934,7 @@ export default function Home() {
             disabled={
               !c.segments.length &&
               !c.notes &&
+              !c.activeUnsaved &&
               !(
                 c.current &&
                 c.quarantined.some((item) => item.classroomId === c.current?.id)
