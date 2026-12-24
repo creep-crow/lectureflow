@@ -19,6 +19,7 @@ async function compile(path) {
 }
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const liveUrl = asModule(
   (await compile("../lib/gemini-live.ts")).replace(
     'from "./mic-capture"',
@@ -26,10 +27,9 @@ const liveUrl = asModule(
   ),
 );
 const chunksUrl = asModule(
-  (await compile("../lib/gemini-chunks.ts")).replace(
-    'from "./mic-capture"',
-    "from " + JSON.stringify(micUrl),
-  ),
+  (await compile("../lib/gemini-chunks.ts"))
+    .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
 const failoverUrl = asModule(
   (await compile("../lib/gemini-failover.ts"))
@@ -2745,4 +2745,292 @@ test("GeminiFailoverController queues new fallback chunk finals behind an active
     fake2.restore();
   }
 });
+
+test("ConnectionSettings unlocks only Gemini API key, visibility toggle, and retry submit button during auth_failed recovery", async () => {
+  const React = (await import("react")).default;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+
+  const uiStubUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    const pass = (tag) => ({ children, asChild, ...props }) =>
+      asChild ? children : React.createElement(tag, props, children);
+    export const DialogTitle = pass("h2");
+    export const DialogDescription = pass("p");
+    export const Collapsible = ({ children, ...props }) => React.createElement("div", props, children);
+    export const CollapsibleTrigger = ({ children, asChild }) => asChild ? children : React.createElement("div", null, children);
+    export const CollapsibleContent = ({ children, ...props }) => React.createElement("div", props, children);
+    export const AlertDialog = ({ children }) => React.createElement("div", null, children);
+    export const AlertDialogTrigger = ({ children, asChild }) => asChild ? children : React.createElement("div", null, children);
+    export const AlertDialogContent = ({ children }) => React.createElement("div", null, children);
+    export const AlertDialogHeader = pass("div");
+    export const AlertDialogTitle = pass("h3");
+    export const AlertDialogDescription = pass("p");
+    export const AlertDialogFooter = pass("div");
+    export const AlertDialogCancel = pass("button");
+    export const AlertDialogAction = pass("button");
+    export const Button = pass("button");
+    export const buttonVariants = () => "btn";
+    export const Field = pass("div");
+    export const FieldLabel = pass("label");
+    export const FieldDescription = pass("p");
+    export const FieldError = ({ children, ...props }) => children ? React.createElement("p", props, children) : null;
+  `);
+
+  const translationConfigUrl = asModule(
+    (await compile("../lib/translation-config.ts")).replace(
+      'from "zod"',
+      "from " + JSON.stringify(zodUrl),
+    ),
+  );
+  const connectionPrefsUrl = asModule(
+    (await compile("../lib/connection-preferences.ts")).replace(
+      'from "./translation-config"',
+      "from " + JSON.stringify(translationConfigUrl),
+    ),
+  );
+  const keyPoolUrl = asModule(await compile("../lib/translation-key-pool.ts"));
+  const clientStubUrl = asModule(`export async function api() { return { models: [] }; }`);
+
+  let settingsSrc = await readFile(
+    new URL("../components/connection-settings.tsx", import.meta.url),
+    "utf8",
+  );
+  settingsSrc = settingsSrc
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"@/components/ui/dialog"', JSON.stringify(uiStubUrl))
+    .replaceAll('"@/components/ui/collapsible"', JSON.stringify(uiStubUrl))
+    .replaceAll('"@/components/ui/alert-dialog"', JSON.stringify(uiStubUrl))
+    .replaceAll('"@/components/ui/button"', JSON.stringify(uiStubUrl))
+    .replaceAll('"@/components/ui/field"', JSON.stringify(uiStubUrl))
+    .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPrefsUrl))
+    .replaceAll('"@/lib/translation-key-pool"', JSON.stringify(keyPoolUrl))
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientStubUrl))
+    .replaceAll('"@/lib/translation-config"', JSON.stringify(translationConfigUrl));
+
+  const compiledSettings = ts.transpileModule(settingsSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const { ConnectionSettings } = await import(
+    asModule(`import React from ${JSON.stringify(reactUrl)};\n${compiledSettings}`)
+  );
+
+  const baseSettings = {
+    geminiKey: "expired-key",
+    deepseekKey: "sk-live-translation",
+    translationKeys: ["sk-backup"],
+    translationConcurrency: 2,
+    translationStream: false,
+    translationThinking: false,
+    translationThinkingControl: false,
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    liveModel: "gemini-3.5-transcribe-live",
+    translationModel: "deepseek-chat",
+    deviceId: "mic-1",
+    mode: "live",
+    chunkModel: "gemini-3.5-transcribe",
+  };
+
+  // 1. Recovery mode (locked=true, geminiKeyRecovery=true)
+  const recoveryHtml = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [{ deviceId: "mic-1", label: "USB Mic" }],
+      locked: true,
+      translationLocked: true,
+      geminiKeyRecovery: true,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+
+  assert.match(recoveryHtml, /当前正在分段转写录音中。可在此更新 Google AI Studio API Key，保存后将立即重试 Gemini Live 实时转写，无需停止听讲。/);
+  assert.doesNotMatch(recoveryHtml, /请先停止听讲后再更改连接设置。/);
+  assert.match(recoveryHtml, /其他连接设置与录音参数在听讲期间已锁定，如需修改请先停止听讲。/);
+  // Gemini API key input is enabled
+  const geminiInputMatch = recoveryHtml.match(/<input[^>]*id="[^"]*-gemini-key"[^>]*>/);
+  assert.ok(geminiInputMatch, "Gemini API key input should render");
+  assert.doesNotMatch(geminiInputMatch[0], /\bdisabled\b/);
+  // Key visibility toggle button is enabled
+  const toggleBtnMatch = recoveryHtml.match(/<button[^>]*class="key-visibility-btn"[^>]*>/);
+  assert.ok(toggleBtnMatch, "Gemini key visibility toggle should render");
+  assert.doesNotMatch(toggleBtnMatch[0], /\bdisabled\b/);
+  // Translation fieldset, device selector, mode selector, and clear button remain disabled
+  assert.match(recoveryHtml, /<fieldset class="translation-settings" disabled="">/);
+  assert.match(recoveryHtml, /已锁定/);
+  const deviceSelectMatch = recoveryHtml.match(/<select[^>]*id="[^"]*-device"[^>]*>/);
+  assert.ok(deviceSelectMatch && /\bdisabled=""/.test(deviceSelectMatch[0]));
+  const modeSelectMatch = recoveryHtml.match(/<select[^>]*id="[^"]*-mode"[^>]*>/);
+  assert.ok(modeSelectMatch && /\bdisabled=""/.test(modeSelectMatch[0]));
+  const clearBtnMatch = recoveryHtml.match(/<button[^>]*class="clear-settings-btn"[^>]*>/);
+  assert.ok(clearBtnMatch && /\bdisabled=""/.test(clearBtnMatch[0]));
+  // Primary submit button is enabled and relabeled
+  const submitBtnMatch = recoveryHtml.match(/<button type="submit"[^>]*>[\s\S]*?<\/button>/);
+  assert.ok(submitBtnMatch);
+  assert.doesNotMatch(submitBtnMatch[0], /\bdisabled\b/);
+  assert.match(submitBtnMatch[0], /保存密钥并重试实时转写/);
+
+  // 2. Normal locked mode (locked=true, geminiKeyRecovery=false)
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [],
+      locked: true,
+      translationLocked: true,
+      geminiKeyRecovery: false,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+  assert.doesNotMatch(lockedHtml, /当前正在分段转写录音中/);
+  assert.match(lockedHtml, /请先停止听讲后再更改连接设置。/);
+  const lockedGeminiInput = lockedHtml.match(/<input[^>]*id="[^"]*-gemini-key"[^>]*>/);
+  assert.ok(lockedGeminiInput && /\bdisabled=""/.test(lockedGeminiInput[0]));
+  const lockedToggleBtn = lockedHtml.match(/<button[^>]*class="key-visibility-btn"[^>]*>/);
+  assert.ok(lockedToggleBtn && /\bdisabled=""/.test(lockedToggleBtn[0]));
+  const lockedSubmitBtn = lockedHtml.match(/<button type="submit"[^>]*>[\s\S]*?<\/button>/);
+  assert.ok(lockedSubmitBtn && /\bdisabled=""/.test(lockedSubmitBtn[0]));
+  assert.match(lockedSubmitBtn[0], /保存并应用/);
+
+  // 3. Unlocked mode ignores geminiKeyRecovery when recording is false
+  const unlockedHtml = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [],
+      locked: false,
+      translationLocked: false,
+      geminiKeyRecovery: true,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+  assert.doesNotMatch(unlockedHtml, /当前正在分段转写录音中/);
+  assert.doesNotMatch(unlockedHtml, /保存密钥并重试实时转写/);
+  assert.match(unlockedHtml, /保存并应用/);
+});
+
+test("app/page.tsx wires geminiKeyRecovery, shared openConnectionSettings helper, and retryLiveNow on recovery apply", async () => {
+  const pageSource = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Scoped recovery flag computed from status === "live", fallbackActive, and auth_failed
+  assert.match(
+    pageSource,
+    /geminiKeyRecovery\s*=\s*c\.status === "live"\s*&&\s*c\.fallbackActive\s*&&\s*c\.failoverProbeState === "auth_failed"/,
+  );
+  // Shared helper clears startPrompt, opens settings, and refreshes devices
+  assert.match(
+    pageSource,
+    /function openConnectionSettings\(\)\s*\{\s*setStartPrompt\(null\);\s*setSettingsOpen\(true\);\s*void c\.refreshDevices\(\);\s*\}/,
+  );
+  // Header settings button and both failover recovery buttons use openConnectionSettings
+  const openHelperMatches = pageSource.match(/onClick=\{openConnectionSettings\}/g) || [];
+  assert.equal(
+    openHelperMatches.length,
+    3,
+    "Header settings button and both failover recovery buttons must call openConnectionSettings",
+  );
+  // ConnectionSettings receives geminiKeyRecovery and recovery submit updates only geminiKey + retries Live
+  assert.match(
+    pageSource,
+    /<ConnectionSettings[\s\S]*geminiKeyRecovery=\{geminiKeyRecovery\}[\s\S]*if \(geminiKeyRecovery\)\s*\{\s*c\.setSettings\(\{\s*\.\.\.c\.settings,\s*geminiKey:\s*nextSettings\.geminiKey,\s*\}\);\s*setSettingsOpen\(false\);\s*setStartPrompt\(null\);\s*void c\.retryLiveNow\(\);\s*return;\s*\}/,
+  );
+});
+
+test("GeminiFailoverController retries Live with updated key after auth_failed without stopping chunked capture", async () => {
+  const fake = setupFakeBrowser();
+  const states = [];
+  const modeEvents = [];
+  const finals = [];
+  const settingsRef = { current: { geminiKey: "expired-key" } };
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          const err = new Error("Gemini: temporarily unavailable (503)");
+          err.status = 503;
+          throw err;
+        }
+        if (settingsRef.current.geminiKey !== "valid-recovered-key") {
+          const err = new Error("API key invalid");
+          err.status = 401;
+          throw err;
+        }
+        return {
+          token: "recovered-live-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "Chunked speech while recovering.",
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+      onModeChange: (e) => modeEvents.push(e),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 3,
+      probeBackoffBaseMs: 5,
+      probeBackoffMaxMs: 10,
+      probeJitterRatio: 0,
+      sleep: async () => {},
+      liveOptions: { finalizationTimeoutMs: 20 },
+    },
+  );
+
+  try {
+    await controller.start();
+    const deadline = Date.now() + 2000;
+    while (controller.currentProbeState !== "auth_failed" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(controller.currentProbeState, "auth_failed");
+    assert.equal(controller.isFallbackActive, true);
+    assert.ok(!states.includes("stopped"));
+
+    // Submitting another invalid key keeps chunked recording active and returns auth_failed
+    settingsRef.current = { geminiKey: "still-invalid-key" };
+    const failedRetry = await controller.retryLiveNow();
+    assert.equal(failedRetry, false);
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(controller.currentProbeState, "auth_failed");
+    assert.ok(!states.includes("stopped"));
+
+    // Submitting a valid key completes Live handoff without stopping recording
+    settingsRef.current = { geminiKey: "valid-recovered-key" };
+    const recovered = await controller.retryLiveNow();
+    assert.equal(recovered, true);
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(controller.currentProbeState, "idle");
+    assert.ok(!states.includes("stopped"));
+    assert.equal(modeEvents.at(-1).activeMode, "live");
+    assert.equal(modeEvents.at(-1).fallbackActive, false);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
 
