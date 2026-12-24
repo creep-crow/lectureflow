@@ -120,6 +120,22 @@ check(
     .status === 404,
   "unknown classroom with meta=0 returns 404",
 );
+const largePage = await request(
+  "/api/classrooms/" + id + "?cursor=0&limit=1000",
+);
+check(
+  largePage.status === 200 &&
+    largePage.data.segments.length === 103 &&
+    largePage.data.nextCursor === null,
+  "transcript pagination with limit=1000 returns all 103 segments in one request",
+);
+for (const badLimit of ["0", "1001", "abc"]) {
+  check(
+    (await request("/api/classrooms/" + id + "?cursor=0&limit=" + badLimit))
+      .status === 400,
+    "invalid limit=" + badLimit + " rejected with 400",
+  );
+}
 await request("/api/classrooms/" + id + "/segments", {
   segments: [{ ...rows[0], chinese: "修订翻译" }],
 });

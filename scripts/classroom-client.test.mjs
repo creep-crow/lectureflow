@@ -2470,4 +2470,254 @@ test("api() classifies caller TimeoutError aborts as retryable ApiError(0), pres
   }
 });
 
+test("GET /api/classrooms/[id] validates optional limit (1..1000), defaults to 100, and keeps segments=0 as 0", async () => {
+  const zodUrl = import.meta.resolve("zod");
+  const calls = [];
+  globalThis.__testClassroomRouteCalls = calls;
+
+  const serverStubUrl = asModule(`
+    import { z } from ${JSON.stringify(zodUrl)};
+    export const identifier = z.string().min(1).max(128);
+    export function user() { return "owner-limit-test"; }
+    export function sameOrigin() {}
+    export async function body(req) { return req.json(); }
+    export function json(data, status = 200) {
+      return Response.json(data, { status });
+    }
+    export async function handle(action) {
+      try {
+        return await action();
+      } catch (e) {
+        if (e instanceof z.ZodError) {
+          return json({ error: "输入参数无效。" }, 400);
+        }
+        return json({ error: String(e) }, 500);
+      }
+    }
+  `);
+  const storeStubUrl = asModule(`
+    export async function readClassroom(owner, id, cursor, limit, includeMeta) {
+      globalThis.__testClassroomRouteCalls.push({ owner, id, cursor, limit, includeMeta });
+      return { segments: [], nextCursor: null };
+    }
+    export async function readClassroomPoll() { return { unchanged: true }; }
+    export async function saveNotes() { return {}; }
+    export async function renameClassroom() { return {}; }
+    export async function deleteClassroom() { return { deleted: true }; }
+  `);
+  const routeCode = (await compileTs("../app/api/classrooms/[id]/route.ts"))
+    .replaceAll('"zod"', JSON.stringify(zodUrl))
+    .replaceAll('"@/lib/server"', JSON.stringify(serverStubUrl))
+    .replaceAll('"@/lib/classroom-store"', JSON.stringify(storeStubUrl));
+  const route = await import(asModule(routeCode));
+  const ctx = { params: Promise.resolve({ id: "cls-limit-1" }) };
+
+  try {
+    // Default limit when omitted is 100
+    const defaultRes = await route.GET(
+      new Request("http://127.0.0.1:5173/api/classrooms/cls-limit-1"),
+      ctx,
+    );
+    assert.equal(defaultRes.status, 200);
+    assert.equal(calls.at(-1).limit, 100);
+    assert.equal(calls.at(-1).includeMeta, true);
+
+    // Explicit valid boundary values: 1 and 1000
+    for (const validLimit of [1, 250, 1000]) {
+      const res = await route.GET(
+        new Request(
+          `http://127.0.0.1:5173/api/classrooms/cls-limit-1?cursor=10&limit=${validLimit}&meta=0`,
+        ),
+        ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.deepEqual(calls.at(-1), {
+        owner: "owner-limit-test",
+        id: "cls-limit-1",
+        cursor: 10,
+        limit: validLimit,
+        includeMeta: false,
+      });
+    }
+
+    // segments=0 continues passing 0 regardless of omitted or valid limit
+    const segZeroRes = await route.GET(
+      new Request(
+        "http://127.0.0.1:5173/api/classrooms/cls-limit-1?segments=0",
+      ),
+      ctx,
+    );
+    assert.equal(segZeroRes.status, 200);
+    assert.equal(calls.at(-1).limit, 0);
+
+    const segZeroWithLimitRes = await route.GET(
+      new Request(
+        "http://127.0.0.1:5173/api/classrooms/cls-limit-1?segments=0&limit=1000",
+      ),
+      ctx,
+    );
+    assert.equal(segZeroWithLimitRes.status, 200);
+    assert.equal(calls.at(-1).limit, 0);
+
+    // Invalid limits are rejected with HTTP 400 without calling readClassroom
+    const countBeforeInvalid = calls.length;
+    for (const bad of ["0", "-1", "1001", "1.5", "abc", "", "1e2"]) {
+      const res = await route.GET(
+        new Request(
+          `http://127.0.0.1:5173/api/classrooms/cls-limit-1?cursor=0&limit=${encodeURIComponent(bad)}`,
+        ),
+        ctx,
+      );
+      assert.equal(
+        res.status,
+        400,
+        `expected HTTP 400 for limit=${JSON.stringify(bad)}, got ${res.status}`,
+      );
+    }
+    assert.equal(
+      calls.length,
+      countBeforeInvalid,
+      "invalid limit must not reach readClassroom",
+    );
+  } finally {
+    delete globalThis.__testClassroomRouteCalls;
+  }
+});
+
+test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), clamps pageSize, and avoids redundant slice copies", async () => {
+  const origFetch = globalThis.fetch;
+  const origSlice = Array.prototype.slice;
+  const allSegments = Array.from({ length: 3000 }, (_, i) => ({
+    seq: i + 1,
+    ...makeSegment(i),
+  }));
+
+  const requestedUrls = [];
+  globalThis.fetch = async (url) => {
+    const raw = String(url);
+    requestedUrls.push(raw);
+    const parsed = new URL(raw, "http://127.0.0.1:5173");
+    const cursor = Number(parsed.searchParams.get("cursor") || "0");
+    const limit = Number(parsed.searchParams.get("limit") || "100");
+    const includeMeta = parsed.searchParams.get("meta") !== "0";
+    const startIdx = cursor;
+    const pageSegments = allSegments.slice(startIdx, startIdx + limit);
+    const nextCursor =
+      startIdx + limit < allSegments.length
+        ? pageSegments[pageSegments.length - 1].seq
+        : null;
+    return jsonResponse(
+      includeMeta
+        ? {
+            classroom: makeClassroom(),
+            analyses: [],
+            segments: pageSegments,
+            nextCursor,
+          }
+        : {
+            segments: pageSegments,
+            nextCursor,
+          },
+    );
+  };
+
+  let sliceCopies = 0;
+  let trackSlice = false;
+  Array.prototype.slice = function (...args) {
+    if (trackSlice && args.length === 0 && this.length > 0 && this[0]?.english) {
+      sliceCopies += this.length;
+    }
+    return origSlice.apply(this, args);
+  };
+
+  try {
+    // 1. Without onProgress: 3 requests with limit=1000 and 0 segments.slice() copies
+    requestedUrls.length = 0;
+    sliceCopies = 0;
+    trackSlice = true;
+    const noProgressResult = await readFullClassroom("cls-1");
+    trackSlice = false;
+
+    assert.equal(noProgressResult.segments.length, 3000);
+    assert.equal(noProgressResult.nextCursor, null);
+    assert.deepEqual(requestedUrls, [
+      "/api/classrooms/cls-1?cursor=0&limit=1000",
+      "/api/classrooms/cls-1?cursor=1000&limit=1000&meta=0",
+      "/api/classrooms/cls-1?cursor=2000&limit=1000&meta=0",
+    ]);
+    assert.equal(
+      sliceCopies,
+      0,
+      "must not call segments.slice() when onProgress is omitted",
+    );
+
+    // 2. With onProgress: 3 requests, isolated intermediate snapshots, no copy on final page (cursor === null)
+    requestedUrls.length = 0;
+    sliceCopies = 0;
+    const snapshots = [];
+    trackSlice = true;
+    const withProgressResult = await readFullClassroom("cls-1", undefined, {
+      onProgress: (partial, info) => {
+        snapshots.push({ segments: partial.segments, info });
+      },
+    });
+    trackSlice = false;
+
+    assert.equal(withProgressResult.segments.length, 3000);
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(snapshots.length, 3);
+    assert.equal(snapshots[0].segments.length, 1000);
+    assert.equal(snapshots[0].info.complete, false);
+    assert.equal(snapshots[1].segments.length, 2000);
+    assert.equal(snapshots[1].info.complete, false);
+    assert.equal(snapshots[2].segments.length, 3000);
+    assert.equal(snapshots[2].info.complete, true);
+    assert.equal(
+      snapshots[2].segments,
+      withProgressResult.segments,
+      "final onProgress call must pass segments directly without an extra slice copy",
+    );
+    assert.equal(
+      sliceCopies,
+      3000,
+      "expected 1000 + 2000 = 3000 slice reference copies across 3 pages (0 on final page)",
+    );
+
+    // 3. pageSize clamping to [1, 1000]
+    for (const [input, expectedLimit] of [
+      [0, 1],
+      [-50, 1],
+      [250.9, 250],
+      [5000, 1000],
+      [Number.NaN, 1000],
+    ]) {
+      requestedUrls.length = 0;
+      const orig = globalThis.fetch;
+      globalThis.fetch = async (url) => {
+        requestedUrls.push(String(url));
+        return jsonResponse({
+          classroom: makeClassroom(),
+          analyses: [],
+          segments: [allSegments[0]],
+          nextCursor: null,
+        });
+      };
+      try {
+        await readFullClassroom("cls-1", undefined, { pageSize: input });
+        assert.equal(
+          requestedUrls[0],
+          `/api/classrooms/cls-1?cursor=0&limit=${expectedLimit}`,
+          `expected pageSize=${String(input)} to clamp to limit=${expectedLimit}`,
+        );
+      } finally {
+        globalThis.fetch = orig;
+      }
+    }
+  } finally {
+    Array.prototype.slice = origSlice;
+    globalThis.fetch = origFetch;
+  }
+});
+
+
 

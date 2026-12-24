@@ -3308,4 +3308,168 @@ test("LIKE and FTS5 search join grouped English fragments consistently across sp
   sqlite.close();
 });
 
+test("readClassroom with limit=1000 loads 3,000 segments in 3 pages (7 D1 statements) and preserves translation_group boundaries", async () => {
+  const executed = [];
+  const sqlite = await createMigratedDb((sql) => executed.push(sql));
+  const owner = "large-page-owner";
+  const c = await store.createClassroom(owner, "Three-Hour Lecture");
+
+  const insert = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  const segIds = Array.from({ length: 3000 }, (_, i) => `seg-${String(i).padStart(4, "0")}`);
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 3000; i++) {
+    insert.run(
+      segIds[i],
+      c.id,
+      owner,
+      i * 3600,
+      `Lecture sentence ${i}`,
+      `课堂句 ${i}`,
+      "[]",
+      null,
+    );
+  }
+  sqlite.exec("COMMIT");
+
+  // 1. Plain 3,000-segment load at limit=1000 -> 3 pages, 7 D1 statements (3 on page 1 + 2 on page 2 + 2 on page 3)
+  executed.length = 0;
+  let cursor = 0;
+  let pages = 0;
+  const loaded = [];
+  while (cursor !== null) {
+    const page = await store.readClassroom(owner, c.id, cursor, 1000, cursor === 0);
+    loaded.push(...page.segments);
+    cursor = page.nextCursor;
+    pages++;
+  }
+  assert.equal(pages, 3);
+  assert.equal(loaded.length, 3000);
+  assert.equal(
+    executed.length,
+    7,
+    `Expected 7 D1 statements across 3 pages of 1,000, got ${executed.length}`,
+  );
+
+  // 2. translation_group straddling the 1,000-segment boundary (indices 999, 1000, 1001) must not split
+  const crossGroupIds = [segIds[999], segIds[1000], segIds[1001]];
+  sqlite
+    .prepare(
+      "UPDATE segments SET chinese=?, translation_group=?, translation_anchor_id=? WHERE id=?",
+    )
+    .run("跨页合并译文", JSON.stringify(crossGroupIds), segIds[999], segIds[999]);
+  sqlite
+    .prepare(
+      "UPDATE segments SET chinese='', translation_group='[]', translation_anchor_id=? WHERE id IN (?, ?)",
+    )
+    .run(segIds[999], segIds[1000], segIds[1001]);
+
+  const page1 = await store.readClassroom(owner, c.id, 0, 1000, true);
+  assert.equal(
+    page1.segments.length,
+    1002,
+    "page 1 must include the 2 trailingGroupRemainder rows so the group does not split",
+  );
+  assert.deepEqual(page1.segments[999].translation_group, crossGroupIds);
+  assert.equal(page1.segments[1000].id, segIds[1000]);
+  assert.equal(page1.segments[1001].id, segIds[1001]);
+  assert.equal(page1.nextCursor, page1.segments[1001].seq);
+
+  const page2 = await store.readClassroom(owner, c.id, page1.nextCursor, 1000, false);
+  assert.equal(page2.segments[0].id, segIds[1002]);
+  assert.equal(page2.segments.length, 1000);
+
+  const page3 = await store.readClassroom(owner, c.id, page2.nextCursor, 1000, false);
+  assert.equal(page3.segments.length, 998);
+  assert.equal(page3.nextCursor, null);
+
+  const combinedIds = [
+    ...page1.segments,
+    ...page2.segments,
+    ...page3.segments,
+  ].map((s) => s.id);
+  assert.deepEqual(combinedIds, segIds);
+
+  sqlite.close();
+});
+
+test("readClassroomTranscriptForSummary executes 2 D1 statements using idx_segments_owner_classroom_seq for any lecture length", async () => {
+  const executed = [];
+  const sqlite = await createMigratedDb((sql) => executed.push(sql));
+  const owner = "summary-single-query-owner";
+  const otherOwner = "summary-other-owner";
+  const c = await store.createClassroom(owner, "Summary Single Query Lecture");
+
+  const insert = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 3000; i++) {
+    const id = `sum-seg-${String(i).padStart(4, "0")}`;
+    insert.run(
+      id,
+      c.id,
+      owner,
+      i * 3000,
+      `Summary source ${i}`,
+      `总结译文 ${i}`,
+      i === 0 ? JSON.stringify([id]) : "[]",
+      i === 0 ? id : null,
+    );
+  }
+  sqlite.exec("COMMIT");
+
+  executed.length = 0;
+  const result = await store.readClassroomTranscriptForSummary(owner, c.id);
+  assert.equal(result.classroom.id, c.id);
+  assert.equal(result.segments.length, 3000);
+  assert.equal(result.segments[0].id, "sum-seg-0000");
+  assert.deepEqual(result.segments[0].translation_group, ["sum-seg-0000"]);
+  assert.equal(result.segments[2999].id, "sum-seg-2999");
+  assert.deepEqual(result.segments[2999].translation_group, []);
+  assert.equal(
+    executed.length,
+    2,
+    `Expected exactly 2 D1 statements (1 ownership check + 1 segments query), got ${executed.length}:\n${executed.join("\n")}`,
+  );
+
+  // Verify the segments SELECT uses idx_segments_owner_classroom_seq without table scan or temp B-tree
+  const segmentsSql = executed[1];
+  const plan = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + segmentsSql)
+    .all()
+    .map((r) => r.detail);
+  assert.ok(
+    plan.some((line) =>
+      /SEARCH segments USING INDEX idx_segments_owner_classroom_seq \(owner=\? AND classroom_id=\?\)/i.test(
+        line,
+      ),
+    ),
+    `Expected segments query to use idx_segments_owner_classroom_seq:\n${plan.join("\n")}\nSQL: ${segmentsSql}`,
+  );
+  assert.ok(
+    !plan.some((line) => /\bSCAN segments\b|\bTEMP B-TREE\b/i.test(line)),
+    `Unexpected scan or temp B-tree in summary segments query:\n${plan.join("\n")}\nSQL: ${segmentsSql}`,
+  );
+
+  // Foreign owner and missing classroom fail with 404 after only 1 D1 statement (ownership check)
+  executed.length = 0;
+  await assert.rejects(
+    () => store.readClassroomTranscriptForSummary(otherOwner, c.id),
+    (err) => err.status === 404,
+  );
+  assert.equal(executed.length, 1);
+
+  executed.length = 0;
+  await assert.rejects(
+    () => store.readClassroomTranscriptForSummary(owner, crypto.randomUUID()),
+    (err) => err.status === 404,
+  );
+  assert.equal(executed.length, 1);
+
+  sqlite.close();
+});
+
+
 

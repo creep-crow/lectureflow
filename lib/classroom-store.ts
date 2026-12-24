@@ -1764,14 +1764,15 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const c = await classroom(owner, id);
-  const segments: Segment[] = [];
-  let cursor: number | null = 0;
-  while (cursor !== null) {
-    const page = await readClassroom(owner, id, cursor, 500, false);
-    segments.push(...page.segments);
-    cursor = page.nextCursor;
-  }
-  return { classroom: c, segments };
+  const rows = (
+    await db()
+      .prepare(
+        "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? ORDER BY seq",
+      )
+      .bind(owner, id)
+      .all<RawSegment>()
+  ).results;
+  return { classroom: c, segments: rows.map(parseSegmentRow) };
 }
 export async function saveAnalysis(
   owner: string,
