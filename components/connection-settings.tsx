@@ -4,6 +4,10 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  Eye,
+  EyeOff,
+  Info,
+  Lock,
   Play,
   RefreshCw,
   SlidersHorizontal,
@@ -86,6 +90,7 @@ export function ConnectionSettings({
   devices,
   locked,
   translationLocked,
+  geminiKeyRecovery,
   onApply,
   onClear,
 }: {
@@ -95,10 +100,18 @@ export function ConnectionSettings({
   devices: MediaDeviceInfo[];
   locked: boolean;
   translationLocked?: boolean;
+  geminiKeyRecovery?: boolean;
   onApply: (settings: Settings, shouldStart?: boolean) => void;
   onClear: () => Settings;
 }) {
+  const recoveryMode = Boolean(geminiKeyRecovery && locked);
+  const geminiKeyDisabled = locked && !recoveryMode;
   const translationDisabled = translationLocked ?? locked;
+  const submitLabel = recoveryMode
+    ? "保存密钥并重试实时转写"
+    : missingKeys
+      ? "保存并开始听讲"
+      : "保存并应用";
   const idPrefix = useId();
   const geminiKeyId = `${idPrefix}-gemini-key`;
   const geminiKeyErrorId = `${idPrefix}-gemini-key-error`;
@@ -140,10 +153,17 @@ export function ConnectionSettings({
       Partial<Record<FieldErrorKey, string>>
     >({}),
     [showKeys, setShowKeys] = useState(false),
+    [showGeminiKey, setShowGeminiKey] = useState(false),
     [advancedOpen, setAdvancedOpen] = useState(false),
     [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const requestVersion = useRef(0);
   const pendingUrlFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (recoveryMode) {
+      geminiKeyInputRef.current?.focus();
+    }
+  }, [recoveryMode]);
 
   useEffect(() => {
     if (advancedOpen && pendingUrlFocusRef.current) {
@@ -268,12 +288,20 @@ export function ConnectionSettings({
       <DialogDescription>
         Gemini 负责实时转写，所选接口负责翻译；课堂总结可在学习助手中使用 AI 助手完成。
       </DialogDescription>
-      {missingKeys && (
+      {recoveryMode ? (
+        <div className="setup-banner recovery-banner" role="status">
+          <Info size={16} aria-hidden="true" />
+          <span>
+            当前正在分段转写录音中。可在此更新 Google AI Studio API
+            Key，保存后将立即重试 Gemini Live 实时转写，无需停止听讲。
+          </span>
+        </div>
+      ) : missingKeys ? (
         <div className="setup-banner" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>{missingKeysMessage(missingKeys)}</span>
         </div>
-      )}
+      ) : null}
       <form
         className="connection-form"
         noValidate
@@ -281,6 +309,31 @@ export function ConnectionSettings({
           e.preventDefault();
           const nextErrors: Partial<Record<FieldErrorKey, string>> = {};
           const geminiKey = draft.geminiKey.trim();
+          if (recoveryMode) {
+            if (!geminiKey && !configured.gemini) {
+              nextErrors.geminiKey = "请填写 Google AI Studio API Key（Gemini）。";
+              setFieldErrors(nextErrors);
+              setError("");
+              geminiKeyInputRef.current?.focus();
+              return;
+            }
+            setFieldErrors({});
+            setError("");
+            try {
+              onApply(
+                {
+                  ...settings,
+                  geminiKey,
+                },
+                false,
+              );
+            } catch {
+              setError(
+                "浏览器未允许保存设置，请检查浏览器存储权限。当前填写内容仍保留在页面。",
+              );
+            }
+            return;
+          }
           if (missingKeys && !geminiKey && !configured.gemini) {
             nextErrors.geminiKey = "请填写 Google AI Studio API Key（Gemini）。";
           }
@@ -356,25 +409,47 @@ export function ConnectionSettings({
           <FieldLabel htmlFor={geminiKeyId}>
             Google AI Studio API Key
           </FieldLabel>
-          <input
-            ref={geminiKeyInputRef}
-            id={geminiKeyId}
-            type={showKeys ? "text" : "password"}
-            autoComplete="off"
-            disabled={locked}
-            aria-invalid={Boolean(fieldErrors.geminiKey) || undefined}
-            aria-describedby={
-              fieldErrors.geminiKey ? geminiKeyErrorId : undefined
+          <div
+            className={
+              "gemini-key-input-wrap" + (recoveryMode ? " is-recovery" : "")
             }
-            placeholder={
-              configured.gemini ? "服务端已配置，可留空" : "输入 Gemini API Key"
-            }
-            value={draft.geminiKey}
-            onChange={(e) => {
-              clearFieldError("geminiKey");
-              setDraft({ ...draft, geminiKey: e.target.value });
-            }}
-          />
+          >
+            <input
+              ref={geminiKeyInputRef}
+              id={geminiKeyId}
+              type={showGeminiKey ? "text" : "password"}
+              autoComplete="off"
+              disabled={geminiKeyDisabled}
+              aria-invalid={Boolean(fieldErrors.geminiKey) || undefined}
+              aria-describedby={
+                fieldErrors.geminiKey ? geminiKeyErrorId : undefined
+              }
+              placeholder={
+                configured.gemini ? "服务端已配置，可留空" : "输入 Gemini API Key"
+              }
+              value={draft.geminiKey}
+              onChange={(e) => {
+                clearFieldError("geminiKey");
+                setDraft({ ...draft, geminiKey: e.target.value });
+              }}
+            />
+            <button
+              type="button"
+              className="key-visibility-btn"
+              disabled={geminiKeyDisabled}
+              aria-label={
+                showGeminiKey ? "隐藏 Gemini API Key" : "显示 Gemini API Key"
+              }
+              aria-pressed={showGeminiKey}
+              onClick={() => setShowGeminiKey((prev) => !prev)}
+            >
+              {showGeminiKey ? (
+                <EyeOff size={16} aria-hidden="true" />
+              ) : (
+                <Eye size={16} aria-hidden="true" />
+              )}
+            </button>
+          </div>
           <FieldError id={geminiKeyErrorId} className="form-error">
             {fieldErrors.geminiKey}
           </FieldError>
@@ -383,7 +458,15 @@ export function ConnectionSettings({
           className="translation-settings"
           disabled={translationDisabled}
         >
-          <legend>翻译服务</legend>
+          <legend>
+            <span>翻译服务</span>
+            {recoveryMode && (
+              <span className="locked-badge">
+                <Lock size={11} aria-hidden="true" />
+                已锁定
+              </span>
+            )}
+          </legend>
           <div className="preset-row">
             <span className="preset-label">服务预设</span>
             <div className="provider-presets">
@@ -429,7 +512,11 @@ export function ConnectionSettings({
                 <input
                   type="checkbox"
                   checked={showKeys}
-                  onChange={(e) => setShowKeys(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setShowKeys(checked);
+                    setShowGeminiKey(checked);
+                  }}
                 />
                 显示密钥
               </label>
@@ -775,10 +862,17 @@ export function ConnectionSettings({
           </CollapsibleContent>
         </Collapsible>
         <p className="settings-help">
-          点击“{missingKeys ? "保存并开始听讲" : "保存并应用"}
+          点击“{submitLabel}
           ”后将同步保存到当前浏览器并立即生效；直接关闭不会修改已保存的设置。密钥仅保存在此浏览器本地存储，不写入课堂记录。
         </p>
-        {locked ? (
+        {recoveryMode ? (
+          <p className="settings-help recovery-lock-note">
+            <Lock size={13} aria-hidden="true" />
+            <span>
+              其他连接设置与录音参数在听讲期间已锁定，如需修改请先停止听讲。
+            </span>
+          </p>
+        ) : locked ? (
           <p className="settings-help">请先停止听讲后再更改连接设置。</p>
         ) : translationDisabled ? (
           <p className="settings-help">
@@ -790,14 +884,16 @@ export function ConnectionSettings({
           <button
             type="submit"
             className="primary-btn"
-            disabled={locked || fetching}
+            disabled={geminiKeyDisabled || fetching}
           >
-            {missingKeys ? (
+            {recoveryMode ? (
+              <RefreshCw size={15} aria-hidden="true" />
+            ) : missingKeys ? (
               <Play size={15} aria-hidden="true" />
             ) : (
               <Check size={15} aria-hidden="true" />
             )}
-            {missingKeys ? "保存并开始听讲" : "保存并应用"}
+            {submitLabel}
           </button>
           <AlertDialog
             open={clearConfirmOpen}

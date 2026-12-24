@@ -92,6 +92,18 @@ import {
   type Segment,
   type Analysis,
 } from "@/lib/classroom-types";
+export function maxSegmentOffset(
+  segments: readonly Pick<Segment, "offset_ms">[],
+): number {
+  let maxOffset = 0;
+  for (const segment of segments) {
+    const offset = clampSegmentOffset(segment.offset_ms);
+    if (offset > maxOffset) {
+      maxOffset = offset;
+    }
+  }
+  return maxOffset;
+}
 export type Settings = {
   geminiKey: string;
   deepseekKey: string;
@@ -517,7 +529,7 @@ export function useClassroom() {
       updateSegments(() => merged);
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
-      setElapsedBoundary(clampSegmentOffset(merged.at(-1)?.offset_ms || 0));
+      setElapsedBoundary(maxSegmentOffset(merged));
     },
     [
       applyAnalyses,
@@ -538,7 +550,12 @@ export function useClassroom() {
         translation_group: segment.translation_group,
       });
       const version = ++nextVersionRef.current;
-      const seq = ++nextSeqRef.current;
+      const existing = queue.current.get(normalized.id);
+      const sameClassroom = existing?.classroomId === classroomId;
+      const seq = sameClassroom ? existing.seq : ++nextSeqRef.current;
+      if (existing && !sameClassroom) {
+        queue.current.delete(normalized.id);
+      }
       const key = journalKey(classroomId, normalized.id);
       queue.current.set(normalized.id, {
         classroomId,
@@ -900,10 +917,9 @@ export function useClassroom() {
         if (id) {
           const pending = pendingForClassroom(id);
           if (pending.length) {
-            updateSegments(() => mergePendingSegments([], pending));
-            setElapsedBoundary(
-              clampSegmentOffset(pending.at(-1)?.segment.offset_ms || 0),
-            );
+            const merged = mergePendingSegments([], pending);
+            updateSegments(() => merged);
+            setElapsedBoundary(maxSegmentOffset(merged));
           }
         }
         report(e);
@@ -1112,10 +1128,7 @@ export function useClassroom() {
           applyAnalyses(full.analyses);
           setElapsedBoundary(
             clampSegmentOffset(
-              Math.max(
-                elapsedRef.current,
-                mergedSegments.at(-1)?.offset_ms || 0,
-              ),
+              Math.max(elapsedRef.current, maxSegmentOffset(mergedSegments)),
             ),
           );
           if (
@@ -1306,10 +1319,7 @@ export function useClassroom() {
               );
               updateSegments(() => mergedSegments);
               const syncedElapsed = clampSegmentOffset(
-                Math.max(
-                  previousElapsed,
-                  mergedSegments.at(-1)?.offset_ms || 0,
-                ),
+                Math.max(previousElapsed, maxSegmentOffset(mergedSegments)),
               );
               previousElapsed = syncedElapsed;
               previousElapsedRef.current = syncedElapsed;
@@ -1333,11 +1343,10 @@ export function useClassroom() {
                 setCurrent(merged);
               }
             } else {
-              const serverLast = refreshed.segments.at(-1)?.offset_ms;
-              if (serverLast !== undefined) {
+              if (refreshed.segments.length > 0) {
                 elapsedRef.current = Math.max(
                   elapsedRef.current,
-                  serverLast + 1000,
+                  maxSegmentOffset(refreshed.segments) + 1000,
                 );
               }
             }
@@ -1364,7 +1373,7 @@ export function useClassroom() {
         onFinal: (text: string, at?: number) => {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
-          const lastOffset = segmentsRef.current.at(-1)?.offset_ms ?? 0;
+          const lastOffset = maxSegmentOffset(segmentsRef.current);
           const deltaMs = started.current
             ? Math.max(0, (at ?? performance.now()) - started.current)
             : 0;
@@ -1891,10 +1900,7 @@ export function useClassroom() {
           updateSegments(() => syncedSegments);
           setElapsedBoundary(
             clampSegmentOffset(
-              Math.max(
-                elapsedRef.current,
-                syncedSegments.at(-1)?.offset_ms || 0,
-              ),
+              Math.max(elapsedRef.current, maxSegmentOffset(syncedSegments)),
             ),
           );
           const merged: Classroom = {
