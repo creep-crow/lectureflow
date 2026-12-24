@@ -43,6 +43,11 @@ const clientUrl = asModule(
     ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
   ]),
 );
+const exportRecoveryUrl = asModule(
+  await compileTs("../lib/export-recovery.ts", [
+    ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+  ]),
+);
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
 
 const recoveryBannerUrl = asModule(
@@ -86,6 +91,7 @@ const {
   toRecoveryError,
   isAuthRecoveryError,
 } = await import(clientUrl);
+const { ClassroomExportController } = await import(exportRecoveryUrl);
 const { guardClassroomLeave } = await import(navGuardUrl);
 const { RecoveryBanner } = await import(recoveryBannerUrl);
 const { default: ClassroomLink, NavigationGuardProvider } =
@@ -182,6 +188,283 @@ test("RecoveryBanner renders reconnect link on typed auth errors, retry button, 
   );
   assert.doesNotMatch(nonAuthHtml, /signin-with-chatgpt/);
   assert.match(nonAuthHtml, /aria-label="关闭提示"/);
+
+  // Secondary action button + disabled states for export failure recovery
+  const exportHtml = renderToStaticMarkup(
+    React.createElement(RecoveryBanner, {
+      error: {
+        message: "同步最新课堂数据失败，尚未导出文件。",
+        status: 504,
+      },
+      retryLabel: "重试导出",
+      retryDisabled: true,
+      onRetry: () => {},
+      secondaryLabel: "仍导出本地快照",
+      secondaryDisabled: true,
+      onSecondaryAction: () => {},
+      onDismiss: () => {},
+    }),
+  );
+  assert.match(exportHtml, />重试导出<\/button>/);
+  assert.match(exportHtml, />仍导出本地快照<\/button>/);
+  assert.match(exportHtml, /recovery-secondary-btn/);
+  assert.match(exportHtml, /disabled=""/);
+});
+
+test("ClassroomExportController clears stale state on switch and never downloads new classroom with stale:true", async () => {
+  let activeClassroomId = "course-a";
+  const controller = new ClassroomExportController({
+    getActiveClassroomId: () => activeClassroomId,
+  });
+  controller.setScope("course-a");
+
+  const delivered = [];
+  const courseAFallback = {
+    data: {
+      classroom: { title: "CourseA", notes: "Notes A" },
+      segments: [{ id: "seg-a1", offset_ms: 1000, english: "A", chinese: "甲" }],
+      analyses: [],
+    },
+    options: { stale: true },
+  };
+
+  // Fail export for CourseA
+  const failed = await controller.runExport({
+    classroomId: "course-a",
+    fallback: courseAFallback,
+    refresh: async () => {
+      throw new ApiError(504, "Gateway Timeout");
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  assert.equal(failed, null);
+  assert.equal(delivered.length, 0);
+  assert.equal(controller.getSnapshot().exporting, false);
+  assert.equal(controller.getSnapshot().errorClassroomId, "course-a");
+  assert.equal(controller.getSnapshot().canExportLocalSnapshot, true);
+  assert.equal(controller.getSnapshot().error?.status, 504);
+
+  // Switch to CourseB (simulating newClassroom("CourseB"))
+  activeClassroomId = "course-b";
+  controller.setScope("course-b");
+
+  assert.equal(controller.getSnapshot().exporting, false);
+  assert.equal(controller.getSnapshot().error, null);
+  assert.equal(controller.getSnapshot().errorClassroomId, null);
+  assert.equal(controller.getSnapshot().canExportLocalSnapshot, false);
+
+  // Clicking a stale local snapshot or retry callback after switching must be a no-op
+  assert.equal(controller.exportLocalSnapshot(), false);
+  assert.equal(await controller.retryExport(), null);
+  assert.equal(delivered.length, 0);
+});
+
+test("ClassroomExportController binds local snapshot download and retry to the originating snapshot", async () => {
+  let activeClassroomId = "course-a";
+  const controller = new ClassroomExportController({
+    getActiveClassroomId: () => activeClassroomId,
+  });
+  controller.setScope("course-a");
+
+  const delivered = [];
+  let refreshCalls = 0;
+  let shouldFail = true;
+  const courseAFallback = {
+    data: {
+      classroom: { title: "CourseA", notes: "Originating draft A" },
+      segments: [{ id: "seg-a1", offset_ms: 1000, english: "Hello A", chinese: "你好 A" }],
+      analyses: [],
+    },
+    options: { stale: true },
+  };
+
+  // Initial attempt fails -> banner shows recovery bound to CourseA
+  await controller.runExport({
+    classroomId: "course-a",
+    fallback: courseAFallback,
+    refresh: async () => {
+      refreshCalls += 1;
+      if (shouldFail) {
+        throw new ApiError(503, "Service Unavailable");
+      }
+      return {
+        data: {
+          classroom: { title: "CourseA Refreshed", notes: "Originating draft A" },
+          segments: [
+            { id: "seg-a1", offset_ms: 1000, english: "Hello A", chinese: "你好 A" },
+            { id: "seg-a2", offset_ms: 2000, english: "Fresh A", chinese: "最新 A" },
+          ],
+          analyses: [],
+        },
+      };
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  assert.equal(refreshCalls, 1);
+  assert.equal(delivered.length, 0);
+  assert.equal(controller.getSnapshot().canExportLocalSnapshot, true);
+
+  // Retry while still on CourseA succeeds and delivers originating classroom's fresh export
+  shouldFail = false;
+  const retried = await controller.retryExport();
+  assert.ok(retried);
+  assert.equal(refreshCalls, 2);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].data.classroom.title, "CourseA Refreshed");
+  assert.equal(delivered[0].options?.stale, undefined);
+  assert.equal(controller.getSnapshot().error, null);
+
+  // Fail again on CourseA, then explicitly export local snapshot -> delivers originating snapshot with stale:true
+  shouldFail = true;
+  await controller.runExport({
+    classroomId: "course-a",
+    fallback: courseAFallback,
+    refresh: async () => {
+      throw new ApiError(504, "Timeout");
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  assert.equal(controller.exportLocalSnapshot(), true);
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].data.classroom.title, "CourseA");
+  assert.equal(delivered[1].data.classroom.notes, "Originating draft A");
+  assert.equal(delivered[1].options?.stale, true);
+  assert.equal(controller.getSnapshot().error, null);
+  assert.equal(controller.getSnapshot().canExportLocalSnapshot, false);
+});
+
+test("ClassroomExportController guards late async completions (resolve and reject) across classroom switches", async () => {
+  let activeClassroomId = "course-a";
+  const controller = new ClassroomExportController({
+    getActiveClassroomId: () => activeClassroomId,
+  });
+  controller.setScope("course-a");
+
+  const delivered = [];
+  let resolveA;
+  const pendingA = new Promise((resolve) => {
+    resolveA = resolve;
+  });
+
+  // Start CourseA export (stays in-flight)
+  const runA = controller.runExport({
+    classroomId: "course-a",
+    fallback: {
+      data: { classroom: { title: "CourseA", notes: "" }, segments: [], analyses: [] },
+      options: { stale: true },
+    },
+    refresh: async (isCurrent) => {
+      await pendingA;
+      if (!isCurrent()) {
+        throw new Error("should not mutate stale classroom");
+      }
+      return {
+        data: { classroom: { title: "CourseA Fresh", notes: "" }, segments: [], analyses: [] },
+      };
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  assert.equal(controller.getSnapshot().exporting, true);
+
+  // Switch to CourseB while CourseA export is still in-flight
+  activeClassroomId = "course-b";
+  controller.setScope("course-b");
+  assert.equal(controller.getSnapshot().exporting, false);
+
+  // Start CourseB export while CourseA is still pending
+  let resolveB;
+  const pendingB = new Promise((resolve) => {
+    resolveB = resolve;
+  });
+  const runB = controller.runExport({
+    classroomId: "course-b",
+    fallback: {
+      data: { classroom: { title: "CourseB", notes: "" }, segments: [], analyses: [] },
+      options: { stale: true },
+    },
+    refresh: async () => {
+      await pendingB;
+      return {
+        data: { classroom: { title: "CourseB Fresh", notes: "" }, segments: [], analyses: [] },
+      };
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  assert.equal(controller.getSnapshot().exporting, true);
+
+  // CourseA finishes late -> must NOT download CourseA, must NOT set error, must NOT clear CourseB exporting!
+  resolveA();
+  assert.equal(await runA, null);
+  assert.equal(delivered.length, 0);
+  assert.equal(controller.getSnapshot().exporting, true);
+  assert.equal(controller.getSnapshot().error, null);
+
+  // CourseB finishes -> delivers CourseB and clears exporting
+  resolveB();
+  const resultB = await runB;
+  assert.ok(resultB);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].data.classroom.title, "CourseB Fresh");
+  assert.equal(controller.getSnapshot().exporting, false);
+
+  // Late rejection after switching to demo (null scope) must NOT surface an error banner
+  let rejectB2;
+  const pendingB2 = new Promise((_, reject) => {
+    rejectB2 = reject;
+  });
+  const runB2 = controller.runExport({
+    classroomId: "course-b",
+    fallback: {
+      data: { classroom: { title: "CourseB", notes: "" }, segments: [], analyses: [] },
+      options: { stale: true },
+    },
+    refresh: async () => {
+      await pendingB2;
+      return {
+        data: { classroom: { title: "CourseB", notes: "" }, segments: [], analyses: [] },
+      };
+    },
+    deliver: (payload) => delivered.push(payload),
+  });
+  activeClassroomId = null;
+  controller.setScope(null);
+  rejectB2(new ApiError(504, "Late timeout"));
+  assert.equal(await runB2, null);
+  assert.equal(controller.getSnapshot().error, null);
+  assert.equal(controller.getSnapshot().canExportLocalSnapshot, false);
+});
+
+test("Shared export state guards live workspace, hook, and detail page with classroom-scoped recovery", async () => {
+  const [hookSrc, homeSrc, detailSrc] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/[id]/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(hookSrc, /new ClassroomExportController\(/);
+  assert.match(hookSrc, /exportController\.setScope\(data\.classroom\.id\)/);
+  assert.match(hookSrc, /exportController\.setScope\(row\.id\)/);
+  assert.match(hookSrc, /exportController\.setScope\(null\)/);
+  assert.match(hookSrc, /const retryExport = useCallback\(/);
+  assert.match(hookSrc, /const exportLocalSnapshot = useCallback\(/);
+  assert.match(hookSrc, /options:\s*\{\s*stale:\s*true\s*\}/);
+  assert.doesNotMatch(hookSrc, /catch\s*\{\s*const existingIds/);
+
+  const exportingRefsInHome = homeSrc.match(/c\.exporting/g) || [];
+  assert.ok(
+    exportingRefsInHome.length >= 10,
+    `Expected all live workspace export controls and banner to bind c.exporting; found ${exportingRefsInHome.length}`,
+  );
+  assert.match(homeSrc, /onRetry=\{\s*exportBannerActive \? \(\) => void c\.retryExport\(\) : undefined/);
+  assert.match(homeSrc, /secondaryLabel=\{exportBannerActive \? "仍导出本地快照" : undefined\}/);
+  assert.match(homeSrc, /onSecondaryAction=\{\s*exportBannerActive \? \(\) => c\.exportLocalSnapshot\(\) : undefined/);
+  assert.match(homeSrc, /<NotesEditor[\s\S]*exporting=\{c\.exporting\}/);
+
+  assert.match(detailSrc, /new ClassroomExportController\(/);
+  assert.match(detailSrc, /exportController\.setScope\(id\)/);
+  assert.match(detailSrc, /onRetry=\{\s*exportBannerActive\s*\?\s*\(\) => void retryExport\(\)/);
+  assert.match(detailSrc, /const exportDisabled = loadingMore \|\| exporting;/);
+  assert.match(detailSrc, /<NotesEditor[\s\S]*exporting=\{exportDisabled\}/);
 });
 
 test("guardClassroomLeave enforces busy state alongside recording, translationPending, and unsaved", () => {

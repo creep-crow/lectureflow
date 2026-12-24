@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef } from "react";
-import { Download, RotateCcw, Save } from "lucide-react";
+import { Download, Loader2, RotateCcw, Save } from "lucide-react";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import {
   MAX_NOTES_LENGTH,
@@ -27,6 +27,7 @@ export type NotesEditorProps = {
   onSave: () => void | Promise<unknown>;
   onDiscard: () => void;
   onExport?: () => void;
+  exporting?: boolean;
   helpText?: string;
   ariaLabel?: string;
   placeholder?: string;
@@ -46,6 +47,7 @@ export function NotesEditor({
   onSave,
   onDiscard,
   onExport,
+  exporting = false,
   helpText,
   ariaLabel = "我的课堂笔记",
   placeholder = "记下疑问、关键词，或你的理解…",
@@ -178,10 +180,20 @@ export function NotesEditor({
             <button
               type="button"
               className="outline-btn"
+              disabled={exporting}
+              aria-busy={exporting || undefined}
               onClick={onExport}
             >
-              <Download size={13} aria-hidden="true" />
-              导出 Markdown
+              {exporting ? (
+                <Loader2
+                  size={13}
+                  className="summary-spinner"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Download size={13} aria-hidden="true" />
+              )}
+              {exporting ? "正在导出…" : "导出 Markdown"}
             </button>
           )}
         </div>
