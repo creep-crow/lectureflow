@@ -539,15 +539,19 @@ test("TranslationKeyPool drain() queues waiters during cooldown and dispose() ca
   }
 });
 
-test("TranslationKeyPool enforces maxWaitMs deadline across backoff and Retry-After on multi-key failover", async () => {
-  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+test("TranslationKeyPool enforces maxWaitMs deadline when backoff budget expires or single-key Retry-After exceeds maxWaitMs", async () => {
+  // Multi-key pool where normal jittered backoff itself exceeds maxWaitMs fails promptly without trying key-b.
+  const backoffPool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
     maxWaitMs: 10,
+    backoffBaseMs: 150,
+    backoffMaxMs: 150,
+    random: () => 1,
   });
   const startedKeys = [];
   const startedAt = Date.now();
   try {
     await assert.rejects(
-      pool.run(async (key) => {
+      backoffPool.run(async (key) => {
         startedKeys.push(key);
         throw Object.assign(new Error("rate limited"), {
           status: 429,
@@ -564,13 +568,203 @@ test("TranslationKeyPool enforces maxWaitMs deadline across backoff and Retry-Af
     assert.deepEqual(
       startedKeys,
       ["key-a"],
-      "key-b must not start when backoff/Retry-After exceeds maxWaitMs",
+      "key-b must not start when jittered backoff exceeds maxWaitMs",
     );
     assert.ok(
       elapsed < 100,
-      `pool.run() must fail promptly within maxWaitMs instead of waiting for retryAfterMs, took ${elapsed}ms`,
+      `pool.run() must fail promptly within maxWaitMs instead of waiting for backoff/retryAfterMs, took ${elapsed}ms`,
     );
   } finally {
+    backoffPool.dispose();
+  }
+
+  // Single-key pool where Retry-After exceeds maxWaitMs fails promptly with retryAt.
+  let clock = 1_000_000;
+  const singlePool = new TranslationKeyPool(["only-key"], 1, 30_000, {
+    maxWaitMs: 500,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+    now: () => clock,
+  });
+  try {
+    let attempts = 0;
+    await assert.rejects(
+      singlePool.run(async () => {
+        attempts++;
+        throw Object.assign(new Error("rate limited"), {
+          status: 429,
+          retryAfterMs: 8_000,
+        });
+      }),
+      (err) =>
+        err.status === 429 &&
+        err.retryable === true &&
+        err.retryAt === clock + 8_000 &&
+        err.retryAfterMs === 8_000,
+    );
+    assert.equal(attempts, 1);
+  } finally {
+    singlePool.dispose();
+  }
+});
+
+test("TranslationKeyPool preserves idle-key failover when a failed key returns Retry-After exceeding maxWaitMs", async () => {
+  let clock = 2_000_000;
+  const sleepDelays = [];
+  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+    maxWaitMs: 500,
+    backoffBaseMs: 100,
+    backoffMaxMs: 500,
+    retryAfterMaxMs: 10_000,
+    now: () => clock,
+    random: () => 0.5, // factor = 0.75 -> jittered = 75ms <= 500ms
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+      clock += ms;
+    },
+  });
+  const startedKeys = [];
+  try {
+    const result = await pool.run(async (key) => {
+      startedKeys.push(key);
+      if (key === "key-a") {
+        throw Object.assign(new Error("rate limited"), {
+          status: 429,
+          retryAfterMs: 8_000,
+        });
+      }
+      return `translated:${key}`;
+    });
+    assert.equal(result, "translated:key-b");
+    assert.deepEqual(startedKeys, ["key-a", "key-b"]);
+    assert.deepEqual(sleepDelays, [75]);
+
+    // key-a must remain cooled for its 8_000ms Retry-After, so the next call still routes to key-b.
+    assert.equal(await pool.run(async (key) => key), "key-b");
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("TranslationKeyPool wakes queued waiter when cooling sibling recovers while another key stays active", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+    maxWaitMs: 6_000,
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  let releaseKeyA;
+  const keyAGate = new Promise((resolve) => {
+    releaseKeyA = resolve;
+  });
+  try {
+    // Hold key-a active indefinitely while key-b enters a 2_000ms cooldown.
+    let keyAStarted = false;
+    const activeJob = pool.run(async (key) => {
+      assert.equal(key, "key-a");
+      keyAStarted = true;
+      await keyAGate;
+      return "done-a";
+    });
+    await Promise.resolve();
+    assert.equal(keyAStarted, true);
+
+    await assert.rejects(
+      pool.run(async (key) => {
+        assert.equal(key, "key-b");
+        throw Object.assign(new Error("429 on key-b"), {
+          status: 429,
+          retryAfterMs: 2_000,
+        });
+      }),
+      /429 on key-b/,
+    );
+
+    // Queue a waiter while key-a is active and key-b is cooling for 2_000ms.
+    let waiterKey = null;
+    const queuedJob = pool.run(async (key) => {
+      waiterKey = key;
+      return `acquired:${key}@${Date.now()}`;
+    });
+
+    // Just before cooldown expiry, waiter is still queued.
+    t.mock.timers.tick(1_999);
+    await Promise.resolve();
+    assert.equal(waiterKey, null);
+
+    // At cooldown expiry (2_000ms), wake timer fires and waiter acquires key-b without waiting for key-a.
+    t.mock.timers.tick(1);
+    const queuedResult = await queuedJob;
+    assert.equal(queuedResult, "acquired:key-b@1002000");
+
+    releaseKeyA();
+    assert.equal(await activeJob, "done-a");
+  } finally {
+    releaseKeyA();
+    pool.dispose();
+  }
+});
+
+test("TranslationKeyPool rejects mixed-state queued waiter promptly at maxWaitMs deadline when active key does not finish", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 2_000_000 });
+  const pool = new TranslationKeyPool(["key-a", "key-b"], 2, 30_000, {
+    maxWaitMs: 1_000,
+    maxAttempts: 1,
+    backoffBaseMs: 0,
+    backoffMaxMs: 0,
+  });
+  let releaseKeyA;
+  const keyAGate = new Promise((resolve) => {
+    releaseKeyA = resolve;
+  });
+  try {
+    const activeJob = pool.run(async (key) => {
+      assert.equal(key, "key-a");
+      await keyAGate;
+      return "done-a";
+    });
+
+    await assert.rejects(
+      pool.run(async (key) => {
+        assert.equal(key, "key-b");
+        throw Object.assign(new Error("429 on key-b"), {
+          status: 429,
+          retryAfterMs: 5_000,
+        });
+      }),
+      /429 on key-b/,
+    );
+
+    // Queue a waiter whose deadline (1_000ms) is earlier than key-b's cooldown (5_000ms).
+    let settled = false;
+    const queuedJob = pool.run(async () => "should-not-run").catch((err) => {
+      settled = true;
+      throw err;
+    });
+
+    // Before deadline, waiter remains queued in case key-a finishes early.
+    t.mock.timers.tick(999);
+    await Promise.resolve();
+    assert.equal(settled, false);
+
+    // At deadline (1_000ms), waiter rejects promptly with retryAt pointing to key-b's cooldown.
+    t.mock.timers.tick(1);
+    await assert.rejects(
+      queuedJob,
+      (err) =>
+        err.name === "TranslationKeyPoolError" &&
+        err.status === 429 &&
+        err.retryable === true &&
+        err.retryAt === 2_005_000 &&
+        err.retryAfterMs === 4_000,
+    );
+    assert.equal(Date.now(), 2_001_000);
+
+    releaseKeyA();
+    assert.equal(await activeJob, "done-a");
+  } finally {
+    releaseKeyA();
     pool.dispose();
   }
 });

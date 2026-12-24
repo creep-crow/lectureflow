@@ -459,6 +459,8 @@ async function mountUseClassroom({
   readFullClassroomImpl,
   refreshClassroomIfStaleImpl,
   downloadClassroomImpl,
+  downloadImpl,
+  refreshImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
 }) {
@@ -481,18 +483,22 @@ async function mountUseClassroom({
     export function useEffect(fn, deps) { return runtime.useEffect(fn, deps); }
     export function useCallback(fn, deps) { return runtime.useCallback(fn, deps); }
     export function useMemo(fn, deps) { return runtime.useMemo(fn, deps); }
-    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
+    export function useSyncExternalStore(sub, getSnap) {
+      const [, setTick] = runtime.useState(0);
+      runtime.useEffect(() => sub(() => setTick((t) => t + 1)), [sub]);
+      return getSnap();
+    }
   `);
 
   const clientStubUrl = asModule(`
     let apiFn;
     let readFullFn;
-    let refreshFn;
     let downloadFn;
+    let refreshFn;
     export function __setApi(fn) { apiFn = fn; }
     export function __setReadFull(fn) { readFullFn = fn; }
-    export function __setRefresh(fn) { refreshFn = fn; }
     export function __setDownload(fn) { downloadFn = fn; }
+    export function __setRefresh(fn) { refreshFn = fn; }
     export class ApiError extends Error {
       constructor(status, message, meta) {
         super(message);
@@ -818,10 +824,18 @@ async function mountUseClassroom({
     `);
   }
 
+  const exportRecoveryStubUrl = asModule(
+    (await compileTs("../lib/export-recovery.ts")).replace(
+      'from "./classroom-client"',
+      `from ${JSON.stringify(clientStubUrl)}`,
+    ),
+  );
+
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
+    ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
     ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(resolvedNotesHookUrl)}`],
     ['from "@/lib/local-journal"', `from ${JSON.stringify(localJournalStubUrl)}`],
     ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
@@ -873,8 +887,10 @@ async function mountUseClassroom({
   const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
   if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
-  if (refreshClassroomIfStaleImpl) clientMod.__setRefresh(refreshClassroomIfStaleImpl);
-  if (downloadClassroomImpl) clientMod.__setDownload(downloadClassroomImpl);
+  const resolvedRefresh = refreshClassroomIfStaleImpl ?? refreshImpl;
+  const resolvedDownload = downloadClassroomImpl ?? downloadImpl;
+  if (resolvedRefresh) clientMod.__setRefresh(resolvedRefresh);
+  if (resolvedDownload) clientMod.__setDownload(resolvedDownload);
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -2727,7 +2743,7 @@ test("abortStandby() clears handoffInProgress and starts reconnect() if active a
   }
 });
 
-test("useClassroom cancels stale exports on classroom switch and binds fallback snapshots to the original classroom", async () => {
+test("useClassroom cancels stale exports on classroom switch and unmount, and binds explicit fallback snapshots to the original classroom", async () => {
   const classroomA = {
     id: "cls-a",
     title: "Course A",
@@ -2789,6 +2805,7 @@ test("useClassroom cancels stale exports on classroom switch and binds fallback 
 
   const pendingRefreshes = [];
   const downloads = [];
+  const dialogPayloads = [];
 
   const harness = await mountUseClassroom({
     apiImpl: async (path, options) => {
@@ -2819,8 +2836,10 @@ test("useClassroom cancels stale exports on classroom switch and binds fallback 
     await tick(2);
     assert.equal(harness.current.current?.id, "cls-a");
 
-    // 1. Start export on A, switch to B, then reject A's refresh request.
-    const exportAPromise = harness.current.prepareExportData();
+    // 1. Start dialog export on A, switch to B, then reject A's refresh request.
+    const exportAPromise = harness.current.exportClassroom((payload) => {
+      dialogPayloads.push(payload);
+    });
     await tick();
     assert.equal(pendingRefreshes.length, 1);
     assert.equal(pendingRefreshes[0].classroomId, "cls-a");
@@ -2838,11 +2857,15 @@ test("useClassroom cancels stale exports on classroom switch and binds fallback 
 
     pendingRefreshes[0].reject(new Error("network failed"));
     const staleResult = await exportAPromise;
+    await tick();
     assert.equal(
       staleResult,
       null,
       "stale export for A must resolve to null instead of returning B's analyses under A's title",
     );
+    assert.equal(dialogPayloads.length, 0);
+    assert.equal(harness.current.exportError, null);
+    assert.equal(harness.current.exportLocalSnapshot(), false);
 
     // 2. Start exportClassroom() on B, switch to newClassroom("Course C"), reject B's refresh.
     const downloadBPromise = harness.current.exportClassroom();
@@ -2867,28 +2890,196 @@ test("useClassroom cancels stale exports on classroom switch and binds fallback 
       "cancelled exportClassroom must not trigger a download",
     );
 
-    // 3. Switch back to B, stay on B, reject refresh -> returns B's snapshot marked stale.
+    // 3. Switch back to B, stay on B, reject refresh -> requires explicit confirmation via exportLocalSnapshot.
     await harness.current.loadClassroom("cls-b");
     await tick(2);
-    const fallbackBPromise = harness.current.prepareExportData();
+    const fallbackBPromise = harness.current.exportClassroom((payload) => {
+      dialogPayloads.push(payload);
+    });
     await tick();
     assert.equal(pendingRefreshes.length, 3);
     assert.equal(pendingRefreshes[2].classroomId, "cls-b");
 
     pendingRefreshes[2].reject(new Error("offline"));
-    const fallbackB = await fallbackBPromise;
-    assert.ok(fallbackB, "staying on B should return B's local fallback snapshot");
-    assert.equal(fallbackB.classroom.title, "Course B");
-    assert.equal(fallbackB.stale, true);
+    const failedResult = await fallbackBPromise;
+    await tick();
+    assert.equal(failedResult, null, "refresh failure must not silently deliver stale data");
+    assert.equal(dialogPayloads.length, 0, "dialog must not open without explicit stale confirmation");
+    assert.ok(harness.current.exportError, "exportError must be set so user can retry or confirm local snapshot");
+
+    assert.equal(harness.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(dialogPayloads.length, 1);
+    const fallbackB = dialogPayloads[0];
+    assert.equal(fallbackB.data.classroom.title, "Course B");
+    assert.equal(fallbackB.options?.stale, true);
     assert.deepEqual(
-      fallbackB.segments.map((s) => s.id),
+      fallbackB.data.segments.map((s) => s.id),
       ["b1"],
     );
     assert.deepEqual(
-      fallbackB.analyses.map((a) => a.title),
+      fallbackB.data.analyses.map((a) => a.title),
       ["Analysis B"],
     );
+
+    // 4. Start export on B, then unmount -> must abort in-flight signal.
+    const unmountPromise = harness.current.exportClassroom();
+    await tick();
+    assert.equal(pendingRefreshes.length, 4);
+    assert.equal(pendingRefreshes[3].signal?.aborted, false);
+    harness.unmount();
+    assert.equal(
+      pendingRefreshes[3].signal?.aborted,
+      true,
+      "unmount must abort in-flight export request",
+    );
+    pendingRefreshes[3].reject(new Error("aborted"));
+    await unmountPromise;
+    assert.equal(downloads.length, 0);
   } finally {
     harness.unmount();
+  }
+});
+
+test("useClassroom scopes export recovery to classroom across newClassroom switch, late completion, and reusable delivery", async () => {
+  const downloads = [];
+  let refreshMode = "fail";
+  let pendingRefreshResolve = null;
+  let pendingRefreshReject = null;
+  let nextClassroomNum = 0;
+
+  const h = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        nextClassroomNum += 1;
+        return {
+          id: `cls-${nextClassroomNum}`,
+          title: body.title,
+          notes: "",
+          created_at: "2026-01-01T00:00:00Z",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      if (refreshMode === "fail") {
+        const err = new Error("Gateway Timeout");
+        err.status = 504;
+        throw err;
+      }
+      if (refreshMode === "pending-resolve") {
+        return await new Promise((resolve) => {
+          pendingRefreshResolve = () =>
+            resolve({
+              changed: false,
+              segmentsReloaded: false,
+              classroom,
+              segments,
+              analyses,
+            });
+        });
+      }
+      if (refreshMode === "pending-reject") {
+        return await new Promise((_, reject) => {
+          pendingRefreshReject = () => {
+            const err = new Error("Late 504");
+            err.status = 504;
+            reject(err);
+          };
+        });
+      }
+      return {
+        changed: false,
+        segmentsReloaded: false,
+        classroom,
+        segments,
+        analyses,
+      };
+    },
+  });
+
+  try {
+    await tick();
+
+    // 1. Create CourseA and fail its export
+    await h.current.newClassroom("CourseA");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseA");
+
+    refreshMode = "fail";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.exportError?.status, 504);
+
+    // 2. Switch via newClassroom("CourseB") -> stale exportError clears immediately
+    await h.current.newClassroom("CourseB");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseB");
+    assert.equal(h.current.exportError, null);
+
+    // Invoking exportLocalSnapshot() or retryExport() after switch must NOT download CourseB
+    assert.equal(h.current.exportLocalSnapshot(), false);
+    assert.equal(await h.current.retryExport(), null);
+    await tick();
+    assert.equal(downloads.length, 0);
+
+    // 3. Fail export on CourseB with custom deliver (reusable by #86), then fallback
+    const customDelivered = [];
+    await h.current.exportClassroom((payload) => customDelivered.push(payload));
+    await tick();
+    assert.equal(h.current.exportError?.status, 504);
+    assert.equal(customDelivered.length, 0);
+    assert.equal(h.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(customDelivered.length, 1);
+    assert.equal(customDelivered[0].data.classroom.title, "CourseB");
+    assert.equal(customDelivered[0].options?.stale, true);
+    assert.equal(h.current.exportError, null);
+
+    // 4. Late completion (resolve): start export on CourseB, switch to CourseC, resolve CourseB late
+    refreshMode = "pending-resolve";
+    const lateResolvePromise = h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exporting, true);
+
+    await h.current.newClassroom("CourseC");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseC");
+    assert.equal(h.current.exporting, false);
+
+    pendingRefreshResolve();
+    await lateResolvePromise;
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.exportError, null);
+
+    // 5. Late completion (reject): start export on CourseC, switch to demo, reject CourseC late
+    refreshMode = "pending-reject";
+    const lateRejectPromise = h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exporting, true);
+
+    await h.current.showDemo();
+    await tick();
+    assert.equal(h.current.demo, true);
+    assert.equal(h.current.exporting, false);
+
+    pendingRefreshReject();
+    await lateRejectPromise;
+    await tick();
+    assert.equal(h.current.exportError, null);
+    assert.equal(downloads.length, 0);
+  } finally {
+    h.unmount();
   }
 });

@@ -105,8 +105,9 @@ export default function Home() {
     [exportDialog, setExportDialog] = useState<{
       sessionKey: string | null;
       data: ClassroomExportData | null;
+      partial?: boolean;
+      stale?: boolean;
     }>({ sessionKey: null, data: null }),
-    [exportLoading, setExportLoading] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
@@ -393,7 +394,8 @@ export default function Home() {
     c.notesErrorInfo !== dismissedNotesError
       ? c.notesErrorInfo
       : null;
-  const bannerError = c.errorInfo ?? notesAuthError;
+  const exportBannerActive = Boolean(c.exportError);
+  const bannerError = c.exportError ?? c.errorInfo ?? notesAuthError;
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" +
     encodeURIComponent(
@@ -807,9 +809,29 @@ export default function Home() {
             setDismissedNotesError(null);
             void c.reauthenticate();
           }}
+          retryLabel={
+            exportBannerActive
+              ? c.exporting
+                ? "正在重试…"
+                : "重试导出"
+              : undefined
+          }
+          retryDisabled={exportBannerActive ? c.exporting : undefined}
+          onRetry={
+            exportBannerActive ? () => void c.retryExport() : undefined
+          }
+          secondaryLabel={exportBannerActive ? "仍导出本地快照" : undefined}
+          secondaryDisabled={exportBannerActive ? c.exporting : undefined}
+          onSecondaryAction={
+            exportBannerActive ? () => c.exportLocalSnapshot() : undefined
+          }
           onDismiss={() => {
-            if (c.errorInfo) c.setError("");
-            if (notesAuthError) setDismissedNotesError(notesAuthError);
+            if (exportBannerActive) {
+              c.clearExportError();
+            } else {
+              if (c.errorInfo) c.setError("");
+              if (notesAuthError) setDismissedNotesError(notesAuthError);
+            }
           }}
         />
         {c.journalStorageState === "unavailable" && !c.demo && (
@@ -820,10 +842,20 @@ export default function Home() {
             <button
               type="button"
               className="outline-btn"
-              onClick={c.exportClassroom}
+              disabled={c.exporting}
+              aria-busy={c.exporting || undefined}
+              onClick={() => void c.exportClassroom()}
             >
-              <Download size={14} aria-hidden="true" />
-              导出 Markdown
+              {c.exporting ? (
+                <Loader2
+                  size={14}
+                  className="summary-spinner"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Download size={14} aria-hidden="true" />
+              )}
+              {c.exporting ? "正在导出…" : "导出 Markdown"}
             </button>
           </div>
         )}
@@ -926,10 +958,11 @@ export default function Home() {
           </button>
           <button
             className="icon-btn"
-            title="导出课堂"
-            aria-label="导出课堂"
+            title={c.exporting ? "正在导出…" : "导出课堂"}
+            aria-label={c.exporting ? "正在导出课堂" : "导出课堂"}
+            aria-busy={c.exporting || undefined}
             disabled={
-              exportLoading ||
+              c.exporting ||
               (!c.segments.length &&
                 !c.notes &&
                 !(
@@ -937,23 +970,27 @@ export default function Home() {
                   c.quarantined.some((item) => item.classroomId === c.current?.id)
                 ))
             }
-            onClick={async () => {
-              if (exportLoading) return;
+            onClick={() => {
               const targetSessionKey = announcementSessionKey;
-              setExportLoading(true);
-              try {
-                const prepared = await c.prepareExportData();
-                if (!prepared) return;
+              void c.exportClassroom((payload) => {
                 setExportDialog({
                   sessionKey: targetSessionKey,
-                  data: prepared,
+                  data: payload.data,
+                  partial: payload.options?.partial,
+                  stale: payload.options?.stale,
                 });
-              } finally {
-                setExportLoading(false);
-              }
+              });
             }}
           >
-            <Download size={18} aria-hidden="true" />
+            {c.exporting ? (
+              <Loader2
+                size={18}
+                className="summary-spinner"
+                aria-hidden="true"
+              />
+            ) : (
+              <Download size={18} aria-hidden="true" />
+            )}
           </button>
         </section>
         <div
@@ -971,10 +1008,6 @@ export default function Home() {
                 <CopyTranscriptButton
                   segments={c.segments}
                   showTranslation={translation}
-                  resolveSegments={async () => {
-                    const prepared = await c.prepareExportData();
-                    return prepared ? prepared.segments : null;
-                  }}
                   onError={c.setError}
                 />
                 <label className="toggle-label">
@@ -1162,7 +1195,15 @@ export default function Home() {
                 {c.current &&
                   c.quarantined.some(
                     (item) => item.classroomId === c.current?.id,
-                  ) && <button onClick={c.exportClassroom}>导出备份</button>}
+                  ) && (
+                    <button
+                      disabled={c.exporting}
+                      aria-busy={c.exporting || undefined}
+                      onClick={() => void c.exportClassroom()}
+                    >
+                      {c.exporting ? "正在导出…" : "导出备份"}
+                    </button>
+                  )}
                 {c.quarantined.some(
                   (item) => !c.current || item.classroomId !== c.current.id,
                 ) && (
@@ -1198,10 +1239,20 @@ export default function Home() {
                         <button
                           type="button"
                           className="outline-btn"
-                          onClick={c.exportClassroom}
+                          disabled={c.exporting}
+                          aria-busy={c.exporting || undefined}
+                          onClick={() => void c.exportClassroom()}
                         >
-                          <Download size={13} aria-hidden="true" />
-                          导出当前课堂备份
+                          {c.exporting ? (
+                            <Loader2
+                              size={13}
+                              className="summary-spinner"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Download size={13} aria-hidden="true" />
+                          )}
+                          {c.exporting ? "正在导出…" : "导出当前课堂备份"}
                         </button>
                       )}
                     {c.quarantined.some(
@@ -1550,7 +1601,8 @@ export default function Home() {
                     disabled={c.busy}
                     onSave={c.saveNotes}
                     onDiscard={c.discardNotes}
-                    onExport={c.exportClassroom}
+                    onExport={() => void c.exportClassroom()}
+                    exporting={c.exporting}
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (
@@ -1645,6 +1697,16 @@ export default function Home() {
           exportDialog.sessionKey === announcementSessionKey
             ? exportDialog.data
             : null
+        }
+        partial={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.partial
+            : undefined
+        }
+        stale={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.stale
+            : undefined
         }
         defaultLanguage={translation ? "bilingual" : "en"}
         onError={c.setError}

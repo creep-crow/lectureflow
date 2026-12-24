@@ -669,6 +669,12 @@ test("archived record view blocks summary generation when notes.flush() returns 
     export function CopyTranscriptButton() { return null; }
   `);
 
+  const exportRecoveryUrl = asModule(
+    await compileModule("lib/export-recovery.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(recordClientShimUrl)}`],
+    ]),
+  );
+
   const recordPageUrl = asModule(
     await compileModule(
       "app/records/[id]/page.tsx",
@@ -694,6 +700,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
         ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
         ['"@/lib/classroom-client"', JSON.stringify(recordClientShimUrl)],
+        ['"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl)],
         ['"@/lib/reauth"', JSON.stringify(reauthUrl)],
         ['"@/lib/semantic-translation"', JSON.stringify(semanticTranslationUrl)],
         ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
