@@ -1371,6 +1371,7 @@ export class GeminiLive {
     else this.tokenAbort = controller;
     return new Promise((resolve, reject) => {
       let settled = false;
+      let tokenTimer: ReturnType<typeof setTimeout> | undefined;
       const onAbort = (error: Error) => {
         controller.abort(error);
         finish(() => reject(error));
@@ -1378,6 +1379,10 @@ export class GeminiLive {
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
+        if (tokenTimer !== undefined) {
+          clearTimeout(tokenTimer);
+          tokenTimer = undefined;
+        }
         if (isHandoff) {
           if (this.standbyTokenAbort === controller)
             this.standbyTokenAbort = undefined;
@@ -1391,6 +1396,14 @@ export class GeminiLive {
       };
       if (isHandoff) this.standbyReject = onAbort;
       else this.connectingReject = onAbort;
+      tokenTimer = setTimeout(() => {
+        const timeoutError = new Error(
+          isHandoff
+            ? "Gemini 备用会话令牌获取超时，请检查网络后重试。"
+            : "Gemini 实时会话令牌获取超时，请检查网络后重试。",
+        );
+        onAbort(timeoutError);
+      }, this.options.connectTimeoutMs);
       Promise.resolve()
         .then(() => this.callbacks.token(controller.signal))
         .then(
@@ -1595,6 +1608,14 @@ export class GeminiLive {
     }
     this.handoffInProgress = false;
     this.handoffOverlap = [];
+    if (
+      this.active &&
+      !this.stopping &&
+      !this.reconnecting &&
+      (!this.ready || this.socket?.readyState !== WebSocket.OPEN)
+    ) {
+      void this.reconnect();
+    }
   }
   private async openStandbySocket(usedHandle?: string): Promise<void> {
     const session = await this.fetchToken(true);
