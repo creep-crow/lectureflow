@@ -350,11 +350,22 @@ export async function api<T>(
     attempt.cleanup();
   }
 }
+const DEFAULT_CLASSROOM_PAGE_SIZE = 400;
+const MAX_CLASSROOM_PAGE_SIZE = 1000;
+function normalizeClassroomPageSize(pageSize?: number): number {
+  if (typeof pageSize !== "number" || Number.isNaN(pageSize)) {
+    return DEFAULT_CLASSROOM_PAGE_SIZE;
+  }
+  if (pageSize <= 1) return 1;
+  if (pageSize >= MAX_CLASSROOM_PAGE_SIZE) return MAX_CLASSROOM_PAGE_SIZE;
+  return Math.trunc(pageSize);
+}
 export type ReadFullClassroomOptions = {
   onProgress?: (
     partial: ClassroomData,
     info: { pagesLoaded: number; complete: boolean },
   ) => void;
+  pageSize?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -400,6 +411,7 @@ export async function readFullClassroom(
   signal?: AbortSignal,
   options: ReadFullClassroomOptions = {},
 ): Promise<ClassroomData> {
+  const pageSize = normalizeClassroomPageSize(options.pageSize);
   const maxRetries = Math.max(0, options.maxRetries ?? 3);
   const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 300);
   const retryMaxDelayMs = Math.max(
@@ -422,7 +434,7 @@ export async function readFullClassroom(
       : undefined;
   do {
     const currentCursor: number = cursor;
-    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}${currentCursor > 0 ? "&meta=0" : ""}`;
+    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}&limit=${pageSize}${currentCursor > 0 ? "&meta=0" : ""}`;
     let page: ClassroomPage | undefined;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -460,15 +472,17 @@ export async function readFullClassroom(
     segments.push(...page.segments);
     cursor = page.nextCursor;
     pagesLoaded++;
-    options.onProgress?.(
-      {
-        classroom,
-        segments: segments.slice(),
-        analyses: analyses!,
-        nextCursor: cursor,
-      },
-      { pagesLoaded, complete: cursor === null },
-    );
+    if (options.onProgress) {
+      options.onProgress(
+        {
+          classroom,
+          segments: segments.slice(),
+          analyses: analyses!,
+          nextCursor: cursor,
+        },
+        { pagesLoaded, complete: cursor === null },
+      );
+    }
   } while (cursor !== null);
   return {
     classroom: classroom!,

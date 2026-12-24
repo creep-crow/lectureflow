@@ -72,13 +72,23 @@ export const GET = (req: Request, ctx: Context) =>
       .int()
       .nonnegative()
       .parse(url.searchParams.get("cursor") || 0);
+    const limitParam = url.searchParams.get("limit");
+    const requestedLimit =
+      limitParam === null
+        ? 100
+        : z
+            .string()
+            .regex(/^\d+$/)
+            .transform(Number)
+            .pipe(z.number().int().min(1).max(1000))
+            .parse(limitParam);
     const includeMeta = url.searchParams.get("meta") !== "0";
     return json(
       await readClassroom(
         owner,
         id,
         cursor,
-        segmentsParam === "0" ? 0 : 100,
+        segmentsParam === "0" ? 0 : requestedLimit,
         includeMeta,
       ),
     );

@@ -959,6 +959,41 @@ type RawSegment = Omit<Segment, "translation_group"> & {
 };
 const ANALYSES_LIMIT = 100;
 const MAX_TRANSLATION_GROUP_SIZE = 20;
+const SAFE_SEGMENT_QUERY_LIMIT = 400;
+const MAX_CLASSROOM_PAGE_LIMIT = 1000;
+const MAX_CLASSROOM_PAGE_BYTES = 16 * 1024 * 1024;
+
+function estimateUtf8Bytes(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function estimateSegmentRowBytes(row: RawSegment): number {
+  const tgBytes =
+    typeof row.translation_group === "string"
+      ? estimateUtf8Bytes(row.translation_group)
+      : row.translation_group.reduce((sum, item) => sum + item.length + 3, 2);
+  return (
+    estimateUtf8Bytes(row.english) +
+    estimateUtf8Bytes(row.chinese) +
+    row.id.length +
+    tgBytes +
+    64
+  );
+}
 
 function parseSegmentRow(s: RawSegment): Segment {
   return {
@@ -1002,71 +1037,123 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
-  const segmentsStmt =
-    limit > 0
-      ? d1
-          .prepare(
-            "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE classroom_id=? AND owner=? AND seq>? ORDER BY seq LIMIT ?",
-          )
-          .bind(id, owner, cursor, limit + 1)
-      : null;
+  const effectiveLimit =
+    Number.isFinite(limit) && limit > 0
+      ? Math.min(Math.max(1, Math.trunc(limit)), MAX_CLASSROOM_PAGE_LIMIT)
+      : 0;
 
   let c: Classroom | undefined;
   let analyses: Analysis[] | undefined;
-  let segRows: RawSegment[] = [];
+  const segments: Segment[] = [];
+  let more = false;
 
-  if (includeMeta) {
-    const classroomStmt = d1
-      .prepare(
-        "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
-      )
-      .bind(id, owner);
-    const analysesStmt = d1
-      .prepare(
-        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-      )
-      .bind(id, owner, ANALYSES_LIMIT);
-    const batch = segmentsStmt
-      ? await d1.batch([classroomStmt, segmentsStmt, analysesStmt])
-      : await d1.batch([classroomStmt, analysesStmt]);
-    c = batch[0].results[0] as Classroom | undefined;
-    if (!c) throw new HttpError(404, "未找到课堂。");
-    if (segmentsStmt) {
-      segRows = batch[1].results as RawSegment[];
-      analyses = batch[2].results as Analysis[];
-    } else {
+  if (effectiveLimit === 0) {
+    if (includeMeta) {
+      const classroomStmt = d1
+        .prepare(
+          "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
+      const analysesStmt = d1
+        .prepare(
+          "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        )
+        .bind(id, owner, ANALYSES_LIMIT);
+      const batch = await d1.batch([classroomStmt, analysesStmt]);
+      c = batch[0].results[0] as Classroom | undefined;
+      if (!c) throw new HttpError(404, "未找到课堂。");
       analyses = batch[1].results as Analysis[];
+    } else {
+      const existsStmt = d1
+        .prepare(
+          "SELECT 1 AS ok FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
+      const batch = await d1.batch([existsStmt]);
+      if (!batch[0].results[0]) throw new HttpError(404, "未找到课堂。");
     }
   } else {
-    const existsStmt = d1
-      .prepare(
-        "SELECT 1 AS ok FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
-      )
-      .bind(id, owner);
-    const batch = segmentsStmt
-      ? await d1.batch([existsStmt, segmentsStmt])
-      : await d1.batch([existsStmt]);
-    if (!batch[0].results[0]) throw new HttpError(404, "未找到课堂。");
-    if (segmentsStmt) {
-      segRows = batch[1].results as RawSegment[];
+    let currentCursor = cursor;
+    let remaining = effectiveLimit;
+    let pageBytes = 0;
+    let firstChunk = true;
+
+    while (remaining > 0) {
+      const chunkLimit = Math.min(remaining, SAFE_SEGMENT_QUERY_LIMIT);
+      const segmentsStmt = d1
+        .prepare(
+          "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+        )
+        .bind(owner, id, currentCursor, chunkLimit + 1);
+      let segRows: RawSegment[];
+
+      if (firstChunk && includeMeta) {
+        const classroomStmt = d1
+          .prepare(
+            "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+          )
+          .bind(id, owner);
+        const analysesStmt = d1
+          .prepare(
+            "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+          )
+          .bind(id, owner, ANALYSES_LIMIT);
+        const batch = await d1.batch([
+          classroomStmt,
+          segmentsStmt,
+          analysesStmt,
+        ]);
+        c = batch[0].results[0] as Classroom | undefined;
+        if (!c) throw new HttpError(404, "未找到课堂。");
+        segRows = batch[1].results as RawSegment[];
+        analyses = batch[2].results as Analysis[];
+      } else {
+        const existsStmt = d1
+          .prepare(
+            "SELECT 1 AS ok FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+          )
+          .bind(id, owner);
+        const batch = await d1.batch([existsStmt, segmentsStmt]);
+        if (!batch[0].results[0]) throw new HttpError(404, "未找到课堂。");
+        segRows = batch[1].results as RawSegment[];
+      }
+      firstChunk = false;
+
+      const hasMoreInDb = segRows.length > chunkLimit;
+      const items = hasMoreInDb ? segRows.slice(0, chunkLimit) : segRows;
+      for (const row of items) {
+        segments.push(parseSegmentRow(row));
+        pageBytes += estimateSegmentRowBytes(row);
+      }
+      more = hasMoreInDb;
+      remaining -= items.length;
+      if (!hasMoreInDb || items.length === 0) {
+        break;
+      }
+      currentCursor = segments[segments.length - 1].seq!;
+      if (pageBytes >= MAX_CLASSROOM_PAGE_BYTES) {
+        break;
+      }
     }
   }
 
-  let more = limit > 0 && segRows.length > limit;
-  const items = limit > 0 ? segRows.slice(0, limit) : [];
-  const segments: Segment[] = items.map(parseSegmentRow);
   if (more && segments.length > 0) {
     const remainder = trailingGroupRemainder(segments);
     if (remainder.length > 0) {
       const lastSeq = segments[segments.length - 1].seq!;
-      const extraRows = (
-        await d1
-          .prepare(
-            "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE classroom_id=? AND owner=? AND seq>? ORDER BY seq LIMIT ?",
-          )
-          .bind(id, owner, lastSeq, remainder.length + 1)
-          .all<RawSegment>()
-      ).results;
+      const existsStmt = d1
+        .prepare(
+          "SELECT 1 AS ok FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
+      const extraStmt = d1
+        .prepare(
+          "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+        )
+        .bind(owner, id, lastSeq, remainder.length + 1);
+      const [existsRes, extraRes] = await d1.batch([existsStmt, extraStmt]);
+      if (!existsRes.results[0]) throw new HttpError(404, "未找到课堂。");
+      const extraRows = extraRes.results as RawSegment[];
       let matched = 0;
       while (
         matched < remainder.length &&
@@ -1763,14 +1850,53 @@ export async function readClassroomTranscriptForSummary(
   owner: string,
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
-  const c = await classroom(owner, id);
+  const d1 = db();
+  const classroomStmt = d1
+    .prepare(
+      "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+    )
+    .bind(id, owner);
+  const firstSegmentsStmt = d1
+    .prepare(
+      "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+    )
+    .bind(owner, id, 0, SAFE_SEGMENT_QUERY_LIMIT + 1);
+  const firstBatch = await d1.batch([classroomStmt, firstSegmentsStmt]);
+  const c = firstBatch[0].results[0] as Classroom | undefined;
+  if (!c) throw new HttpError(404, "未找到课堂。");
+
   const segments: Segment[] = [];
-  let cursor: number | null = 0;
-  while (cursor !== null) {
-    const page = await readClassroom(owner, id, cursor, 500, false);
-    segments.push(...page.segments);
-    cursor = page.nextCursor;
+  let rawRows = firstBatch[1].results as RawSegment[];
+
+  while (true) {
+    const hasMore = rawRows.length > SAFE_SEGMENT_QUERY_LIMIT;
+    const items = hasMore
+      ? rawRows.slice(0, SAFE_SEGMENT_QUERY_LIMIT)
+      : rawRows;
+    for (const row of items) {
+      segments.push(parseSegmentRow(row));
+    }
+    if (!hasMore || items.length === 0) {
+      break;
+    }
+    const cursor = segments[segments.length - 1].seq!;
+    const existsStmt = d1
+      .prepare(
+        "SELECT 1 AS ok FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner);
+    const nextSegmentsStmt = d1
+      .prepare(
+        "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+      )
+      .bind(owner, id, cursor, SAFE_SEGMENT_QUERY_LIMIT + 1);
+    const nextBatch = await d1.batch([existsStmt, nextSegmentsStmt]);
+    if (!nextBatch[0].results[0]) {
+      throw new HttpError(404, "未找到课堂。");
+    }
+    rawRows = nextBatch[1].results as RawSegment[];
   }
+
   return { classroom: c, segments };
 }
 export async function saveAnalysis(

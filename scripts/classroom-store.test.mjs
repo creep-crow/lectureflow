@@ -3308,4 +3308,453 @@ test("LIKE and FTS5 search join grouped English fragments consistently across sp
   sqlite.close();
 });
 
+test("readClassroom with limit=400 and limit=1000 keeps D1 queries bounded and preserves translation_group boundaries", async () => {
+  const executed = [];
+  const sqlite = await createMigratedDb((sql) => executed.push(sql));
+  const owner = "large-page-owner";
+  const c = await store.createClassroom(owner, "Three-Hour Lecture");
+
+  const insert = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  const segIds = Array.from({ length: 3000 }, (_, i) => `seg-${String(i).padStart(4, "0")}`);
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 3000; i++) {
+    insert.run(
+      segIds[i],
+      c.id,
+      owner,
+      i * 3600,
+      `Lecture sentence ${i}`,
+      `课堂句 ${i}`,
+      "[]",
+      null,
+    );
+  }
+  sqlite.exec("COMMIT");
+
+  // 1. Plain 3,000-segment load at safe default limit=400 -> 8 pages, 17 D1 statements (3 on page 1 + 2 * 7)
+  executed.length = 0;
+  let cursor = 0;
+  let pages = 0;
+  const loaded400 = [];
+  while (cursor !== null) {
+    const page = await store.readClassroom(owner, c.id, cursor, 400, cursor === 0);
+    loaded400.push(...page.segments);
+    cursor = page.nextCursor;
+    pages++;
+  }
+  assert.equal(pages, 8);
+  assert.equal(loaded400.length, 3000);
+  assert.equal(
+    executed.length,
+    17,
+    `Expected 17 D1 statements across 8 pages of 400, got ${executed.length}`,
+  );
+
+  // 2. Plain 3,000-segment load at limit=1000 -> 3 HTTP pages via internal <=400-row D1 chunks
+  executed.length = 0;
+  cursor = 0;
+  pages = 0;
+  const loaded1000 = [];
+  while (cursor !== null) {
+    const page = await store.readClassroom(owner, c.id, cursor, 1000, cursor === 0);
+    loaded1000.push(...page.segments);
+    cursor = page.nextCursor;
+    pages++;
+  }
+  assert.equal(pages, 3);
+  assert.equal(loaded1000.length, 3000);
+
+  // 3. translation_group straddling the 1,000-segment boundary (indices 999, 1000, 1001) must not split
+  const crossGroupIds = [segIds[999], segIds[1000], segIds[1001]];
+  sqlite
+    .prepare(
+      "UPDATE segments SET chinese=?, translation_group=?, translation_anchor_id=? WHERE id=?",
+    )
+    .run("跨页合并译文", JSON.stringify(crossGroupIds), segIds[999], segIds[999]);
+  sqlite
+    .prepare(
+      "UPDATE segments SET chinese='', translation_group='[]', translation_anchor_id=? WHERE id IN (?, ?)",
+    )
+    .run(segIds[999], segIds[1000], segIds[1001]);
+
+  const page1 = await store.readClassroom(owner, c.id, 0, 1000, true);
+  assert.equal(
+    page1.segments.length,
+    1002,
+    "page 1 must include the 2 trailingGroupRemainder rows so the group does not split",
+  );
+  assert.deepEqual(page1.segments[999].translation_group, crossGroupIds);
+  assert.equal(page1.segments[1000].id, segIds[1000]);
+  assert.equal(page1.segments[1001].id, segIds[1001]);
+  assert.equal(page1.nextCursor, page1.segments[1001].seq);
+
+  const page2 = await store.readClassroom(owner, c.id, page1.nextCursor, 1000, false);
+  assert.equal(page2.segments[0].id, segIds[1002]);
+  assert.equal(page2.segments.length, 1000);
+
+  const page3 = await store.readClassroom(owner, c.id, page2.nextCursor, 1000, false);
+  assert.equal(page3.segments.length, 998);
+  assert.equal(page3.nextCursor, null);
+
+  const combinedIds = [
+    ...page1.segments,
+    ...page2.segments,
+    ...page3.segments,
+  ].map((s) => s.id);
+  assert.deepEqual(combinedIds, segIds);
+
+  sqlite.close();
+});
+
+test("readClassroomTranscriptForSummary uses bounded seq-based batches with idx_segments_owner_classroom_seq and active-owner check in every batch", async () => {
+  const executed = [];
+  const sqlite = await createMigratedDb((sql) => executed.push(sql));
+  const owner = "summary-bounded-owner";
+  const otherOwner = "summary-other-owner";
+  const c = await store.createClassroom(owner, "Summary Bounded Lecture");
+
+  const insert = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 3000; i++) {
+    const id = `sum-seg-${String(i).padStart(4, "0")}`;
+    insert.run(
+      id,
+      c.id,
+      owner,
+      i * 3000,
+      `Summary source ${i}`,
+      `总结译文 ${i}`,
+      i === 0 ? JSON.stringify([id]) : "[]",
+      i === 0 ? id : null,
+    );
+  }
+  sqlite.exec("COMMIT");
+
+  executed.length = 0;
+  const result = await store.readClassroomTranscriptForSummary(owner, c.id);
+  assert.equal(result.classroom.id, c.id);
+  assert.equal(result.segments.length, 3000);
+  assert.equal(result.segments[0].id, "sum-seg-0000");
+  assert.deepEqual(result.segments[0].translation_group, ["sum-seg-0000"]);
+  assert.equal(result.segments[2999].id, "sum-seg-2999");
+  assert.deepEqual(result.segments[2999].translation_group, []);
+  // 8 bounded batches of 400 rows = 16 statements (classroom/exists + bounded segment SELECT per batch)
+  assert.equal(
+    executed.length,
+    16,
+    `Expected 16 D1 statements across 8 bounded batches of 400, got ${executed.length}`,
+  );
+
+  // Verify every segments SELECT is bounded with LIMIT and uses idx_segments_owner_classroom_seq without scan or temp B-tree
+  const segmentSqls = executed.filter((sql) => /FROM segments\b/i.test(sql));
+  assert.equal(segmentSqls.length, 8);
+  for (const segmentsSql of segmentSqls) {
+    assert.match(segmentsSql, /\bLIMIT \?/i);
+    const plan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + segmentsSql)
+      .all()
+      .map((r) => r.detail);
+    assert.ok(
+      plan.some((line) =>
+        /SEARCH segments USING INDEX idx_segments_owner_classroom_seq \(owner=\? AND classroom_id=\? AND seq>\?\)/i.test(
+          line,
+        ),
+      ),
+      `Expected segments query to use idx_segments_owner_classroom_seq:\n${plan.join("\n")}\nSQL: ${segmentsSql}`,
+    );
+    assert.ok(
+      !plan.some((line) => /\bSCAN segments\b|\bTEMP B-TREE\b/i.test(line)),
+      `Unexpected scan or temp B-tree in summary segments query:\n${plan.join("\n")}\nSQL: ${segmentsSql}`,
+    );
+  }
+
+  // Foreign owner and missing classroom fail with 404 after 1 batch
+  executed.length = 0;
+  await assert.rejects(
+    () => store.readClassroomTranscriptForSummary(otherOwner, c.id),
+    (err) => err.status === 404,
+  );
+  assert.equal(executed.length, 2);
+
+  executed.length = 0;
+  await assert.rejects(
+    () => store.readClassroomTranscriptForSummary(owner, crypto.randomUUID()),
+    (err) => err.status === 404,
+  );
+  assert.equal(executed.length, 2);
+
+  sqlite.close();
+});
+
+test("large-text 1,000-row classroom (12,000 ASCII + 16,000 Chinese chars/row) stays under D1 50 MB per-query cap across summary, default, and limit=1000 reads with translation groups intact", async () => {
+  const D1_RESULT_CAP_BYTES = 50 * 1024 * 1024;
+  const sqlite = await createMigratedDb();
+  const owner = "large-text-owner";
+  const c = await store.createClassroom(owner, "Large Text D1 Cap Lecture");
+
+  const english12k = "A".repeat(12000);
+  const chinese16k = "中".repeat(16000);
+  const segIds = Array.from(
+    { length: 1000 },
+    (_, i) => `big-seg-${String(i).padStart(4, "0")}`,
+  );
+  // Group straddling the 400-row chunk boundary (indices 399, 400, 401)
+  const boundaryGroup = [segIds[399], segIds[400], segIds[401]];
+
+  const insert = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 1000; i++) {
+    const isAnchor = i === 399;
+    const isCovered = i === 400 || i === 401;
+    insert.run(
+      segIds[i],
+      c.id,
+      owner,
+      i * 1000,
+      english12k,
+      isCovered ? "" : chinese16k,
+      isAnchor ? JSON.stringify(boundaryGroup) : "[]",
+      isAnchor || isCovered ? segIds[399] : null,
+    );
+  }
+  sqlite.exec("COMMIT");
+
+  // Wrap activeDb to enforce a strict 50 MB per-statement result size cap
+  const baseAdapter = activeDb;
+  let peakStatementBytes = 0;
+  function enforceD1Cap(res) {
+    const bytes = Buffer.byteLength(JSON.stringify(res.results), "utf8");
+    if (bytes > peakStatementBytes) peakStatementBytes = bytes;
+    if (bytes > D1_RESULT_CAP_BYTES) {
+      throw new Error(
+        `D1 result size limit exceeded: ${bytes} bytes > ${D1_RESULT_CAP_BYTES} bytes`,
+      );
+    }
+    return res;
+  }
+  activeDb = {
+    prepare(sql) {
+      const stmt = baseAdapter.prepare(sql);
+      return {
+        bind(...params) {
+          const bound = stmt.bind(...params);
+          return {
+            ...bound,
+            async all() {
+              return enforceD1Cap(await bound.all());
+            },
+          };
+        },
+      };
+    },
+    async batch(stmts) {
+      const results = await baseAdapter.batch(stmts);
+      for (const res of results) {
+        enforceD1Cap(res);
+      }
+      return results;
+    },
+  };
+
+  try {
+    // 1. readClassroomTranscriptForSummary stays well under 50 MB per query
+    peakStatementBytes = 0;
+    const summary = await store.readClassroomTranscriptForSummary(owner, c.id);
+    assert.equal(summary.segments.length, 1000);
+    assert.deepEqual(
+      summary.segments.map((s) => s.id),
+      segIds,
+    );
+    assert.ok(
+      peakStatementBytes < D1_RESULT_CAP_BYTES,
+      `Summary query exceeded 50 MB cap: ${peakStatementBytes}`,
+    );
+
+    // 2. readClassroom with safe default limit=400 stays under 50 MB and keeps translation_group intact
+    peakStatementBytes = 0;
+    const pages400 = [];
+    let cursor = 0;
+    while (cursor !== null) {
+      const page = await store.readClassroom(
+        owner,
+        c.id,
+        cursor,
+        400,
+        cursor === 0,
+      );
+      pages400.push(page);
+      cursor = page.nextCursor;
+    }
+    assert.equal(
+      pages400[0].segments.length,
+      402,
+      "page 1 must keep the boundary translation_group [399, 400, 401] intact",
+    );
+    assert.deepEqual(pages400[0].segments[399].translation_group, boundaryGroup);
+    assert.deepEqual(
+      pages400.flatMap((p) => p.segments.map((s) => s.id)),
+      segIds,
+    );
+    assert.ok(
+      peakStatementBytes < D1_RESULT_CAP_BYTES,
+      `limit=400 query exceeded 50 MB cap: ${peakStatementBytes}`,
+    );
+
+    // 3. readClassroom with explicit limit=1000 also chunks safely under 50 MB and keeps translation_group intact
+    peakStatementBytes = 0;
+    const pages1000 = [];
+    cursor = 0;
+    while (cursor !== null) {
+      const page = await store.readClassroom(
+        owner,
+        c.id,
+        cursor,
+        1000,
+        cursor === 0,
+      );
+      pages1000.push(page);
+      cursor = page.nextCursor;
+    }
+    assert.ok(
+      pages1000.length >= 3,
+      `expected large-text limit=1000 read to chunk across multiple pages, got ${pages1000.length}`,
+    );
+    assert.equal(
+      pages1000[0].segments.length,
+      402,
+      "chunked limit=1000 page 1 must keep boundary translation_group intact",
+    );
+    assert.deepEqual(pages1000[0].segments[399].translation_group, boundaryGroup);
+    assert.deepEqual(
+      pages1000.flatMap((p) => p.segments.map((s) => s.id)),
+      segIds,
+    );
+    assert.ok(
+      peakStatementBytes < D1_RESULT_CAP_BYTES,
+      `limit=1000 query exceeded 50 MB cap: ${peakStatementBytes}`,
+    );
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+test("soft-deleting a classroom between batches returns 404 in readClassroomTranscriptForSummary and readClassroom", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "soft-delete-race-owner";
+
+  async function seedClassroom(title, count, withBoundaryGroup = false) {
+    const c = await store.createClassroom(owner, title);
+    const insert = sqlite.prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+    );
+    sqlite.exec("BEGIN");
+    for (let i = 0; i < count; i++) {
+      const id = `${c.id.slice(0, 8)}-seg-${String(i).padStart(4, "0")}`;
+      const isAnchor = withBoundaryGroup && i === 399;
+      const isCovered = withBoundaryGroup && (i === 400 || i === 401);
+      const groupIds = isAnchor
+        ? [
+            `${c.id.slice(0, 8)}-seg-0399`,
+            `${c.id.slice(0, 8)}-seg-0400`,
+            `${c.id.slice(0, 8)}-seg-0401`,
+          ]
+        : [];
+      insert.run(
+        id,
+        c.id,
+        owner,
+        i * 1000,
+        `Segment ${i}`,
+        isCovered ? "" : `片段 ${i}`,
+        JSON.stringify(groupIds),
+        isAnchor || isCovered ? `${c.id.slice(0, 8)}-seg-0399` : null,
+      );
+    }
+    sqlite.exec("COMMIT");
+    return c;
+  }
+
+  const baseAdapter = activeDb;
+  try {
+    // 1. Soft-delete between batch 1 and batch 2 in readClassroomTranscriptForSummary -> 404
+    const c1 = await seedClassroom("Summary Delete Race", 900);
+    let batchCount = 0;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        batchCount++;
+        if (batchCount === 2) {
+          sqlite
+            .prepare("UPDATE classrooms SET deleted_at=? WHERE id=? AND owner=?")
+            .run(new Date().toISOString(), c1.id, owner);
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    await assert.rejects(
+      () => store.readClassroomTranscriptForSummary(owner, c1.id),
+      (err) => err?.status === 404,
+      "readClassroomTranscriptForSummary must return 404 if classroom is soft-deleted between batches",
+    );
+    assert.equal(batchCount, 2);
+
+    // 2. Soft-delete between internal chunk 1 and chunk 2 in readClassroom(limit=1000) -> 404
+    activeDb = baseAdapter;
+    const c2 = await seedClassroom("ReadClassroom Chunk Delete Race", 900);
+    batchCount = 0;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        batchCount++;
+        if (batchCount === 2) {
+          sqlite
+            .prepare("UPDATE classrooms SET deleted_at=? WHERE id=? AND owner=?")
+            .run(new Date().toISOString(), c2.id, owner);
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    await assert.rejects(
+      () => store.readClassroom(owner, c2.id, 0, 1000, true),
+      (err) => err?.status === 404,
+      "readClassroom(limit=1000) must return 404 if classroom is soft-deleted between chunks",
+    );
+    assert.equal(batchCount, 2);
+
+    // 3. Soft-delete right before trailingGroupRemainder batch in readClassroom(limit=400) -> 404
+    activeDb = baseAdapter;
+    const c3 = await seedClassroom("Trailing Group Delete Race", 450, true);
+    batchCount = 0;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        batchCount++;
+        if (batchCount === 2) {
+          sqlite
+            .prepare("UPDATE classrooms SET deleted_at=? WHERE id=? AND owner=?")
+            .run(new Date().toISOString(), c3.id, owner);
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    await assert.rejects(
+      () => store.readClassroom(owner, c3.id, 0, 400, true),
+      (err) => err?.status === 404,
+      "readClassroom must return 404 if classroom is soft-deleted before trailingGroupRemainder",
+    );
+    assert.equal(batchCount, 2);
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+
 
