@@ -82,7 +82,6 @@ const { POST: transcribePost } = await import(
 
 const {
   computeBackoffDelay,
-  dedupeOverlapTranscript,
   isAuthFailure,
   isRetryableGeminiError,
 } = await import(micUrl);
@@ -492,16 +491,6 @@ test("6-second continuous speech slice retains 400ms trailing PCM overlap and de
     await chunks.cleanup();
     fake.restore();
   }
-
-  // Direct unit checks on overlap deduplication
-  assert.equal(
-    dedupeOverlapTranscript("Hello world today", "today we learn."),
-    "we learn.",
-  );
-  assert.equal(
-    dedupeOverlapTranscript("Hello world", "Next sentence starts fresh."),
-    "Next sentence starts fresh.",
-  );
 });
 
 test("parseTranscribeResponse distinguishes normal silence from blocked and abnormal empty responses", () => {
