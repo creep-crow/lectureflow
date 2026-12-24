@@ -207,6 +207,8 @@ export function useClassroom() {
     levelListeners = useRef(new Set<() => void>()),
     loading = useRef(0),
     loadAbort = useRef<AbortController | null>(null),
+    exportVersionRef = useRef(0),
+    exportAbortRef = useRef<AbortController | null>(null),
     queue = useRef(new Map<string, QueuedSegmentItem>()),
     journalRef = useRef<SegmentJournal | null>(null),
     quarantinedRef = useRef<QuarantinedSegment[]>([]),
@@ -519,8 +521,14 @@ export function useClassroom() {
     },
     [getJournal],
   );
+  const cancelPendingExports = useCallback(() => {
+    exportVersionRef.current += 1;
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+  }, []);
   const applyClassroomData = useCallback(
     (data: ClassroomData) => {
+      cancelPendingExports();
       currentRef.current = data.classroom;
       setCurrent(data.classroom);
       const pending = pendingForClassroom(data.classroom.id);
@@ -536,6 +544,7 @@ export function useClassroom() {
     },
     [
       applyAnalyses,
+      cancelPendingExports,
       loadNotesForClassroom,
       pendingForClassroom,
       pruneSupersededPending,
@@ -958,6 +967,7 @@ export function useClassroom() {
       startRun.current++;
       abort.abort();
       loadAbort.current?.abort();
+      exportAbortRef.current?.abort();
       connectAbortRef.current?.abort();
       clearInterval(timer);
       window.removeEventListener("online", handleOnline);
@@ -1181,6 +1191,7 @@ export function useClassroom() {
       return false;
     }
     loadAbort.current?.abort();
+    cancelPendingExports();
     const abort = new AbortController();
     loadAbort.current = abort;
     const version = ++loading.current;
@@ -1265,6 +1276,7 @@ export function useClassroom() {
         );
       }
     }
+    cancelPendingExports();
     currentRef.current = row;
     resetSemantic();
     setCurrent(row);
@@ -1746,6 +1758,7 @@ export function useClassroom() {
         return false;
       }
     }
+    cancelPendingExports();
     setDemo(true);
     resetSemantic();
     setError("");
@@ -1878,25 +1891,66 @@ export function useClassroom() {
     },
     [getJournal, report, syncQuarantinedState],
   );
-  async function prepareExportData(): Promise<ClassroomExportData> {
+  function buildLocalExportSnapshot(
+    active: Classroom,
+    draftNotes: string,
+    snapshotSegments: Segment[],
+    snapshotAnalyses: Analysis[],
+  ): ClassroomExportData {
+    const existingIds = new Set(snapshotSegments.map((s) => s.id));
+    const extraQuarantined = filterQuarantinedForClassroom(
+      quarantinedRef.current,
+      active.id,
+    )
+      .filter((item) => !existingIds.has(item.segment.id))
+      .map((item) => item.segment);
+    const fallbackSegments = extraQuarantined.length
+      ? [...snapshotSegments, ...extraQuarantined].sort(
+          (a, b) => a.offset_ms - b.offset_ms,
+        )
+      : snapshotSegments;
+    return {
+      classroom: {
+        title: active.title || "课堂",
+        notes: draftNotes,
+      },
+      segments: fallbackSegments,
+      analyses: snapshotAnalyses,
+      stale: true,
+    };
+  }
+  async function prepareExportData(): Promise<ClassroomExportData | null> {
     const active = currentRef.current;
     const draftNotes = notes;
+    const snapshotSegments = [...segmentsRef.current];
+    const snapshotAnalyses = [...analysesRef.current];
     if (demoRef.current || !active) {
       return {
         classroom: {
           title: demoRef.current ? "示例课堂" : "课堂",
           notes: draftNotes,
         },
-        segments: segmentsRef.current,
-        analyses: analysesRef.current,
+        segments: snapshotSegments,
+        analyses: snapshotAnalyses,
       };
     }
+    exportAbortRef.current?.abort();
+    const abort = new AbortController();
+    exportAbortRef.current = abort;
+    const exportVersion = ++exportVersionRef.current;
+    const isStaleExport = () =>
+      abort.signal.aborted ||
+      exportVersionRef.current !== exportVersion ||
+      currentRef.current?.id !== active.id ||
+      demoRef.current;
     try {
       const refreshed = await refreshClassroomIfStale({
         classroom: active,
-        segments: segmentsRef.current,
-        analyses: analysesRef.current,
+        segments: snapshotSegments,
+        analyses: snapshotAnalyses,
+        signal: abort.signal,
       });
+      if (isStaleExport()) return null;
       const pending = pendingForClassroom(active.id);
       if (refreshed.segmentsReloaded) {
         pruneSupersededPending(active.id, refreshed.segments, pending);
@@ -1952,30 +2006,23 @@ export function useClassroom() {
         analyses: refreshed.analyses,
       };
     } catch {
-      const existingIds = new Set(segmentsRef.current.map((s) => s.id));
-      const extraQuarantined = filterQuarantinedForClassroom(
-        quarantinedRef.current,
-        active.id,
-      )
-        .filter((item) => !existingIds.has(item.segment.id))
-        .map((item) => item.segment);
-      const fallbackSegments = extraQuarantined.length
-        ? [...segmentsRef.current, ...extraQuarantined].sort(
-            (a, b) => a.offset_ms - b.offset_ms,
-          )
-        : segmentsRef.current;
-      return {
-        classroom: {
-          title: active.title || "课堂",
-          notes: draftNotes,
-        },
-        segments: fallbackSegments,
-        analyses: analysesRef.current,
-      };
+      if (isStaleExport()) return null;
+      return buildLocalExportSnapshot(
+        active,
+        draftNotes,
+        snapshotSegments,
+        snapshotAnalyses,
+      );
+    } finally {
+      if (exportAbortRef.current === abort) {
+        exportAbortRef.current = null;
+      }
     }
   }
   async function exportClassroom() {
-    downloadClassroom(await prepareExportData());
+    const prepared = await prepareExportData();
+    if (!prepared) return;
+    downloadClassroom(prepared, { stale: prepared.stale });
   }
   function exportOrphanedQuarantined(targetClassroomId?: string) {
     const groups = groupOrphanedQuarantined(

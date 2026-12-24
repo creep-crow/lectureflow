@@ -454,6 +454,8 @@ async function mountUseClassroom({
   geminiLiveModuleUrl = geminiLiveUrl,
   geminiChunksModuleUrl,
   readFullClassroomImpl,
+  refreshClassroomIfStaleImpl,
+  downloadClassroomImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
 }) {
@@ -482,8 +484,12 @@ async function mountUseClassroom({
   const clientStubUrl = asModule(`
     let apiFn;
     let readFullFn;
+    let refreshFn;
+    let downloadFn;
     export function __setApi(fn) { apiFn = fn; }
     export function __setReadFull(fn) { readFullFn = fn; }
+    export function __setRefresh(fn) { refreshFn = fn; }
+    export function __setDownload(fn) { downloadFn = fn; }
     export class ApiError extends Error {
       constructor(status, message, meta) {
         super(message);
@@ -494,12 +500,16 @@ async function mountUseClassroom({
       }
     }
     export function api(path, options) { return apiFn(path, options); }
-    export function downloadClassroom() {}
+    export function downloadClassroom(data, options) {
+      if (downloadFn) return downloadFn(data, options);
+    }
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
     }
-    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+    export async function refreshClassroomIfStale(args) {
+      if (refreshFn) return refreshFn(args);
+      const { classroom, segments, analyses } = args;
       return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
     }
     export async function readFullClassroom(id, signal) {
@@ -569,7 +579,10 @@ async function mountUseClassroom({
   const pollingStubUrl = asModule(`
     let activePoll = null;
     const controlled = ${JSON.stringify(Boolean(enablePollingControl))};
-    export function analysesChanged() { return false; }
+    export function analysesChanged(prev, next) {
+      if (prev.length !== next.length) return true;
+      return prev.some((a, i) => a.id !== next[i]?.id || a.title !== next[i]?.title || a.content !== next[i]?.content);
+    }
     export function buildClassroomPollPath(id) { return "/api/classrooms/" + id; }
     export function hasNewerRevision(known, next) {
       if (!controlled) return false;
@@ -856,6 +869,8 @@ async function mountUseClassroom({
   const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
   if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
+  if (refreshClassroomIfStaleImpl) clientMod.__setRefresh(refreshClassroomIfStaleImpl);
+  if (downloadClassroomImpl) clientMod.__setDownload(downloadClassroomImpl);
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -2637,5 +2652,171 @@ test("abortStandby() clears handoffInProgress and starts reconnect() if active a
   } finally {
     await live.cleanup();
     env.restore();
+  }
+});
+
+test("useClassroom cancels stale exports on classroom switch and binds fallback snapshots to the original classroom", async () => {
+  const classroomA = {
+    id: "cls-a",
+    title: "Course A",
+    notes: "Notes A",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const classroomB = {
+    id: "cls-b",
+    title: "Course B",
+    notes: "Notes B",
+    created_at: "2026-01-02T00:00:00Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const classroomC = {
+    id: "cls-c",
+    title: "Course C",
+    notes: "",
+    created_at: "2026-01-03T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+  const dataById = {
+    "cls-a": {
+      classroom: classroomA,
+      segments: [
+        { id: "a1", offset_ms: 1000, english: "Alpha", chinese: "甲" },
+      ],
+      analyses: [
+        {
+          id: "an-a",
+          classroom_id: "cls-a",
+          title: "Analysis A",
+          content: "Only in A",
+          created_at: "2026-01-01T00:05:00Z",
+        },
+      ],
+      nextCursor: null,
+    },
+    "cls-b": {
+      classroom: classroomB,
+      segments: [
+        { id: "b1", offset_ms: 2000, english: "Beta", chinese: "乙" },
+      ],
+      analyses: [
+        {
+          id: "an-b",
+          classroom_id: "cls-b",
+          title: "Analysis B",
+          content: "Only in B",
+          created_at: "2026-01-02T00:05:00Z",
+        },
+      ],
+      nextCursor: null,
+    },
+  };
+
+  const pendingRefreshes = [];
+  const downloads = [];
+
+  const harness = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomC;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomA, classroomB] };
+      }
+      throw new Error("unexpected api path: " + path);
+    },
+    readFullClassroomImpl: async (id) => {
+      const found = dataById[id];
+      if (!found) throw new Error("missing classroom: " + id);
+      return structuredClone(found);
+    },
+    refreshClassroomIfStaleImpl: ({ classroom, signal }) =>
+      new Promise((resolve, reject) => {
+        pendingRefreshes.push({ classroomId: classroom.id, signal, resolve, reject });
+      }),
+    downloadClassroomImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+  });
+
+  try {
+    await harness.current.loadClassroom("cls-a");
+    await tick(2);
+    assert.equal(harness.current.current?.id, "cls-a");
+
+    // 1. Start export on A, switch to B, then reject A's refresh request.
+    const exportAPromise = harness.current.prepareExportData();
+    await tick();
+    assert.equal(pendingRefreshes.length, 1);
+    assert.equal(pendingRefreshes[0].classroomId, "cls-a");
+    assert.equal(pendingRefreshes[0].signal?.aborted, false);
+
+    const switched = await harness.current.loadClassroom("cls-b");
+    await tick(2);
+    assert.equal(switched, true);
+    assert.equal(harness.current.current?.id, "cls-b");
+    assert.equal(
+      pendingRefreshes[0].signal?.aborted,
+      true,
+      "switching to B must abort A's in-flight export request",
+    );
+
+    pendingRefreshes[0].reject(new Error("network failed"));
+    const staleResult = await exportAPromise;
+    assert.equal(
+      staleResult,
+      null,
+      "stale export for A must resolve to null instead of returning B's analyses under A's title",
+    );
+
+    // 2. Start exportClassroom() on B, switch to newClassroom("Course C"), reject B's refresh.
+    const downloadBPromise = harness.current.exportClassroom();
+    await tick();
+    assert.equal(pendingRefreshes.length, 2);
+    assert.equal(pendingRefreshes[1].classroomId, "cls-b");
+
+    await harness.current.newClassroom("Course C");
+    await tick(2);
+    assert.equal(harness.current.current?.id, "cls-c");
+    assert.equal(
+      pendingRefreshes[1].signal?.aborted,
+      true,
+      "newClassroom must abort B's in-flight export request",
+    );
+
+    pendingRefreshes[1].reject(new Error("timeout"));
+    await downloadBPromise;
+    assert.equal(
+      downloads.length,
+      0,
+      "cancelled exportClassroom must not trigger a download",
+    );
+
+    // 3. Switch back to B, stay on B, reject refresh -> returns B's snapshot marked stale.
+    await harness.current.loadClassroom("cls-b");
+    await tick(2);
+    const fallbackBPromise = harness.current.prepareExportData();
+    await tick();
+    assert.equal(pendingRefreshes.length, 3);
+    assert.equal(pendingRefreshes[2].classroomId, "cls-b");
+
+    pendingRefreshes[2].reject(new Error("offline"));
+    const fallbackB = await fallbackBPromise;
+    assert.ok(fallbackB, "staying on B should return B's local fallback snapshot");
+    assert.equal(fallbackB.classroom.title, "Course B");
+    assert.equal(fallbackB.stale, true);
+    assert.deepEqual(
+      fallbackB.segments.map((s) => s.id),
+      ["b1"],
+    );
+    assert.deepEqual(
+      fallbackB.analyses.map((a) => a.title),
+      ["Analysis B"],
+    );
+  } finally {
+    harness.unmount();
   }
 });

@@ -38,6 +38,7 @@ const {
   sanitizeExportFilename,
   escapeCsvField,
   escapeHtml,
+  escapeVttCueText,
   DEFAULT_CUE_DURATION_MS,
   refreshClassroomIfStale,
   ApiError,
@@ -2602,6 +2603,24 @@ test("CopyTranscriptButton copies filtered transcript to clipboard and announces
     assert.equal(copiedTexts.length, 2);
     assert.equal(copiedTexts[1], "[00:01] Hello world");
     assert.match(statusRegion.textContent, /已复制英文转写内容/);
+
+    // Cancelled resolveSegments (returns null) must not copy stale segments or report an error
+    const errors = [];
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: segs,
+          showTranslation: true,
+          resolveSegments: async () => null,
+          onError: (msg) => errors.push(msg),
+        }),
+      );
+    });
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(copiedTexts.length, 2, "cancelled resolve must not write to clipboard");
+    assert.deepEqual(errors, [], "cancelled resolve must not trigger onError");
   } finally {
     if (root) {
       await act(async () => {
@@ -2619,4 +2638,151 @@ test("CopyTranscriptButton copies filtered transcript to clipboard and announces
     });
   }
 });
+
+function parseWebVttToCues(vtt) {
+  const blocks = vtt.trim().split(/\r?\n[ \t]*\r?\n/);
+  assert.ok(blocks.length >= 1 && blocks[0].startsWith("WEBVTT"), "expected WEBVTT header");
+  const cues = [];
+  for (let i = 1; i < blocks.length; i++) {
+    const lines = blocks[i].split(/\r?\n/);
+    if (lines[0].startsWith("NOTE")) {
+      for (const noteLine of lines) {
+        assert.ok(
+          !noteLine.includes("-->"),
+          `NOTE block must not contain literal '-->': ${noteLine}`,
+        );
+      }
+      continue;
+    }
+    let idx = 0;
+    if (!lines[idx].includes("-->")) {
+      idx++;
+    }
+    const timingLine = lines[idx];
+    assert.ok(timingLine, `expected timing line in block ${i}: ${blocks[i]}`);
+    const match = timingLine.match(
+      /^(\d{2}:\d{2}:\d{2}\.\d{3}) --> (\d{2}:\d{2}:\d{2}\.\d{3})$/,
+    );
+    assert.ok(match, `invalid WebVTT timing line: ${timingLine}`);
+    const payloadLines = lines.slice(idx + 1);
+    assert.ok(payloadLines.length > 0, `cue ${cues.length + 1} must have payload text`);
+    const decodedLines = payloadLines.map((line) => {
+      assert.ok(
+        !line.includes("-->"),
+        `WebVTT cue payload must not contain literal '-->': ${line}`,
+      );
+      // Strip WebVTT cue span tags (<...>) like ffprobe / WebVTT-to-SRT converters do,
+      // then decode standard WebVTT character references.
+      return line
+        .replace(/<[^>]*>/g, "")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&");
+    });
+    cues.push({
+      start: match[1],
+      end: match[2],
+      text: decodedLines.join("\n"),
+    });
+  }
+  return cues;
+}
+
+test("WebVTT export normalizes blank lines, escapes reserved cue text, and round-trips through a WebVTT parser", () => {
+  assert.equal(
+    escapeVttCueText("Let x < y & y > z --> done"),
+    "Let x &lt; y &amp; y &gt; z --&gt; done",
+  );
+
+  const data = {
+    classroom: {
+      title: "Discrete Math",
+      notes: "",
+    },
+    segments: [
+      {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Let x < y and y > z.\n\nThen continue.",
+        chinese: "设 x < y 且 y > z。\r\n\r\n然后继续。",
+      },
+      {
+        id: "seg-2",
+        offset_ms: 5000,
+        english: "Step A --> Step B.",
+        chinese: "步骤 A --> 步骤 B。",
+      },
+      {
+        id: "seg-3",
+        offset_ms: 9000,
+        english: "Plain text & summary.",
+        chinese: "纯文本与总结。",
+      },
+    ],
+    analyses: [],
+    nextCursor: null,
+  };
+
+  // English-only WebVTT round-trip (reproduces the exact 3-segment scenario)
+  const vttEn = buildClassroomExport(data, {
+    format: "vtt",
+    language: "en",
+  });
+  const cuesEn = parseWebVttToCues(vttEn.content);
+  assert.equal(cuesEn.length, 3);
+  assert.deepEqual(cuesEn, [
+    {
+      start: "00:00:01.000",
+      end: "00:00:05.000",
+      text: "Let x < y and y > z.\nThen continue.",
+    },
+    {
+      start: "00:00:05.000",
+      end: "00:00:09.000",
+      text: "Step A --> Step B.",
+    },
+    {
+      start: "00:00:09.000",
+      end: "00:00:13.000",
+      text: "Plain text & summary.",
+    },
+  ]);
+
+  // Bilingual WebVTT with both partial and stale notices also parses all 3 cues cleanly
+  const vttBilingual = buildClassroomExport(data, {
+    format: "vtt",
+    language: "bilingual",
+    partial: true,
+    stale: true,
+  });
+  assert.equal(vttBilingual.partial, true);
+  assert.equal(vttBilingual.stale, true);
+  assert.equal(vttBilingual.filename, "Discrete Math-部分-本地快照.vtt");
+  const cuesBi = parseWebVttToCues(vttBilingual.content);
+  assert.equal(cuesBi.length, 3);
+  assert.equal(
+    cuesBi[0].text,
+    "Let x < y and y > z.\nThen continue.\n设 x < y 且 y > z。\n然后继续。",
+  );
+  assert.equal(cuesBi[1].text, "Step A --> Step B.\n步骤 A --> 步骤 B。");
+  assert.equal(cuesBi[2].text, "Plain text & summary.\n纯文本与总结。");
+
+  // SRT also normalizes internal blank lines so cue blocks never split prematurely
+  const srt = buildClassroomExport(data, { format: "srt", language: "en" });
+  const srtBlocks = srt.content.split("\n\n");
+  assert.equal(srtBlocks.length, 3);
+  assert.match(srtBlocks[0], /Let x < y and y > z\.\nThen continue\.$/);
+
+  // Stale snapshot disclosure across Markdown / JSON
+  const mdStale = buildClassroomExport(data, { format: "md", stale: true });
+  assert.equal(mdStale.filename, "Discrete Math-本地快照.md");
+  assert.equal(mdStale.stale, true);
+  assert.match(mdStale.content, /本地快照/);
+  const jsonStale = JSON.parse(
+    buildClassroomExport(data, { format: "json", stale: true }).content,
+  );
+  assert.equal(jsonStale.stale, true);
+  assert.match(jsonStale.notice, /本地快照/);
+});
+
 

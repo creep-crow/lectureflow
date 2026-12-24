@@ -102,8 +102,10 @@ export default function Home() {
     ),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
-    [exportOpen, setExportOpen] = useState(false),
-    [exportData, setExportData] = useState<ClassroomExportData | null>(null),
+    [exportDialog, setExportDialog] = useState<{
+      sessionKey: string | null;
+      data: ClassroomExportData | null;
+    }>({ sessionKey: null, data: null }),
     [exportLoading, setExportLoading] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
@@ -937,11 +939,15 @@ export default function Home() {
             }
             onClick={async () => {
               if (exportLoading) return;
+              const targetSessionKey = announcementSessionKey;
               setExportLoading(true);
               try {
                 const prepared = await c.prepareExportData();
-                setExportData(prepared);
-                setExportOpen(true);
+                if (!prepared) return;
+                setExportDialog({
+                  sessionKey: targetSessionKey,
+                  data: prepared,
+                });
               } finally {
                 setExportLoading(false);
               }
@@ -965,9 +971,10 @@ export default function Home() {
                 <CopyTranscriptButton
                   segments={c.segments}
                   showTranslation={translation}
-                  resolveSegments={async () =>
-                    (await c.prepareExportData()).segments
-                  }
+                  resolveSegments={async () => {
+                    const prepared = await c.prepareExportData();
+                    return prepared ? prepared.segments : null;
+                  }}
                   onError={c.setError}
                 />
                 <label className="toggle-label">
@@ -1625,9 +1632,20 @@ export default function Home() {
         </DialogContent>
       </Dialog>
       <ClassroomExportDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
-        data={exportData}
+        open={Boolean(
+          exportDialog.data &&
+            exportDialog.sessionKey === announcementSessionKey,
+        )}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            setExportDialog({ sessionKey: null, data: null });
+          }
+        }}
+        data={
+          exportDialog.sessionKey === announcementSessionKey
+            ? exportDialog.data
+            : null
+        }
         defaultLanguage={translation ? "bilingual" : "en"}
         onError={c.setError}
       />

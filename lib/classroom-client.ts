@@ -523,6 +523,7 @@ export type ClassroomExportData = {
   segments: ClassroomData["segments"];
   analyses: ClassroomData["analyses"];
   nextCursor?: number | null;
+  stale?: boolean;
 };
 
 export type ClassroomExportFormat =
@@ -548,6 +549,7 @@ export type ClassroomExportOptions = {
   language?: ClassroomExportLanguage;
   includeTimestamps?: boolean;
   partial?: boolean;
+  stale?: boolean;
 };
 
 export type ClassroomExportResult = {
@@ -557,6 +559,7 @@ export type ClassroomExportResult = {
   extension: string;
   format: ClassroomExportFormat;
   partial: boolean;
+  stale: boolean;
 };
 
 export const DEFAULT_CUE_DURATION_MS = 4000;
@@ -642,6 +645,7 @@ export function sanitizeExportFilename(
   title: string,
   extension: string,
   partial: boolean,
+  stale = false,
 ): string {
   const cleaned = (title || "")
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
@@ -649,7 +653,8 @@ export function sanitizeExportFilename(
     .trim();
   const base = cleaned || "课堂导出";
   const ext = extension.replace(/^\.+/, "") || "txt";
-  return `${base}${partial ? "-部分" : ""}.${ext}`;
+  const suffix = `${partial ? "-部分" : ""}${stale ? "-本地快照" : ""}`;
+  return `${base}${suffix}.${ext}`;
 }
 
 export function escapeCsvField(
@@ -671,8 +676,47 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+export function escapeVttCueText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function normalizeSubtitleLines(lines: readonly string[]): string[] {
+  const result: string[] = [];
+  for (const raw of lines) {
+    const normalized = raw.replace(/\r\n?/g, "\n");
+    for (const line of normalized.split("\n")) {
+      if (line.trim().length > 0) {
+        result.push(line);
+      }
+    }
+  }
+  return result;
+}
+
 function partialNoticeText(segmentCount: number): string {
   return `注意：课堂转写尚未完整读取，以下仅包含已加载的前 ${segmentCount} 段原文。`;
+}
+
+function staleNoticeText(): string {
+  return "注意：导出前同步最新课堂数据失败，以下内容为当前本地快照，可能不是最新版本。";
+}
+
+function exportNoticeTexts(
+  segmentCount: number,
+  partial: boolean,
+  stale: boolean,
+): string[] {
+  const notices: string[] = [];
+  if (partial) {
+    notices.push(partialNoticeText(segmentCount));
+  }
+  if (stale) {
+    notices.push(staleNoticeText());
+  }
+  return notices;
 }
 
 function normalizeExportSections(
@@ -725,7 +769,9 @@ function buildSubtitleCues(
   const cues: SubtitleCue[] = [];
   for (let i = 0; i < ordered.length; i++) {
     const current = ordered[i];
-    const lines = segmentTextLines(current.segment, language);
+    const lines = normalizeSubtitleLines(
+      segmentTextLines(current.segment, language),
+    );
     if (lines.length === 0) continue;
     const next = ordered[i + 1];
     const endMs =
@@ -748,10 +794,12 @@ function serializeMarkdown(
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
   partial: boolean,
+  stale: boolean,
 ): string {
   const parts: string[] = [`# ${data.classroom.title}`];
-  if (partial) {
-    parts.push(`> ${partialNoticeText(data.segments.length)}`);
+  const notices = exportNoticeTexts(data.segments.length, partial, stale);
+  if (notices.length > 0) {
+    parts.push(notices.map((notice) => `> ${notice}`).join("\n>\n"));
   }
 
   if (sections.transcript) {
@@ -797,10 +845,12 @@ function serializePlainText(
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
   partial: boolean,
+  stale: boolean,
 ): string {
   const parts: string[] = [data.classroom.title];
-  if (partial) {
-    parts.push(partialNoticeText(data.segments.length));
+  const notices = exportNoticeTexts(data.segments.length, partial, stale);
+  if (notices.length > 0) {
+    parts.push(notices.join("\n"));
   }
 
   if (sections.transcript) {
@@ -845,15 +895,22 @@ function serializeVtt(
   data: ClassroomExportData,
   language: ClassroomExportLanguage,
   partial: boolean,
+  stale: boolean,
 ): string {
   const blocks: string[] = ["WEBVTT"];
-  if (partial) {
-    blocks.push(`NOTE ${partialNoticeText(data.segments.length)}`);
+  for (const notice of exportNoticeTexts(data.segments.length, partial, stale)) {
+    const safeLines = normalizeSubtitleLines([notice]).map((line) =>
+      line.replace(/-->/g, "--&gt;"),
+    );
+    if (safeLines.length > 0) {
+      blocks.push(`NOTE ${safeLines.join("\n")}`);
+    }
   }
   const cues = buildSubtitleCues(data.segments, language);
   for (const cue of cues) {
+    const escapedLines = cue.lines.map(escapeVttCueText);
     blocks.push(
-      `${cue.index}\n${formatSubtitleTimestamp(cue.startMs, ".")} --> ${formatSubtitleTimestamp(cue.endMs, ".")}\n${cue.lines.join("\n")}`,
+      `${cue.index}\n${formatSubtitleTimestamp(cue.startMs, ".")} --> ${formatSubtitleTimestamp(cue.endMs, ".")}\n${escapedLines.join("\n")}`,
     );
   }
   return blocks.join("\n\n");
@@ -865,11 +922,14 @@ function serializeCsv(
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
   partial: boolean,
+  stale: boolean,
 ): string {
+  const notices = exportNoticeTexts(data.segments.length, partial, stale);
   const includeEnglish = sections.transcript && language !== "zh";
   const includeChinese = sections.transcript && language !== "en";
   const includeTitle = sections.notes || sections.summaries;
-  const includeContent = sections.notes || sections.summaries || partial;
+  const includeContent =
+    sections.notes || sections.summaries || notices.length > 0;
 
   const headers: string[] = ["section"];
   if (includeTimestamps) {
@@ -888,10 +948,10 @@ function serializeCsv(
     );
   };
 
-  if (partial) {
+  for (const notice of notices) {
     pushRow({
       section: "notice",
-      content: partialNoticeText(data.segments.length),
+      content: notice,
     });
   }
 
@@ -937,11 +997,14 @@ function serializeJson(
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
   partial: boolean,
+  stale: boolean,
 ): string {
+  const notices = exportNoticeTexts(data.segments.length, partial, stale);
   const payload: Record<string, unknown> = {
     title: data.classroom.title,
     partial,
-    notice: partial ? partialNoticeText(data.segments.length) : null,
+    stale,
+    notice: notices.length > 0 ? notices.join("\n") : null,
     language,
     includeTimestamps,
     sections,
@@ -989,13 +1052,14 @@ function serializePrintableHtml(
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
   partial: boolean,
+  stale: boolean,
 ): string {
   const escapedTitle = escapeHtml(data.classroom.title || "课堂导出");
   const bodyParts: string[] = [];
 
-  if (partial) {
+  for (const notice of exportNoticeTexts(data.segments.length, partial, stale)) {
     bodyParts.push(
-      `<aside class="notice" role="note">${escapeHtml(partialNoticeText(data.segments.length))}</aside>`,
+      `<aside class="notice" role="note">${escapeHtml(notice)}</aside>`,
     );
   }
 
@@ -1195,6 +1259,7 @@ export function buildClassroomExport(
   const format: ClassroomExportFormat = options.format ?? "md";
   const meta = EXPORT_FORMAT_META[format];
   const partial = options.partial ?? data.nextCursor != null;
+  const stale = options.stale ?? data.stale ?? false;
   const language: ClassroomExportLanguage = options.language ?? "bilingual";
   const includeTimestamps = meta.subtitleOnly
     ? true
@@ -1212,6 +1277,7 @@ export function buildClassroomExport(
         language,
         includeTimestamps,
         partial,
+        stale,
       );
       break;
     case "txt":
@@ -1221,13 +1287,14 @@ export function buildClassroomExport(
         language,
         includeTimestamps,
         partial,
+        stale,
       );
       break;
     case "srt":
       content = serializeSrt(data, language);
       break;
     case "vtt":
-      content = serializeVtt(data, language, partial);
+      content = serializeVtt(data, language, partial, stale);
       break;
     case "csv":
       content = serializeCsv(
@@ -1236,6 +1303,7 @@ export function buildClassroomExport(
         language,
         includeTimestamps,
         partial,
+        stale,
       );
       break;
     case "json":
@@ -1245,6 +1313,7 @@ export function buildClassroomExport(
         language,
         includeTimestamps,
         partial,
+        stale,
       );
       break;
     case "html":
@@ -1254,6 +1323,7 @@ export function buildClassroomExport(
         language,
         includeTimestamps,
         partial,
+        stale,
       );
       break;
   }
@@ -1262,6 +1332,7 @@ export function buildClassroomExport(
     data.classroom.title,
     meta.extension,
     partial,
+    stale,
   );
   return {
     filename,
@@ -1270,6 +1341,7 @@ export function buildClassroomExport(
     extension: meta.extension,
     format,
     partial,
+    stale,
   };
 }
 

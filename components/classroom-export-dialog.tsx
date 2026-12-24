@@ -33,6 +33,7 @@ export type ClassroomExportDialogProps = {
   onOpenChange: (open: boolean) => void;
   data: ClassroomExportData | null;
   partial?: boolean;
+  stale?: boolean;
   defaultFormat?: ClassroomExportFormat;
   defaultLanguage?: ClassroomExportLanguage;
   onError?: (message: string) => void;
@@ -72,6 +73,7 @@ export function ClassroomExportDialog({
   onOpenChange,
   data,
   partial,
+  stale,
   defaultFormat = "md",
   defaultLanguage = "bilingual",
   onError,
@@ -106,6 +108,7 @@ export function ClassroomExportDialog({
   const meta = EXPORT_FORMAT_META[format];
   const subtitleOnly = meta.subtitleOnly;
   const effectivePartial = partial ?? (data ? data.nextCursor != null : false);
+  const effectiveStale = stale ?? Boolean(data?.stale);
   const effectiveSections: ClassroomExportSections = useMemo(
     () =>
       subtitleOnly
@@ -125,8 +128,17 @@ export function ClassroomExportDialog({
       language,
       includeTimestamps: subtitleOnly ? true : includeTimestamps,
       partial: effectivePartial,
+      stale: effectiveStale,
     }),
-    [format, effectiveSections, language, subtitleOnly, includeTimestamps, effectivePartial],
+    [
+      format,
+      effectiveSections,
+      language,
+      subtitleOnly,
+      includeTimestamps,
+      effectivePartial,
+      effectiveStale,
+    ],
   );
 
   const built = useMemo(() => {
@@ -256,6 +268,14 @@ export function ClassroomExportDialog({
               <span>
                 课堂转写尚未完整读取，以下仅导出已加载的前 {data.segments.length}{" "}
                 段原文。
+              </span>
+            </div>
+          )}
+          {effectiveStale && data && (
+            <div className="export-partial-banner" role="status">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>
+                导出前同步最新课堂数据失败，以下内容为当前本地快照，可能不是最新版本。
               </span>
             </div>
           )}

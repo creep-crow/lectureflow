@@ -44,9 +44,8 @@ export function CopyTranscriptButton({
     if (isDisabled) return;
     setCopying(true);
     try {
-      const resolved = resolveSegments
-        ? ((await resolveSegments()) ?? segments)
-        : segments;
+      const resolved = resolveSegments ? await resolveSegments() : segments;
+      if (resolved === null) return;
       const language: ClassroomExportLanguage = showTranslation
         ? "bilingual"
         : "en";
