@@ -753,6 +753,78 @@ export class GeminiLive {
     wake?.();
   }
 
+  private resetSessionState(clearRingBuffer = false) {
+    this.terminalError = undefined;
+    this.active = true;
+    this.detached = false;
+    this.stopping = false;
+    this.flushingForStop = false;
+    this.stopped = false;
+    this.stopSocketFinalized = false;
+    this.socketState.clear();
+    this.socketUsage.clear();
+    this.deferredFinals = [];
+    this.pendingInterim = "";
+    this.pendingSpeechAt = null;
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
+    this.handoffInProgress = false;
+    this.handoffOverlap = [];
+    if (clearRingBuffer) this.ringBuffer.clear();
+    this.resetSilenceGate();
+    this.sessionReconnects = 0;
+    this.reconnectTimestamps = [];
+  }
+
+  private clearTeardownTimers() {
+    this.stopWatchdog();
+    this.abortStandby();
+    this.cancelReconnectSleep();
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.usageTimer) {
+      clearInterval(this.usageTimer);
+      this.usageTimer = undefined;
+    }
+  }
+
+  private abortPendingAndCloseSockets(error: Error) {
+    const tokenAbort = this.tokenAbort;
+    this.tokenAbort = undefined;
+    tokenAbort?.abort(error);
+    const rejectConnecting = this.connectingReject;
+    this.connectingReject = undefined;
+    rejectConnecting?.(error);
+    for (const [ws, t] of this.draining) {
+      clearTimeout(t);
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.close();
+    }
+    this.draining.clear();
+    if (this.socket) {
+      this.socket.onclose = null;
+      this.socket.onmessage = null;
+      this.socket.onerror = null;
+      this.socket.close();
+      this.socket = undefined;
+    }
+  }
+
+  private clearTeardownState() {
+    this.ringBuffer.clear();
+    this.socketState.clear();
+    this.socketUsage.clear();
+    this.deferredFinals = [];
+    this.pendingSpeechAt = null;
+    this.resumeHandle = undefined;
+    this.pendingInterim = "";
+    this.lastFinalText = "";
+    this.dedupeUntil = 0;
+    this.resetSilenceGate();
+  }
+
   private tryFallback(
     reason: string,
     error?: unknown,
@@ -779,51 +851,13 @@ export class GeminiLive {
     this.detached = true;
     this.active = false;
     this.ready = false;
-    this.stopWatchdog();
-    this.abortStandby();
-    this.cancelReconnectSleep();
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    if (this.usageTimer) {
-      clearInterval(this.usageTimer);
-      this.usageTimer = undefined;
-    }
-    const fallbackError = new Error(reason);
-    const tokenAbort = this.tokenAbort;
-    this.tokenAbort = undefined;
-    tokenAbort?.abort(fallbackError);
-    const rejectConnecting = this.connectingReject;
-    this.connectingReject = undefined;
-    rejectConnecting?.(fallbackError);
-    for (const [ws, t] of this.draining) {
-      clearTimeout(t);
-      ws.onclose = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.close();
-    }
-    this.draining.clear();
-    if (this.socket) {
-      this.socket.onclose = null;
-      this.socket.onmessage = null;
-      this.socket.onerror = null;
-      this.socket.close();
-      this.socket = undefined;
-    }
+    this.clearTeardownTimers();
+    this.abortPendingAndCloseSockets(new Error(reason));
     const bufferedPcm = this.ringBuffer
       .drain()
       .flatMap((entry) => (entry.pcm ? [entry.pcm] : []));
     if (extraPcm) bufferedPcm.push(extraPcm);
-    this.ringBuffer.clear();
-    this.socketState.clear();
-    this.socketUsage.clear();
-    this.deferredFinals = [];
-    this.pendingSpeechAt = null;
-    this.resumeHandle = undefined;
-    this.pendingInterim = "";
-    this.lastFinalText = "";
-    this.dedupeUntil = 0;
-    this.resetSilenceGate();
+    this.clearTeardownState();
     const result = this.callbacks.onFallback({
       mic: this.mic.isRunning() ? this.mic : undefined,
       bufferedPcm,
@@ -837,25 +871,7 @@ export class GeminiLive {
   }
 
   async start(deviceId = "") {
-    this.terminalError = undefined;
-    this.active = true;
-    this.detached = false;
-    this.stopping = false;
-    this.flushingForStop = false;
-    this.stopped = false;
-    this.stopSocketFinalized = false;
-    this.socketState.clear();
-    this.socketUsage.clear();
-    this.deferredFinals = [];
-    this.pendingInterim = "";
-    this.pendingSpeechAt = null;
-    this.lastFinalText = "";
-    this.dedupeUntil = 0;
-    this.handoffInProgress = false;
-    this.handoffOverlap = [];
-    this.resetSilenceGate();
-    this.sessionReconnects = 0;
-    this.reconnectTimestamps = [];
+    this.resetSessionState();
     this.callbacks.onState("connecting");
     try {
       await this.connect(false);
@@ -891,26 +907,7 @@ export class GeminiLive {
     }
   }
   async connectOnly() {
-    this.terminalError = undefined;
-    this.active = true;
-    this.detached = false;
-    this.stopping = false;
-    this.flushingForStop = false;
-    this.stopped = false;
-    this.stopSocketFinalized = false;
-    this.socketState.clear();
-    this.socketUsage.clear();
-    this.deferredFinals = [];
-    this.pendingInterim = "";
-    this.pendingSpeechAt = null;
-    this.lastFinalText = "";
-    this.dedupeUntil = 0;
-    this.handoffInProgress = false;
-    this.handoffOverlap = [];
-    this.ringBuffer.clear();
-    this.resetSilenceGate();
-    this.sessionReconnects = 0;
-    this.reconnectTimestamps = [];
+    this.resetSessionState(true);
     await this.connect(false);
   }
 
@@ -2144,55 +2141,18 @@ export class GeminiLive {
     this.flushingForStop = false;
     this.stopSocketFinalized = false;
     this.ready = false;
-    this.stopWatchdog();
-    this.abortStandby();
-    this.cancelReconnectSleep();
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    if (this.usageTimer) {
-      clearInterval(this.usageTimer);
-      this.usageTimer = undefined;
-    }
+    this.clearTeardownTimers();
     this.flushAllUsage(true);
     this.resolveFinalization?.();
-    const rejectError = new Error(
-      reason ?? this.terminalError ?? "连接已取消。",
+    this.abortPendingAndCloseSockets(
+      new Error(reason ?? this.terminalError ?? "连接已取消。"),
     );
-    const tokenAbort = this.tokenAbort;
-    this.tokenAbort = undefined;
-    tokenAbort?.abort(rejectError);
-    const rejectConnecting = this.connectingReject;
-    this.connectingReject = undefined;
-    rejectConnecting?.(rejectError);
-    for (const [ws, t] of this.draining) {
-      clearTimeout(t);
-      ws.onclose = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.close();
-    }
-    this.draining.clear();
-    if (this.socket) {
-      this.socket.onclose = null;
-      this.socket.onmessage = null;
-      this.socket.onerror = null;
-      this.socket.close();
-      this.socket = undefined;
-    }
     const shouldReleaseAndEmit = !this.detached && !this.stopped;
     if (shouldReleaseAndEmit) {
       this.stopped = true;
       await this.mic.release();
     }
-    this.ringBuffer.clear();
-    this.socketState.clear();
-    this.deferredFinals = [];
-    this.pendingSpeechAt = null;
-    this.resumeHandle = undefined;
-    this.pendingInterim = "";
-    this.lastFinalText = "";
-    this.dedupeUntil = 0;
-    this.resetSilenceGate();
+    this.clearTeardownState();
     if (shouldReleaseAndEmit) {
       this.callbacks.onInterim("");
       this.callbacks.onState("stopped");
