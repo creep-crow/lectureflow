@@ -37,8 +37,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AppShell } from "@/components/app-shell";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import Link from "@/components/classroom-link";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
@@ -78,6 +80,7 @@ import { formatTime } from "@/lib/classroom-types";
 import {
   isAuthRecoveryError,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 
@@ -99,6 +102,9 @@ export default function Home() {
     ),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
+    [exportOpen, setExportOpen] = useState(false),
+    [exportData, setExportData] = useState<ClassroomExportData | null>(null),
+    [exportLoading, setExportLoading] = useState(false),
     [newOpen, setNewOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
@@ -918,17 +924,28 @@ export default function Home() {
           </button>
           <button
             className="icon-btn"
-            title="导出 Markdown"
+            title="导出课堂"
             aria-label="导出课堂"
             disabled={
-              !c.segments.length &&
-              !c.notes &&
-              !(
-                c.current &&
-                c.quarantined.some((item) => item.classroomId === c.current?.id)
-              )
+              exportLoading ||
+              (!c.segments.length &&
+                !c.notes &&
+                !(
+                  c.current &&
+                  c.quarantined.some((item) => item.classroomId === c.current?.id)
+                ))
             }
-            onClick={c.exportClassroom}
+            onClick={async () => {
+              if (exportLoading) return;
+              setExportLoading(true);
+              try {
+                const prepared = await c.prepareExportData();
+                setExportData(prepared);
+                setExportOpen(true);
+              } finally {
+                setExportLoading(false);
+              }
+            }}
           >
             <Download size={18} aria-hidden="true" />
           </button>
@@ -944,13 +961,23 @@ export default function Home() {
                 <AudioLines size={18} aria-hidden="true" />
                 实时课堂
               </h2>
-              <label className="toggle-label">
-                显示中文
-                <Switch
-                  checked={translation}
-                  onCheckedChange={setTranslation}
+              <div className="panel-heading-actions">
+                <CopyTranscriptButton
+                  segments={c.segments}
+                  showTranslation={translation}
+                  resolveSegments={async () =>
+                    (await c.prepareExportData()).segments
+                  }
+                  onError={c.setError}
                 />
-              </label>
+                <label className="toggle-label">
+                  显示中文
+                  <Switch
+                    checked={translation}
+                    onCheckedChange={setTranslation}
+                  />
+                </label>
+              </div>
             </div>
             {c.segments.length > 0 && (
               <TranscriptSearchBar
@@ -1597,6 +1624,13 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
+      <ClassroomExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        data={exportData}
+        defaultLanguage={translation ? "bilingual" : "en"}
+        onError={c.setError}
+      />
       <McpSummaryDialog
         open={mcpOpen}
         onOpenChange={openMcp}

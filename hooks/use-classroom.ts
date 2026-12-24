@@ -15,6 +15,7 @@ import {
   readFullClassroom,
   refreshClassroomIfStale,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
@@ -1877,19 +1878,18 @@ export function useClassroom() {
     },
     [getJournal, report, syncQuarantinedState],
   );
-  async function exportClassroom() {
+  async function prepareExportData(): Promise<ClassroomExportData> {
     const active = currentRef.current;
     const draftNotes = notes;
     if (demoRef.current || !active) {
-      downloadClassroom({
+      return {
         classroom: {
           title: demoRef.current ? "示例课堂" : "课堂",
           notes: draftNotes,
         },
         segments: segmentsRef.current,
         analyses: analysesRef.current,
-      });
-      return;
+      };
     }
     try {
       const refreshed = await refreshClassroomIfStale({
@@ -1943,14 +1943,14 @@ export function useClassroom() {
           setCurrent(merged);
         }
       }
-      downloadClassroom({
+      return {
         classroom: {
           title: refreshed.classroom.title || active.title || "课堂",
           notes: draftNotes,
         },
         segments: exportSegments,
         analyses: refreshed.analyses,
-      });
+      };
     } catch {
       const existingIds = new Set(segmentsRef.current.map((s) => s.id));
       const extraQuarantined = filterQuarantinedForClassroom(
@@ -1964,15 +1964,18 @@ export function useClassroom() {
             (a, b) => a.offset_ms - b.offset_ms,
           )
         : segmentsRef.current;
-      downloadClassroom({
+      return {
         classroom: {
           title: active.title || "课堂",
           notes: draftNotes,
         },
         segments: fallbackSegments,
         analyses: analysesRef.current,
-      });
+      };
     }
+  }
+  async function exportClassroom() {
+    downloadClassroom(await prepareExportData());
   }
   function exportOrphanedQuarantined(targetClassroomId?: string) {
     const groups = groupOrphanedQuarantined(
@@ -2203,6 +2206,7 @@ export function useClassroom() {
     discardNotes,
     hasPendingNotes,
     showDemo,
+    prepareExportData,
     exportClassroom,
     exportOrphanedQuarantined,
     retryTranslation,

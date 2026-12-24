@@ -11,6 +11,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { RecoveryBanner } from "@/components/recovery-banner";
@@ -23,8 +24,8 @@ import {
 import {
   api,
   readFullClassroom,
-  downloadClassroom,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 import {
@@ -106,6 +107,7 @@ export default function RecordsPage() {
     [edit, setEdit] = useState<ClassroomRecord | null>(null),
     [title, setTitle] = useState(""),
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
+    [exportData, setExportData] = useState<ClassroomExportData | null>(null),
     [notice, setNotice] = useState("");
   const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
   function reload() {
@@ -521,7 +523,8 @@ export default function RecordsPage() {
                       onClick={async () => {
                         setAction(true);
                         try {
-                          downloadClassroom(await readFullClassroom(row.id));
+                          const loaded = await readFullClassroom(row.id);
+                          setExportData(loaded);
                         } catch (e) {
                           setError(toRecoveryError(e));
                         } finally {
@@ -701,6 +704,14 @@ export default function RecordsPage() {
           </div>
         </DialogContent>
       </Dialog>
+      <ClassroomExportDialog
+        open={exportData !== null}
+        onOpenChange={(open) => {
+          if (!open) setExportData(null);
+        }}
+        data={exportData}
+        onError={(message) => setError({ message })}
+      />
     </RecordsShell>
   );
 }

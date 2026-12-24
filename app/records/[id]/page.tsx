@@ -17,7 +17,9 @@ import {
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { ConnectionSettings } from "@/components/connection-settings";
+import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import {
@@ -50,6 +52,7 @@ import {
   refreshClassroomIfStale,
   isAuthRecoveryError,
   toRecoveryError,
+  type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
 import { reauthenticateInline } from "@/lib/reauth";
@@ -95,6 +98,12 @@ export default function RecordDetail() {
       null,
     ),
     [mcpOpen, setMcpOpen] = useState(false),
+    [exportOpen, setExportOpen] = useState(false),
+    [exportData, setExportData] = useState<{
+      data: ClassroomExportData;
+      partial: boolean;
+    } | null>(null),
+    [exportLoading, setExportLoading] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [settings, setSettingsState] = useState<Settings>(initialSettings),
@@ -476,8 +485,11 @@ export default function RecordDetail() {
       setReauthenticating(false);
     }
   }
-  async function exportRecord() {
-    if (!data || loadingMore) return;
+  async function prepareRecordExportData(): Promise<{
+    data: ClassroomExportData;
+    partial: boolean;
+  } | null> {
+    if (!data || loadingMore) return null;
     const snapshot = data;
     const snapshotIncomplete = snapshot.nextCursor !== null;
     try {
@@ -512,8 +524,8 @@ export default function RecordDetail() {
             : prev,
         );
       }
-      downloadClassroom(
-        {
+      return {
+        data: {
           classroom: {
             title: refreshed.classroom.title,
             notes: notes.draft,
@@ -522,16 +534,33 @@ export default function RecordDetail() {
           analyses: refreshed.analyses,
           nextCursor,
         },
-        { partial },
-      );
+        partial,
+      };
     } catch {
-      downloadClassroom(
-        {
+      return {
+        data: {
           ...snapshot,
           classroom: { ...snapshot.classroom, notes: notes.draft },
         },
-        { partial: snapshotIncomplete },
-      );
+        partial: snapshotIncomplete,
+      };
+    }
+  }
+  async function exportRecord() {
+    const prepared = await prepareRecordExportData();
+    if (!prepared) return;
+    downloadClassroom(prepared.data, { partial: prepared.partial });
+  }
+  async function openExportDialog() {
+    if (!data || loadingMore || exportLoading) return;
+    setExportLoading(true);
+    try {
+      const prepared = await prepareRecordExportData();
+      if (!prepared) return;
+      setExportData(prepared);
+      setExportOpen(true);
+    } finally {
+      setExportLoading(false);
     }
   }
   const rawSegments = data?.segments;
@@ -748,22 +777,22 @@ export default function RecordDetail() {
               <button
                 type="button"
                 className="outline-btn"
-                disabled={exportDisabled}
+                disabled={exportDisabled || exportLoading}
                 title={
                   loadingMore
-                    ? "正在分页读取完整转写，读取完成后可导出完整 Markdown"
+                    ? "正在分页读取完整转写，读取完成后可导出完整内容"
                     : isIncomplete
                       ? "后续转写未加载完成，将导出当前已加载的部分内容"
                       : undefined
                 }
-                onClick={() => void exportRecord()}
+                onClick={() => void openExportDialog()}
               >
                 <Download size={16} aria-hidden="true" />
                 {loadingMore
-                  ? "导出 Markdown（读取中）"
+                  ? "导出（读取中）"
                   : isIncomplete
-                    ? "导出部分 Markdown"
-                    : "导出 Markdown"}
+                    ? "导出部分内容"
+                    : "导出"}
               </button>
               <Link className="primary-btn" href={`/?classroom=${id}`}>
                 <Mic size={16} aria-hidden="true" />
@@ -795,13 +824,25 @@ export default function RecordDetail() {
                   <BookOpen size={18} aria-hidden="true" />
                   课堂原文
                 </h2>
-                <label className="toggle-label">
-                  显示中文
-                  <Switch
-                    checked={translation}
-                    onCheckedChange={setTranslation}
+                <div className="record-panel-actions">
+                  <CopyTranscriptButton
+                    segments={data.segments}
+                    showTranslation={translation}
+                    disabled={loadingMore}
+                    resolveSegments={async () =>
+                      (await prepareRecordExportData())?.data.segments ??
+                      data.segments
+                    }
+                    onError={(message) => setError({ message })}
                   />
-                </label>
+                  <label className="toggle-label">
+                    显示中文
+                    <Switch
+                      checked={translation}
+                      onCheckedChange={setTranslation}
+                    />
+                  </label>
+                </div>
               </div>
               {loadingMore && (
                 <p role="status" className="record-loading-more">
@@ -974,6 +1015,15 @@ export default function RecordDetail() {
               </section>
             </aside>
           </div>
+          <ClassroomExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            data={exportData?.data ?? null}
+            partial={exportData?.partial}
+            defaultLanguage={translation ? "bilingual" : "en"}
+            onDownload={downloadClassroom}
+            onError={(message) => setError({ message })}
+          />
           <McpSummaryDialog
             open={mcpOpen}
             onOpenChange={setMcpOpen}
