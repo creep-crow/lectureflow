@@ -510,6 +510,7 @@ async function mountUseClassroom({
     export function downloadClassroom(data, options) {
       if (downloadFn) return downloadFn(data, options);
     }
+    export function downloadGroupedClassroomBackup() {}
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
@@ -819,13 +820,13 @@ async function mountUseClassroom({
     `);
   }
 
+  const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
   const exportRecoveryStubUrl = asModule(
     (await compileTs("../lib/export-recovery.ts")).replace(
       'from "./classroom-client"',
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
-
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -857,6 +858,7 @@ async function mountUseClassroom({
       'from "@/lib/segment-journal"',
       `from ${JSON.stringify(segmentJournalStubUrl)}`,
     ],
+    ['from "@/lib/sync-scope"', `from ${JSON.stringify(syncScopeUrl)}`],
     [
       'from "@/lib/translation-config"',
       `from ${JSON.stringify(translationConfigStubUrl)}`,

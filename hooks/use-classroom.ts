@@ -11,6 +11,7 @@ import {
   api,
   computeResumeBase,
   downloadClassroom,
+  downloadGroupedClassroomBackup,
   isAuthRecoveryError,
   readFullClassroom,
   refreshClassroomIfStale,
@@ -72,6 +73,7 @@ import {
   type QuarantinedSegment,
   type SegmentJournal,
 } from "@/lib/segment-journal";
+import { summarizeWorkspaceSyncScope } from "@/lib/sync-scope";
 import {
   DEEPSEEK_URL,
   translationStageOptions,
@@ -184,6 +186,15 @@ export function useClassroom() {
     [recordingStartedAt, setRecordingStartedAt] = useState(0),
     [demo, setDemoState] = useState(false),
     [unsaved, setUnsaved] = useState(0),
+    [unsavedByClassroom, setUnsavedByClassroom] = useState<
+      Record<string, number>
+    >({}),
+    [pendingSignatureByClassroom, setPendingSignatureByClassroom] = useState<
+      Record<string, string>
+    >({}),
+    [exportedPendingByClassroom, setExportedPendingByClassroom] = useState<
+      Record<string, string>
+    >({}),
     [quarantined, setQuarantined] = useState<QuarantinedSegment[]>([]),
     [pausedClassrooms, setPausedClassrooms] = useState<string[]>([]),
     [reauthenticating, setReauthenticating] = useState(false),
@@ -456,6 +467,42 @@ export function useClassroom() {
     quarantinedRef.current = next;
     setQuarantined(next);
   }, []);
+  const syncQueueState = useCallback(() => {
+    const counts: Record<string, number> = {};
+    const versionsByClassroom = new Map<string, string[]>();
+    for (const item of queue.current.values()) {
+      counts[item.classroomId] = (counts[item.classroomId] ?? 0) + 1;
+      const list = versionsByClassroom.get(item.classroomId);
+      const token = `${item.segment.id}:${item.version}`;
+      if (list) {
+        list.push(token);
+      } else {
+        versionsByClassroom.set(item.classroomId, [token]);
+      }
+    }
+    const signatures: Record<string, string> = {};
+    for (const [classroomId, tokens] of versionsByClassroom.entries()) {
+      signatures[classroomId] = tokens.sort().join("|");
+    }
+    setUnsaved(queue.current.size);
+    setUnsavedByClassroom(counts);
+    setPendingSignatureByClassroom(signatures);
+  }, []);
+  const markPendingExported = useCallback(
+    (classroomId: string, pending: readonly PendingJournalEntry[]) => {
+      if (!pending.length) return;
+      const signature = pending
+        .map((item) => `${item.segment.id}:${item.version}`)
+        .sort()
+        .join("|");
+      setExportedPendingByClassroom((prev) =>
+        prev[classroomId] === signature
+          ? prev
+          : { ...prev, [classroomId]: signature },
+      );
+    },
+    [],
+  );
   const pauseClassroom = useCallback((classroomId: string) => {
     if (pausedClassroomsRef.current.has(classroomId)) return;
     pausedClassroomsRef.current.add(classroomId);
@@ -465,6 +512,11 @@ export function useClassroom() {
     if (!pausedClassroomsRef.current.has(classroomId)) return;
     pausedClassroomsRef.current.delete(classroomId);
     setPausedClassrooms([...pausedClassroomsRef.current]);
+  }, []);
+  const unpauseAllClassrooms = useCallback(() => {
+    if (!pausedClassroomsRef.current.size) return;
+    pausedClassroomsRef.current.clear();
+    setPausedClassrooms([]);
   }, []);
   const hydrateJournal = useCallback(async () => {
     const journal = getJournal();
@@ -489,9 +541,9 @@ export function useClassroom() {
         });
       }
     }
-    setUnsaved(queue.current.size);
+    syncQueueState();
     syncQuarantinedState(quarantinedRows);
-  }, [getJournal, syncQuarantinedState]);
+  }, [getJournal, syncQuarantinedState, syncQueueState]);
   const pendingForClassroom = useCallback(
     (classroomId: string): PendingJournalEntry[] =>
       [...queue.current.values()]
@@ -531,10 +583,10 @@ export function useClassroom() {
           .catch(() => undefined);
       }
       if (removed) {
-        setUnsaved(queue.current.size);
+        syncQueueState();
       }
     },
-    [getJournal],
+    [getJournal, syncQueueState],
   );
   const applyClassroomData = useCallback(
     (data: ClassroomData) => {
@@ -593,7 +645,7 @@ export function useClassroom() {
           .deleteQuarantined(classroomId, normalized.id)
           .catch(() => undefined);
       }
-      setUnsaved(queue.current.size);
+      syncQueueState();
       void getJournal()
         .putPending({
           key,
@@ -605,7 +657,7 @@ export function useClassroom() {
         })
         .catch(() => undefined);
     },
-    [getJournal, syncQuarantinedState],
+    [getJournal, syncQuarantinedState, syncQueueState],
   );
   const flush = useCallback(async () => {
     if (flushing.current) return flushing.current;
@@ -635,7 +687,7 @@ export function useClassroom() {
             if (queue.current.get(item.segment.id)?.version === item.version) {
               queue.current.delete(item.segment.id);
             }
-            setUnsaved(queue.current.size);
+            syncQueueState();
           },
           onQuarantine: async (item, statusCode, reason) => {
             if (queue.current.get(item.segment.id)?.version !== item.version) {
@@ -661,7 +713,7 @@ export function useClassroom() {
               entry,
             ];
             syncQuarantinedState(nextQuarantined);
-            setUnsaved(queue.current.size);
+            syncQueueState();
             return true;
           },
         });
@@ -707,7 +759,7 @@ export function useClassroom() {
     })();
     flushing.current = task;
     return task;
-  }, [getJournal, pauseClassroom, report, setError, syncQuarantinedState]);
+  }, [getJournal, pauseClassroom, report, setError, syncQuarantinedState, syncQueueState]);
   const drainAllSaves = useCallback(
     () =>
       drainSaves(
@@ -1189,7 +1241,7 @@ export function useClassroom() {
     updateSegments,
   ]);
   async function loadClassroom(id: string): Promise<boolean> {
-    if (status !== "idle" || unsaved || translationPending) {
+    if (status !== "idle" || syncScope.blockingUnsaved > 0 || translationPending) {
       setError("请先停止听讲，并等待转写与翻译同步完成。");
       return false;
     }
@@ -1266,7 +1318,7 @@ export function useClassroom() {
     [syncNotesFromServer],
   );
   async function newClassroom(title: string) {
-    if (status !== "idle" || unsaved || translationPending)
+    if (status !== "idle" || syncScope.blockingUnsaved > 0 || translationPending)
       throw new Error("请先停止听讲，并等待同步完成。");
     if (!(await flushNotes()))
       throw new Error("当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。");
@@ -1756,7 +1808,7 @@ export function useClassroom() {
     [semanticFor, updateSegments],
   );
   async function showDemo(): Promise<boolean> {
-    if (status !== "idle" || unsaved || translationPending) {
+    if (status !== "idle" || syncScope.blockingUnsaved > 0 || translationPending) {
       setError("请先停止听讲并等待同步完成。");
       return false;
     }
@@ -1802,22 +1854,6 @@ export function useClassroom() {
     return true;
   }
   const visibleSegments = useMemo(() => displaySegments(segments), [segments]);
-  const syncPaused = useMemo(
-    () =>
-      current
-        ? pausedClassrooms.includes(current.id)
-        : pausedClassrooms.length > 0,
-    [current, pausedClassrooms],
-  );
-  const currentQuarantined = useMemo(
-    () =>
-      current
-        ? quarantined.filter(
-            (q) => q.classroomId === current.id || q.status === 404,
-          )
-        : quarantined,
-    [current, quarantined],
-  );
   const hasTranslationErrors = useMemo(
     () =>
       segments.some(
@@ -1827,13 +1863,49 @@ export function useClassroom() {
       ),
     [segments],
   );
+  const syncScope = useMemo(() => {
+    const activeClassroomId = current?.id ?? null;
+    const activePendingSignature = activeClassroomId
+      ? (pendingSignatureByClassroom[activeClassroomId] ?? "")
+      : "";
+    const activeClassroomExported = Boolean(
+      activeClassroomId &&
+        activePendingSignature &&
+        exportedPendingByClassroom[activeClassroomId] ===
+          activePendingSignature,
+    );
+    return summarizeWorkspaceSyncScope({
+      activeClassroomId,
+      unsavedByClassroom,
+      pausedClassrooms,
+      quarantined,
+      hasTranslationErrors,
+      translationPending,
+      activeClassroomExported,
+    });
+  }, [
+    current,
+    unsavedByClassroom,
+    pendingSignatureByClassroom,
+    exportedPendingByClassroom,
+    pausedClassrooms,
+    quarantined,
+    hasTranslationErrors,
+    translationPending,
+  ]);
+  const syncPaused = syncScope.syncPaused;
   const requeueQuarantined = useCallback(
-    async (classroomId?: string, segmentId?: string) => {
+    async (
+      classroomId?: string,
+      segmentId?: string,
+      options?: { include404?: boolean },
+    ) => {
+      const include404 = options?.include404 ?? Boolean(segmentId);
       const targets = quarantinedRef.current.filter(
         (q) =>
           (!classroomId || q.classroomId === classroomId) &&
           (!segmentId || q.segment.id === segmentId) &&
-          (Boolean(segmentId) || Boolean(classroomId) || q.status !== 404),
+          (include404 || q.status !== 404),
       );
       if (!targets.length) return true;
       const journal = getJournal();
@@ -1866,7 +1938,7 @@ export function useClassroom() {
                 version: pendingEntry.version,
                 seq: pendingEntry.seq,
               });
-              setUnsaved(queue.current.size);
+              syncQueueState();
             }
           } else if (
             result.pending &&
@@ -1884,7 +1956,7 @@ export function useClassroom() {
               version: result.pending.version,
               seq: result.pending.seq,
             });
-            setUnsaved(queue.current.size);
+            syncQueueState();
           }
           syncQuarantinedState(
             quarantinedRef.current.filter((q) => q.key !== item.key),
@@ -1896,7 +1968,7 @@ export function useClassroom() {
       }
       return allRestored;
     },
-    [getJournal, report, syncQuarantinedState],
+    [getJournal, report, syncQuarantinedState, syncQueueState],
   );
   const clearExportError = useCallback(() => {
     exportController.clearError();
@@ -1930,6 +2002,7 @@ export function useClassroom() {
     }
     const capturedSegments = [...segmentsRef.current];
     const capturedAnalyses = [...analysesRef.current];
+    const capturedPending = pendingForClassroom(active.id);
     const existingIds = new Set(capturedSegments.map((s) => s.id));
     const extraQuarantined = filterQuarantinedForClassroom(
       quarantinedRef.current,
@@ -1937,11 +2010,14 @@ export function useClassroom() {
     )
       .filter((item) => !existingIds.has(item.segment.id))
       .map((item) => item.segment);
-    const fallbackSegments = extraQuarantined.length
+    const fallbackBase = extraQuarantined.length
       ? [...capturedSegments, ...extraQuarantined].sort(
           (a, b) => a.offset_ms - b.offset_ms,
         )
       : capturedSegments;
+    const fallbackSegments = capturedPending.length
+      ? mergePendingSegments(fallbackBase, capturedPending)
+      : fallbackBase;
     const fallback = {
       data: {
         classroom: {
@@ -1953,10 +2029,15 @@ export function useClassroom() {
       },
       options: { stale: true },
     };
+    let exportedPending = capturedPending;
+    const deliverAndMarkExported: ExportDeliveryHandler = (payload) => {
+      deliver(payload);
+      markPendingExported(active.id, exportedPending);
+    };
     return exportController.runExport({
       classroomId: active.id,
       fallback,
-      deliver,
+      deliver: deliverAndMarkExported,
       refresh: async (isCurrent) => {
         const refreshed = await refreshClassroomIfStale({
           classroom: active,
@@ -2013,6 +2094,7 @@ export function useClassroom() {
             setCurrent(merged);
           }
         }
+        exportedPending = pending;
         return {
           data: {
             classroom: {
@@ -2027,27 +2109,100 @@ export function useClassroom() {
     });
   }
   function exportOrphanedQuarantined(targetClassroomId?: string) {
+    const orphanedItems = quarantinedRef.current.filter(
+      (item) =>
+        item.status === 404 &&
+        (!targetClassroomId || item.classroomId === targetClassroomId),
+    );
     const groups = groupOrphanedQuarantined(
-      quarantinedRef.current,
-      currentRef.current?.id ?? null,
+      orphanedItems.length ? orphanedItems : quarantinedRef.current,
+      orphanedItems.length ? null : (currentRef.current?.id ?? null),
       targetClassroomId,
     );
-    for (const group of groups) {
-      const knownTitle = classrooms.find(
-        (item) => item.id === group.classroomId,
-      )?.title;
-      const title =
-        knownTitle || `已删除课堂备份 (${group.classroomId.slice(0, 8)})`;
-      downloadClassroom({
-        classroom: {
-          title,
-          notes: "",
-        },
-        segments: group.items.map((item) => item.segment),
-        analyses: [],
+    if (!groups.length) return false;
+    const sections = groups.map((group) => ({
+      classroomId: group.classroomId,
+      title: classrooms.find((item) => item.id === group.classroomId)?.title,
+      segments: group.items.map((item) => item.segment),
+    }));
+    const title =
+      sections.length === 1
+        ? sections[0].title
+          ? `${sections[0].title} (${sections[0].classroomId})`
+          : `已删除课堂备份 (${sections[0].classroomId})`
+        : `已删除课堂备份 (${sections.length} 个课堂)`;
+    downloadGroupedClassroomBackup({ title, groups: sections });
+    return true;
+  }
+  function exportBackgroundRetryableQuarantined() {
+    const activeId = currentRef.current?.id ?? null;
+    const backgroundItems = quarantinedRef.current.filter(
+      (item) =>
+        item.status !== 404 && (!activeId || item.classroomId !== activeId),
+    );
+    const groups = groupOrphanedQuarantined(backgroundItems, null);
+    if (!groups.length) return false;
+    const sections = groups.map((group) => ({
+      classroomId: group.classroomId,
+      title: classrooms.find((item) => item.id === group.classroomId)?.title,
+      segments: group.items.map((item) => item.segment),
+    }));
+    const title =
+      sections.length === 1
+        ? sections[0].title
+          ? `${sections[0].title} (${sections[0].classroomId})`
+          : `其他课堂异常分段备份 (${sections[0].classroomId})`
+        : `其他课堂异常分段备份 (${sections.length} 个课堂)`;
+    downloadGroupedClassroomBackup({ title, groups: sections });
+    return true;
+  }
+  async function retryQuarantinedGroup(scope: "active" | "background") {
+    const activeId = currentRef.current?.id;
+    setError("");
+    if (scope === "active") {
+      if (!activeId) return false;
+      unpauseClassroom(activeId);
+      const restored = await requeueQuarantined(activeId, undefined, {
+        include404: false,
       });
+      const saved = await drainAllSaves();
+      return restored && saved;
     }
-    return groups.length > 0;
+    const backgroundTargets = quarantinedRef.current.filter(
+      (item) =>
+        item.status !== 404 && (!activeId || item.classroomId !== activeId),
+    );
+    const classroomIds = new Set(
+      backgroundTargets.map((item) => item.classroomId),
+    );
+    for (const classroomId of classroomIds) {
+      unpauseClassroom(classroomId);
+    }
+    let allRestored = true;
+    for (const classroomId of classroomIds) {
+      const ok = await requeueQuarantined(classroomId, undefined, {
+        include404: false,
+      });
+      if (!ok) allRestored = false;
+    }
+    const saved = await drainAllSaves();
+    return allRestored && saved;
+  }
+  async function dismissOrphanedQuarantined(targetClassroomId?: string) {
+    const targets = quarantinedRef.current.filter(
+      (item) =>
+        item.status === 404 &&
+        (!targetClassroomId || item.classroomId === targetClassroomId),
+    );
+    if (!targets.length) return;
+    const journal = getJournal();
+    for (const target of targets) {
+      await journal.deleteQuarantined(target.classroomId, target.segment.id);
+    }
+    const targetKeys = new Set(targets.map((item) => item.key));
+    syncQuarantinedState(
+      quarantinedRef.current.filter((item) => !targetKeys.has(item.key)),
+    );
   }
   async function retryQuarantinedSegment(
     segmentId: string,
@@ -2149,11 +2304,9 @@ export function useClassroom() {
   }
   const retrySync = async () => {
     const id = currentRef.current?.id;
-    if (id) {
-      unpauseClassroom(id);
-    }
+    unpauseAllClassrooms();
     setError("");
-    const restoredAll = id ? await requeueQuarantined(id) : true;
+    const restoredAll = await requeueQuarantined();
     const saved = await drainAllSaves();
     if (saved && id && currentRef.current?.id === id) {
       const failedDrafts = segmentsRef.current.filter(
@@ -2230,9 +2383,21 @@ export function useClassroom() {
     recordingStartedAt,
     demo,
     unsaved,
-    quarantined: currentQuarantined,
+    activeUnsaved: syncScope.activeUnsaved,
+    backgroundUnsaved: syncScope.backgroundUnsaved,
+    blockingUnsaved: syncScope.blockingUnsaved,
+    quarantined,
+    activeRetryableQuarantined: syncScope.activeRetryableQuarantined,
+    backgroundRetryableQuarantined: syncScope.backgroundRetryableQuarantined,
+    orphaned404Quarantined: syncScope.orphaned404Quarantined,
+    retryableQuarantinedCount: syncScope.retryableQuarantinedCount,
+    orphaned404Count: syncScope.orphaned404Count,
+    syncScope,
     hasTranslationErrors,
     syncPaused,
+    activeSyncPaused: syncScope.activeSyncPaused,
+    pausedClassroomCount: syncScope.pausedClassroomCount,
+    backgroundPausedCount: syncScope.backgroundPausedCount,
     translationPending,
     draftPending,
     refining,
@@ -2263,6 +2428,9 @@ export function useClassroom() {
     exportClassroom,
     exportLocalSnapshot,
     exportOrphanedQuarantined,
+    exportBackgroundRetryableQuarantined,
+    retryQuarantinedGroup,
+    dismissOrphanedQuarantined,
     retryTranslation,
     refreshDevices,
     drainPendingSaves: drainAllSaves,

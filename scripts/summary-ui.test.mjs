@@ -643,6 +643,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
       };
     }
     export function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
     export function isAuthRecoveryError() { return false; }
     export function toRecoveryError(e, fb = "error") {
@@ -940,8 +941,40 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         recordingStartedAt: 0,
         demo: false,
         unsaved: 0,
+        activeUnsaved: 0,
+        backgroundUnsaved: 0,
+        blockingUnsaved: 0,
         quarantined: [],
+        activeRetryableQuarantined: [],
+        backgroundRetryableQuarantined: [],
+        orphaned404Quarantined: [],
+        retryableQuarantinedCount: 0,
+        orphaned404Count: 0,
+        syncScope: {
+          unsaved: 0,
+          activeUnsaved: 0,
+          backgroundUnsaved: 0,
+          blockingUnsaved: 0,
+          syncPaused: false,
+          activeSyncPaused: false,
+          pausedClassroomCount: 0,
+          backgroundPausedCount: 0,
+          activeRetryableQuarantined: [],
+          backgroundRetryableQuarantined: [],
+          orphaned404Quarantined: [],
+          retryableQuarantinedCount: 0,
+          orphaned404Count: 0,
+          totalQuarantinedCount: 0,
+          hasRetryableWork: false,
+          isOrphaned404Only: false,
+          showSyncBar: false,
+          pendingSyncLabel: "",
+          primaryRetryLabel: "重试同步",
+        },
         syncPaused: false,
+        activeSyncPaused: false,
+        pausedClassroomCount: 0,
+        backgroundPausedCount: 0,
         reauthenticating: false,
         translationPending: 0,
         draftPending: 0,
@@ -961,6 +994,10 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         newClassroom: async () => {},
         showDemo: async () => true,
         exportClassroom: () => {},
+        exportOrphanedQuarantined: () => false,
+        exportBackgroundRetryableQuarantined: () => false,
+        retryQuarantinedGroup: async () => true,
+        dismissOrphanedQuarantined: async () => {},
         retryTranslation: () => {},
         retrySync: () => {},
         retryQuarantinedSegment: async () => {},
@@ -989,6 +1026,11 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
       return React.createElement("div", null);
     }
   `);
+  const quarantineDrawerShimUrl = asModule(`
+    export function QuarantineRecoveryDrawer() {
+      return null;
+    }
+  `);
 
   const livePageUrl = asModule(
     await compileModule(
@@ -1007,6 +1049,7 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/live-telemetry"', JSON.stringify(liveTelemetryShimUrl)],
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
         ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
+        ['"@/components/quarantine-recovery-drawer"', JSON.stringify(quarantineDrawerShimUrl)],
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
@@ -1141,7 +1184,7 @@ test("hero summary button opens built-in summary tab without opening MCP dialog 
 
   // Live workspace guards summary.generating in locked, navigationLockedReason, guardClassroomLeave, switchClassroom, enterDemo, and beforeunload
   assert.match(homeSrc, /summaryGenerating:\s*summary\.generating/);
-  assert.match(homeSrc, /summary\.generating\s*\|\|\s*c\.unsaved > 0/);
+  assert.match(homeSrc, /summary\.generating\s*\|\|\s*blockingUnsaved > 0/);
   assert.match(homeSrc, /async function switchClassroom[\s\S]*?if \(summary\.generating\)/);
   assert.match(homeSrc, /async function enterDemo[\s\S]*?if \(summary\.generating\)/);
   assert.match(homeSrc, /addEventListener\("beforeunload", unload\)/);
