@@ -8,6 +8,13 @@ import {
   type CaptureHealthEvent,
   type MicCaptureOptions,
 } from "./mic-capture";
+import {
+  emptyTokenUsage,
+  extractGeminiUsage,
+  hasAnyTokenUsage,
+  mergeTokenUsage,
+  type NormalizedTokenUsage,
+} from "./provider-usage";
 
 export type LiveFallbackHandoff = {
   mic?: MicCapture;
@@ -163,30 +170,12 @@ type SocketTranscriptState = {
   speechAt: number | null;
 };
 
-type LiveUsageTotals = {
-  promptTokens: number | null;
-  completionTokens: number | null;
-  totalTokens: number | null;
-  reasoningTokens: number | null;
-  audioTokens: number | null;
-};
-
 type SocketUsageState = {
   model: string;
   windowStart: number;
   frames: number;
-  totals: LiveUsageTotals;
+  totals: NormalizedTokenUsage;
 };
-
-function emptyLiveUsageTotals(): LiveUsageTotals {
-  return {
-    promptTokens: null,
-    completionTokens: null,
-    totalTokens: null,
-    reasoningTokens: null,
-    audioTokens: null,
-  };
-}
 
 export type LiveUsageReport = {
   endpoint: "gemini_live";
@@ -213,37 +202,6 @@ type Callbacks = {
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
 };
-function toLiveTokenInt(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
-    return null;
-  return Math.round(value);
-}
-
-function addLiveToken(a: number | null, b: number | null): number | null {
-  if (a === null && b === null) return null;
-  return (a ?? 0) + (b ?? 0);
-}
-
-function sumAudioTokens(details: unknown): number | null {
-  if (!Array.isArray(details)) return null;
-  let sum = 0;
-  let found = false;
-  for (const item of details) {
-    if (!item || typeof item !== "object") continue;
-    const entry = item as Record<string, unknown>;
-    if (
-      typeof entry.modality === "string" &&
-      entry.modality.toUpperCase() === "AUDIO"
-    ) {
-      const count = toLiveTokenInt(entry.tokenCount);
-      if (count !== null) {
-        sum += count;
-        found = true;
-      }
-    }
-  }
-  return found ? sum : null;
-}
 
 export type GeminiLiveOptions = {
   ringBufferCapacity?: number;
@@ -511,48 +469,17 @@ export class GeminiLive {
       model,
       windowStart: 0,
       frames: 0,
-      totals: emptyLiveUsageTotals(),
+      totals: emptyTokenUsage(),
     });
   }
   private recordUsageMetadata(ws: WebSocket, raw: unknown) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const state = this.socketUsage.get(ws);
     if (!state) return;
-    const meta = raw as Record<string, unknown>;
-    const promptTokens = toLiveTokenInt(meta.promptTokenCount);
-    const completionTokens =
-      toLiveTokenInt(meta.candidatesTokenCount) ??
-      toLiveTokenInt(meta.responseTokenCount);
-    const totalTokens = toLiveTokenInt(meta.totalTokenCount);
-    const reasoningTokens = toLiveTokenInt(meta.thoughtsTokenCount);
-    const audioTokens = addLiveToken(
-      sumAudioTokens(meta.promptTokensDetails),
-      sumAudioTokens(meta.candidatesTokensDetails) ??
-        sumAudioTokens(meta.responseTokensDetails),
-    );
-    if (
-      promptTokens === null &&
-      completionTokens === null &&
-      totalTokens === null &&
-      reasoningTokens === null &&
-      audioTokens === null
-    )
-      return;
+    const usage = extractGeminiUsage(raw);
+    if (!hasAnyTokenUsage(usage)) return;
     if (!state.windowStart) state.windowStart = this.now();
     state.frames++;
-    state.totals = {
-      promptTokens: addLiveToken(state.totals.promptTokens, promptTokens),
-      completionTokens: addLiveToken(
-        state.totals.completionTokens,
-        completionTokens,
-      ),
-      totalTokens: addLiveToken(state.totals.totalTokens, totalTokens),
-      reasoningTokens: addLiveToken(
-        state.totals.reasoningTokens,
-        reasoningTokens,
-      ),
-      audioTokens: addLiveToken(state.totals.audioTokens, audioTokens),
-    };
+    state.totals = mergeTokenUsage(state.totals, usage);
   }
   private flushSocketUsage(ws: WebSocket, remove = false) {
     const state = this.socketUsage.get(ws);
@@ -560,7 +487,7 @@ export class GeminiLive {
     const { model, frames, windowStart, totals } = state;
     state.frames = 0;
     state.windowStart = 0;
-    state.totals = emptyLiveUsageTotals();
+    state.totals = emptyTokenUsage();
     if (remove) this.socketUsage.delete(ws);
     if (!frames || !model || !this.callbacks.onUsage) return;
     const report: LiveUsageReport = {

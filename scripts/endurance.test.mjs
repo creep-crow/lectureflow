@@ -168,6 +168,7 @@ let activeDb;
 
 async function loadModules() {
   const micUrl = asDataUrl(await compileTs("lib/mic-capture.ts"));
+  const providerUsageUrl = asDataUrl(await compileTs("lib/provider-usage.ts"));
   const retryAfterUrl = asDataUrl(await compileTs("lib/retry-after.ts"));
   const semanticUrl = asDataUrl(await compileTs("lib/semantic-translation.ts"));
   const translationKeyPoolUrl = asDataUrl(
@@ -182,10 +183,9 @@ async function loadModules() {
   );
 
   const geminiLiveUrl = asDataUrl(
-    (await compileTs("lib/gemini-live.ts")).replaceAll(
-      '"./mic-capture"',
-      JSON.stringify(micUrl),
-    ),
+    (await compileTs("lib/gemini-live.ts"))
+      .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
+      .replaceAll('"./provider-usage"', JSON.stringify(providerUsageUrl)),
   );
   const geminiChunksUrl = asDataUrl(
     (await compileTs("lib/gemini-chunks.ts"))

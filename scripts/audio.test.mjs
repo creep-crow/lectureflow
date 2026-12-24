@@ -57,14 +57,17 @@ async function compile(path) {
 }
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
+const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const { MicCapture, mapMicError, subscribeAudioDeviceChanges } =
   await import(micUrl);
 const { GeminiLive, AudioRingBuffer } = await import(
   asModule(
-    (await compile("../lib/gemini-live.ts")).replace(
-      'from "./mic-capture"',
-      "from " + JSON.stringify(micUrl),
-    ),
+    (await compile("../lib/gemini-live.ts"))
+      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace(
+        'from "./provider-usage"',
+        "from " + JSON.stringify(providerUsageUrl),
+      ),
   )
 );
 const {
@@ -93,7 +96,6 @@ const serverUrl = asModule(
 );
 const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
 const { handle, json, upstream, user } = await import(serverUrl);
-const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const usageStoreStubUrl = asModule(
   "export async function recordProviderUsage() { return false; } export function scheduleProviderUsage() {}",
 );

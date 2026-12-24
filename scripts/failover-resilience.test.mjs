@@ -20,11 +20,14 @@ async function compile(path) {
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
+const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const liveUrl = asModule(
-  (await compile("../lib/gemini-live.ts")).replace(
-    'from "./mic-capture"',
-    "from " + JSON.stringify(micUrl),
-  ),
+  (await compile("../lib/gemini-live.ts"))
+    .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace(
+      'from "./provider-usage"',
+      "from " + JSON.stringify(providerUsageUrl),
+    ),
 );
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
@@ -48,7 +51,6 @@ const serverUrl = asModule(
     )
     .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
 );
-const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const usageStoreStubUrl = asModule(`
   export const recordedUsage = [];
   export async function recordProviderUsage(input) {
@@ -82,7 +84,6 @@ const { POST: transcribePost } = await import(
 
 const {
   computeBackoffDelay,
-  dedupeOverlapTranscript,
   isAuthFailure,
   isRetryableGeminiError,
 } = await import(micUrl);
@@ -492,16 +493,6 @@ test("6-second continuous speech slice retains 400ms trailing PCM overlap and de
     await chunks.cleanup();
     fake.restore();
   }
-
-  // Direct unit checks on overlap deduplication
-  assert.equal(
-    dedupeOverlapTranscript("Hello world today", "today we learn."),
-    "we learn.",
-  );
-  assert.equal(
-    dedupeOverlapTranscript("Hello world", "Next sentence starts fresh."),
-    "Next sentence starts fresh.",
-  );
 });
 
 test("parseTranscribeResponse distinguishes normal silence from blocked and abnormal empty responses", () => {

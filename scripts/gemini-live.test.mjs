@@ -17,10 +17,13 @@ async function compileTs(relativePath) {
 }
 
 const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
-const geminiLiveCode = (await compileTs("../lib/gemini-live.ts")).replace(
-  'from "./mic-capture"',
-  "from " + JSON.stringify(micUrl),
-);
+const providerUsageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
+const geminiLiveCode = (await compileTs("../lib/gemini-live.ts"))
+  .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+  .replace(
+    'from "./provider-usage"',
+    "from " + JSON.stringify(providerUsageUrl),
+  );
 const geminiLiveUrl = asModule(geminiLiveCode);
 const { GeminiLive, mergeIncremental } = await import(geminiLiveUrl);
 
@@ -705,6 +708,7 @@ async function mountUseClassroom({
   const fastTranslationStubUrl = asModule(`
     export class FastTranslator {
       append() {}
+      resume() {}
       async finish() {}
       dispose() {}
       has() { return false; }
