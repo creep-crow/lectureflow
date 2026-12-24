@@ -458,6 +458,8 @@ async function mountUseClassroom({
   geminiLiveModuleUrl = geminiLiveUrl,
   geminiChunksModuleUrl,
   readFullClassroomImpl,
+  downloadImpl,
+  refreshImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
   saveQueueModuleUrl,
@@ -483,14 +485,22 @@ async function mountUseClassroom({
     export function useEffect(fn, deps) { return runtime.useEffect(fn, deps); }
     export function useCallback(fn, deps) { return runtime.useCallback(fn, deps); }
     export function useMemo(fn, deps) { return runtime.useMemo(fn, deps); }
-    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
+    export function useSyncExternalStore(sub, getSnap) {
+      const [, setTick] = runtime.useState(0);
+      runtime.useEffect(() => sub(() => setTick((t) => t + 1)), [sub]);
+      return getSnap();
+    }
   `);
 
   const clientStubUrl = asModule(`
     let apiFn;
     let readFullFn;
+    let downloadFn;
+    let refreshFn;
     export function __setApi(fn) { apiFn = fn; }
     export function __setReadFull(fn) { readFullFn = fn; }
+    export function __setDownload(fn) { downloadFn = fn; }
+    export function __setRefresh(fn) { refreshFn = fn; }
     export class ApiError extends Error {
       constructor(status, message, meta) {
         super(message);
@@ -501,12 +511,16 @@ async function mountUseClassroom({
       }
     }
     export function api(path, options) { return apiFn(path, options); }
-    export function downloadClassroom() {}
+    export function downloadClassroom(data, options) {
+      if (downloadFn) return downloadFn(data, options);
+    }
     export function computeResumeBase(segments, elapsedMs, fresh) {
       const last = segments.length ? segments[segments.length - 1].offset_ms : undefined;
       return fresh || last === undefined ? 0 : Math.max(last + 1000, elapsedMs);
     }
-    export async function refreshClassroomIfStale({ classroom, segments, analyses }) {
+    export async function refreshClassroomIfStale(args) {
+      if (refreshFn) return refreshFn(args);
+      const { classroom, segments, analyses } = args;
       return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
     }
     export async function readFullClassroom(id, signal) {
@@ -830,10 +844,18 @@ async function mountUseClassroom({
       return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
     }
   `);
+
+  const exportRecoveryStubUrl = asModule(
+    (await compileTs("../lib/export-recovery.ts")).replace(
+      'from "./classroom-client"',
+      `from ${JSON.stringify(clientStubUrl)}`,
+    ),
+  );
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
+    ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
     ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(resolvedNotesHookUrl)}`],
     ['from "@/lib/local-journal"', `from ${JSON.stringify(localJournalStubUrl)}`],
     ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
@@ -886,6 +908,8 @@ async function mountUseClassroom({
   const pollingMod = await import(pollingStubUrl);
   clientMod.__setApi(apiImpl);
   if (readFullClassroomImpl) clientMod.__setReadFull(readFullClassroomImpl);
+  if (downloadImpl) clientMod.__setDownload(downloadImpl);
+  if (refreshImpl) clientMod.__setRefresh(refreshImpl);
   notesMod.__setOnRetryPending(onRetryPendingNotes ?? null);
   reauthMod.__setReauth(reauthImpl);
 
@@ -3756,6 +3780,221 @@ test("useClassroom.importMedia guards append when translation is pending, preser
     delete globalThis.__onAppendDecode;
     delete globalThis.__onAppendTranscribe;
     delete globalThis.__appendTranslatorDisposed;
+    h.unmount();
+  }
+});
+
+test("useClassroom scopes export recovery to classroom across newClassroom switch, late completion, and reusable delivery", async () => {
+  const downloads = [];
+  let refreshMode = "fail";
+  let pendingRefreshResolve = null;
+  let pendingRefreshReject = null;
+  let nextClassroomNum = 0;
+
+  const h = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        nextClassroomNum += 1;
+        return {
+          id: `cls-${nextClassroomNum}`,
+          title: body.title,
+          notes: "",
+          created_at: "2026-01-01T00:00:00Z",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      if (refreshMode === "fail") {
+        const err = new Error("Gateway Timeout");
+        err.status = 504;
+        throw err;
+      }
+      if (refreshMode === "pending-resolve") {
+        return await new Promise((resolve) => {
+          pendingRefreshResolve = () =>
+            resolve({
+              changed: false,
+              segmentsReloaded: false,
+              classroom,
+              segments,
+              analyses,
+            });
+        });
+      }
+      if (refreshMode === "pending-reject") {
+        return await new Promise((_, reject) => {
+          pendingRefreshReject = () => {
+            const err = new Error("Late 504");
+            err.status = 504;
+            reject(err);
+          };
+        });
+      }
+      return {
+        changed: false,
+        segmentsReloaded: false,
+        classroom,
+        segments,
+        analyses,
+      };
+    },
+  });
+
+  try {
+    await tick();
+
+    // 1. Create CourseA and fail its export
+    await h.current.newClassroom("CourseA");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseA");
+
+    refreshMode = "fail";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.exportError?.status, 504);
+
+    // 2. Switch via newClassroom("CourseB") -> stale exportError clears immediately
+    await h.current.newClassroom("CourseB");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseB");
+    assert.equal(h.current.exportError, null);
+
+    // Invoking exportLocalSnapshot() or retryExport() after switch must NOT download CourseB
+    assert.equal(h.current.exportLocalSnapshot(), false);
+    assert.equal(await h.current.retryExport(), null);
+    await tick();
+    assert.equal(downloads.length, 0);
+
+    // 3. Fail export on CourseB with custom deliver (reusable by #86), then fallback
+    const customDelivered = [];
+    await h.current.exportClassroom((payload) => customDelivered.push(payload));
+    await tick();
+    assert.equal(h.current.exportError?.status, 504);
+    assert.equal(customDelivered.length, 0);
+    assert.equal(h.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(customDelivered.length, 1);
+    assert.equal(customDelivered[0].data.classroom.title, "CourseB");
+    assert.equal(customDelivered[0].options?.stale, true);
+    assert.equal(h.current.exportError, null);
+
+    // 4. Late completion (resolve): start export on CourseB, switch to CourseC, resolve CourseB late
+    refreshMode = "pending-resolve";
+    const lateResolvePromise = h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exporting, true);
+
+    await h.current.newClassroom("CourseC");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseC");
+    assert.equal(h.current.exporting, false);
+
+    pendingRefreshResolve();
+    await lateResolvePromise;
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.exportError, null);
+
+    // 5. Late completion (reject): start export on CourseC, switch to demo, reject CourseC late
+    refreshMode = "pending-reject";
+    const lateRejectPromise = h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exporting, true);
+
+    await h.current.showDemo();
+    await tick();
+    assert.equal(h.current.demo, true);
+    assert.equal(h.current.exporting, false);
+
+    pendingRefreshReject();
+    await lateRejectPromise;
+    await tick();
+    assert.equal(h.current.exportError, null);
+    assert.equal(downloads.length, 0);
+  } finally {
+    h.unmount();
+  }
+});
+
+test("useClassroom importMedia into a new classroom clears prior classroom 504 exportError and scopes exportController to created.id", async () => {
+  const downloads = [];
+  let nextClassroomNum = 0;
+
+  const h = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        nextClassroomNum += 1;
+        return {
+          id: `cls-import-scope-${nextClassroomNum}`,
+          title: body.title,
+          notes: "",
+          created_at: "2026-01-01T00:00:00Z",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      return {};
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+    },
+    refreshImpl: async () => {
+      const err = new Error("Gateway Timeout");
+      err.status = 504;
+      throw err;
+    },
+  });
+
+  try {
+    await tick();
+
+    // 1. Classroom A export returns 504
+    await h.current.newClassroom("CourseA");
+    await tick();
+    assert.equal(h.current.current?.title, "CourseA");
+
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exportError?.status, 504);
+
+    // 2. Import into new classroom B -> A's exportError must clear immediately
+    const importRes = await h.current.importMedia({
+      file: { name: "course-b.mp3", size: 1024, type: "audio/mpeg" },
+      title: "CourseB",
+      destination: "new",
+      onProgress: () => {},
+    });
+    await tick();
+    assert.equal(importRes.phase, "completed");
+    assert.equal(h.current.current?.id, importRes.classroomId);
+    assert.equal(h.current.current?.title, "CourseB");
+    assert.equal(
+      h.current.exportError,
+      null,
+      "importing into a newly created classroom must clear the previous classroom's 504 exportError",
+    );
+
+    // Stale fallback/retry from A must be invalidated under B's scope
+    assert.equal(h.current.exportLocalSnapshot(), false);
+    assert.equal(await h.current.retryExport(), null);
+    await tick();
+    assert.equal(downloads.length, 0);
+  } finally {
     h.unmount();
   }
 });

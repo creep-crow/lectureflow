@@ -14,7 +14,11 @@ export type RecoveryBannerProps = {
   reauthenticating?: boolean;
   onReconnect?: () => void;
   retryLabel?: string;
+  retryDisabled?: boolean;
   onRetry?: () => void;
+  secondaryLabel?: string;
+  secondaryDisabled?: boolean;
+  onSecondaryAction?: () => void;
   onDismiss?: () => void;
   className?: string;
 };
@@ -26,13 +30,18 @@ export function RecoveryBanner({
   reauthenticating = false,
   onReconnect,
   retryLabel = "重试",
+  retryDisabled = false,
   onRetry,
+  secondaryLabel,
+  secondaryDisabled = false,
+  onSecondaryAction,
   onDismiss,
   className,
 }: RecoveryBannerProps) {
   if (!error) return null;
 
   const showReconnect = isAuthRecoveryError(error);
+  const showSecondary = Boolean(onSecondaryAction && secondaryLabel);
   const bannerClassName = className
     ? `error-banner ${className}`
     : "error-banner";
@@ -47,7 +56,7 @@ export function RecoveryBanner({
         />
         <span>{error.message}</span>
       </div>
-      {(showReconnect || onRetry || onDismiss) && (
+      {(showReconnect || onRetry || showSecondary || onDismiss) && (
         <div className="recovery-banner-actions">
           {showReconnect && (
             <a
@@ -72,9 +81,20 @@ export function RecoveryBanner({
             <button
               type="button"
               className="outline-btn record-retry-btn"
+              disabled={retryDisabled}
               onClick={onRetry}
             >
               {retryLabel}
+            </button>
+          )}
+          {showSecondary && (
+            <button
+              type="button"
+              className="outline-btn record-retry-btn recovery-secondary-btn"
+              disabled={secondaryDisabled}
+              onClick={onSecondaryAction}
+            >
+              {secondaryLabel}
             </button>
           )}
           {onDismiss && (
