@@ -164,20 +164,49 @@ export function mergePendingSegments(
     ) {
       return row;
     }
+    const chinese =
+      !pending.segment.translation_group?.length &&
+      !pending.segment.chinese.trim() &&
+      row.chinese.trim()
+        ? row.chinese
+        : pending.segment.chinese;
     return {
       ...row,
       english: pending.segment.english,
-      chinese: pending.segment.chinese,
+      chinese,
       offset_ms: pending.segment.offset_ms,
       translation_group: pending.segment.translation_group,
     };
   });
+  const unmatched: PendingJournalEntry[] = [];
   for (const entry of orderedPending) {
     if (seen.has(entry.segment.id)) continue;
     seen.add(entry.segment.id);
-    merged.push({ ...entry.segment });
+    unmatched.push(entry);
   }
-  return applyReloadTranslationErrors(merged);
+  if (!unmatched.length) {
+    return applyReloadTranslationErrors(merged);
+  }
+  unmatched.sort(
+    (a, b) => a.segment.offset_ms - b.segment.offset_ms || a.seq - b.seq,
+  );
+  const combined: Segment[] = [];
+  let mIdx = 0;
+  let uIdx = 0;
+  while (mIdx < merged.length && uIdx < unmatched.length) {
+    if (merged[mIdx].offset_ms <= unmatched[uIdx].segment.offset_ms) {
+      combined.push(merged[mIdx++]);
+    } else {
+      combined.push({ ...unmatched[uIdx++].segment });
+    }
+  }
+  while (mIdx < merged.length) {
+    combined.push(merged[mIdx++]);
+  }
+  while (uIdx < unmatched.length) {
+    combined.push({ ...unmatched[uIdx++].segment });
+  }
+  return applyReloadTranslationErrors(combined);
 }
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {

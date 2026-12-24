@@ -99,38 +99,6 @@ export function computeBackoffDelay(
   return Math.max(1, Math.min(maxDelayMs + Math.round(maxDelayMs * jitterRatio), exp + jitter));
 }
 
-function normalizeWord(word: string): string {
-  return word.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/gi, "");
-}
-
-export function dedupeOverlapTranscript(previous: string, next: string): string {
-  const prevTrimmed = previous.trim();
-  const nextTrimmed = next.trim();
-  if (!prevTrimmed || !nextTrimmed) return nextTrimmed;
-
-  const prevWords = prevTrimmed.split(/\s+/);
-  const nextWords = nextTrimmed.split(/\s+/);
-  const maxCheck = Math.min(prevWords.length, nextWords.length, 10);
-
-  for (let len = maxCheck; len >= 1; len--) {
-    let matched = true;
-    for (let i = 0; i < len; i++) {
-      const a = normalizeWord(prevWords[prevWords.length - len + i]);
-      const b = normalizeWord(nextWords[i]);
-      if (!a || a !== b) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) {
-      // Avoid stripping a single short stopword unless 2+ words overlap or the word is >= 3 chars.
-      if (len === 1 && normalizeWord(nextWords[0]).length < 3) continue;
-      return nextWords.slice(len).join(" ").trim();
-    }
-  }
-  return nextTrimmed;
-}
-
 export type CaptureHealthEvent =
   | {
       state: "stalled";

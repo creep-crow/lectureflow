@@ -25,9 +25,16 @@ async function loadTsModule(relativePath, replacements = {}) {
 }
 
 const micUrl = asModule(await compileTsModule("../lib/mic-capture.ts"));
+const providerUsageUrl = asModule(
+  await compileTsModule("../lib/provider-usage.ts"),
+);
 const retryAfterUrl = asModule(await compileTsModule("../lib/retry-after.ts"));
 const micImport = {
   'from "./mic-capture"': "from " + JSON.stringify(micUrl),
+};
+const liveImports = {
+  ...micImport,
+  'from "./provider-usage"': "from " + JSON.stringify(providerUsageUrl),
 };
 const chunksImports = {
   ...micImport,
@@ -36,7 +43,7 @@ const chunksImports = {
 
 const { BOTTOM_FOLLOW_THRESHOLD, isNearBottom, resolveFollowOnScroll } =
   await loadTsModule("../lib/transcript-scroll.ts");
-const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts", micImport);
+const { GeminiLive } = await loadTsModule("../lib/gemini-live.ts", liveImports);
 const { GeminiChunks } = await loadTsModule(
   "../lib/gemini-chunks.ts",
   chunksImports,

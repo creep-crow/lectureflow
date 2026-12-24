@@ -2680,3 +2680,272 @@ test("finish() times out only stalled recovering work while continuing to drain 
   }
 });
 
+test("append() during active finish() cancels draining mode so 429 retries past finishDrainBudgetMs recover normally", async () => {
+  let releaseS1;
+  const s1Gate = new Promise((r) => {
+    releaseS1 = r;
+  });
+  let s2Calls = 0;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (fragment.id === "s1") {
+          return await s1Gate;
+        }
+        if (fragment.id === "s2") {
+          s2Calls++;
+          if (s2Calls === 1) {
+            throw Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 65,
+            });
+          }
+          return "第二句恢复后的译文。";
+        }
+        return `译文 ${fragment.id}。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 25,
+      recoveryBaseMs: 20,
+      recoveryMaxMs: 200,
+    },
+  );
+  try {
+    f.append("s1", "First standalone sentence before stop.");
+    await delay();
+    const firstFinish = f.translator.finish();
+
+    // Resume live recording by appending s2 while firstFinish is still draining s1.
+    f.append("s2", "Second standalone sentence after resume.");
+    await firstFinish;
+
+    // Wait past finishDrainBudgetMs + retryAfterMs so s2 retries automatically.
+    await new Promise((r) => setTimeout(r, 120));
+    releaseS1("第一句译文。");
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(s2Calls, 2, "s2 must retry automatically instead of failing on attempt 1");
+    assert.equal(f.errors.length, 0, "no permanent draft error should be reported");
+    assert.equal(f.rows().find((r) => r.id === "s1")?.chinese, "第一句译文。");
+    assert.equal(
+      f.rows().find((r) => r.id === "s2")?.chinese,
+      "第二句恢复后的译文。",
+    );
+  } finally {
+    releaseS1?.("第一句译文。");
+    f.translator.dispose();
+  }
+});
+
+test("append() during active finish() re-enables background semantic refinement during steady live segments", async () => {
+  let releaseS1;
+  const s1Gate = new Promise((r) => {
+    releaseS1 = r;
+  });
+  let refineCalls = 0;
+  let activeDrafts = 0;
+  let refinedWhileDraftsActive = false;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        activeDrafts++;
+        try {
+          if (fragment.id === "s1") {
+            return await s1Gate;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+          return `初译${fragment.id}`;
+        } finally {
+          activeDrafts--;
+        }
+      },
+      refine: async (window) => {
+        refineCalls++;
+        if (activeDrafts > 0) refinedWhileDraftsActive = true;
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: `润色${window.fragments.map((r) => r.id).join("+")}`,
+          },
+        ];
+      },
+    },
+    [],
+    { debounce: 10, maxWait: 25 },
+  );
+  try {
+    f.append("s1", "Before stop we started");
+    await delay();
+    const firstFinish = f.translator.finish();
+
+    // Resume live flow while finish() is active.
+    f.append("s2", "talking about caches");
+    await firstFinish;
+    releaseS1("初译s1");
+
+    // Feed steady live segments to keep draft tasks continuously busy past maxWait.
+    for (let i = 3; i <= 7; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      f.append(`s${i}`, `and step ${i} keeps flowing`);
+    }
+
+    assert.ok(
+      refineCalls >= 1,
+      "background refinement must run during steady live segments after cancelling finish()",
+    );
+    assert.equal(
+      refinedWhileDraftsActive,
+      true,
+      "refinement should execute while draft tasks are still active instead of waiting for idle",
+    );
+    await f.translator.finish();
+    assert.equal(f.errors.length, 0);
+  } finally {
+    releaseS1?.("初译s1");
+    f.translator.dispose();
+  }
+});
+
+test("resume() resolves an in-flight finish() without calling failRecoveringOnDeadline() and preserves auto-recovery", async () => {
+  let s1Calls = 0;
+  let releaseRetry;
+  const retryGate = new Promise((r) => {
+    releaseRetry = r;
+  });
+  const f = fixture(
+    {
+      concurrency: () => 1,
+      translate: async (fragment) => {
+        if (fragment.id === "s1") {
+          s1Calls++;
+          if (s1Calls === 1) {
+            throw Object.assign(new Error("rate limited"), {
+              status: 429,
+              retryAfterMs: 30,
+            });
+          }
+          return await retryGate;
+        }
+        return `译文 ${fragment.id}。`;
+      },
+    },
+    [],
+    {
+      debounce: 5,
+      maxWait: 20,
+      finishDrainBudgetMs: 45,
+      recoveryBaseMs: 20,
+      recoveryMaxMs: 200,
+    },
+  );
+  try {
+    f.append("s1", "Standalone sentence that hits a transient limit.");
+    await delay();
+    // s1 is now in retrying state (retryAfterMs = 30ms < finishDrainBudgetMs = 45ms).
+    const firstFinish = f.translator.finish();
+    await delay();
+
+    // Explicitly resume before finishDrainBudgetMs expires.
+    f.translator.resume();
+    await firstFinish;
+
+    // Wait well past finishDrainBudgetMs: failRecoveringOnDeadline must NOT fire,
+    // and s1's retry attempt must still run via scheduled recovery.
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(
+      f.errors.length,
+      0,
+      "resumed finish() must not time out recovering work",
+    );
+    assert.equal(
+      s1Calls,
+      2,
+      "recovering item must continue its automatic retry after resume()",
+    );
+
+    releaseRetry("恢复成功的译文。");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(f.rows().find((r) => r.id === "s1")?.chinese, "恢复成功的译文。");
+    assert.equal(f.errors.length, 0);
+  } finally {
+    releaseRetry?.("恢复成功的译文。");
+    f.translator.dispose();
+  }
+});
+
+test("subsequent finish() drains cleanly after a cancelled finish() without stale finally() interference", async () => {
+  let releaseS1;
+  const s1Gate = new Promise((r) => {
+    releaseS1 = r;
+  });
+  let releaseS2;
+  const s2Gate = new Promise((r) => {
+    releaseS2 = r;
+  });
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (fragment.id === "s1") return await s1Gate;
+        if (fragment.id === "s2") return await s2Gate;
+        return `初译${fragment.id}`;
+      },
+      refine: async (window) => [
+        {
+          ids: window.fragments.map((r) => r.id),
+          translation: `润色${window.fragments.map((r) => r.id).join("+")}`,
+        },
+      ],
+    },
+    [],
+    { debounce: 15, maxWait: 40 },
+  );
+  try {
+    f.append("s1", "Because the gradient vanishes");
+    await delay();
+    const firstFinish = f.translator.finish();
+
+    // Cancel firstFinish via append() and immediately start a second finish()
+    // (mirrors retryTranslation / updateSettings and rapid stop -> resume -> stop).
+    f.append("s2", "training slows down.");
+    const secondFinish = f.translator.finish();
+    assert.notEqual(
+      secondFinish,
+      firstFinish,
+      "second finish() after append() must start a fresh drain promise",
+    );
+
+    await firstFinish;
+    let secondResolved = false;
+    secondFinish.then(() => {
+      secondResolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      secondResolved,
+      false,
+      "cancelled firstFinish must not clear or prematurely resolve secondFinish",
+    );
+
+    releaseS1("初译s1");
+    releaseS2("初译s2");
+    await secondFinish;
+
+    assert.equal(f.errors.length, 0);
+    assert.equal(f.rows()[0].chinese, "润色s1+s2");
+    assert.deepEqual(f.rows()[0].translation_group, ["s1", "s2"]);
+    assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    releaseS1?.("初译s1");
+    releaseS2?.("初译s2");
+    f.translator.dispose();
+  }
+});
+
+
