@@ -5506,4 +5506,79 @@ test("GeminiLive suppresses duplicate same-turn finals without intervening audio
   }
 });
 
+test("GeminiLive same-turn duplicate suppression preserves signs, operators, symbols, percent, and case", async () => {
+  const fake = setup();
+  const finals = [];
+  const errors = [];
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "dup-symbols",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal: (text) => finals.push(text),
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+  try {
+    await live.start();
+    const ws = fake.sockets[0];
+
+    // Send speech once, then deliver consecutive finished:true results without
+    // new audio frames, interims, or turnComplete (as during a stop drain).
+    fake.capture.port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+
+    const deliverFinal = (text) => {
+      ws.message({
+        serverContent: {
+          inputTranscription: { text, finished: true },
+        },
+      });
+    };
+
+    // Negative vs positive sign, plus an identical whitespace-variant duplicate.
+    deliverFinal("The value is -5.");
+    deliverFinal("  The value  is -5. ");
+    deliverFinal("The value is 5.");
+
+    // Comparison operators.
+    deliverFinal("x < y.");
+    deliverFinal("x > y.");
+
+    // Trailing symbols.
+    deliverFinal("C++");
+    deliverFinal("C");
+
+    // Percent sign.
+    deliverFinal("This is 5%.");
+    deliverFinal("This is 5.");
+
+    // Case sensitivity.
+    deliverFinal("pH");
+    deliverFinal("PH");
+
+    await tick();
+    assert.deepEqual(finals, [
+      "The value is -5.",
+      "The value is 5.",
+      "x < y.",
+      "x > y.",
+      "C++",
+      "C",
+      "This is 5%.",
+      "This is 5.",
+      "pH",
+      "PH",
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    fake.restore();
+  }
+});
+
 

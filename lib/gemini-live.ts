@@ -135,9 +135,7 @@ function isContractionEdit(a: string[], b: string[]): boolean {
 }
 
 function normalizeFinalText(text: string): string {
-  const tokens = tokenizeWords(text);
-  if (tokens.length === 0) return text.trim().toLowerCase();
-  return tokens.map((t) => t.norm).join(" ");
+  return text.trim().replace(/\s+/g, " ");
 }
 
 type ClauseDiff = {
