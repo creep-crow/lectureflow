@@ -435,8 +435,8 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   await store.saveSegments(owner, c.id, rows);
   const saveQueries = [...executed];
   assert.ok(
-    saveQueries.length <= 7,
-    `Expected <= 7 SQL statements for 50-segment 25-group saveSegments (including 2 bounded FTS5 sync statements), got ${saveQueries.length}`,
+    saveQueries.length <= 8,
+    `Expected <= 8 SQL statements for 50-segment 25-group saveSegments (including 3 bounded FTS5 sync statements), got ${saveQueries.length}`,
   );
 
   // Verify EXPLAIN QUERY PLAN for every query executed by saveSegments
@@ -636,7 +636,7 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
     .all(c1.id);
   assert.equal(afterLate[0].chinese, "合并1-2");
   assert.equal(afterLate[0].translation_anchor_id, s1.id);
-  assert.equal(afterLate[1].chinese, "初译2");
+  assert.equal(afterLate[1].chinese, "");
   assert.equal(afterLate[1].translation_anchor_id, s1.id);
 
   // Batch with one valid group [s3, s4] and one conflicting group [s2, s3] -> Wait, disjoint in request:
@@ -662,7 +662,7 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
         owner,
         c1.id,
         [
-          { id: s2.id, chinese: "初译2", translation_group: [] },
+          { id: s2.id, chinese: "", translation_group: [] },
           { id: s3.id, chinese: "初译3", translation_group: [] },
         ],
         [{ ids: [s2.id, s3.id], translation: "非法跨组" }],
@@ -676,7 +676,7 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
     c1.id,
     [
       { id: s1.id, chinese: "合并1-2", translation_group: [s1.id, s2.id] },
-      { id: s2.id, chinese: "初译2", translation_group: [] },
+      { id: s2.id, chinese: "", translation_group: [] },
       { id: s3.id, chinese: "初译3", translation_group: [] },
     ],
     [
@@ -2541,8 +2541,8 @@ test("duplicate segment retries produce zero duplicate FTS rows across ungrouped
         "SELECT COUNT(*) AS n FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_id IN (?,?)",
       )
       .get(ownerA, cA.id, g1, g2).n,
-    3,
-    "Repeated grouped retries must keep exactly 2 english + 1 chinese FTS rows",
+    2,
+    "Repeated grouped retries must keep exactly 1 joined english + 1 chinese FTS rows",
   );
   const groupSearch = await store.managedClassrooms(
     ownerA,
@@ -2958,6 +2958,184 @@ test("whitespace-only ungrouped segment drafts normalize to empty-string no-op a
       .total,
     1,
   );
+
+  sqlite.close();
+});
+
+test("grouped saveSegments clears absorbed member chinese in segments and FTS5, allows subsequent refineTranslations without 409, and indexes joined English for FTS5 and LIKE search", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "grouped-fts-owner";
+  const c = await store.createClassroom(owner, "Pharmacology Lecture");
+
+  const s1 = crypto.randomUUID();
+  const s2 = crypto.randomUUID();
+
+  // 1. Save two ungrouped draft segments first
+  await store.saveSegments(owner, c.id, [
+    {
+      id: s1,
+      offset_ms: 1000,
+      english: "Do not exceed",
+      chinese: "旧草稿一",
+      translation_group: [],
+    },
+    {
+      id: s2,
+      offset_ms: 2000,
+      english: "0.25 mg per dose.",
+      chinese: "过期成员草稿",
+      translation_group: [],
+    },
+  ]);
+
+  // 2. Group [s1, s2] via saveSegments
+  await store.saveSegments(owner, c.id, [
+    {
+      id: s1,
+      offset_ms: 1000,
+      english: "Do not exceed",
+      chinese: "每次剂量请勿超过0.25毫克。",
+      translation_group: [s1, s2],
+    },
+  ]);
+
+  // Absorbed member s2 must have chinese cleared in segments and removed from FTS5
+  const rows = sqlite
+    .prepare(
+      "SELECT id, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id=? ORDER BY seq",
+    )
+    .all(c.id);
+  assert.equal(rows[0].chinese, "每次剂量请勿超过0.25毫克。");
+  assert.equal(rows[1].chinese, "");
+  assert.equal(rows[1].translation_anchor_id, s1);
+
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期成员草稿", 0, "transcript"))
+      .total,
+    0,
+    "Stale absorbed member chinese must be deleted from FTS5",
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "过期", 0, "transcript")).total,
+    0,
+    "Stale absorbed member chinese must not match LIKE search",
+  );
+
+  // Joined English must be indexed on anchor s1 and removed from absorbed member s2
+  const englishFtsRows = sqlite
+    .prepare(
+      "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english'",
+    )
+    .all(owner, c.id);
+  assert.deepEqual(
+    englishFtsRows.map((r) => ({ source_id: r.source_id, content: r.content })),
+    [{ source_id: s1, content: "Do not exceed 0.25 mg per dose." }],
+  );
+
+  // Cross-fragment English phrase matches under FTS5 (>= 3 chars)
+  const ftsCross = await store.managedClassrooms(
+    owner,
+    false,
+    "exceed 0.25",
+    0,
+    "transcript",
+  );
+  assert.equal(ftsCross.total, 1);
+  assert.equal(ftsCross.classrooms[0].id, c.id);
+  assert.equal(ftsCross.classrooms[0].match_count, 1);
+  assert.equal(ftsCross.classrooms[0].matches[0].source, "english");
+  assert.equal(ftsCross.classrooms[0].matches[0].offset_ms, 1000);
+  assert.ok(ftsCross.classrooms[0].matches[0].text.includes("exceed 0.25"));
+
+  // Short query (< 3 chars) uses LIKE over grouped English and returns anchor offset + joined text
+  const likeCrossShort = await store.managedClassrooms(
+    owner,
+    false,
+    "0.",
+    0,
+    "transcript",
+  );
+  assert.equal(likeCrossShort.total, 1);
+  assert.equal(likeCrossShort.classrooms[0].id, c.id);
+  assert.equal(likeCrossShort.classrooms[0].matches[0].source, "english");
+  assert.equal(likeCrossShort.classrooms[0].matches[0].offset_ms, 1000);
+  assert.ok(
+    likeCrossShort.classrooms[0].matches[0].text.includes("exceed 0.25"),
+  );
+
+  // 3. Subsequent refineTranslations succeeds without HTTP 409 when client expects cleared s2.chinese=""
+  await store.refineTranslations(
+    owner,
+    c.id,
+    [
+      {
+        id: s1,
+        chinese: "每次剂量请勿超过0.25毫克。",
+        translation_group: [s1, s2],
+      },
+      {
+        id: s2,
+        chinese: "",
+        translation_group: [],
+      },
+    ],
+    [
+      { ids: [s1], translation: "切勿超过" },
+      { ids: [s2], translation: "单次0.25毫克。" },
+    ],
+  );
+
+  // After splitting [s1, s2] into [s1] + [s2], individual english FTS rows are restored
+  const splitEnglishFtsRows = sqlite
+    .prepare(
+      "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english' ORDER BY offset_ms",
+    )
+    .all(owner, c.id);
+  assert.deepEqual(
+    splitEnglishFtsRows.map((r) => ({
+      source_id: r.source_id,
+      content: r.content,
+    })),
+    [
+      { source_id: s1, content: "Do not exceed" },
+      { source_id: s2, content: "0.25 mg per dose." },
+    ],
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "exceed 0.25", 0, "transcript"))
+      .total,
+    0,
+  );
+
+  // Re-merging via refineTranslations restores joined English in FTS5
+  await store.refineTranslations(
+    owner,
+    c.id,
+    [
+      { id: s1, chinese: "切勿超过", translation_group: [s1] },
+      { id: s2, chinese: "单次0.25毫克。", translation_group: [s2] },
+    ],
+    [{ ids: [s1, s2], translation: "单次剂量不得超过0.25毫克。" }],
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "exceed 0.25", 0, "transcript"))
+      .total,
+    1,
+  );
+
+  // Pre-0008 missing-FTS fallback (LIKE) also matches cross-fragment English phrase
+  sqlite.exec("DROP TABLE classroom_search_fts");
+  const likeFallback = await store.managedClassrooms(
+    owner,
+    false,
+    "exceed 0.25",
+    0,
+    "transcript",
+  );
+  assert.equal(likeFallback.total, 1);
+  assert.equal(likeFallback.classrooms[0].id, c.id);
+  assert.equal(likeFallback.classrooms[0].matches[0].source, "english");
+  assert.ok(likeFallback.classrooms[0].matches[0].text.includes("exceed 0.25"));
 
   sqlite.close();
 });

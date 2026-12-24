@@ -354,7 +354,9 @@ export function db() {
 
 const semanticStubUrl =
   "data:text/javascript;base64," +
-  Buffer.from("export function validateGroups() {}\n").toString("base64");
+  Buffer.from(
+    "export function validateGroups() {}\nexport function joinEnglishFragments(parts) { return parts.filter(Boolean).join(' '); }\n",
+  ).toString("base64");
 
 const { setTestDb } = await import(serverShimUrl);
 
