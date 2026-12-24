@@ -350,7 +350,7 @@ export async function api<T>(
     attempt.cleanup();
   }
 }
-const DEFAULT_CLASSROOM_PAGE_SIZE = 1000;
+const DEFAULT_CLASSROOM_PAGE_SIZE = 400;
 const MAX_CLASSROOM_PAGE_SIZE = 1000;
 function normalizeClassroomPageSize(pageSize?: number): number {
   if (typeof pageSize !== "number" || Number.isNaN(pageSize)) {
@@ -473,15 +473,14 @@ export async function readFullClassroom(
     cursor = page.nextCursor;
     pagesLoaded++;
     if (options.onProgress) {
-      const complete = cursor === null;
       options.onProgress(
         {
           classroom,
-          segments: complete ? segments : segments.slice(),
+          segments: segments.slice(),
           analyses: analyses!,
           nextCursor: cursor,
         },
-        { pagesLoaded, complete },
+        { pagesLoaded, complete: cursor === null },
       );
     }
   } while (cursor !== null);

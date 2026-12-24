@@ -3277,7 +3277,7 @@ test("GET /api/classrooms/[id] validates optional limit (1..1000), defaults to 1
   }
 });
 
-test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), clamps pageSize, and avoids redundant slice copies", async () => {
+test("readFullClassroom defaults to limit=400 (8 requests for 3,000 segments), clamps pageSize, avoids slice when onProgress is omitted, and preserves snapshot isolation on every onProgress callback", async () => {
   const origFetch = globalThis.fetch;
   const origSlice = Array.prototype.slice;
   const allSegments = Array.from({ length: 3000 }, (_, i) => ({
@@ -3324,7 +3324,7 @@ test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), 
   };
 
   try {
-    // 1. Without onProgress: 3 requests with limit=1000 and 0 segments.slice() copies
+    // 1. Without onProgress: 8 requests with safe default limit=400 and 0 segments.slice() copies
     requestedUrls.length = 0;
     sliceCopies = 0;
     trackSlice = true;
@@ -3334,9 +3334,14 @@ test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), 
     assert.equal(noProgressResult.segments.length, 3000);
     assert.equal(noProgressResult.nextCursor, null);
     assert.deepEqual(requestedUrls, [
-      "/api/classrooms/cls-1?cursor=0&limit=1000",
-      "/api/classrooms/cls-1?cursor=1000&limit=1000&meta=0",
-      "/api/classrooms/cls-1?cursor=2000&limit=1000&meta=0",
+      "/api/classrooms/cls-1?cursor=0&limit=400",
+      "/api/classrooms/cls-1?cursor=400&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=800&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=1200&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=1600&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=2000&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=2400&limit=400&meta=0",
+      "/api/classrooms/cls-1?cursor=2800&limit=400&meta=0",
     ]);
     assert.equal(
       sliceCopies,
@@ -3344,12 +3349,13 @@ test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), 
       "must not call segments.slice() when onProgress is omitted",
     );
 
-    // 2. With onProgress: 3 requests, isolated intermediate snapshots, no copy on final page (cursor === null)
+    // 2. With onProgress: every callback (including the final one) receives an isolated snapshot
     requestedUrls.length = 0;
     sliceCopies = 0;
     const snapshots = [];
     trackSlice = true;
     const withProgressResult = await readFullClassroom("cls-1", undefined, {
+      pageSize: 1000,
       onProgress: (partial, info) => {
         snapshots.push({ segments: partial.segments, info });
       },
@@ -3365,24 +3371,69 @@ test("readFullClassroom defaults to limit=1000 (3 requests for 3,000 segments), 
     assert.equal(snapshots[1].info.complete, false);
     assert.equal(snapshots[2].segments.length, 3000);
     assert.equal(snapshots[2].info.complete, true);
-    assert.equal(
+    assert.notEqual(
       snapshots[2].segments,
       withProgressResult.segments,
-      "final onProgress call must pass segments directly without an extra slice copy",
+      "final onProgress call must preserve snapshot isolation from returned segments array",
     );
     assert.equal(
       sliceCopies,
-      3000,
-      "expected 1000 + 2000 = 3000 slice reference copies across 3 pages (0 on final page)",
+      6000,
+      "expected 1000 + 2000 + 3000 = 6000 slice reference copies across 3 pages",
     );
 
-    // 3. pageSize clamping to [1, 1000]
+    // 3. Mutating partial.segments in the final onProgress callback (splice + reverse) must not mutate the returned array
+    const origForMutation = globalThis.fetch;
+    const fourSegments = [1, 2, 3, 4].map((n) => ({
+      seq: n,
+      id: `seg-${n}`,
+      offset_ms: n * 1000,
+      english: `Sentence ${n}`,
+      chinese: `句子 ${n}`,
+      translation_group: [],
+    }));
+    globalThis.fetch = async (url) => {
+      const parsed = new URL(String(url), "http://127.0.0.1:5173");
+      const cursor = Number(parsed.searchParams.get("cursor") || "0");
+      if (cursor === 0) {
+        return jsonResponse({
+          classroom: makeClassroom(),
+          analyses: [],
+          segments: fourSegments.slice(0, 2),
+          nextCursor: 2,
+        });
+      }
+      return jsonResponse({
+        segments: fourSegments.slice(2),
+        nextCursor: null,
+      });
+    };
+    try {
+      const result = await readFullClassroom("cls-mut", undefined, {
+        pageSize: 2,
+        onProgress: (partial, info) => {
+          if (info.complete) {
+            partial.segments.splice(0, 1);
+            partial.segments.reverse();
+          }
+        },
+      });
+      assert.deepEqual(
+        result.segments.map((s) => s.seq),
+        [1, 2, 3, 4],
+        "mutating final onProgress snapshot must not alter returned segments",
+      );
+    } finally {
+      globalThis.fetch = origForMutation;
+    }
+
+    // 4. pageSize clamping to [1, 1000] with NaN falling back to safe default 400
     for (const [input, expectedLimit] of [
       [0, 1],
       [-50, 1],
       [250.9, 250],
       [5000, 1000],
-      [Number.NaN, 1000],
+      [Number.NaN, 400],
     ]) {
       requestedUrls.length = 0;
       const orig = globalThis.fetch;
