@@ -1967,3 +1967,224 @@ test("api() cleans up fallback timeout timers and abort listeners when a request
   }
 });
 
+test("api() keeps cancellation active through response.json() for stalled bodies on initial and 401 retry requests (native AbortSignal.any and fallback)", async () => {
+  const origFetch = globalThis.fetch;
+  const origAny = AbortSignal.any;
+  const origTimeout = AbortSignal.timeout;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origLocation = globalThis.location;
+
+  function stalledBodyResponse(signal, status = 200) {
+    const stream = new ReadableStream({
+      start(controller) {
+        const keepAlive = origSetTimeout(() => {}, 1000);
+        const onAbort = () => {
+          origClearTimeout(keepAlive);
+          controller.error(
+            signal.reason ??
+              Object.assign(new Error("aborted"), { name: "AbortError" }),
+          );
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      },
+    });
+    return new Response(stream, {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  for (const useNativeAny of [true, false]) {
+    const modeLabel = useNativeAny ? "native AbortSignal.any" : "fallback";
+    const activeTimers = new Set();
+
+    try {
+      AbortSignal.any = useNativeAny ? origAny : undefined;
+      globalThis.location = {
+        protocol: "http:",
+        hostname: "127.0.0.1",
+      };
+
+      const instrumentFallbackTimers = (accelerateApiTimeout) => {
+        globalThis.setTimeout = (fn, ms, ...args) => {
+          const delay = accelerateApiTimeout && ms === 55000 ? 25 : ms;
+          const id = origSetTimeout(
+            (...cbArgs) => {
+              activeTimers.delete(id);
+              fn(...cbArgs);
+            },
+            delay,
+            ...args,
+          );
+          activeTimers.add(id);
+          return id;
+        };
+        globalThis.clearTimeout = (id) => {
+          activeTimers.delete(id);
+          return origClearTimeout(id);
+        };
+      };
+
+      const trackCallerListeners = (caller) => {
+        const counts = { added: 0, removed: 0 };
+        const origAdd = caller.signal.addEventListener.bind(caller.signal);
+        const origRemove = caller.signal.removeEventListener.bind(
+          caller.signal,
+        );
+        caller.signal.addEventListener = (...args) => {
+          counts.added++;
+          return origAdd(...args);
+        };
+        caller.signal.removeEventListener = (...args) => {
+          counts.removed++;
+          return origRemove(...args);
+        };
+        return counts;
+      };
+
+      // 1. Initial 200 headers + stalled body -> caller cancellation throws AbortError.
+      AbortSignal.timeout = () => origTimeout.call(AbortSignal, 5000);
+      if (!useNativeAny) instrumentFallbackTimers(false);
+      const callerCancel = new AbortController();
+      const cancelListeners = trackCallerListeners(callerCancel);
+      globalThis.fetch = async (_url, init) => {
+        origSetTimeout(() => callerCancel.abort(), 15);
+        return stalledBodyResponse(init.signal, 200);
+      };
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: callerCancel.signal }),
+        (err) => err?.name === "AbortError",
+        `${modeLabel}: expected AbortError on caller cancellation during stalled body`,
+      );
+      if (!useNativeAny) {
+        assert.equal(activeTimers.size, 0, `${modeLabel}: timer leak on cancel`);
+        assert.equal(cancelListeners.added, 1);
+        assert.equal(cancelListeners.removed, 1);
+      }
+
+      // 2. Initial 200 headers + stalled body -> accelerated timeout throws ApiError(0, timeout).
+      AbortSignal.timeout = () => origTimeout.call(AbortSignal, 25);
+      if (!useNativeAny) instrumentFallbackTimers(true);
+      const callerTimeout = new AbortController();
+      const timeoutListeners = trackCallerListeners(callerTimeout);
+      globalThis.fetch = async (_url, init) =>
+        stalledBodyResponse(init.signal, 200);
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: callerTimeout.signal }),
+        (err) =>
+          err instanceof ApiError &&
+          err.status === 0 &&
+          err.message === "请求超时，请检查网络后重试。",
+        `${modeLabel}: expected ApiError(0) on timeout during stalled body`,
+      );
+      assert.equal(callerTimeout.signal.aborted, false);
+      if (!useNativeAny) {
+        assert.equal(
+          activeTimers.size,
+          0,
+          `${modeLabel}: timer leak on timeout`,
+        );
+        assert.equal(timeoutListeners.added, 1);
+        assert.equal(timeoutListeners.removed, 1);
+      }
+
+      // 3. 401 retry -> 200 headers + stalled body -> caller cancellation throws AbortError.
+      AbortSignal.timeout = () => origTimeout.call(AbortSignal, 5000);
+      if (!useNativeAny) instrumentFallbackTimers(false);
+      const retryCallerCancel = new AbortController();
+      const retryCancelListeners = trackCallerListeners(retryCallerCancel);
+      let retryCancelApiCalls = 0;
+      let retryCancelReauthCalls = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith("/signin-with-chatgpt")) {
+          retryCancelReauthCalls++;
+          return new Response(null, { status: 200 });
+        }
+        retryCancelApiCalls++;
+        if (retryCancelApiCalls === 1) {
+          return jsonResponse({ error: "请先登录" }, 401);
+        }
+        origSetTimeout(() => retryCallerCancel.abort(), 15);
+        return stalledBodyResponse(init.signal, 200);
+      };
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: retryCallerCancel.signal }),
+        (err) => err?.name === "AbortError",
+        `${modeLabel}: expected AbortError on caller cancellation during 401 retry stalled body`,
+      );
+      assert.equal(retryCancelReauthCalls, 1);
+      assert.equal(retryCancelApiCalls, 2);
+      if (!useNativeAny) {
+        assert.equal(
+          activeTimers.size,
+          0,
+          `${modeLabel}: timer leak on 401 retry cancel`,
+        );
+        assert.equal(retryCancelListeners.added, 2);
+        assert.equal(retryCancelListeners.removed, 2);
+      }
+
+      // 4. 401 retry -> 200 headers + stalled body -> accelerated timeout throws ApiError(0, timeout).
+      AbortSignal.timeout = () => origTimeout.call(AbortSignal, 25);
+      if (!useNativeAny) instrumentFallbackTimers(true);
+      const retryCallerTimeout = new AbortController();
+      const retryTimeoutListeners = trackCallerListeners(retryCallerTimeout);
+      let retryTimeoutApiCalls = 0;
+      let retryTimeoutReauthCalls = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith("/signin-with-chatgpt")) {
+          retryTimeoutReauthCalls++;
+          return new Response(null, { status: 200 });
+        }
+        retryTimeoutApiCalls++;
+        if (retryTimeoutApiCalls === 1) {
+          return jsonResponse({ error: "请先登录" }, 401);
+        }
+        return stalledBodyResponse(init.signal, 200);
+      };
+
+      await assert.rejects(
+        () => api("/api/gemini/token", { signal: retryCallerTimeout.signal }),
+        (err) =>
+          err instanceof ApiError &&
+          err.status === 0 &&
+          err.message === "请求超时，请检查网络后重试。",
+        `${modeLabel}: expected ApiError(0) on timeout during 401 retry stalled body`,
+      );
+      assert.equal(retryTimeoutReauthCalls, 1);
+      assert.equal(retryTimeoutApiCalls, 2);
+      assert.equal(retryCallerTimeout.signal.aborted, false);
+      if (!useNativeAny) {
+        assert.equal(
+          activeTimers.size,
+          0,
+          `${modeLabel}: timer leak on 401 retry timeout`,
+        );
+        assert.equal(retryTimeoutListeners.added, 2);
+        assert.equal(retryTimeoutListeners.removed, 2);
+      }
+    } finally {
+      AbortSignal.any = origAny;
+      AbortSignal.timeout = origTimeout;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.fetch = origFetch;
+      if (origLocation === undefined) {
+        delete globalThis.location;
+      } else {
+        globalThis.location = origLocation;
+      }
+    }
+  }
+});
+

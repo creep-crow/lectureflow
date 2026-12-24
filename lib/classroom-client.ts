@@ -183,6 +183,7 @@ function composeFetchSignal(
 
   const controller = new AbortController();
   let timedOut = false;
+  let cleaned = false;
   const onCallerAbort = () => {
     controller.abort(callerSignal?.reason);
   };
@@ -203,6 +204,8 @@ function composeFetchSignal(
     signal: controller.signal,
     didTimeout: () => timedOut,
     cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
       clearTimeout(timer);
       callerSignal?.removeEventListener("abort", onCallerAbort);
     },
@@ -218,7 +221,12 @@ export async function api<T>(
     err.name = "AbortError";
     return err;
   };
-  const performFetch = async (): Promise<Response> => {
+  type FetchAttempt = {
+    response: Response;
+    didTimeout: () => boolean;
+    cleanup: () => void;
+  };
+  const performFetch = async (): Promise<FetchAttempt> => {
     if (options.signal?.aborted) {
       throw createAbortError();
     }
@@ -227,13 +235,15 @@ export async function api<T>(
       API_TIMEOUT_MS,
     );
     try {
-      return await fetch(path, {
+      const response = await fetch(path, {
         ...options,
         credentials: options.credentials ?? "same-origin",
         headers: { "Content-Type": "application/json", ...options.headers },
         signal,
       });
+      return { response, didTimeout, cleanup };
     } catch (e) {
+      cleanup();
       if (options.signal?.aborted) {
         throw createAbortError();
       }
@@ -243,46 +253,62 @@ export async function api<T>(
           ? "请求超时，请检查网络后重试。"
           : "网络连接失败，请检查网络后重试。",
       );
-    } finally {
-      cleanup();
     }
   };
-  let response = await performFetch();
-  if (
-    response.status === 401 &&
-    isSameOriginPath(path) &&
-    isLocalOrigin() &&
-    (await refreshLocalSession())
-  ) {
-    response = await performFetch();
-  }
-  let data:
-    | (T & {
-        error?: string;
-        code?: unknown;
-        upstreamCategory?: unknown;
-        upstreamStatus?: unknown;
-      })
-    | undefined;
+  let attempt = await performFetch();
   try {
-    data = await response.json();
-  } catch {
-    /* Gateways may return non-JSON. */
+    if (
+      attempt.response.status === 401 &&
+      isSameOriginPath(path) &&
+      isLocalOrigin() &&
+      (await refreshLocalSession())
+    ) {
+      attempt.cleanup();
+      attempt = await performFetch();
+    }
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+    const { response, didTimeout } = attempt;
+    if (didTimeout()) {
+      throw new ApiError(0, "请求超时，请检查网络后重试。");
+    }
+    let data:
+      | (T & {
+          error?: string;
+          code?: unknown;
+          upstreamCategory?: unknown;
+          upstreamStatus?: unknown;
+        })
+      | undefined;
+    try {
+      data = await response.json();
+    } catch (e) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (didTimeout() || (e as Error)?.name === "TimeoutError") {
+        throw new ApiError(0, "请求超时，请检查网络后重试。");
+      }
+      /* Gateways may return non-JSON. */
+    }
+    if (!response.ok)
+      throw new ApiError(
+        response.status,
+        data?.error || `请求失败（${response.status}），请重试。`,
+        {
+          code: parseErrorCode(data?.code),
+          retryAfter: response.headers.get("retry-after") || undefined,
+          upstreamCategory: parseUpstreamCategory(data?.upstreamCategory),
+          upstreamStatus: parseUpstreamStatus(data?.upstreamStatus),
+        },
+      );
+    if (data === undefined)
+      throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
+    return data;
+  } finally {
+    attempt.cleanup();
   }
-  if (!response.ok)
-    throw new ApiError(
-      response.status,
-      data?.error || `请求失败（${response.status}），请重试。`,
-      {
-        code: parseErrorCode(data?.code),
-        retryAfter: response.headers.get("retry-after") || undefined,
-        upstreamCategory: parseUpstreamCategory(data?.upstreamCategory),
-        upstreamStatus: parseUpstreamStatus(data?.upstreamStatus),
-      },
-    );
-  if (data === undefined)
-    throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
-  return data;
 }
 export type ReadFullClassroomOptions = {
   onProgress?: (
