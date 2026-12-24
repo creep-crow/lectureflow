@@ -327,7 +327,9 @@ export function McpSummaryDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="mcp-dialog">
         <div className="mcp-dialog-header">
-          <DialogTitle className="mcp-dialog-title">AI 课堂总结</DialogTitle>
+          <DialogTitle className="mcp-dialog-title">
+            连接外部 AI 助手 (MCP)
+          </DialogTitle>
           <DialogDescription className="mcp-dialog-desc">
             把本堂课的英文转写和你的笔记整理成结构化中文复习总结，不修改原文。
           </DialogDescription>

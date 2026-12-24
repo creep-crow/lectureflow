@@ -1610,10 +1610,10 @@ test("UI wiring decouples ConnectionSettings mode switching from translationPend
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
   ]);
 
-  // ConnectionSettings receives locked={recording} and translationLocked={recording || c.translationPending > 0}
+  // ConnectionSettings receives locked={recording} and typed providerLockReason
   assert.match(
     pageSource,
-    /<ConnectionSettings[\s\S]*locked=\{recording\}[\s\S]*translationLocked=\{recording \|\| c\.translationPending > 0\}/,
+    /<ConnectionSettings[\s\S]*locked=\{recording\}[\s\S]*providerLockReason=\{[\s\S]*c\.translationPending > 0[\s\S]*\}/,
   );
   // Recording mode select uses disabled={locked}, NOT translationDisabled
   assert.match(
@@ -2942,7 +2942,7 @@ test("app/page.tsx wires geminiKeyRecovery, shared openConnectionSettings helper
   // Shared helper clears startPrompt, opens settings, and refreshes devices
   assert.match(
     pageSource,
-    /function openConnectionSettings\(\)\s*\{\s*setStartPrompt\(null\);\s*setSettingsOpen\(true\);\s*void c\.refreshDevices\(\);\s*\}/,
+    /function openConnectionSettings\(\)\s*\{\s*setStartPrompt\(null\);(?:\s*setSummarySettingsIntent\(false\);)?\s*setSettingsOpen\(true\);\s*void c\.refreshDevices\(\);\s*\}/,
   );
   // Header settings button and both failover recovery buttons use openConnectionSettings
   const openHelperMatches = pageSource.match(/onClick=\{openConnectionSettings\}/g) || [];

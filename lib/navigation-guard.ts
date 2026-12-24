@@ -55,6 +55,7 @@ export async function handleGuardedNavigation(
 export type ClassroomLeaveGuardOptions = {
   recording: boolean;
   busy?: boolean;
+  summaryGenerating?: boolean;
   unsaved: number;
   translationPending: number;
   hasPendingNotes: () => boolean;
@@ -73,6 +74,10 @@ export function guardClassroomLeave(
   }
   if (options.busy) {
     options.onBlocked?.("正在加载课堂数据，请稍候再离开当前课堂。");
+    return false;
+  }
+  if (options.summaryGenerating) {
+    options.onBlocked?.("正在生成课堂总结，请等待完成或停止后再离开当前课堂。");
     return false;
   }
   if (options.translationPending > 0) {
