@@ -1138,7 +1138,7 @@ test("hero summary button opens built-in summary tab without opening MCP dialog 
   assert.doesNotMatch(recordSrc, /translationLocked=/);
 
   // ConnectionSettings labels shared provider for both translation and summary and supports typed lock reasons
-  assert.match(settingsSrc, /<legend>翻译与总结模型服务<\/legend>/);
+  assert.match(settingsSrc, /<legend>\s*<span>翻译与总结模型服务<\/span>/);
   assert.match(settingsSrc, /翻译与总结 API Key/);
   assert.match(settingsSrc, /翻译与总结模型名称/);
   assert.match(settingsSrc, /effectiveProviderLockReason === "summary"/);

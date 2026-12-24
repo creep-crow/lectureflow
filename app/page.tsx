@@ -318,6 +318,10 @@ export default function Home() {
   const summaryGeneratingGuardMessage =
     "正在生成课堂总结，请等待完成或停止后再切换课堂或离开当前页面。";
   const recording = c.status !== "idle",
+    geminiKeyRecovery =
+      c.status === "live" &&
+      c.fallbackActive &&
+      c.failoverProbeState === "auth_failed",
     announcementSessionKey = c.demo ? "demo" : (c.current?.id ?? null),
     isLiveCapture = recording && !c.demo,
     locked =
@@ -986,18 +990,15 @@ export default function Home() {
                       }[c.status]}
               </LiveStatusRegion>
               <div className="transcript-toolbar-actions">
-                {c.status === "live" &&
-                  c.fallbackActive &&
-                  !c.captureAlert &&
-                  c.failoverProbeState === "auth_failed" && (
-                    <button
-                      type="button"
-                      className="toolbar-inline-btn"
-                      onClick={openConnectionSettings}
-                    >
-                      打开连接设置
-                    </button>
-                  )}
+                {geminiKeyRecovery && !c.captureAlert && (
+                  <button
+                    type="button"
+                    className="toolbar-inline-btn"
+                    onClick={openConnectionSettings}
+                  >
+                    打开连接设置
+                  </button>
+                )}
                 {c.status === "live" &&
                   c.fallbackActive &&
                   !c.captureAlert &&
@@ -1507,15 +1508,26 @@ export default function Home() {
                     ? "translation"
                     : null
               }
-              onApply={(settings, shouldStart) => {
-                c.setSettings(settings);
+              geminiKeyRecovery={geminiKeyRecovery}
+              onApply={(nextSettings, shouldStart) => {
+                if (geminiKeyRecovery) {
+                  c.setSettings({
+                    ...c.settings,
+                    geminiKey: nextSettings.geminiKey,
+                  });
+                  setSettingsOpen(false);
+                  setStartPrompt(null);
+                  void c.retryLiveNow();
+                  return;
+                }
+                c.setSettings(nextSettings);
                 setSettingsOpen(false);
                 const resumeSummary = summarySettingsIntent;
                 setStartPrompt(null);
                 setSummarySettingsIntent(false);
                 if (shouldStart) {
                   if (resumeSummary) {
-                    void summary.start(settings);
+                    void summary.start(nextSettings);
                   } else {
                     void c.start();
                   }
