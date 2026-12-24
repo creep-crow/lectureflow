@@ -1517,7 +1517,9 @@ export default function Home() {
             onExportActiveClassroom={() => void c.exportClassroom()}
             exporting={c.exporting}
             onRetryActiveGroup={() => c.retryQuarantinedGroup("active")}
-            onExportBackgroundRetryable={c.exportBackgroundRetryableQuarantined}
+            onExportBackgroundRetryable={() =>
+              c.exportBackgroundRetryableQuarantined()
+            }
             onRetryBackgroundGroup={() => c.retryQuarantinedGroup("background")}
             onExportOrphaned404={() => c.exportOrphanedQuarantined()}
             onDismissOrphaned404={() => c.dismissOrphanedQuarantined()}

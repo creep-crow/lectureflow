@@ -6,12 +6,13 @@ import ts from "typescript";
 const asModule = (code) =>
   "data:text/javascript;base64," + Buffer.from(code).toString("base64");
 
-async function compileTs(relativePath) {
+async function compileTs(relativePath, { jsx = false } = {}) {
   const source = await readFile(new URL(relativePath, import.meta.url), "utf8");
   return ts.transpileModule(source, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ES2022,
+      ...(jsx ? { jsx: ts.JsxEmit.React } : {}),
     },
   }).outputText;
 }
@@ -459,6 +460,8 @@ async function mountUseClassroom({
   readFullClassroomImpl,
   downloadImpl,
   refreshImpl,
+  segmentJournalModuleUrl,
+  saveQueueModuleUrl: customSaveQueueModuleUrl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
 }) {
@@ -637,7 +640,9 @@ async function mountUseClassroom({
     export async function translationApi() { return {}; }
   `);
 
-  const saveQueueStubUrl = asModule(`
+  const saveQueueStubUrl =
+    customSaveQueueModuleUrl ??
+    asModule(`
     export function clampSegmentOffset(ms) { return Math.max(0, Math.min(86400000, Math.floor(ms))); }
     export async function drainSaves(getQueue, flushFn) {
       if (getQueue && flushFn && getQueue().size > 0) await flushFn();
@@ -654,7 +659,9 @@ async function mountUseClassroom({
     export function normalizeSegmentForSave(s) { return s; }
   `);
 
-  const segmentJournalStubUrl = asModule(`
+  const segmentJournalStubUrl =
+    segmentJournalModuleUrl ??
+    asModule(`
     export function journalKey(classroomId, segmentId) { return classroomId + ":" + segmentId; }
     export function collectRefinedSegmentIds(segments) {
       const refined = new Set();
@@ -2876,6 +2883,369 @@ test("useClassroom scopes export recovery to classroom across newClassroom switc
     await tick();
     assert.equal(h.current.exportError, null);
     assert.equal(downloads.length, 0);
+  } finally {
+    h.unmount();
+  }
+});
+
+test("useClassroom marks paused revision exported only after complete download, ignoring preview/cancelled/partial exports, and re-locks on new revision", async () => {
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const semanticUrl = asModule(
+    (await compileTs("../lib/semantic-translation.ts")).replaceAll(
+      'from "./classroom-types"',
+      `from ${JSON.stringify(typesUrl)}`,
+    ),
+  );
+  const realJournalCoreUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./classroom-types"', `from ${JSON.stringify(typesUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(semanticUrl)}`,
+      ),
+  );
+  const sharedJournalHolder = { instance: null };
+  globalThis.__testSharedJournalHolder = sharedJournalHolder;
+  const wrappedJournalUrl = asModule(`
+    import * as real from ${JSON.stringify(realJournalCoreUrl)};
+    export * from ${JSON.stringify(realJournalCoreUrl)};
+    export function createSegmentJournal() {
+      if (!globalThis.__testSharedJournalHolder.instance) {
+        globalThis.__testSharedJournalHolder.instance = real.createSegmentJournal(null);
+      }
+      return globalThis.__testSharedJournalHolder.instance;
+    }
+  `);
+  const realSaveQueueUrl = asModule(
+    (await compileTs("../lib/save-queue.ts")).replaceAll(
+      'from "./classroom-client"',
+      `from ${JSON.stringify(asModule("export function isAuthRecoveryError(e) { return e?.status === 401; }"))}`,
+    ),
+  );
+
+  const downloads = [];
+  let downloadMode = "ok";
+  let refreshMode = "ok";
+  let bumpedJournal = false;
+  let flushStatus = 404;
+
+  const { createSegmentJournal, journalKey } = await import(realJournalCoreUrl);
+  const journal = createSegmentJournal(null);
+  sharedJournalHolder.instance = journal;
+
+  const classroomId = "cls-paused-1";
+  // Pre-seed a pending revision v2 and a quarantined retryable segment for cls-paused-1
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-1"),
+    classroomId,
+    segment: {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "Pending revision v2",
+      chinese: "待保存版本2",
+    },
+    version: 2,
+    seq: 1,
+    updatedAt: 1000,
+  });
+  await journal.putQuarantined({
+    key: journalKey(classroomId, "seg-q1"),
+    classroomId,
+    segment: {
+      id: "seg-q1",
+      offset_ms: 2000,
+      english: "Quarantined retryable segment",
+      chinese: "隔离可重试分段",
+    },
+    status: 422,
+    reason: "Validation failed",
+    quarantinedAt: 1500,
+  });
+
+  const classroomRow = {
+    id: classroomId,
+    title: "Paused Course",
+    notes: "Keep notes",
+    created_at: "2026-01-01T00:00:00Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const h = await mountUseClassroom({
+    segmentJournalModuleUrl: wrappedJournalUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomRow] };
+      }
+      if (path.includes("/segments") && options?.method === "POST") {
+        if (!bumpedJournal) {
+          bumpedJournal = true;
+          // Hold a newer pending revision v3 in the journal so 404 quarantine refuses v2 and pauses the classroom
+          await journal.putPending({
+            key: journalKey(classroomId, "seg-1"),
+            classroomId,
+            segment: {
+              id: "seg-1",
+              offset_ms: 1000,
+              english: "Pending revision v3",
+              chinese: "待保存版本3",
+            },
+            version: 3,
+            seq: 2,
+            updatedAt: 2000,
+          });
+        }
+        const err = new Error(
+          flushStatus === 404 ? "Classroom not found" : "Service Unavailable",
+        );
+        err.status = flushStatus;
+        throw err;
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom: classroomRow,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    downloadImpl: (data, options) => {
+      if (downloadMode === "cancel") return false;
+      if (downloadMode === "throw") throw new Error("Download blocked");
+      downloads.push({ data, options });
+      return true;
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      if (refreshMode === "fail") {
+        const err = new Error("Classroom not found");
+        err.status = 404;
+        throw err;
+      }
+      return {
+        changed: false,
+        segmentsReloaded: false,
+        classroom,
+        segments,
+        analyses,
+      };
+    },
+  });
+
+  try {
+    await tick();
+    await h.current.loadClassroom(classroomId);
+    await tick();
+
+    // Flush triggers 404 while journal holds newer v3 -> quarantine refuses v2 and pauses active classroom
+    await h.current.drainPendingSaves();
+    await tick();
+
+    assert.equal(h.current.unsaved, 1);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(h.current.blockingUnsaved, 1, "paused unexported active classroom must lock leave guard");
+
+    // 1. Preview (custom onPrepared callback) must NOT unlock the leave guard
+    const previews = [];
+    refreshMode = "ok";
+    await h.current.exportClassroom((payload) => previews.push(payload));
+    await tick();
+    assert.equal(previews.length, 1);
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.blockingUnsaved, 1, "preview callback must not unlock leave guard");
+
+    // 2. Refresh failure + dismissed recovery banner (cancelled download) must NOT unlock leave guard
+    refreshMode = "fail";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exportError?.status, 404);
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.blockingUnsaved, 1, "failed refresh before confirmation must not unlock leave guard");
+    h.current.clearExportError();
+    await tick();
+    assert.equal(h.current.exportError, null);
+    assert.equal(h.current.blockingUnsaved, 1, "dismissing recovery banner must not unlock leave guard");
+
+    // 3. Cancelled download returning false must NOT unlock leave guard
+    refreshMode = "ok";
+    downloadMode = "cancel";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.blockingUnsaved, 1, "cancelled download returning false must not unlock leave guard");
+
+    // 4. Throwing download must NOT unlock leave guard
+    downloadMode = "throw";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(downloads.length, 0);
+    assert.equal(h.current.blockingUnsaved, 1, "throwing download must not unlock leave guard");
+
+    // 5. Partial backup (orphaned/quarantined-only export) must NOT unlock leave guard
+    downloadMode = "ok";
+    h.current.exportOrphanedQuarantined();
+    await tick();
+    assert.equal(h.current.blockingUnsaved, 1, "partial quarantined-only backup must not unlock leave guard");
+
+    // 6. Explicit stale-snapshot confirmation after refresh failure produces complete backup and unlocks leave guard
+    refreshMode = "fail";
+    await h.current.exportClassroom();
+    await tick();
+    assert.equal(h.current.exportError?.status, 404);
+    assert.equal(h.current.blockingUnsaved, 1);
+    assert.equal(h.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].options?.stale, true);
+    assert.ok(
+      downloads[0].data.segments.some(
+        (s) => s.id === "seg-1" && s.english === "Pending revision v2",
+      ),
+      "complete local snapshot backup must include pending revision v2",
+    );
+    assert.equal(h.current.blockingUnsaved, 0, "actual complete backup containing v2 must unlock leave guard");
+
+    // 7. A new revision (requeueing seg-q1 into pending queue while save fails transiently) MUST re-lock the leave guard
+    flushStatus = 503;
+    await h.current.retryQuarantinedSegment("seg-q1", classroomId);
+    await tick();
+    assert.equal(h.current.unsaved, 2);
+    assert.equal(h.current.blockingUnsaved, 2, "new pending revision must re-lock leave guard");
+  } finally {
+    delete globalThis.__testSharedJournalHolder;
+    h.unmount();
+  }
+});
+
+test("QuarantineRecoveryDrawer active export button click triggers download without forwarding click event", async () => {
+  const reactRealUrl = import.meta.resolve("react");
+  const drawerReactStubUrl = asModule(`
+    import React from ${JSON.stringify(reactRealUrl)};
+    export default React;
+    export const createElement = React.createElement;
+    export const Fragment = React.Fragment;
+    export function useState(init) { return [typeof init === "function" ? init() : init, () => {}]; }
+    export function useEffect() {}
+  `);
+  const lucideStubUrl = asModule(
+    `import React from ${JSON.stringify(reactRealUrl)}; export const X = () => React.createElement("span", null, "X");`,
+  );
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const drawerCompiled = (
+    await compileTs("../components/quarantine-recovery-drawer.tsx", { jsx: true })
+  )
+    .replaceAll('from "react"', `from ${JSON.stringify(drawerReactStubUrl)}`)
+    .replaceAll('from "lucide-react"', `from ${JSON.stringify(lucideStubUrl)}`)
+    .replaceAll('from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`);
+  const { QuarantineRecoveryDrawer } = await import(
+    asModule(`import React from ${JSON.stringify(drawerReactStubUrl)};\n${drawerCompiled}`)
+  );
+
+  const downloads = [];
+  let refreshMode = "ok";
+  const h = await mountUseClassroom({
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        return {
+          id: "cls-drawer-1",
+          title: body.title,
+          notes: "",
+          created_at: "2026-01-01T00:00:00Z",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      return { classrooms: [] };
+    },
+    downloadImpl: (data, options) => {
+      downloads.push({ data, options });
+      return true;
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      if (refreshMode === "fail") {
+        const err = new Error("Upstream unavailable");
+        err.status = 503;
+        throw err;
+      }
+      return { changed: false, segmentsReloaded: false, classroom, segments, analyses };
+    },
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Drawer Export Course");
+    await tick();
+
+    // Render QuarantineRecoveryDrawer with the exact zero-argument wrapper used in app/page.tsx
+    const activeItem = {
+      key: "cls-drawer-1:seg-1",
+      classroomId: "cls-drawer-1",
+      segment: {
+        id: "seg-1",
+        offset_ms: 5000,
+        english: "Active quarantined line",
+        chinese: "隔离行",
+      },
+      status: 422,
+      reason: "Validation failed",
+      quarantinedAt: 1000,
+    };
+
+    const element = QuarantineRecoveryDrawer({
+      open: true,
+      onClose: () => {},
+      activeRetryableItems: [activeItem],
+      backgroundRetryableItems: [],
+      orphaned404Items: [],
+      onExportActiveClassroom: () => void h.current.exportClassroom(),
+      exporting: h.current.exporting,
+      onRetryActiveGroup: () => {},
+      onExportBackgroundRetryable: () => {},
+      onRetryBackgroundGroup: () => {},
+      onExportOrphaned404: () => {},
+      onDismissOrphaned404: () => {},
+      onRetryItem: () => {},
+      onDismissItem: () => {},
+    });
+    // Locate the active "导出备份" button React element and invoke its onClick with a synthetic click event
+    function findButton(node, label) {
+      if (!node || typeof node !== "object") return null;
+      if (node.type === "button" && node.props?.children === label) return node;
+      const children = node.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findButton(child, label);
+          if (found) return found;
+        }
+      } else if (children) {
+        return findButton(children, label);
+      }
+      return null;
+    }
+
+    const exportBtn = findButton(element, "导出备份");
+    assert.ok(exportBtn, "expected active 导出备份 button in QuarantineRecoveryDrawer");
+
+    // Simulate an actual button click event object being passed to onClick
+    const syntheticClickEvent = { type: "click", preventDefault() {}, stopPropagation() {} };
+    exportBtn.props.onClick(syntheticClickEvent);
+    await tick();
+
+    assert.equal(downloads.length, 1, "clicking 导出备份 must produce a download");
+    assert.equal(downloads[0].data.classroom.title, "Drawer Export Course");
+    assert.equal(h.current.exportError, null);
+
+    // Clicking again when refresh fails triggers classroom-scoped recovery banner, not a crash
+    refreshMode = "fail";
+    exportBtn.props.onClick(syntheticClickEvent);
+    await tick();
+    assert.equal(downloads.length, 1, "failed refresh must not silently download");
+    assert.equal(h.current.exportError?.status, 503);
+    assert.equal(h.current.exportLocalSnapshot(), true);
+    await tick();
+    assert.equal(downloads.length, 2);
+    assert.equal(downloads[1].options?.stale, true);
   } finally {
     h.unmount();
   }

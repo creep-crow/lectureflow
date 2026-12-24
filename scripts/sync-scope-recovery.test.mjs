@@ -67,7 +67,10 @@ const drawerUrl = asModule(
   ),
 );
 
-const { summarizeWorkspaceSyncScope } = await import(syncScopeUrl);
+const {
+  isCompleteBackupForPending,
+  summarizeWorkspaceSyncScope,
+} = await import(syncScopeUrl);
 const { guardClassroomLeave } = await import(navGuardUrl);
 const { QuarantineRecoveryDrawer } = await import(drawerUrl);
 const { createSegmentJournal, journalKey } = await import(journalUrl);
@@ -480,4 +483,63 @@ test("app/page.tsx replaces stacked dead-letter-panel and duplicate sync-bar exp
   assert.match(pageSource, /c\.syncScope\.hasRetryableWork/);
   assert.match(pageSource, /管理异常分段/);
   assert.match(pageSource, /blockingUnsaved = c\.blockingUnsaved/);
+  assert.match(
+    pageSource,
+    /onExportActiveClassroom=\{\(\) => void c\.exportClassroom\(\)\}/,
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /onExportActiveClassroom=\{c\.exportClassroom\}/,
+  );
+});
+
+test("isCompleteBackupForPending rejects partial copies, missing revisions, and outdated segment text", () => {
+  const pending = [
+    {
+      segment: {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Updated v2",
+        chinese: "更新版本2",
+      },
+    },
+  ];
+
+  assert.equal(
+    isCompleteBackupForPending(
+      { data: { segments: [pending[0].segment], nextCursor: null }, options: { partial: true } },
+      pending,
+    ),
+    false,
+    "partial option must not qualify as complete backup",
+  );
+  assert.equal(
+    isCompleteBackupForPending(
+      { data: { segments: [pending[0].segment], nextCursor: 2 } },
+      pending,
+    ),
+    false,
+    "non-null nextCursor must not qualify as complete backup",
+  );
+  assert.equal(
+    isCompleteBackupForPending(
+      {
+        data: {
+          segments: [{ id: "seg-1", offset_ms: 1000, english: "Stale v1", chinese: "" }],
+          nextCursor: null,
+        },
+      },
+      pending,
+    ),
+    false,
+    "outdated segment text must not qualify as complete backup",
+  );
+  assert.equal(
+    isCompleteBackupForPending(
+      { data: { segments: [pending[0].segment], nextCursor: null }, options: { stale: true } },
+      pending,
+    ),
+    true,
+    "full local snapshot containing the exact pending revision qualifies as complete backup",
+  );
 });

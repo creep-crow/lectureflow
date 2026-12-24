@@ -108,7 +108,7 @@ export function QuarantineRecoveryDrawer({
                   className="recovery-btn"
                   disabled={exporting}
                   aria-busy={exporting || undefined}
-                  onClick={onExportActiveClassroom}
+                  onClick={() => onExportActiveClassroom()}
                 >
                   {exporting ? "正在导出…" : "导出备份"}
                 </button>
@@ -172,7 +172,7 @@ export function QuarantineRecoveryDrawer({
                 <button
                   type="button"
                   className="recovery-btn"
-                  onClick={onExportBackgroundRetryable}
+                  onClick={() => onExportBackgroundRetryable()}
                 >
                   导出备份
                 </button>
@@ -238,7 +238,7 @@ export function QuarantineRecoveryDrawer({
                 <button
                   type="button"
                   className="recovery-btn"
-                  onClick={onExportOrphaned404}
+                  onClick={() => onExportOrphaned404()}
                 >
                   导出全部备份
                 </button>

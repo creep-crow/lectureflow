@@ -73,7 +73,10 @@ import {
   type QuarantinedSegment,
   type SegmentJournal,
 } from "@/lib/segment-journal";
-import { summarizeWorkspaceSyncScope } from "@/lib/sync-scope";
+import {
+  isCompleteBackupForPending,
+  summarizeWorkspaceSyncScope,
+} from "@/lib/sync-scope";
 import {
   DEEPSEEK_URL,
   translationStageOptions,
@@ -487,6 +490,18 @@ export function useClassroom() {
     setUnsaved(queue.current.size);
     setUnsavedByClassroom(counts);
     setPendingSignatureByClassroom(signatures);
+    setExportedPendingByClassroom((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [classroomId, sig] of Object.entries(prev)) {
+        if (signatures[classroomId]) {
+          next[classroomId] = sig;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
   const markPendingExported = useCallback(
     (classroomId: string, pending: readonly PendingJournalEntry[]) => {
@@ -1980,9 +1995,10 @@ export function useClassroom() {
     return exportController.exportLocalSnapshot();
   }, [exportController]);
   async function exportClassroom(onPrepared?: ExportDeliveryHandler) {
-    const deliver: ExportDeliveryHandler =
-      onPrepared ??
-      ((payload) => downloadClassroom(payload.data, payload.options));
+    const isCustomDelivery = typeof onPrepared === "function";
+    const deliver: ExportDeliveryHandler = isCustomDelivery
+      ? onPrepared
+      : (payload) => downloadClassroom(payload.data, payload.options);
     const active = currentRef.current;
     const draftNotes = notes;
     if (demoRef.current || !active) {
@@ -2029,10 +2045,24 @@ export function useClassroom() {
       },
       options: { stale: true },
     };
-    let exportedPending = capturedPending;
+    const payloadPendingMap = new WeakMap<
+      object,
+      readonly PendingJournalEntry[]
+    >();
+    payloadPendingMap.set(fallback, capturedPending);
     const deliverAndMarkExported: ExportDeliveryHandler = (payload) => {
-      deliver(payload);
-      markPendingExported(active.id, exportedPending);
+      if (isCustomDelivery) {
+        deliver(payload);
+        return;
+      }
+      const delivered = downloadClassroom(payload.data, payload.options) as
+        | boolean
+        | void;
+      if (delivered === false) return;
+      const includedPending = payloadPendingMap.get(payload) ?? [];
+      if (isCompleteBackupForPending(payload, includedPending)) {
+        markPendingExported(active.id, includedPending);
+      }
     };
     return exportController.runExport({
       classroomId: active.id,
@@ -2094,8 +2124,7 @@ export function useClassroom() {
             setCurrent(merged);
           }
         }
-        exportedPending = pending;
-        return {
+        const prepared = {
           data: {
             classroom: {
               title: refreshed.classroom.title || active.title || "课堂",
@@ -2105,6 +2134,8 @@ export function useClassroom() {
             analyses: refreshed.analyses,
           },
         };
+        payloadPendingMap.set(prepared, pending);
+        return prepared;
       },
     });
   }

@@ -37,6 +37,51 @@ export type WorkspaceSyncScope = {
   primaryRetryLabel: string;
 };
 
+export type ExportedBackupPayloadLike = {
+  data: {
+    segments: readonly {
+      id: string;
+      offset_ms: number;
+      english: string;
+      chinese: string;
+    }[];
+    nextCursor?: number | null;
+  };
+  options?: {
+    partial?: boolean;
+    stale?: boolean;
+  };
+};
+
+export type PendingSegmentLike = {
+  segment: {
+    id: string;
+    offset_ms: number;
+    english: string;
+    chinese: string;
+  };
+};
+
+export function isCompleteBackupForPending(
+  payload: ExportedBackupPayloadLike,
+  pending: readonly PendingSegmentLike[],
+): boolean {
+  if (!pending.length) return false;
+  if (payload.options?.partial || payload.data.nextCursor != null) {
+    return false;
+  }
+  const byId = new Map(payload.data.segments.map((seg) => [seg.id, seg]));
+  return pending.every(({ segment }) => {
+    const exported = byId.get(segment.id);
+    return (
+      Boolean(exported) &&
+      exported!.offset_ms === segment.offset_ms &&
+      exported!.english === segment.english &&
+      exported!.chinese === segment.chinese
+    );
+  });
+}
+
 export function summarizeWorkspaceSyncScope(
   input: WorkspaceSyncScopeInput,
 ): WorkspaceSyncScope {
