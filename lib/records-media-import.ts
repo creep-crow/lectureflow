@@ -36,14 +36,57 @@ export type RecordsImportParams = {
   onProgress: (event: ImportProgressEvent) => void;
 };
 
-async function saveSegmentBatch(classroomId: string, segments: Segment[]) {
+async function waitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return { aborted: true };
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          resolve({ aborted: false, value });
+        }
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
+async function saveSegmentBatch(
+  classroomId: string,
+  segments: Segment[],
+  signal?: AbortSignal,
+) {
   if (!segments.length) return;
   for (let i = 0; i < segments.length; i += MAX_SEGMENTS_PER_SAVE) {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     const batch = segments
       .slice(i, i + MAX_SEGMENTS_PER_SAVE)
       .map((segment) => normalizeSegmentForSave(segment));
     await api(`/api/classrooms/${encodeURIComponent(classroomId)}/segments`, {
       method: "POST",
+      signal,
       body: JSON.stringify({ segments: batch }),
     });
   }
@@ -117,12 +160,11 @@ export async function runRecordsMediaImport(
     const snapshot = toSave.slice();
     for (const seg of snapshot) {
       pendingSaveIds.add(seg.id);
-      acknowledgedIds.delete(seg.id);
     }
     const step = saveChain
       .catch(() => {})
       .then(async () => {
-        await saveSegmentBatch(classroomId, snapshot);
+        await saveSegmentBatch(classroomId, snapshot, signal);
         for (const seg of snapshot) {
           pendingSaveIds.delete(seg.id);
           acknowledgedIds.add(seg.id);
@@ -147,6 +189,7 @@ export async function runRecordsMediaImport(
         path,
         {
           method: "POST",
+          signal,
           timeoutMs: settings.translationStream || thinking ? 180000 : 55000,
           headers: key ? { "x-translation-key": key } : {},
           body: JSON.stringify({
@@ -202,6 +245,7 @@ export async function runRecordsMediaImport(
       return result.groups;
     },
     onDraft: (fragment, translation) => {
+      if (signal.aborted) return;
       failedTranslationIds.delete(fragment.id);
       let updated: Segment | undefined;
       segments = segments.map((s) => {
@@ -238,17 +282,22 @@ export async function runRecordsMediaImport(
       }
     },
     onRefined: async (window, groups) => {
+      if (signal.aborted) return false;
       if (!snapshotMatches(segments, window.expected)) return false;
       await saveChain.catch(() => {});
+      if (signal.aborted) return false;
       if (window.expected.some((row) => pendingSaveIds.has(row.id))) {
         throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
       }
       if (!snapshotMatches(segments, window.expected)) return false;
       await api(`/api/classrooms/${encodeURIComponent(classroomId)}/refine`, {
         method: "POST",
+        signal,
         body: JSON.stringify({ expected: window.expected, groups }),
       });
-      if (!snapshotMatches(segments, window.expected)) return false;
+      if (signal.aborted || !snapshotMatches(segments, window.expected)) {
+        return false;
+      }
       segments = applyRefinement(segments, window.expected, groups);
       for (const row of window.expected) {
         failedTranslationIds.delete(row.id);
@@ -257,11 +306,17 @@ export async function runRecordsMediaImport(
     },
     onPending: () => {},
     onError: (_message, ids) => {
+      if (signal.aborted) return;
       for (const id of ids) {
         failedTranslationIds.add(id);
       }
     },
   });
+
+  const onAbort = () => {
+    translator.dispose();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
 
   try {
     const summary = await transcribeMediaChunks({
@@ -340,7 +395,7 @@ export async function runRecordsMediaImport(
       },
     });
 
-    if (segments.length > 0) {
+    if (!summary.cancelled && !signal.aborted && segments.length > 0) {
       onProgress({
         phase: "translating",
         durationSeconds: decoded.durationSeconds,
@@ -351,12 +406,20 @@ export async function runRecordsMediaImport(
         ...getCounts(),
         preview: latestPreview,
       });
-      await translator.finish();
-      await saveChain.catch(() => {});
+      const finishOutcome = await waitWithAbort(translator.finish(), signal);
+      if (finishOutcome.aborted || signal.aborted) {
+        translator.dispose();
+      } else {
+        await waitWithAbort(saveChain.catch(() => {}), signal);
+      }
     }
 
+    const cancelled = summary.cancelled || signal.aborted;
+    if (cancelled) {
+      translator.dispose();
+    }
     const finalCounts = getCounts();
-    const finalPhase: "completed" | "partial" | "cancelled" = summary.cancelled
+    const finalPhase: "completed" | "partial" | "cancelled" = cancelled
       ? "cancelled"
       : finalCounts.queuedSegments > 0 || finalCounts.failedTranslations > 0
         ? "partial"
@@ -377,18 +440,26 @@ export async function runRecordsMediaImport(
       classroomId,
       phase: finalPhase,
       ...finalCounts,
-      cancelled: summary.cancelled,
+      cancelled,
     };
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
-      if (segments.length > 0) {
-        await translator.finish().catch(() => {});
-        await saveChain.catch(() => {});
-      }
+      translator.dispose();
+      const cancelCounts = getCounts();
+      onProgress({
+        phase: "cancelled",
+        durationSeconds: decoded.durationSeconds,
+        completedChunks,
+        currentChunk,
+        totalChunks: chunks.length,
+        classroomId,
+        ...cancelCounts,
+        preview: latestPreview,
+      });
       return {
         classroomId,
         phase: "cancelled",
-        ...getCounts(),
+        ...cancelCounts,
         cancelled: true,
       };
     }
@@ -397,6 +468,7 @@ export async function runRecordsMediaImport(
     }
     throw err;
   } finally {
+    signal.removeEventListener("abort", onAbort);
     translator.dispose();
     pool.dispose?.();
   }

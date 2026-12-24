@@ -2816,3 +2816,249 @@ test("useClassroom importMedia with real save queue reports partial (not complet
     hTranslateFail.unmount();
   }
 });
+
+test("useClassroom importMedia honors cancelImport during translating (delayed finish) and saving (drainAllSaves) while retaining already acknowledged segments", async () => {
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const oneChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(32000),
+        sampleRate: 16000,
+        durationSeconds: 1,
+        sampleCount: 16000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 1,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm,
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
+      const text = await transcribe("AAAA", undefined, undefined);
+      if (text.trim()) {
+        await onChunkTranscript?.({
+          text: text.trim(),
+          offsetMs: 0,
+          chunkIndex: 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
+      return { completedChunks: 1, totalChunks: 1, emittedCount: 1, cancelled: false };
+    }
+  `);
+
+  // Case 1: finish() delayed 125ms, cancelImport() called 10ms into translating phase
+  const delayedFinishTranslatorUrl = asModule(`
+    globalThis.__delayedFinishDisposed = 0;
+    export class FastTranslator {
+      append() {}
+      finish() {
+        return new Promise((resolve) => setTimeout(resolve, 125));
+      }
+      retry() {}
+      dispose() {
+        globalThis.__delayedFinishDisposed++;
+      }
+    }
+    export function applyRefinement(rows) { return rows; }
+    export function snapshotMatches() { return true; }
+  `);
+
+  const hFinishCancel = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: oneChunkMediaImportUrl,
+    fastTranslationModuleUrl: delayedFinishTranslatorUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return { id: "cls-cancel-finish", title: "Cancel Finish", notes: "", revision: 1 };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (path === "/api/gemini/transcribe") {
+        return { text: "Already acknowledged before translating cancel." };
+      }
+      if (path === "/api/classrooms/cls-cancel-finish/segments") {
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await tick();
+    globalThis.__delayedFinishDisposed = 0;
+    const phases = [];
+    const events = [];
+    let translatingAt = 0;
+    const result = await hFinishCancel.current.importMedia({
+      file: { name: "lecture.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Cancel Finish",
+      destination: "new",
+      onProgress: (ev) => {
+        phases.push(ev.phase);
+        events.push(ev);
+        if (ev.phase === "translating" && !translatingAt) {
+          translatingAt = Date.now();
+          setTimeout(() => hFinishCancel.current.cancelImport(), 10);
+        }
+      },
+    });
+    const elapsedSinceTranslating = Date.now() - translatingAt;
+    await tick();
+
+    assert.ok(phases.includes("translating"), "expected translating phase before cancel");
+    assert.equal(result.phase, "cancelled", "cancelling during translating must return phase='cancelled'");
+    assert.equal(result.cancelled, true, "cancelling during translating must return cancelled=true");
+    assert.equal(result.classroomId, "cls-cancel-finish");
+    assert.equal(result.savedSegments, 1, "already acknowledged segment must be retained");
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.transcribedSegments, 1);
+    assert.ok(
+      elapsedSinceTranslating < 100,
+      `expected prompt cancellation (<100ms), took ${elapsedSinceTranslating}ms`,
+    );
+    assert.ok(
+      globalThis.__delayedFinishDisposed >= 1,
+      "translator.dispose() must be called when cancelling during translating",
+    );
+    assert.equal(hFinishCancel.current.segments.length, 1);
+    assert.equal(
+      hFinishCancel.current.segments[0].english,
+      "Already acknowledged before translating cancel.",
+    );
+    assert.equal(events.at(-1)?.phase, "cancelled");
+    assert.equal(events.at(-1)?.savedSegments, 1);
+  } finally {
+    hFinishCancel.unmount();
+    delete globalThis.__delayedFinishDisposed;
+  }
+
+  // Case 2: Cancel while saving (drainAllSaves waiting on a delayed 2nd segment save)
+  const twoChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(64000),
+        sampleRate: 16000,
+        durationSeconds: 2,
+        sampleCount: 32000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 2,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm: pcm.slice(0, 32000),
+        },
+        {
+          index: 1,
+          total: 2,
+          startSample: 16000,
+          endSample: 32000,
+          offsetMs: 1000,
+          hasOverlap: false,
+          pcm: pcm.slice(32000),
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      for (let i = 0; i < chunks.length; i++) {
+        onProgress?.({ completedChunks: i, currentChunk: i + 1, totalChunks: chunks.length });
+        const text = await transcribe("AAAA", undefined, undefined);
+        await onChunkTranscript?.({
+          text: text.trim(),
+          offsetMs: chunks[i].offsetMs,
+          chunkIndex: i + 1,
+          totalChunks: chunks.length,
+        });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return { completedChunks: chunks.length, totalChunks: chunks.length, emittedCount: chunks.length, cancelled: false };
+    }
+  `);
+
+  let transcribeIndex = 0;
+  let saveAttempt = 0;
+  const hSaveCancel = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: twoChunkMediaImportUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return { id: "cls-cancel-save", title: "Cancel Save", notes: "", revision: 1 };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeIndex++;
+        return {
+          text:
+            transcribeIndex === 1
+              ? "First acknowledged segment."
+              : "Second slow saving segment.",
+        };
+      }
+      if (path === "/api/classrooms/cls-cancel-save/segments") {
+        saveAttempt++;
+        if (saveAttempt === 1) {
+          return { ok: true };
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await tick();
+    const events = [];
+    let saveCancelAt = 0;
+    const result = await hSaveCancel.current.importMedia({
+      file: { name: "lecture.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Cancel Save",
+      destination: "new",
+      onProgress: (ev) => {
+        events.push(ev);
+        if (ev.phase === "translating" && !saveCancelAt) {
+          saveCancelAt = Date.now();
+          setTimeout(() => hSaveCancel.current.cancelImport(), 10);
+        }
+      },
+    });
+    const elapsed = Date.now() - saveCancelAt;
+    await tick();
+
+    assert.equal(result.phase, "cancelled", "cancelling during drainAllSaves must return phase='cancelled'");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.savedSegments, 1, "already acknowledged first segment must be retained");
+    assert.equal(result.queuedSegments, 1, "in-flight second segment must remain counted as queued");
+    assert.equal(result.transcribedSegments, 2);
+    assert.ok(elapsed < 120, `expected prompt cancellation during saving (<120ms), took ${elapsed}ms`);
+    assert.equal(hSaveCancel.current.segments.length, 2);
+    assert.equal(events.at(-1)?.phase, "cancelled");
+  } finally {
+    hSaveCancel.unmount();
+  }
+});

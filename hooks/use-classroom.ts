@@ -727,11 +727,15 @@ export function useClassroom() {
           config.translationThinking,
           config.translationThinkingControl,
         );
+        const importSignal = importingRef.current
+          ? importAbortRef.current?.signal
+          : undefined;
         return poolFor(config).run((key) =>
           translationApi<T>(
             path,
             {
               method: "POST",
+              signal: importSignal,
               timeoutMs: config.translationStream || thinking ? 180000 : 55000,
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
@@ -861,6 +865,9 @@ export function useClassroom() {
         },
         onError: (message, ids, stage) => {
           if (currentRef.current?.id !== id) return;
+          if (importingRef.current && importAbortRef.current?.signal.aborted) {
+            return;
+          }
           updateSegments((rows) =>
             rows.map((s) =>
               ids.includes(s.id)
@@ -2165,6 +2172,40 @@ export function useClassroom() {
     ) {
       throw new Error("当前正在录音或导入，请等待完成后再试。");
     }
+    const waitWithAbort = <T,>(
+      promise: Promise<T>,
+      signal: AbortSignal,
+    ): Promise<{ aborted: true } | { aborted: false; value: T }> => {
+      if (signal.aborted) {
+        void promise.catch(() => {});
+        return Promise.resolve({ aborted: true });
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          void promise.catch(() => {});
+          resolve({ aborted: true });
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            if (signal.aborted) {
+              resolve({ aborted: true });
+            } else {
+              resolve({ aborted: false, value });
+            }
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            if (signal.aborted) {
+              resolve({ aborted: true });
+            } else {
+              reject(err);
+            }
+          },
+        );
+      });
+    };
     const abortController = new AbortController();
     importAbortRef.current = abortController;
     importingRef.current = true;
@@ -2364,7 +2405,11 @@ export function useClassroom() {
       });
 
       let allDrained = true;
-      if (importedSegmentIds.size > 0) {
+      if (
+        !summary.cancelled &&
+        !abortController.signal.aborted &&
+        importedSegmentIds.size > 0
+      ) {
         const preDrain = getImportCounts(classroomId);
         params.onProgress({
           phase: "translating",
@@ -2379,20 +2424,47 @@ export function useClassroom() {
           transcribedSegments: preDrain.transcribedSegments,
           preview: latestPreview,
         });
-        await translator.finish();
-        allDrained = await drainAllSaves();
+        const finishOutcome = await waitWithAbort(
+          translator.finish(),
+          abortController.signal,
+        );
+        if (finishOutcome.aborted || abortController.signal.aborted) {
+          allDrained = false;
+          if (semantic.current === translator) {
+            resetSemantic();
+          } else {
+            translator.dispose();
+          }
+        } else {
+          const drainOutcome = await waitWithAbort(
+            drainAllSaves(),
+            abortController.signal,
+          );
+          if (drainOutcome.aborted || abortController.signal.aborted) {
+            allDrained = false;
+          } else {
+            allDrained = drainOutcome.value;
+          }
+        }
       }
 
+      const cancelled = summary.cancelled || abortController.signal.aborted;
+      if (cancelled) {
+        if (semantic.current === translator) {
+          resetSemantic();
+        } else {
+          translator.dispose();
+        }
+      }
       const finalCounts = getImportCounts(classroomId);
-      const finalPhase: "completed" | "partial" | "cancelled" =
-        summary.cancelled
-          ? "cancelled"
-          : !allDrained ||
-              finalCounts.queuedSegments > 0 ||
-              finalCounts.quarantinedSegments > 0 ||
-              finalCounts.failedTranslations > 0
-            ? "partial"
-            : "completed";
+      const finalPhase: "completed" | "partial" | "cancelled" = cancelled
+        ? "cancelled"
+        : !allDrained ||
+            finalCounts.queuedSegments > 0 ||
+            finalCounts.quarantinedSegments > 0 ||
+            finalCounts.failedTranslations > 0
+          ? "partial"
+          : "completed";
 
       params.onProgress({
         phase: finalPhase,
@@ -2415,15 +2487,26 @@ export function useClassroom() {
         queuedSegments: finalCounts.queuedSegments,
         failedTranslations: finalCounts.failedTranslations,
         transcribedSegments: finalCounts.transcribedSegments,
-        cancelled: summary.cancelled,
+        cancelled,
       };
     } catch (err) {
       if (isAbortError(err) || abortController.signal.aborted) {
-        if (importedSegmentIds.size > 0) {
-          await semantic.current?.finish().catch(() => {});
-          await drainAllSaves().catch(() => {});
+        if (targetId && semanticId.current === targetId) {
+          resetSemantic();
         }
         const cancelCounts = getImportCounts(targetId);
+        params.onProgress({
+          phase: "cancelled",
+          completedChunks: 0,
+          currentChunk: 0,
+          totalChunks: 0,
+          classroomId: targetId ?? undefined,
+          savedSegments: cancelCounts.savedSegments,
+          queuedSegments: cancelCounts.queuedSegments,
+          failedTranslations: cancelCounts.failedTranslations,
+          transcribedSegments: cancelCounts.transcribedSegments,
+          preview: latestPreview,
+        });
         return {
           classroomId: targetId,
           phase: "cancelled",

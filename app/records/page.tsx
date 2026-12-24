@@ -750,13 +750,17 @@ export default function RecordsPage() {
           const abort = new AbortController();
           importAbortRef.current = abort;
           try {
-            return await runRecordsMediaImport({
+            const result = await runRecordsMediaImport({
               file,
               title: nextTitle,
               settings: importSettings,
               signal: abort.signal,
               onProgress,
             });
+            if (result.cancelled && result.classroomId) {
+              reload();
+            }
+            return result;
           } finally {
             if (importAbortRef.current === abort) {
               importAbortRef.current = null;

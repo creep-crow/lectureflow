@@ -927,3 +927,147 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   assert.match(progressWarningNotice(translationOnly), /重试翻译/);
 });
 
+test("runRecordsMediaImport honors cancellation during translating and saving while retaining already acknowledged segments", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+
+  try {
+    // 1. Cancel 10ms into translating phase while /api/translate is delayed 125ms
+    const abortTranslate = new AbortController();
+    const translateEvents = [];
+    let translatingAt = 0;
+    let acknowledgedPosts = 0;
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-cancel-tr", title: "Cancel Tr" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Acknowledged before translating abort." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-tr/segments") {
+        acknowledgedPosts++;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        await new Promise((resolve) => setTimeout(resolve, 125));
+        return new Response(JSON.stringify({ translation: "译文" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const trResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cancel Tr",
+      settings: baseImportSettings,
+      signal: abortTranslate.signal,
+      onProgress: (ev) => {
+        translateEvents.push(ev);
+        if (ev.phase === "translating" && !translatingAt) {
+          translatingAt = Date.now();
+          setTimeout(() => abortTranslate.abort(), 10);
+        }
+      },
+    });
+    const trElapsed = Date.now() - translatingAt;
+
+    assert.ok(translatingAt > 0, "expected translating phase before abort");
+    assert.equal(trResult.phase, "cancelled");
+    assert.equal(trResult.cancelled, true);
+    assert.equal(trResult.classroomId, "cls-rec-cancel-tr");
+    assert.equal(trResult.savedSegments, 1, "already acknowledged segment must be retained");
+    assert.equal(trResult.queuedSegments, 0);
+    assert.equal(trResult.failedTranslations, 0, "abort must not be counted as a translation failure");
+    assert.equal(acknowledgedPosts, 1);
+    assert.ok(trElapsed < 100, `expected prompt cancellation (<100ms), took ${trElapsed}ms`);
+    assert.equal(translateEvents.at(-1)?.phase, "cancelled");
+    assert.equal(translateEvents.at(-1)?.savedSegments, 1);
+
+    // 2. Cancel during saving (delayed draft-translation POST /segments after initial English ack)
+    const abortSave = new AbortController();
+    const saveEvents = [];
+    let saveCalls = 0;
+    let delayedSaveStartedAt = 0;
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-cancel-save", title: "Cancel Save" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Initial English acknowledged before slow draft save." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-save/segments") {
+        saveCalls++;
+        if (saveCalls === 1) {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        delayedSaveStartedAt = Date.now();
+        setTimeout(() => abortSave.abort(), 10);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ translation: "初译已生成。" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const saveResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cancel Save",
+      settings: baseImportSettings,
+      signal: abortSave.signal,
+      onProgress: (ev) => saveEvents.push(ev),
+    });
+    const saveElapsed = Date.now() - delayedSaveStartedAt;
+
+    assert.ok(delayedSaveStartedAt > 0, "expected delayed draft save to start");
+    assert.equal(saveResult.phase, "cancelled");
+    assert.equal(saveResult.cancelled, true);
+    assert.equal(saveResult.classroomId, "cls-rec-cancel-save");
+    assert.equal(saveResult.savedSegments, 1, "initial acknowledged English segment must be retained");
+    assert.equal(saveResult.queuedSegments, 1, "unacknowledged draft update must remain queued");
+    assert.ok(saveElapsed < 120, `expected prompt cancellation during saving (<120ms), took ${saveElapsed}ms`);
+    assert.equal(saveEvents.at(-1)?.phase, "cancelled");
+  } finally {
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
