@@ -3140,4 +3140,172 @@ test("grouped saveSegments clears absorbed member chinese in segments and FTS5, 
   sqlite.close();
 });
 
+test("concurrent conflicting refineTranslations and grouped saveSegments do not clobber committed English FTS5 entry", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "concurrent-fts-guard-owner";
+
+  // 1. Concurrent refineTranslations: [Alpha, Beta, Gamma] wins, [Alpha, Beta] loses with 409
+  const c1 = await store.createClassroom(owner, "Concurrent Refine FTS Guard");
+  const r1 = crypto.randomUUID();
+  const r2 = crypto.randomUUID();
+  const r3 = crypto.randomUUID();
+  await store.saveSegments(owner, c1.id, [
+    { id: r1, offset_ms: 1000, english: "Alpha", chinese: "甲", translation_group: [] },
+    { id: r2, offset_ms: 2000, english: "Beta", chinese: "乙", translation_group: [] },
+    { id: r3, offset_ms: 3000, english: "Gamma", chinese: "丙", translation_group: [] },
+  ]);
+
+  const [refineThree, refineTwo] = await Promise.allSettled([
+    store.refineTranslations(
+      owner,
+      c1.id,
+      [
+        { id: r1, chinese: "甲", translation_group: [] },
+        { id: r2, chinese: "乙", translation_group: [] },
+        { id: r3, chinese: "丙", translation_group: [] },
+      ],
+      [{ ids: [r1, r2, r3], translation: "甲乙丙" }],
+    ),
+    store.refineTranslations(
+      owner,
+      c1.id,
+      [
+        { id: r1, chinese: "甲", translation_group: [] },
+        { id: r2, chinese: "乙", translation_group: [] },
+      ],
+      [{ ids: [r1, r2], translation: "甲乙" }],
+    ),
+  ]);
+
+  assert.equal(refineThree.status, "fulfilled");
+  assert.deepEqual(refineThree.value, { saved: 3 });
+  assert.equal(refineTwo.status, "rejected");
+  assert.equal(refineTwo.reason?.status, 409);
+
+  // Base table keeps the 3-row group and FTS5 must retain "Alpha Beta Gamma"
+  const refineFtsRows = sqlite
+    .prepare(
+      "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english'",
+    )
+    .all(owner, c1.id);
+  assert.deepEqual(
+    refineFtsRows.map((r) => ({ source_id: r.source_id, content: r.content })),
+    [{ source_id: r1, content: "Alpha Beta Gamma" }],
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "Gamma", 0, "transcript")).total,
+    1,
+    "Gamma must remain searchable in FTS5 after losing concurrent refineTranslations",
+  );
+
+  // 2. Concurrent grouped saveSegments: [Alpha, Beta, Gamma] wins, [Alpha, Beta] loses with 409
+  const c2 = await store.createClassroom(owner, "Concurrent Grouped Save FTS Guard");
+  const s1 = crypto.randomUUID();
+  const s2 = crypto.randomUUID();
+  const s3 = crypto.randomUUID();
+  await store.saveSegments(owner, c2.id, [
+    { id: s1, offset_ms: 1000, english: "Alpha", chinese: "", translation_group: [] },
+    { id: s2, offset_ms: 2000, english: "Beta", chinese: "", translation_group: [] },
+    { id: s3, offset_ms: 3000, english: "Delta", chinese: "", translation_group: [] },
+  ]);
+
+  const [saveThree, saveTwo] = await Promise.allSettled([
+    store.saveSegments(owner, c2.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "甲乙丁",
+        translation_group: [s1, s2, s3],
+      },
+    ]),
+    store.saveSegments(owner, c2.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "甲乙",
+        translation_group: [s1, s2],
+      },
+    ]),
+  ]);
+
+  assert.equal(saveThree.status, "fulfilled");
+  assert.deepEqual(saveThree.value, { saved: 1 });
+  assert.equal(saveTwo.status, "rejected");
+  assert.equal(saveTwo.reason?.status, 409);
+
+  const saveFtsRows = sqlite
+    .prepare(
+      "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english'",
+    )
+    .all(owner, c2.id);
+  assert.deepEqual(
+    saveFtsRows.map((r) => ({ source_id: r.source_id, content: r.content })),
+    [{ source_id: s1, content: "Alpha Beta Delta" }],
+  );
+  assert.equal(
+    (await store.managedClassrooms(owner, false, "Delta", 0, "transcript")).total,
+    1,
+    "Delta must remain searchable in FTS5 after losing concurrent grouped saveSegments",
+  );
+
+  sqlite.close();
+});
+
+test("LIKE and FTS5 search join grouped English fragments consistently across split decimals", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "decimal-join-owner";
+  const c = await store.createClassroom(owner, "Dosage Calibration");
+
+  const s1 = crypto.randomUUID();
+  const s2 = crypto.randomUUID();
+  await store.saveSegments(owner, c.id, [
+    { id: s1, offset_ms: 1500, english: "Dose 0", chinese: "", translation_group: [] },
+    { id: s2, offset_ms: 2500, english: ".25 mg", chinese: "", translation_group: [] },
+  ]);
+  await store.saveSegments(owner, c.id, [
+    {
+      id: s1,
+      offset_ms: 1500,
+      english: "Dose 0",
+      chinese: "剂量0.25毫克。",
+      translation_group: [s1, s2],
+    },
+  ]);
+
+  // FTS5 (>= 3 chars) matches "0.25"
+  const ftsHit = await store.managedClassrooms(owner, false, "0.25", 0, "transcript");
+  assert.equal(ftsHit.total, 1);
+  assert.equal(ftsHit.classrooms[0].matches[0].source, "english");
+  assert.equal(ftsHit.classrooms[0].matches[0].offset_ms, 1500);
+  assert.ok(ftsHit.classrooms[0].matches[0].text.includes("Dose 0.25 mg"));
+
+  // Short LIKE (< 3 chars) must also match "0." and NOT match spurious space "0 ."
+  const likeShortHit = await store.managedClassrooms(owner, false, "0.", 0, "transcript");
+  assert.equal(likeShortHit.total, 1);
+  assert.equal(likeShortHit.classrooms[0].id, c.id);
+  assert.equal(likeShortHit.classrooms[0].matches[0].source, "english");
+  assert.equal(likeShortHit.classrooms[0].matches[0].offset_ms, 1500);
+  assert.ok(likeShortHit.classrooms[0].matches[0].text.includes("Dose 0.25 mg"));
+
+  const likeSpuriousSpace = await store.managedClassrooms(owner, false, "0 .", 0, "transcript");
+  assert.equal(likeSpuriousSpace.total, 0);
+
+  // Pre-0008 missing-FTS LIKE fallback must also join consistently for both "0.25" and "0."
+  sqlite.exec("DROP TABLE classroom_search_fts");
+  const fallbackDecimal = await store.managedClassrooms(owner, false, "0.25", 0, "transcript");
+  assert.equal(fallbackDecimal.total, 1);
+  assert.ok(fallbackDecimal.classrooms[0].matches[0].text.includes("Dose 0.25 mg"));
+
+  const fallbackShort = await store.managedClassrooms(owner, false, "0.", 0, "transcript");
+  assert.equal(fallbackShort.total, 1);
+  assert.ok(fallbackShort.classrooms[0].matches[0].text.includes("Dose 0.25 mg"));
+
+  const fallbackSpurious = await store.managedClassrooms(owner, false, "0 .25", 0, "transcript");
+  assert.equal(fallbackSpurious.total, 0);
+
+  sqlite.close();
+});
+
 
