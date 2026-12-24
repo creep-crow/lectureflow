@@ -9,15 +9,24 @@ import type { BeforeNavigateHandler } from "@/lib/navigation-guard";
 export function RecordsShell({
   children,
   onBeforeNavigate,
+  navigationLocked = false,
+  navigationLockedReason,
+  onLockedNavigate,
 }: {
   children: React.ReactNode;
   onBeforeNavigate?: BeforeNavigateHandler;
+  navigationLocked?: boolean;
+  navigationLockedReason?: string;
+  onLockedNavigate?: () => void;
 }) {
   const pathname = usePathname();
   return (
     <AppShell
       mainClassName="records-workspace"
       onBeforeNavigate={onBeforeNavigate}
+      navigationLocked={navigationLocked}
+      navigationLockedReason={navigationLockedReason}
+      onLockedNavigate={onLockedNavigate}
       headerContent={
         <nav className="record-navigation" aria-label="课堂导航">
           <Link href="/" aria-current={pathname === "/" ? "page" : undefined}>

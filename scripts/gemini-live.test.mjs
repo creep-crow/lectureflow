@@ -1529,6 +1529,89 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
   }
 });
 
+test("useClassroom stays in idle and ignores late live events after an internal stopped clears recorder.current", async () => {
+  const env = setupBrowserEnv();
+  const mockChunksUrl = asModule(`
+    export const instances = [];
+    export class GeminiChunks {
+      constructor(callbacks) {
+        this.callbacks = callbacks;
+        instances.push(this);
+      }
+      async start() {
+        this.callbacks.onState("live");
+      }
+      async startWithMic() {
+        this.callbacks.onState("live");
+      }
+      isCaptureActive() {
+        return true;
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        this.callbacks.onState("stopped");
+      }
+      async cleanup() {
+        this.callbacks.onState("stopped");
+      }
+    }
+  `);
+  const mockChunksMod = await import(mockChunksUrl);
+  const classroomBase = {
+    id: "cls-late-live-guard",
+    title: "Late Live Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+
+  const mounted = await mountUseClassroom({
+    geminiChunksModuleUrl: mockChunksUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroomBase;
+      }
+      if (path === "/api/classrooms") return { classrooms: [] };
+      if (path === "/api/gemini/token") {
+        const err = new Error("503 Service Unavailable");
+        err.status = 503;
+        throw err;
+      }
+      return {};
+    },
+  });
+
+  try {
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "live");
+    assert.equal(mounted.current.fallbackActive, true);
+    assert.equal(mockChunksMod.instances.length, 1);
+
+    // Internal chunked stop emits "stopped" and clears recorder.current.
+    mockChunksMod.instances[0].callbacks.onState("stopped");
+    mounted.flushRender();
+    assert.equal(mounted.current.status, "idle");
+    assert.equal(mounted.current.fallbackActive, false);
+
+    // Even if a stale callback attempts to emit "live" after "stopped", status must stay "idle".
+    mockChunksMod.instances[0].callbacks.onState("live");
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.status,
+      "idle",
+      "useClassroom must ignore late live events after stopped",
+    );
+    assert.equal(mounted.current.fallbackActive, false);
+  } finally {
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("Live view rename preserves local segments_revision for polling and coordinates pending notes, intentional clears, and 409 retries", async () => {
   const env = setupBrowserEnv();
   const requests = [];
@@ -1999,6 +2082,540 @@ test("GeminiLive merges revised clauses, preserves delta clauses and repetitions
     });
     await tick();
     assert.equal(finals.at(-1), "We use gradient descent.");
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive teardown helpers clear timers, sockets, socketUsage, and transcript state consistently across tryFallback and performCleanup", async () => {
+  const env = setupBrowserEnv();
+  const states = [];
+  const interims = [];
+  const finals = [];
+  const usageReports = [];
+  const fallbacks = [];
+
+  const live = new GeminiLive({
+    token: async () => ({ token: "tok-teardown", model: "gemini-live-test" }),
+    onInterim: (text) => interims.push(text),
+    onFinal: (text) => finals.push(text),
+    onError: () => {},
+    onState: (s) => states.push(s),
+    onLevel: () => {},
+    onUsage: (report) => usageReports.push(report),
+    onFallback: (payload) => {
+      fallbacks.push(payload);
+    },
+  });
+
+  try {
+    // --- Case 1: performCleanup clears timers, sockets, socketUsage, and transcript state ---
+    await live.start();
+    const ws1 = env.sockets.at(-1);
+    ws1.emitMessage({
+      usageMetadata: { promptTokenCount: 12, totalTokenCount: 12 },
+      serverContent: {
+        interimInputTranscription: { text: "partial before cleanup" },
+      },
+    });
+    await tick();
+
+    // Seed draining socket, timers, pending abort/reject, ringBuffer, and transcript state.
+    const drainingWs1 = new globalThis.WebSocket("wss://draining-1");
+    let drainingTimerFired = false;
+    const drainingTimer1 = setTimeout(() => {
+      drainingTimerFired = true;
+    }, 60_000);
+    live.draining.set(drainingWs1, drainingTimer1);
+    live.socketState.set(drainingWs1, {
+      latestInterim: "stale",
+      pendingInput: "stale",
+      speechAt: 100,
+    });
+    live.socketUsage.set(drainingWs1, {
+      model: "gemini-live-test",
+      windowStart: 1,
+      frames: 1,
+      totals: {
+        promptTokens: 5,
+        completionTokens: null,
+        totalTokens: 5,
+        reasoningTokens: null,
+        audioTokens: null,
+      },
+    });
+    live.ringBuffer.push({
+      packet: "{}",
+      pcm: { bytes: new Uint8Array([1, 2]), rawLevel: 0.5, at: 10 },
+    });
+    live.deferredFinals.push({ text: "deferred", speechAt: 10 });
+    live.pendingSpeechAt = 42;
+    live.resumeHandle = "handle-1";
+    live.lastFinalText = "prev final";
+    live.dedupeUntil = 9999;
+    live.speaking = true;
+    live.silenceBytes = 128;
+    live.preRoll = [{ bytes: new Uint8Array([3, 4]), rawLevel: 0.2 }];
+    const abortController1 = new AbortController();
+    live.tokenAbort = abortController1;
+    let rejectedConnect1 = null;
+    live.connectingReject = (err) => {
+      rejectedConnect1 = err;
+    };
+
+    await live.cleanup("manual cleanup");
+
+    assert.equal(drainingTimerFired, false);
+    assert.equal(live.timer, undefined);
+    assert.equal(live.usageTimer, undefined);
+    assert.equal(abortController1.signal.aborted, true);
+    assert.equal(rejectedConnect1?.message, "manual cleanup");
+    assert.equal(ws1.closed, true);
+    assert.equal(drainingWs1.closed, true);
+    assert.equal(live.socket, undefined);
+    assert.equal(live.draining.size, 0);
+    assert.equal(live.ringBuffer.length, 0);
+    assert.equal(live.socketState.size, 0);
+    assert.equal(live.socketUsage.size, 0);
+    assert.deepEqual(live.deferredFinals, []);
+    assert.equal(live.pendingSpeechAt, null);
+    assert.equal(live.resumeHandle, undefined);
+    assert.equal(live.pendingInterim, "");
+    assert.equal(live.lastFinalText, "");
+    assert.equal(live.dedupeUntil, 0);
+    assert.equal(live.speaking, false);
+    assert.equal(live.silenceBytes, 0);
+    assert.deepEqual(live.preRoll, []);
+    assert.equal(usageReports.length, 2);
+    assert.equal(interims.at(-1), "");
+    assert.equal(states.at(-1), "stopped");
+    assert.equal(env.activeMics, 0);
+
+    // --- Case 2: tryFallback drains ringBuffer before clearing state, flushes & clears socketUsage, and detached cleanup preserves mic/state ---
+    usageReports.length = 0;
+    states.length = 0;
+    interims.length = 0;
+
+    await live.start();
+    const ws2 = env.sockets.at(-1);
+    ws2.emitMessage({
+      usageMetadata: { promptTokenCount: 20, totalTokenCount: 20 },
+      serverContent: {
+        interimInputTranscription: { text: "partial before fallback" },
+      },
+    });
+    await tick();
+
+    const drainingWs2 = new globalThis.WebSocket("wss://draining-2");
+    live.draining.set(
+      drainingWs2,
+      setTimeout(() => {}, 60_000),
+    );
+    const pcmFrame = { bytes: new Uint8Array([9, 8]), rawLevel: 0.7, at: 55 };
+    live.ringBuffer.push({ packet: "{}", pcm: pcmFrame });
+    live.deferredFinals.push({ text: "deferred-2", speechAt: 20 });
+    live.pendingSpeechAt = 77;
+    live.resumeHandle = "handle-2";
+    live.lastFinalText = "prev final 2";
+    live.dedupeUntil = 8888;
+    live.speaking = true;
+    live.silenceBytes = 64;
+    live.preRoll = [{ bytes: new Uint8Array([5, 6]), rawLevel: 0.3 }];
+    const abortController2 = new AbortController();
+    live.tokenAbort = abortController2;
+    let rejectedConnect2 = null;
+    live.connectingReject = (err) => {
+      rejectedConnect2 = err;
+    };
+
+    const extraPcm = { bytes: new Uint8Array([7, 7]), rawLevel: 0.8, at: 60 };
+    const result = live.tryFallback("network degraded", undefined, extraPcm);
+    assert.equal(result.triggered, true);
+    await result.done;
+
+    assert.equal(live.detached, true);
+    assert.equal(live.active, false);
+    assert.equal(live.ready, false);
+    assert.equal(live.timer, undefined);
+    assert.equal(live.usageTimer, undefined);
+    assert.equal(abortController2.signal.aborted, true);
+    assert.equal(rejectedConnect2?.message, "network degraded");
+    assert.equal(ws2.closed, true);
+    assert.equal(drainingWs2.closed, true);
+    assert.equal(live.socket, undefined);
+    assert.equal(live.draining.size, 0);
+    assert.equal(live.ringBuffer.length, 0);
+    assert.equal(live.socketState.size, 0);
+    assert.equal(live.socketUsage.size, 0);
+    assert.deepEqual(live.deferredFinals, []);
+    assert.equal(live.pendingSpeechAt, null);
+    assert.equal(live.resumeHandle, undefined);
+    assert.equal(live.pendingInterim, "");
+    assert.equal(live.lastFinalText, "");
+    assert.equal(live.dedupeUntil, 0);
+    assert.equal(live.speaking, false);
+    assert.equal(live.silenceBytes, 0);
+    assert.deepEqual(live.preRoll, []);
+    assert.equal(usageReports.length, 1);
+    assert.equal(fallbacks.length, 1);
+    assert.equal(fallbacks[0].bufferedPcm.length, 2);
+    assert.deepEqual(fallbacks[0].bufferedPcm[0], pcmFrame);
+    assert.deepEqual(fallbacks[0].bufferedPcm[1], extraPcm);
+    assert.ok(fallbacks[0].mic);
+    assert.equal(env.activeMics, 1);
+
+    // Calling cleanup() while detached must not release the handed-off mic or emit "stopped".
+    const statesBeforeDetachedCleanup = [...states];
+    const interimsBeforeDetachedCleanup = [...interims];
+    await live.cleanup();
+    assert.equal(env.activeMics, 1);
+    assert.deepEqual(states, statesBeforeDetachedCleanup);
+    assert.deepEqual(interims, interimsBeforeDetachedCleanup);
+
+    // Release the handed-off mic explicitly so the test leaves no active tracks.
+    await fallbacks[0].mic.release();
+    assert.equal(env.activeMics, 0);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive start and connectOnly reset session state consistently while differing only on ringBuffer.clear()", async () => {
+  const env = setupBrowserEnv();
+  const snapshots = [];
+  const live = new GeminiLive({
+    token: async () => {
+      snapshots.push({
+        terminalError: live.terminalError,
+        active: live.active,
+        detached: live.detached,
+        stopping: live.stopping,
+        stopSocketFinalized: live.stopSocketFinalized,
+        socketStateSize: live.socketState.size,
+        socketUsageSize: live.socketUsage.size,
+        deferredFinals: [...live.deferredFinals],
+        pendingInterim: live.pendingInterim,
+        pendingSpeechAt: live.pendingSpeechAt,
+        lastFinalText: live.lastFinalText,
+        dedupeUntil: live.dedupeUntil,
+        handoffInProgress: live.handoffInProgress,
+        handoffOverlap: [...live.handoffOverlap],
+        speaking: live.speaking,
+        silenceBytes: live.silenceBytes,
+        preRoll: [...live.preRoll],
+        sessionReconnects: live.sessionReconnects,
+        reconnectTimestamps: [...live.reconnectTimestamps],
+        ringBufferLength: live.ringBuffer.length,
+      });
+      return { token: "tok-reset", model: "gemini-live-test" };
+    },
+    onInterim: () => {},
+    onFinal: () => {},
+    onError: () => {},
+    onState: () => {},
+    onLevel: () => {},
+  });
+
+  const dirtySessionState = () => {
+    const staleWs = new globalThis.WebSocket("wss://stale");
+    live.terminalError = "previous error";
+    live.detached = true;
+    live.stopping = true;
+    live.stopSocketFinalized = true;
+    live.socketState.set(staleWs, {
+      latestInterim: "x",
+      pendingInput: "y",
+      speechAt: 1,
+    });
+    live.socketUsage.set(staleWs, {
+      model: "stale",
+      windowStart: 1,
+      frames: 1,
+      totals: {
+        promptTokens: 1,
+        completionTokens: null,
+        totalTokens: 1,
+        reasoningTokens: null,
+        audioTokens: null,
+      },
+    });
+    live.deferredFinals = [{ text: "stale", speechAt: 1 }];
+    live.pendingInterim = "stale interim";
+    live.pendingSpeechAt = 123;
+    live.lastFinalText = "stale final";
+    live.dedupeUntil = 5000;
+    live.handoffInProgress = true;
+    live.handoffOverlap = [{ packet: "{}" }];
+    live.speaking = true;
+    live.silenceBytes = 256;
+    live.preRoll = [{ bytes: new Uint8Array([1, 2]), rawLevel: 0.4 }];
+    live.sessionReconnects = 3;
+    live.reconnectTimestamps = [10, 20, 30];
+    live.ringBuffer.push({
+      packet: JSON.stringify({ realtimeInput: { audio: { data: "AA==" } } }),
+      pcm: { bytes: new Uint8Array([1, 2]), rawLevel: 0.5, at: 1 },
+    });
+  };
+
+  const expectedResetBase = {
+    terminalError: undefined,
+    active: true,
+    detached: false,
+    stopping: false,
+    stopSocketFinalized: false,
+    socketStateSize: 0,
+    socketUsageSize: 0,
+    deferredFinals: [],
+    pendingInterim: "",
+    pendingSpeechAt: null,
+    lastFinalText: "",
+    dedupeUntil: 0,
+    handoffInProgress: false,
+    handoffOverlap: [],
+    speaking: false,
+    silenceBytes: 0,
+    preRoll: [],
+    sessionReconnects: 0,
+    reconnectTimestamps: [],
+  };
+
+  try {
+    // connectOnly clears ringBuffer alongside all session state before connecting.
+    dirtySessionState();
+    await live.connectOnly();
+    assert.deepEqual(snapshots.at(-1), {
+      ...expectedResetBase,
+      ringBufferLength: 0,
+    });
+    // Only the newly opened socket should be tracked in socketUsage.
+    assert.equal(live.socketUsage.size, 1);
+    assert.ok(live.socketUsage.has(live.socket));
+    // Pre-seeded ringBuffer packet must NOT have been flushed to the new socket.
+    const connectOnlySocket = env.sockets.at(-1);
+    assert.equal(
+      connectOnlySocket.sent.some((m) => m.realtimeInput),
+      false,
+    );
+
+    await live.cleanup();
+
+    // start resets the same session state but preserves pre-existing ringBuffer entries (which flush on connect).
+    dirtySessionState();
+    await live.start();
+    assert.deepEqual(snapshots.at(-1), {
+      ...expectedResetBase,
+      ringBufferLength: 1,
+    });
+    assert.equal(live.socketUsage.size, 1);
+    assert.ok(live.socketUsage.has(live.socket));
+    const startSocket = env.sockets.at(-1);
+    assert.equal(
+      startSocket.sent.some((m) => m.realtimeInput),
+      true,
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive.connect() rejects within connectTimeoutMs when callbacks.token never resolves and aborts the token signal", async () => {
+  const env = setupBrowserEnv();
+  let capturedSignal;
+  const states = [];
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        capturedSignal = signal;
+        return new Promise(() => {});
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    },
+    { connectTimeoutMs: 40 },
+  );
+
+  try {
+    const startedAt = performance.now();
+    await assert.rejects(
+      () => live.start(),
+      (err) => err instanceof Error && /令牌获取超时/.test(err.message),
+    );
+    const elapsed = performance.now() - startedAt;
+    assert.ok(
+      elapsed < 1000,
+      `expected token fetch timeout promptly, got ${elapsed}ms`,
+    );
+    assert.equal(
+      capturedSignal?.aborted,
+      true,
+      "expected fetchToken timeout to abort the token AbortSignal",
+    );
+    assert.equal(env.sockets.length, 0, "must not open WebSocket after timeout");
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("goAway handoff aborts stalled standby token fetch within connectTimeoutMs, clears handoffInProgress, runs reconnect(), and triggers fallback", async () => {
+  const env = setupBrowserEnv();
+  const tokenSignals = [];
+  const states = [];
+  const fallbacks = [];
+  let tokenCall = 0;
+
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        tokenCall++;
+        tokenSignals.push(signal);
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-primary",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        // Second (standby) and subsequent (reconnect) token calls stall indefinitely.
+        return new Promise(() => {});
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+      onFallback: (handoff) => {
+        fallbacks.push(handoff);
+      },
+    },
+    {
+      connectTimeoutMs: 35,
+      reconnectBudgetMs: 180,
+      reconnectBaseDelayMs: 5,
+      reconnectMaxDelayMs: 10,
+      handoffDrainMs: 20,
+    },
+  );
+
+  try {
+    await live.start();
+    assert.equal(env.sockets.length, 1);
+    const primary = env.sockets[0];
+
+    // Server sends goAway -> triggers startProactiveHandoff() -> stalled tokenCall #2.
+    primary.emitMessage({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(tokenCall, 2);
+    assert.equal(live.handoffInProgress, true);
+
+    // Primary socket drops abruptly (1006) while handoff token fetch is stalled.
+    primary.readyState = 3;
+    primary.onclose?.({ code: 1006 });
+    await tick();
+    assert.equal(states.at(-1), "reconnecting");
+
+    // Wait for standby token timeout + reconnect attempts + fallback trigger.
+    const deadline = performance.now() + 2000;
+    while (fallbacks.length === 0 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(
+      tokenSignals[1]?.aborted,
+      true,
+      "standby token signal must be aborted on connectTimeoutMs",
+    );
+    assert.equal(
+      live.handoffInProgress,
+      false,
+      "handoffInProgress must be cleared after standby token timeout",
+    );
+    assert.ok(
+      tokenCall >= 3,
+      `expected reconnect() to run after handoff release, saw ${tokenCall} token calls`,
+    );
+    assert.equal(
+      fallbacks.length,
+      1,
+      "expected chunked fallback after reconnect budget expires",
+    );
+    assert.match(fallbacks[0].reason, /令牌获取超时/);
+  } finally {
+    for (const h of fallbacks) {
+      await h.mic?.release();
+    }
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("abortStandby() clears handoffInProgress and starts reconnect() if active and primary socket is closed", async () => {
+  const env = setupBrowserEnv();
+  let tokenCall = 0;
+  const standbySignals = [];
+  const live = new GeminiLive(
+    {
+      token: (signal) => {
+        tokenCall++;
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        if (tokenCall === 2) {
+          standbySignals.push(signal);
+          return new Promise(() => {});
+        }
+        return Promise.resolve({
+          token: `tok-${tokenCall}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        });
+      },
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    { connectTimeoutMs: 5000, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 10 },
+  );
+
+  try {
+    await live.start();
+    const primary = env.sockets[0];
+    primary.emitMessage({ goAway: { timeLeft: "5s" } });
+    await tick();
+    assert.equal(live.handoffInProgress, true);
+
+    // Primary closes while standby is pending.
+    primary.readyState = 3;
+    primary.onclose?.({ code: 1006 });
+    await tick();
+
+    // Explicitly abort standby while session is still active.
+    live.abortStandby();
+    assert.equal(live.handoffInProgress, false);
+    assert.equal(standbySignals[0]?.aborted, true);
+
+    const deadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(
+      env.sockets.length,
+      2,
+      "expected reconnect() to open a replacement socket after abortStandby()",
+    );
   } finally {
     await live.cleanup();
     env.restore();

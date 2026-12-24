@@ -701,7 +701,7 @@ test("McpSummaryDialog default student view shows two-step flow with no raw JSON
     }),
   );
 
-  assert.match(html, /AI 课堂总结/);
+  assert.match(html, /连接外部 AI 助手 \(MCP\)/);
   assert.match(html, /步骤 1：连接 AI 助手/);
   assert.match(html, /role="radiogroup"/);
   assert.match(html, /Claude/);
@@ -971,9 +971,22 @@ test("collapsed assistant toggle button and records scope filter expose valid AR
     visibleLabelIdx !== -1 && srOnlyIdx > visibleLabelIdx,
     "Expected visible label 展开助手 before .sr-only status text",
   );
+  assert.match(toggleBtn, /正在生成课堂总结/);
+  assert.match(toggleBtn, /课堂总结生成失败/);
   assert.match(toggleBtn, /笔记存在版本冲突/);
   assert.match(toggleBtn, /笔记保存失败/);
   assert.match(toggleBtn, /有未保存笔记/);
+
+  // Summary tab trigger exposes generating and error indicators with sr-only labels.
+  const summaryTabMatch = livePageSource.match(
+    /<TabsTrigger value="summary">[\s\S]*?<\/TabsTrigger>/,
+  );
+  assert.ok(summaryTabMatch, "Expected summary TabsTrigger in app/page.tsx");
+  assert.match(summaryTabMatch[0], /summary\.generating/);
+  assert.match(summaryTabMatch[0], /summary\.error/);
+  assert.match(summaryTabMatch[0], /aria-hidden="true"/);
+  assert.match(summaryTabMatch[0], /（正在生成）/);
+  assert.match(summaryTabMatch[0], /（生成失败）/);
 
   // Records scope filter container uses role="group" with aria-label="记录范围".
   const filterGroupMatch = recordsPageSource.match(

@@ -96,6 +96,7 @@ export default function RecordDetail() {
     ),
     [mcpOpen, setMcpOpen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
+    [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [settings, setSettingsState] = useState<Settings>(initialSettings),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   useEffect(() => {
@@ -427,17 +428,23 @@ export default function RecordDetail() {
       ? `${data.classroom.title} · LectureFlow`
       : "课堂详情 · LectureFlow";
   }, [data?.classroom.title]);
+  const summaryLeaveBlockedReason =
+    "正在生成课堂总结，请等待完成或停止后再离开当前页面。";
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
-      if (hasPendingWork()) {
+      if (hasPendingWork() || summary.generating) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", unload);
     return () => window.removeEventListener("beforeunload", unload);
-  }, [hasPendingWork]);
+  }, [hasPendingWork, summary.generating]);
   function beforeNavigate(): boolean | Promise<boolean> {
+    if (summary.generating) {
+      setError({ message: summaryLeaveBlockedReason });
+      return false;
+    }
     if (!hasPendingWork()) return true;
     return notes.flush();
   }
@@ -662,7 +669,14 @@ export default function RecordDetail() {
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
   return (
-    <RecordsShell onBeforeNavigate={beforeNavigate}>
+    <RecordsShell
+      onBeforeNavigate={beforeNavigate}
+      navigationLocked={summary.generating}
+      navigationLockedReason={
+        summary.generating ? summaryLeaveBlockedReason : undefined
+      }
+      onLockedNavigate={() => setError({ message: summaryLeaveBlockedReason })}
+    >
       <Link href={backHref} className="record-back">
         {hasSearchReturn ? "← 返回课堂记录（保留搜索结果）" : "← 返回课堂记录"}
       </Link>
@@ -841,7 +855,10 @@ export default function RecordDetail() {
                   missingKeyPrompt={summary.missingKeyPrompt}
                   onGenerate={() => void summary.start()}
                   onStop={summary.stop}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenSettings={() => {
+                    setSummarySettingsIntent(true);
+                    setSettingsOpen(true);
+                  }}
                   onOpenMcp={() => setMcpOpen(true)}
                   layout="record"
                 />
@@ -967,26 +984,38 @@ export default function RecordDetail() {
             onRetryNotesSave={notes.saveNow}
             onError={(message) => setError({ message })}
           />
-          <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+          <Dialog
+            open={settingsOpen}
+            onOpenChange={(open) => {
+              setSettingsOpen(open);
+              if (!open) setSummarySettingsIntent(false);
+            }}
+          >
             <DialogContent className="settings-dialog">
               {settingsOpen && (
                 <ConnectionSettings
                   settings={settings}
                   configured={configured}
                   missingKeys={null}
+                  summaryIntent={summarySettingsIntent}
                   devices={[]}
                   locked={false}
-                  translationLocked={summary.generating}
+                  providerLockReason={summary.generating ? "summary" : null}
                   onClear={() => {
                     clearConnectionSettings(localStorage);
                     const reset = { ...initialSettings, translationKeys: [] };
                     setSettingsState(reset);
                     return reset;
                   }}
-                  onApply={(nextSettings) => {
+                  onApply={(nextSettings, shouldStart) => {
                     saveConnectionSettings(localStorage, nextSettings);
                     setSettingsState(nextSettings);
                     setSettingsOpen(false);
+                    const resumeSummary = summarySettingsIntent;
+                    setSummarySettingsIntent(false);
+                    if (shouldStart && resumeSummary) {
+                      void summary.start(nextSettings);
+                    }
                   }}
                 />
               )}

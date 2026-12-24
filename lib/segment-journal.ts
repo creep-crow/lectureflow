@@ -231,14 +231,55 @@ export function createSegmentJournal(
     async putPending(entry) {
       const db = await openDb();
       if (!db) {
-        memoryPending.set(entry.key, entry);
+        const existingMem = memoryPending.get(entry.key);
+        if (existingMem && entry.version < existingMem.version) {
+          return;
+        }
+        const nextEntry: PendingJournalEntry = existingMem
+          ? { ...entry, seq: existingMem.seq }
+          : entry;
+        memoryPending.set(entry.key, nextEntry);
         return;
       }
       const tx = db.transaction(PENDING_STORE, "readwrite");
       const done = transactionDone(tx);
-      tx.objectStore(PENDING_STORE).put(entry);
-      await done;
-      memoryPending.set(entry.key, entry);
+      const store = tx.objectStore(PENDING_STORE);
+      let txError: unknown = null;
+      const written: { entry: PendingJournalEntry | null } = { entry: null };
+      const getReq = store.get(entry.key);
+      getReq.onsuccess = () => {
+        try {
+          const existing = getReq.result as PendingJournalEntry | undefined;
+          if (existing && entry.version < existing.version) {
+            return;
+          }
+          const nextEntry: PendingJournalEntry = existing
+            ? { ...entry, seq: existing.seq }
+            : entry;
+          store.put(nextEntry);
+          written.entry = nextEntry;
+        } catch (err) {
+          txError = err;
+          written.entry = null;
+          try {
+            tx.abort();
+          } catch {
+            // ignore if already aborting
+          }
+        }
+      };
+      try {
+        await done;
+      } catch (err) {
+        throw txError ?? err;
+      }
+      if (txError) throw txError;
+      if (written.entry) {
+        const existingMem = memoryPending.get(entry.key);
+        if (!existingMem || written.entry.version >= existingMem.version) {
+          memoryPending.set(entry.key, written.entry);
+        }
+      }
     },
 
     async ackPending(classroomId, segmentId, version) {

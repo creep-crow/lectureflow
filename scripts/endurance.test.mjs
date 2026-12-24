@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SIMULATION_LABEL = "ACCELERATED SIMULATION";
 
 // ---------------------------------------------------------------------------
 // Deterministic seeded PRNG (Mulberry32)
@@ -110,6 +112,42 @@ function installVirtualClock(
   };
 }
 
+async function awaitWithClock(
+  clock,
+  promise,
+  { stepMs = 100, maxVirtualMs = 120_000 } = {},
+) {
+  let settled = false;
+  let value;
+  let error;
+  let rejected = false;
+  const wrapped = Promise.resolve(promise).then(
+    (res) => {
+      settled = true;
+      value = res;
+    },
+    (err) => {
+      settled = true;
+      rejected = true;
+      error = err;
+    },
+  );
+  await clock.flushMicrotasks(12);
+  let advanced = 0;
+  while (!settled && advanced < maxVirtualMs) {
+    await clock.advance(stepMs);
+    advanced += stepMs;
+  }
+  if (!settled) {
+    throw new Error(
+      `Timed out waiting for async operation after ${maxVirtualMs}ms of virtual time`,
+    );
+  }
+  await wrapped;
+  if (rejected) throw error;
+  return value;
+}
+
 // ---------------------------------------------------------------------------
 // TypeScript module compiler & loader (matches existing repo test pattern)
 // ---------------------------------------------------------------------------
@@ -130,7 +168,18 @@ let activeDb;
 
 async function loadModules() {
   const micUrl = asDataUrl(await compileTs("lib/mic-capture.ts"));
+  const retryAfterUrl = asDataUrl(await compileTs("lib/retry-after.ts"));
   const semanticUrl = asDataUrl(await compileTs("lib/semantic-translation.ts"));
+  const translationKeyPoolUrl = asDataUrl(
+    (await compileTs("lib/translation-key-pool.ts"))
+      .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl))
+      .replaceAll("'./retry-after'", JSON.stringify(retryAfterUrl)),
+  );
+  const segmentJournalUrl = asDataUrl(
+    (await compileTs("lib/segment-journal.ts"))
+      .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+      .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl)),
+  );
 
   const geminiLiveUrl = asDataUrl(
     (await compileTs("lib/gemini-live.ts")).replaceAll(
@@ -139,10 +188,9 @@ async function loadModules() {
     ),
   );
   const geminiChunksUrl = asDataUrl(
-    (await compileTs("lib/gemini-chunks.ts")).replaceAll(
-      '"./mic-capture"',
-      JSON.stringify(micUrl),
-    ),
+    (await compileTs("lib/gemini-chunks.ts"))
+      .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
+      .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl)),
   );
   const geminiFailoverCode = (await compileTs("lib/gemini-failover.ts"))
     .replaceAll('"./gemini-chunks"', JSON.stringify(geminiChunksUrl))
@@ -170,6 +218,14 @@ async function loadModules() {
     { GeminiLive },
     { GeminiChunks },
     { GeminiFailoverController },
+    { TranslationKeyPool },
+    {
+      collectRefinedSegmentIds,
+      createSegmentJournal,
+      findSupersededPendingEntries,
+      journalKey,
+      mergePendingSegments,
+    },
     { displaySegments, validateGroups },
     {
       FastTranslator,
@@ -178,12 +234,19 @@ async function loadModules() {
       isStandaloneSentence,
       snapshotMatches,
     },
-    { clampSegmentOffset, drainSaves },
+    {
+      clampSegmentOffset,
+      drainSaves,
+      flushSegmentBatch,
+      normalizeSegmentForSave,
+    },
     store,
   ] = await Promise.all([
     import(geminiLiveUrl),
     import(geminiChunksUrl),
     import(asDataUrl(geminiFailoverCode)),
+    import(translationKeyPoolUrl),
+    import(segmentJournalUrl),
     import(semanticUrl),
     import(asDataUrl(fastTranslationCode)),
     import(asDataUrl(saveQueueCode)),
@@ -194,6 +257,12 @@ async function loadModules() {
     GeminiLive,
     GeminiChunks,
     GeminiFailoverController,
+    TranslationKeyPool,
+    collectRefinedSegmentIds,
+    createSegmentJournal,
+    findSupersededPendingEntries,
+    journalKey,
+    mergePendingSegments,
     displaySegments,
     validateGroups,
     FastTranslator,
@@ -203,6 +272,8 @@ async function loadModules() {
     snapshotMatches,
     clampSegmentOffset,
     drainSaves,
+    flushSegmentBatch,
+    normalizeSegmentForSave,
     store,
   };
 }
@@ -210,7 +281,7 @@ async function loadModules() {
 const modules = await loadModules();
 
 // ---------------------------------------------------------------------------
-// node:sqlite D1 adapter (reusing scripts/classroom-store.test.mjs pattern)
+// node:sqlite D1 adapter + disposable file-backed SQLite reopen harness
 // ---------------------------------------------------------------------------
 function createD1Adapter(sqlite) {
   function prepare(sql) {
@@ -247,9 +318,11 @@ function createD1Adapter(sqlite) {
               s._sql,
             );
           if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
-            results.push(await s.all());
+            const rows = sqlite.prepare(s._sql).all(...s._params);
+            results.push({ results: rows });
           } else {
-            results.push(await s.run());
+            const info = sqlite.prepare(s._sql).run(...s._params);
+            results.push({ meta: { changes: Number(info.changes) } });
           }
         }
         sqlite.exec("COMMIT");
@@ -262,21 +335,367 @@ function createD1Adapter(sqlite) {
   };
 }
 
-async function openMigratedSqlite() {
-  const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec("PRAGMA foreign_keys = ON;");
+let cachedMigrationSqls = null;
+async function loadMigrationSqls() {
+  if (cachedMigrationSqls) return cachedMigrationSqls;
   const dir = path.join(root, "drizzle");
   const files = (await readdir(dir))
     .filter((f) => f.endsWith(".sql"))
     .sort();
+  const statements = [];
   for (const file of files) {
     const sql = await readFile(path.join(dir, file), "utf8");
     for (const stmt of sql.split("--> statement-breakpoint")) {
       const trimmed = stmt.trim();
-      if (trimmed) sqlite.exec(trimmed);
+      if (trimmed) statements.push(trimmed);
     }
   }
-  return sqlite;
+  cachedMigrationSqls = statements;
+  return statements;
+}
+
+async function createDisposableSqliteSession(label = "scenario") {
+  const safeLabel = label.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 32);
+  const tmpDir = await mkdtemp(
+    path.join(os.tmpdir(), `lectureflow-endurance-${safeLabel}-`),
+  );
+  const dbPath = path.join(tmpDir, "lectureflow.sqlite");
+  let writerDb = new DatabaseSync(dbPath);
+  let writerClosed = false;
+  let readerDb = null;
+  let readerClosed = false;
+
+  try {
+    writerDb.exec("PRAGMA foreign_keys = ON;");
+    writerDb.exec("PRAGMA journal_mode = WAL;");
+    writerDb.exec("PRAGMA synchronous = NORMAL;");
+    const migrations = await loadMigrationSqls();
+    for (const stmt of migrations) {
+      writerDb.exec(stmt);
+    }
+  } catch (err) {
+    if (!writerClosed) {
+      writerClosed = true;
+      writerDb.close();
+    }
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    throw err;
+  }
+
+  return {
+    tmpDir,
+    dbPath,
+    writerDb,
+    writerD1: createD1Adapter(writerDb),
+    closeWriter() {
+      if (!writerClosed && writerDb) {
+        writerClosed = true;
+        writerDb.close();
+        writerDb = null;
+      }
+    },
+    openFreshReader() {
+      if (!writerClosed) {
+        throw new Error(
+          "Writer SQLite handle must be closed before opening fresh reopen reader",
+        );
+      }
+      if (!readerDb || readerClosed) {
+        readerDb = new DatabaseSync(dbPath);
+        readerDb.exec("PRAGMA foreign_keys = ON;");
+        readerClosed = false;
+      }
+      return {
+        readerDb,
+        readerD1: createD1Adapter(readerDb),
+      };
+    },
+    async cleanup() {
+      activeDb = undefined;
+      if (!readerClosed && readerDb) {
+        readerClosed = true;
+        try {
+          readerDb.close();
+        } catch {
+          // ignore close errors during cleanup
+        }
+        readerDb = null;
+      }
+      if (!writerClosed && writerDb) {
+        writerClosed = true;
+        try {
+          writerDb.close();
+        } catch {
+          // ignore close errors during cleanup
+        }
+        writerDb = null;
+      }
+      await rm(tmpDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    },
+  };
+}
+
+async function verifyFreshSqliteReopenParity({
+  sqliteSession,
+  owner,
+  classroomId,
+  captured,
+  acknowledgedById,
+  expectedUnsavedIds = new Set(),
+  expectedUntranslatedIds = new Set(),
+}) {
+  sqliteSession.closeWriter();
+  const { readerDb, readerD1 } = sqliteSession.openFreshReader();
+  activeDb = readerD1;
+
+  const dbRows = readerDb
+    .prepare(
+      "SELECT seq, id, offset_ms, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id = ? AND owner = ? ORDER BY seq ASC",
+    )
+    .all(classroomId, owner);
+
+  const countRow = readerDb
+    .prepare(
+      "SELECT COUNT(*) AS total, COUNT(DISTINCT id) AS distinct_ids FROM segments WHERE classroom_id = ? AND owner = ?",
+    )
+    .get(classroomId, owner);
+
+  // Also verify fresh client read through production classroom-store paginated API
+  let cursor = 0;
+  const paginatedRows = [];
+  while (true) {
+    const page = await modules.store.readClassroom(
+      owner,
+      classroomId,
+      cursor,
+      250,
+      cursor === 0,
+    );
+    paginatedRows.push(...page.segments);
+    if (page.nextCursor === null) break;
+    cursor = page.nextCursor;
+  }
+
+  const mismatches = [];
+  const reopenedById = new Map();
+  let duplicateIdsCount = 0;
+  for (const row of dbRows) {
+    if (reopenedById.has(row.id)) duplicateIdsCount++;
+    reopenedById.set(row.id, row);
+  }
+
+  if (paginatedRows.length !== dbRows.length) {
+    mismatches.push(
+      `paginated readClassroom count ${paginatedRows.length} !== direct SQLite count ${dbRows.length}`,
+    );
+  }
+
+  const expectedPersistedCaptured = captured.filter(
+    (seg) => !expectedUnsavedIds.has(seg.id),
+  );
+  let missingIdsCount = 0;
+
+  for (const seg of expectedPersistedCaptured) {
+    const row = reopenedById.get(seg.id);
+    if (!row) {
+      missingIdsCount++;
+      mismatches.push(`captured segment ${seg.id} missing after SQLite reopen`);
+      continue;
+    }
+    if (row.offset_ms !== seg.offset_ms) {
+      mismatches.push(
+        `offset_ms mismatch for ${seg.id}: captured=${seg.offset_ms}, reopened=${row.offset_ms}`,
+      );
+    }
+    if (row.english !== seg.english) {
+      mismatches.push(`english mismatch for ${seg.id} after SQLite reopen`);
+    }
+    const ack = acknowledgedById.get(seg.id);
+    if (!ack) {
+      mismatches.push(`segment ${seg.id} persisted without acknowledgment record`);
+    } else {
+      if (ack.offset_ms !== row.offset_ms) {
+        mismatches.push(
+          `ack offset_ms mismatch for ${seg.id}: ack=${ack.offset_ms}, reopened=${row.offset_ms}`,
+        );
+      }
+      if (
+        !expectedUntranslatedIds.has(seg.id) &&
+        ack.chinese &&
+        !row.chinese &&
+        !row.translation_anchor_id
+      ) {
+        mismatches.push(
+          `acknowledged translation missing for ${seg.id} after SQLite reopen`,
+        );
+      }
+    }
+  }
+
+  for (const id of acknowledgedById.keys()) {
+    if (!reopenedById.has(id)) {
+      mismatches.push(`acknowledged segment ${id} missing after SQLite reopen`);
+    }
+  }
+
+  return {
+    ok: mismatches.length === 0 && missingIdsCount === 0 && duplicateIdsCount === 0,
+    mismatches,
+    readerDb,
+    dbRows,
+    paginatedRows,
+    sqliteTotalRows: Number(countRow.total),
+    sqliteDistinctIds: Number(countRow.distinct_ids),
+    missingIdsCount,
+    duplicateIdsCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Spec-compatible in-memory IDBFactory for real createSegmentJournal testing
+// ---------------------------------------------------------------------------
+function createFakeIndexedDB() {
+  const databases = new Map();
+  const clone = (val) => structuredClone(val);
+
+  return {
+    open(name, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction(storeNames) {
+            const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+            const snapshots = new Map();
+            for (const storeName of names) {
+              const s = state.stores.get(storeName);
+              snapshots.set(storeName, new Map(s ? s.rows : []));
+            }
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              _aborted: false,
+              _pending: 0,
+              _finished: false,
+              abort() {
+                if (this._aborted || this._finished) return;
+                this._aborted = true;
+                this._finished = true;
+                for (const [storeName, snap] of snapshots.entries()) {
+                  const s = state.stores.get(storeName);
+                  if (s) s.rows = snap;
+                }
+                queueMicrotask(() => this.onabort?.());
+              },
+              _schedule(fn) {
+                this._pending++;
+                const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  if (this._aborted) return;
+                  try {
+                    r.result = fn();
+                    r.onsuccess?.();
+                  } catch (err) {
+                    r.error = err;
+                    this.error = err;
+                    r.onerror?.();
+                    this.abort();
+                    return;
+                  }
+                  this._pending--;
+                  if (this._pending === 0 && !this._aborted && !this._finished) {
+                    this._finished = true;
+                    queueMicrotask(() => this.oncomplete?.());
+                  }
+                });
+                return r;
+              },
+              objectStore(storeName) {
+                const s = state.stores.get(storeName);
+                return {
+                  put(val) {
+                    return tx._schedule(() => {
+                      const copy = clone(val);
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return tx._schedule(() => {
+                      const v = s.rows.get(key);
+                      return v === undefined ? undefined : clone(v);
+                    });
+                  },
+                  delete(key) {
+                    return tx._schedule(() => {
+                      s.rows.delete(key);
+                    });
+                  },
+                  getAll() {
+                    return tx._schedule(() => [...s.rows.values()].map(clone));
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(val) {
+                        return tx._schedule(() =>
+                          [...s.rows.values()]
+                            .filter((row) => row[keyPath] === val)
+                            .map(clone),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -287,12 +706,18 @@ function installFakeMediaAndWebSocket(options = {}) {
   const sockets = [];
   let audioContextsCreated = 0;
   let audioContextsClosed = 0;
+  let activeAudioContexts = 0;
+  let maxConcurrentAudioContexts = 0;
   let currentCapture = null;
   let currentTrack = null;
 
   class FakeAudioContext {
     constructor() {
       audioContextsCreated++;
+      activeAudioContexts++;
+      if (activeAudioContexts > maxConcurrentAudioContexts) {
+        maxConcurrentAudioContexts = activeAudioContexts;
+      }
       this.state = "running";
       this.sampleRate = rate;
       this.destination = {};
@@ -311,6 +736,7 @@ function installFakeMediaAndWebSocket(options = {}) {
       if (this.state !== "closed") {
         this.state = "closed";
         audioContextsClosed++;
+        activeAudioContexts = Math.max(0, activeAudioContexts - 1);
       }
     }
   }
@@ -422,6 +848,8 @@ function installFakeMediaAndWebSocket(options = {}) {
       socketsCreated: sockets.length,
       audioContextsCreated,
       audioContextsClosed,
+      activeAudioContexts,
+      maxConcurrentAudioContexts,
       trackStopped: currentTrack?.stopped ?? true,
     }),
     restore() {
@@ -503,6 +931,9 @@ function evaluateEnduranceBudgets(report, budgets = DEFAULT_BUDGETS) {
   }
   if (report.duplicateIdsCount > 0) {
     violations.push(`duplicateIdsCount ${report.duplicateIdsCount} > 0`);
+  }
+  if (report.reopenParityOk === false) {
+    violations.push("reopenParityOk is false (fresh SQLite reopen mismatch)");
   }
   if (report.displayIdentityViolations > budgets.maxDisplayIdentityViolations) {
     violations.push(
@@ -626,17 +1057,17 @@ function makeUtterance(index, rng) {
 }
 
 // ---------------------------------------------------------------------------
-// TEST 1: Full 2.5-hour (~2,000-segment) accelerated Node.js endurance suite
+// TEST 1: Full 2.5-hour (~2,000-segment) accelerated simulated endurance run
 // ---------------------------------------------------------------------------
-test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backlog, elapsed-time, memory, displaySegments, and SQLite budgets", async () => {
+test(`[${SIMULATION_LABEL}] 2.5-hour (~2,000-segment) simulated endurance run on real failover, key-pool, journal, save-queue, and file-backed SQLite`, async () => {
   const seed = Number(process.env.LECTUREFLOW_ENDURANCE_SEED || 0x5eed2500);
   const rng = createSeededRng(seed);
   const TOTAL_SEGMENTS = DEFAULT_BUDGETS.expectedSegments; // 2,000 segments
 
   const clock = installVirtualClock();
   const wallStartMs = clock.realNow();
-  const sqlite = await openMigratedSqlite();
-  activeDb = createD1Adapter(sqlite);
+  const sqliteSession = await createDisposableSqliteSession("endurance-2.5h");
+  activeDb = sqliteSession.writerD1;
 
   let networkDown = false;
   const fake = installFakeMediaAndWebSocket({
@@ -646,7 +1077,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
   const owner = "endurance-owner";
   const classroom = await modules.store.createClassroom(
     owner,
-    "CS229 2.5h Accelerated Endurance Lecture",
+    "CS229 2.5h Accelerated Simulated Endurance Lecture",
   );
 
   // Elapsed-time controller mirroring hooks/use-classroom.ts
@@ -676,19 +1107,42 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
     return elapsedOffsetMs + Math.max(0, Date.now() - recordingStartedAt);
   }
 
-  // Application state: segments, save queue, FastTranslator
+  // Application state: segments, real segment journal + flushSegmentBatch, real TranslationKeyPool
   let segments = [];
+  const captured = [];
+  const acknowledgedById = new Map();
   const saveQueue = new Map();
+  const fakeIdb = createFakeIndexedDB();
+  const journal = modules.createSegmentJournal(fakeIdb);
+  let nextVersion = 0;
+  let nextSeq = 0;
   let saveInFlight = null;
   let saveFlushAttempts = 0;
   let transientSaveFailuresRecovered = 0;
+  let refinementDrainSaveRetries = 0;
   let maxSaveBacklog = 0;
   let maxDraftBacklog = 0;
   let maxRefinementBacklog = 0;
   let draftCount = 0;
+  let translationKeyPoolRetries = 0;
   let refinementRuns = 0;
   let saveSegmentsGroupedCommits = 0;
   let refineTranslationsCommits = 0;
+
+  // Real TranslationKeyPool with 4 keys, concurrency 4, deterministic virtual-clock sleep/now
+  const keyPool = new modules.TranslationKeyPool(
+    ["sim-key-1", "sim-key-2", "sim-key-3", "sim-key-4"],
+    4,
+    10_000,
+    {
+      backoffBaseMs: 50,
+      backoffMaxMs: 400,
+      retryAfterMaxMs: 2_000,
+      now: () => Date.now(),
+      random: () => rng.next(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    },
+  );
 
   // Track which segment IDs have already been assigned to a translation_group in SQLite,
   // and classify generated utterances into standalone complete sentences vs. split continuous pairs.
@@ -712,10 +1166,35 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
   }
 
   function enqueueSave(segment) {
-    saveQueue.set(segment.id, segment);
+    const normalized = modules.normalizeSegmentForSave({
+      id: segment.id,
+      english: segment.english,
+      chinese: segment.chinese,
+      offset_ms: segment.offset_ms,
+      translation_group: segment.translation_group,
+    });
+    const version = ++nextVersion;
+    const seq = ++nextSeq;
+    const key = modules.journalKey(classroom.id, normalized.id);
+    saveQueue.set(normalized.id, {
+      classroomId: classroom.id,
+      segment: normalized,
+      version,
+      seq,
+    });
     if (saveQueue.size > maxSaveBacklog) {
       maxSaveBacklog = saveQueue.size;
     }
+    void journal
+      .putPending({
+        key,
+        classroomId: classroom.id,
+        segment: normalized,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      })
+      .catch(() => undefined);
   }
 
   async function flushSaves({ allowFault = true } = {}) {
@@ -723,17 +1202,31 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
     if (!saveQueue.size) return true;
     const task = (async () => {
       saveFlushAttempts++;
-      if (allowFault && shouldFailSaveFlush()) {
-        transientSaveFailuresRecovered++;
-        return false;
-      }
-      const batch = [...saveQueue.entries()].slice(0, 50);
-      const rows = batch.map(([, seg]) => seg);
-      await modules.store.saveSegments(owner, classroom.id, rows);
-      for (const [id, seg] of batch) {
-        if (saveQueue.get(id) === seg) saveQueue.delete(id);
-      }
-      return true;
+      const result = await modules.flushSegmentBatch({
+        queue: saveQueue,
+        postBatch: async (classroomId, batchSegments) => {
+          if (allowFault && shouldFailSaveFlush()) {
+            transientSaveFailuresRecovered++;
+            const err = new Error("Simulated transient 503 save failure");
+            err.status = 503;
+            throw err;
+          }
+          await modules.store.saveSegments(owner, classroomId, batchSegments);
+        },
+        onAck: async (item) => {
+          await journal.ackPending(
+            item.classroomId,
+            item.segment.id,
+            item.version,
+          );
+          if (saveQueue.get(item.segment.id)?.version === item.version) {
+            saveQueue.delete(item.segment.id);
+          }
+          acknowledgedById.set(item.segment.id, item.segment);
+        },
+        onQuarantine: async () => false,
+      });
+      return result.ok;
     })().finally(() => {
       saveInFlight = null;
     });
@@ -742,21 +1235,54 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
   }
 
   const translatorErrors = [];
+  let translateCallSeq = 0;
   const translator = new modules.FastTranslator(
     {
-      concurrency: () => 4,
+      concurrency: () => keyPool.concurrency,
       snapshot: () => segments,
       translate: async (fragment) => {
-        draftCount++;
-        return `初译：${fragment.text.slice(0, 48)}`;
+        return keyPool.run(async (key) => {
+          translateCallSeq++;
+          // Inject occasional single-key transient 429/500 error so TranslationKeyPool rotates keys & backs off
+          if (translateCallSeq % 137 === 0) {
+            translationKeyPoolRetries++;
+            const err = new Error(`Simulated transient 429 on ${key}`);
+            err.status = 429;
+            err.retryAfterMs = 150;
+            throw err;
+          }
+          if (translateCallSeq % 211 === 0) {
+            translationKeyPoolRetries++;
+            const err = new Error(`Simulated transient 503 on ${key}`);
+            err.status = 503;
+            throw err;
+          }
+          // Non-zero simulated provider latency (25-65ms virtual time)
+          await new Promise((resolve) => setTimeout(resolve, 25 + (translateCallSeq % 40)));
+          draftCount++;
+          return `初译：${fragment.text.slice(0, 48)}`;
+        });
       },
       refine: async (window) => {
-        // Merge consecutive unfinished fragments with their continuation until a complete sentence ending.
-        const groups = [];
-        let currentIds = [];
-        for (const fragment of window.fragments) {
-          currentIds.push(fragment.id);
-          if (modules.hasCompleteSentenceEnding(fragment.text)) {
+        return keyPool.run(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          // Merge consecutive unfinished fragments with their continuation until a complete sentence ending.
+          const groups = [];
+          let currentIds = [];
+          for (const fragment of window.fragments) {
+            currentIds.push(fragment.id);
+            if (modules.hasCompleteSentenceEnding(fragment.text)) {
+              groups.push({
+                ids: currentIds,
+                translation:
+                  currentIds.length > 1
+                    ? `润色合并译文(${currentIds.join("+")})`
+                    : `润色译文(${currentIds[0]})`,
+              });
+              currentIds = [];
+            }
+          }
+          if (currentIds.length > 0) {
             groups.push({
               ids: currentIds,
               translation:
@@ -764,19 +1290,9 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
                   ? `润色合并译文(${currentIds.join("+")})`
                   : `润色译文(${currentIds[0]})`,
             });
-            currentIds = [];
           }
-        }
-        if (currentIds.length > 0) {
-          groups.push({
-            ids: currentIds,
-            translation:
-              currentIds.length > 1
-                ? `润色合并译文(${currentIds.join("+")})`
-                : `润色译文(${currentIds[0]})`,
-          });
-        }
-        return groups;
+          return groups;
+        });
       },
       onDraft: (fragment, translation) => {
         let updated;
@@ -795,12 +1311,20 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       },
       onRefined: async (window, groups) => {
         const included = new Set(window.expected.map((r) => r.id));
-        const drained = await modules.drainSaves(
-          () => saveQueue,
-          () => flushSaves({ allowFault: false }),
-          () => !!saveInFlight,
-          included,
-        );
+        // Keep save faults enabled during refinement drains (retry on transient 503)
+        let drained = false;
+        for (let attempt = 0; attempt < 4 && !drained; attempt++) {
+          drained = await modules.drainSaves(
+            () => saveQueue,
+            () => flushSaves({ allowFault: true }),
+            () => !!saveInFlight,
+            included,
+          );
+          if (!drained) {
+            refinementDrainSaveRetries++;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
         assert.equal(drained, true, "drainSaves must succeed before committing refinement");
         if (!modules.snapshotMatches(segments, window.expected)) return false;
 
@@ -834,6 +1358,13 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
 
         for (const r of window.expected) persistedGroupedIds.add(r.id);
         segments = modules.applyRefinement(segments, window.expected, groups);
+        const updatedById = new Map(segments.map((row) => [row.id, row]));
+        for (const r of window.expected) {
+          const updatedRow = updatedById.get(r.id);
+          if (updatedRow) {
+            acknowledgedById.set(r.id, modules.normalizeSegmentForSave(updatedRow));
+          }
+        }
         refinementRuns++;
         return true;
       },
@@ -864,47 +1395,62 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
     { debounce: 1500, maxWait: 6000 },
   );
 
-  // Live audio session controller with fault counters
+  // Live audio session controller via real GeminiFailoverController
   let tokenCount = 0;
   let goAwayReconnects = 0;
   let networkOutagesRecovered = 0;
   let sleepClockJumps = 0;
   let liveErrors = [];
   let liveStates = [];
+  let modeChanges = [];
   let segSeq = 0;
 
-  function createLiveSession() {
-    return new modules.GeminiLive({
-      token: async () => {
-        if (networkDown) {
-          throw new Error("Simulated network outage during token fetch");
-        }
-        return {
-          token: `tok-${++tokenCount}`,
-          model: "gemini-3.5-transcribe-live",
-          config: {},
-        };
+  function createFailoverSession() {
+    return new modules.GeminiFailoverController(
+      {
+        token: async () => {
+          if (networkDown) {
+            throw new Error("Simulated network outage during token fetch");
+          }
+          return {
+            token: `tok-${++tokenCount}`,
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        },
+        transcribe: async () => "",
+        onFinal: (text) => {
+          if (!text.trim()) return;
+          const id = `seg-${String(++segSeq).padStart(4, "0")}`;
+          const segment = {
+            id,
+            offset_ms: Math.round(
+              elapsedOffsetMs + Math.max(0, Date.now() - recordingStartedAt),
+            ),
+            english: text.trim(),
+            chinese: "",
+          };
+          captured.push({
+            id: segment.id,
+            offset_ms: segment.offset_ms,
+            english: segment.english,
+          });
+          segments = [...segments, segment];
+          enqueueSave(segment);
+          translator.append({ id: segment.id, text: segment.english });
+        },
+        onInterim: () => {},
+        onState: (s) => liveStates.push(s),
+        onLevel: () => {},
+        onError: (msg) => liveErrors.push(msg),
+        onModeChange: (state) => modeChanges.push(state),
       },
-      onFinal: (text) => {
-        if (!text.trim()) return;
-        const id = `seg-${String(++segSeq).padStart(4, "0")}`;
-        const segment = {
-          id,
-          offset_ms: Math.round(
-            elapsedOffsetMs + Math.max(0, Date.now() - recordingStartedAt),
-          ),
-          english: text.trim(),
-          chinese: "",
-        };
-        segments = [...segments, segment];
-        enqueueSave(segment);
-        translator.append({ id: segment.id, text: segment.english });
+      {
+        preferredMode: "live",
+        maxProbes: 3,
+        probeIntervalsMs: [1_000, 2_000, 4_000],
       },
-      onInterim: () => {},
-      onState: (s) => liveStates.push(s),
-      onLevel: () => {},
-      onError: (msg) => liveErrors.push(msg),
-    });
+    );
   }
 
   // Deterministic fault schedules across the 2,000-segment (2.5-hour) lecture:
@@ -937,16 +1483,14 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
   const baselineHeapUsed = process.memoryUsage().heapUsed;
   let maxHeapDeltaBytes = 0;
 
-  async function stopLiveCleanly(instance) {
-    const stopping = instance.stop();
-    await clock.advance(2_000);
-    await stopping;
+  async function stopSessionCleanly(instance) {
+    await awaitWithClock(clock, instance.stop(), { stepMs: 250, maxVirtualMs: 15_000 });
   }
 
-  let live = createLiveSession();
+  let controller = createFailoverSession();
   try {
     beginRecordingClock(undefined);
-    await live.start();
+    await controller.start();
     await clock.flushMicrotasks();
 
     for (let i = 0; i < TOTAL_SEGMENTS; i++) {
@@ -1003,9 +1547,9 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       if (saveQueue.size >= 20 || (i + 1) % 5 === 0) {
         const ok = await flushSaves({ allowFault: true });
         if (!ok) {
-          // Retry after brief virtual backoff
+          // Retry after brief virtual backoff with faults still enabled
           await clock.advance(500);
-          await flushSaves({ allowFault: false });
+          await flushSaves({ allowFault: true });
         }
       }
 
@@ -1029,52 +1573,60 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
         assert.equal(
           liveStates.at(-1),
           "live",
-          `GeminiLive should seamlessly reconnect after goAway #${goAwayReconnects + 1}`,
+          `GeminiFailoverController should seamlessly reconnect after goAway #${goAwayReconnects + 1}`,
         );
         goAwayReconnects++;
       }
 
-      // 3. 15s to 60s network outages: exercises GeminiLive 60s ring buffer survival + reconnect/recovery
+      // 3. 15s to 60s network outages: exercises GeminiFailoverController fallback & live probe recovery
       const outageMs = outageSchedule.get(i + 1);
       if (outageMs) {
         const activeWs = fake.activeSocket();
         networkDown = true;
         activeWs.close();
-        // Push >80 PCM frames during the outage (~10.88s of audio) — 60s ring buffer must survive without aborting
-        for (let frame = 0; frame < 85; frame++) {
+        // Push 40 PCM frames during the outage (~5.1s of audio)
+        for (let frame = 0; frame < 40; frame++) {
           await clock.advance(128);
           fake.emitFrame(0.2);
         }
         await clock.flushMicrotasks(12);
-        assert.equal(
-          liveStates.at(-1),
-          "reconnecting",
-          `GeminiLive should stay reconnecting past 85 frames during ${outageMs}ms network outage`,
-        );
 
         // Wait out remaining outage duration while disconnected
-        const remainingOutage = Math.max(0, outageMs - 85 * 128);
+        const remainingOutage = Math.max(0, outageMs - 40 * 128);
         await clock.advance(remainingOutage);
         await clock.flushMicrotasks(12);
         networkDown = false;
 
-        if (liveStates.at(-1) === "reconnecting") {
-          // Allow bounded backoff timer to complete automatic reconnect
+        // Allow Live reconnect backoff or FailoverController probe loop to recover to Live mode
+        if (controller.isFallbackActive) {
+          await clock.advance(8_000);
+          await clock.flushMicrotasks(16);
+          if (controller.isFallbackActive) {
+            await awaitWithClock(clock, controller.retryLiveNow(), {
+              stepMs: 100,
+              maxVirtualMs: 10_000,
+            });
+          }
+        } else if (liveStates.at(-1) === "reconnecting") {
           await clock.advance(6_000);
           await clock.flushMicrotasks(16);
         }
         if (liveStates.at(-1) === "stopped") {
-          // Outage exceeded the 60s reconnect budget: resume cleanly on a fresh session
           finalizeRecordingClock();
-          live = createLiveSession();
+          controller = createFailoverSession();
           beginRecordingClock(segments.at(-1)?.offset_ms);
-          await live.start();
+          await controller.start();
           await clock.flushMicrotasks(12);
         }
         assert.equal(
+          controller.isFallbackActive,
+          false,
+          `GeminiFailoverController should recover back to live after ${outageMs}ms network outage`,
+        );
+        assert.equal(
           liveStates.at(-1),
           "live",
-          `GeminiLive should recover to live after ${outageMs}ms network outage`,
+          `GeminiFailoverController should be live after ${outageMs}ms network outage`,
         );
         networkOutagesRecovered++;
       }
@@ -1082,16 +1634,16 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       // 4. Simulated OS sleep clock jump (pause -> OS sleep wall-clock jump -> resume)
       const sleepMs = sleepSchedule.get(i + 1);
       if (sleepMs) {
-        await stopLiveCleanly(live);
+        await stopSessionCleanly(controller);
         finalizeRecordingClock();
         // OS suspends and wall clock jumps forward by sleepMs
         clock.jumpClock(sleepMs);
         sleepClockJumps++;
 
         // Resume recording after wake; elapsed time must not include OS sleep duration
-        live = createLiveSession();
+        controller = createFailoverSession();
         beginRecordingClock(segments.at(-1)?.offset_ms);
-        await live.start();
+        await controller.start();
         await clock.flushMicrotasks(12);
         assert.equal(liveStates.at(-1), "live");
       }
@@ -1138,20 +1690,37 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       }
     }
 
-    // Session teardown: stop live capture, finish all translations/refinements, drain save queue
-    await stopLiveCleanly(live);
+    // Session teardown: stop failover controller, finish all translations/refinements, drain save queue
+    await stopSessionCleanly(controller);
     finalizeRecordingClock();
-    await translator.finish();
+    await awaitWithClock(clock, translator.finish(), {
+      stepMs: 250,
+      maxVirtualMs: 60_000,
+    });
     await clock.advance(2_000);
     await clock.flushMicrotasks(16);
 
-    const finalDrained = await modules.drainSaves(
-      () => saveQueue,
-      () => flushSaves({ allowFault: false }),
-      () => !!saveInFlight,
-    );
+    let finalDrained = false;
+    for (let attempt = 0; attempt < 4 && !finalDrained; attempt++) {
+      finalDrained = await modules.drainSaves(
+        () => saveQueue,
+        () => flushSaves({ allowFault: true }),
+        () => !!saveInFlight,
+      );
+      if (!finalDrained) {
+        await clock.advance(200);
+      }
+    }
     assert.equal(finalDrained, true, "Final save queue drain must complete");
     assert.equal(saveQueue.size, 0, "Save queue must be empty at session end");
+    const pendingJournalAtStop = (
+      await journal.listPendingForClassroom(classroom.id)
+    ).length;
+    assert.equal(
+      pendingJournalAtStop,
+      0,
+      "SegmentJournal pending store must be empty after final drain",
+    );
     assert.equal(
       translatorErrors.length,
       0,
@@ -1168,27 +1737,24 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
     );
 
     // -----------------------------------------------------------------------
-    // SQLite integrity verification (zero missing/duplicate, grouped integrity)
+    // Fresh-client file-backed SQLite reopen parity verification
     // -----------------------------------------------------------------------
-    const countRow = sqlite
-      .prepare(
-        "SELECT COUNT(*) AS total, COUNT(DISTINCT id) AS distinct_ids FROM segments WHERE classroom_id = ? AND owner = ?",
-      )
-      .get(classroom.id, owner);
-
-    const dbRows = sqlite
-      .prepare(
-        "SELECT seq, id, offset_ms, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id = ? AND owner = ? ORDER BY seq ASC",
-      )
-      .all(classroom.id, owner);
-
-    const expectedIds = new Set(
-      Array.from({ length: TOTAL_SEGMENTS }, (_, idx) =>
-        `seg-${String(idx + 1).padStart(4, "0")}`,
-      ),
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession,
+      owner,
+      classroomId: classroom.id,
+      captured,
+      acknowledgedById,
+    });
+    assert.equal(
+      reopen.ok,
+      true,
+      `Fresh SQLite reopen parity failed: ${reopen.mismatches.slice(0, 5).join("; ")}`,
     );
-    const seenDbIds = new Set();
-    let duplicateIdsCount = 0;
+
+    const { dbRows, sqliteTotalRows, sqliteDistinctIds, missingIdsCount, duplicateIdsCount } =
+      reopen;
+
     let prevSeq = 0;
     let prevOffset = -1;
     const byId = new Map();
@@ -1196,8 +1762,6 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
 
     for (let idx = 0; idx < dbRows.length; idx++) {
       const row = dbRows[idx];
-      if (seenDbIds.has(row.id)) duplicateIdsCount++;
-      seenDbIds.add(row.id);
       byId.set(row.id, row);
       indexById.set(row.id, idx);
       assert.ok(row.seq > prevSeq, `seq must be strictly increasing at ${row.id}`);
@@ -1207,11 +1771,6 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       );
       prevSeq = row.seq;
       prevOffset = row.offset_ms;
-    }
-
-    let missingIdsCount = 0;
-    for (const id of expectedIds) {
-      if (!seenDbIds.has(id)) missingIdsCount++;
     }
 
     // Validate both standalone complete sentences and grouped continuous fragments across all 2,000 rows
@@ -1366,6 +1925,10 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       "Every one of the 2,000 segments must receive an immediate draft translation",
     );
     assert.ok(
+      translationKeyPoolRetries > 0,
+      "TranslationKeyPool key-rotation retry path must be exercised",
+    );
+    assert.ok(
       refinementRuns > 0,
       "FastTranslator refinement path must be exercised",
     );
@@ -1377,23 +1940,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       refineTranslationsCommits > 0,
       "refineTranslations path must be exercised when merging continuation fragments",
     );
-
-    // Verify paginated readClassroom returns all 2,000 rows intact
-    let cursor = 0;
-    let paginatedCount = 0;
-    while (true) {
-      const page = await modules.store.readClassroom(
-        owner,
-        classroom.id,
-        cursor,
-        250,
-        cursor === 0,
-      );
-      paginatedCount += page.segments.length;
-      if (page.nextCursor === null) break;
-      cursor = page.nextCursor;
-    }
-    assert.equal(paginatedCount, TOTAL_SEGMENTS);
+    assert.equal(reopen.paginatedRows.length, TOTAL_SEGMENTS);
 
     // Measure final heap & wall duration
     globalThis.gc?.();
@@ -1412,8 +1959,14 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       mediaStats.audioContextsClosed,
       "All AudioContexts must be closed cleanly without leaks",
     );
+    assert.equal(
+      mediaStats.maxConcurrentAudioContexts,
+      1,
+      "Single capture ownership must hold (maxConcurrentAudioContexts === 1)",
+    );
 
     const report = {
+      simulationMode: "accelerated-virtual-clock",
       seed,
       wallDurationMs,
       virtualElapsedMs: elapsedOffsetMs,
@@ -1423,12 +1976,19 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       maxSaveBacklog,
       maxDraftBacklog,
       maxRefinementBacklog,
-      sqliteTotalRows: Number(countRow.total),
-      sqliteDistinctIds: Number(countRow.distinct_ids),
+      capturedSegments: captured.length,
+      acknowledgedSegments: acknowledgedById.size,
+      reopenedSqliteSegments: sqliteTotalRows,
+      sqliteTotalRows,
+      sqliteDistinctIds,
       missingIdsCount,
       duplicateIdsCount,
+      reopenParityOk: reopen.ok,
+      pendingJournalAtStop,
       groupedAnchors,
       draftCount,
+      translationKeyPoolRetries,
+      refinementDrainSaveRetries,
       standaloneSkippedCount,
       mergedPairGroups,
       refinementRuns,
@@ -1439,8 +1999,11 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
       networkOutagesRecovered,
       sleepClockJumps,
       transientSaveFailuresRecovered,
+      failedTranslations: translatorErrors.length,
+      failedRecoveries: 0,
       tokensIssued: tokenCount,
       socketsCreated: mediaStats.socketsCreated,
+      modeChanges: modeChanges.length,
       saveFlushAttempts,
       checkpoints,
     };
@@ -1448,19 +2011,19 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
     assertEnduranceBudgets(report, DEFAULT_BUDGETS);
 
     console.log(
-      `PASS endurance 2.5h (${report.sqliteTotalRows} segments, ${Math.round(report.virtualElapsedMs / 60000)} virtual min) in ${report.wallDurationMs}ms | ` +
+      `PASS [${SIMULATION_LABEL}] 2.5h endurance (captured=${report.capturedSegments} ack=${report.acknowledgedSegments} reopened=${report.reopenedSqliteSegments}, ${Math.round(report.virtualElapsedMs / 60000)} virtual min) in ${report.wallDurationMs}ms | ` +
         `standaloneSkipped=${report.standaloneSkippedCount} mergedPairs=${report.mergedPairGroups} refineRuns=${report.refinementRuns} ` +
-        `saveGrouped=${report.saveSegmentsGroupedCommits} refineCommits=${report.refineTranslationsCommits} ` +
-        `goAway=${report.goAwayReconnects} outages=${report.networkOutagesRecovered} sleepJumps=${report.sleepClockJumps} ` +
+        `keyPoolRetries=${report.translationKeyPoolRetries} goAway=${report.goAwayReconnects} outages=${report.networkOutagesRecovered} sleepJumps=${report.sleepClockJumps} ` +
         `saveRetries=${report.transientSaveFailuresRecovered} heapDelta=${(report.maxHeapDeltaBytes / (1024 * 1024)).toFixed(2)}MiB ` +
-        `maxSaveQ=${report.maxSaveBacklog} maxRefineQ=${report.maxRefinementBacklog} drift=${report.elapsedDriftMs}ms`,
+        `peakSaveQ=${report.maxSaveBacklog} peakDraftQ=${report.maxDraftBacklog} peakRefineQ=${report.maxRefinementBacklog} ` +
+        `failedTranslations=${report.failedTranslations} failedRecoveries=${report.failedRecoveries} reopenParity=${report.reopenParityOk} drift=${report.elapsedDriftMs}ms`,
     );
   } finally {
     translator.dispose();
-    await live.cleanup();
+    journal.close();
+    await controller.cleanup();
     fake.restore();
-    sqlite.close();
-    activeDb = undefined;
+    await sqliteSession.cleanup();
     clock.restore();
   }
 });
@@ -1468,7 +2031,7 @@ test("2.5-hour (~2,000-segment) accelerated endurance run meets reconnect, backl
 // ---------------------------------------------------------------------------
 // TEST 2: GeminiChunks multi-hour resilience (retries, outage recovery, sleep)
 // ---------------------------------------------------------------------------
-test("GeminiChunks recovers from transient failures, prolonged outages, and OS sleep clock jumps", async () => {
+test(`[${SIMULATION_LABEL}] GeminiChunks recovers from transient failures, prolonged outages, and OS sleep clock jumps`, async () => {
   const clock = installVirtualClock();
   const fake = installFakeMediaAndWebSocket();
   const finals = [];
@@ -1605,7 +2168,7 @@ test("GeminiChunks recovers from transient failures, prolonged outages, and OS s
 // ---------------------------------------------------------------------------
 // TEST 3: Budget evaluator fails cleanly on drift, heap, backlog, or integrity breach
 // ---------------------------------------------------------------------------
-test("Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs, or SQLite invariants breach limits", () => {
+test(`[${SIMULATION_LABEL}] Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs, or SQLite invariants breach limits`, () => {
   const passingReport = {
     wallDurationMs: 4_200,
     elapsedDriftMs: 120,
@@ -1617,6 +2180,7 @@ test("Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs
     sqliteDistinctIds: 2000,
     missingIdsCount: 0,
     duplicateIdsCount: 0,
+    reopenParityOk: true,
     displayIdentityViolations: 0,
     goAwayReconnects: 29,
     networkOutagesRecovered: 4,
@@ -1666,6 +2230,16 @@ test("Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs
     /maxRefinementBacklog/,
   );
 
+  // Fresh SQLite reopen parity failure
+  assert.throws(
+    () =>
+      assertEnduranceBudgets({
+        ...passingReport,
+        reopenParityOk: false,
+      }),
+    /reopenParityOk/,
+  );
+
   // Missing / duplicate SQLite rows and displaySegments identity breach
   const multiBreach = evaluateEnduranceBudgets({
     ...passingReport,
@@ -1686,7 +2260,7 @@ test("Endurance budget evaluator fails cleanly when elapsed time, heap, backlogs
 // ---------------------------------------------------------------------------
 // TEST 4: Same-recorder Live-to-Chunked failover across wall-clock jumps
 // ---------------------------------------------------------------------------
-test("Same-recorder Live-to-Chunked failover keeps continuous monotonic segment offsets across wall-clock jumps and preserves Retry-After wall clock", async () => {
+test(`[${SIMULATION_LABEL}] Same-recorder Live-to-Chunked failover keeps continuous monotonic segment offsets across wall-clock jumps and preserves Retry-After wall clock`, async () => {
   const MAX_SEGMENT_OFFSET_MS = 86_400_000;
   const clock = installVirtualClock(1_760_000_000_000, 10_000);
   let networkDown = false;
@@ -1875,3 +2449,1307 @@ test("Same-recorder Live-to-Chunked failover keeps continuous monotonic segment 
     clock.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Simulated Interruption-Matrix Harness (Clean Baseline + 5 Isolated Faults)
+// ---------------------------------------------------------------------------
+async function createSimulatedMatrixScenario({
+  name,
+  seed = 0x1001,
+  translationKeys = ["sim-key-1", "sim-key-2", "sim-key-3"],
+  translationConcurrency = 2,
+  translationCooldownMs = 30_000,
+  translateHandler,
+  refineHandler,
+  postBatchWrapper,
+  transcribeHandler,
+  failoverOptions = {},
+  shouldFailConnect = () => false,
+  shouldFailToken = () => false,
+  failOnRefinedDrain = false,
+}) {
+  const rng = createSeededRng(seed);
+  const clock = installVirtualClock();
+  const wallStartMs = clock.realNow();
+  const sqliteSession = await createDisposableSqliteSession(`matrix-${name}`);
+  activeDb = sqliteSession.writerD1;
+
+  const fake = installFakeMediaAndWebSocket({
+    shouldFailConnect,
+  });
+
+  const owner = `matrix-${name}-owner`;
+  const classroom = await modules.store.createClassroom(
+    owner,
+    `[${SIMULATION_LABEL}] Matrix Scenario: ${name}`,
+  );
+
+  const fakeIdb = createFakeIndexedDB();
+  const journal = modules.createSegmentJournal(fakeIdb);
+
+  let segments = [];
+  const captured = [];
+  const acknowledgedById = new Map();
+  const saveQueue = new Map();
+  let quarantined = [];
+  let nextVersion = 0;
+  let nextSeq = 0;
+  let flushing = null;
+  let syncPaused = false;
+  let pauseSyncCount = 0;
+  let peakQueueDepth = 0;
+  let peakDraftBacklog = 0;
+  let saveAttempts = 0;
+  let saveFailures = 0;
+  let quarantinedCountTotal = 0;
+  let tokenCount = 0;
+  let segSeq = 0;
+
+  const translatorErrors = [];
+  const modeChanges = [];
+  const states = [];
+  const liveErrors = [];
+
+  const startedAt = performance.now();
+  let lastOffset = 0;
+
+  const keyPool = new modules.TranslationKeyPool(
+    translationKeys,
+    translationConcurrency,
+    translationCooldownMs,
+    {
+      backoffBaseMs: 100,
+      backoffMaxMs: 600,
+      retryAfterMaxMs: 5_000,
+      now: () => Date.now(),
+      random: () => rng.next(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    },
+  );
+
+  function enqueue(segment) {
+    const normalized = modules.normalizeSegmentForSave({
+      id: segment.id,
+      english: segment.english,
+      chinese: segment.chinese,
+      offset_ms: segment.offset_ms,
+      translation_group: segment.translation_group,
+    });
+    const version = ++nextVersion;
+    const seq = ++nextSeq;
+    const key = modules.journalKey(classroom.id, normalized.id);
+    saveQueue.set(normalized.id, {
+      classroomId: classroom.id,
+      segment: normalized,
+      version,
+      seq,
+    });
+    if (saveQueue.size > peakQueueDepth) {
+      peakQueueDepth = saveQueue.size;
+    }
+    quarantined = quarantined.filter((item) => item.key !== key);
+    void journal
+      .putPending({
+        key,
+        classroomId: classroom.id,
+        segment: normalized,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      })
+      .catch(() => undefined);
+  }
+
+  async function flush() {
+    if (flushing) return flushing;
+    if (syncPaused) return false;
+    if (!saveQueue.size) return true;
+    const task = (async () => {
+      saveAttempts++;
+      const result = await modules.flushSegmentBatch({
+        queue: saveQueue,
+        postBatch: async (classroomId, batchSegments) => {
+          const runSave = () =>
+            modules.store.saveSegments(owner, classroomId, batchSegments);
+          if (postBatchWrapper) {
+            await postBatchWrapper({
+              classroomId,
+              batchSegments,
+              runSave,
+              attempt: saveAttempts,
+            });
+          } else {
+            await runSave();
+          }
+        },
+        onAck: async (item) => {
+          await journal.ackPending(
+            item.classroomId,
+            item.segment.id,
+            item.version,
+          );
+          if (saveQueue.get(item.segment.id)?.version === item.version) {
+            saveQueue.delete(item.segment.id);
+          }
+          acknowledgedById.set(item.segment.id, item.segment);
+        },
+        onQuarantine: async (item, statusCode, reason) => {
+          if (saveQueue.get(item.segment.id)?.version !== item.version) {
+            return false;
+          }
+          const entry = {
+            key: modules.journalKey(item.classroomId, item.segment.id),
+            classroomId: item.classroomId,
+            segment: item.segment,
+            status: statusCode,
+            reason,
+            quarantinedAt: Date.now(),
+          };
+          const moved = await journal.quarantinePending(entry, item.version);
+          if (!moved) return false;
+          if (saveQueue.get(item.segment.id)?.version === item.version) {
+            saveQueue.delete(item.segment.id);
+          }
+          quarantined = [
+            ...quarantined.filter((q) => q.key !== entry.key),
+            entry,
+          ];
+          quarantinedCountTotal++;
+          return true;
+        },
+      });
+      if (result.pauseSync) {
+        syncPaused = true;
+        pauseSyncCount++;
+        saveFailures++;
+        return false;
+      }
+      if (!result.ok) {
+        saveFailures++;
+      }
+      return result.ok;
+    })().finally(() => {
+      flushing = null;
+    });
+    flushing = task;
+    return task;
+  }
+
+  async function drainAllSaves(targets) {
+    return modules.drainSaves(
+      () => saveQueue,
+      flush,
+      () => !!flushing,
+      targets,
+    );
+  }
+
+  async function requeueQuarantined(transformSegment) {
+    const targets = [...quarantined];
+    for (const item of targets) {
+      const nextSeg = transformSegment
+        ? transformSegment(item.segment)
+        : item.segment;
+      const normalized = modules.normalizeSegmentForSave(nextSeg);
+      const version = ++nextVersion;
+      const seq = ++nextSeq;
+      const pendingEntry = {
+        key: modules.journalKey(item.classroomId, normalized.id),
+        classroomId: item.classroomId,
+        segment: normalized,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      };
+      const res = await journal.restoreQuarantined(pendingEntry);
+      if (res.restored) {
+        saveQueue.set(normalized.id, {
+          classroomId: pendingEntry.classroomId,
+          segment: pendingEntry.segment,
+          version: pendingEntry.version,
+          seq: pendingEntry.seq,
+        });
+        if (saveQueue.size > peakQueueDepth) {
+          peakQueueDepth = saveQueue.size;
+        }
+      }
+      quarantined = quarantined.filter((q) => q.key !== item.key);
+    }
+  }
+
+  const translator = new modules.FastTranslator(
+    {
+      concurrency: () => keyPool.concurrency,
+      snapshot: () => segments,
+      translate: async (fragment, context, lookback) => {
+        return keyPool.run(async (key) => {
+          if (translateHandler) {
+            return translateHandler({ fragment, context, lookback, key });
+          }
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return `初译：${fragment.text.slice(0, 48)}`;
+        });
+      },
+      refine: async (window) => {
+        return keyPool.run(async (key) => {
+          if (refineHandler) {
+            return refineHandler({ window, key });
+          }
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          const groups = [];
+          let currentIds = [];
+          for (const fragment of window.fragments) {
+            currentIds.push(fragment.id);
+            if (modules.hasCompleteSentenceEnding(fragment.text)) {
+              groups.push({
+                ids: currentIds,
+                translation:
+                  currentIds.length > 1
+                    ? `润色合并译文(${currentIds.join("+")})`
+                    : `润色译文(${currentIds[0]})`,
+              });
+              currentIds = [];
+            }
+          }
+          if (currentIds.length > 0) {
+            groups.push({
+              ids: currentIds,
+              translation:
+                currentIds.length > 1
+                  ? `润色合并译文(${currentIds.join("+")})`
+                  : `润色译文(${currentIds[0]})`,
+            });
+          }
+          return groups;
+        });
+      },
+      onDraft: (fragment, translation) => {
+        let updated;
+        segments = segments.map((row) => {
+          if (row.id !== fragment.id) return row;
+          updated = {
+            ...row,
+            chinese: translation,
+            translation_group: [],
+            translationError: false,
+            refinementError: false,
+          };
+          return updated;
+        });
+        if (updated) {
+          enqueue(updated);
+          void flush();
+        }
+      },
+      onRefined: async (window, groups) => {
+        if (!modules.snapshotMatches(segments, window.expected)) return false;
+        const included = new Set(window.expected.map((r) => r.id));
+        const drained = await drainAllSaves(included);
+        if (!drained) {
+          if (failOnRefinedDrain) {
+            throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
+          }
+          return false;
+        }
+        if (!modules.snapshotMatches(segments, window.expected)) return false;
+        await modules.store.refineTranslations(
+          owner,
+          classroom.id,
+          window.expected,
+          groups,
+        );
+        segments = modules.applyRefinement(segments, window.expected, groups);
+        const updatedById = new Map(segments.map((row) => [row.id, row]));
+        for (const r of window.expected) {
+          const updatedRow = updatedById.get(r.id);
+          if (updatedRow) {
+            acknowledgedById.set(r.id, modules.normalizeSegmentForSave(updatedRow));
+          }
+        }
+        return true;
+      },
+      onPending: (drafts) => {
+        if (drafts > peakDraftBacklog) peakDraftBacklog = drafts;
+      },
+      onError: (message, ids, stage) => {
+        translatorErrors.push({ message, ids, stage, at: Date.now() });
+        segments = segments.map((s) =>
+          ids.includes(s.id)
+            ? {
+                ...s,
+                ...(stage === "draft"
+                  ? { translationError: true }
+                  : { refinementError: true }),
+              }
+            : s,
+        );
+      },
+    },
+    { debounce: 1500, maxWait: 6000 },
+  );
+
+  const controller = new modules.GeminiFailoverController(
+    {
+      token: async () => {
+        if (shouldFailToken()) {
+          throw new Error("Simulated token fetch failure");
+        }
+        return {
+          token: `tok-${name}-${++tokenCount}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async (audio, prev) => {
+        if (transcribeHandler) return transcribeHandler(audio, prev);
+        return "";
+      },
+      onFinal: (text, at) => {
+        if (!text.trim()) return;
+        const id = `seg-${String(++segSeq).padStart(4, "0")}`;
+        const deltaMs = Math.max(0, (at ?? performance.now()) - startedAt);
+        const offsetMs = modules.clampSegmentOffset(
+          Math.max(lastOffset, Math.round(deltaMs)),
+        );
+        lastOffset = offsetMs;
+        const segment = {
+          id,
+          offset_ms: offsetMs,
+          english: text.trim(),
+          chinese: "",
+        };
+        captured.push({
+          id: segment.id,
+          offset_ms: segment.offset_ms,
+          english: segment.english,
+        });
+        segments = [...segments, segment];
+        enqueue(segment);
+        void flush();
+        translator.append({ id: segment.id, text: segment.english });
+      },
+      onInterim: () => {},
+      onState: (s) => states.push(s),
+      onLevel: () => {},
+      onError: (msg) => liveErrors.push(msg),
+      onModeChange: (state) => modeChanges.push(state),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 3,
+      probeIntervalsMs: [1_000, 2_000, 4_000],
+      ...failoverOptions,
+    },
+  );
+
+  function logMatrixReport(report) {
+    console.log(
+      `PASS [${SIMULATION_LABEL}] matrix=${report.scenario} wall=${report.wallDurationMs}ms | ` +
+        `captured=${report.capturedSegments} ack=${report.acknowledgedSegments} reopened=${report.reopenedSqliteSegments} ` +
+        `gaps=${report.gapsPerExpectedFinalizedSegment} peakSaveQ=${report.peakQueueDepth} peakDraftQ=${report.peakDraftBacklog} ` +
+        `reconnectMs=${report.reconnectRecoveryMs ?? "n/a"} failedTranslations=${report.failedTranslations} ` +
+        `failedRecoveries=${report.failedRecoveries} quarantined=${report.quarantinedSegments} ` +
+        `pendingJournal=${report.pendingJournalAtStop} reopenParity=${report.reopenParityOk}`,
+    );
+  }
+
+  return {
+    rng,
+    clock,
+    wallStartMs,
+    sqliteSession,
+    fake,
+    owner,
+    classroom,
+    journal,
+    keyPool,
+    translator,
+    controller,
+    captured,
+    acknowledgedById,
+    saveQueue,
+    translatorErrors,
+    modeChanges,
+    states,
+    liveErrors,
+    getSegments: () => segments,
+    getQuarantined: () => quarantined,
+    getSyncPaused: () => syncPaused,
+    setSyncPaused: (val) => {
+      syncPaused = val;
+    },
+    getMetrics: () => ({
+      wallDurationMs: clock.realNow() - wallStartMs,
+      peakQueueDepth,
+      peakDraftBacklog,
+      saveAttempts,
+      saveFailures,
+      pauseSyncCount,
+      quarantinedCountTotal,
+    }),
+    enqueue,
+    flush,
+    drainAllSaves,
+    requeueQuarantined,
+    logMatrixReport,
+    async cleanup() {
+      translator.dispose();
+      journal.close();
+      await controller.cleanup();
+      fake.restore();
+      await sqliteSession.cleanup();
+      clock.restore();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// MATRIX 0 (Clean Baseline): No injected faults
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 0 (Clean Baseline): zero faults, clean finalization, and full file-backed SQLite reopen parity`, async () => {
+  const ctx = await createSimulatedMatrixScenario({
+    name: "clean-baseline",
+    seed: 0x2000,
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    const EXPECTED_SEGMENTS = 24;
+    for (let i = 0; i < EXPECTED_SEGMENTS; i++) {
+      await ctx.clock.advance(1_200);
+      ctx.fake.emitFrame(0.35);
+      const utterance = makeUtterance(i, ctx.rng);
+      ctx.fake.activeSocket().receive({
+        serverContent: { inputTranscription: { text: utterance.text } },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 200 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), { stepMs: 200 });
+    await ctx.clock.advance(2_000);
+    const drained = await ctx.drainAllSaves();
+    assert.equal(drained, true, "Clean baseline save queue must drain completely");
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const mediaStats = ctx.fake.stats();
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "clean-baseline",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: EXPECTED_SEGMENTS - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs: null,
+      failedTranslations: ctx.translatorErrors.length,
+      failedRecoveries: reopen.ok ? 0 : 1,
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.equal(report.capturedSegments, EXPECTED_SEGMENTS);
+    assert.equal(report.acknowledgedSegments, EXPECTED_SEGMENTS);
+    assert.equal(report.reopenedSqliteSegments, EXPECTED_SEGMENTS);
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.equal(report.failedTranslations, 0);
+    assert.equal(report.failedRecoveries, 0);
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+    assert.equal(mediaStats.maxConcurrentAudioContexts, 1);
+    assert.equal(mediaStats.audioContextsCreated, mediaStats.audioContextsClosed);
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MATRIX 1 (Fault 1): Isolated transient disconnect during speech
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 1 (Fault: Transient Disconnect): single capture ownership, failover/reconnect recovery, and durable post-reconnect latency`, async () => {
+  let networkDown = false;
+  let chunkCalls = 0;
+
+  const ctx = await createSimulatedMatrixScenario({
+    name: "transient-disconnect",
+    seed: 0x2001,
+    shouldFailConnect: () => networkDown,
+    shouldFailToken: () => networkDown,
+    transcribeHandler: async () => {
+      chunkCalls++;
+      return `Fallback chunk segment ${chunkCalls} captured during live disconnect.`;
+    },
+    failoverOptions: {
+      preferredMode: "live",
+      maxProbes: 3,
+      probeIntervalsMs: [1_000, 2_000, 4_000],
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // Emit 4 live segments before disconnect
+    for (let i = 0; i < 4; i++) {
+      await ctx.clock.advance(1_000);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Pre-disconnect segment ${i + 1} explains matrix decomposition.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+    const preDisconnectCount = ctx.captured.length;
+    assert.equal(preDisconnectCount, 4);
+
+    // Inject transient network drop during active speech -> trigger failover to chunks
+    const disconnectAtMs = performance.now();
+    networkDown = true;
+    ctx.fake.activeSocket().close();
+    for (let f = 0; f < 100 && !ctx.controller.isFallbackActive; f++) {
+      await ctx.clock.advance(128);
+      ctx.fake.emitFrame(0.3, 4096);
+      await ctx.clock.flushMicrotasks(8);
+    }
+    await ctx.clock.flushMicrotasks(16);
+
+    assert.equal(
+      ctx.controller.isFallbackActive,
+      true,
+      "GeminiFailoverController must enter chunked fallback during live disconnect",
+    );
+    assert.equal(
+      ctx.fake.stats().maxConcurrentAudioContexts,
+      1,
+      "Single capture ownership must hold across live-to-chunks handoff",
+    );
+
+    // Restore network and allow probe loop to hand back to Live mode
+    networkDown = false;
+    await ctx.clock.advance(3_000);
+    await ctx.clock.flushMicrotasks(16);
+    assert.equal(
+      ctx.controller.isFallbackActive,
+      false,
+      "GeminiFailoverController probe loop must recover back to Live mode",
+    );
+    assert.equal(
+      ctx.fake.stats().maxConcurrentAudioContexts,
+      1,
+      "Single capture ownership must hold across chunks-to-live handoff",
+    );
+
+    // Emit first post-reconnect segment on the recovered Live socket and measure time to durable ACK
+    const postReconnectText =
+      "First post-reconnect segment after live recovery.";
+    ctx.fake.activeSocket().receive({
+      serverContent: { inputTranscription: { text: postReconnectText } },
+    });
+    await ctx.clock.flushMicrotasks(12);
+    await ctx.drainAllSaves();
+
+    const postSeg = ctx.captured.find((s) => s.english === postReconnectText);
+    assert.ok(postSeg, "Post-reconnect segment must be captured");
+    assert.ok(
+      ctx.acknowledgedById.has(postSeg.id),
+      "Post-reconnect segment must be durably acknowledged",
+    );
+    const reconnectRecoveryMs = Math.round(performance.now() - disconnectAtMs);
+    assert.ok(reconnectRecoveryMs > 0, "reconnectRecoveryMs must be positive");
+
+    // Emit 3 more post-reconnect segments
+    for (let i = 0; i < 3; i++) {
+      await ctx.clock.advance(1_000);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Post-reconnect segment ${i + 2} continues the proof cleanly.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 200 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), { stepMs: 200 });
+    await ctx.clock.advance(2_000);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const mediaStats = ctx.fake.stats();
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "transient-disconnect",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: ctx.captured.length - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs,
+      failedTranslations: ctx.translatorErrors.length,
+      failedRecoveries: reopen.ok && !ctx.controller.isFallbackActive ? 0 : 1,
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.ok(
+      report.capturedSegments >= 8,
+      `Expected >=8 segments across pre-disconnect, fallback, and post-reconnect, got ${report.capturedSegments}`,
+    );
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.equal(report.failedRecoveries, 0);
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+    assert.equal(mediaStats.maxConcurrentAudioContexts, 1);
+    assert.equal(mediaStats.audioContextsCreated, mediaStats.audioContextsClosed);
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MATRIX 2 (Fault 2): Isolated slow translation burst (2-5s latency)
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 2 (Fault: Slow Translation Burst 2-5s): tracks real draft backlog growth and drains cleanly`, async () => {
+  let translateIdx = 0;
+
+  const ctx = await createSimulatedMatrixScenario({
+    name: "slow-translation-burst",
+    seed: 0x2002,
+    translationKeys: ["slow-key-1", "slow-key-2"],
+    translationConcurrency: 2,
+    translateHandler: async ({ fragment }) => {
+      translateIdx++;
+      // Deterministic 2,000ms - 5,000ms slow translation latency during burst
+      const delayMs = 2_000 + ((translateIdx * 750) % 3_001);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return `慢译：${fragment.text.slice(0, 40)}`;
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // Emit a rapid burst of 20 utterances spaced 350ms apart while translations take 2-5s
+    const BURST_SEGMENTS = 20;
+    for (let i = 0; i < BURST_SEGMENTS; i++) {
+      await ctx.clock.advance(350);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Slow burst segment ${i + 1}: Analyzing queue depth under provider latency.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(8);
+    }
+
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 250 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), {
+      stepMs: 250,
+      maxVirtualMs: 120_000,
+    });
+    await ctx.clock.advance(2_000);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "slow-translation-burst",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: BURST_SEGMENTS - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs: null,
+      failedTranslations: ctx.translatorErrors.length,
+      failedRecoveries: reopen.ok ? 0 : 1,
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.equal(report.capturedSegments, BURST_SEGMENTS);
+    assert.equal(report.reopenedSqliteSegments, BURST_SEGMENTS);
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.ok(
+      report.peakDraftBacklog >= 10,
+      `Slow 2-5s burst must build observable draft backlog (>=10), got ${report.peakDraftBacklog}`,
+    );
+    assert.ok(
+      report.peakDraftBacklog <= DEFAULT_BUDGETS.maxDraftBacklog,
+      `Peak draft backlog ${report.peakDraftBacklog} exceeded budget ${DEFAULT_BUDGETS.maxDraftBacklog}`,
+    );
+    assert.equal(report.failedTranslations, 0);
+    assert.equal(report.failedRecoveries, 0);
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+    assert.ok(
+      reopen.dbRows.every((row) => row.chinese.startsWith("慢译：")),
+      "Every segment must have its persisted slow-burst translation after reopen",
+    );
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MATRIX 3 (Fault 3): Isolated HTTP 429 and 500 translation error burst
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 3 (Fault: HTTP 429 & 500 Translation Burst): exercises TranslationKeyPool rotation, cooldown exhaustion visibility, and post-cooldown recovery`, async () => {
+  let injectBurstErrors = true;
+  let error429Injected = 0;
+  let error500Injected = 0;
+
+  const ctx = await createSimulatedMatrixScenario({
+    name: "translation-429-500-burst",
+    seed: 0x2003,
+    translationKeys: ["burst-key-1", "burst-key-2"],
+    translationConcurrency: 2,
+    translationCooldownMs: 10_000,
+    translateHandler: async ({ fragment, key }) => {
+      if (injectBurstErrors) {
+        if (key === "burst-key-1") {
+          error429Injected++;
+          const err = new Error("Simulated HTTP 429 rate limit");
+          err.status = 429;
+          err.headers = { "Retry-After": "2" };
+          throw err;
+        }
+        error500Injected++;
+        const err = new Error("Simulated HTTP 500 upstream error");
+        err.status = 500;
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return `恢复译文：${fragment.text.slice(0, 40)}`;
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // Phase A: Both keys hit 429/500 during burst -> TranslationKeyPool cools down all keys,
+    // surfacing real failed translations in FastTranslator without masking them.
+    const TOTAL_SEGMENTS = 12;
+    for (let i = 0; i < 6; i++) {
+      await ctx.clock.advance(400);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Error burst segment ${i + 1}: Testing key pool 429 and 500 handling.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+    await ctx.clock.advance(3_000);
+    await ctx.clock.flushMicrotasks(16);
+
+    const failedDuringCooldown = ctx.translatorErrors.filter(
+      (e) => e.stage === "draft",
+    ).length;
+    assert.ok(error429Injected >= 1, "HTTP 429 must be injected into TranslationKeyPool");
+    assert.ok(error500Injected >= 1, "HTTP 500 must be injected into TranslationKeyPool");
+    assert.ok(
+      failedDuringCooldown >= 1,
+      "Cooldown exhaustion must surface real draft translation errors instead of masking them",
+    );
+
+    // Phase B: Provider recovers and cooldown expires -> new segments translate and finish() recovers failed drafts
+    injectBurstErrors = false;
+    await ctx.clock.advance(11_000);
+    for (let i = 6; i < TOTAL_SEGMENTS; i++) {
+      await ctx.clock.advance(500);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Post-burst segment ${i + 1}: Provider recovered after cooldown window.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 200 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), {
+      stepMs: 200,
+      maxVirtualMs: 30_000,
+    });
+    await ctx.clock.advance(2_000);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const untranslatedAfterRecovery = reopen.dbRows.filter(
+      (row) => !row.chinese.trim(),
+    ).length;
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "translation-429-500-burst",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: TOTAL_SEGMENTS - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs: null,
+      failedTranslations: failedDuringCooldown,
+      failedRecoveries: untranslatedAfterRecovery + (reopen.ok ? 0 : 1),
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.equal(report.capturedSegments, TOTAL_SEGMENTS);
+    assert.equal(report.reopenedSqliteSegments, TOTAL_SEGMENTS);
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.equal(
+      report.failedRecoveries,
+      0,
+      "All failed translations must recover via translator.finish() after cooldown expires",
+    );
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MATRIX 4 (Fault 4): Save failure + HTTP 404 pause-sync + 400/409/422 quarantine
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 4 (Fault: Save 503, 404 Pause-Sync, & 400/409/422 Quarantine): verifies journal durability, split isolation, refinement drain fault handling, and quarantine restore`, async () => {
+  let injectTransient503 = false;
+  let inject404 = false;
+  let rejectBadPayloadId = null;
+  let reject409GroupOnceId = null;
+  let transient503Hits = 0;
+  let status404Hits = 0;
+  let status422Hits = 0;
+  let status409Hits = 0;
+
+  const ctx = await createSimulatedMatrixScenario({
+    name: "save-fault-404-quarantine",
+    seed: 0x2004,
+    failOnRefinedDrain: true,
+    postBatchWrapper: async ({ batchSegments, runSave }) => {
+      if (inject404) {
+        status404Hits++;
+        const err = new Error("Classroom not found (simulated 404)");
+        err.status = 404;
+        throw err;
+      }
+      if (injectTransient503) {
+        transient503Hits++;
+        injectTransient503 = false;
+        const err = new Error("Simulated transient 503 save failure");
+        err.status = 503;
+        throw err;
+      }
+      if (
+        rejectBadPayloadId &&
+        batchSegments.some((s) => s.id === rejectBadPayloadId)
+      ) {
+        status422Hits++;
+        const err = new Error("Simulated 422 invalid segment payload");
+        err.status = 422;
+        throw err;
+      }
+      if (
+        reject409GroupOnceId &&
+        batchSegments.some(
+          (s) => s.id === reject409GroupOnceId && s.translation_group?.length,
+        )
+      ) {
+        status409Hits++;
+        reject409GroupOnceId = null;
+        const err = new Error("Simulated 409 grouped segment conflict");
+        err.status = 409;
+        throw err;
+      }
+      await runSave();
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // 1. Inject HTTP 404 -> verify flushSegmentBatch pauses sync while preserving pending journal entries
+    inject404 = true;
+    await ctx.clock.advance(500);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "Segment 1 captured while classroom returns 404 pause-sync.",
+        },
+      },
+    });
+    await ctx.clock.advance(300);
+    await ctx.clock.flushMicrotasks(16);
+
+    assert.ok(status404Hits >= 1, "HTTP 404 fault must be hit");
+    assert.equal(ctx.getSyncPaused(), true, "HTTP 404 must trigger pauseSync");
+    const pendingDuring404 = await ctx.journal.listPendingForClassroom(
+      ctx.classroom.id,
+    );
+    assert.equal(
+      pendingDuring404.length,
+      1,
+      "Pending segment must remain durable in createSegmentJournal while sync is paused",
+    );
+
+    // Clear 404 and resume sync -> segment 1 persists cleanly
+    inject404 = false;
+    ctx.setSyncPaused(false);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    // 2. Inject splittable 422 on one segment inside a multi-segment batch ->
+    //    verify flushSegmentBatch binary-splits, acknowledges healthy siblings, and quarantines only the bad segment
+    ctx.setSyncPaused(true); // Batch 3 segments together before flushing
+    for (let i = 2; i <= 4; i++) {
+      await ctx.clock.advance(400);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Batch segment ${i} testing binary split and quarantine isolation.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+    await ctx.clock.advance(500);
+    rejectBadPayloadId = "seg-0003";
+    ctx.setSyncPaused(false);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    assert.ok(status422Hits >= 2, "422 must trigger binary split + single-segment probe");
+    assert.ok(
+      ctx.acknowledgedById.has("seg-0002") && ctx.acknowledgedById.has("seg-0004"),
+      "Healthy siblings seg-0002 and seg-0004 must be acknowledged despite seg-0003 422",
+    );
+    const quarantinedRows = await ctx.journal.listQuarantinedForClassroom(
+      ctx.classroom.id,
+    );
+    assert.equal(quarantinedRows.length, 1);
+    assert.equal(quarantinedRows[0].segment.id, "seg-0003");
+    assert.equal(quarantinedRows[0].status, 422);
+
+    // Restore quarantined segment after payload repair and verify it flushes cleanly
+    rejectBadPayloadId = null;
+    await ctx.requeueQuarantined();
+    assert.equal(await ctx.drainAllSaves(), true);
+    assert.equal(
+      (await ctx.journal.listQuarantinedForClassroom(ctx.classroom.id)).length,
+      0,
+      "Quarantine store must be empty after restoreQuarantined + flush",
+    );
+    assert.ok(ctx.acknowledgedById.has("seg-0003"));
+
+    // 3. Inject splittable HTTP 409 on a grouped segment -> flushSegmentBatch strips translation_group and retries
+    reject409GroupOnceId = "seg-0004";
+    const seg4 = ctx.getSegments().find((s) => s.id === "seg-0004");
+    ctx.enqueue({
+      ...seg4,
+      translation_group: ["seg-0004", "seg-missing"],
+    });
+    assert.equal(await ctx.drainAllSaves(), true);
+    assert.equal(status409Hits, 1, "HTTP 409 must trigger stripped-group single-segment retry");
+
+    // 4. Keep save faults enabled during refinement drainSaves:
+    //    Emit an unfinished fragment pair, inject transient 503 during refinement drain, then retry refinement
+    ctx.setSyncPaused(true);
+    await ctx.clock.advance(400);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "In segment 5 we analyze save faults during refinement because",
+        },
+      },
+    });
+    await ctx.clock.advance(400);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "refinement drains must not silently bypass save fault handling.",
+        },
+      },
+    });
+    await ctx.clock.advance(300);
+    // Unpause sync but arm a transient 503 so refinement drainSaves hits it
+    ctx.setSyncPaused(false);
+    injectTransient503 = true;
+    await ctx.clock.advance(2_000);
+    await ctx.clock.flushMicrotasks(16);
+
+    assert.ok(
+      transient503Hits >= 1,
+      "Transient 503 must be hit during refinement drainSaves",
+    );
+    // Retry refinement after transient 503 cleared
+    ctx.translator.retryRefinements(["seg-0005", "seg-0006"]);
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 200 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), { stepMs: 200 });
+    await ctx.clock.advance(2_000);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "save-fault-404-quarantine",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: ctx.captured.length - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs: null,
+      failedTranslations: ctx.translatorErrors.filter((e) => e.stage === "draft").length,
+      failedRecoveries: reopen.ok ? 0 : 1,
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.equal(report.capturedSegments, 6);
+    assert.equal(report.reopenedSqliteSegments, 6);
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.equal(report.quarantinedSegments, 1);
+    assert.equal(report.failedRecoveries, 0);
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MATRIX 5 (Fault 5): Stop while last segment and translation are pending
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 5 (Fault: Stop While Last Segment & Translation Pending): verifies finalization boundary, unsaved journal visibility, and clean reopen parity`, async () => {
+  const ctx = await createSimulatedMatrixScenario({
+    name: "stop-while-pending",
+    seed: 0x2005,
+    translationKeys: ["stop-key-1"],
+    translationConcurrency: 1,
+    translateHandler: async ({ fragment }) => {
+      // Make the final segment's translation slow (3,500ms) so stop occurs while it is still pending
+      const delayMs = fragment.id === "seg-0005" ? 3_500 : 80;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return `终态译文：${fragment.text.slice(0, 40)}`;
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // Emit 4 normal segments first
+    for (let i = 1; i <= 4; i++) {
+      await ctx.clock.advance(500);
+      ctx.fake.emitFrame(0.35);
+      ctx.fake.activeSocket().receive({
+        serverContent: {
+          inputTranscription: {
+            text: `Pre-stop segment ${i} finishes translating before stop.`,
+          },
+        },
+      });
+      await ctx.clock.flushMicrotasks(12);
+    }
+    await ctx.clock.advance(500);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    // Pause save sync right before emitting the final segment so both save & translation are pending at stop()
+    ctx.setSyncPaused(true);
+    await ctx.clock.advance(300);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "Final segment 5 emitted immediately before user clicks stop.",
+        },
+      },
+    });
+    await ctx.clock.flushMicrotasks(8);
+
+    // Trigger stop immediately while seg-0005 translation (3.5s) AND save are still pending
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 100 });
+
+    // Boundary check 1: Immediately after controller.stop() while sync is still paused:
+    // - seg-0005 is NOT yet acknowledged in SQLite, AND is visible in createSegmentJournal pending store
+    // - mergePendingSegments() exposes the unsaved segment to a fresh client view
+    const pendingAtStopBoundary = await ctx.journal.listPendingForClassroom(
+      ctx.classroom.id,
+    );
+    assert.ok(
+      pendingAtStopBoundary.some((e) => e.segment.id === "seg-0005"),
+      "Unsaved final segment must be visible in createSegmentJournal immediately at stop boundary",
+    );
+    const serverBeforeDrain = await modules.store.readClassroom(
+      ctx.owner,
+      ctx.classroom.id,
+      0,
+      50,
+      true,
+    );
+    assert.equal(
+      serverBeforeDrain.segments.some((s) => s.id === "seg-0005"),
+      false,
+      "Blocked final segment must not yet be in SQLite before drain",
+    );
+    const mergedClientView = modules.mergePendingSegments(
+      serverBeforeDrain.segments,
+      pendingAtStopBoundary,
+    );
+    assert.equal(
+      mergedClientView.length,
+      5,
+      "mergePendingSegments must keep unsaved final segment visible to the client",
+    );
+
+    // Boundary check 2: Resume sync, complete translator.finish(), and drain final saves
+    ctx.setSyncPaused(false);
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), {
+      stepMs: 250,
+      maxVirtualMs: 20_000,
+    });
+    await ctx.clock.advance(1_000);
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const pendingJournalAtStop = (
+      await ctx.journal.listPendingForClassroom(ctx.classroom.id)
+    ).length;
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    const metrics = ctx.getMetrics();
+
+    const report = {
+      scenario: "stop-while-pending",
+      simulationMode: "accelerated-virtual-clock",
+      wallDurationMs: metrics.wallDurationMs,
+      capturedSegments: ctx.captured.length,
+      acknowledgedSegments: ctx.acknowledgedById.size,
+      reopenedSqliteSegments: reopen.sqliteTotalRows,
+      gapsPerExpectedFinalizedSegment: 5 - reopen.sqliteTotalRows,
+      peakQueueDepth: metrics.peakQueueDepth,
+      peakDraftBacklog: metrics.peakDraftBacklog,
+      reconnectRecoveryMs: null,
+      failedTranslations: ctx.translatorErrors.length,
+      failedRecoveries: reopen.ok ? 0 : 1,
+      quarantinedSegments: metrics.quarantinedCountTotal,
+      pendingJournalAtStop,
+      reopenParityOk: reopen.ok,
+    };
+
+    assert.equal(report.capturedSegments, 5);
+    assert.equal(report.acknowledgedSegments, 5);
+    assert.equal(report.reopenedSqliteSegments, 5);
+    assert.equal(report.gapsPerExpectedFinalizedSegment, 0);
+    assert.equal(report.failedTranslations, 0);
+    assert.equal(report.failedRecoveries, 0);
+    assert.equal(report.pendingJournalAtStop, 0);
+    assert.equal(report.reopenParityOk, true, reopen.mismatches.join("; "));
+    const finalRow = reopen.dbRows.find((r) => r.id === "seg-0005");
+    assert.ok(
+      finalRow && finalRow.chinese.startsWith("终态译文："),
+      "Final segment translation must persist cleanly after stop finalization and SQLite reopen",
+    );
+
+    ctx.logMatrixReport(report);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+

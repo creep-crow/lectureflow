@@ -77,7 +77,7 @@ jobs:
         run: npm test
 
   endurance-tests:
-    name: Endurance Suite (${{ matrix.os }})
+    name: Simulated Endurance Suite (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -101,7 +101,7 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
-      - name: Run accelerated 2.5-hour endurance suite
+      - name: Run accelerated simulated endurance & interruption-matrix suite
         run: npm run test:endurance
 
   mcp-smoke:

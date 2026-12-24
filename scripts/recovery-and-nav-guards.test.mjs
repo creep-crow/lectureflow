@@ -201,6 +201,34 @@ test("guardClassroomLeave enforces busy state alongside recording, translationPe
   assert.match(blocked[0], /正在加载课堂数据/);
 });
 
+test("guardClassroomLeave blocks leaving while summaryGenerating is true", () => {
+  const blocked = [];
+  let savesFlushed = false;
+  let notesFlushed = false;
+  const allowed = guardClassroomLeave({
+    recording: false,
+    busy: false,
+    summaryGenerating: true,
+    unsaved: 0,
+    translationPending: 0,
+    hasPendingNotes: () => true,
+    flushSaves: async () => {
+      savesFlushed = true;
+      return true;
+    },
+    flushNotes: async () => {
+      notesFlushed = true;
+      return true;
+    },
+    onBlocked: (msg) => blocked.push(msg),
+  });
+  assert.equal(allowed, false);
+  assert.equal(savesFlushed, false);
+  assert.equal(notesFlushed, false);
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0], /正在生成课堂总结/);
+});
+
 test("NavigationGuardProvider and AppShell mark header links aria-disabled and locked when navigationLocked is true", () => {
   const lockedHtml = renderToStaticMarkup(
     React.createElement(
