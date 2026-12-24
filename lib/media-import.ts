@@ -379,18 +379,13 @@ export function slicePcmIntoChunks(
   const totalSamples = Math.floor(pcm.byteLength / IMPORT_BYTES_PER_SAMPLE);
   if (totalSamples <= 0) return [];
 
-  const minTailSamples = Math.max(
-    2,
-    Math.round(IMPORT_MIN_TAIL_SECONDS * sampleRate),
-  );
-
   const rawSlices: Omit<MediaPcmChunk, "total">[] = [];
   let startSample = 0;
   let index = 0;
   while (startSample < totalSamples) {
     const endSample = Math.min(totalSamples, startSample + windowSamples);
-    if (index > 0 && endSample - startSample <= overlapSamples + minTailSamples) {
-      // Remaining audio is already covered by the previous chunk's tail.
+    if (index > 0 && endSample - startSample <= overlapSamples) {
+      // Remaining audio is already fully covered by the previous chunk.
       break;
     }
     const byteStart = startSample * IMPORT_BYTES_PER_SAMPLE;
@@ -452,6 +447,7 @@ export type ImportPhase =
   | "transcribing"
   | "translating"
   | "completed"
+  | "partial"
   | "cancelled"
   | "error";
 
@@ -470,13 +466,28 @@ export type ImportProgressEvent = {
   totalChunks: number;
   retrying?: boolean;
   classroomId?: string;
+  /** Segments acknowledged by POST /api/classrooms/[id]/segments. */
   savedSegments: number;
+  /** Segments transcribed locally and queued for sync, not yet acknowledged. */
+  queuedSegments?: number;
+  /** Segments whose draft or refinement translation failed. */
+  failedTranslations?: number;
+  /** Total segments transcribed so far. */
+  transcribedSegments?: number;
   preview?: ImportPreview;
 };
 
 export type ImportRunResult = {
   classroomId: string | null;
+  phase: "completed" | "partial" | "cancelled";
+  /** Segments acknowledged by POST /api/classrooms/[id]/segments. */
   savedSegments: number;
+  /** Segments still queued for sync and not yet acknowledged by the server. */
+  queuedSegments: number;
+  /** Segments whose draft or refinement translation failed. */
+  failedTranslations: number;
+  /** Total segments transcribed during this import run. */
+  transcribedSegments: number;
   cancelled: boolean;
 };
 
@@ -541,6 +552,7 @@ export async function transcribeMediaChunks(
   } = options;
 
   let lastTranscript = "";
+  let overlapAnchor = "";
   let completedChunks = 0;
   let emittedCount = 0;
   const totalChunks = chunks.length;
@@ -640,13 +652,17 @@ export async function transcribeMediaChunks(
 
     completedChunks++;
     const raw = (rawResult ?? "").trim();
-    if (raw) {
+    if (!raw) {
+      // Silence invalidates boundary overlap with subsequent speech windows.
+      overlapAnchor = "";
+    } else {
       const deduped =
-        chunk.hasOverlap && lastTranscript
-          ? trimOverlap(lastTranscript, raw)
+        chunk.hasOverlap && overlapAnchor
+          ? trimOverlap(overlapAnchor, raw)
           : raw;
       if (deduped) {
         lastTranscript = raw;
+        overlapAnchor = raw;
         emittedCount++;
         await onChunkTranscript?.({
           text: deduped,
@@ -654,6 +670,8 @@ export async function transcribeMediaChunks(
           chunkIndex: i + 1,
           totalChunks,
         });
+      } else {
+        overlapAnchor = "";
       }
     }
 

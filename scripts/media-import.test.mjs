@@ -240,6 +240,47 @@ test("slicePcmIntoChunks creates 18s windows with 1s overlap strictly under 800,
   assert.equal(shortChunks.length, 1);
   assert.equal(shortChunks[0].offsetMs, 0);
   assert.equal(shortChunks[0].hasOverlap, false);
+
+  // 18.1s audio must include the short 0.1s tail rather than truncating at 18s
+  const eighteenPointOneSamples = Math.round(18.1 * IMPORT_SAMPLE_RATE);
+  const tailChunks = slicePcmIntoChunks(
+    new Uint8Array(eighteenPointOneSamples * 2),
+  );
+  assert.equal(tailChunks.length, 2);
+  assert.equal(tailChunks[0].startSample, 0);
+  assert.equal(tailChunks[0].endSample, IMPORT_CHUNK_SECONDS * IMPORT_SAMPLE_RATE);
+  assert.equal(tailChunks[1].offsetMs, 17000);
+  assert.equal(tailChunks[1].hasOverlap, true);
+  assert.equal(tailChunks[1].endSample, eighteenPointOneSamples);
+});
+
+test("transcribeMediaChunks invalidates overlap after silence so repeated utterances are preserved", async () => {
+  const pcm = new Uint8Array(40 * IMPORT_BYTES_PER_SECOND);
+  const chunks = slicePcmIntoChunks(pcm);
+  assert.equal(chunks.length, 3);
+
+  const responses = ["We hold this truth.", "", "We hold this truth."];
+  let callIndex = 0;
+  const emitted = [];
+
+  const summary = await transcribeMediaChunks({
+    chunks,
+    transcribe: async () => responses[callIndex++],
+    onChunkTranscript: (result) => {
+      emitted.push(result);
+    },
+  });
+
+  assert.equal(summary.cancelled, false);
+  assert.equal(summary.completedChunks, 3);
+  assert.equal(summary.emittedCount, 2);
+  assert.deepEqual(
+    emitted.map((e) => ({ offsetMs: e.offsetMs, text: e.text })),
+    [
+      { offsetMs: 0, text: "We hold this truth." },
+      { offsetMs: 34000, text: "We hold this truth." },
+    ],
+  );
 });
 
 test("transcribeMediaChunks deduplicates overlap, passes prior context, retries transient errors, and supports clean abort", async () => {
@@ -350,3 +391,539 @@ test("transcribeMediaChunks deduplicates overlap, passes prior context, retries 
   );
   assert.equal(authCalls, 1);
 });
+
+async function loadRecordsMediaImport() {
+  const typesUrl = asModule(await compile("../lib/classroom-types.ts"));
+  const pollingUrl = asModule(await compile("../lib/classroom-polling.ts"));
+  const semanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
+  const clientUrl = asModule(
+    (await compile("../lib/classroom-client.ts"))
+      .replace('from "./classroom-types"', "from " + JSON.stringify(typesUrl))
+      .replace('from "./classroom-polling"', "from " + JSON.stringify(pollingUrl))
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticUrl),
+      ),
+  );
+  const streamUrl = asModule(await compile("../lib/translation-stream.ts"));
+  const translationClientUrl = asModule(
+    (await compile("../lib/translation-client.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
+      .replace(
+        'from "./translation-stream"',
+        "from " + JSON.stringify(streamUrl),
+      ),
+  );
+  const zodUrl = import.meta.resolve("zod");
+  const translationConfigUrl = asModule(
+    (await compile("../lib/translation-config.ts")).replaceAll(
+      'from "zod"',
+      "from " + JSON.stringify(zodUrl),
+    ),
+  );
+  const prefsUrl = asModule(
+    (await compile("../lib/connection-preferences.ts")).replaceAll(
+      'from "./translation-config"',
+      "from " + JSON.stringify(translationConfigUrl),
+    ),
+  );
+  const keyPoolUrl = asModule(
+    (await compile("../lib/translation-key-pool.ts")).replace(
+      'from "./retry-after"',
+      "from " + JSON.stringify(retryAfterUrl),
+    ),
+  );
+  const saveQueueUrl = asModule(await compile("../lib/save-queue.ts"));
+  const segmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
+  const fastTranslationUrl = asModule(
+    (await compile("../lib/fast-translation.ts"))
+      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl))
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticUrl),
+      ),
+  );
+  const mediaImportUrl = asModule(
+    (await compile("../lib/media-import.ts"))
+      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
+      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
+  );
+  const recordsImportCode = (await compile("../lib/records-media-import.ts"))
+    .replace('from "@/lib/classroom-client"', "from " + JSON.stringify(clientUrl))
+    .replace(
+      'from "@/lib/connection-preferences"',
+      "from " + JSON.stringify(prefsUrl),
+    )
+    .replace(
+      'from "@/lib/fast-translation"',
+      "from " + JSON.stringify(fastTranslationUrl),
+    )
+    .replace(
+      'from "@/lib/media-import"',
+      "from " + JSON.stringify(mediaImportUrl),
+    )
+    .replace('from "@/lib/save-queue"', "from " + JSON.stringify(saveQueueUrl))
+    .replace(
+      'from "@/lib/segment-sync"',
+      "from " + JSON.stringify(segmentSyncUrl),
+    )
+    .replace(
+      'from "@/lib/translation-client"',
+      "from " + JSON.stringify(translationClientUrl),
+    )
+    .replace(
+      'from "@/lib/translation-config"',
+      "from " + JSON.stringify(translationConfigUrl),
+    )
+    .replace(
+      'from "@/lib/translation-key-pool"',
+      "from " + JSON.stringify(keyPoolUrl),
+    );
+  return import(asModule(recordsImportCode));
+}
+
+function createFakeAudioEnv(durationSeconds = 2) {
+  const origAudioContext = globalThis.AudioContext;
+  const origOfflineAudioContext = globalThis.OfflineAudioContext;
+
+  class MockAudioContext {
+    async decodeAudioData() {
+      return {
+        duration: durationSeconds,
+        length: Math.round(durationSeconds * 48000),
+        sampleRate: 48000,
+      };
+    }
+    async close() {}
+  }
+
+  class MockOfflineAudioContext {
+    constructor(_channels, length) {
+      this._length = length;
+      this.destination = {};
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {} };
+    }
+    async startRendering() {
+      return { getChannelData: () => new Float32Array(this._length) };
+    }
+  }
+
+  globalThis.AudioContext = MockAudioContext;
+  globalThis.OfflineAudioContext = MockOfflineAudioContext;
+
+  return {
+    file: {
+      name: "lecture.mp3",
+      size: 2048,
+      type: "audio/mpeg",
+      async arrayBuffer() {
+        return new Uint8Array([1, 2, 3, 4]).buffer;
+      },
+    },
+    restore() {
+      globalThis.AudioContext = origAudioContext;
+      globalThis.OfflineAudioContext = origOfflineAudioContext;
+    },
+  };
+}
+
+const baseImportSettings = {
+  geminiKey: "test-gemini-key",
+  deepseekKey: "test-trans-key",
+  translationKeys: ["test-trans-key"],
+  chunkModel: "gemini-2.5-flash",
+  translationModel: "deepseek-chat",
+  translationUrl: "",
+  translationProtocol: "openai",
+  translationStream: false,
+  translationThinking: false,
+  translationThinkingControl: false,
+  translationConcurrency: 1,
+};
+
+test("runRecordsMediaImport waits for queueSave ack before reporting savedSegments, fails cleanly on 503, tracks failed translations, and honors 180s thinking-mode timeout", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origTimeout = AbortSignal.timeout;
+  const env = createFakeAudioEnv(2);
+
+  try {
+    // 1. Verify onProgress never reports savedSegments > 0 while POST /segments is still in flight.
+    let releaseSave;
+    const savePending = new Promise((resolve) => {
+      releaseSave = resolve;
+    });
+    const eventsBeforeAck = [];
+    const allEvents = [];
+    let saveAcked = false;
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "cls-rec-1", title: "Rec" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Linear algebra starts here." }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-1/segments") {
+        if (!saveAcked) {
+          await savePending;
+          saveAcked = true;
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ translation: "线性代数从这里开始。" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate/segments") {
+        return new Response(JSON.stringify({ groups: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const runPromise = runRecordsMediaImport({
+      file: env.file,
+      title: "Rec",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: (ev) => {
+        allEvents.push(ev);
+        if (!saveAcked) {
+          eventsBeforeAck.push(ev);
+        }
+      },
+    });
+
+    // Wait until onChunkTranscript has queued the save and emitted pre-ack progress.
+    const waitDeadline = Date.now() + 2000;
+    while (
+      !eventsBeforeAck.some((e) => (e.queuedSegments ?? 0) > 0) &&
+      Date.now() < waitDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(
+      eventsBeforeAck.some((e) => (e.queuedSegments ?? 0) === 1),
+      "expected queuedSegments=1 while POST /segments is in flight",
+    );
+    assert.ok(
+      eventsBeforeAck.every((e) => e.savedSegments === 0),
+      "savedSegments must remain 0 before queueSave finishes",
+    );
+
+    releaseSave();
+    const okResult = await runPromise;
+    assert.equal(okResult.phase, "completed");
+    assert.equal(okResult.savedSegments, 1);
+    assert.equal(okResult.queuedSegments, 0);
+    assert.equal(okResult.failedTranslations, 0);
+
+    // 2. 503 on /segments must never report savedSegments=1 and must reject.
+    const failedEvents = [];
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "cls-rec-503", title: "Rec" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(JSON.stringify({ text: "Offline segment." }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-rec-503/segments") {
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Rec",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => failedEvents.push(ev),
+        }),
+      /offline/,
+    );
+    assert.ok(
+      failedEvents.every((e) => e.savedSegments === 0),
+      "savedSegments must remain 0 when /segments returns 503",
+    );
+
+    // 3. Saved English + failed draft translation reports phase='partial' with failedTranslations=1.
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "cls-rec-tr", title: "Rec" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(JSON.stringify({ text: "Quantum mechanics basics." }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-rec-tr/segments") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "Upstream translation failed" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const partialResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Rec",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    assert.equal(partialResult.phase, "partial");
+    assert.equal(partialResult.savedSegments, 1);
+    assert.equal(partialResult.queuedSegments, 0);
+    assert.equal(partialResult.failedTranslations, 1);
+    assert.equal(partialResult.transcribedSegments, 1);
+
+    // 4. Non-streaming thinking mode applies the 180000ms timeout budget on refine (aligned with #83).
+    const seenAllTimeouts = [];
+    const refineInits = [];
+    AbortSignal.timeout = (ms) => {
+      seenAllTimeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    };
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "cls-rec-think", title: "Think" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "First sentence for thinking. Second sentence for thinking." }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-think/segments") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({
+            translation: "思考模式测试句。",
+            fidelityPassed: false,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        refineInits.push(init);
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: [
+              {
+                ids: body.fragments.map((f) => f.id),
+                translation: "思考模式精修译文。",
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const thinkResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Think",
+      settings: {
+        ...baseImportSettings,
+        translationStream: false,
+        translationThinking: true,
+      },
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    assert.equal(thinkResult.phase, "completed");
+    assert.ok(refineInits.length >= 1, "expected refine request to run");
+    assert.ok(
+      seenAllTimeouts.includes(180000),
+      `expected 180000ms timeout budget for thinking-mode non-streaming refine, saw: ${JSON.stringify(seenAllTimeouts)}`,
+    );
+    for (const init of refineInits) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(init, "timeoutMs"),
+        false,
+        "timeoutMs must be stripped before fetch()",
+      );
+    }
+  } finally {
+    AbortSignal.timeout = origTimeout;
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("ImportMediaDialog status copy distinguishes acknowledged saves, queued sync, and failed translation", async () => {
+  const source = await readFile(
+    new URL("../components/import-media-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  // Extract pure helper functions via minimal stubbed import
+  const noopStub = asModule(`
+    export function useRef(v) { return { current: v }; }
+    export function useState(v) { return [v, () => {}]; }
+    export const AlertCircle = () => null;
+    export const CheckCircle2 = () => null;
+    export const FileAudio = () => null;
+    export const FileVideo = () => null;
+    export const Loader2 = () => null;
+    export const Settings2 = () => null;
+    export const Upload = () => null;
+    export const Dialog = () => null;
+    export const DialogContent = () => null;
+    export const DialogDescription = () => null;
+    export const DialogTitle = () => null;
+    export const formatTime = () => "00:00";
+    export const toRecoveryError = (e) => ({ message: String(e) });
+  `);
+  const mediaImportUrl = asModule(
+    (await compile("../lib/media-import.ts"))
+      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
+      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
+  );
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  // Strip JSX component body by evaluating just the exported helper functions
+  const helpersOnly = compiled.slice(
+    0,
+    compiled.indexOf("export function ImportMediaDialog"),
+  )
+    .replaceAll('from "react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "lucide-react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/components/ui/dialog"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-types"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/media-import"', "from " + JSON.stringify(mediaImportUrl));
+
+  const { progressStatusCopy, progressWarningNotice } = await import(
+    asModule(helpersOnly)
+  );
+
+  const queuedOnly = {
+    phase: "partial",
+    completedChunks: 1,
+    currentChunk: 1,
+    totalChunks: 1,
+    savedSegments: 0,
+    queuedSegments: 1,
+    failedTranslations: 0,
+    transcribedSegments: 1,
+  };
+  assert.match(progressStatusCopy(queuedOnly), /待同步 1 段/);
+  assert.doesNotMatch(progressStatusCopy(queuedOnly), /已确认保存/);
+  assert.match(progressWarningNotice(queuedOnly), /本地同步队列/);
+
+  const mixed = {
+    phase: "partial",
+    completedChunks: 2,
+    currentChunk: 2,
+    totalChunks: 2,
+    savedSegments: 2,
+    queuedSegments: 1,
+    failedTranslations: 1,
+    transcribedSegments: 3,
+  };
+  assert.match(progressStatusCopy(mixed), /已确认保存 2 段/);
+  assert.match(progressStatusCopy(mixed), /待同步 1 段/);
+  assert.match(progressStatusCopy(mixed), /翻译失败 1 段/);
+  assert.match(progressWarningNotice(mixed), /同步.*翻译/);
+
+  const translationOnly = {
+    phase: "partial",
+    completedChunks: 1,
+    currentChunk: 1,
+    totalChunks: 1,
+    savedSegments: 1,
+    queuedSegments: 0,
+    failedTranslations: 1,
+    transcribedSegments: 1,
+  };
+  assert.match(progressStatusCopy(translationOnly), /已确认保存 1 段/);
+  assert.match(progressStatusCopy(translationOnly), /翻译失败 1 段/);
+  assert.match(progressWarningNotice(translationOnly), /重试翻译/);
+});
+

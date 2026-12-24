@@ -3386,6 +3386,11 @@ details summary {
   color: var(--primary);
 }
 
+.import-warn-icon {
+  flex-shrink: 0;
+  color: #a66212;
+}
+
 .import-progress-percent {
   font-size: 12.5px;
   font-weight: 600;
@@ -3413,8 +3418,44 @@ details summary {
   background: var(--destructive);
 }
 
+.import-progress-fill.is-warning {
+  background: #b56c16;
+}
+
 .import-progress-fill.is-cancelled {
   background: #8a7352;
+}
+
+.import-status-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.import-status-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.import-status-chip.is-saved {
+  background: #e3f3eb;
+  color: #165442;
+}
+
+.import-status-chip.is-queued {
+  background: #fdf2de;
+  color: #8a510c;
+}
+
+.import-status-chip.is-failed {
+  background: #fdeceb;
+  color: #9f2d2d;
 }
 
 .import-preview-card {

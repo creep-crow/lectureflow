@@ -456,6 +456,9 @@ async function mountUseClassroom({
   readFullClassroomImpl,
   enablePollingControl = false,
   useRealNotesAutosave = false,
+  saveQueueModuleUrl,
+  mediaImportModuleUrl,
+  fastTranslationModuleUrl,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -827,7 +830,7 @@ async function mountUseClassroom({
     ['from "@/lib/gemini-failover"', `from ${JSON.stringify(failoverStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
-    ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+    ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportModuleUrl ?? mediaImportStubUrl)}`],
     ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
     [
       'from "@/lib/connection-preferences"',
@@ -841,7 +844,7 @@ async function mountUseClassroom({
       'from "@/lib/translation-client"',
       `from ${JSON.stringify(translationClientStubUrl)}`,
     ],
-    ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueStubUrl)}`],
+    ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueModuleUrl ?? saveQueueStubUrl)}`],
     [
       'from "@/lib/segment-journal"',
       `from ${JSON.stringify(segmentJournalStubUrl)}`,
@@ -856,7 +859,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/fast-translation"',
-      `from ${JSON.stringify(fastTranslationStubUrl)}`,
+      `from ${JSON.stringify(fastTranslationModuleUrl ?? fastTranslationStubUrl)}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -2652,5 +2655,164 @@ test("abortStandby() clears handoffInProgress and starts reconnect() if active a
   } finally {
     await live.cleanup();
     env.restore();
+  }
+});
+
+test("useClassroom importMedia with real save queue reports partial (not completed) and savedSegments=0 on /segments 503, and reports failedTranslations on translation error", async () => {
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const oneChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(32000),
+        sampleRate: 16000,
+        durationSeconds: 1,
+        sampleCount: 16000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 1,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm,
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
+      const text = await transcribe("AAAA", undefined, undefined);
+      if (text.trim()) {
+        await onChunkTranscript?.({
+          text: text.trim(),
+          offsetMs: 0,
+          chunkIndex: 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
+      return { completedChunks: 1, totalChunks: 1, emittedCount: 1, cancelled: false };
+    }
+  `);
+
+  // Case 1: Real hook + real save queue + 1 transcribed segment + 503 on /segments
+  const h503 = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: oneChunkMediaImportUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return { id: "cls-503", title: "Offline Import", notes: "", revision: 1 };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (path === "/api/gemini/transcribe") {
+        return { text: "One transcribed segment." };
+      }
+      if (path === "/api/classrooms/cls-503/segments") {
+        const err = new Error("offline");
+        err.status = 503;
+        throw err;
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await tick();
+    const events503 = [];
+    const result503 = await h503.current.importMedia({
+      file: { name: "lecture.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Offline Import",
+      destination: "new",
+      onProgress: (ev) => events503.push(ev),
+    });
+    await tick();
+
+    assert.equal(result503.phase, "partial", "503 on /segments must not return phase='completed'");
+    assert.equal(result503.savedSegments, 0, "503 on /segments must report savedSegments=0");
+    assert.equal(result503.queuedSegments, 1, "503 on /segments must report queuedSegments=1");
+    assert.equal(result503.transcribedSegments, 1);
+    assert.equal(result503.cancelled, false);
+    assert.equal(h503.current.unsaved, 1, "real save queue must still hold 1 unsaved segment");
+    assert.match(h503.current.error, /offline/);
+    assert.equal(events503.at(-1)?.phase, "partial");
+    assert.equal(events503.at(-1)?.savedSegments, 0);
+    assert.equal(events503.at(-1)?.queuedSegments, 1);
+  } finally {
+    h503.unmount();
+  }
+
+  // Case 2: Real hook + real save queue + 200 on /segments + translation failure
+  const failingTranslatorUrl = asModule(`
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        this.ids = [];
+      }
+      append(f) {
+        this.ids.push(f.id);
+      }
+      async finish() {
+        if (this.ids.length) {
+          this.opts.onError("翻译服务异常", this.ids, "draft");
+        }
+      }
+      retry() {}
+      dispose() {}
+    }
+    export function applyRefinement(rows) { return rows; }
+    export function snapshotMatches() { return true; }
+  `);
+
+  const hTranslateFail = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: oneChunkMediaImportUrl,
+    fastTranslationModuleUrl: failingTranslatorUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return { id: "cls-tr-fail", title: "Translate Fail", notes: "", revision: 1 };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (path === "/api/gemini/transcribe") {
+        return { text: "Segment saved but translation fails." };
+      }
+      if (path === "/api/classrooms/cls-tr-fail/segments") {
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await tick();
+    const eventsTr = [];
+    const resultTr = await hTranslateFail.current.importMedia({
+      file: { name: "lecture.mp3", size: 1024, type: "audio/mpeg" },
+      title: "Translate Fail",
+      destination: "new",
+      onProgress: (ev) => eventsTr.push(ev),
+    });
+    await tick();
+
+    assert.equal(resultTr.phase, "partial");
+    assert.equal(resultTr.savedSegments, 1);
+    assert.equal(resultTr.queuedSegments, 0);
+    assert.equal(resultTr.failedTranslations, 1);
+    assert.equal(resultTr.transcribedSegments, 1);
+    assert.equal(hTranslateFail.current.unsaved, 0);
+    assert.equal(eventsTr.at(-1)?.phase, "partial");
+    assert.equal(eventsTr.at(-1)?.savedSegments, 1);
+    assert.equal(eventsTr.at(-1)?.failedTranslations, 1);
+  } finally {
+    hTranslateFail.unmount();
   }
 });

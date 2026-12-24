@@ -53,7 +53,7 @@ export type ImportMediaDialogProps = {
   onOpenClassroom?: (classroomId: string) => void;
 };
 
-type ProgressState = {
+export type ImportProgressState = {
   phase: ImportPhase;
   durationSeconds?: number;
   completedChunks: number;
@@ -62,18 +62,24 @@ type ProgressState = {
   retrying?: boolean;
   classroomId?: string;
   savedSegments: number;
+  queuedSegments: number;
+  failedTranslations: number;
+  transcribedSegments: number;
   preview?: ImportPreview;
 };
 
-const INITIAL_PROGRESS: ProgressState = {
+const INITIAL_PROGRESS: ImportProgressState = {
   phase: "idle",
   completedChunks: 0,
   currentChunk: 0,
   totalChunks: 0,
   savedSegments: 0,
+  queuedSegments: 0,
+  failedTranslations: 0,
+  transcribedSegments: 0,
 };
 
-function computeProgressPercent(progress: ProgressState): number {
+function computeProgressPercent(progress: ImportProgressState): number {
   switch (progress.phase) {
     case "idle":
       return 0;
@@ -87,6 +93,7 @@ function computeProgressPercent(progress: ProgressState): number {
     case "translating":
       return 96;
     case "completed":
+    case "partial":
       return 100;
     case "cancelled":
     case "error":
@@ -100,7 +107,21 @@ function computeProgressPercent(progress: ProgressState): number {
   }
 }
 
-function progressStatusCopy(progress: ProgressState): string {
+function buildOutcomeBreakdown(progress: ImportProgressState): string[] {
+  const parts: string[] = [];
+  if (progress.savedSegments > 0) {
+    parts.push(`已确认保存 ${progress.savedSegments} 段`);
+  }
+  if (progress.queuedSegments > 0) {
+    parts.push(`待同步 ${progress.queuedSegments} 段`);
+  }
+  if (progress.failedTranslations > 0) {
+    parts.push(`翻译失败 ${progress.failedTranslations} 段`);
+  }
+  return parts;
+}
+
+export function progressStatusCopy(progress: ImportProgressState): string {
   switch (progress.phase) {
     case "decoding":
       return "正在浏览器本地解码并重采样至 16 kHz 单声道…";
@@ -115,19 +136,43 @@ function progressStatusCopy(progress: ProgressState): string {
       return "转写完成 · 正在整理中文译文并保存课堂记录…";
     case "completed":
       return progress.savedSegments > 0
-        ? `导入完成 · 共保存 ${progress.savedSegments} 段双语记录`
+        ? `导入完成 · 已确认保存 ${progress.savedSegments} 段双语记录`
         : "导入完成 · 未检测到可识别的英文语音";
-    case "cancelled":
-      return progress.savedSegments > 0
-        ? `已取消导入 · 已保留已保存的 ${progress.savedSegments} 段内容`
+    case "partial": {
+      const breakdown = buildOutcomeBreakdown(progress);
+      return breakdown.length > 0
+        ? `导入已完成（存在待处理项）· ${breakdown.join(" · ")}`
+        : "导入已完成（存在待处理项）";
+    }
+    case "cancelled": {
+      const breakdown = buildOutcomeBreakdown(progress);
+      return breakdown.length > 0
+        ? `已取消导入 · ${breakdown.join(" · ")}`
         : "已取消导入";
-    case "error":
-      return progress.savedSegments > 0
-        ? `导入中断 · 已保留已保存的 ${progress.savedSegments} 段内容`
+    }
+    case "error": {
+      const breakdown = buildOutcomeBreakdown(progress);
+      return breakdown.length > 0
+        ? `导入中断 · ${breakdown.join(" · ")}`
         : "导入失败";
+    }
     default:
       return "";
   }
+}
+
+export function progressWarningNotice(progress: ImportProgressState): string {
+  if (progress.phase !== "partial") return "";
+  if (progress.queuedSegments > 0 && progress.failedTranslations > 0) {
+    return "部分片段尚未确认保存到服务端，已暂存本地同步队列，另有部分译文生成失败。原文均已保留，请在恢复网络后重试同步或重试翻译。";
+  }
+  if (progress.queuedSegments > 0) {
+    return "部分片段因网络或服务异常尚未确认保存，已暂存本地同步队列。请在恢复连接后点击重试同步。";
+  }
+  if (progress.failedTranslations > 0) {
+    return "原文已确认保存，但部分片段中文译文生成失败。可在课堂中点击重试翻译。";
+  }
+  return "部分内容尚未完成服务端确认，请在课堂中检查并重试。";
 }
 
 export function ImportMediaDialog({
@@ -150,7 +195,7 @@ export function ImportMediaDialog({
   const [destination, setDestination] = useState<ImportDestination>("new");
   const [dragging, setDragging] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const [progress, setProgress] = useState<ProgressState>(INITIAL_PROGRESS);
+  const [progress, setProgress] = useState<ImportProgressState>(INITIAL_PROGRESS);
   const [lastResult, setLastResult] = useState<ImportRunResult | null>(null);
 
   const isRunning =
@@ -232,25 +277,31 @@ export function ImportMediaDialog({
             retrying: event.retrying,
             classroomId: event.classroomId,
             savedSegments: event.savedSegments,
+            queuedSegments: event.queuedSegments ?? 0,
+            failedTranslations: event.failedTranslations ?? 0,
+            transcribedSegments: event.transcribedSegments ?? event.savedSegments,
             preview: event.preview,
           });
         },
       });
       setLastResult(result);
-      if (result.cancelled) {
-        setProgress((prev) => ({
-          ...prev,
-          phase: "cancelled",
-          classroomId: result.classroomId ?? prev.classroomId,
-          savedSegments: result.savedSegments,
-        }));
-      } else {
-        setProgress((prev) => ({
-          ...prev,
-          phase: "completed",
-          classroomId: result.classroomId ?? prev.classroomId,
-          savedSegments: result.savedSegments,
-        }));
+      const nextPhase: ImportPhase = result.cancelled
+        ? "cancelled"
+        : result.phase === "partial" ||
+            result.queuedSegments > 0 ||
+            result.failedTranslations > 0
+          ? "partial"
+          : "completed";
+      setProgress((prev) => ({
+        ...prev,
+        phase: nextPhase,
+        classroomId: result.classroomId ?? prev.classroomId,
+        savedSegments: result.savedSegments,
+        queuedSegments: result.queuedSegments,
+        failedTranslations: result.failedTranslations,
+        transcribedSegments: result.transcribedSegments,
+      }));
+      if (nextPhase === "completed" || nextPhase === "partial") {
         onCompleted?.(result);
       }
     } catch (err) {
@@ -266,11 +317,24 @@ export function ImportMediaDialog({
 
   const percent = computeProgressPercent(progress);
   const statusText = progressStatusCopy(progress);
+  const warningNotice = progressWarningNotice(progress);
   const showProgress = progress.phase !== "idle";
+  const showStatusMetrics =
+    showProgress &&
+    (progress.savedSegments > 0 ||
+      progress.queuedSegments > 0 ||
+      progress.failedTranslations > 0);
   const preview = progress.preview;
   const resolvedChinese = preview
     ? resolvePreviewChinese?.(preview.segmentId) || preview.chinese
     : "";
+  const previewChineseText = resolvedChinese
+    ? resolvedChinese
+    : isRunning
+      ? "正在生成中文译文…"
+      : progress.failedTranslations > 0
+        ? "中文译文生成失败，可在课堂中重试翻译"
+        : "暂无中文译文";
 
   const startDisabled =
     !selectedFile ||
@@ -508,6 +572,13 @@ export function ImportMediaDialog({
                       aria-hidden="true"
                     />
                   )}
+                  {progress.phase === "partial" && (
+                    <AlertCircle
+                      size={14}
+                      className="import-warn-icon"
+                      aria-hidden="true"
+                    />
+                  )}
                   <span>{statusText}</span>
                 </span>
                 <span className="import-progress-percent">{percent}%</span>
@@ -525,13 +596,42 @@ export function ImportMediaDialog({
                     "import-progress-fill " +
                     (progress.phase === "error"
                       ? "is-error"
-                      : progress.phase === "cancelled"
-                        ? "is-cancelled"
-                        : "")
+                      : progress.phase === "partial"
+                        ? "is-warning"
+                        : progress.phase === "cancelled"
+                          ? "is-cancelled"
+                          : "")
                   }
                   style={{ width: `${percent}%` }}
                 />
               </div>
+
+              {showStatusMetrics && (
+                <div className="import-status-metrics" aria-label="导入保存与翻译状态">
+                  <span className="import-status-chip is-saved">
+                    已确认保存 {progress.savedSegments} 段
+                  </span>
+                  {progress.queuedSegments > 0 && (
+                    <span className="import-status-chip is-queued">
+                      待同步 {progress.queuedSegments} 段
+                    </span>
+                  )}
+                  {progress.failedTranslations > 0 && (
+                    <span className="import-status-chip is-failed">
+                      翻译失败 {progress.failedTranslations} 段
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {warningNotice && (
+                <div className="import-alert is-warning" role="status">
+                  <AlertCircle size={16} aria-hidden="true" />
+                  <div className="import-alert-copy">
+                    <span>{warningNotice}</span>
+                  </div>
+                </div>
+              )}
 
               {preview && (
                 <div className="import-preview-card">
@@ -541,9 +641,7 @@ export function ImportMediaDialog({
                     </span>
                     {preview.english}
                   </p>
-                  <p className="import-preview-zh">
-                    {resolvedChinese || "正在生成中文译文…"}
-                  </p>
+                  <p className="import-preview-zh">{previewChineseText}</p>
                 </div>
               )}
             </div>
@@ -564,7 +662,8 @@ export function ImportMediaDialog({
               >
                 取消导入
               </button>
-            ) : progress.phase === "completed" ? (
+            ) : progress.phase === "completed" ||
+              progress.phase === "partial" ? (
               <>
                 {onOpenClassroom && lastResult?.classroomId && (
                   <button
@@ -596,7 +695,8 @@ export function ImportMediaDialog({
                 {progress.phase === "cancelled" &&
                   onOpenClassroom &&
                   lastResult?.classroomId &&
-                  lastResult.savedSegments > 0 && (
+                  (lastResult.savedSegments > 0 ||
+                    lastResult.queuedSegments > 0) && (
                     <button
                       type="button"
                       className="outline-btn"
@@ -606,7 +706,7 @@ export function ImportMediaDialog({
                         onOpenClassroom(id);
                       }}
                     >
-                      查看已保存内容
+                      查看已保留内容
                     </button>
                   )}
                 <button

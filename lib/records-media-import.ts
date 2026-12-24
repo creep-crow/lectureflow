@@ -61,6 +61,9 @@ export async function runRecordsMediaImport(
     currentChunk: 0,
     totalChunks: 0,
     savedSegments: 0,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    transcribedSegments: 0,
   });
 
   const decoded = await decodeAndResampleMedia(file, { signal });
@@ -69,7 +72,15 @@ export async function runRecordsMediaImport(
   });
 
   if (signal.aborted) {
-    return { classroomId: null, savedSegments: 0, cancelled: true };
+    return {
+      classroomId: null,
+      phase: "cancelled",
+      savedSegments: 0,
+      queuedSegments: 0,
+      failedTranslations: 0,
+      transcribedSegments: 0,
+      cancelled: true,
+    };
   }
 
   const classroom = await api<Classroom>("/api/classrooms", {
@@ -81,10 +92,19 @@ export async function runRecordsMediaImport(
   const classroomId = classroom.id;
   let segments: Segment[] = [];
   let lastOffset = 0;
-  let savedSegments = 0;
+  const acknowledgedIds = new Set<string>();
+  const pendingSaveIds = new Set<string>();
+  const failedTranslationIds = new Set<string>();
   let latestPreview: ImportPreview | undefined;
   let currentChunk = 0;
   let completedChunks = 0;
+
+  const getCounts = () => ({
+    savedSegments: acknowledgedIds.size,
+    queuedSegments: pendingSaveIds.size,
+    failedTranslations: failedTranslationIds.size,
+    transcribedSegments: segments.length,
+  });
 
   const keys = translationKeys(settings);
   const pool = new TranslationKeyPool(
@@ -95,8 +115,21 @@ export async function runRecordsMediaImport(
   let saveChain: Promise<void> = Promise.resolve();
   const queueSave = (toSave: Segment[]) => {
     const snapshot = toSave.slice();
-    saveChain = saveChain.then(() => saveSegmentBatch(classroomId, snapshot));
-    return saveChain;
+    for (const seg of snapshot) {
+      pendingSaveIds.add(seg.id);
+      acknowledgedIds.delete(seg.id);
+    }
+    const step = saveChain
+      .catch(() => {})
+      .then(async () => {
+        await saveSegmentBatch(classroomId, snapshot);
+        for (const seg of snapshot) {
+          pendingSaveIds.delete(seg.id);
+          acknowledgedIds.add(seg.id);
+        }
+      });
+    saveChain = step;
+    return step;
   };
 
   function requestTranslation<T>(
@@ -114,9 +147,7 @@ export async function runRecordsMediaImport(
         path,
         {
           method: "POST",
-          signal: AbortSignal.timeout(
-            settings.translationStream || thinking ? 180000 : 55000,
-          ),
+          timeoutMs: settings.translationStream || thinking ? 180000 : 55000,
           headers: key ? { "x-translation-key": key } : {},
           body: JSON.stringify({
             ...payload,
@@ -171,6 +202,7 @@ export async function runRecordsMediaImport(
       return result.groups;
     },
     onDraft: (fragment, translation) => {
+      failedTranslationIds.delete(fragment.id);
       let updated: Segment | undefined;
       segments = segments.map((s) => {
         if (s.id === fragment.id) {
@@ -186,6 +218,7 @@ export async function runRecordsMediaImport(
         return s;
       });
       if (updated) {
+        void queueSave([updated]).catch(() => {});
         if (latestPreview && latestPreview.segmentId === updated.id) {
           latestPreview = {
             ...latestPreview,
@@ -198,16 +231,18 @@ export async function runRecordsMediaImport(
             currentChunk,
             totalChunks: chunks.length,
             classroomId,
-            savedSegments,
+            ...getCounts(),
             preview: latestPreview,
           });
         }
-        void queueSave([updated]);
       }
     },
     onRefined: async (window, groups) => {
       if (!snapshotMatches(segments, window.expected)) return false;
-      await saveChain;
+      await saveChain.catch(() => {});
+      if (window.expected.some((row) => pendingSaveIds.has(row.id))) {
+        throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
+      }
       if (!snapshotMatches(segments, window.expected)) return false;
       await api(`/api/classrooms/${encodeURIComponent(classroomId)}/refine`, {
         method: "POST",
@@ -215,11 +250,16 @@ export async function runRecordsMediaImport(
       });
       if (!snapshotMatches(segments, window.expected)) return false;
       segments = applyRefinement(segments, window.expected, groups);
+      for (const row of window.expected) {
+        failedTranslationIds.delete(row.id);
+      }
       return true;
     },
     onPending: () => {},
-    onError: () => {
-      // Non-fatal: English segments remain persisted and user can retry translation in workspace.
+    onError: (_message, ids) => {
+      for (const id of ids) {
+        failedTranslationIds.add(id);
+      }
     },
   });
 
@@ -255,7 +295,7 @@ export async function runRecordsMediaImport(
           totalChunks: info.totalChunks,
           retrying: info.retrying,
           classroomId,
-          savedSegments,
+          ...getCounts(),
           preview: latestPreview,
         });
       },
@@ -265,7 +305,6 @@ export async function runRecordsMediaImport(
         if (!parts.length) return;
         lastOffset = parts[parts.length - 1].offset_ms;
         segments = [...segments, ...parts];
-        savedSegments += parts.length;
         const lastPart = parts[parts.length - 1];
         latestPreview = {
           segmentId: lastPart.id,
@@ -273,6 +312,7 @@ export async function runRecordsMediaImport(
           english: lastPart.english,
           chinese: "",
         };
+        const savePromise = queueSave(parts);
         onProgress({
           phase: "transcribing",
           durationSeconds: decoded.durationSeconds,
@@ -280,17 +320,27 @@ export async function runRecordsMediaImport(
           currentChunk: chunkIndex,
           totalChunks,
           classroomId,
-          savedSegments,
+          ...getCounts(),
           preview: latestPreview,
         });
-        await queueSave(parts);
+        await savePromise;
+        onProgress({
+          phase: "transcribing",
+          durationSeconds: decoded.durationSeconds,
+          completedChunks: chunkIndex,
+          currentChunk: chunkIndex,
+          totalChunks,
+          classroomId,
+          ...getCounts(),
+          preview: latestPreview,
+        });
         for (const seg of parts) {
           translator.append({ id: seg.id, text: seg.english });
         }
       },
     });
 
-    if (savedSegments > 0) {
+    if (segments.length > 0) {
       onProgress({
         phase: "translating",
         durationSeconds: decoded.durationSeconds,
@@ -298,42 +348,51 @@ export async function runRecordsMediaImport(
         currentChunk: summary.completedChunks,
         totalChunks: summary.totalChunks,
         classroomId,
-        savedSegments,
+        ...getCounts(),
         preview: latestPreview,
       });
       await translator.finish();
-      await saveChain;
+      await saveChain.catch(() => {});
     }
 
+    const finalCounts = getCounts();
+    const finalPhase: "completed" | "partial" | "cancelled" = summary.cancelled
+      ? "cancelled"
+      : finalCounts.queuedSegments > 0 || finalCounts.failedTranslations > 0
+        ? "partial"
+        : "completed";
+
     onProgress({
-      phase: summary.cancelled ? "cancelled" : "completed",
+      phase: finalPhase,
       durationSeconds: decoded.durationSeconds,
       completedChunks: summary.completedChunks,
       currentChunk: summary.completedChunks,
       totalChunks: summary.totalChunks,
       classroomId,
-      savedSegments,
+      ...finalCounts,
       preview: latestPreview,
     });
 
     return {
       classroomId,
-      savedSegments,
+      phase: finalPhase,
+      ...finalCounts,
       cancelled: summary.cancelled,
     };
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
-      if (savedSegments > 0) {
+      if (segments.length > 0) {
         await translator.finish().catch(() => {});
         await saveChain.catch(() => {});
       }
       return {
         classroomId,
-        savedSegments,
+        phase: "cancelled",
+        ...getCounts(),
         cancelled: true,
       };
     }
-    if (savedSegments > 0) {
+    if (segments.length > 0) {
       await saveChain.catch(() => {});
     }
     throw err;

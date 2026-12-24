@@ -732,9 +732,7 @@ export function useClassroom() {
             path,
             {
               method: "POST",
-              signal: AbortSignal.timeout(
-                config.translationStream || thinking ? 180000 : 55000,
-              ),
+              timeoutMs: config.translationStream || thinking ? 180000 : 55000,
               headers: key ? { "x-translation-key": key } : {},
               body: JSON.stringify({
                 ...payload,
@@ -2173,8 +2171,49 @@ export function useClassroom() {
     setImporting(true);
     setError("");
     let targetId: string | null = null;
-    let savedSegments = 0;
+    const importedSegmentIds = new Set<string>();
     let latestPreview: ImportPreview | undefined;
+    const getImportCounts = (classroomId: string | null) => {
+      const transcribedSegments = importedSegmentIds.size;
+      if (!classroomId || transcribedSegments === 0) {
+        return {
+          transcribedSegments,
+          savedSegments: 0,
+          queuedSegments: 0,
+          quarantinedSegments: 0,
+          failedTranslations: 0,
+        };
+      }
+      let queuedSegments = 0;
+      let quarantinedSegments = 0;
+      for (const id of importedSegmentIds) {
+        if (queue.current.has(id)) {
+          queuedSegments++;
+        } else if (
+          quarantinedRef.current.some(
+            (q) => q.classroomId === classroomId && q.segment.id === id,
+          )
+        ) {
+          quarantinedSegments++;
+        }
+      }
+      const savedSegments = Math.max(
+        0,
+        transcribedSegments - queuedSegments - quarantinedSegments,
+      );
+      const failedTranslations = segmentsRef.current.filter(
+        (s) =>
+          importedSegmentIds.has(s.id) &&
+          Boolean(s.translationError || s.refinementError),
+      ).length;
+      return {
+        transcribedSegments,
+        savedSegments,
+        queuedSegments,
+        quarantinedSegments,
+        failedTranslations,
+      };
+    };
     try {
       params.onProgress({
         phase: "decoding",
@@ -2182,6 +2221,9 @@ export function useClassroom() {
         currentChunk: 0,
         totalChunks: 0,
         savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
       });
       const decoded = await decodeAndResampleMedia(params.file, {
         signal: abortController.signal,
@@ -2190,7 +2232,15 @@ export function useClassroom() {
         sampleRate: decoded.sampleRate,
       });
       if (abortController.signal.aborted) {
-        return { classroomId: null, savedSegments: 0, cancelled: true };
+        return {
+          classroomId: null,
+          phase: "cancelled",
+          savedSegments: 0,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: 0,
+          cancelled: true,
+        };
       }
 
       let targetClassroom = currentRef.current;
@@ -2255,6 +2305,7 @@ export function useClassroom() {
           return result.text;
         },
         onProgress: (info) => {
+          const counts = getImportCounts(classroomId);
           params.onProgress({
             phase: "transcribing",
             durationSeconds: decoded.durationSeconds,
@@ -2263,7 +2314,10 @@ export function useClassroom() {
             totalChunks: info.totalChunks,
             retrying: info.retrying,
             classroomId,
-            savedSegments,
+            savedSegments: counts.savedSegments,
+            queuedSegments: counts.queuedSegments,
+            failedTranslations: counts.failedTranslations,
+            transcribedSegments: counts.transcribedSegments,
             preview: latestPreview,
           });
         },
@@ -2277,7 +2331,9 @@ export function useClassroom() {
           const finalOffset = parts[parts.length - 1].offset_ms;
           setElapsedBoundary(finalOffset);
           updateSegments((rows) => [...rows, ...parts]);
-          savedSegments += parts.length;
+          for (const segment of parts) {
+            importedSegmentIds.add(segment.id);
+          }
           const lastPart = parts[parts.length - 1];
           latestPreview = {
             segmentId: lastPart.id,
@@ -2290,6 +2346,7 @@ export function useClassroom() {
             translator.append({ id: segment.id, text: segment.english });
           }
           void flush();
+          const counts = getImportCounts(classroomId);
           params.onProgress({
             phase: "transcribing",
             durationSeconds: decoded.durationSeconds,
@@ -2297,13 +2354,18 @@ export function useClassroom() {
             currentChunk: chunkIndex,
             totalChunks,
             classroomId,
-            savedSegments,
+            savedSegments: counts.savedSegments,
+            queuedSegments: counts.queuedSegments,
+            failedTranslations: counts.failedTranslations,
+            transcribedSegments: counts.transcribedSegments,
             preview: latestPreview,
           });
         },
       });
 
-      if (savedSegments > 0) {
+      let allDrained = true;
+      if (importedSegmentIds.size > 0) {
+        const preDrain = getImportCounts(classroomId);
         params.onProgress({
           phase: "translating",
           durationSeconds: decoded.durationSeconds,
@@ -2311,42 +2373,68 @@ export function useClassroom() {
           currentChunk: summary.completedChunks,
           totalChunks: summary.totalChunks,
           classroomId,
-          savedSegments,
+          savedSegments: preDrain.savedSegments,
+          queuedSegments: preDrain.queuedSegments,
+          failedTranslations: preDrain.failedTranslations,
+          transcribedSegments: preDrain.transcribedSegments,
           preview: latestPreview,
         });
         await translator.finish();
-        await drainAllSaves();
+        allDrained = await drainAllSaves();
       }
 
+      const finalCounts = getImportCounts(classroomId);
+      const finalPhase: "completed" | "partial" | "cancelled" =
+        summary.cancelled
+          ? "cancelled"
+          : !allDrained ||
+              finalCounts.queuedSegments > 0 ||
+              finalCounts.quarantinedSegments > 0 ||
+              finalCounts.failedTranslations > 0
+            ? "partial"
+            : "completed";
+
       params.onProgress({
-        phase: summary.cancelled ? "cancelled" : "completed",
+        phase: finalPhase,
         durationSeconds: decoded.durationSeconds,
         completedChunks: summary.completedChunks,
         currentChunk: summary.completedChunks,
         totalChunks: summary.totalChunks,
         classroomId,
-        savedSegments,
+        savedSegments: finalCounts.savedSegments,
+        queuedSegments: finalCounts.queuedSegments,
+        failedTranslations: finalCounts.failedTranslations,
+        transcribedSegments: finalCounts.transcribedSegments,
         preview: latestPreview,
       });
 
       return {
         classroomId,
-        savedSegments,
+        phase: finalPhase,
+        savedSegments: finalCounts.savedSegments,
+        queuedSegments: finalCounts.queuedSegments,
+        failedTranslations: finalCounts.failedTranslations,
+        transcribedSegments: finalCounts.transcribedSegments,
         cancelled: summary.cancelled,
       };
     } catch (err) {
       if (isAbortError(err) || abortController.signal.aborted) {
-        if (savedSegments > 0) {
+        if (importedSegmentIds.size > 0) {
           await semantic.current?.finish().catch(() => {});
           await drainAllSaves().catch(() => {});
         }
+        const cancelCounts = getImportCounts(targetId);
         return {
           classroomId: targetId,
-          savedSegments,
+          phase: "cancelled",
+          savedSegments: cancelCounts.savedSegments,
+          queuedSegments: cancelCounts.queuedSegments,
+          failedTranslations: cancelCounts.failedTranslations,
+          transcribedSegments: cancelCounts.transcribedSegments,
           cancelled: true,
         };
       }
-      if (savedSegments > 0) {
+      if (importedSegmentIds.size > 0) {
         await drainAllSaves().catch(() => {});
       }
       throw err;

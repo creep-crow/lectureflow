@@ -768,7 +768,7 @@ export default function RecordsPage() {
         }}
         onCompleted={(result) => {
           reload();
-          if (result.classroomId) {
+          if (result.phase === "completed" && result.classroomId) {
             setImportOpen(false);
             router.push(`/?classroom=${encodeURIComponent(result.classroomId)}`);
           }
