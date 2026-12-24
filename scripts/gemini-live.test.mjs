@@ -708,6 +708,7 @@ async function mountUseClassroom({
   const fastTranslationStubUrl = asModule(`
     export class FastTranslator {
       append() {}
+      resume() {}
       async finish() {}
       dispose() {}
       has() { return false; }
