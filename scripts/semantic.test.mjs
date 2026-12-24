@@ -1281,14 +1281,21 @@ test("Fidelity check handles source scientific notation (× 10^n), uppercase acr
     ).some((i) => i.code === "unit_mismatch"),
   );
 
-  // 3. Spoken English negative prefixes (minus, negative)
+  // 3. Spoken English negative prefixes (minus, negative), including scientific notation
   const validSpokenNegatives = [
     { english: "The temperature is minus 5 degrees.", chinese: "温度是 -5 度。" },
     { english: "The temperature is minus 5 degrees.", chinese: "温度是零下五度。" },
     { english: "The offset is negative 0.25.", chinese: "偏移量是 -0.25。" },
     { english: "The offset is negative 0.25.", chinese: "偏移量是负0.25。" },
+    { english: "The offset is negative 3 × 10^8 m.", chinese: "偏移量是 -3 × 10^8 米。" },
+    { english: "The offset is negative 3 × 10^8 m.", chinese: "偏移量是负 3 × 10^8 米。" },
+    { english: "The offset is minus 3 × 10^8 m.", chinese: "偏移量是 -3 × 10^8 米。" },
+    { english: "The offset is minus 3 × 10⁸ m.", chinese: "偏移量是 -3e8 米。" },
     { english: "Choose a non-negative 5.", chinese: "选择一个非负的 5。" },
+    { english: "Choose a non-negative 3 × 10^8 m.", chinese: "选择一个非负的 3 × 10^8 米。" },
     { english: "Compute 10 minus 5.", chinese: "计算 10 减 5。" },
+    { english: "Compute 10 minus 3 × 10^8 m.", chinese: "计算 10 减 3 × 10^8 米。" },
+    { english: "Compute 2 × 10^8 minus 5.", chinese: "计算 2 × 10^8 减 5。" },
   ];
   for (let i = 0; i < validSpokenNegatives.length; i++) {
     const { english, chinese } = validSpokenNegatives[i];
@@ -1315,6 +1322,23 @@ test("Fidelity check handles source scientific notation (× 10^n), uppercase acr
     ).some((i) => i.code === "missing_numeric_token"),
     "dropping polarity on spoken negative 0.25 must fail",
   );
+  for (const [id, english] of [
+    ["spn-sci-bad1", "The offset is negative 3 × 10^8 m."],
+    ["spn-sci-bad2", "The offset is minus 3 × 10^8 m."],
+  ]) {
+    const issues = checkTranslationFidelity(
+      [{ id, text: english }],
+      [{ ids: [id], translation: "偏移量是 3 × 10^8 米。" }],
+    );
+    assert.ok(
+      issues.some((i) => i.code === "missing_numeric_token"),
+      `dropping polarity on "${english}" must fail missing_numeric_token`,
+    );
+    assert.ok(
+      issues.some((i) => i.code === "unit_mismatch"),
+      `dropping polarity on "${english}" must fail unit_mismatch`,
+    );
+  }
 
   // 4. 禁用 and 停用 satisfy negation; 无线/無線 must not mask dropped negation
   for (const chinese of ["禁用缓存功能。", "停用缓存功能。"]) {

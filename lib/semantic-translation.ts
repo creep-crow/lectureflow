@@ -261,8 +261,18 @@ const CN_AMBIGUOUS_NIAN_SA_RE = /[廿卅]/g;
 
 const SPOKEN_NEGATIVE_PREFIX_RE = /^(?:minus|negative)\s+/i;
 
-const SOURCE_NUMERIC_RE =
-  /(?<![a-zA-Z0-9_.])(?:(?<![a-zA-Z0-9_.-])(?:(?<!\d\s+)minus|negative)\s+|(?<![a-zA-Z0-9_.)\]])[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|(?<![a-zA-Z0-9_])\.\d+)(?:[eE][+-]?\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/gi;
+const SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX =
+  "(?<![a-zA-Z0-9_.-])(?:(?<![\\d⁰¹²³⁴⁵⁶⁷⁸⁹]\\s+)minus|negative)\\s+";
+
+const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
+  "gi",
+);
+
+const SOURCE_NUMERIC_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])(?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)(?:\\s+(hundred|thousand|million|billion|trillion)\\b)?`,
+  "gi",
+);
 
 type UnitSpec = {
   id: string;
@@ -821,7 +831,18 @@ function parseScientificTenPower(
   expAscii?: string,
   expSup?: string,
 ): number | null {
-  const mantissa = parseSignedArabic(mantissaRaw);
+  const trimmedMantissa = mantissaRaw.trim();
+  const spokenNeg = SPOKEN_NEGATIVE_PREFIX_RE.exec(trimmedMantissa);
+  const mantissaBase = spokenNeg
+    ? trimmedMantissa.slice(spokenNeg[0].length)
+    : trimmedMantissa;
+  const parsedMantissa = parseSignedArabic(mantissaBase);
+  const mantissa =
+    parsedMantissa === null
+      ? null
+      : spokenNeg
+        ? -Math.abs(parsedMantissa)
+        : parsedMantissa;
   const expStr =
     expAscii ??
     (expSup
@@ -833,6 +854,16 @@ function parseScientificTenPower(
   if (mantissa === null || !Number.isFinite(exp)) return null;
   const val = mantissa * Math.pow(10, exp);
   return Number.isFinite(val) ? val : null;
+}
+
+function overlapsConsumedSpan(
+  start: number,
+  end: number,
+  spans: readonly [number, number][],
+): boolean {
+  return spans.some(
+    ([spanStart, spanEnd]) => start < spanEnd && end > spanStart,
+  );
 }
 
 function parseSourceNumericMatch(
@@ -859,37 +890,34 @@ function extractSourceNumericExpectations(
   const results: SourceNumericExpectation[] = [];
   const seen = new Set<string>();
   const normalized = normalizeFullWidthDigits(text);
+  const consumedSpans: [number, number][] = [];
 
-  const remaining = normalized.replace(
-    SCIENTIFIC_TEN_POWER_RE,
-    (
-      full,
-      mantissaRaw: string,
-      expAscii?: string,
-      expSup?: string,
-      offset?: number,
-    ) => {
-      const value = parseScientificTenPower(mantissaRaw, expAscii, expSup);
-      if (value !== null) {
-        const unit = matchSourceUnit(
-          normalized,
-          offset ?? 0,
-          full,
-          String(value),
-        )?.spec;
-        const key = `${value}|${unit?.id ?? ""}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          results.push({ raw: full, acceptedValues: [value], unit });
-        }
-      }
-      return " ".repeat(full.length);
-    },
-  );
-
-  for (const match of remaining.matchAll(SOURCE_NUMERIC_RE)) {
+  for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
+    consumedSpans.push([index, index + full.length]);
+    const value = parseScientificTenPower(match[1], match[2], match[3]);
+    if (value !== null) {
+      const unit = matchSourceUnit(
+        normalized,
+        index,
+        full,
+        String(value),
+      )?.spec;
+      const key = `${value}|${unit?.id ?? ""}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push({ raw: full, acceptedValues: [value], unit });
+      }
+    }
+  }
+
+  for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
     const scaleWord = match[1]?.toLowerCase();
     const parsed = parseSourceNumericMatch(full, scaleWord);
     if (!parsed) continue;
@@ -917,43 +945,40 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   const results: SourceUnitExpectation[] = [];
   const seen = new Set<string>();
   const normalized = normalizeFullWidthDigits(stripCodeAndLatex(text));
+  const consumedSpans: [number, number][] = [];
 
-  const remaining = normalized.replace(
-    SCIENTIFIC_TEN_POWER_RE,
-    (
-      full,
-      mantissaRaw: string,
-      expAscii?: string,
-      expSup?: string,
-      offset?: number,
-    ) => {
-      const value = parseScientificTenPower(mantissaRaw, expAscii, expSup);
-      if (value !== null) {
-        const matchedUnit = matchSourceUnit(
-          normalized,
-          offset ?? 0,
-          full,
-          String(value),
-        );
-        if (matchedUnit) {
-          const key = `${matchedUnit.spec.id}|${value}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            results.push({
-              raw: `${full} ${matchedUnit.rawUnit}`.trim(),
-              value,
-              unit: matchedUnit.spec,
-            });
-          }
-        }
-      }
-      return " ".repeat(full.length);
-    },
-  );
-
-  for (const match of remaining.matchAll(SOURCE_NUMERIC_RE)) {
+  for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
+    consumedSpans.push([index, index + full.length]);
+    const value = parseScientificTenPower(match[1], match[2], match[3]);
+    if (value !== null) {
+      const matchedUnit = matchSourceUnit(
+        normalized,
+        index,
+        full,
+        String(value),
+      );
+      if (matchedUnit) {
+        const key = `${matchedUnit.spec.id}|${value}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push({
+            raw: `${full} ${matchedUnit.rawUnit}`.trim(),
+            value,
+            unit: matchedUnit.spec,
+          });
+        }
+      }
+    }
+  }
+
+  for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
     const scaleWord = match[1]?.toLowerCase();
     const parsed = parseSourceNumericMatch(full, scaleWord);
     if (!parsed) continue;
