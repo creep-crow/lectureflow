@@ -44,6 +44,7 @@ import { LiveStatusRegion } from "@/components/live-status-region";
 import { LevelMeter, RecordingTimer } from "@/components/live-telemetry";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
+import { QuarantineRecoveryDrawer } from "@/components/quarantine-recovery-drawer";
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
@@ -74,7 +75,6 @@ import {
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
 import { useWebMcp } from "@/hooks/use-webmcp";
-import { formatTime } from "@/lib/classroom-types";
 import {
   isAuthRecoveryError,
   toRecoveryError,
@@ -100,6 +100,7 @@ export default function Home() {
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [newOpen, setNewOpen] = useState(false),
+    [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
@@ -258,6 +259,9 @@ export default function Home() {
     assistantCollapsedRef.current = next;
     startLayoutShiftGuard();
     setAssistantCollapsed(next);
+    if (!next) {
+      setRecoveryDrawerOpen(false);
+    }
   }
   function revealNotesPanel() {
     if (assistantCollapsedRef.current) {
@@ -265,6 +269,7 @@ export default function Home() {
       startLayoutShiftGuard();
       setAssistantCollapsed(false);
     }
+    setRecoveryDrawerOpen(false);
     setActiveTab("notes");
   }
   function revealSummaryPanel() {
@@ -273,6 +278,7 @@ export default function Home() {
       startLayoutShiftGuard();
       setAssistantCollapsed(false);
     }
+    setRecoveryDrawerOpen(false);
     setActiveTab("summary");
   }
   function clearTimestampScrollGuard() {
@@ -288,7 +294,7 @@ export default function Home() {
     setFollow(true);
     scrollToBottom();
   }
-  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.unsaved);
+  const savedSegmentCount = Math.max(0, c.rawSegments.length - c.activeUnsaved);
   const summaryDisabledReason = c.demo
     ? "示例课堂不支持内置总结，请新建或选择课堂。"
     : !c.current
@@ -324,11 +330,14 @@ export default function Home() {
       c.failoverProbeState === "auth_failed",
     announcementSessionKey = c.demo ? "demo" : (c.current?.id ?? null),
     isLiveCapture = recording && !c.demo,
+    blockingUnsaved = c.blockingUnsaved,
+    isRecoveryDrawerOpen =
+      recoveryDrawerOpen && c.syncScope.totalQuarantinedCount > 0,
     locked =
       recording ||
       c.busy ||
       summary.generating ||
-      c.unsaved > 0 ||
+      blockingUnsaved > 0 ||
       c.translationPending > 0,
     canResumeDuringTranslation = Boolean(c.current && !c.demo),
     startDisabled =
@@ -351,7 +360,7 @@ export default function Home() {
           ? summaryGeneratingGuardMessage
           : c.translationPending > 0
             ? "正在等待翻译同步完成，请稍候再离开当前页面。"
-            : c.unsaved > 0
+            : blockingUnsaved > 0
               ? "仍有未保存的课堂转写，请等待同步完成后再离开。"
               : "";
   if (
@@ -544,7 +553,7 @@ export default function Home() {
       recording,
       busy: c.busy,
       summaryGenerating: summary.generating,
-      unsaved: c.unsaved,
+      unsaved: blockingUnsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
       flushSaves: c.drainPendingSaves,
@@ -558,7 +567,7 @@ export default function Home() {
       recording,
       busy: c.busy,
       summaryGenerating: summary.generating,
-      unsaved: c.unsaved,
+      unsaved: blockingUnsaved,
       translationPending: c.translationPending,
       hasPendingNotes: c.hasPendingNotes,
       flushSaves: c.drainPendingSaves,
@@ -1108,140 +1117,55 @@ export default function Home() {
                 </button>
               )}
             </div>
-            {(c.unsaved > 0 ||
-              c.quarantined.length > 0 ||
-              c.hasTranslationErrors ||
-              c.translationPending > 0) && (
+            {c.syncScope.showSyncBar && (
               <div className="sync-bar" role="status">
-                {(c.unsaved > 0 ||
-                  c.quarantined.length > 0 ||
-                  c.hasTranslationErrors) && (
-                  <button onClick={() => void c.flush()}>
-                    {c.unsaved > 0
-                      ? `${c.unsaved} 段待保存${c.syncPaused ? " · 保存暂停" : ""}`
-                      : c.quarantined.length > 0
-                        ? `${c.quarantined.length} 段已隔离`
-                        : "部分译文待重试"}{" "}
-                    · 重试同步
-                  </button>
-                )}
-                {c.current &&
-                  c.quarantined.some(
-                    (item) => item.classroomId === c.current?.id,
-                  ) && <button onClick={c.exportClassroom}>导出备份</button>}
-                {c.quarantined.some(
-                  (item) => !c.current || item.classroomId !== c.current.id,
-                ) && (
-                  <button onClick={() => c.exportOrphanedQuarantined()}>
-                    导出已删课堂备份
-                  </button>
-                )}
-                {c.translationPending > 0 && (
-                  <span>
-                    {c.draftPending > 0 && `${c.draftPending} 段正在翻译`}
-                    {c.refining &&
-                      `${c.draftPending > 0 ? " · " : ""}正在衔接与润色已完成译文`}
-                    {c.thinkingActive
-                      ? " · 模型正在思考"
-                      : c.settings.translationStream && c.streamCharacters > 0
-                        ? ` · 流式已接收 ${c.streamCharacters} 字`
-                        : ""}
-                  </span>
-                )}
-              </div>
-            )}
-            {c.quarantined.length > 0 && (
-              <div className="dead-letter-panel" role="region" aria-label="隔离的转写分段">
-                <div className="dead-letter-header">
-                  <strong>
-                    {c.quarantined.length} 段转写未能同步（已本地隔离，其余内容继续同步）
-                  </strong>
-                  <div className="dead-letter-actions">
-                    {c.current &&
-                      c.quarantined.some(
-                        (item) => item.classroomId === c.current?.id,
-                      ) && (
-                        <button
-                          type="button"
-                          className="outline-btn"
-                          onClick={c.exportClassroom}
-                        >
-                          <Download size={13} aria-hidden="true" />
-                          导出当前课堂备份
-                        </button>
-                      )}
-                    {c.quarantined.some(
-                      (item) => !c.current || item.classroomId !== c.current.id,
-                    ) && (
+                <div className="sync-bar-left">
+                  {c.syncScope.hasRetryableWork && (
+                    <>
+                      <span className="sync-bar-label">
+                        {c.syncScope.pendingSyncLabel}
+                      </span>
                       <button
                         type="button"
-                        className="outline-btn"
-                        onClick={() => c.exportOrphanedQuarantined()}
+                        className="sync-bar-primary-btn"
+                        onClick={() => void c.flush()}
                       >
-                        <Download size={13} aria-hidden="true" />
-                        导出已删课堂备份
+                        {c.syncScope.primaryRetryLabel}
                       </button>
-                    )}
-                  </div>
+                    </>
+                  )}
+                  {c.translationPending > 0 && (
+                    <span className="sync-bar-translation">
+                      {c.draftPending > 0 && `${c.draftPending} 段正在翻译`}
+                      {c.refining &&
+                        `${c.draftPending > 0 ? " · " : ""}正在衔接与润色已完成译文`}
+                      {c.thinkingActive
+                        ? " · 模型正在思考"
+                        : c.settings.translationStream && c.streamCharacters > 0
+                          ? ` · 流式已接收 ${c.streamCharacters} 字`
+                          : ""}
+                    </span>
+                  )}
                 </div>
-                <ul className="dead-letter-list">
-                  {c.quarantined.map((item) => (
-                    <li key={item.key} className="dead-letter-item">
-                      <div className="dead-letter-copy">
-                        <span className="timestamp" lang="en">
-                          {formatTime(item.segment.offset_ms)}
-                        </span>
-                        <span className="dead-letter-reason">
-                          {item.status === 404
-                            ? `对应课堂已删除或移入回收站（${item.reason}）· 可导出备份、移除，或在回收站恢复课堂后重试`
-                            : item.reason}
-                        </span>
-                        <p className="dead-letter-preview" lang="en">
-                          {item.segment.english.slice(0, 140)}
-                          {item.segment.english.length > 140 ? "…" : ""}
-                        </p>
-                      </div>
-                      <div className="dead-letter-actions">
-                        {(!c.current || item.classroomId !== c.current.id) && (
-                          <button
-                            type="button"
-                            className="outline-btn"
-                            onClick={() =>
-                              c.exportOrphanedQuarantined(item.classroomId)
-                            }
-                          >
-                            <Download size={13} aria-hidden="true" />
-                            导出备份
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="outline-btn"
-                          onClick={() =>
-                            void c.retryQuarantinedSegment(
-                              item.segment.id,
-                              item.classroomId,
-                            )
-                          }
-                        >
-                          重试同步
-                        </button>
-                        <button
-                          type="button"
-                          className="outline-btn"
-                          onClick={() =>
-                            void c.dismissQuarantinedSegment(
-                              item.segment.id,
-                              item.classroomId,
-                            )
-                          }
-                        >
-                          移除
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                {c.syncScope.totalQuarantinedCount > 0 && (
+                  <div className="sync-bar-right">
+                    <span className="sync-bar-quarantine-count">
+                      {c.syncScope.totalQuarantinedCount} 段已隔离
+                    </span>
+                    <button
+                      type="button"
+                      className={
+                        "sync-bar-drawer-btn" +
+                        (isRecoveryDrawerOpen ? " is-active" : "")
+                      }
+                      aria-expanded={isRecoveryDrawerOpen}
+                      aria-controls="quarantine-recovery-drawer"
+                      onClick={() => setRecoveryDrawerOpen((open) => !open)}
+                    >
+                      管理异常分段
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {c.captureAlert && (
@@ -1539,6 +1463,25 @@ export default function Home() {
             </Tabs>
           </aside>
           )}
+          <QuarantineRecoveryDrawer
+            open={isRecoveryDrawerOpen}
+            onClose={() => setRecoveryDrawerOpen(false)}
+            activeRetryableItems={c.activeRetryableQuarantined}
+            backgroundRetryableItems={c.backgroundRetryableQuarantined}
+            orphaned404Items={c.orphaned404Quarantined}
+            onExportActiveClassroom={c.exportClassroom}
+            onRetryActiveGroup={() => c.retryQuarantinedGroup("active")}
+            onExportBackgroundRetryable={c.exportBackgroundRetryableQuarantined}
+            onRetryBackgroundGroup={() => c.retryQuarantinedGroup("background")}
+            onExportOrphaned404={() => c.exportOrphanedQuarantined()}
+            onDismissOrphaned404={() => c.dismissOrphanedQuarantined()}
+            onRetryItem={(segmentId, classroomId) =>
+              c.retryQuarantinedSegment(segmentId, classroomId)
+            }
+            onDismissItem={(segmentId, classroomId) =>
+              c.dismissQuarantinedSegment(segmentId, classroomId)
+            }
+          />
         </div>
       </AppShell>
       <Dialog

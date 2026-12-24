@@ -801,6 +801,7 @@ async function mountUseClassroom({
     `);
   }
 
+  const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -831,6 +832,7 @@ async function mountUseClassroom({
       'from "@/lib/segment-journal"',
       `from ${JSON.stringify(segmentJournalStubUrl)}`,
     ],
+    ['from "@/lib/sync-scope"', `from ${JSON.stringify(syncScopeUrl)}`],
     [
       'from "@/lib/translation-config"',
       `from ${JSON.stringify(translationConfigStubUrl)}`,

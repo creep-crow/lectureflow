@@ -2233,19 +2233,29 @@ test("Two-journal regression: newer writes are protected from 404 reconciliation
 });
 
 test("Source wiring scopes sync pause per classroom, isolates classroom exports, exposes orphaned 404 recovery, and cleans up journal on /records delete", async () => {
-  const [hookSource, pageSource, recordsSource] = await Promise.all([
-    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
-    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
-  ]);
+  const [hookSource, pageSource, drawerSource, recordsSource] =
+    await Promise.all([
+      readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+      readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+      readFile(
+        new URL("../components/quarantine-recovery-drawer.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+    ]);
 
   assert.doesNotMatch(hookSource, /\bblockedSync\b/);
   assert.match(hookSource, /pausedClassroomsRef/);
   assert.match(hookSource, /pausedClassrooms:\s*pausedClassroomsRef\.current/);
-  assert.match(hookSource, /q\.classroomId === current\.id \|\| q\.status === 404/);
-  assert.doesNotMatch(hookSource, /item\.classroomId === active\.id \|\| item\.status === 404/);
+  assert.match(hookSource, /summarizeWorkspaceSyncScope\(/);
+  assert.doesNotMatch(
+    hookSource,
+    /item\.classroomId === active\.id \|\| item\.status === 404/,
+  );
   const exportFilterCalls =
-    hookSource.match(/filterQuarantinedForClassroom\(\s*quarantinedRef\.current,\s*active\.id/g) || [];
+    hookSource.match(
+      /filterQuarantinedForClassroom\(\s*quarantinedRef\.current,\s*active\.id/g,
+    ) || [];
   assert.ok(
     exportFilterCalls.length >= 2,
     `Expected filterQuarantinedForClassroom in both normal and offline exportClassroom paths; found ${exportFilterCalls.length}`,
@@ -2253,11 +2263,22 @@ test("Source wiring scopes sync pause per classroom, isolates classroom exports,
   assert.match(hookSource, /function exportOrphanedQuarantined\(/);
   assert.match(hookSource, /groupOrphanedQuarantined\(/);
   assert.match(hookSource, /result\.deferredClassrooms\?\.length/);
-  assert.match(hookSource, /const restoredAll = id \? await requeueQuarantined\(id\) : true;/);
-  assert.match(pageSource, /item\.status === 404/);
+  assert.match(hookSource, /unpauseAllClassrooms\(\);/);
+  assert.match(hookSource, /const restoredAll = await requeueQuarantined\(\);/);
+  assert.match(pageSource, /<QuarantineRecoveryDrawer/);
   assert.match(pageSource, /exportOrphanedQuarantined\(/);
-  assert.match(pageSource, /retryQuarantinedSegment\(\s*item\.segment\.id,\s*item\.classroomId/);
-  assert.match(pageSource, /dismissQuarantinedSegment\(\s*item\.segment\.id,\s*item\.classroomId/);
+  assert.match(pageSource, /dismissOrphanedQuarantined\(/);
+  assert.match(pageSource, /retryQuarantinedSegment\(segmentId, classroomId\)/);
+  assert.match(
+    pageSource,
+    /dismissQuarantinedSegment\(segmentId, classroomId\)/,
+  );
+  assert.match(drawerSource, /已删除或回收站课堂 \(404\)/);
+  assert.match(drawerSource, /onRetryItem\(item\.segment\.id, item\.classroomId\)/);
+  assert.match(
+    drawerSource,
+    /onDismissItem\(item\.segment\.id, item\.classroomId\)/,
+  );
   assert.match(recordsSource, /createSegmentJournal/);
   assert.match(recordsSource, /quarantinePendingForClassroom\(/);
 });
