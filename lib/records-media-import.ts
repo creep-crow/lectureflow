@@ -8,13 +8,14 @@ import {
   snapshotMatches,
 } from "@/lib/fast-translation";
 import {
-  decodeAndResampleMedia,
   isAbortError,
-  slicePcmIntoChunks,
+  openMediaChunkStream,
+  primeMediaChunkStream,
   transcribeMediaChunks,
   type ImportPreview,
   type ImportProgressEvent,
   type ImportRunResult,
+  type MediaChunkStream,
 } from "@/lib/media-import";
 import { clampSegmentOffset, normalizeSegmentForSave } from "@/lib/save-queue";
 import {
@@ -115,12 +116,18 @@ export async function runRecordsMediaImport(
     transcribedSegments: 0,
   });
 
-  const decoded = await decodeAndResampleMedia(file, { signal });
-  const chunks = slicePcmIntoChunks(decoded.pcm, {
-    sampleRate: decoded.sampleRate,
-  });
+  let stream: MediaChunkStream | null = null;
+  let primed: Awaited<ReturnType<typeof primeMediaChunkStream>>;
+  try {
+    stream = await openMediaChunkStream(file, { signal });
+    primed = await primeMediaChunkStream(stream);
+  } catch (err) {
+    await stream?.close();
+    throw err;
+  }
 
   if (signal.aborted) {
+    await stream.close();
     return {
       classroomId: null,
       phase: "cancelled",
@@ -132,13 +139,21 @@ export async function runRecordsMediaImport(
     };
   }
 
-  const classroom = await api<Classroom>("/api/classrooms", {
-    method: "POST",
-    signal,
-    body: JSON.stringify({ title: trimmedTitle }),
-  });
+  let classroom: Classroom;
+  try {
+    classroom = await api<Classroom>("/api/classrooms", {
+      method: "POST",
+      signal,
+      body: JSON.stringify({ title: trimmedTitle }),
+    });
+  } catch (err) {
+    await stream.close();
+    throw err;
+  }
 
   const classroomId = classroom.id;
+  let estimatedTotalChunks = primed.estimatedTotalChunks;
+  let transcribingDone = false;
   const activeJournal = params.journal ?? createSegmentJournal();
   const ownsJournal = !params.journal;
   const journalOps = new Set<Promise<unknown>>();
@@ -414,11 +429,11 @@ export async function runRecordsMediaImport(
             chinese: translation,
           };
           onProgress({
-            phase: completedChunks >= chunks.length ? "translating" : "transcribing",
-            durationSeconds: decoded.durationSeconds,
+            phase: transcribingDone ? "translating" : "transcribing",
+            durationSeconds: stream.getDecodedDurationSeconds(),
             completedChunks,
             currentChunk,
-            totalChunks: chunks.length,
+            totalChunks: estimatedTotalChunks,
             classroomId,
             ...getCounts(),
             preview: latestPreview,
@@ -465,8 +480,9 @@ export async function runRecordsMediaImport(
 
   try {
     const summary = await transcribeMediaChunks({
-      chunks,
-      sampleRate: decoded.sampleRate,
+      chunks: primed.chunks,
+      estimatedTotalChunks,
+      sampleRate: stream.sampleRate,
       signal,
       transcribe: async (audio, previousTranscript, reqSignal) => {
         const result = await api<{ text: string }>("/api/gemini/transcribe", {
@@ -487,9 +503,12 @@ export async function runRecordsMediaImport(
       onProgress: (info) => {
         completedChunks = info.completedChunks;
         currentChunk = info.currentChunk;
+        if (info.totalChunks > estimatedTotalChunks) {
+          estimatedTotalChunks = info.totalChunks;
+        }
         onProgress({
           phase: "transcribing",
-          durationSeconds: decoded.durationSeconds,
+          durationSeconds: stream.getDecodedDurationSeconds(),
           completedChunks: info.completedChunks,
           currentChunk: info.currentChunk,
           totalChunks: info.totalChunks,
@@ -515,7 +534,7 @@ export async function runRecordsMediaImport(
         const savePromise = queueSave(parts);
         onProgress({
           phase: "transcribing",
-          durationSeconds: decoded.durationSeconds,
+          durationSeconds: stream.getDecodedDurationSeconds(),
           completedChunks: chunkIndex,
           currentChunk: chunkIndex,
           totalChunks,
@@ -526,7 +545,7 @@ export async function runRecordsMediaImport(
         await savePromise;
         onProgress({
           phase: "transcribing",
-          durationSeconds: decoded.durationSeconds,
+          durationSeconds: stream.getDecodedDurationSeconds(),
           completedChunks: chunkIndex,
           currentChunk: chunkIndex,
           totalChunks,
@@ -539,11 +558,15 @@ export async function runRecordsMediaImport(
         }
       },
     });
+    transcribingDone = true;
+    if (summary.totalChunks > 0) {
+      estimatedTotalChunks = summary.totalChunks;
+    }
 
     if (!summary.cancelled && !signal.aborted && segments.length > 0) {
       onProgress({
         phase: "translating",
-        durationSeconds: decoded.durationSeconds,
+        durationSeconds: stream.getDecodedDurationSeconds(),
         completedChunks: summary.completedChunks,
         currentChunk: summary.completedChunks,
         totalChunks: summary.totalChunks,
@@ -574,7 +597,7 @@ export async function runRecordsMediaImport(
 
     onProgress({
       phase: finalPhase,
-      durationSeconds: decoded.durationSeconds,
+      durationSeconds: stream.getDecodedDurationSeconds(),
       completedChunks: summary.completedChunks,
       currentChunk: summary.completedChunks,
       totalChunks: summary.totalChunks,
@@ -595,10 +618,10 @@ export async function runRecordsMediaImport(
       const cancelCounts = getCounts({ includeInFlight: false });
       onProgress({
         phase: "cancelled",
-        durationSeconds: decoded.durationSeconds,
+        durationSeconds: stream.getDecodedDurationSeconds(),
         completedChunks,
         currentChunk,
-        totalChunks: chunks.length,
+        totalChunks: estimatedTotalChunks,
         classroomId,
         ...cancelCounts,
         preview: latestPreview,
@@ -616,10 +639,10 @@ export async function runRecordsMediaImport(
     const errorCounts = getCounts({ includeInFlight: false });
     onProgress({
       phase: "error",
-      durationSeconds: decoded.durationSeconds,
+      durationSeconds: stream.getDecodedDurationSeconds(),
       completedChunks,
       currentChunk,
-      totalChunks: chunks.length,
+      totalChunks: estimatedTotalChunks,
       classroomId,
       ...errorCounts,
       preview: latestPreview,
@@ -629,6 +652,7 @@ export async function runRecordsMediaImport(
     signal.removeEventListener("abort", onAbort);
     translator.dispose();
     pool.dispose?.();
+    await stream.close();
     if (journalOps.size > 0) {
       await Promise.allSettled([...journalOps]);
     }

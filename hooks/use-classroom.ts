@@ -91,14 +91,15 @@ import {
   snapshotMatches,
 } from "@/lib/fast-translation";
 import {
-  decodeAndResampleMedia,
   isAbortError,
-  slicePcmIntoChunks,
+  openMediaChunkStream,
+  primeMediaChunkStream,
   transcribeMediaChunks,
   type ImportDestination,
   type ImportPreview,
   type ImportProgressEvent,
   type ImportRunResult,
+  type MediaChunkStream,
 } from "@/lib/media-import";
 import {
   LIVE_MODEL,
@@ -2536,6 +2537,7 @@ export function useClassroom() {
         failedTranslations,
       };
     };
+    let mediaStream: MediaChunkStream | null = null;
     try {
       params.onProgress({
         phase: "decoding",
@@ -2547,12 +2549,10 @@ export function useClassroom() {
         failedTranslations: 0,
         transcribedSegments: 0,
       });
-      const decoded = await decodeAndResampleMedia(params.file, {
+      mediaStream = await openMediaChunkStream(params.file, {
         signal: abortController.signal,
       });
-      const chunks = slicePcmIntoChunks(decoded.pcm, {
-        sampleRate: decoded.sampleRate,
-      });
+      const primed = await primeMediaChunkStream(mediaStream);
       if (abortController.signal.aborted) {
         return {
           classroomId: null,
@@ -2629,8 +2629,9 @@ export function useClassroom() {
       const translator = semanticFor(classroomId);
 
       const summary = await transcribeMediaChunks({
-        chunks,
-        sampleRate: decoded.sampleRate,
+        chunks: primed.chunks,
+        estimatedTotalChunks: primed.estimatedTotalChunks,
+        sampleRate: mediaStream.sampleRate,
         signal: abortController.signal,
         transcribe: async (audio, previousTranscript, reqSignal) => {
           const s = settingsRef.current;
@@ -2651,7 +2652,7 @@ export function useClassroom() {
           const counts = getImportCounts(classroomId);
           params.onProgress({
             phase: "transcribing",
-            durationSeconds: decoded.durationSeconds,
+            durationSeconds: mediaStream?.getDecodedDurationSeconds(),
             completedChunks: info.completedChunks,
             currentChunk: info.currentChunk,
             totalChunks: info.totalChunks,
@@ -2692,7 +2693,7 @@ export function useClassroom() {
           const counts = getImportCounts(classroomId);
           params.onProgress({
             phase: "transcribing",
-            durationSeconds: decoded.durationSeconds,
+            durationSeconds: mediaStream?.getDecodedDurationSeconds(),
             completedChunks: chunkIndex,
             currentChunk: chunkIndex,
             totalChunks,
@@ -2714,7 +2715,7 @@ export function useClassroom() {
         const preDrain = getImportCounts(classroomId);
         params.onProgress({
           phase: "translating",
-          durationSeconds: decoded.durationSeconds,
+          durationSeconds: mediaStream.getDecodedDurationSeconds(),
           completedChunks: summary.completedChunks,
           currentChunk: summary.completedChunks,
           totalChunks: summary.totalChunks,
@@ -2759,7 +2760,7 @@ export function useClassroom() {
 
       params.onProgress({
         phase: finalPhase,
-        durationSeconds: decoded.durationSeconds,
+        durationSeconds: mediaStream.getDecodedDurationSeconds(),
         completedChunks: summary.completedChunks,
         currentChunk: summary.completedChunks,
         totalChunks: summary.totalChunks,
@@ -2817,6 +2818,7 @@ export function useClassroom() {
       }
       throw err;
     } finally {
+      await mediaStream?.close();
       if (importAbortRef.current === abortController) {
         importAbortRef.current = null;
       }

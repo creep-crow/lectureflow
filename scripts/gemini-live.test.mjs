@@ -851,6 +851,12 @@ async function mountUseClassroom({
     export function slicePcmIntoChunks() {
       return [];
     }
+    export async function openMediaChunkStream() {
+      return { sampleRate: 16000, durationSeconds: 0, estimatedTotalChunks: 0, chunks: [], async close() {}, getDecodedDurationSeconds() { return 0; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: false };
+    }
     export async function transcribeMediaChunks() {
       return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
     }
@@ -3323,6 +3329,14 @@ test("useClassroom importMedia with real save queue reports partial (not complet
         },
       ];
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
     export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
       onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
       const text = await transcribe("AAAA", undefined, undefined);
@@ -3496,6 +3510,14 @@ test("useClassroom importMedia honors cancelImport during translating (delayed f
       onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
       return { completedChunks: 1, totalChunks: 1, emittedCount: 1, cancelled: false };
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
   `);
 
   // Case 1: finish() delayed 125ms, cancelImport() called 10ms into translating phase
@@ -3620,6 +3642,14 @@ test("useClassroom importMedia honors cancelImport during translating (delayed f
         },
       ];
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
     export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
       for (let i = 0; i < chunks.length; i++) {
         onProgress?.({ completedChunks: i, currentChunk: i + 1, totalChunks: chunks.length });
@@ -3730,6 +3760,14 @@ test("useClassroom importMedia({destination:'new'}) refuses switching when class
           pcm,
         },
       ];
+    }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
     }
     export async function transcribeMediaChunks() {
       throw new Error("transcribeMediaChunks should not run when transition guard blocks switch");
@@ -4000,6 +4038,14 @@ test("useClassroom.importMedia guards append when translation is pending, preser
           pcm,
         },
       ];
+    }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
     }
     export async function transcribeMediaChunks({ signal }) {
       if (typeof globalThis.__onAppendTranscribe === "function") {
@@ -4424,6 +4470,14 @@ test("useClassroom reconciles paused backup blockingUnsaved policy with synchron
     export function slicePcmIntoChunks() {
       return [{ index: 0, pcm: new Uint8Array(32000), offsetMs: 0, hasOverlap: false }];
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
     export async function transcribeMediaChunks({ chunks, onChunkTranscript }) {
       await onChunkTranscript({ text: "Imported after backup.", offsetMs: 0, chunkIndex: 0, totalChunks: chunks.length });
       return { completedChunks: chunks.length, totalChunks: chunks.length, emittedCount: 1, cancelled: false };
@@ -4766,6 +4820,14 @@ test("useClassroom importMedia({destination:'new'}) aborts previous classroom in
     }
     export function slicePcmIntoChunks(pcm) {
       return [{ index: 0, total: 1, startSample: 0, endSample: 16000, offsetMs: 0, hasOverlap: false, pcm }];
+    }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
     }
     export async function transcribeMediaChunks({ chunks, onChunkTranscript }) {
       await onChunkTranscript?.({ text: "Fresh imported lecture.", offsetMs: 0, chunkIndex: 1, totalChunks: chunks.length });

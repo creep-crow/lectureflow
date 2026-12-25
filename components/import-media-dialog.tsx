@@ -134,12 +134,14 @@ function buildOutcomeBreakdown(progress: ImportProgressState): string[] {
 export function progressStatusCopy(progress: ImportProgressState): string {
   switch (progress.phase) {
     case "decoding":
-      return "正在浏览器本地解码并重采样至 16 kHz 单声道…";
+      return "正在浏览器本地解析音频并准备流式分段（16 kHz 单声道）…";
     case "transcribing": {
       const base =
         progress.totalChunks > 0
-          ? `浏览器本地解码完成 · 正在转写第 ${progress.currentChunk} / ${progress.totalChunks} 段（每段 ${IMPORT_CHUNK_SECONDS} 秒）`
-          : "浏览器本地解码完成 · 正在准备分段转写…";
+          ? `正在浏览器本地流式解码并转写第 ${progress.currentChunk} / ${progress.totalChunks} 段（每段 ${IMPORT_CHUNK_SECONDS} 秒）`
+          : progress.currentChunk > 0
+            ? `正在浏览器本地流式解码并转写第 ${progress.currentChunk} 段（每段 ${IMPORT_CHUNK_SECONDS} 秒）`
+            : "正在浏览器本地流式解码并准备分段转写…";
       return progress.retrying ? `${base} · 遇到限流/波动，正在重试…` : base;
     }
     case "translating":

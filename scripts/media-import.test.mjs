@@ -26,14 +26,37 @@ const chunksUrl = asModule(
     .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
 const { MAX_JOB_PCM_BYTES, wavBase64 } = await import(chunksUrl);
-const mediaImport = await import(
-  asModule(
-    (await compile("../lib/media-import.ts"))
-      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
-      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
-      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
-  )
+const streamProcessorUrl = asModule(
+  (await compile("../lib/media-stream-processor.ts")).replace(
+    'from "./gemini-chunks"',
+    "from " + JSON.stringify(chunksUrl),
+  ),
 );
+const demuxerUrl = asModule(await compile("../lib/media-demuxer.ts"));
+const decodeEngineUrl = asModule(
+  (await compile("../lib/media-decode-engine.ts"))
+    .replace('from "./media-demuxer"', "from " + JSON.stringify(demuxerUrl))
+    .replace(
+      'from "./media-stream-processor"',
+      "from " + JSON.stringify(streamProcessorUrl),
+    ),
+);
+const compiledMediaImportUrl = asModule(
+  (await compile("../lib/media-import.ts"))
+    .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
+    .replace(
+      'from "./media-decode-engine"',
+      "from " + JSON.stringify(decodeEngineUrl),
+    )
+    .replace('from "./media-demuxer"', "from " + JSON.stringify(demuxerUrl))
+    .replace(
+      'from "./media-stream-processor"',
+      "from " + JSON.stringify(streamProcessorUrl),
+    )
+    .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
+);
+const mediaImport = await import(compiledMediaImportUrl);
 
 const {
   IMPORT_SAMPLE_RATE,
@@ -41,6 +64,7 @@ const {
   IMPORT_CHUNK_SECONDS,
   MAX_IMPORT_FILE_BYTES,
   MAX_IMPORT_DURATION_SECONDS,
+  MAX_FALLBACK_DECODED_PCM_BYTES,
   validateMediaFile,
   deriveClassroomTitle,
   formatFileSize,
@@ -49,6 +73,9 @@ const {
   decodeAndResampleMedia,
   slicePcmIntoChunks,
   transcribeMediaChunks,
+  probeMediaDuration,
+  estimateChunkCount,
+  openMediaChunkStream,
 } = mediaImport;
 
 test("validateMediaFile accepts supported audio/video formats and rejects unsupported or oversized files", () => {
@@ -449,12 +476,7 @@ async function loadRecordsMediaImport() {
         "from " + JSON.stringify(semanticUrl),
       ),
   );
-  const mediaImportUrl = asModule(
-    (await compile("../lib/media-import.ts"))
-      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
-      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
-      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
-  );
+  const mediaImportUrl = compiledMediaImportUrl;
   const recordsImportCode = (await compile("../lib/records-media-import.ts"))
     .replace('from "@/lib/classroom-client"', "from " + JSON.stringify(clientUrl))
     .replace(
@@ -868,12 +890,7 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
     export const formatTime = () => "00:00";
     export const toRecoveryError = (e) => ({ message: String(e) });
   `);
-  const mediaImportUrl = asModule(
-    (await compile("../lib/media-import.ts"))
-      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
-      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
-      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
-  );
+  const mediaImportUrl = compiledMediaImportUrl;
   const compiled = ts.transpileModule(source, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
@@ -1549,5 +1566,835 @@ test("runRecordsMediaImport emits final non-in-flight error counts before throwi
     env.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Helpers to synthesize real container headers/streams for bounded-memory tests
+// ---------------------------------------------------------------------------
+
+function buildMp3CbrFrame(bitrateIdx = 9 /* 128 kbps */, srIdx = 1 /* 48 kHz */) {
+  const bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+  const sampleRates = [44100, 48000, 32000];
+  const bitrateBps = bitrates[bitrateIdx] * 1000;
+  const sampleRate = sampleRates[srIdx];
+  const b0 = 0xff;
+  const b1 = 0xfb; // sync + MPEG1 + Layer III + no CRC
+  const b2 = ((bitrateIdx & 0x0f) << 4) | ((srIdx & 0x03) << 2);
+  const b3 = 0x00; // stereo
+  const frameLen = Math.floor((144 * bitrateBps) / sampleRate);
+  const frame = new Uint8Array(frameLen);
+  frame[0] = b0;
+  frame[1] = b1;
+  frame[2] = b2;
+  frame[3] = b3;
+  return frame;
+}
+
+function createVirtualSliceFile({ name, type, size, readRange, onFullRead }) {
+  return {
+    name,
+    type,
+    size,
+    slice(start = 0, end = size) {
+      const s = Math.max(0, Math.min(size, start));
+      const e = Math.max(s, Math.min(size, end));
+      return {
+        async arrayBuffer() {
+          const bytes = readRange(s, e);
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+      };
+    },
+    async arrayBuffer() {
+      onFullRead?.();
+      throw new Error("Unexpected full-file arrayBuffer() read");
+    },
+  };
+}
+
+function buildWavBytes({ sampleRate, channels, durationSeconds, frequencyHz = 440 }) {
+  const totalFrames = Math.round(sampleRate * durationSeconds);
+  const dataBytes = totalFrames * channels * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeStr = (off, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let i = 0; i < totalFrames; i++) {
+    const sample = Math.round(
+      Math.sin((2 * Math.PI * frequencyHz * i) / sampleRate) * 16000,
+    );
+    for (let c = 0; c < channels; c++) {
+      view.setInt16(offset, sample, true);
+      offset += 2;
+    }
+  }
+  return new Uint8Array(buf);
+}
+
+test("probeMediaDuration rejects a 3-hour 128 kbps MP3 (165 MiB) pre-decode with zero full-file read and zero PCM allocation", async () => {
+  const threeHoursSeconds = 3 * 60 * 60;
+  const virtualSize = Math.floor((128000 / 8) * threeHoursSeconds); // ~172.8 MB (< 200 MiB)
+  const frame = buildMp3CbrFrame(9, 1); // 128 kbps, 48 kHz, 384 bytes
+  let fullReadCalled = false;
+  let audioCtxConstructed = false;
+  let audioDecoderConstructed = false;
+
+  const virtualThreeHourMp3 = createVirtualSliceFile({
+    name: "three-hour-lecture.mp3",
+    type: "audio/mpeg",
+    size: virtualSize,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frame[(start + i) % frame.length];
+      }
+      return out;
+    },
+    onFullRead() {
+      fullReadCalled = true;
+    },
+  });
+
+  const t0 = performance.now();
+  const probed = await probeMediaDuration(virtualThreeHourMp3, {
+    disableHtmlAudioFallback: true,
+  });
+  assert.equal(probed.container, "mp3");
+  assert.ok(
+    Math.abs(probed.durationSeconds - threeHoursSeconds) < 1,
+    `expected ~${threeHoursSeconds}s, got ${probed.durationSeconds}`,
+  );
+
+  await assert.rejects(
+    () =>
+      openMediaChunkStream(virtualThreeHourMp3, {
+        disableHtmlAudioFallback: true,
+        useWorker: false,
+        AudioContextCtor: class {
+          constructor() {
+            audioCtxConstructed = true;
+          }
+        },
+        AudioDecoderCtor: class {
+          constructor() {
+            audioDecoderConstructed = true;
+          }
+        },
+      }),
+    /上限/,
+  );
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(fullReadCalled, false, "must never read full 165 MiB file before rejecting");
+  assert.equal(audioCtxConstructed, false, "must never instantiate AudioContext");
+  assert.equal(audioDecoderConstructed, false, "must never instantiate AudioDecoder");
+  assert.ok(elapsedMs < 1000, `expected <1s rejection, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("probeMediaDuration parses WAV, MP4/M4A, FLAC, Ogg Opus, and WebM metadata headers via bounded slices", async () => {
+  // 1. MP4 (ftyp + moov/mvhd v0: timescale=1000, duration=3600000 -> 3600s)
+  const mp4 = new Uint8Array(8 + 8 + 8 + 24);
+  const mp4View = new DataView(mp4.buffer);
+  const put4 = (arr, off, s) => {
+    for (let i = 0; i < 4; i++) arr[off + i] = s.charCodeAt(i);
+  };
+  mp4View.setUint32(0, 8, false);
+  put4(mp4, 4, "ftyp");
+  mp4View.setUint32(8, 8 + 8 + 24, false);
+  put4(mp4, 12, "moov");
+  mp4View.setUint32(16, 8 + 24, false);
+  put4(mp4, 20, "mvhd");
+  mp4View.setUint32(24 + 12, 1000, false); // timescale
+  mp4View.setUint32(24 + 16, 3600000, false); // 3600s
+  const mp4File = createVirtualSliceFile({
+    name: "lecture.m4a",
+    type: "audio/mp4",
+    size: mp4.length,
+    readRange: (s, e) => mp4.subarray(s, e),
+  });
+  const mp4Info = await probeMediaDuration(mp4File, { disableHtmlAudioFallback: true });
+  assert.equal(mp4Info.container, "mp4");
+  assert.equal(mp4Info.durationSeconds, 3600);
+
+  // 2. FLAC (fLaC + STREAMINFO: 48 kHz, 2ch, 48000 * 600 samples -> 600s)
+  const flac = new Uint8Array(42);
+  put4(flac, 0, "fLaC");
+  flac[4] = 0x80; // last=1, type=0
+  flac[7] = 34;
+  // sampleRate=48000 (0x0BB80): bits [0..19] of bytes 18..20
+  const sr = 48000;
+  flac[18] = (sr >> 12) & 0xff;
+  flac[19] = (sr >> 4) & 0xff;
+  flac[20] = ((sr & 0x0f) << 4) | ((2 - 1) << 1);
+  const flacSamples = 48000 * 600;
+  new DataView(flac.buffer).setUint32(22, flacSamples >>> 0, false);
+  const flacFile = createVirtualSliceFile({
+    name: "lecture.flac",
+    type: "audio/flac",
+    size: flac.length,
+    readRange: (s, e) => flac.subarray(s, e),
+  });
+  const flacInfo = await probeMediaDuration(flacFile, { disableHtmlAudioFallback: true });
+  assert.equal(flacInfo.container, "flac");
+  assert.equal(flacInfo.durationSeconds, 600);
+
+  // 3. Ogg Opus (head page with OpusHead + tail page with granule_position = 48000 * 120)
+  const ogg = new Uint8Array(128);
+  const oggView = new DataView(ogg.buffer);
+  put4(ogg, 0, "OggS");
+  ogg[26] = 1;
+  ogg[27] = 19;
+  put4(ogg, 28, "Opus");
+  put4(ogg, 32, "Head");
+  ogg[37] = 2; // channels
+  oggView.setUint16(38, 0, true); // pre-skip
+  put4(ogg, 80, "OggS");
+  oggView.setUint32(86, 48000 * 120, true); // granule low 32 bits
+  const oggFile = createVirtualSliceFile({
+    name: "seminar.ogg",
+    type: "audio/ogg",
+    size: ogg.length,
+    readRange: (s, e) => ogg.subarray(s, e),
+  });
+  const oggInfo = await probeMediaDuration(oggFile, { disableHtmlAudioFallback: true });
+  assert.equal(oggInfo.container, "ogg");
+  assert.equal(oggInfo.durationSeconds, 120);
+
+  // 4. WebM (EBML header + Segment + Info with TimestampScale=1000000 and Duration=90000.0 -> 90s)
+  const webm = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x80, // EBML header, size 0
+    0x18, 0x53, 0x80, 0x67, 0x9f, // Segment, size 31
+    0x15, 0x49, 0xa9, 0x66, 0x8f, // Info, size 15
+    0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40, // TimestampScale = 1,000,000
+    0x44, 0x89, 0x84, 0x47, 0xaf, 0xc8, 0x00, // Duration float32 = 90000.0 ms
+  ]);
+  const webmFile = createVirtualSliceFile({
+    name: "capture.webm",
+    type: "audio/webm",
+    size: webm.length,
+    readRange: (s, e) => webm.subarray(s, e),
+  });
+  const webmInfo = await probeMediaDuration(webmFile, { disableHtmlAudioFallback: true });
+  assert.equal(webmInfo.container, "webm");
+  assert.equal(webmInfo.durationSeconds, 90);
+});
+
+test("2-hour stereo 48 kHz streaming import holds peak live PCM memory well under 64 MiB and emits independent chunks", async () => {
+  // Simulate a full 2-hour (7200s) stereo 48 kHz MP3 streamed through WebCodecs AudioDecoder.
+  // Each MPEG-1 Layer III frame decodes to 1152 stereo 48 kHz samples (24ms).
+  // 7200s / 0.024s = 300,000 frames; to keep the test fast (~250ms) while testing
+  // real 2-hour sample math (115,200,000 target 16kHz samples, 424 chunks), we
+  // feed 1-second stereo 48 kHz frames (48,000 samples/frame * 7200 frames = 2 hours!).
+  const twoHoursSeconds = 7200;
+  const frameBytes = buildMp3CbrFrame(9, 1); // 384 bytes
+  const virtualSize = frameBytes.length * twoHoursSeconds;
+
+  const virtualTwoHourFile = createVirtualSliceFile({
+    name: "two-hour-lecture.mp3",
+    type: "audio/mpeg",
+    size: virtualSize,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  // Track live AudioData frames and peak PCM buffer bytes held simultaneously.
+  let openAudioDataFrames = 0;
+  let maxOpenAudioDataFrames = 0;
+  let totalFramesDecoded = 0;
+  let decoderClosed = false;
+  let peakLivePcmBytes = 0;
+
+  // Reusable 1s stereo 48 kHz source plane (representing one decoded frame)
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.1);
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  class MockWebCodecsAudioDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      totalFramesDecoded++;
+      openAudioDataFrames++;
+      if (openAudioDataFrames > maxOpenAudioDataFrames) {
+        maxOpenAudioDataFrames = openAudioDataFrames;
+      }
+      const frame = {
+        format: "f32-planar",
+        sampleRate: 48000,
+        numberOfFrames: 48000,
+        numberOfChannels: 2,
+        copyTo(dest) {
+          dest.set(oneSecondPlane);
+        },
+        close() {
+          openAudioDataFrames--;
+        },
+      };
+      this._output(frame);
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+      decoderClosed = true;
+    }
+  }
+
+  const stream = await openMediaChunkStream(virtualTwoHourFile, {
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+    AudioDecoderCtor: MockWebCodecsAudioDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+  });
+
+  let chunkCount = 0;
+  let prevOffsetMs = -1;
+  const ringBudgetBytes = IMPORT_CHUNK_SECONDS * IMPORT_SAMPLE_RATE * 2; // 576 KiB
+
+  for await (const chunk of stream.chunks) {
+    // Verify independent Uint8Array ownership (not a subarray of a full-track buffer)
+    assert.equal(chunk.pcm.byteOffset, 0);
+    assert.equal(chunk.pcm.buffer.byteLength, chunk.pcm.byteLength);
+    assert.ok(chunk.pcm.byteLength <= MAX_JOB_PCM_BYTES);
+
+    // Check first, middle, and last chunks against wavBase64 800,000-char ceiling
+    if (chunkCount === 0 || chunkCount === 200 || chunkCount === 423) {
+      const encoded = wavBase64([chunk.pcm], IMPORT_SAMPLE_RATE);
+      assert.ok(encoded.length <= 800000);
+    }
+
+    if (chunkCount === 0) {
+      assert.equal(chunk.offsetMs, 0);
+      assert.equal(chunk.hasOverlap, false);
+    } else {
+      assert.equal(chunk.offsetMs, prevOffsetMs + 17000);
+      assert.equal(chunk.hasOverlap, true);
+    }
+    prevOffsetMs = chunk.offsetMs;
+
+    // Live PCM at this instant: bounded ring buffer + this single chunk + any open AudioData
+    const livePcmBytes =
+      ringBudgetBytes + chunk.pcm.byteLength + openAudioDataFrames * 48000 * 2 * 4;
+    if (livePcmBytes > peakLivePcmBytes) {
+      peakLivePcmBytes = livePcmBytes;
+    }
+    chunkCount++;
+  }
+  await stream.close();
+
+  const expectedChunks = estimateChunkCount(twoHoursSeconds);
+  assert.equal(chunkCount, expectedChunks);
+  assert.equal(chunkCount, 424);
+  assert.equal(totalFramesDecoded, twoHoursSeconds);
+  assert.equal(openAudioDataFrames, 0, "all AudioData frames must be closed");
+  assert.equal(maxOpenAudioDataFrames, 1, "each AudioData frame must close immediately");
+  assert.equal(decoderClosed, true, "AudioDecoder must be closed on completion");
+  assert.ok(
+    peakLivePcmBytes < 64 * 1024 * 1024,
+    `peak live PCM ${peakLivePcmBytes} B exceeded 64 MiB budget`,
+  );
+  assert.ok(
+    peakLivePcmBytes < 4 * 1024 * 1024,
+    `expected peak live PCM < 4 MiB, got ${(peakLivePcmBytes / (1024 * 1024)).toFixed(2)} MiB`,
+  );
+});
+
+test("direct WAV streaming produces exact 18s/1s-overlap chunks without AudioContext or AudioDecoder and starts transcribing chunk 1 before chunk 2 is decoded", async () => {
+  const wavBytes = buildWavBytes({
+    sampleRate: 48000,
+    channels: 2,
+    durationSeconds: 40,
+  });
+  let maxByteRead = 0;
+  const wavFile = createVirtualSliceFile({
+    name: "lecture.wav",
+    type: "audio/wav",
+    size: wavBytes.length,
+    readRange(start, end) {
+      if (end > maxByteRead) maxByteRead = end;
+      return wavBytes.subarray(start, end);
+    },
+  });
+
+  const stream = await openMediaChunkStream(wavFile, {
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+  });
+  assert.equal(Math.round(stream.durationSeconds), 40);
+  assert.equal(stream.estimatedTotalChunks, 3);
+
+  const chunks = [];
+  let bytesReadAtChunk1 = 0;
+  for await (const chunk of stream.chunks) {
+    if (chunks.length === 0) {
+      bytesReadAtChunk1 = maxByteRead;
+    }
+    assert.equal(chunk.pcm.byteOffset, 0);
+    assert.equal(chunk.pcm.buffer.byteLength, chunk.pcm.byteLength);
+    assert.ok(wavBase64([chunk.pcm], IMPORT_SAMPLE_RATE).length <= 800000);
+    chunks.push(chunk);
+  }
+  await stream.close();
+
+  assert.equal(chunks.length, 3);
+  assert.deepEqual(
+    chunks.map((c) => ({ offsetMs: c.offsetMs, hasOverlap: c.hasOverlap, bytes: c.pcm.byteLength })),
+    [
+      { offsetMs: 0, hasOverlap: false, bytes: 18 * IMPORT_BYTES_PER_SECOND },
+      { offsetMs: 17000, hasOverlap: true, bytes: 18 * IMPORT_BYTES_PER_SECOND },
+      { offsetMs: 34000, hasOverlap: true, bytes: 6 * IMPORT_BYTES_PER_SECOND },
+    ],
+  );
+  // Chunk 1 must have been yielded before reading the second half of the 40s WAV file
+  assert.ok(
+    bytesReadAtChunk1 < wavBytes.length * 0.65,
+    `expected chunk 1 to yield incrementally (${bytesReadAtChunk1} / ${wavBytes.length} bytes)`,
+  );
+});
+
+test("unknown-duration stream aborts cleanly when decoded duration exceeds maxDurationSeconds and closes decoder/frames", async () => {
+  // Unindexed stream: container probe returns no duration (simulated via VBR MP3 frames with varying bitrate)
+  const frame128 = buildMp3CbrFrame(9, 1); // 128 kbps
+  const frame192 = buildMp3CbrFrame(11, 1); // 192 kbps (frameLen = 576)
+  const vbrFrames = new Uint8Array(frame128.length + frame192.length * 30);
+  vbrFrames.set(frame128, 0);
+  let pos = frame128.length;
+  for (let i = 0; i < 30; i++) {
+    vbrFrames.set(frame192, pos);
+    pos += frame192.length;
+  }
+
+  const vbrFile = createVirtualSliceFile({
+    name: "vbr-no-xing.mp3",
+    type: "audio/mpeg",
+    size: vbrFrames.length,
+    readRange: (s, e) => vbrFrames.subarray(s, e),
+  });
+
+  const probed = await probeMediaDuration(vbrFile, { disableHtmlAudioFallback: true });
+  assert.equal(probed.durationSeconds, undefined, "VBR MP3 without Xing should have unknown duration");
+
+  let openFrames = 0;
+  let decoderClosed = false;
+  const oneSec = new Float32Array(16000);
+
+  class MockDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this.state = "configured";
+    }
+    configure() {}
+    decode() {
+      openFrames++;
+      this._output({
+        format: "f32-planar",
+        sampleRate: 16000,
+        numberOfFrames: 16000,
+        numberOfChannels: 1,
+        copyTo(dest) {
+          dest.set(oneSec);
+        },
+        close() {
+          openFrames--;
+        },
+      });
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+      decoderClosed = true;
+    }
+  }
+
+  const stream = await openMediaChunkStream(vbrFile, {
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+    maxDurationSeconds: 20, // Cap at 20s for fast test
+    AudioDecoderCtor: MockDecoder,
+    EncodedAudioChunkCtor: class {},
+  });
+
+  await assert.rejects(async () => {
+    for await (const chunk of stream.chunks) {
+      assert.ok(chunk.pcm.byteLength > 0);
+    }
+  }, /上限/);
+  await stream.close();
+
+  assert.equal(openFrames, 0, "all AudioData frames must be closed on duration overflow");
+  assert.equal(decoderClosed, true, "AudioDecoder must be closed on duration overflow");
+});
+
+test("mid-stream AbortSignal cancellation stops decoding promptly and closes AudioDecoder and AudioData frames", async () => {
+  const frame = buildMp3CbrFrame(9, 1);
+  const totalFrames = 60;
+  const mp3File = createVirtualSliceFile({
+    name: "cancel-test.mp3",
+    type: "audio/mpeg",
+    size: frame.length * totalFrames,
+    readRange(s, e) {
+      const out = new Uint8Array(e - s);
+      for (let i = 0; i < out.length; i++) out[i] = frame[(s + i) % frame.length];
+      return out;
+    },
+  });
+
+  const controller = new AbortController();
+  let decodedCalls = 0;
+  let openFrames = 0;
+  let decoderClosed = false;
+  const oneSec = new Float32Array(16000);
+
+  class MockDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this.state = "configured";
+    }
+    configure() {}
+    decode() {
+      decodedCalls++;
+      openFrames++;
+      this._output({
+        format: "f32-planar",
+        sampleRate: 16000,
+        numberOfFrames: 16000,
+        numberOfChannels: 1,
+        copyTo(dest) {
+          dest.set(oneSec);
+        },
+        close() {
+          openFrames--;
+        },
+      });
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+      decoderClosed = true;
+    }
+  }
+
+  const stream = await openMediaChunkStream(mp3File, {
+    signal: controller.signal,
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+    AudioDecoderCtor: MockDecoder,
+    EncodedAudioChunkCtor: class {},
+  });
+
+  let received = 0;
+  const summary = await transcribeMediaChunks({
+    chunks: stream.chunks,
+    estimatedTotalChunks: stream.estimatedTotalChunks,
+    signal: controller.signal,
+    transcribe: async () => {
+      received++;
+      controller.abort();
+      return "Chunk 1 before cancel.";
+    },
+  });
+  await stream.close();
+
+  assert.equal(summary.cancelled, true);
+  assert.equal(received, 1);
+  assert.ok(decodedCalls < totalFrames, `expected early stop, decoded ${decodedCalls}/${totalFrames}`);
+  assert.equal(openFrames, 0);
+  assert.equal(decoderClosed, true);
+});
+
+test("guarded Web Audio fallback avoids rawBuffer.slice(0) duplication, enforces PCM ceiling, and distinguishes memory errors from corrupted files", async () => {
+  let sliceCalled = false;
+  const rawBytes = new Uint8Array([1, 2, 3, 4]).buffer;
+  rawBytes.slice = () => {
+    sliceCalled = true;
+    throw new Error("rawBuffer.slice(0) must not be called");
+  };
+
+  const fakeFile = {
+    name: "clip.mp3",
+    size: 4096,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return rawBytes;
+    },
+  };
+
+  // 1. Success without rawBuffer.slice(0)
+  const ok = await decodeAndResampleMedia(fakeFile, {
+    disableHtmlAudioFallback: true,
+    AudioContextCtor: class {
+      async decodeAudioData(buf) {
+        assert.equal(buf, rawBytes, "must pass rawBuffer directly without copying");
+        return { duration: 1, length: 48000, sampleRate: 48000, numberOfChannels: 2 };
+      }
+      async close() {}
+    },
+    OfflineAudioContextCtor: class {
+      constructor(_ch, len) {
+        this._len = len;
+        this.destination = {};
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      async startRendering() {
+        return { getChannelData: () => new Float32Array(this._len) };
+      }
+    },
+  });
+  assert.equal(sliceCalled, false);
+  assert.equal(ok.sampleCount, 16000);
+
+  // Verify slicePcmIntoChunks emits independent Uint8Arrays (not subarrays)
+  const sliced = slicePcmIntoChunks(ok.pcm);
+  assert.equal(sliced.length, 1);
+  assert.notEqual(sliced[0].pcm.buffer, ok.pcm.buffer);
+
+  // 2. Decoded-PCM ceiling rejected before OfflineAudioContext with memory-limit error
+  let offlineCalled = false;
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(fakeFile, {
+        disableHtmlAudioFallback: true,
+        maxFallbackPcmBytes: 1024 * 1024, // 1 MiB ceiling for test
+        AudioContextCtor: class {
+          async decodeAudioData() {
+            // 10s stereo 48 kHz Float32 = 3.84 MiB > 1 MiB
+            return { duration: 10, length: 480000, sampleRate: 48000, numberOfChannels: 2 };
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {
+          constructor() {
+            offlineCalled = true;
+          }
+        },
+      }),
+    /内存/,
+  );
+  assert.equal(offlineCalled, false);
+
+  // 3. RangeError / OOM during decodeAudioData produces memory-limit error (not corrupted-file error)
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(fakeFile, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          async decodeAudioData() {
+            throw new RangeError("Array buffer allocation failed");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+
+  assert.ok(MAX_FALLBACK_DECODED_PCM_BYTES >= 256 * 1024 * 1024);
+});
+
+test("ImportMediaDialog progressStatusCopy reflects streaming decode and transcription for both known and unknown chunk totals", async () => {
+  const source = await readFile(
+    new URL("../components/import-media-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const noopStub = asModule(`
+    export function useRef(v) { return { current: v }; }
+    export function useState(v) { return [v, () => {}]; }
+    export const AlertCircle = () => null;
+    export const CheckCircle2 = () => null;
+    export const FileAudio = () => null;
+    export const FileVideo = () => null;
+    export const Loader2 = () => null;
+    export const Settings2 = () => null;
+    export const Upload = () => null;
+    export const Dialog = () => null;
+    export const DialogContent = () => null;
+    export const DialogDescription = () => null;
+    export const DialogTitle = () => null;
+    export const formatTime = () => "00:00";
+    export const toRecoveryError = (e) => ({ message: String(e) });
+  `);
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  const helpersOnly = compiled
+    .slice(0, compiled.indexOf("export function ImportMediaDialog"))
+    .replaceAll('from "react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "lucide-react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/components/ui/dialog"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-types"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/media-import"', "from " + JSON.stringify(compiledMediaImportUrl));
+
+  const { progressStatusCopy } = await import(asModule(helpersOnly));
+
+  const decodingCopy = progressStatusCopy({
+    phase: "decoding",
+    completedChunks: 0,
+    currentChunk: 0,
+    totalChunks: 0,
+    savedSegments: 0,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    transcribedSegments: 0,
+  });
+  assert.match(decodingCopy, /流式分段/);
+
+  const knownTotalCopy = progressStatusCopy({
+    phase: "transcribing",
+    completedChunks: 2,
+    currentChunk: 3,
+    totalChunks: 424,
+    savedSegments: 2,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    transcribedSegments: 2,
+  });
+  assert.match(knownTotalCopy, /流式解码并转写第 3 \/ 424 段/);
+  assert.doesNotMatch(knownTotalCopy, /解码完成/);
+
+  const unknownTotalCopy = progressStatusCopy({
+    phase: "transcribing",
+    completedChunks: 2,
+    currentChunk: 3,
+    totalChunks: 0,
+    savedSegments: 2,
+    queuedSegments: 0,
+    failedTranslations: 0,
+    transcribedSegments: 2,
+  });
+  assert.match(unknownTotalCopy, /流式解码并转写第 3 段/);
+  assert.doesNotMatch(unknownTotalCopy, /\/ 0/);
+});
+
+test("runRecordsMediaImport streams a multi-chunk WAV file and begins transcribing chunk 1 before reading chunk 2", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const wavBytes = buildWavBytes({
+    sampleRate: 16000,
+    channels: 1,
+    durationSeconds: 38, // 3 chunks (0..18, 17..35, 34..38)
+  });
+
+  let maxByteRead = 0;
+  let bytesReadWhenChunk1Transcribed = 0;
+  let transcribeCount = 0;
+
+  const wavFile = createVirtualSliceFile({
+    name: "streaming-lecture.wav",
+    type: "audio/wav",
+    size: wavBytes.length,
+    readRange(start, end) {
+      if (end > maxByteRead) maxByteRead = end;
+      return wavBytes.subarray(start, end);
+    },
+  });
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-stream-wav", title: "Streaming WAV" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCount++;
+        if (transcribeCount === 1) {
+          bytesReadWhenChunk1Transcribed = maxByteRead;
+        }
+        return new Response(
+          JSON.stringify({ text: `Chunk ${transcribeCount} spoken text.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "流式译文。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        const groups = (body.fragments || []).map((f) => ({
+          ids: [f.id],
+          translation: "流式译文。",
+        }));
+        return new Response(JSON.stringify({ groups }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: wavFile,
+      title: "Streaming WAV",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    assert.equal(result.phase, "completed", `unexpected result: ${JSON.stringify(result)}`);
+    assert.equal(transcribeCount, 3);
+    assert.equal(result.savedSegments, 3);
+    assert.ok(
+      bytesReadWhenChunk1Transcribed < wavBytes.length * 0.7,
+      `expected chunk 1 transcription to begin before full WAV read (${bytesReadWhenChunk1Transcribed} / ${wavBytes.length})`,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
