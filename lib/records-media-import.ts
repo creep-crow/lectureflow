@@ -8,12 +8,20 @@ import {
   snapshotMatches,
 } from "@/lib/fast-translation";
 import {
+  isAbortError,
   runChunkedMediaImport,
   type ImportPreview,
   type ImportProgressEvent,
   type ImportRunResult,
 } from "@/lib/media-import";
-import { clampSegmentOffset, normalizeSegmentForSave } from "@/lib/save-queue";
+import { computeBackoffDelay } from "@/lib/mic-capture";
+import {
+  clampSegmentOffset,
+  drainSaves,
+  flushSegmentBatch,
+  normalizeSegmentForSave,
+  type QueuedSegmentItem,
+} from "@/lib/save-queue";
 import {
   createSegmentJournal,
   journalKey,
@@ -28,7 +36,17 @@ import {
 } from "@/lib/translation-config";
 import { TranslationKeyPool } from "@/lib/translation-key-pool";
 
-const MAX_SEGMENTS_PER_SAVE = 50;
+const DEFAULT_SAVE_MAX_ATTEMPTS = 4;
+const DEFAULT_SAVE_BASE_DELAY_MS = 500;
+const DEFAULT_SAVE_MAX_DELAY_MS = 4000;
+const DEFAULT_SAVE_FLUSH_INTERVAL_MS = 4000;
+
+export type RecordsImportSaveRetryOptions = {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  flushIntervalMs?: number;
+};
 
 export type RecordsImportParams = {
   file: File;
@@ -37,27 +55,48 @@ export type RecordsImportParams = {
   signal: AbortSignal;
   onProgress: (event: ImportProgressEvent) => void;
   journal?: SegmentJournal;
+  saveRetry?: RecordsImportSaveRetryOptions;
 };
 
-async function saveSegmentBatch(
-  classroomId: string,
-  segments: Segment[],
-  signal?: AbortSignal,
-) {
-  if (!segments.length) return;
-  for (let i = 0; i < segments.length; i += MAX_SEGMENTS_PER_SAVE) {
-    if (signal?.aborted) {
-      throw new DOMException("The operation was aborted.", "AbortError");
-    }
-    const batch = segments
-      .slice(i, i + MAX_SEGMENTS_PER_SAVE)
-      .map((segment) => normalizeSegmentForSave(segment));
-    await api(`/api/classrooms/${encodeURIComponent(classroomId)}/segments`, {
-      method: "POST",
-      signal,
-      body: JSON.stringify({ segments: batch }),
-    });
+type QueuedRecordsSegment = QueuedSegmentItem & {
+  persistedPromise: Promise<boolean>;
+  persisted?: boolean;
+  attempts: number;
+};
+
+type FlushOnceResult = {
+  ok: boolean;
+  progressed: boolean;
+  error?: unknown;
+};
+
+function isRetryableSaveError(error: unknown): boolean {
+  if (isAbortError(error)) return false;
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status?: unknown }).status === "number"
+  ) {
+    const status = (error as { status: number }).status;
+    return status === 0 || status === 408 || status === 429 || status >= 500;
   }
+  return true;
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(!signal.aborted);
+    }, Math.max(0, ms));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function runRecordsMediaImport(
@@ -88,6 +127,37 @@ export async function runRecordsMediaImport(
         });
         return op;
       };
+      const pendingAckPhases = new Set<Promise<unknown>>();
+      const trackAckPhase = (op: Promise<unknown>) => {
+        pendingAckPhases.add(op);
+        void op.finally(() => {
+          pendingAckPhases.delete(op);
+        });
+      };
+      let ackPhaseHandoff: Promise<void> | null = null;
+      let resolveAckPhaseHandoff: (() => void) | null = null;
+      const clearAckPhaseHandoff = () => {
+        resolveAckPhaseHandoff?.();
+        ackPhaseHandoff = null;
+        resolveAckPhaseHandoff = null;
+      };
+      const waitForLocalAcks = async () => {
+        while (
+          ackPhaseHandoff ||
+          pendingAckPhases.size > 0 ||
+          journalOps.size > 0
+        ) {
+          if (ackPhaseHandoff) {
+            await ackPhaseHandoff;
+          }
+          if (pendingAckPhases.size > 0) {
+            await Promise.allSettled([...pendingAckPhases]);
+          }
+          if (journalOps.size > 0) {
+            await Promise.allSettled([...journalOps]);
+          }
+        }
+      };
       let nextVersion = 0;
       let nextSeq = 0;
       const seqById = new Map<string, number>();
@@ -112,7 +182,37 @@ export async function runRecordsMediaImport(
         }
       };
 
+      const saveMaxAttempts = Math.max(
+        1,
+        params.saveRetry?.maxAttempts ?? DEFAULT_SAVE_MAX_ATTEMPTS,
+      );
+      const saveBaseDelayMs = Math.max(
+        1,
+        params.saveRetry?.baseDelayMs ?? DEFAULT_SAVE_BASE_DELAY_MS,
+      );
+      const saveMaxDelayMs = Math.max(
+        saveBaseDelayMs,
+        params.saveRetry?.maxDelayMs ?? DEFAULT_SAVE_MAX_DELAY_MS,
+      );
+      const saveFlushIntervalMs = Math.max(
+        10,
+        params.saveRetry?.flushIntervalMs ?? DEFAULT_SAVE_FLUSH_INTERVAL_MS,
+      );
+      let finished = false;
+      let journalClosed = false;
+      const saveQueue = new Map<string, QueuedRecordsSegment>();
+      let activeFlush: Promise<FlushOnceResult> | null = null;
+      let lastSaveError: unknown;
+
+      const hasRetryableItems = (targets?: ReadonlySet<string>): boolean =>
+        [...saveQueue.values()].some(
+          (item) =>
+            (!targets || targets.has(item.segment.id)) &&
+            item.attempts < saveMaxAttempts,
+        );
+
       const hasUnacknowledgedSave = (id: string): boolean =>
+        saveQueue.has(id) ||
         recoverablePendingIds.has(id) ||
         inFlightSaveIds.has(id) ||
         unpersistedTranslationIds.has(id) ||
@@ -146,9 +246,26 @@ export async function runRecordsMediaImport(
         settings.translationConcurrency,
       );
 
-      let saveChain: Promise<void> = Promise.resolve();
-      const queueSave = (toSave: Segment[]) => {
-        const entries = toSave.map((seg) => {
+      const emitActiveProgress = () => {
+        if (finished || signal.aborted) return;
+        const progressState = getProgressState();
+        onProgress({
+          phase:
+            progressState.completedChunks >= chunks.length
+              ? "translating"
+              : "transcribing",
+          durationSeconds: decoded.durationSeconds,
+          completedChunks: progressState.completedChunks,
+          currentChunk: progressState.currentChunk,
+          totalChunks: chunks.length,
+          classroomId,
+          ...getCounts(),
+          preview: latestPreview,
+        });
+      };
+
+      const enqueue = (toSave: Segment[]) => {
+        for (const seg of toSave) {
           const normalized = normalizeSegmentForSave(seg);
           const version = ++nextVersion;
           let seq = seqById.get(normalized.id);
@@ -160,7 +277,7 @@ export async function runRecordsMediaImport(
           inFlightSaveIds.add(normalized.id);
           unpersistedTranslationIds.delete(normalized.id);
           unpersistedSegmentIds.delete(normalized.id);
-          return {
+          const entry = {
             key: journalKey(classroomId, normalized.id),
             classroomId,
             segment: normalized,
@@ -168,92 +285,267 @@ export async function runRecordsMediaImport(
             seq,
             updatedAt: Date.now(),
           };
-        });
-        const persistedById = new Map<string, boolean>();
-        const persistPromise = trackJournalOp(
-          (async () => {
-            const reloadable = await canPersistToReloadableJournal();
-            await Promise.all(
-              entries.map(async (entry) => {
-                if (!reloadable) {
-                  persistedById.set(entry.segment.id, false);
-                  if (latestVersionById.get(entry.segment.id) === entry.version) {
-                    recoverablePendingIds.delete(entry.segment.id);
-                  }
-                  return;
+          const item: QueuedRecordsSegment = {
+            classroomId,
+            segment: normalized,
+            version,
+            seq,
+            persistedPromise: Promise.resolve(false),
+            attempts: 0,
+          };
+          item.persistedPromise = trackJournalOp(
+            (async () => {
+              const reloadable = await canPersistToReloadableJournal();
+              if (!reloadable) {
+                item.persisted = false;
+                if (latestVersionById.get(normalized.id) === version) {
+                  recoverablePendingIds.delete(normalized.id);
                 }
-                try {
-                  await activeJournal.putPending(entry);
-                  persistedById.set(entry.segment.id, true);
-                  if (latestVersionById.get(entry.segment.id) === entry.version) {
-                    recoverablePendingIds.add(entry.segment.id);
-                  }
-                } catch {
-                  persistedById.set(entry.segment.id, false);
-                  if (latestVersionById.get(entry.segment.id) === entry.version) {
-                    recoverablePendingIds.delete(entry.segment.id);
-                  }
-                }
-              }),
-            );
-          })(),
-        );
-        const step = saveChain
-          .catch(() => {})
-          .then(async () => {
-            await persistPromise;
-            try {
-              await saveSegmentBatch(
-                classroomId,
-                entries.map((entry) => entry.segment),
-                signal,
-              );
-              await trackJournalOp(
-                Promise.all(
-                  entries.map((entry) =>
-                    persistedById.get(entry.segment.id)
-                      ? activeJournal
-                          .ackPending(classroomId, entry.segment.id, entry.version)
-                          .catch(() => undefined)
-                      : Promise.resolve(),
-                  ),
-                ),
-              );
-              for (const entry of entries) {
-                if (latestVersionById.get(entry.segment.id) === entry.version) {
-                  recoverablePendingIds.delete(entry.segment.id);
-                  unpersistedTranslationIds.delete(entry.segment.id);
-                  unpersistedSegmentIds.delete(entry.segment.id);
-                }
-                acknowledgedIds.add(entry.segment.id);
+                return false;
               }
-            } catch (err) {
-              for (const entry of entries) {
-                if (latestVersionById.get(entry.segment.id) === entry.version) {
-                  if (!persistedById.get(entry.segment.id)) {
-                    recoverablePendingIds.delete(entry.segment.id);
-                    if (
-                      acknowledgedIds.has(entry.segment.id) &&
-                      Boolean(entry.segment.chinese)
-                    ) {
-                      unpersistedTranslationIds.add(entry.segment.id);
-                    } else if (!acknowledgedIds.has(entry.segment.id)) {
-                      unpersistedSegmentIds.add(entry.segment.id);
+              try {
+                await activeJournal.putPending(entry);
+                item.persisted = true;
+                if (
+                  latestVersionById.get(normalized.id) === version &&
+                  saveQueue.get(normalized.id)?.version === version
+                ) {
+                  recoverablePendingIds.add(normalized.id);
+                }
+                return true;
+              } catch {
+                item.persisted = false;
+                if (latestVersionById.get(normalized.id) === version) {
+                  recoverablePendingIds.delete(normalized.id);
+                }
+                return false;
+              }
+            })(),
+          );
+          saveQueue.set(normalized.id, item);
+        }
+      };
+
+      const flushOnce = async (): Promise<FlushOnceResult> => {
+        if (activeFlush) return activeFlush;
+        if (!saveQueue.size || signal.aborted) {
+          return { ok: true, progressed: false };
+        }
+        if (!hasRetryableItems()) {
+          return { ok: false, progressed: false, error: lastSaveError };
+        }
+        const task = (async (): Promise<FlushOnceResult> => {
+          try {
+            await Promise.all(
+              [...saveQueue.values()].map((item) => item.persistedPromise),
+            );
+            if (signal.aborted || !saveQueue.size) {
+              return { ok: !signal.aborted, progressed: false };
+            }
+            if (!hasRetryableItems()) {
+              return { ok: false, progressed: false, error: lastSaveError };
+            }
+            const result = await flushSegmentBatch({
+              queue: saveQueue,
+              isEligible: (item) =>
+                (item as QueuedRecordsSegment).attempts < saveMaxAttempts,
+              postBatch: async (targetClassroomId, batchSegments, batchItems) => {
+                if (signal.aborted) {
+                  throw new DOMException(
+                    "The operation was aborted.",
+                    "AbortError",
+                  );
+                }
+                const attemptedItems =
+                  batchItems as readonly QueuedRecordsSegment[];
+                try {
+                  await api(
+                    `/api/classrooms/${encodeURIComponent(targetClassroomId)}/segments`,
+                    {
+                      method: "POST",
+                      signal,
+                      body: JSON.stringify({ segments: batchSegments }),
+                    },
+                  );
+                  clearAckPhaseHandoff();
+                  ackPhaseHandoff = new Promise<void>((resolve) => {
+                    resolveAckPhaseHandoff = resolve;
+                  });
+                } catch (err) {
+                  if (!isAbortError(err) && !signal.aborted) {
+                    for (const item of attemptedItems) {
+                      item.attempts += 1;
                     }
                   }
+                  throw err;
                 }
-              }
-              throw err;
-            } finally {
-              for (const entry of entries) {
-                if (latestVersionById.get(entry.segment.id) === entry.version) {
-                  inFlightSaveIds.delete(entry.segment.id);
+              },
+              onAckPhase: (ackPromise) => {
+                trackAckPhase(ackPromise);
+                clearAckPhaseHandoff();
+              },
+              onAck: async (item) => {
+                const queued = item as QueuedRecordsSegment;
+                if (queued.persisted !== false && !(ownsJournal && journalClosed)) {
+                  await trackJournalOp(
+                    activeJournal
+                      .ackPending(
+                        item.classroomId,
+                        item.segment.id,
+                        item.version,
+                      )
+                      .catch(() => undefined),
+                  );
                 }
-              }
+                if (saveQueue.get(item.segment.id)?.version === item.version) {
+                  saveQueue.delete(item.segment.id);
+                }
+                if (latestVersionById.get(item.segment.id) === item.version) {
+                  recoverablePendingIds.delete(item.segment.id);
+                  inFlightSaveIds.delete(item.segment.id);
+                  unpersistedTranslationIds.delete(item.segment.id);
+                  unpersistedSegmentIds.delete(item.segment.id);
+                }
+                acknowledgedIds.add(item.segment.id);
+              },
+              onQuarantine: async (item, statusCode, reason) => {
+                const current = saveQueue.get(item.segment.id);
+                if (current?.version !== item.version) {
+                  return false;
+                }
+                if (current.persisted && !(ownsJournal && journalClosed)) {
+                  await trackJournalOp(
+                    activeJournal
+                      .quarantinePending(
+                        {
+                          key: journalKey(item.classroomId, item.segment.id),
+                          classroomId: item.classroomId,
+                          segment: item.segment,
+                          status: statusCode,
+                          reason,
+                          quarantinedAt: Date.now(),
+                        },
+                        item.version,
+                      )
+                      .catch(() => false),
+                  );
+                }
+                if (saveQueue.get(item.segment.id)?.version === item.version) {
+                  saveQueue.delete(item.segment.id);
+                }
+                if (latestVersionById.get(item.segment.id) === item.version) {
+                  recoverablePendingIds.delete(item.segment.id);
+                  inFlightSaveIds.delete(item.segment.id);
+                  if (
+                    acknowledgedIds.has(item.segment.id) &&
+                    Boolean(item.segment.chinese)
+                  ) {
+                    unpersistedTranslationIds.add(item.segment.id);
+                  } else if (!acknowledgedIds.has(item.segment.id)) {
+                    unpersistedSegmentIds.add(item.segment.id);
+                  }
+                }
+                return true;
+              },
+            });
+            if (!result.ok && result.error !== undefined) {
+              lastSaveError = result.error;
             }
+            if (result.progressed) {
+              emitActiveProgress();
+            }
+            return {
+              ok: result.ok,
+              progressed: result.progressed,
+              error: result.error,
+            };
+          } catch (err) {
+            lastSaveError = err;
+            return { ok: false, progressed: false, error: err };
+          } finally {
+            clearAckPhaseHandoff();
+            activeFlush = null;
+          }
+        })();
+        activeFlush = task;
+        return task;
+      };
+
+      const drainWithRetry = async (
+        targets?: ReadonlySet<string>,
+      ): Promise<boolean> => {
+        const hasPendingTargets = () =>
+          [...saveQueue.keys()].some((id) => !targets || targets.has(id));
+
+        let backoffAttempt = 0;
+        while (!signal.aborted && hasPendingTargets()) {
+          if (activeFlush) {
+            await activeFlush;
+            if (signal.aborted) return false;
+            if (!hasPendingTargets()) return true;
+          }
+          if (!hasRetryableItems(targets)) return false;
+
+          let attemptError: unknown;
+          let sawFlushFailure = false;
+          const drained = await drainSaves(
+            () => saveQueue,
+            async () => {
+              const outcome = await flushOnce();
+              if (!outcome.ok) {
+                sawFlushFailure = true;
+                attemptError = outcome.error;
+                return false;
+              }
+              return true;
+            },
+            () => activeFlush !== null,
+            targets,
+          );
+
+          if (drained || !hasPendingTargets()) return true;
+          if (signal.aborted) return false;
+          if (!sawFlushFailure) return false;
+          if (!hasRetryableItems(targets)) return false;
+          if (attemptError !== undefined && !isRetryableSaveError(attemptError)) {
+            return false;
+          }
+
+          const delay = computeBackoffDelay(backoffAttempt++, {
+            baseDelayMs: saveBaseDelayMs,
+            maxDelayMs: saveMaxDelayMs,
           });
-        saveChain = step;
-        return step;
+          const slept = await sleepWithAbort(delay, signal);
+          if (!slept) return false;
+        }
+
+        return !hasPendingTargets();
+      };
+
+      const finalizePendingSaves = async () => {
+        finished = true;
+        const remaining = [...saveQueue.values()];
+        if (remaining.length > 0) {
+          await Promise.allSettled(
+            remaining.map((item) => item.persistedPromise),
+          );
+        }
+        await waitForLocalAcks();
+        inFlightSaveIds.clear();
+        for (const item of saveQueue.values()) {
+          if (latestVersionById.get(item.segment.id) !== item.version) continue;
+          if (!item.persisted) {
+            recoverablePendingIds.delete(item.segment.id);
+            if (
+              acknowledgedIds.has(item.segment.id) &&
+              Boolean(item.segment.chinese)
+            ) {
+              unpersistedTranslationIds.add(item.segment.id);
+            } else if (!acknowledgedIds.has(item.segment.id)) {
+              unpersistedSegmentIds.add(item.segment.id);
+            }
+          }
+        }
       };
 
       function requestTranslation<T>(
@@ -345,35 +637,27 @@ export async function runRecordsMediaImport(
             return s;
           });
           if (updated) {
-            void queueSave([updated]).catch(() => {});
+            enqueue([updated]);
+            void flushOnce();
             if (latestPreview && latestPreview.segmentId === updated.id) {
               latestPreview = {
                 ...latestPreview,
                 chinese: translation,
               };
-              const progressState = getProgressState();
-              onProgress({
-                phase:
-                  progressState.completedChunks >= chunks.length
-                    ? "translating"
-                    : "transcribing",
-                durationSeconds: decoded.durationSeconds,
-                completedChunks: progressState.completedChunks,
-                currentChunk: progressState.currentChunk,
-                totalChunks: chunks.length,
-                classroomId,
-                ...getCounts(),
-                preview: latestPreview,
-              });
+              emitActiveProgress();
             }
           }
         },
         onRefined: async (window, groups) => {
           if (signal.aborted) return false;
           if (!snapshotMatches(segments, window.expected)) return false;
-          await saveChain.catch(() => {});
+          const included = new Set(window.expected.map((row) => row.id));
+          const drained = await drainWithRetry(included);
           if (signal.aborted) return false;
-          if (window.expected.some((row) => hasUnacknowledgedSave(row.id))) {
+          if (
+            !drained ||
+            window.expected.some((row) => hasUnacknowledgedSave(row.id))
+          ) {
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
           }
           if (!snapshotMatches(segments, window.expected)) return false;
@@ -400,7 +684,14 @@ export async function runRecordsMediaImport(
         },
       });
 
+      const flushTimer = setInterval(() => {
+        if (!signal.aborted && hasRetryableItems()) {
+          void flushOnce();
+        }
+      }, saveFlushIntervalMs);
+
       const onAbort = () => {
+        clearInterval(flushTimer);
         translator.dispose();
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -411,12 +702,7 @@ export async function runRecordsMediaImport(
           geminiKey: settings.geminiKey,
           chunkModel: settings.chunkModel,
         },
-        onChunkTranscript: async ({
-          text,
-          offsetMs,
-          chunkIndex,
-          totalChunks,
-        }) => {
+        onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
           const nextOffset = clampSegmentOffset(Math.max(lastOffset, offsetMs));
           const parts = splitFinalizedUtterance(text, nextOffset);
           if (!parts.length) return;
@@ -429,13 +715,12 @@ export async function runRecordsMediaImport(
             english: lastPart.english,
             chinese: "",
           };
-          const savePromise = queueSave(parts);
-          emitChunkProgress(chunkIndex, totalChunks);
-          await savePromise;
-          emitChunkProgress(chunkIndex, totalChunks);
+          enqueue(parts);
           for (const seg of parts) {
             translator.append({ id: seg.id, text: seg.english });
           }
+          void flushOnce();
+          emitChunkProgress(chunkIndex, totalChunks);
         },
         hasImportedSegments: () => segments.length > 0,
         getCounts,
@@ -443,18 +728,22 @@ export async function runRecordsMediaImport(
           counts.queuedSegments > 0 ||
           counts.failedTranslations > 0 ||
           (counts.unpersistedSegments ?? 0) > 0,
+        getTerminalError: (counts) =>
+          counts.savedSegments === 0 &&
+          counts.queuedSegments === 0 &&
+          (counts.unpersistedSegments ?? 0) > 0
+            ? (lastSaveError ?? new Error("保存片段失败。"))
+            : null,
         finishTranslation: () => translator.finish(),
-        drainSaves: () => saveChain.catch(() => {}),
-        finalizePendingSaves: async () => {
-          if (journalOps.size > 0) {
-            await Promise.allSettled([...journalOps]);
-          }
-        },
+        drainSaves: () =>
+          saveQueue.size > 0 ? drainWithRetry() : Promise.resolve(true),
+        finalizePendingSaves,
         disposeTranslator: () => {
           translator.dispose();
         },
         getPreview: () => latestPreview,
         onError: ({ completedChunks, currentChunk, counts, preview }) => {
+          finished = true;
           onProgress({
             phase: "error",
             durationSeconds: decoded.durationSeconds,
@@ -467,13 +756,14 @@ export async function runRecordsMediaImport(
           });
         },
         cleanup: async () => {
+          finished = true;
+          clearInterval(flushTimer);
           signal.removeEventListener("abort", onAbort);
           translator.dispose();
           pool.dispose?.();
-          if (journalOps.size > 0) {
-            await Promise.allSettled([...journalOps]);
-          }
+          await waitForLocalAcks();
           if (ownsJournal) {
+            journalClosed = true;
             activeJournal.close();
           }
         },
