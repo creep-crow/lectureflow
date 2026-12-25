@@ -72,6 +72,7 @@ export async function flushSegmentBatch(options: {
   postBatch: (
     classroomId: string,
     segments: PersistedSegment[],
+    items: readonly QueuedSegmentItem[],
   ) => Promise<void>;
   onAck: (item: QueuedSegmentItem) => Promise<void> | void;
   onQuarantine: (
@@ -79,6 +80,7 @@ export async function flushSegmentBatch(options: {
     status: number,
     reason: string,
   ) => Promise<boolean | void> | boolean | void;
+  isEligible?: (item: QueuedSegmentItem) => boolean;
   pausedClassrooms?: ReadonlySet<string>;
   maxBatchSize?: number;
   maxBatchBytes?: number;
@@ -89,6 +91,7 @@ export async function flushSegmentBatch(options: {
     postBatch,
     onAck,
     onQuarantine,
+    isEligible = () => true,
     pausedClassrooms,
     maxBatchSize = MAX_SAVE_BATCH_SIZE,
     maxBatchBytes = MAX_SAVE_BATCH_BYTES,
@@ -106,7 +109,7 @@ export async function flushSegmentBatch(options: {
 
   while (true) {
     const first = [...queue.values()].find(
-      (item) => !skippedClassrooms.has(item.classroomId),
+      (item) => !skippedClassrooms.has(item.classroomId) && isEligible(item),
     );
     if (!first) {
       return {
@@ -122,7 +125,7 @@ export async function flushSegmentBatch(options: {
     const classroomId = first.classroomId;
     lastClassroomId = classroomId;
     const candidates = [...queue.values()].filter(
-      (item) => item.classroomId === classroomId,
+      (item) => item.classroomId === classroomId && isEligible(item),
     );
     const batch: QueuedSegmentItem[] = [];
     let runningBytes = BATCH_ENVELOPE_BYTES;
@@ -200,7 +203,7 @@ export async function flushSegmentBatch(options: {
     ): Promise<SliceOutcome> => {
       const { deferred, payload } = buildPayload(slice);
       try {
-        await postBatch(classroomId, payload);
+        await postBatch(classroomId, payload, slice);
         let progressed = false;
         for (const item of slice) {
           if (!deferred.has(item.segment.id)) {
@@ -248,7 +251,7 @@ export async function flushSegmentBatch(options: {
               translation_group: undefined,
             };
             try {
-              await postBatch(classroomId, [stripped]);
+              await postBatch(classroomId, [stripped], [item]);
               await onAck(item);
               return { ok: true, progressed: true, pauseSync: false };
             } catch (retryError) {

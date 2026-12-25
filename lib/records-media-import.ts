@@ -311,18 +311,22 @@ export async function runRecordsMediaImport(
             if (signal.aborted || !saveQueue.size) {
               return { ok: !signal.aborted, progressed: false };
             }
+            if (!hasRetryableItems()) {
+              return { ok: false, progressed: false, error: lastSaveError };
+            }
             const result = await flushSegmentBatch({
               queue: saveQueue,
-              postBatch: async (targetClassroomId, batchSegments) => {
+              isEligible: (item) =>
+                (item as QueuedRecordsSegment).attempts < saveMaxAttempts,
+              postBatch: async (targetClassroomId, batchSegments, batchItems) => {
                 if (signal.aborted) {
                   throw new DOMException(
                     "The operation was aborted.",
                     "AbortError",
                   );
                 }
-                const attemptedItems = batchSegments
-                  .map((seg) => saveQueue.get(seg.id))
-                  .filter((item): item is QueuedRecordsSegment => Boolean(item));
+                const attemptedItems =
+                  batchItems as readonly QueuedRecordsSegment[];
                 try {
                   await api(
                     `/api/classrooms/${encodeURIComponent(targetClassroomId)}/segments`,
@@ -333,8 +337,10 @@ export async function runRecordsMediaImport(
                     },
                   );
                 } catch (err) {
-                  for (const item of attemptedItems) {
-                    item.attempts += 1;
+                  if (!isAbortError(err) && !signal.aborted) {
+                    for (const item of attemptedItems) {
+                      item.attempts += 1;
+                    }
                   }
                   throw err;
                 }

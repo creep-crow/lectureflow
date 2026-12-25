@@ -950,11 +950,15 @@ export async function runChunkedMediaImport(
       }
     }
 
-    const cancelled = summary.cancelled || signal.aborted;
-    if (cancelled) {
+    const cancelledBeforeFinalize = summary.cancelled || signal.aborted;
+    if (cancelledBeforeFinalize) {
       activeSession.disposeTranslator();
     }
     await activeSession.finalizePendingSaves?.();
+    const cancelled = cancelledBeforeFinalize || signal.aborted;
+    if (cancelled && !cancelledBeforeFinalize) {
+      activeSession.disposeTranslator();
+    }
     const finalCounts = activeSession.getCounts({ includeInFlight: false });
     const candidateError = !cancelled
       ? activeSession.getTerminalError?.(finalCounts)

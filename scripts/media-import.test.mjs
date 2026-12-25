@@ -2689,6 +2689,373 @@ test("runChunkedMediaImport awaits finalizePendingSaves before computing final c
     assert.deepEqual(order, ["drain", "finalize", "onError"]);
     assert.equal(errorUnpersisted, 1);
   }
+
+  // 4. Signal aborting while awaiting a deferred finalizePendingSaves reports cancelled, not completed
+  {
+    const controller = new AbortController();
+    const events = [];
+    let releaseFinalize;
+    let finalizeStarted = false;
+    let disposed = 0;
+    let terminalErrorChecks = 0;
+    const finalizePending = new Promise((resolve) => {
+      releaseFinalize = resolve;
+    });
+
+    const runPromise = runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Abort during finalize.",
+      setup: async () => ({
+        classroomId: "cls-fin-abort-late",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 1,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: () => false,
+        getTerminalError: () => {
+          terminalErrorChecks++;
+          return new Error("should not be used after late abort");
+        },
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        finalizePendingSaves: async () => {
+          finalizeStarted = true;
+          await finalizePending;
+        },
+        disposeTranslator: () => {
+          disposed++;
+        },
+      }),
+    });
+
+    const deadline = Date.now() + 2000;
+    while (!finalizeStarted && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(finalizeStarted, true, "expected finalizePendingSaves to start");
+    controller.abort();
+    releaseFinalize();
+
+    const result = await runPromise;
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.classroomId, "cls-fin-abort-late");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(events.at(-1)?.phase, "cancelled");
+    assert.ok(disposed >= 1, "expected translator disposal on late abort");
+    assert.equal(
+      terminalErrorChecks,
+      0,
+      "getTerminalError must not run when signal aborted during finalizePendingSaves",
+    );
+  }
 });
+
+test("runRecordsMediaImport batches only eligible revisions across 51 chunks and 2 chunks without head-of-line starvation", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    // 1. 51-chunk import (852s -> offsets 0..850000), maxAttempts=2, persistent 503, translation 400.
+    //    Must reach offset 850000, respect per-revision maxAttempts, and terminate without cancellation.
+    const env51 = createFakeAudioEnv(852);
+    try {
+      const saveRetry51 = {
+        maxAttempts: 2,
+        baseDelayMs: 2,
+        maxDelayMs: 2,
+        flushIntervalMs: 60_000,
+      };
+      let chunkIdx = 0;
+      let totalPosts = 0;
+      const attemptsByOffset = new Map();
+      const events = [];
+      const maxAllowedPosts = 51 * saveRetry51.maxAttempts;
+
+      globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path === "/api/classrooms" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: "cls-51-chunks", title: "51 Chunks" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/gemini/transcribe") {
+          const idx = chunkIdx++;
+          await new Promise((r) => setTimeout(r, 0));
+          return new Response(
+            JSON.stringify({ text: `Chunk ${idx + 1} sentence.` }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate") {
+          return new Response(JSON.stringify({ error: "translation disabled" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (path === "/api/classrooms/cls-51-chunks/segments") {
+          totalPosts++;
+          assert.ok(
+            totalPosts <= maxAllowedPosts,
+            `unbounded retry loop detected: exceeded ${maxAllowedPosts} POSTs`,
+          );
+          const payload = JSON.parse(init.body);
+          for (const seg of payload.segments) {
+            attemptsByOffset.set(
+              seg.offset_ms,
+              (attemptsByOffset.get(seg.offset_ms) ?? 0) + 1,
+            );
+          }
+          return new Response(JSON.stringify({ error: "offline" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          runRecordsMediaImport({
+            file: env51.file,
+            title: "51 Chunks",
+            settings: baseImportSettings,
+            signal: new AbortController().signal,
+            onProgress: (ev) => events.push(ev),
+            saveRetry: saveRetry51,
+          }),
+        /offline|503/i,
+      );
+
+      assert.equal(chunkIdx, 51, "expected all 51 chunks to be transcribed");
+      assert.equal(
+        attemptsByOffset.size,
+        51,
+        "expected every chunk offset (including tail 850000) to be sent",
+      );
+      assert.ok(
+        (attemptsByOffset.get(850000) ?? 0) >= 1,
+        "expected tail segment at offset 850000 to be sent",
+      );
+      for (const [offset, count] of attemptsByOffset.entries()) {
+        assert.ok(
+          count <= saveRetry51.maxAttempts,
+          `offset ${offset} exceeded maxAttempts=${saveRetry51.maxAttempts} (saw ${count})`,
+        );
+      }
+      const finalEvent = events.at(-1);
+      assert.equal(finalEvent?.phase, "error");
+      assert.equal(finalEvent?.savedSegments, 0);
+      assert.equal(finalEvent?.queuedSegments, 0);
+      assert.equal(finalEvent?.unpersistedSegments, 51);
+      assert.equal(finalEvent?.transcribedSegments, 51);
+    } finally {
+      env51.restore();
+    }
+
+    // 2. Two chunks, maxAttempts=1, 10ms delay before chunk 2:
+    //    POST payload offsets must be [0] then [17000] (never re-sending exhausted offset 0).
+    const env2 = createFakeAudioEnv(24);
+    try {
+      const saveRetry2 = {
+        maxAttempts: 1,
+        baseDelayMs: 2,
+        maxDelayMs: 2,
+        flushIntervalMs: 60_000,
+      };
+      let chunkIdx = 0;
+      const postOffsets = [];
+      const events = [];
+
+      globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path === "/api/classrooms" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: "cls-2-chunks", title: "2 Chunks" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/gemini/transcribe") {
+          const idx = chunkIdx++;
+          if (idx === 1) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          return new Response(
+            JSON.stringify({ text: `Two chunk test ${idx + 1}.` }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate") {
+          return new Response(JSON.stringify({ error: "translation disabled" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (path === "/api/classrooms/cls-2-chunks/segments") {
+          const payload = JSON.parse(init.body);
+          postOffsets.push(payload.segments.map((s) => s.offset_ms));
+          return new Response(JSON.stringify({ error: "offline" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          runRecordsMediaImport({
+            file: env2.file,
+            title: "2 Chunks",
+            settings: baseImportSettings,
+            signal: new AbortController().signal,
+            onProgress: (ev) => events.push(ev),
+            saveRetry: saveRetry2,
+          }),
+        /offline|503/i,
+      );
+
+      assert.deepEqual(postOffsets, [[0], [17000]]);
+      const finalEvent = events.at(-1);
+      assert.equal(finalEvent?.phase, "error");
+      assert.equal(finalEvent?.savedSegments, 0);
+      assert.equal(finalEvent?.queuedSegments, 0);
+      assert.equal(finalEvent?.unpersistedSegments, 2);
+      assert.equal(finalEvent?.transcribedSegments, 2);
+    } finally {
+      env2.restore();
+    }
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("flushSegmentBatch isEligible skips exhausted items while preserving full-queue translation_group dependency deferral", async () => {
+  const { flushSegmentBatch } = await import(
+    asModule(await compile("../lib/save-queue.ts"))
+  );
+
+  const exhaustedItem = {
+    classroomId: "cls-dep",
+    segment: {
+      id: "seg-a",
+      english: "Source A.",
+      chinese: "源句 A。",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    version: 1,
+    seq: 1,
+    attempts: 2,
+  };
+  const dependentItem = {
+    classroomId: "cls-dep",
+    segment: {
+      id: "seg-b",
+      english: "Dependent B.",
+      chinese: "合并译文 AB。",
+      offset_ms: 1000,
+      translation_group: ["seg-a", "seg-b"],
+    },
+    version: 2,
+    seq: 2,
+    attempts: 0,
+  };
+  const independentItem = {
+    classroomId: "cls-dep",
+    segment: {
+      id: "seg-c",
+      english: "Independent C.",
+      chinese: "独立译文 C。",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+    version: 3,
+    seq: 3,
+    attempts: 0,
+  };
+
+  const queue = new Map([
+    ["seg-a", exhaustedItem],
+    ["seg-b", dependentItem],
+    ["seg-c", independentItem],
+  ]);
+  const sentPayloads = [];
+  const sentItems = [];
+  const ackedIds = [];
+
+  const result = await flushSegmentBatch({
+    queue,
+    isEligible: (item) => item.attempts < 2,
+    postBatch: async (_classroomId, segments, items) => {
+      sentPayloads.push(segments);
+      sentItems.push(items);
+    },
+    onAck: (item) => {
+      ackedIds.push(item.segment.id);
+      queue.delete(item.segment.id);
+    },
+    onQuarantine: () => true,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.progressed, true);
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(
+    sentPayloads[0].map((s) => s.id),
+    ["seg-b", "seg-c"],
+    "exhausted seg-a must not be batched",
+  );
+  assert.deepEqual(
+    sentItems[0],
+    [dependentItem, independentItem],
+    "postBatch must receive exact sent revision objects",
+  );
+  // Dependent seg-b must still be deferred because exhausted seg-a remains unacknowledged in queue.
+  assert.equal(sentPayloads[0][0].chinese, "");
+  assert.equal(sentPayloads[0][0].translation_group, undefined);
+  // Independent seg-c must be sent with its translation and acknowledged.
+  assert.equal(sentPayloads[0][1].chinese, "独立译文 C。");
+  assert.deepEqual(ackedIds, ["seg-c"]);
+  assert.equal(queue.has("seg-a"), true);
+  assert.equal(queue.has("seg-b"), true);
+  assert.equal(queue.has("seg-c"), false);
+});
+
 
 
