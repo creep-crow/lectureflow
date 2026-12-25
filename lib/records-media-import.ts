@@ -109,7 +109,7 @@ export async function runRecordsMediaImport(
     file,
     signal,
     onProgress,
-    setup: async ({ decoded, chunks, getProgressState, emitChunkProgress }) => {
+    setup: async ({ getDurationSeconds, getProgressState, emitChunkProgress }) => {
       const classroom = await api<Classroom>("/api/classrooms", {
         method: "POST",
         signal,
@@ -250,14 +250,13 @@ export async function runRecordsMediaImport(
         if (finished || signal.aborted) return;
         const progressState = getProgressState();
         onProgress({
-          phase:
-            progressState.completedChunks >= chunks.length
-              ? "translating"
-              : "transcribing",
-          durationSeconds: decoded.durationSeconds,
+          phase: progressState.transcribingDone
+            ? "translating"
+            : "transcribing",
+          durationSeconds: getDurationSeconds(),
           completedChunks: progressState.completedChunks,
           currentChunk: progressState.currentChunk,
-          totalChunks: chunks.length,
+          totalChunks: progressState.totalChunks,
           classroomId,
           ...getCounts(),
           preview: latestPreview,
@@ -746,10 +745,10 @@ export async function runRecordsMediaImport(
           finished = true;
           onProgress({
             phase: "error",
-            durationSeconds: decoded.durationSeconds,
+            durationSeconds: getDurationSeconds(),
             completedChunks,
             currentChunk,
-            totalChunks: chunks.length,
+            totalChunks: getProgressState().totalChunks,
             classroomId,
             ...counts,
             preview,

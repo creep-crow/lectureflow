@@ -1,0 +1,356 @@
+import {
+  demuxWavMonoFloat32Stream,
+  openStreamingPacketDemuxer,
+  parseWavHeader,
+  type DemuxedAudioConfig,
+  type SliceableMediaFile,
+} from "./media-demuxer";
+import {
+  BoundedPcmChunker,
+  STREAM_CHUNK_SECONDS,
+  STREAM_OVERLAP_SECONDS,
+  STREAM_SAMPLE_RATE,
+  StreamingResampler,
+  extractMonoFromAudioData,
+  type AudioDataLike,
+  type StreamMediaPcmChunk,
+} from "./media-stream-processor";
+
+export type EncodedAudioChunkInitLike = {
+  type: "key" | "delta";
+  timestamp: number;
+  duration?: number;
+  data: ArrayBuffer | ArrayBufferView;
+};
+
+export type AudioDecoderConfigLike = {
+  codec: string;
+  sampleRate: number;
+  numberOfChannels: number;
+  description?: ArrayBuffer | ArrayBufferView;
+};
+
+export type AudioDecoderLike = {
+  readonly state: string;
+  readonly decodeQueueSize?: number;
+  configure: (config: AudioDecoderConfigLike) => void;
+  decode: (chunk: unknown) => void;
+  flush: () => Promise<void>;
+  close: () => void;
+};
+
+export type AudioDecoderCtorLike = {
+  new (init: {
+    output: (frame: AudioDataLike) => void;
+    error: (err: unknown) => void;
+  }): AudioDecoderLike;
+  isConfigSupported?: (
+    config: AudioDecoderConfigLike,
+  ) => Promise<{ supported?: boolean }>;
+};
+
+export type EncodedAudioChunkCtorLike = new (
+  init: EncodedAudioChunkInitLike,
+) => unknown;
+
+export class WebCodecsUnsupportedError extends Error {
+  constructor(message = "WebCodecs streaming decode unavailable for this file.") {
+    super(message);
+    this.name = "WebCodecsUnsupportedError";
+  }
+}
+
+export type StreamingDecodeOptions = {
+  signal?: AbortSignal;
+  targetSampleRate?: number;
+  chunkSeconds?: number;
+  overlapSeconds?: number;
+  maxChunkBytes?: number;
+  estimatedTotalChunks?: number;
+  maxDurationSeconds?: number;
+  formatDuration?: (seconds: number) => string;
+  AudioDecoderCtor?: AudioDecoderCtorLike;
+  EncodedAudioChunkCtor?: EncodedAudioChunkCtorLike;
+};
+
+function createAbortErr(): Error {
+  const err = new Error("已取消导入。");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Streams bounded independent MediaPcmChunk windows directly from a media file
+ * using either direct slice-based WAV PCM streaming or WebCodecs AudioDecoder.
+ *
+ * Guarantees:
+ * - Every AudioData frame is closed in a `finally` block.
+ * - AudioDecoder is closed on completion, error, or AbortSignal cancellation.
+ * - Pull-based: never decodes far ahead of the consumer, keeping peak PCM
+ *   memory strictly bounded to O(18s chunk).
+ * - Throws WebCodecsUnsupportedError BEFORE emitting any chunk if the runtime
+ *   lacks WebCodecs or the container/codec is unsupported, allowing callers to
+ *   fall back to the guarded Web Audio path.
+ */
+export async function* runStreamingDecode(
+  file: SliceableMediaFile,
+  options: StreamingDecodeOptions = {},
+): AsyncGenerator<StreamMediaPcmChunk> {
+  const {
+    signal,
+    targetSampleRate = STREAM_SAMPLE_RATE,
+    chunkSeconds = STREAM_CHUNK_SECONDS,
+    overlapSeconds = STREAM_OVERLAP_SECONDS,
+    maxChunkBytes,
+    estimatedTotalChunks = 0,
+    maxDurationSeconds,
+    formatDuration,
+  } = options;
+
+  if (signal?.aborted) throw createAbortErr();
+
+  const chunker = new BoundedPcmChunker({
+    sampleRate: targetSampleRate,
+    chunkSeconds,
+    overlapSeconds,
+    maxChunkBytes,
+    estimatedTotalChunks,
+    maxDurationSeconds,
+    formatDuration,
+  });
+
+  // Fast path: WAV PCM can be streamed directly via file.slice() without WebCodecs!
+  const wavHeader = await parseWavHeader(file);
+  if (wavHeader) {
+    if (
+      (wavHeader.audioFormat === 1 &&
+        (wavHeader.bitsPerSample === 8 ||
+          wavHeader.bitsPerSample === 16 ||
+          wavHeader.bitsPerSample === 24 ||
+          wavHeader.bitsPerSample === 32)) ||
+      (wavHeader.audioFormat === 3 && wavHeader.bitsPerSample === 32)
+    ) {
+      const resampler = new StreamingResampler(
+        wavHeader.sampleRate,
+        targetSampleRate,
+      );
+      for await (const monoFrame of demuxWavMonoFloat32Stream(
+        file,
+        wavHeader,
+        signal,
+      )) {
+        if (signal?.aborted) throw createAbortErr();
+        const resampled = resampler.process(monoFrame);
+        const ready = chunker.pushFloat32(resampled);
+        for (const chunk of ready) {
+          if (signal?.aborted) throw createAbortErr();
+          yield chunk;
+        }
+      }
+      if (signal?.aborted) throw createAbortErr();
+      const tailResampled = resampler.flush();
+      for (const chunk of chunker.pushFloat32(tailResampled)) {
+        yield chunk;
+      }
+      const last = chunker.flush();
+      if (last) yield last;
+      return;
+    }
+  }
+
+  // WebCodecs AudioDecoder path for compressed containers (.mp3, .m4a, .mp4, .flac, .ogg, .webm)
+  const globalWebCodecs = globalThis as unknown as {
+    AudioDecoder?: AudioDecoderCtorLike;
+    EncodedAudioChunk?: EncodedAudioChunkCtorLike;
+  };
+  const DecoderCtor = options.AudioDecoderCtor ?? globalWebCodecs.AudioDecoder;
+  const ChunkCtor =
+    options.EncodedAudioChunkCtor ?? globalWebCodecs.EncodedAudioChunk;
+
+  if (!DecoderCtor || !ChunkCtor) {
+    throw new WebCodecsUnsupportedError("WebCodecs AudioDecoder is unavailable.");
+  }
+
+  const demuxer = await openStreamingPacketDemuxer(file);
+  if (!demuxer) {
+    throw new WebCodecsUnsupportedError("Container is not supported by streaming demuxer.");
+  }
+
+  const decoderConfig: AudioDecoderConfigLike = {
+    codec: demuxer.config.codec,
+    sampleRate: demuxer.config.sampleRate,
+    numberOfChannels: demuxer.config.numberOfChannels,
+    ...(demuxer.config.description
+      ? { description: demuxer.config.description }
+      : {}),
+  };
+
+  if (typeof DecoderCtor.isConfigSupported === "function") {
+    try {
+      const support = await DecoderCtor.isConfigSupported(decoderConfig);
+      if (!support?.supported) {
+        throw new WebCodecsUnsupportedError(
+          `AudioDecoder does not support codec ${demuxer.config.codec}.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof WebCodecsUnsupportedError) throw err;
+      throw new WebCodecsUnsupportedError(
+        `AudioDecoder config check failed for ${demuxer.config.codec}.`,
+      );
+    }
+  }
+
+  let resampler: StreamingResampler | null = null;
+  const readyChunks: StreamMediaPcmChunk[] = [];
+  let decodeError: unknown = null;
+  let emittedAnyChunk = false;
+
+  const decoder = new DecoderCtor({
+    output(frame: AudioDataLike) {
+      try {
+        if (signal?.aborted || decodeError) return;
+        const mono = extractMonoFromAudioData(frame);
+        if (mono.length === 0) return;
+        const frameRate = frame.sampleRate || demuxer.config.sampleRate;
+        if (!resampler || resampler.sourceSampleRate !== frameRate) {
+          resampler = new StreamingResampler(frameRate, targetSampleRate);
+        }
+        const resampled = resampler.process(mono);
+        const produced = chunker.pushFloat32(resampled);
+        for (const c of produced) {
+          readyChunks.push(c);
+        }
+      } catch (err) {
+        if (!decodeError) decodeError = err;
+      } finally {
+        try {
+          frame.close();
+        } catch {
+          // Ignore close errors on already-closed AudioData.
+        }
+      }
+    },
+    error(err: unknown) {
+      if (!decodeError) decodeError = err;
+    },
+  });
+
+  const onAbort = () => {
+    try {
+      if (decoder.state !== "closed") {
+        decoder.close();
+      }
+    } catch {
+      // Ignore close errors during abort.
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    try {
+      decoder.configure(decoderConfig);
+    } catch {
+      throw new WebCodecsUnsupportedError(
+        `AudioDecoder.configure failed for ${demuxer.config.codec}.`,
+      );
+    }
+
+    const packetStream = demuxer.packets(signal);
+    const MAX_QUEUE_PACKETS = 16;
+
+    for await (const packet of packetStream) {
+      if (signal?.aborted) throw createAbortErr();
+      if (decodeError) throw decodeError;
+
+      const encoded = new ChunkCtor({
+        type: packet.keyframe ? "key" : "delta",
+        timestamp: packet.timestampUs,
+        ...(packet.durationUs !== undefined ? { duration: packet.durationUs } : {}),
+        data: packet.data,
+      });
+      decoder.decode(encoded);
+
+      // Apply backpressure: wait for decoder output if queue builds up or chunks are ready.
+      if (
+        typeof decoder.decodeQueueSize === "number" &&
+        decoder.decodeQueueSize >= MAX_QUEUE_PACKETS
+      ) {
+        await decoder.flush();
+      } else if (readyChunks.length === 0) {
+        // Yield to microtask/event loop so decoder callbacks can run.
+        await Promise.resolve();
+      }
+
+      if (decodeError) throw decodeError;
+      while (readyChunks.length > 0) {
+        if (signal?.aborted) throw createAbortErr();
+        const nextChunk = readyChunks.shift()!;
+        emittedAnyChunk = true;
+        yield nextChunk;
+      }
+    }
+
+    if (signal?.aborted) throw createAbortErr();
+    if (decodeError) throw decodeError;
+
+    if (decoder.state !== "closed") {
+      await decoder.flush();
+    }
+    if (decodeError) throw decodeError;
+    if (signal?.aborted) throw createAbortErr();
+
+    while (readyChunks.length > 0) {
+      const nextChunk = readyChunks.shift()!;
+      emittedAnyChunk = true;
+      yield nextChunk;
+    }
+
+    if (resampler) {
+      const tail = (resampler as StreamingResampler).flush();
+      for (const c of chunker.pushFloat32(tail)) {
+        emittedAnyChunk = true;
+        yield c;
+      }
+    }
+    const finalChunk = chunker.flush();
+    if (finalChunk) {
+      emittedAnyChunk = true;
+      yield finalChunk;
+    }
+    if (!emittedAnyChunk) {
+      throw new WebCodecsUnsupportedError(
+        "WebCodecs streaming decode produced no audio frames.",
+      );
+    }
+  } catch (err) {
+    if (
+      !emittedAnyChunk &&
+      !(err instanceof WebCodecsUnsupportedError) &&
+      !(
+        typeof err === "object" &&
+        err !== null &&
+        "name" in err &&
+        (err as { name?: unknown }).name === "AbortError"
+      ) &&
+      !(err instanceof Error && err.message.includes("上限"))
+    ) {
+      // Allow fallback to Web Audio if WebCodecs failed before emitting any chunk
+      throw new WebCodecsUnsupportedError(
+        err instanceof Error ? err.message : "WebCodecs decode failed.",
+      );
+    }
+    throw err;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try {
+      if (decoder.state !== "closed") {
+        decoder.close();
+      }
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+export type { DemuxedAudioConfig };

@@ -1,16 +1,46 @@
 import { api } from "./classroom-client";
 import {
-  MAX_JOB_PCM_BYTES,
   formatPreviousTranscript,
   trimOverlap,
   wavBase64,
 } from "./gemini-chunks";
+import {
+  WebCodecsUnsupportedError,
+  runStreamingDecode,
+  type AudioDecoderCtorLike,
+  type EncodedAudioChunkCtorLike,
+} from "./media-decode-engine";
+import {
+  probeMediaDuration,
+  scanMp3DecodedBounds,
+  type ProbedMediaInfo,
+  type SliceableMediaFile,
+} from "./media-demuxer";
+import {
+  BoundedPcmChunker,
+  StreamingResampler,
+  estimateChunkCount,
+  float32ToInt16PcmBytes,
+  resolveChunkWindow,
+} from "./media-stream-processor";
 import {
   computeBackoffDelay,
   isAuthFailure,
   isRetryableGeminiError,
 } from "./mic-capture";
 import { parseRetryAfterMs } from "./retry-after";
+
+export {
+  BoundedPcmChunker,
+  StreamingResampler,
+  WebCodecsUnsupportedError,
+  estimateChunkCount,
+  probeMediaDuration,
+  type AudioDecoderCtorLike,
+  type EncodedAudioChunkCtorLike,
+  type ProbedMediaInfo,
+  type SliceableMediaFile,
+};
 
 export const IMPORT_SAMPLE_RATE = 16000;
 export const IMPORT_BYTES_PER_SAMPLE = 2;
@@ -21,6 +51,8 @@ export const IMPORT_OVERLAP_SECONDS = 1;
 
 export const MAX_IMPORT_FILE_BYTES = 200 * 1024 * 1024; // 200 MB
 export const MAX_IMPORT_DURATION_SECONDS = 2 * 60 * 60; // 2 hours
+/** Safe Float32 decoded-PCM memory ceiling for the non-streaming Web Audio fallback. */
+export const MAX_FALLBACK_DECODED_PCM_BYTES = 512 * 1024 * 1024; // 512 MiB
 
 export const SUPPORTED_MEDIA_EXTENSIONS = [
   ".mp3",
@@ -166,16 +198,7 @@ export function formatMediaDuration(seconds: number): string {
 }
 
 export function float32ToInt16Pcm(samples: Float32Array): Uint8Array {
-  const buffer = new ArrayBuffer(samples.length * IMPORT_BYTES_PER_SAMPLE);
-  const view = new DataView(buffer);
-  for (let i = 0; i < samples.length; i++) {
-    const raw = samples[i];
-    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
-    const int16 =
-      clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-    view.setInt16(i * 2, int16, true);
-  }
-  return new Uint8Array(buffer);
+  return float32ToInt16PcmBytes(samples);
 }
 
 function createAbortError(message = "已取消导入。"): Error {
@@ -193,7 +216,41 @@ export function isAbortError(error: unknown): boolean {
   );
 }
 
+export function isMediaMemoryError(error: unknown): boolean {
+  if (error instanceof RangeError) return true;
+  if (typeof error === "object" && error !== null) {
+    const name = "name" in error ? String((error as { name?: unknown }).name || "") : "";
+    if (name === "QuotaExceededError" || name === "RangeError") return true;
+    const message =
+      "message" in error ? String((error as { message?: unknown }).message || "") : "";
+    if (
+      /out of memory|memory|oom|allocation|array buffer|buffer size|too large/i.test(
+        message,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatDurationLimitError(
+  maxDurationSeconds: number,
+  actualSeconds: number,
+): Error {
+  return new Error(
+    `音频时长超过 ${formatMediaDuration(maxDurationSeconds)} 上限（当前 ${formatMediaDuration(actualSeconds)}），请分段后再导入。`,
+  );
+}
+
+function createFallbackMemoryLimitError(): Error {
+  return new Error(
+    "当前浏览器不支持流式 WebCodecs 音频解码，且该文件解码所需内存超出兼容模式安全上限。请升级至支持 WebCodecs 的新版 Chrome/Edge/Safari，或将文件分段后再导入。",
+  );
+}
+
 type AudioContextLike = {
+  sampleRate?: number;
   decodeAudioData: (audioData: ArrayBuffer) => Promise<AudioBuffer>;
   close?: () => Promise<void> | void;
 };
@@ -212,6 +269,8 @@ export type DecodeAndResampleOptions = {
   signal?: AbortSignal;
   targetSampleRate?: number;
   maxDurationSeconds?: number;
+  maxFallbackPcmBytes?: number;
+  disableHtmlAudioFallback?: boolean;
   AudioContextCtor?: new () => AudioContextLike;
   OfflineAudioContextCtor?: new (
     numberOfChannels: number,
@@ -227,14 +286,24 @@ export type DecodedMediaPcm = {
   sampleCount: number;
 };
 
-export async function decodeAndResampleMedia(
-  file: Pick<File, "arrayBuffer" | "name" | "size" | "type">,
-  options: DecodeAndResampleOptions = {},
-): Promise<DecodedMediaPcm> {
+type WebAudioFileLike = Pick<File, "arrayBuffer" | "name" | "size" | "type"> & {
+  slice?: (start?: number, end?: number, contentType?: string) => Blob;
+};
+
+async function decodeAndRenderWithWebAudio(
+  file: WebAudioFileLike,
+  options: DecodeAndResampleOptions & { probed?: ProbedMediaInfo } = {},
+): Promise<{
+  mono: Float32Array;
+  sampleRate: number;
+  durationSeconds: number;
+}> {
   const {
     signal,
     targetSampleRate = IMPORT_SAMPLE_RATE,
     maxDurationSeconds = MAX_IMPORT_DURATION_SECONDS,
+    maxFallbackPcmBytes = MAX_FALLBACK_DECODED_PCM_BYTES,
+    disableHtmlAudioFallback,
   } = options;
 
   if (signal?.aborted) throw createAbortError();
@@ -242,6 +311,21 @@ export async function decodeAndResampleMedia(
   const validation = validateMediaFile(file);
   if (!validation.ok) {
     throw new Error(validation.error);
+  }
+
+  // Pre-decode duration check using container metadata before touching Web Audio.
+  const probed =
+    options.probed ??
+    (await probeMediaDuration(file, { signal, disableHtmlAudioFallback }));
+  if (signal?.aborted) throw createAbortError();
+
+  const hasReliableDuration =
+    probed.durationSeconds !== undefined &&
+    Number.isFinite(probed.durationSeconds) &&
+    probed.durationReliable !== false;
+
+  if (hasReliableDuration && probed.durationSeconds! > maxDurationSeconds) {
+    throw formatDurationLimitError(maxDurationSeconds, probed.durationSeconds!);
   }
 
   const globalAudio = globalThis as unknown as {
@@ -274,18 +358,73 @@ export async function decodeAndResampleMedia(
     );
   }
 
-  const rawBuffer = await file.arrayBuffer();
-  if (signal?.aborted) throw createAbortError();
-
   const audioCtx = new AudioCtx();
-  let decoded: AudioBuffer;
+  let rawBuffer: ArrayBuffer | null = null;
+  let decoded: AudioBuffer | null = null;
   try {
-    decoded = await audioCtx.decodeAudioData(rawBuffer.slice(0));
-  } catch {
-    throw new Error(
-      "浏览器无法解码该文件的音轨。文件可能已损坏、不包含音轨，或使用了当前浏览器不支持的编码格式。",
-    );
+    const contextSampleRate =
+      typeof audioCtx.sampleRate === "number" &&
+      Number.isFinite(audioCtx.sampleRate) &&
+      audioCtx.sampleRate > 0
+        ? audioCtx.sampleRate
+        : undefined;
+
+    if (hasReliableDuration) {
+      const sourceSampleRate = probed.sampleRate ?? 48000;
+      const effectiveSampleRate =
+        contextSampleRate !== undefined
+          ? Math.max(sourceSampleRate, contextSampleRate)
+          : sourceSampleRate;
+      const estChannels = probed.numberOfChannels ?? 2;
+      const estFloat32Bytes =
+        probed.durationSeconds! * effectiveSampleRate * estChannels * 4;
+      if (estFloat32Bytes > maxFallbackPcmBytes) {
+        throw createFallbackMemoryLimitError();
+      }
+    } else if (
+      probed.container === "mp3" &&
+      typeof file.slice === "function"
+    ) {
+      // Unindexed / unreliable-duration MP3 on the non-streaming Web Audio fallback path:
+      // scan frame headers in bounded windows before calling file.arrayBuffer() or decodeAudioData(),
+      // accounting for both source PCM size and AudioContext output resampling rate.
+      const bounds = await scanMp3DecodedBounds(file as SliceableMediaFile, {
+        maxDurationSeconds,
+        maxFloat32Bytes: maxFallbackPcmBytes,
+        outputSampleRate: contextSampleRate,
+        signal,
+      });
+      if (signal?.aborted) throw createAbortError();
+      if (bounds?.exceeded === "duration") {
+        throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
+      }
+      if (bounds?.exceeded === "memory") {
+        throw createFallbackMemoryLimitError();
+      }
+    }
+
+    rawBuffer = await file.arrayBuffer();
+    if (signal?.aborted) {
+      rawBuffer = null;
+      throw createAbortError();
+    }
+
+    // Pass rawBuffer directly without duplicating via rawBuffer.slice(0).
+    const inputBuffer = rawBuffer;
+    rawBuffer = null;
+    try {
+      decoded = await audioCtx.decodeAudioData(inputBuffer);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      if (isMediaMemoryError(err)) {
+        throw createFallbackMemoryLimitError();
+      }
+      throw new Error(
+        "浏览器无法解码该文件的音轨。文件可能已损坏、不包含音轨，或使用了当前浏览器不支持的编码格式。",
+      );
+    }
   } finally {
+    rawBuffer = null;
     try {
       await audioCtx.close?.();
     } catch {
@@ -293,16 +432,26 @@ export async function decodeAndResampleMedia(
     }
   }
 
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) {
+    decoded = null;
+    throw createAbortError();
+  }
 
   const durationSeconds = decoded.duration;
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || decoded.length <= 0) {
+    decoded = null;
     throw new Error("未在所选文件中检测到有效音频时长。");
   }
   if (durationSeconds > maxDurationSeconds) {
-    throw new Error(
-      `音频时长超过 ${formatMediaDuration(maxDurationSeconds)} 上限（当前 ${formatMediaDuration(durationSeconds)}），请分段后再导入。`,
-    );
+    decoded = null;
+    throw formatDurationLimitError(maxDurationSeconds, durationSeconds);
+  }
+
+  const decodedChannels = Math.max(1, decoded.numberOfChannels || 1);
+  const decodedFloat32Bytes = decoded.length * decodedChannels * 4;
+  if (decodedFloat32Bytes > maxFallbackPcmBytes) {
+    decoded = null;
+    throw createFallbackMemoryLimitError();
   }
 
   const targetLength = Math.max(
@@ -315,20 +464,41 @@ export async function decodeAndResampleMedia(
     const offlineCtx = new OfflineAudioCtx(1, targetLength, targetSampleRate);
     const source = offlineCtx.createBufferSource();
     source.buffer = decoded;
+    // Release decoded reference as soon as source holds it.
+    decoded = null;
     source.connect(offlineCtx.destination);
     source.start(0);
     rendered = await offlineCtx.startRendering();
-  } catch {
+  } catch (err) {
+    decoded = null;
+    if (isAbortError(err)) throw err;
+    if (isMediaMemoryError(err)) {
+      throw createFallbackMemoryLimitError();
+    }
     throw new Error("音频重采样至 16 kHz 单声道时失败，请重试或换用较小文件。");
   }
 
   if (signal?.aborted) throw createAbortError();
 
-  const mono = rendered.getChannelData(0);
+  return {
+    mono: rendered.getChannelData(0),
+    sampleRate: targetSampleRate,
+    durationSeconds,
+  };
+}
+
+export async function decodeAndResampleMedia(
+  file: WebAudioFileLike,
+  options: DecodeAndResampleOptions = {},
+): Promise<DecodedMediaPcm> {
+  const { mono, sampleRate, durationSeconds } = await decodeAndRenderWithWebAudio(
+    file,
+    options,
+  );
   const pcm = float32ToInt16Pcm(mono);
   return {
     pcm,
-    sampleRate: targetSampleRate,
+    sampleRate,
     durationSeconds,
     sampleCount: mono.length,
   };
@@ -355,27 +525,8 @@ export function slicePcmIntoChunks(
   pcm: Uint8Array,
   options: SlicePcmOptions = {},
 ): MediaPcmChunk[] {
-  const sampleRate = options.sampleRate ?? IMPORT_SAMPLE_RATE;
-  const maxChunkBytes = Math.min(
-    MAX_JOB_PCM_BYTES,
-    options.maxChunkBytes ?? MAX_JOB_PCM_BYTES,
-  );
-  const maxChunkSamples = Math.floor(maxChunkBytes / IMPORT_BYTES_PER_SAMPLE);
-  const requestedWindowSamples = Math.round(
-    (options.chunkSeconds ?? IMPORT_CHUNK_SECONDS) * sampleRate,
-  );
-  const windowSamples = Math.max(
-    1,
-    Math.min(requestedWindowSamples, maxChunkSamples),
-  );
-  const requestedOverlapSamples = Math.round(
-    (options.overlapSeconds ?? IMPORT_OVERLAP_SECONDS) * sampleRate,
-  );
-  const overlapSamples = Math.max(
-    0,
-    Math.min(requestedOverlapSamples, Math.floor(windowSamples / 2)),
-  );
-  const stepSamples = Math.max(1, windowSamples - overlapSamples);
+  const { sampleRate, windowSamples, overlapSamples, stepSamples } =
+    resolveChunkWindow(options);
   const totalSamples = Math.floor(pcm.byteLength / IMPORT_BYTES_PER_SAMPLE);
   if (totalSamples <= 0) return [];
 
@@ -396,7 +547,8 @@ export function slicePcmIntoChunks(
       endSample,
       offsetMs: Math.round((startSample / sampleRate) * 1000),
       hasOverlap: index > 0 && overlapSamples > 0,
-      pcm: pcm.subarray(byteStart, byteEnd),
+      // Independent copy so callers never retain the full-track PCM buffer.
+      pcm: pcm.slice(byteStart, byteEnd),
     });
     if (endSample >= totalSamples) break;
     startSample += stepSamples;
@@ -405,6 +557,431 @@ export function slicePcmIntoChunks(
 
   const total = rawSlices.length;
   return rawSlices.map((slice) => ({ ...slice, total }));
+}
+
+export type StreamMediaOptions = DecodeAndResampleOptions & {
+  chunkSeconds?: number;
+  overlapSeconds?: number;
+  maxChunkBytes?: number;
+  useWorker?: boolean;
+  AudioDecoderCtor?: AudioDecoderCtorLike;
+  EncodedAudioChunkCtor?: EncodedAudioChunkCtorLike;
+};
+
+export type MediaChunkStream = {
+  sampleRate: number;
+  durationSeconds?: number;
+  estimatedTotalChunks: number;
+  chunks: AsyncIterable<MediaPcmChunk>;
+  close: () => Promise<void>;
+  getDecodedDurationSeconds: () => number | undefined;
+};
+
+type WorkerOutMsg =
+  | { type: "chunk"; chunk: MediaPcmChunk }
+  | { type: "done" }
+  | { type: "fallback"; reason: string }
+  | { type: "error"; name: string; message: string };
+
+async function* streamChunksFromWorker(
+  file: File,
+  options: {
+    signal?: AbortSignal;
+    targetSampleRate: number;
+    chunkSeconds: number;
+    overlapSeconds: number;
+    maxChunkBytes?: number;
+    estimatedTotalChunks: number;
+    maxDurationSeconds: number;
+  },
+): AsyncGenerator<MediaPcmChunk> {
+  const { signal } = options;
+  if (signal?.aborted) throw createAbortError();
+
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL("./media-decode-worker.ts", import.meta.url), {
+      type: "module",
+    });
+  } catch {
+    throw new WebCodecsUnsupportedError("Worker creation failed.");
+  }
+
+  let closed = false;
+  const terminateWorker = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      worker.postMessage({ type: "cancel" });
+    } catch {
+      // Ignore postMessage errors during teardown.
+    }
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore terminate errors.
+    }
+  };
+
+  let nextResolve: ((msg: WorkerOutMsg) => void) | null = null;
+  let nextReject: ((err: unknown) => void) | null = null;
+  const pendingMessages: WorkerOutMsg[] = [];
+  let pendingError: unknown = null;
+
+  const pushMessage = (msg: WorkerOutMsg) => {
+    if (nextResolve) {
+      const r = nextResolve;
+      nextResolve = null;
+      nextReject = null;
+      r(msg);
+    } else {
+      pendingMessages.push(msg);
+    }
+  };
+
+  const pushError = (err: unknown) => {
+    if (nextReject) {
+      const r = nextReject;
+      nextResolve = null;
+      nextReject = null;
+      r(err);
+    } else if (!pendingError) {
+      pendingError = err;
+    }
+  };
+
+  const onAbort = () => {
+    terminateWorker();
+    pushError(createAbortError());
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  worker.onmessage = (event: MessageEvent<WorkerOutMsg>) => {
+    pushMessage(event.data);
+  };
+  worker.onerror = (event: ErrorEvent) => {
+    pushError(
+      new WebCodecsUnsupportedError(
+        event.message || "Media decode worker error.",
+      ),
+    );
+  };
+
+  const pullNextMessage = (): Promise<WorkerOutMsg> => {
+    if (pendingMessages.length > 0) {
+      return Promise.resolve(pendingMessages.shift()!);
+    }
+    if (pendingError) {
+      const err = pendingError;
+      pendingError = null;
+      return Promise.reject(err);
+    }
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError());
+    }
+    return new Promise<WorkerOutMsg>((resolve, reject) => {
+      nextResolve = resolve;
+      nextReject = reject;
+    });
+  };
+
+  try {
+    worker.postMessage({
+      type: "start",
+      file,
+      targetSampleRate: options.targetSampleRate,
+      chunkSeconds: options.chunkSeconds,
+      overlapSeconds: options.overlapSeconds,
+      maxChunkBytes: options.maxChunkBytes,
+      estimatedTotalChunks: options.estimatedTotalChunks,
+      maxDurationSeconds: options.maxDurationSeconds,
+    });
+
+    while (true) {
+      if (signal?.aborted) throw createAbortError();
+      worker.postMessage({ type: "next" });
+      const msg = await pullNextMessage();
+      if (msg.type === "chunk") {
+        yield msg.chunk;
+      } else if (msg.type === "done") {
+        return;
+      } else if (msg.type === "fallback") {
+        throw new WebCodecsUnsupportedError(msg.reason);
+      } else if (msg.type === "error") {
+        const err = new Error(msg.message);
+        err.name = msg.name;
+        throw err;
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    terminateWorker();
+  }
+}
+
+async function* streamChunksViaWebAudioFallback(
+  file: WebAudioFileLike,
+  options: StreamMediaOptions & {
+    probed?: ProbedMediaInfo;
+    onDurationResolved?: (seconds: number) => void;
+  },
+): AsyncGenerator<MediaPcmChunk> {
+  const { mono, sampleRate, durationSeconds } = await decodeAndRenderWithWebAudio(
+    file,
+    options,
+  );
+  options.onDurationResolved?.(durationSeconds);
+
+  const { windowSamples, overlapSamples, stepSamples } = resolveChunkWindow({
+    sampleRate,
+    chunkSeconds: options.chunkSeconds,
+    overlapSeconds: options.overlapSeconds,
+    maxChunkBytes: options.maxChunkBytes,
+  });
+
+  const totalSamples = mono.length;
+  if (totalSamples <= 0) return;
+
+  const totalChunks = estimateChunkCount(totalSamples / sampleRate, {
+    sampleRate,
+    chunkSeconds: options.chunkSeconds,
+    overlapSeconds: options.overlapSeconds,
+    maxChunkBytes: options.maxChunkBytes,
+  });
+
+  let startSample = 0;
+  let index = 0;
+  while (startSample < totalSamples) {
+    if (options.signal?.aborted) throw createAbortError();
+    const endSample = Math.min(totalSamples, startSample + windowSamples);
+    if (index > 0 && endSample - startSample <= overlapSamples) {
+      break;
+    }
+    // Convert only this 18s window to Int16 PCM so we never allocate a full-track Int16 buffer.
+    const pcm = float32ToInt16Pcm(mono.subarray(startSample, endSample));
+    yield {
+      index,
+      total: totalChunks,
+      startSample,
+      endSample,
+      offsetMs: Math.round((startSample / sampleRate) * 1000),
+      hasOverlap: index > 0 && overlapSamples > 0,
+      pcm,
+    };
+    if (endSample >= totalSamples) break;
+    startSample += stepSamples;
+    index++;
+  }
+}
+
+/**
+ * Probes container duration before reading the full file, rejects files > 2 hours
+ * immediately with zero PCM allocation, and returns a pull-based AsyncIterable
+ * of independent 18-second MediaPcmChunk windows.
+ */
+export async function openMediaChunkStream(
+  file: WebAudioFileLike,
+  options: StreamMediaOptions = {},
+): Promise<MediaChunkStream> {
+  const {
+    signal,
+    targetSampleRate = IMPORT_SAMPLE_RATE,
+    chunkSeconds = IMPORT_CHUNK_SECONDS,
+    overlapSeconds = IMPORT_OVERLAP_SECONDS,
+    maxChunkBytes,
+    maxDurationSeconds = MAX_IMPORT_DURATION_SECONDS,
+    disableHtmlAudioFallback,
+  } = options;
+
+  if (signal?.aborted) throw createAbortError();
+
+  const validation = validateMediaFile(file);
+  if (!validation.ok) {
+    throw new Error(validation.error);
+  }
+
+  // Requirement 1: Probe duration from container metadata before reading full file.
+  const probed = await probeMediaDuration(file, {
+    signal,
+    disableHtmlAudioFallback,
+  });
+  if (signal?.aborted) throw createAbortError();
+
+  let resolvedDurationSeconds =
+    probed.durationSeconds !== undefined &&
+    Number.isFinite(probed.durationSeconds) &&
+    probed.durationSeconds > 0
+      ? probed.durationSeconds
+      : undefined;
+  let isDurationReliable = probed.durationReliable !== false;
+
+  if (
+    resolvedDurationSeconds !== undefined &&
+    isDurationReliable &&
+    resolvedDurationSeconds > maxDurationSeconds
+  ) {
+    throw formatDurationLimitError(maxDurationSeconds, resolvedDurationSeconds);
+  }
+
+  const estimatedTotalChunks =
+    resolvedDurationSeconds !== undefined
+      ? estimateChunkCount(resolvedDurationSeconds, {
+          sampleRate: targetSampleRate,
+          chunkSeconds,
+          overlapSeconds,
+          maxChunkBytes,
+        })
+      : 0;
+
+  let activeIterator: AsyncIterator<MediaPcmChunk> | null = null;
+  let maxEndSample = 0;
+
+  async function* createChunkGenerator(): AsyncGenerator<MediaPcmChunk> {
+    let emittedAny = false;
+    const canUseWorker =
+      options.useWorker !== false &&
+      typeof Worker === "function" &&
+      typeof Blob !== "undefined" &&
+      file instanceof Blob &&
+      !options.AudioDecoderCtor &&
+      !options.EncodedAudioChunkCtor;
+
+    try {
+      const primary = canUseWorker
+        ? streamChunksFromWorker(file as File, {
+            signal,
+            targetSampleRate,
+            chunkSeconds,
+            overlapSeconds,
+            maxChunkBytes,
+            estimatedTotalChunks,
+            maxDurationSeconds,
+          })
+        : runStreamingDecode(file, {
+            signal,
+            targetSampleRate,
+            chunkSeconds,
+            overlapSeconds,
+            maxChunkBytes,
+            estimatedTotalChunks,
+            maxDurationSeconds,
+            formatDuration: formatMediaDuration,
+            AudioDecoderCtor: options.AudioDecoderCtor,
+            EncodedAudioChunkCtor: options.EncodedAudioChunkCtor,
+          });
+
+      activeIterator = primary;
+      for await (const chunk of primary) {
+        emittedAny = true;
+        if (chunk.endSample > maxEndSample) {
+          maxEndSample = chunk.endSample;
+        }
+        yield chunk;
+      }
+      return;
+    } catch (err) {
+      if (emittedAny || !(err instanceof WebCodecsUnsupportedError)) {
+        throw err;
+      }
+    } finally {
+      activeIterator = null;
+    }
+
+    // Fallback to guarded Web Audio path when WebCodecs is unavailable or unsupported.
+    const fallback = streamChunksViaWebAudioFallback(file, {
+      ...options,
+      probed,
+      onDurationResolved: (seconds) => {
+        resolvedDurationSeconds = seconds;
+        isDurationReliable = true;
+      },
+    });
+    activeIterator = fallback;
+    try {
+      for await (const chunk of fallback) {
+        if (chunk.endSample > maxEndSample) {
+          maxEndSample = chunk.endSample;
+        }
+        yield chunk;
+      }
+    } finally {
+      activeIterator = null;
+    }
+  }
+
+  const generator = createChunkGenerator();
+
+  return {
+    sampleRate: targetSampleRate,
+    durationSeconds: resolvedDurationSeconds,
+    estimatedTotalChunks,
+    chunks: generator,
+    async close() {
+      try {
+        await activeIterator?.return?.();
+      } catch {
+        // Ignore teardown errors.
+      }
+      try {
+        await generator.return(undefined);
+      } catch {
+        // Ignore teardown errors.
+      }
+    },
+    getDecodedDurationSeconds() {
+      if (resolvedDurationSeconds !== undefined && isDurationReliable) {
+        return resolvedDurationSeconds;
+      }
+      return maxEndSample > 0
+        ? maxEndSample / targetSampleRate
+        : resolvedDurationSeconds;
+    },
+  };
+}
+
+/**
+ * Pulls only the first chunk from a MediaChunkStream so callers can validate
+ * that audio decoding succeeds before creating a classroom, while immediately
+ * streaming chunk 1 + remaining chunks without waiting for full-file decode.
+ */
+export async function primeMediaChunkStream(
+  stream: MediaChunkStream,
+): Promise<{
+  chunks: AsyncIterable<MediaPcmChunk>;
+  estimatedTotalChunks: number;
+  hasChunks: boolean;
+}> {
+  const iterator = stream.chunks[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  if (first.done) {
+    return {
+      chunks: (async function* () {})(),
+      estimatedTotalChunks: 0,
+      hasChunks: false,
+    };
+  }
+  const firstChunk = first.value;
+  const estimatedTotalChunks = Math.max(
+    stream.estimatedTotalChunks,
+    firstChunk.total || 0,
+  );
+  async function* combined(): AsyncGenerator<MediaPcmChunk> {
+    try {
+      yield firstChunk;
+      while (true) {
+        const next = await iterator.next();
+        if (next.done) break;
+        yield next.value;
+      }
+    } finally {
+      await iterator.return?.();
+    }
+  }
+  return {
+    chunks: combined(),
+    estimatedTotalChunks,
+    hasChunks: true,
+  };
 }
 
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -507,7 +1084,11 @@ export type ChunkTranscriptResult = {
 };
 
 export type TranscribeMediaChunksOptions = {
-  chunks: readonly MediaPcmChunk[];
+  chunks:
+    | readonly MediaPcmChunk[]
+    | Iterable<MediaPcmChunk>
+    | AsyncIterable<MediaPcmChunk>;
+  estimatedTotalChunks?: number;
   sampleRate?: number;
   signal?: AbortSignal;
   transcribe: (
@@ -544,6 +1125,7 @@ export async function transcribeMediaChunks(
 ): Promise<TranscribeMediaChunksSummary> {
   const {
     chunks,
+    estimatedTotalChunks = 0,
     sampleRate = IMPORT_SAMPLE_RATE,
     signal,
     transcribe,
@@ -563,48 +1145,47 @@ export async function transcribeMediaChunks(
   let overlapAnchor = "";
   let completedChunks = 0;
   let emittedCount = 0;
-  const totalChunks = chunks.length;
+  const knownArrayLength = Array.isArray(chunks) ? chunks.length : undefined;
+  let lastReportedTotal = knownArrayLength ?? Math.max(0, estimatedTotalChunks);
+  let i = 0;
+  let inOnChunkTranscript = false;
 
-  for (let i = 0; i < totalChunks; i++) {
-    if (signal?.aborted) {
-      return {
-        completedChunks,
-        totalChunks,
-        emittedCount,
-        cancelled: true,
-      };
-    }
-
-    const chunk = chunks[i];
-    onProgress?.({
-      completedChunks,
-      currentChunk: i + 1,
-      totalChunks,
-    });
-
-    const audioBase64 = wavBase64([chunk.pcm], sampleRate);
-    const previousTranscript = lastTranscript
-      ? formatPreviousTranscript(lastTranscript)
-      : undefined;
-
-    let rawResult: string | undefined;
-    let lastError: unknown;
-
-    for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
+  try {
+    for await (const chunk of chunks) {
       if (signal?.aborted) {
         return {
           completedChunks,
-          totalChunks,
+          totalChunks: lastReportedTotal,
           emittedCount,
           cancelled: true,
         };
       }
-      try {
-        rawResult = await transcribe(audioBase64, previousTranscript, signal);
-        lastError = undefined;
-        break;
-      } catch (err) {
-        if (signal?.aborted || isAbortError(err)) {
+
+      const currentChunkNumber = i + 1;
+      const chunkTotalHint =
+        knownArrayLength !== undefined
+          ? knownArrayLength
+          : Math.max(chunk.total || 0, estimatedTotalChunks || 0);
+      const totalChunks =
+        chunkTotalHint > 0 ? Math.max(chunkTotalHint, currentChunkNumber) : 0;
+      lastReportedTotal = totalChunks;
+
+      onProgress?.({
+        completedChunks,
+        currentChunk: currentChunkNumber,
+        totalChunks,
+      });
+
+      const audioBase64 = wavBase64([chunk.pcm], sampleRate);
+      const previousTranscript = lastTranscript
+        ? formatPreviousTranscript(lastTranscript)
+        : undefined;
+
+      let rawResult: string | undefined;
+      let lastError: unknown;
+
+      for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
+        if (signal?.aborted) {
           return {
             completedChunks,
             totalChunks,
@@ -612,36 +1193,12 @@ export async function transcribeMediaChunks(
             cancelled: true,
           };
         }
-        lastError = err;
-        if (
-          !isRetryableImportChunkError(err) ||
-          attempt + 1 >= Math.max(1, maxAttempts)
-        ) {
-          throw err;
-        }
-        onProgress?.({
-          completedChunks,
-          currentChunk: i + 1,
-          totalChunks,
-          retrying: true,
-        });
-        const backoff = computeBackoffDelay(attempt, {
-          baseDelayMs,
-          maxDelayMs,
-          jitterRatio,
-          random,
-        });
-        const status = (err as { status?: number } | null | undefined)?.status;
-        const retryAfterMs =
-          status === 429 ? parseRetryAfterMs(err, now()) : undefined;
-        const delay =
-          retryAfterMs !== undefined
-            ? Math.max(backoff, Math.min(retryAfterMaxMs, retryAfterMs))
-            : backoff;
         try {
-          await sleep(delay, signal);
-        } catch (sleepErr) {
-          if (signal?.aborted || isAbortError(sleepErr)) {
+          rawResult = await transcribe(audioBase64, previousTranscript, signal);
+          lastError = undefined;
+          break;
+        } catch (err) {
+          if (signal?.aborted || isAbortError(err)) {
             return {
               completedChunks,
               totalChunks,
@@ -649,50 +1206,104 @@ export async function transcribeMediaChunks(
               cancelled: true,
             };
           }
-          throw sleepErr;
+          lastError = err;
+          if (
+            !isRetryableImportChunkError(err) ||
+            attempt + 1 >= Math.max(1, maxAttempts)
+          ) {
+            throw err;
+          }
+          onProgress?.({
+            completedChunks,
+            currentChunk: currentChunkNumber,
+            totalChunks,
+            retrying: true,
+          });
+          const backoff = computeBackoffDelay(attempt, {
+            baseDelayMs,
+            maxDelayMs,
+            jitterRatio,
+            random,
+          });
+          const status = (err as { status?: number } | null | undefined)?.status;
+          const retryAfterMs =
+            status === 429 ? parseRetryAfterMs(err, now()) : undefined;
+          const delay =
+            retryAfterMs !== undefined
+              ? Math.max(backoff, Math.min(retryAfterMaxMs, retryAfterMs))
+              : backoff;
+          try {
+            await sleep(delay, signal);
+          } catch (sleepErr) {
+            if (signal?.aborted || isAbortError(sleepErr)) {
+              return {
+                completedChunks,
+                totalChunks,
+                emittedCount,
+                cancelled: true,
+              };
+            }
+            throw sleepErr;
+          }
         }
       }
-    }
 
-    if (lastError !== undefined) {
-      throw lastError;
-    }
-
-    completedChunks++;
-    const raw = (rawResult ?? "").trim();
-    if (!raw) {
-      // Silence invalidates boundary overlap with subsequent speech windows.
-      overlapAnchor = "";
-    } else {
-      const deduped =
-        chunk.hasOverlap && overlapAnchor
-          ? trimOverlap(overlapAnchor, raw)
-          : raw;
-      if (deduped) {
-        lastTranscript = raw;
-        overlapAnchor = raw;
-        emittedCount++;
-        await onChunkTranscript?.({
-          text: deduped,
-          offsetMs: chunk.offsetMs,
-          chunkIndex: i + 1,
-          totalChunks,
-        });
-      } else {
-        overlapAnchor = "";
+      if (lastError !== undefined) {
+        throw lastError;
       }
-    }
 
-    onProgress?.({
-      completedChunks,
-      currentChunk: i + 1,
-      totalChunks,
-    });
+      completedChunks++;
+      const raw = (rawResult ?? "").trim();
+      if (!raw) {
+        // Silence invalidates boundary overlap with subsequent speech windows.
+        overlapAnchor = "";
+      } else {
+        const deduped =
+          chunk.hasOverlap && overlapAnchor
+            ? trimOverlap(overlapAnchor, raw)
+            : raw;
+        if (deduped) {
+          lastTranscript = raw;
+          overlapAnchor = raw;
+          emittedCount++;
+          inOnChunkTranscript = true;
+          await onChunkTranscript?.({
+            text: deduped,
+            offsetMs: chunk.offsetMs,
+            chunkIndex: currentChunkNumber,
+            totalChunks,
+          });
+          inOnChunkTranscript = false;
+        } else {
+          overlapAnchor = "";
+        }
+      }
+
+      onProgress?.({
+        completedChunks,
+        currentChunk: currentChunkNumber,
+        totalChunks,
+      });
+      i++;
+    }
+  } catch (err) {
+    if (!inOnChunkTranscript && (signal?.aborted || isAbortError(err))) {
+      return {
+        completedChunks,
+        totalChunks: lastReportedTotal,
+        emittedCount,
+        cancelled: true,
+      };
+    }
+    throw err;
   }
+
+  const finalTotalChunks =
+    knownArrayLength !== undefined ? knownArrayLength : completedChunks;
 
   return {
     completedChunks,
-    totalChunks,
+    totalChunks: finalTotalChunks,
     emittedCount,
     cancelled: false,
   };
@@ -803,17 +1414,26 @@ export type ChunkedMediaImportSession = {
 };
 
 export type RunChunkedMediaImportOptions = {
-  file: Pick<File, "arrayBuffer" | "name" | "size" | "type">;
+  file: Pick<File, "arrayBuffer" | "name" | "size" | "type"> &
+    Partial<Pick<File, "slice">>;
   signal: AbortSignal;
   onProgress: (event: ImportProgressEvent) => void;
   setup: (context: {
-    decoded: DecodedMediaPcm;
-    chunks: readonly MediaPcmChunk[];
-    getProgressState: () => { completedChunks: number; currentChunk: number };
+    decoded?: DecodedMediaPcm;
+    chunks?: readonly MediaPcmChunk[];
+    getDurationSeconds: () => number | undefined;
+    getProgressState: () => {
+      completedChunks: number;
+      currentChunk: number;
+      totalChunks: number;
+      transcribingDone: boolean;
+    };
     emitChunkProgress: (chunkIndex: number, totalChunks: number) => void;
   }) => Promise<ChunkedMediaImportSession> | ChunkedMediaImportSession;
   decode?: typeof decodeAndResampleMedia;
   slice?: typeof slicePcmIntoChunks;
+  openStream?: typeof openMediaChunkStream;
+  primeStream?: typeof primeMediaChunkStream;
   transcribeChunks?: typeof transcribeMediaChunks;
   transcribeChunk?: typeof transcribeGeminiChunk;
 };
@@ -833,36 +1453,46 @@ export async function runChunkedMediaImport(
     signal,
     onProgress,
     setup,
-    decode = decodeAndResampleMedia,
-    slice = slicePcmIntoChunks,
+    decode,
+    slice,
+    openStream = openMediaChunkStream,
+    primeStream = primeMediaChunkStream,
     transcribeChunks = transcribeMediaChunks,
     transcribeChunk = transcribeGeminiChunk,
   } = options;
 
   let decoded: DecodedMediaPcm | undefined;
-  let chunks: MediaPcmChunk[] = [];
+  let chunksArray: MediaPcmChunk[] | undefined;
+  let mediaStream: MediaChunkStream | null = null;
   let session: ChunkedMediaImportSession | undefined;
   let completedChunks = 0;
   let currentChunk = 0;
+  let totalChunks = 0;
+  let transcribingDone = false;
   let terminalError: unknown = null;
   let completedResult: ImportRunResult | undefined;
+
+  const getDurationSeconds = (): number | undefined =>
+    decoded ? decoded.durationSeconds : mediaStream?.getDecodedDurationSeconds();
 
   const emit = (
     phase: ImportPhase,
     counts: ImportCounts,
     extra: Partial<ImportProgressEvent> = {},
-  ) =>
+  ) => {
+    const durationSeconds = getDurationSeconds();
     onProgress({
       phase,
-      ...(decoded ? { durationSeconds: decoded.durationSeconds } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       completedChunks,
       currentChunk,
-      totalChunks: chunks.length,
+      totalChunks,
       ...(session ? { classroomId: session.classroomId } : {}),
       ...counts,
       preview: session?.getPreview?.(),
       ...extra,
     });
+  };
 
   try {
     onProgress({
@@ -873,8 +1503,50 @@ export async function runChunkedMediaImport(
       ...EMPTY_IMPORT_COUNTS,
     });
 
-    decoded = await decode(file, { signal });
-    chunks = slice(decoded.pcm, { sampleRate: decoded.sampleRate });
+    let chunksInput: readonly MediaPcmChunk[] | AsyncIterable<MediaPcmChunk>;
+    let sampleRate: number;
+
+    if (decode || slice) {
+      const decodeFn = decode ?? decodeAndResampleMedia;
+      const sliceFn = slice ?? slicePcmIntoChunks;
+      decoded = await decodeFn(file, { signal });
+      chunksArray = sliceFn(decoded.pcm, { sampleRate: decoded.sampleRate });
+      if (signal.aborted) {
+        return {
+          classroomId: null,
+          phase: "cancelled",
+          ...EMPTY_IMPORT_COUNTS,
+          cancelled: true,
+        };
+      }
+      if (chunksArray.length === 0) {
+        throw new Error(
+          "未在所选文件中解码出有效音频，请检查文件是否损坏或包含音轨。",
+        );
+      }
+      chunksInput = chunksArray;
+      sampleRate = decoded.sampleRate;
+      totalChunks = chunksArray.length;
+    } else {
+      mediaStream = await openStream(file as File, { signal });
+      const primed = await primeStream(mediaStream);
+      if (signal.aborted) {
+        return {
+          classroomId: null,
+          phase: "cancelled",
+          ...EMPTY_IMPORT_COUNTS,
+          cancelled: true,
+        };
+      }
+      if (!primed.hasChunks) {
+        throw new Error(
+          "未在所选文件中解码出有效音频，请检查文件是否损坏或包含音轨。",
+        );
+      }
+      chunksInput = primed.chunks;
+      sampleRate = mediaStream.sampleRate;
+      totalChunks = primed.estimatedTotalChunks;
+    }
 
     if (signal.aborted) {
       return {
@@ -887,22 +1559,32 @@ export async function runChunkedMediaImport(
 
     session = await setup({
       decoded,
-      chunks,
-      getProgressState: () => ({ completedChunks, currentChunk }),
-      emitChunkProgress: (chunkIndex, totalChunks) => {
+      chunks: chunksArray,
+      getDurationSeconds,
+      getProgressState: () => ({
+        completedChunks,
+        currentChunk,
+        totalChunks,
+        transcribingDone,
+      }),
+      emitChunkProgress: (chunkIndex, reportedTotalChunks) => {
         if (!session) return;
+        if (reportedTotalChunks > totalChunks) {
+          totalChunks = reportedTotalChunks;
+        }
         emit("transcribing", session.getCounts(), {
           completedChunks: chunkIndex,
           currentChunk: chunkIndex,
-          totalChunks,
+          totalChunks: reportedTotalChunks,
         });
       },
     });
 
     const activeSession = session;
     const summary = await transcribeChunks({
-      chunks,
-      sampleRate: decoded.sampleRate,
+      chunks: chunksInput,
+      estimatedTotalChunks: totalChunks,
+      sampleRate,
       signal,
       transcribe: (audio, previousTranscript, reqSignal) => {
         const cfg =
@@ -921,6 +1603,9 @@ export async function runChunkedMediaImport(
       onProgress: (info) => {
         completedChunks = info.completedChunks;
         currentChunk = info.currentChunk;
+        if (info.totalChunks > totalChunks) {
+          totalChunks = info.totalChunks;
+        }
         emit("transcribing", activeSession.getCounts(), {
           totalChunks: info.totalChunks,
           retrying: info.retrying,
@@ -928,6 +1613,11 @@ export async function runChunkedMediaImport(
       },
       onChunkTranscript: (result) => activeSession.onChunkTranscript(result),
     });
+
+    transcribingDone = true;
+    if (summary.totalChunks > 0) {
+      totalChunks = summary.totalChunks;
+    }
 
     if (
       !summary.cancelled &&
@@ -1037,6 +1727,7 @@ export async function runChunkedMediaImport(
     }
     throw err;
   } finally {
+    await mediaStream?.close();
     await session?.cleanup?.();
   }
 
