@@ -16,6 +16,7 @@ async function compileTs(relativePath) {
   }).outputText;
 }
 
+const abortableSleepUrl = asModule(await compileTs("../lib/abortable-sleep.ts"));
 const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
 const summaryMarkdownLibUrl = asModule(
   await compileTs("../lib/summary-markdown.ts"),
@@ -23,6 +24,10 @@ const summaryMarkdownLibUrl = asModule(
 const pollingUrl = asModule(await compileTs("../lib/classroom-polling.ts"));
 const semanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
 const clientCode = (await compileTs("../lib/classroom-client.ts"))
+  .replace(
+    'from "./abortable-sleep"',
+    "from " + JSON.stringify(abortableSleepUrl),
+  )
   .replace('from "./classroom-types"', "from " + JSON.stringify(typesUrl))
   .replace('from "./classroom-polling"', "from " + JSON.stringify(pollingUrl))
   .replace(

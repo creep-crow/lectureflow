@@ -1,3 +1,4 @@
+import { sleepOrThrowAbort } from "./abortable-sleep";
 import {
   formatTime,
   type Analysis,
@@ -377,35 +378,6 @@ function isRetryableClassroomError(error: unknown, signal?: AbortSignal) {
   }
   return false;
 }
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    if (signal?.aborted) {
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      return Promise.reject(err);
-    }
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      reject(err);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      reject(err);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 export async function readFullClassroom(
   id: string,
   signal?: AbortSignal,
@@ -453,7 +425,7 @@ export async function readFullClassroom(
         }
         const delay = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
         try {
-          await sleepWithAbort(delay, signal);
+          await sleepOrThrowAbort(delay, signal, createAbortError);
         } catch (abortErr) {
           const partial = makePartial();
           if (partial && abortErr instanceof Error) {

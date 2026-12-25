@@ -638,6 +638,22 @@ test("Export freshness and resume test: Tab B refreshes Tab A's new segment, com
         },
       ).outputText,
     ).toString("base64");
+  const abortableSleepUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/abortable-sleep.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
   const clientCompiled = ts
     .transpileModule(
       await readFile(
@@ -652,6 +668,10 @@ test("Export freshness and resume test: Tab B refreshes Tab A's new segment, com
       },
     )
     .outputText.replace(
+      /from\s+["']\.\/abortable-sleep["']/g,
+      `from ${JSON.stringify(abortableSleepUrl)}`,
+    )
+    .replace(
       /from\s+["']\.\/classroom-types["']/g,
       `from ${JSON.stringify(typesUrl)}`,
     )

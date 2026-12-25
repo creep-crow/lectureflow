@@ -141,8 +141,13 @@ const classroomPollingUrl = asModule(
 const semanticTranslationUrl = asModule(
   await compile("../lib/semantic-translation.ts"),
 );
+const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const classroomClientUrl = asModule(
   (await compile("../lib/classroom-client.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace(
       'from "./classroom-types"',
       "from " + JSON.stringify(classroomTypesUrl),

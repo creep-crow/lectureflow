@@ -93,11 +93,16 @@ const summaryGeneratorUrl = asModule(
     ),
 );
 
+const abortableSleepUrl = asModule(await compileTs("lib/abortable-sleep.ts"));
 const classroomPollingUrl = asModule(
   await compileTs("lib/classroom-polling.ts"),
 );
 const classroomClientUrl = asModule(
   (await compileTs("lib/classroom-client.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace(
       'from "./classroom-types"',
       "from " + JSON.stringify(classroomTypesUrl),
