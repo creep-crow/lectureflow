@@ -477,6 +477,112 @@ async function probeMp3(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
   };
 }
 
+export type Mp3DecodedBoundsResult = {
+  durationSeconds: number;
+  float32Bytes: number;
+  exceeded: "duration" | "memory" | null;
+};
+
+/**
+ * Scans MP3 frame headers in bounded slices (<= READ_BLOCK_BYTES) to compute
+ * actual decoded duration and Float32 PCM byte size without reading the full
+ * file or invoking decodeAudioData. Stops as soon as maxDurationSeconds or
+ * maxFloat32Bytes is exceeded.
+ */
+export async function scanMp3DecodedBounds(
+  file: SliceableMediaFile,
+  options: {
+    maxDurationSeconds?: number;
+    maxFloat32Bytes?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Mp3DecodedBoundsResult | null> {
+  if (file.size < 16) return null;
+  if (options.signal?.aborted) return null;
+
+  const prefix = await readSlice(file, 0, Math.min(file.size, 10));
+  const id3Size = parseId3v2Size(prefix);
+  if (id3Size >= file.size) return null;
+
+  const probeWindow = await readSlice(
+    file,
+    id3Size,
+    Math.min(file.size, id3Size + 32768),
+  );
+  const firstRel = findFirstMp3FrameOffset(probeWindow, 0);
+  if (firstRel < 0) return null;
+
+  let filePos = id3Size + firstRel;
+  let carry: Uint8Array = new Uint8Array(0);
+  let durationSeconds = 0;
+  let float32Bytes = 0;
+  let frameCount = 0;
+
+  while (filePos < file.size || carry.length > 0) {
+    if (options.signal?.aborted) return null;
+
+    if (filePos < file.size && carry.length < 16384) {
+      const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
+      const block = await readSlice(file, filePos, nextEnd);
+      filePos = nextEnd;
+      if (block.length > 0) {
+        if (carry.length === 0) {
+          carry = block;
+        } else {
+          const merged = new Uint8Array(carry.length + block.length);
+          merged.set(carry, 0);
+          merged.set(block, carry.length);
+          carry = merged;
+        }
+      }
+    }
+
+    let offset = 0;
+    while (offset + 4 <= carry.length) {
+      if (options.signal?.aborted) return null;
+      const h = parseMp3FrameHeader(carry, offset);
+      if (!h) {
+        if (ascii(carry, offset, 3) === "TAG" && filePos >= file.size) {
+          return { durationSeconds, float32Bytes, exceeded: null };
+        }
+        offset++;
+        continue;
+      }
+      if (offset + h.frameLength > carry.length) {
+        break;
+      }
+      durationSeconds += h.samplesPerFrame / h.sampleRate;
+      float32Bytes += h.samplesPerFrame * h.channels * 4;
+      frameCount++;
+      offset += h.frameLength;
+
+      if (
+        options.maxDurationSeconds !== undefined &&
+        durationSeconds > options.maxDurationSeconds
+      ) {
+        return { durationSeconds, float32Bytes, exceeded: "duration" };
+      }
+      if (
+        options.maxFloat32Bytes !== undefined &&
+        float32Bytes > options.maxFloat32Bytes
+      ) {
+        return { durationSeconds, float32Bytes, exceeded: "memory" };
+      }
+    }
+
+    if (offset > 0) {
+      carry = carry.slice(offset);
+    } else if (filePos >= file.size) {
+      break;
+    } else if (carry.length >= READ_BLOCK_BYTES) {
+      carry = carry.slice(carry.length - 3);
+    }
+  }
+
+  if (frameCount === 0) return null;
+  return { durationSeconds, float32Bytes, exceeded: null };
+}
+
 export async function openMp3Demuxer(
   file: SliceableMediaFile,
 ): Promise<{
@@ -712,7 +818,6 @@ function parseFlacFrameHeader(
     sampleRateCode === 15 ||
     channelAssign > 10 ||
     sampleSizeCode === 3 ||
-    sampleSizeCode === 7 ||
     reservedBit !== 0
   ) {
     return null;
@@ -822,7 +927,12 @@ export async function openFlacDemuxer(
 
     const appendNextBlock = async (): Promise<boolean> => {
       if (filePos >= file.size) return false;
-      const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
+      const remainingCapacity = MAX_FLAC_FRAME_BYTES - carry.length;
+      if (remainingCapacity <= 0) return false;
+      const nextEnd = Math.min(
+        file.size,
+        filePos + Math.min(READ_BLOCK_BYTES, remainingCapacity),
+      );
       if (nextEnd <= filePos) return false;
       const block = await readSlice(file, filePos, nextEnd);
       filePos = nextEnd;

@@ -12,6 +12,7 @@ import {
 } from "./media-decode-engine";
 import {
   probeMediaDuration,
+  scanMp3DecodedBounds,
   type ProbedMediaInfo,
   type SliceableMediaFile,
 } from "./media-demuxer";
@@ -329,6 +330,24 @@ async function decodeAndRenderWithWebAudio(
     const estChannels = probed.numberOfChannels ?? 2;
     const estFloat32Bytes = probed.durationSeconds * estSampleRate * estChannels * 4;
     if (estFloat32Bytes > maxFallbackPcmBytes) {
+      throw createFallbackMemoryLimitError();
+    }
+  } else if (
+    probed.container === "mp3" &&
+    typeof file.slice === "function"
+  ) {
+    // Unindexed / unreliable-duration MP3 on the non-streaming Web Audio fallback path:
+    // scan frame headers in bounded windows before calling file.arrayBuffer() or decodeAudioData().
+    const bounds = await scanMp3DecodedBounds(file as SliceableMediaFile, {
+      maxDurationSeconds,
+      maxFloat32Bytes: maxFallbackPcmBytes,
+      signal,
+    });
+    if (signal?.aborted) throw createAbortError();
+    if (bounds?.exceeded === "duration") {
+      throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
+    }
+    if (bounds?.exceeded === "memory") {
       throw createFallbackMemoryLimitError();
     }
   }

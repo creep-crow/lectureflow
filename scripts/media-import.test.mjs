@@ -3147,6 +3147,130 @@ test("unindexed MP3 with 8 initial 128 kbps frames and 192 kbps body (6,000s act
   const primed = await primeMediaChunkStream(stream);
   assert.equal(primed.hasChunks, true, "stream must prime chunk 1 instead of false 2h rejection");
   await stream.close();
+
+  // On the Web Audio fallback path (WebCodecs unsupported), the same 6,000s stereo 48 kHz MP3
+  // would allocate ~2.3 GB of Float32 PCM in decodeAudioData(). It must be rejected via bounded
+  // frame-header scanning BEFORE file.arrayBuffer() or decodeAudioData() is ever called.
+  let fullReadCalls = 0;
+  let decodeAudioDataCalls = 0;
+  let maxFallbackSliceBytes = 0;
+  let totalFallbackSliceBytes = 0;
+  const fallbackOverBudgetFile = createVirtualSliceFile({
+    name: "unindexed-vbr-6000s-fallback.mp3",
+    type: "audio/mpeg",
+    size: virtualSize,
+    readRange(start, end) {
+      const len = end - start;
+      if (len > maxFallbackSliceBytes) maxFallbackSliceBytes = len;
+      totalFallbackSliceBytes += len;
+      const out = new Uint8Array(len);
+      for (let i = 0; i < out.length; i++) {
+        const pos = start + i;
+        if (pos < initialBytes) {
+          out[i] = frame128[pos % frame128.length];
+        } else {
+          out[i] = frame192[(pos - initialBytes) % frame192.length];
+        }
+      }
+      return out;
+    },
+    onFullRead() {
+      fullReadCalls++;
+    },
+  });
+
+  class UnsupportedWebCodecsDecoder {
+    static async isConfigSupported() {
+      return { supported: false };
+    }
+  }
+  class CountingAudioContext {
+    async decodeAudioData() {
+      decodeAudioDataCalls++;
+      return { duration: 6000, length: 6000 * 48000, sampleRate: 48000, numberOfChannels: 2 };
+    }
+    async close() {}
+  }
+  class DummyOfflineAudioContext {
+    constructor(_ch, len) {
+      this._len = len;
+    }
+    createBufferSource() {
+      return { connect() {}, start() {}, buffer: null };
+    }
+    async startRendering() {
+      return { getChannelData: () => new Float32Array(this._len) };
+    }
+  }
+
+  await assert.rejects(
+    async () => {
+      const fallbackStream = await openMediaChunkStream(fallbackOverBudgetFile, {
+        disableHtmlAudioFallback: true,
+        useWorker: false,
+        AudioDecoderCtor: UnsupportedWebCodecsDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        AudioContextCtor: CountingAudioContext,
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      });
+      try {
+        await primeMediaChunkStream(fallbackStream);
+      } finally {
+        await fallbackStream.close();
+      }
+    },
+    /内存.*上限/,
+  );
+  assert.equal(fullReadCalls, 0, "over-budget fallback must never call file.arrayBuffer()");
+  assert.equal(decodeAudioDataCalls, 0, "over-budget fallback must never call decodeAudioData()");
+  assert.ok(
+    maxFallbackSliceBytes <= 256 * 1024,
+    `fallback frame scan must use bounded slices <= 256 KiB; saw ${maxFallbackSliceBytes} B`,
+  );
+  assert.ok(
+    totalFallbackSliceBytes < virtualSize * 0.5,
+    `fallback frame scan must stop early at the 512 MiB budget; scanned ${totalFallbackSliceBytes} / ${virtualSize} B`,
+  );
+
+  // Direct decodeAndResampleMedia call must likewise enforce the memory cap before reading or decoding
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(fallbackOverBudgetFile, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: CountingAudioContext,
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      }),
+    /内存.*上限/,
+  );
+  assert.equal(fullReadCalls, 0, "direct fallback must never call file.arrayBuffer()");
+  assert.equal(decodeAudioDataCalls, 0, "direct fallback must never call decodeAudioData()");
+
+  // A short unindexed VBR MP3 (within the 512 MiB budget) must still succeed on the Web Audio fallback path.
+  const shortVbrBytes = new Uint8Array(frame128.length * 4 + frame192.length * 6);
+  for (let i = 0; i < 4; i++) shortVbrBytes.set(frame128, i * frame128.length);
+  for (let i = 0; i < 6; i++) {
+    shortVbrBytes.set(frame192, frame128.length * 4 + i * frame192.length);
+  }
+  const shortVbrFile = new File([shortVbrBytes], "short-vbr.mp3", { type: "audio/mpeg" });
+  let shortVbrDecodeCalls = 0;
+  const shortFallbackStream = await openMediaChunkStream(shortVbrFile, {
+    disableHtmlAudioFallback: true,
+    useWorker: false,
+    AudioDecoderCtor: UnsupportedWebCodecsDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: class {
+      async decodeAudioData() {
+        shortVbrDecodeCalls++;
+        return { duration: 1, length: 16000, sampleRate: 16000, numberOfChannels: 1 };
+      }
+      async close() {}
+    },
+    OfflineAudioContextCtor: DummyOfflineAudioContext,
+  });
+  const primedShortVbr = await primeMediaChunkStream(shortFallbackStream);
+  assert.equal(shortVbrDecodeCalls, 1, "short VBR MP3 must decode via Web Audio fallback");
+  assert.equal(primedShortVbr.hasChunks, true);
+  await shortFallbackStream.close();
 });
 
 test("empty decode falls back safely in openMediaChunkStream and fails clearly before POST /api/classrooms in runRecordsMediaImport", async () => {
@@ -3448,6 +3572,119 @@ test("openFlacDemuxer validates short 11-byte frames, ignores false sync in payl
   assert.ok(
     totalReadBytes <= 1024 * 1024,
     `FLAC demuxer must stop reading well before 4 MiB; read ${totalReadBytes} bytes`,
+  );
+
+  // Case 4: RFC 9639 32-bit FLAC frames (sampleSizeCode=7) are valid (e.g. header FF F8 CA 0E 00 56),
+  // while reserved sampleSizeCode=3 remains invalid.
+  const build32BitStreamHeader = ({ sampleRate, channels, totalSamples }) => {
+    const head = buildFlacStreamHeader({ sampleRate, channels, totalSamples });
+    // Bits-per-sample minus 1 = 31 (0b11111): bit 0 of byte 20 = 1, upper 4 bits of byte 21 = 0xF
+    head[20] |= 0x01;
+    head[21] |= 0xf0;
+    return head;
+  };
+  const frame32a = buildFlacFrame({ frameNumber: 0, sampleSizeCode: 7, payloadLength: 8 });
+  const frame32b = buildFlacFrame({ frameNumber: 1, sampleSizeCode: 7, payloadLength: 8 });
+  assert.deepEqual(
+    Array.from(frame32a.subarray(0, 6)),
+    [0xff, 0xf8, 0xca, 0x0e, 0x00, 0x56],
+    "32-bit FLAC frame 0 header must match RFC 9639 FF F8 CA 0E 00 56",
+  );
+  const head32 = build32BitStreamHeader({
+    sampleRate: 48000,
+    channels: 1,
+    totalSamples: 4096 * 2,
+  });
+  const flac32Bytes = concatUint8(head32, frame32a, frame32b);
+  const flac32Demuxer = await openFlacDemuxer(
+    createVirtualSliceFile({
+      name: "32bit.flac",
+      type: "audio/flac",
+      size: flac32Bytes.length,
+      readRange: (s, e) => flac32Bytes.subarray(s, e),
+    }),
+  );
+  assert.ok(flac32Demuxer);
+  const flac32Packets = [];
+  for await (const pkt of flac32Demuxer.packets()) flac32Packets.push(pkt);
+  assert.deepEqual(
+    flac32Packets.map((p) => p.data.length),
+    [16, 16],
+    "32-bit FLAC frames (sampleSizeCode=7) must be accepted",
+  );
+
+  // Reserved sampleSizeCode=3 must still be rejected
+  const reservedFrame = buildFlacFrame({ frameNumber: 0, sampleSizeCode: 3, payloadLength: 4 });
+  const reservedBytes = concatUint8(shortHead, reservedFrame);
+  const reservedDemuxer = await openFlacDemuxer(
+    createVirtualSliceFile({
+      name: "reserved-sample-size.flac",
+      type: "audio/flac",
+      size: reservedBytes.length,
+      readRange: (s, e) => reservedBytes.subarray(s, e),
+    }),
+  );
+  assert.ok(reservedDemuxer);
+  await assert.rejects(async () => {
+    for await (const pkt of reservedDemuxer.packets()) {
+      assert.fail(`unexpected packet with reserved sampleSizeCode=3 (${pkt.data.length} B)`);
+    }
+  }, /Invalid FLAC frame header/);
+
+  // Case 5: Short 11-byte frame followed by a 600,000-byte frame must strictly honor the 512 KiB carry cap
+  const tinyFirst = buildFlacFrame({ frameNumber: 0, payloadLength: 3 });
+  assert.equal(tinyFirst.length, 11);
+  const oversizedHeader = buildFlacFrame({ frameNumber: 1, payloadLength: 3 }).subarray(0, 6);
+  const trailingFrame = buildFlacFrame({ frameNumber: 2, payloadLength: 3 });
+  const oversizedFrameLen = 600_000;
+  const boundaryHead = buildFlacStreamHeader({
+    sampleRate: 48000,
+    channels: 1,
+    totalSamples: 4096 * 3,
+  });
+  const boundarySize =
+    boundaryHead.length + tinyFirst.length + oversizedFrameLen + trailingFrame.length;
+  let boundaryAudioReadBytes = 0;
+  const boundaryFile = createVirtualSliceFile({
+    name: "short-then-600k.flac",
+    type: "audio/flac",
+    size: boundarySize,
+    readRange(s, e) {
+      if (s >= boundaryHead.length) {
+        boundaryAudioReadBytes += e - s;
+      }
+      const out = new Uint8Array(e - s);
+      for (let i = 0; i < out.length; i++) {
+        const pos = s + i;
+        if (pos < boundaryHead.length) {
+          out[i] = boundaryHead[pos];
+        } else if (pos < boundaryHead.length + tinyFirst.length) {
+          out[i] = tinyFirst[pos - boundaryHead.length];
+        } else if (pos < boundaryHead.length + tinyFirst.length + oversizedHeader.length) {
+          out[i] = oversizedHeader[pos - boundaryHead.length - tinyFirst.length];
+        } else if (pos < boundaryHead.length + tinyFirst.length + oversizedFrameLen) {
+          out[i] = 0x55;
+        } else {
+          out[i] =
+            trailingFrame[pos - boundaryHead.length - tinyFirst.length - oversizedFrameLen];
+        }
+      }
+      return out;
+    },
+  });
+  const boundaryDemuxer = await openFlacDemuxer(boundaryFile);
+  assert.ok(boundaryDemuxer);
+  const boundaryPackets = [];
+  await assert.rejects(async () => {
+    for await (const pkt of boundaryDemuxer.packets()) {
+      boundaryPackets.push(pkt);
+    }
+  }, /maximum buffered size/);
+  assert.equal(boundaryPackets.length, 1, "first 11-byte frame yields before oversized second frame");
+  assert.equal(boundaryPackets[0].data.length, 11);
+  assert.ok(
+    boundaryAudioReadBytes <= tinyFirst.length + 512 * 1024,
+    `carry must not exceed 512 KiB cap after an 11-byte frame; read ${boundaryAudioReadBytes} audio bytes (limit ${tinyFirst.length + 512 * 1024})`,
   );
 });
 
