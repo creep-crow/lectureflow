@@ -469,6 +469,7 @@ async function loadRecordsMediaImport() {
       'from "@/lib/media-import"',
       "from " + JSON.stringify(mediaImportUrl),
     )
+    .replace('from "@/lib/mic-capture"', "from " + JSON.stringify(micUrl))
     .replace('from "@/lib/save-queue"', "from " + JSON.stringify(saveQueueUrl))
     .replace(
       'from "@/lib/segment-journal"',
@@ -543,6 +544,13 @@ function createFakeAudioEnv(durationSeconds = 2) {
     },
   };
 }
+
+const fastSaveRetry = {
+  maxAttempts: 3,
+  baseDelayMs: 5,
+  maxDelayMs: 20,
+  flushIntervalMs: 20,
+};
 
 const baseImportSettings = {
   geminiKey: "test-gemini-key",
@@ -656,8 +664,9 @@ test("runRecordsMediaImport waits for queueSave ack before reporting savedSegmen
     assert.equal(okResult.queuedSegments, 0);
     assert.equal(okResult.failedTranslations, 0);
 
-    // 2. 503 on /segments must never report savedSegments=1 and must reject.
+    // 2. Persistent 503 on /segments must retry, never report savedSegments=1, and reject after retries exhaust.
     const failedEvents = [];
+    let persistent503Posts = 0;
     globalThis.fetch = async (url, init) => {
       const path = String(url);
       if (path === "/api/classrooms" && init?.method === "POST") {
@@ -673,8 +682,15 @@ test("runRecordsMediaImport waits for queueSave ack before reporting savedSegmen
         });
       }
       if (path === "/api/classrooms/cls-rec-503/segments") {
+        persistent503Posts++;
         return new Response(JSON.stringify({ error: "offline" }), {
           status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ translation: "离线片段。" }), {
+          status: 200,
           headers: { "Content-Type": "application/json" },
         });
       }
@@ -692,8 +708,13 @@ test("runRecordsMediaImport waits for queueSave ack before reporting savedSegmen
           settings: baseImportSettings,
           signal: new AbortController().signal,
           onProgress: (ev) => failedEvents.push(ev),
+          saveRetry: fastSaveRetry,
         }),
       /offline/,
+    );
+    assert.ok(
+      persistent503Posts >= fastSaveRetry.maxAttempts,
+      `expected retry attempts before exhausting on 503, saw ${persistent503Posts}`,
     );
     assert.ok(
       failedEvents.every((e) => e.savedSegments === 0),
@@ -1211,9 +1232,13 @@ test("runRecordsMediaImport persists translated revision in SegmentJournal when 
       signal: new AbortController().signal,
       onProgress: () => {},
       journal,
+      saveRetry: fastSaveRetry,
     });
 
-    assert.equal(postCount, 2, "expected initial English POST and second translated POST");
+    assert.ok(
+      postCount >= 1 + fastSaveRetry.maxAttempts,
+      `expected initial English POST plus exhausted translated POST retries, saw ${postCount}`,
+    );
     assert.equal(result.classroomId, "cls-rec-second-503");
     assert.equal(result.phase, "partial");
     assert.equal(result.queuedSegments, 1);
@@ -1318,9 +1343,13 @@ test("runRecordsMediaImport handles unavailable IndexedDB (SecurityError) and re
       settings: baseImportSettings,
       signal: new AbortController().signal,
       onProgress: () => {},
+      saveRetry: fastSaveRetry,
     });
 
-    assert.equal(postCount, 2);
+    assert.ok(
+      postCount >= 1 + fastSaveRetry.maxAttempts,
+      `expected initial English POST plus exhausted translated POST retries, saw ${postCount}`,
+    );
     assert.equal(serverSegments.length, 1);
     assert.equal(serverSegments[0].chinese, "");
     assert.equal(secResult.phase, "partial");
@@ -1424,9 +1453,13 @@ test("runRecordsMediaImport handles unavailable IndexedDB (SecurityError) and re
       signal: new AbortController().signal,
       onProgress: () => {},
       journal: rejectingJournal,
+      saveRetry: fastSaveRetry,
     });
 
-    assert.equal(quotaPostCount, 2);
+    assert.ok(
+      quotaPostCount >= 1 + fastSaveRetry.maxAttempts,
+      `expected initial English POST plus exhausted translated POST retries, saw ${quotaPostCount}`,
+    );
     assert.equal(quotaResult.phase, "partial");
     assert.equal(quotaResult.savedSegments, 1);
     assert.equal(
@@ -1490,6 +1523,12 @@ test("runRecordsMediaImport emits final non-in-flight error counts before throwi
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ translation: "首次保存失败的初译。" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -1505,11 +1544,15 @@ test("runRecordsMediaImport emits final non-in-flight error counts before throwi
           settings: baseImportSettings,
           signal: new AbortController().signal,
           onProgress: (ev) => events.push(ev),
+          saveRetry: fastSaveRetry,
         }),
       /offline|503/i,
     );
 
-    assert.equal(postCount, 1, "expected only the initial English POST to run");
+    assert.ok(
+      postCount >= fastSaveRetry.maxAttempts,
+      `expected exhausted save retry attempts on persistent 503, saw ${postCount}`,
+    );
     // Earlier in-flight transcribing event had queuedSegments=1 while save was in-flight
     assert.ok(
       events.some((ev) => ev.phase === "transcribing" && ev.queuedSegments === 1),
@@ -1545,6 +1588,251 @@ test("runRecordsMediaImport emits final non-in-flight error counts before throwi
       writable: true,
       value: origIndexedDB,
     });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport continues all 5 chunks and recovers after a transient 503 on chunk 2 save", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 75s -> 5 chunks (0s, 17s, 34s, 51s, 68s)
+  const env = createFakeAudioEnv(75);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const chunkTexts = [
+      "Chunk one introduces vector spaces.",
+      "Chunk two defines linear independence.",
+      "Chunk three proves the basis theorem.",
+      "Chunk four constructs orthonormal bases.",
+      "Chunk five summarizes projection matrices.",
+    ];
+    let transcribeCalls = 0;
+    let injectedChunk2Fault = false;
+    let totalSavePosts = 0;
+    const savedById = new Map();
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-5chunk", title: "Five Chunks" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = transcribeCalls++;
+        return new Response(
+          JSON.stringify({ text: chunkTexts[idx] ?? "" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-5chunk/segments") {
+        totalSavePosts++;
+        const payload = JSON.parse(init.body);
+        if (
+          !injectedChunk2Fault &&
+          payload.segments.some((s) =>
+            s.english.includes("linear independence"),
+          )
+        ) {
+          injectedChunk2Fault = true;
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        for (const seg of payload.segments) {
+          savedById.set(seg.id, seg);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({ translation: `中文：${body.text}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: body.fragments.map((f) => ({
+              ids: [f.id],
+              translation: `精修：${f.text}`,
+            })),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-5chunk/refine") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Five Chunks",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: fastSaveRetry,
+    });
+
+    assert.equal(injectedChunk2Fault, true, "expected chunk 2 transient 503 to trigger");
+    assert.equal(transcribeCalls, 5, "all 5 chunks must be transcribed despite chunk 2 save 503");
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 5);
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.failedTranslations, 0);
+    assert.equal(result.transcribedSegments, 5);
+    assert.equal(savedById.size, 5, "all 5 segments must reach the server");
+    for (const seg of savedById.values()) {
+      assert.ok(seg.chinese.length > 0, `expected translated segment ${seg.id} to be persisted`);
+    }
+    assert.ok(totalSavePosts >= 2);
+    assert.deepEqual(await journal.listPendingForClassroom("cls-rec-5chunk"), []);
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport drains pending draft saves with retry before refinement so transient 503 does not quarantine the window", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const chunkTexts = [
+      "Although the gradient converges,",
+      "we still need a bounded step size.",
+    ];
+    let transcribeCalls = 0;
+    let draft503Count = 0;
+    let refineCommitCalls = 0;
+    const savedById = new Map();
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-refine-retry", title: "Refine Retry" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = transcribeCalls++;
+        return new Response(
+          JSON.stringify({ text: chunkTexts[idx] ?? "" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-refine-retry/segments") {
+        const payload = JSON.parse(init.body);
+        const hasDraftChinese = payload.segments.some((s) => Boolean(s.chinese));
+        // Fail the first 2 draft-save attempts with transient 503 before recovering.
+        if (hasDraftChinese && draft503Count < 2) {
+          draft503Count++;
+          return new Response(JSON.stringify({ error: "transient draft 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        for (const seg of payload.segments) {
+          savedById.set(seg.id, seg);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            translation: `初译：${body.text}`,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: [
+              {
+                ids: body.fragments.map((f) => f.id),
+                translation: "收敛性与稳定性精修译文。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-refine-retry/refine") {
+        refineCommitCalls++;
+        const body = JSON.parse(init.body);
+        // Every expected segment must already be acknowledged on the server before /refine.
+        for (const row of body.expected) {
+          assert.ok(
+            savedById.has(row.id),
+            `segment ${row.id} must be acknowledged before /refine`,
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Refine Retry",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: fastSaveRetry,
+    });
+
+    assert.equal(transcribeCalls, 2);
+    assert.equal(draft503Count, 2, "expected 2 transient 503s on draft save");
+    assert.ok(refineCommitCalls >= 1, "expected /refine commit to succeed after pre-refinement drain");
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 2);
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.failedTranslations, 0);
+    assert.equal(result.transcribedSegments, 2);
+    assert.deepEqual(
+      await journal.listPendingForClassroom("cls-rec-refine-retry"),
+      [],
+    );
+  } finally {
+    journal.close();
     globalThis.fetch = origFetch;
     env.restore();
   }
