@@ -96,6 +96,10 @@ function buildRecordHref(
 export default function RecordsPage() {
   const router = useRouter();
   const importAbortRef = useRef<AbortController | null>(null);
+  const lastImportSignalRef = useRef<AbortSignal | null>(null);
+  const importingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const [importing, setImporting] = useState(false);
   const [urlHydrated, setUrlHydrated] = useState(false);
   const [page, setPage] = useState<Page>({
       classrooms: [],
@@ -239,8 +243,42 @@ export default function RecordsPage() {
       setAction(false);
     }
   }
+  const importLeaveBlockedReason =
+    "正在导入音视频，请等待完成或取消后再离开当前页面。";
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      importingRef.current = false;
+      importAbortRef.current?.abort();
+      importAbortRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const unload = (e: BeforeUnloadEvent) => {
+      if (importingRef.current) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", unload);
+    return () => window.removeEventListener("beforeunload", unload);
+  }, []);
+  function beforeNavigate(): boolean {
+    if (importingRef.current) {
+      setError({ message: importLeaveBlockedReason });
+      return false;
+    }
+    return true;
+  }
   return (
-    <RecordsShell>
+    <RecordsShell
+      onBeforeNavigate={beforeNavigate}
+      navigationLocked={importing}
+      navigationLockedReason={importing ? importLeaveBlockedReason : undefined}
+      onLockedNavigate={() => setError({ message: importLeaveBlockedReason })}
+    >
       <div className="records-heading">
         <div>
           <h1>课堂记录</h1>
@@ -753,6 +791,9 @@ export default function RecordsPage() {
         onRunImport={async ({ file, title: nextTitle, onProgress }) => {
           const abort = new AbortController();
           importAbortRef.current = abort;
+          lastImportSignalRef.current = abort.signal;
+          importingRef.current = true;
+          setImporting(true);
           try {
             const result = await runRecordsMediaImport({
               file,
@@ -761,13 +802,17 @@ export default function RecordsPage() {
               signal: abort.signal,
               onProgress,
             });
-            if (result.cancelled && result.classroomId) {
+            if (result.cancelled && result.classroomId && mountedRef.current) {
               reload();
             }
             return result;
           } finally {
             if (importAbortRef.current === abort) {
               importAbortRef.current = null;
+              importingRef.current = false;
+              if (mountedRef.current) {
+                setImporting(false);
+              }
             }
           }
         }}
@@ -775,6 +820,13 @@ export default function RecordsPage() {
           importAbortRef.current?.abort();
         }}
         onCompleted={(result) => {
+          if (
+            !mountedRef.current ||
+            result.cancelled ||
+            lastImportSignalRef.current?.aborted
+          ) {
+            return;
+          }
           reload();
           if (result.phase === "completed" && result.classroomId) {
             setImportOpen(false);
