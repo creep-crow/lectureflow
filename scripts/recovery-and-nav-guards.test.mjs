@@ -750,8 +750,10 @@ async function loadRecordsMediaImportForGuardTest() {
     ]),
   );
   const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
   const segmentJournalUrl = asModule(
     await compileTs("../lib/segment-journal.ts", [
+      ['from "./idb-helpers"', `from ${JSON.stringify(idbHelpersUrl)}`],
       ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
     ]),
   );
