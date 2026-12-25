@@ -387,6 +387,121 @@ function buildRefineChineseFtsStmts(
   ];
 }
 
+function buildSingleSegmentEditFtsStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  anchorId: string,
+  followerIds: string[],
+  english: string,
+  chinese: string,
+): PreparedStatement[] {
+  const allIdsJson = JSON.stringify([anchorId, ...followerIds]);
+  const followerIdsJson = JSON.stringify(followerIds);
+  return [
+    d1
+      .prepare(
+        `DELETE FROM classroom_search_fts
+        WHERE EXISTS (
+          SELECT 1 FROM segments
+          WHERE id=? AND +owner=? AND +classroom_id=? AND english=? AND chinese=?
+        ) AND rowid IN (
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND length(trim(s.chinese))=0
+          UNION ALL
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND (
+              length(trim(s.english))=0
+              OR (s.translation_anchor_id IS NOT NULL AND s.translation_anchor_id<>s.id)
+            )
+        )`,
+      )
+      .bind(
+        anchorId,
+        owner,
+        classroomId,
+        english,
+        chinese,
+        allIdsJson,
+        owner,
+        classroomId,
+        followerIdsJson,
+        owner,
+        classroomId,
+      ),
+    d1
+      .prepare(
+        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        SELECT owner,classroom_id,'english',id
+        FROM segments
+        WHERE id=? AND +owner=? AND +classroom_id=?
+          AND english=? AND chinese=?
+          AND (translation_anchor_id IS NULL OR translation_anchor_id=id)
+          AND length(trim(english))>0
+        UNION ALL
+        SELECT owner,classroom_id,'chinese',id
+        FROM segments
+        WHERE id=? AND +owner=? AND +classroom_id=?
+          AND english=? AND chinese=?
+          AND length(trim(chinese))>0`,
+      )
+      .bind(
+        anchorId,
+        owner,
+        classroomId,
+        english,
+        chinese,
+        anchorId,
+        owner,
+        classroomId,
+        english,
+        chinese,
+      ),
+    d1
+      .prepare(
+        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE s.id=? AND +s.owner=? AND +s.classroom_id=?
+          AND s.english=? AND s.chinese=?
+          AND (s.translation_anchor_id IS NULL OR s.translation_anchor_id=s.id)
+          AND length(trim(s.english))>0
+        UNION ALL
+        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+        WHERE s.id=? AND +s.owner=? AND +s.classroom_id=?
+          AND s.english=? AND s.chinese=?
+          AND length(trim(s.chinese))>0`,
+      )
+      .bind(
+        anchorId,
+        owner,
+        classroomId,
+        english,
+        chinese,
+        anchorId,
+        owner,
+        classroomId,
+        english,
+        chinese,
+      ),
+  ];
+}
+
 function buildSaveAnalysisFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
@@ -1950,6 +2065,270 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
+}
+export type UpdateSegmentInput = {
+  english: string;
+  chinese: string;
+  expected_segments_revision?: number;
+  expected_english?: string;
+  expected_chinese?: string;
+};
+
+export type UpdateSegmentResult = {
+  segment: Segment;
+  cleared_segment_ids: string[];
+  segments_revision: number;
+};
+
+export async function updateSegment(
+  owner: string,
+  id: string,
+  segmentId: string,
+  input: UpdateSegmentInput,
+): Promise<UpdateSegmentResult> {
+  const nextEnglish = input.english.trim();
+  const nextChinese = input.chinese;
+  if (nextEnglish.length < 1 || nextEnglish.length > 12000) {
+    throw new HttpError(400, "英文原文长度须在 1 到 12000 字符之间。");
+  }
+  if (nextChinese.length > 16000) {
+    throw new HttpError(400, "中文译文长度不能超过 16000 字符。");
+  }
+
+  const c = await classroom(owner, id);
+  const d1 = db();
+  const target = await d1
+    .prepare(
+      `SELECT seq,id,offset_ms,english,chinese,translation_group,translation_anchor_id
+      FROM segments
+      WHERE id=? AND classroom_id=? AND owner=?`,
+    )
+    .bind(segmentId, id, owner)
+    .first<
+      RawSegment & {
+        translation_anchor_id: string | null;
+      }
+    >();
+  if (!target) {
+    throw new HttpError(404, "未找到该转写片段。");
+  }
+  if (
+    target.translation_anchor_id !== null &&
+    target.translation_anchor_id !== target.id
+  ) {
+    throw new HttpError(
+      409,
+      "该片段已合并到其他译文分组，请刷新课堂后编辑合并后的句子。",
+    );
+  }
+
+  const currentRev = c.segments_revision ?? 0;
+  if (
+    input.expected_segments_revision !== undefined &&
+    currentRev !== input.expected_segments_revision
+  ) {
+    throw new HttpError(
+      409,
+      "课堂转写已在其他窗口更新，请刷新后重试保存。",
+    );
+  }
+
+  const parsedTarget = parseSegmentRow(target);
+  const groupIds =
+    parsedTarget.translation_group &&
+    parsedTarget.translation_group.length > 1 &&
+    parsedTarget.translation_group[0] === target.id
+      ? parsedTarget.translation_group
+      : [];
+  const followerIds = groupIds.length > 1 ? groupIds.slice(1) : [];
+
+  let currentDisplayedEnglish = target.english;
+  const expectedMemberEnglish: { id: string; english: string }[] = [
+    { id: target.id, english: target.english },
+  ];
+  if (followerIds.length > 0) {
+    const memberRows = (
+      await d1
+        .prepare(
+          `SELECT id,english,translation_anchor_id
+          FROM segments
+          WHERE id IN (SELECT value FROM json_each(?))
+            AND +classroom_id=? AND +owner=?`,
+        )
+        .bind(JSON.stringify(followerIds), id, owner)
+        .all<{
+          id: string;
+          english: string;
+          translation_anchor_id: string | null;
+        }>()
+    ).results;
+    const byId = new Map(memberRows.map((row) => [row.id, row]));
+    const allFollowersPresent = followerIds.every((fid) => byId.has(fid));
+    if (allFollowersPresent) {
+      currentDisplayedEnglish = joinEnglishFragments([
+        target.english,
+        ...followerIds.map((fid) => byId.get(fid)!.english),
+      ]);
+      for (const fid of followerIds) {
+        expectedMemberEnglish.push({
+          id: fid,
+          english: byId.get(fid)!.english,
+        });
+      }
+    }
+  }
+
+  if (
+    input.expected_english !== undefined &&
+    currentDisplayedEnglish !== input.expected_english
+  ) {
+    throw new HttpError(
+      409,
+      "该段英文已在其他窗口更新，请刷新后重试保存。",
+    );
+  }
+  if (
+    input.expected_chinese !== undefined &&
+    target.chinese !== input.expected_chinese
+  ) {
+    throw new HttpError(
+      409,
+      "该段译文已在其他窗口更新，请刷新后重试保存。",
+    );
+  }
+
+  const normalizedFollowers =
+    expectedMemberEnglish.length > 1 ? followerIds : [];
+  const desired = [
+    {
+      id: target.id,
+      english: nextEnglish,
+      chinese: nextChinese,
+      update_chinese: 1,
+    },
+    ...normalizedFollowers.map((fid) => ({
+      id: fid,
+      english: "",
+      chinese: "",
+      update_chinese: 0,
+    })),
+  ];
+
+  const expectedRevParam =
+    input.expected_segments_revision !== undefined
+      ? input.expected_segments_revision
+      : null;
+  const checkEnglishParam = input.expected_english !== undefined ? 1 : 0;
+  const expectedChineseParam =
+    input.expected_chinese !== undefined ? input.expected_chinese : null;
+  const currentGroupJson =
+    typeof target.translation_group === "string"
+      ? target.translation_group
+      : JSON.stringify(target.translation_group ?? []);
+
+  const updateStmt = d1
+    .prepare(
+      `WITH desired AS (
+        SELECT
+          json_extract(value,'$.id') AS id,
+          json_extract(value,'$.english') AS english,
+          json_extract(value,'$.chinese') AS chinese,
+          json_extract(value,'$.update_chinese') AS update_chinese
+        FROM json_each(?)
+      ),
+      expected_members AS (
+        SELECT
+          json_extract(value,'$.id') AS id,
+          json_extract(value,'$.english') AS english
+        FROM json_each(?)
+      ),
+      permitted AS MATERIALIZED (
+        SELECT 1
+        FROM classrooms AS c
+        JOIN segments AS a
+          ON a.id=? AND a.classroom_id=c.id AND a.owner=c.owner
+        WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
+          AND (? IS NULL OR c.segments_revision=?)
+          AND (a.translation_anchor_id IS NULL OR a.translation_anchor_id=a.id)
+          AND a.translation_group=?
+          AND (? IS NULL OR a.chinese=?)
+          AND (
+            ?=0
+            OR NOT EXISTS (
+              SELECT 1
+              FROM expected_members AS em
+              LEFT JOIN segments AS s
+                ON s.id=em.id AND s.classroom_id=c.id AND s.owner=c.owner
+              WHERE s.id IS NULL OR s.english<>em.english
+            )
+          )
+      )
+      UPDATE segments
+      SET
+        english=d.english,
+        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END
+      FROM desired AS d
+      WHERE segments.id=d.id
+        AND +segments.classroom_id=?
+        AND +segments.owner=?
+        AND EXISTS (SELECT 1 FROM permitted)`,
+    )
+    .bind(
+      JSON.stringify(desired),
+      JSON.stringify(expectedMemberEnglish),
+      target.id,
+      id,
+      owner,
+      expectedRevParam,
+      expectedRevParam,
+      currentGroupJson,
+      expectedChineseParam,
+      expectedChineseParam,
+      checkEnglishParam,
+      id,
+      owner,
+    );
+  const bumpRevStmt = d1
+    .prepare(
+      "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
+    )
+    .bind(id, owner, desired.length);
+
+  const [updateResult] = await batchWithFtsFallback(
+    d1,
+    [updateStmt, bumpRevStmt],
+    {
+      after: buildSingleSegmentEditFtsStmts(
+        d1,
+        owner,
+        id,
+        target.id,
+        normalizedFollowers,
+        nextEnglish,
+        nextChinese,
+      ),
+    },
+  );
+  if (updateResult.meta.changes !== desired.length) {
+    throw new HttpError(
+      409,
+      "课堂转写已在其他窗口更新，请刷新后重试保存。",
+    );
+  }
+
+  const updatedClassroom = await classroom(owner, id);
+  return {
+    segment: {
+      seq: parsedTarget.seq,
+      id: parsedTarget.id,
+      offset_ms: parsedTarget.offset_ms,
+      english: nextEnglish,
+      chinese: nextChinese,
+      translation_group: parsedTarget.translation_group,
+    },
+    cleared_segment_ids: normalizedFollowers,
+    segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,
+  };
 }
 export async function saveAnalysis(
   owner: string,

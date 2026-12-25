@@ -770,6 +770,84 @@ try {
     ).status === 400,
     "invalid search scope rejected with 400",
   );
+
+  // Inline segment PATCH endpoint: auth, validation, grouped normalization, FTS5 sync, 409 conflict
+  const beforePatch = await request(`/api/classrooms/${id}`);
+  const patchTarget = beforePatch.data.segments[0];
+  const patchRev = beforePatch.data.classroom.segments_revision ?? 0;
+  check(
+    (
+      await request(
+        `/api/classrooms/${id}/segments/${patchTarget.id}`,
+        { english: "No auth", chinese: "无权限" },
+        false,
+        "PATCH",
+      )
+    ).status === 401,
+    "PATCH segment denies anonymous requests",
+  );
+  check(
+    (
+      await request(
+        `/api/classrooms/${id}/segments/${patchTarget.id}`,
+        { english: "Cross origin", chinese: "跨站" },
+        true,
+        "PATCH",
+        { Origin: "https://evil.example" },
+      )
+    ).status === 403,
+    "PATCH segment denies cross-origin writes",
+  );
+  check(
+    (
+      await request(
+        `/api/classrooms/${id}/segments/${patchTarget.id}`,
+        { english: "   ", chinese: "空英文" },
+        true,
+        "PATCH",
+      )
+    ).status === 400,
+    "PATCH segment rejects empty English text",
+  );
+  const patched = await request(
+    `/api/classrooms/${id}/segments/${patchTarget.id}`,
+    {
+      english: "Corrected inline eigenvector formula.",
+      chinese: "已修正的内联特征向量公式。",
+      expected_segments_revision: patchRev,
+    },
+    true,
+    "PATCH",
+  );
+  check(
+    patched.status === 200 &&
+      patched.data.segment.english === "Corrected inline eigenvector formula." &&
+      patched.data.segment.chinese === "已修正的内联特征向量公式。" &&
+      patched.data.segments_revision === patchRev + 1,
+    "PATCH segment persists edited bilingual text and bumps segments_revision",
+  );
+  const stalePatch = await request(
+    `/api/classrooms/${id}/segments/${patchTarget.id}`,
+    {
+      english: "Stale concurrent edit.",
+      chinese: "过期并发编辑。",
+      expected_segments_revision: patchRev,
+    },
+    true,
+    "PATCH",
+  );
+  check(
+    stalePatch.status === 409,
+    "PATCH segment returns 409 on stale expected_segments_revision",
+  );
+  const ftsEdited = await request(
+    `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("eigenvector")}&scope=transcript`,
+  );
+  check(
+    ftsEdited.status === 200 &&
+      ftsEdited.data?.classrooms?.some((c) => c.id === id),
+    "cross-class FTS5 search immediately reflects PATCH segment edit",
+  );
   console.log(JSON.stringify({ checks, fixtureClassroom: id }));
 } catch (error) {
   testFailed = true;

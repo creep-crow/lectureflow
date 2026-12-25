@@ -973,6 +973,10 @@ async function mountUseClassroom({
       'from "@/lib/fast-translation"',
       `from ${JSON.stringify(fastTranslationModuleUrl ?? fastTranslationStubUrl)}`,
     ],
+    [
+      'from "@/lib/segment-edit"',
+      `from ${JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }"))}`,
+    ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
   for (const [from, to] of replacements) {

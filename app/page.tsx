@@ -53,6 +53,7 @@ import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
+import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import {
   TranscriptList,
   type TranscriptScrollTarget,
@@ -78,6 +79,7 @@ import {
 } from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
+import type { Segment } from "@/lib/classroom-types";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import {
   downloadClassroom,
@@ -327,15 +329,61 @@ export default function Home() {
     onBeforeGenerate: () => c.flushNotes(),
     onAnalysisSaved: c.prependAnalysis,
   });
+  const segmentEditGuardMessage =
+    "有未保存的转写片段编辑，请先保存或按 Esc 取消后再切换课堂或离开当前页面。";
+  const { unpersistedSegmentIds } = c;
+  const canEditLiveSegment = useCallback(
+    (segment: Segment) => {
+      if (unpersistedSegmentIds.has(segment.id)) return false;
+      if (segment.translation_group?.length) {
+        for (const memberId of segment.translation_group) {
+          if (unpersistedSegmentIds.has(memberId)) return false;
+        }
+      }
+      return true;
+    },
+    [unpersistedSegmentIds],
+  );
+  const handleLiveEditStart = useCallback(() => {
+    if (followRef.current) {
+      followRef.current = false;
+      setFollow(false);
+    }
+  }, []);
+  const handleLiveFocusSegment = useCallback((segmentId: string) => {
+    scrollSeqRef.current += 1;
+    setScrollTarget({ segmentId, seq: scrollSeqRef.current });
+  }, []);
+  const segmentEditor = useSegmentEditor({
+    classroomId: c.demo ? null : (c.current?.id ?? null),
+    visibleSegments: c.segments,
+    showTranslation: translation,
+    enabled:
+      !c.demo &&
+      Boolean(c.current) &&
+      !c.refining &&
+      !c.busy &&
+      !summary.generating,
+    canEditSegment: canEditLiveSegment,
+    getExpectedSegmentsRevision: c.getExpectedSegmentsRevisionForEdit,
+    settings: c.settings,
+    onApplyOptimistic: c.applySegmentEditOptimistic,
+    onCommitSuccess: c.commitSegmentEditResult,
+    onRefreshOnConflict: c.refreshSegmentsForConflict,
+    onEditStart: handleLiveEditStart,
+    onFocusSegment: handleLiveFocusSegment,
+  });
+  const { hasActiveEdit } = segmentEditor;
   useEffect(() => {
-    if (!summary.generating) return;
     const unload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
+      if (summary.generating || hasActiveEdit()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
     };
     window.addEventListener("beforeunload", unload);
     return () => window.removeEventListener("beforeunload", unload);
-  }, [summary.generating]);
+  }, [summary.generating, hasActiveEdit]);
   const summaryGeneratingGuardMessage =
     "正在生成课堂总结，请等待完成或停止后再切换课堂或离开当前页面。";
   const recording = c.status !== "idle",
@@ -609,6 +657,10 @@ export default function Home() {
     }
   }
   function beforeNavigate(): boolean | Promise<boolean> {
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      return false;
+    }
     return guardClassroomLeave({
       recording: recording || c.importing,
       busy: c.busy,
@@ -623,6 +675,10 @@ export default function Home() {
     });
   }
   async function openRecords() {
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      return;
+    }
     const allowed = await guardClassroomLeave({
       recording: recording || c.importing,
       busy: c.busy,
@@ -641,6 +697,10 @@ export default function Home() {
   }
   async function switchClassroom(id: string) {
     if (id === c.current?.id && !c.demo) return;
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      return;
+    }
     if (summary.generating) {
       c.setError(summaryGeneratingGuardMessage);
       return;
@@ -655,6 +715,10 @@ export default function Home() {
     }
   }
   async function enterDemo() {
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      return;
+    }
     if (summary.generating) {
       c.setError(summaryGeneratingGuardMessage);
       return;
@@ -1175,6 +1239,7 @@ export default function Home() {
                       highlightedSegmentId={highlightedSegmentId}
                       searchQuery={trimmedSearch}
                       scrollTarget={scrollTarget}
+                      segmentEditor={segmentEditor}
                     />
                   ) : (
                     <div className="empty-class">
