@@ -1921,6 +1921,588 @@ test("useClassroom isIdleForSegmentSync and exportClassroom guard against stale 
   }
 });
 
+test("useClassroom invalidates pre-import poll and export responses that resolve after a completed append import", async () => {
+  const env = setupBrowserEnv();
+  const stalePollStarted = deferred();
+  const stalePollGate = deferred();
+  const staleExportStarted = deferred();
+  const staleExportGate = deferred();
+  let readFullCalls = 0;
+  let gateNextReadFull = false;
+  let refreshCalls = 0;
+  let serverSegmentsRevision = 2;
+
+  const classroomBase = {
+    id: "cls-import-gen-completed",
+    title: "Import Gen Completed",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Existing notes",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const initialSegment = {
+    id: "seg-existing",
+    english: "Existing segment before import",
+    chinese: "导入前的已有片段",
+    offset_ms: 1000,
+  };
+  let serverSegments = [initialSegment];
+
+  const twoChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(64000),
+        sampleRate: 16000,
+        durationSeconds: 2,
+        sampleCount: 32000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 2,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm: pcm.subarray(0, 32000),
+        },
+        {
+          index: 1,
+          total: 2,
+          startSample: 16000,
+          endSample: 32000,
+          offsetMs: 1000,
+          hasOverlap: false,
+          pcm: pcm.subarray(32000, 64000),
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
+      const text1 = await transcribe("CHUNK1", undefined, undefined);
+      if (text1.trim()) {
+        await onChunkTranscript?.({
+          text: text1.trim(),
+          offsetMs: 0,
+          chunkIndex: 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
+
+      onProgress?.({ completedChunks: 1, currentChunk: 2, totalChunks: chunks.length });
+      const text2 = await transcribe("CHUNK2", text1.trim(), undefined);
+      if (text2.trim()) {
+        await onChunkTranscript?.({
+          text: text2.trim(),
+          offsetMs: 1000,
+          chunkIndex: 2,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 2, currentChunk: 2, totalChunks: chunks.length });
+      return { completedChunks: 2, totalChunks: 2, emittedCount: 2, cancelled: false };
+    }
+  `);
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    mediaImportModuleUrl: twoChunkMediaImportUrl,
+    flushSegmentBatchImpl: async (opts) => {
+      const items = [...opts.queue.values()];
+      if (items.length) {
+        await opts.postBatch(
+          items[0].classroomId,
+          items.map((item) => item.segment),
+        );
+        for (const item of items) {
+          await opts.onAck(item);
+        }
+      }
+      return { ok: true };
+    },
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      if (gateNextReadFull) {
+        gateNextReadFull = false;
+        stalePollStarted.resolve();
+        await stalePollGate.promise;
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: 2,
+          },
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      if (readFullCalls === 1) {
+        return {
+          classroom: classroomBase,
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [
+          ...serverSegments,
+          {
+            id: "seg-post-completed-server",
+            english: "Server reconciled segment after completed import",
+            chinese: "",
+            offset_ms: 9000,
+          },
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshClassroomIfStaleImpl: async () => {
+      refreshCalls++;
+      staleExportStarted.resolve();
+      await staleExportGate.promise;
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: 2,
+        },
+        segments: [initialSegment],
+        analyses: [],
+        changed: true,
+        segmentsReloaded: true,
+      };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomBase] };
+      }
+      if (path === "/api/classrooms/cls-import-gen-completed/segments") {
+        const body = JSON.parse(options?.body ?? "{}");
+        const incoming = Array.isArray(body.segments) ? body.segments : [];
+        serverSegments = [...serverSegments, ...incoming];
+        serverSegmentsRevision++;
+        return { ok: true, count: incoming.length };
+      }
+      if (path === "/api/gemini/transcribe") {
+        const body = JSON.parse(options?.body ?? "{}");
+        return {
+          text:
+            body.audio === "CHUNK1"
+              ? "Imported chunk one transcript"
+              : "Imported chunk two transcript",
+        };
+      }
+      if (path.startsWith("/api/classrooms/cls-import-gen-completed")) {
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: serverSegmentsRevision,
+          },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    await mounted.current.loadClassroom(classroomBase.id);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomBase.id);
+    readFullCalls = 0;
+
+    // 1. Start both an idle poll and an idle export refresh BEFORE importMedia begins, and hold them.
+    gateNextReadFull = true;
+    const stalePollPromise = mounted.triggerPoll();
+    await stalePollStarted.promise;
+    assert.equal(readFullCalls, 1);
+
+    const exportedPayloads = [];
+    const staleExportPromise = mounted.current.exportClassroom((payload) => {
+      exportedPayloads.push(payload);
+    });
+    await staleExportStarted.promise;
+    assert.equal(refreshCalls, 1);
+
+    // 2. Run the two-chunk append import to completion (importing returns to false).
+    const importResult = await mounted.current.importMedia({
+      file: { name: "lecture.mp3", size: 2048, type: "audio/mpeg" },
+      title: "Import Gen Completed",
+      destination: "append",
+      onProgress: () => {},
+    });
+    await tick();
+    mounted.flushRender();
+    assert.equal(importResult.phase, "completed");
+    assert.equal(mounted.current.importing, false);
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+        "Imported chunk two transcript",
+      ],
+    );
+
+    // 3. Release the pre-import poll AFTER completion -> must NOT discard imported chunks.
+    stalePollGate.resolve();
+    await stalePollPromise;
+    mounted.flushRender();
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+        "Imported chunk two transcript",
+      ],
+      "late pre-import poll resolving after completed append must not revert rawSegments",
+    );
+
+    // 4. Release the pre-import export refresh AFTER completion -> must NOT discard imported chunks.
+    staleExportGate.resolve();
+    const staleExportResult = await staleExportPromise;
+    mounted.flushRender();
+    assert.ok(staleExportResult, "stale export falls back cleanly without error");
+    assert.equal(exportedPayloads.length, 1);
+    assert.equal(exportedPayloads[0].options?.stale, true);
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+        "Imported chunk two transcript",
+      ],
+      "late pre-import export refresh resolving after completed append must not revert rawSegments",
+    );
+
+    // 5. A fresh poll started after import completes must still reconcile from the server.
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      2,
+      "fresh post-import poll must call readFullClassroom",
+    );
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+        "Imported chunk two transcript",
+        "Server reconciled segment after completed import",
+      ],
+      "fresh post-import poll must reconcile newer server segments",
+    );
+  } finally {
+    stalePollGate.resolve();
+    staleExportGate.resolve();
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom invalidates pre-import poll and export responses that resolve after a cancelled append import", async () => {
+  const env = setupBrowserEnv();
+  const stalePollStarted = deferred();
+  const stalePollGate = deferred();
+  const staleExportStarted = deferred();
+  const staleExportGate = deferred();
+  const chunk1Emitted = deferred();
+  let readFullCalls = 0;
+  let gateNextReadFull = false;
+  let refreshCalls = 0;
+  let serverSegmentsRevision = 2;
+
+  const classroomBase = {
+    id: "cls-import-gen-cancelled",
+    title: "Import Gen Cancelled",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Existing notes",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const initialSegment = {
+    id: "seg-existing",
+    english: "Existing segment before import",
+    chinese: "导入前的已有片段",
+    offset_ms: 1000,
+  };
+  let serverSegments = [initialSegment];
+
+  const cancellableTwoChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(64000),
+        sampleRate: 16000,
+        durationSeconds: 2,
+        sampleCount: 32000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 2,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm: pcm.subarray(0, 32000),
+        },
+        {
+          index: 1,
+          total: 2,
+          startSample: 16000,
+          endSample: 32000,
+          offsetMs: 1000,
+          hasOverlap: false,
+          pcm: pcm.subarray(32000, 64000),
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, signal, transcribe, onProgress, onChunkTranscript }) {
+      onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
+      const text1 = await transcribe("CHUNK1", undefined, signal);
+      if (text1.trim()) {
+        await onChunkTranscript?.({
+          text: text1.trim(),
+          offsetMs: 0,
+          chunkIndex: 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
+      globalThis.__testCancelChunk1Emitted.resolve();
+
+      await new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { completedChunks: 1, totalChunks: 2, emittedCount: 1, cancelled: true };
+    }
+  `);
+
+  globalThis.__testCancelChunk1Emitted = chunk1Emitted;
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    mediaImportModuleUrl: cancellableTwoChunkMediaImportUrl,
+    flushSegmentBatchImpl: async (opts) => {
+      const items = [...opts.queue.values()];
+      if (items.length) {
+        await opts.postBatch(
+          items[0].classroomId,
+          items.map((item) => item.segment),
+        );
+        for (const item of items) {
+          await opts.onAck(item);
+        }
+      }
+      return { ok: true };
+    },
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      if (gateNextReadFull) {
+        gateNextReadFull = false;
+        stalePollStarted.resolve();
+        await stalePollGate.promise;
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: 2,
+          },
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      if (readFullCalls === 1) {
+        return {
+          classroom: classroomBase,
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [
+          ...serverSegments,
+          {
+            id: "seg-post-cancelled-server",
+            english: "Server reconciled segment after cancelled import",
+            chinese: "",
+            offset_ms: 9000,
+          },
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshClassroomIfStaleImpl: async () => {
+      refreshCalls++;
+      staleExportStarted.resolve();
+      await staleExportGate.promise;
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: 2,
+        },
+        segments: [initialSegment],
+        analyses: [],
+        changed: true,
+        segmentsReloaded: true,
+      };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomBase] };
+      }
+      if (path === "/api/classrooms/cls-import-gen-cancelled/segments") {
+        const body = JSON.parse(options?.body ?? "{}");
+        const incoming = Array.isArray(body.segments) ? body.segments : [];
+        serverSegments = [...serverSegments, ...incoming];
+        serverSegmentsRevision++;
+        return { ok: true, count: incoming.length };
+      }
+      if (path === "/api/gemini/transcribe") {
+        return { text: "Imported chunk one transcript" };
+      }
+      if (path.startsWith("/api/classrooms/cls-import-gen-cancelled")) {
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: serverSegmentsRevision,
+          },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    await mounted.current.loadClassroom(classroomBase.id);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomBase.id);
+    readFullCalls = 0;
+
+    // 1. Start both an idle poll and an idle export refresh BEFORE importMedia begins, and hold them.
+    gateNextReadFull = true;
+    const stalePollPromise = mounted.triggerPoll();
+    await stalePollStarted.promise;
+    assert.equal(readFullCalls, 1);
+
+    const exportedPayloads = [];
+    const staleExportPromise = mounted.current.exportClassroom((payload) => {
+      exportedPayloads.push(payload);
+    });
+    await staleExportStarted.promise;
+    assert.equal(refreshCalls, 1);
+
+    // 2. Start append import, wait for chunk 1 to emit & flush, then cancel import.
+    const importPromise = mounted.current.importMedia({
+      file: { name: "lecture.mp3", size: 2048, type: "audio/mpeg" },
+      title: "Import Gen Cancelled",
+      destination: "append",
+      onProgress: () => {},
+    });
+    await chunk1Emitted.promise;
+    await tick();
+    await tick();
+    mounted.current.cancelImport();
+    const importResult = await importPromise;
+    await tick();
+    mounted.flushRender();
+
+    assert.equal(importResult.phase, "cancelled");
+    assert.equal(importResult.cancelled, true);
+    assert.equal(mounted.current.importing, false);
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+      ],
+    );
+
+    // 3. Release the pre-import poll AFTER cancellation -> must NOT revert rawSegments.
+    stalePollGate.resolve();
+    await stalePollPromise;
+    mounted.flushRender();
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+      ],
+      "late pre-import poll resolving after cancelled append must not revert rawSegments",
+    );
+
+    // 4. Release the pre-import export refresh AFTER cancellation -> must NOT revert rawSegments.
+    staleExportGate.resolve();
+    const staleExportResult = await staleExportPromise;
+    mounted.flushRender();
+    assert.ok(staleExportResult, "stale export falls back cleanly after cancelled import");
+    assert.equal(exportedPayloads.length, 1);
+    assert.equal(exportedPayloads[0].options?.stale, true);
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+      ],
+      "late pre-import export refresh resolving after cancelled append must not revert rawSegments",
+    );
+
+    // 5. A fresh poll started after cancellation must still reconcile from the server.
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      2,
+      "fresh post-cancel poll must call readFullClassroom",
+    );
+    assert.deepEqual(
+      mounted.current.rawSegments.map((s) => s.english),
+      [
+        "Existing segment before import",
+        "Imported chunk one transcript",
+        "Server reconciled segment after cancelled import",
+      ],
+      "fresh post-cancel poll must reconcile newer server segments",
+    );
+  } finally {
+    stalePollGate.resolve();
+    staleExportGate.resolve();
+    delete globalThis.__testCancelChunk1Emitted;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom stays in idle and ignores late live events after an internal stopped clears recorder.current", async () => {
   const env = setupBrowserEnv();
   const mockChunksUrl = asModule(`
