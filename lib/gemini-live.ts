@@ -384,6 +384,7 @@ type Callbacks = {
   onFallback?: (handoff: LiveFallbackHandoff) => void | Promise<void>;
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
+  onStream?: (stream: MediaStream | null) => void;
 };
 
 export type GeminiLiveOptions = {
@@ -805,6 +806,10 @@ export class GeminiLive {
           this.resetSilenceGate();
         }
         this.callbacks.onCaptureHealth?.(event);
+      },
+      onStream: (stream: MediaStream | null) => {
+        if (!this.active && stream !== null) return;
+        this.callbacks.onStream?.(stream);
       },
       onFrame: (bytes: Uint8Array, level: number, rawLevel: number) => {
         if (!this.active || (this.stopping && !this.flushingForStop)) return;

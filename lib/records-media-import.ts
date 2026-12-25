@@ -1,4 +1,8 @@
 import type { Settings } from "@/hooks/use-classroom";
+import {
+  getClassroomAudioStore,
+  type ClassroomAudioStore,
+} from "@/lib/audio-store";
 import { api } from "@/lib/classroom-client";
 import type { Classroom, Segment } from "@/lib/classroom-types";
 import { translationKeys } from "@/lib/connection-preferences";
@@ -56,6 +60,8 @@ export type RecordsImportParams = {
   onProgress: (event: ImportProgressEvent) => void;
   journal?: SegmentJournal;
   saveRetry?: RecordsImportSaveRetryOptions;
+  audioStore?: ClassroomAudioStore;
+  onAudioWarning?: (message: string) => void;
 };
 
 type QueuedRecordsSegment = QueuedSegmentItem & {
@@ -117,6 +123,22 @@ export async function runRecordsMediaImport(
       });
 
       const classroomId = classroom.id;
+      const audioStore = params.audioStore ?? getClassroomAudioStore();
+      const audioRetentionOp = audioStore
+        .saveMediaBlob({
+          classroomId,
+          blob: file,
+          source: "import",
+          fileName: file.name,
+          mimeType: file.type,
+          durationMs: Math.round((getDurationSeconds() ?? 0) * 1000),
+        })
+        .then((res) => {
+          if (!res.ok && (res.reason === "quota" || res.reason === "limit")) {
+            params.onAudioWarning?.(res.message);
+          }
+        })
+        .catch(() => undefined);
       const activeJournal = params.journal ?? createSegmentJournal();
       const ownsJournal = !params.journal;
       const journalOps = new Set<Promise<unknown>>();
@@ -760,7 +782,7 @@ export async function runRecordsMediaImport(
           signal.removeEventListener("abort", onAbort);
           translator.dispose();
           pool.dispose?.();
-          await waitForLocalAcks();
+          await Promise.allSettled([waitForLocalAcks(), audioRetentionOp]);
           if (ownsJournal) {
             journalClosed = true;
             activeJournal.close();

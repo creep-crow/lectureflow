@@ -29,6 +29,10 @@ import {
   type NotesMatchSelection,
 } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
+import {
+  MissingAudioPrompt,
+  RecordAudioPlayer,
+} from "@/components/record-audio-player";
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryMarkdown } from "@/components/summary-markdown";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
@@ -37,6 +41,7 @@ import {
   type TranscriptSearchPanelCount,
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import { useRecordAudioPlayer } from "@/hooks/use-record-audio-player";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
 import {
@@ -73,7 +78,11 @@ import {
   type DetailSearchMatch,
   type DetailSearchPanel,
 } from "@/lib/transcript-search";
-import type { ClassroomData, SearchMatchSource } from "@/lib/classroom-types";
+import type {
+  ClassroomData,
+  SearchMatchSource,
+  Segment,
+} from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
   const [initialSearchParams, setInitialSearchParams] = useState<{
@@ -622,6 +631,13 @@ export default function RecordDetail() {
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
   );
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioPlayer = useRecordAudioPlayer({
+    audioRef,
+    classroomId: id,
+    classroomTitle: data?.classroom.title,
+    segments: visibleSegments,
+  });
   const analysesList = useMemo(() => data?.analyses ?? [], [data?.analyses]);
   const trimmedSearch = searchQuery.trim();
   const detailSearch = useMemo(
@@ -670,9 +686,22 @@ export default function RecordDetail() {
       visibleSegments,
       offsetMs,
     );
+    if (audioPlayer.hasAudio) {
+      audioPlayer.seekToTimelineMs(offsetMs, { autoPlay: true });
+    }
     if (!target) return;
     triggerRowHighlight(target.id, offsetMs);
   }
+  const handleTranscriptTimestampClick = useCallback(
+    (segment: Segment) => {
+      deepLinkRef.current.applied = true;
+      if (audioPlayer.hasAudio) {
+        audioPlayer.seekToTimelineMs(segment.offset_ms, { autoPlay: true });
+      }
+      triggerRowHighlight(segment.id, segment.offset_ms);
+    },
+    [audioPlayer, triggerRowHighlight],
+  );
   function handleSearchChange(nextQuery: string) {
     deepLinkRef.current.applied = true;
     setSearchQuery(nextQuery);
@@ -818,7 +847,13 @@ export default function RecordDetail() {
           </button>
         </div>
       ) : data ? (
-        <>
+        <div
+          className={
+            audioPlayer.hasAudio
+              ? "record-detail-body has-audio-player"
+              : "record-detail-body"
+          }
+        >
           <div className="records-heading">
             <div className="record-heading-main">
               <InlineTitleRename
@@ -941,6 +976,14 @@ export default function RecordDetail() {
                   正在分页读取完整转写，已加载 {data.segments.length} 段…
                 </p>
               )}
+              {audioPlayer.audioLoaded && !audioPlayer.hasAudio && (
+                <MissingAudioPrompt
+                  attaching={audioPlayer.attaching}
+                  warning={audioPlayer.warning}
+                  onDismissWarning={audioPlayer.dismissWarning}
+                  onAttachFile={audioPlayer.attachLocalFile}
+                />
+              )}
               {data.segments.length ? (
                 <div
                   className="record-transcript-scroll"
@@ -955,6 +998,10 @@ export default function RecordDetail() {
                     variant="archive"
                     scrollContainerRef={archiveScrollRef}
                     highlightedSegmentId={highlightedSegmentId}
+                    activeAudioSegmentId={audioPlayer.activeAudioSegmentId}
+                    isAudioPlaying={audioPlayer.playing}
+                    hasAudio={audioPlayer.hasAudio}
+                    onTimestampClick={handleTranscriptTimestampClick}
                     searchQuery={trimmedSearch}
                     scrollTarget={scrollTarget}
                   />
@@ -1175,7 +1222,35 @@ export default function RecordDetail() {
               )}
             </DialogContent>
           </Dialog>
-        </>
+          <audio
+            ref={audioRef}
+            src={audioPlayer.currentSrc || undefined}
+            preload="metadata"
+            onTimeUpdate={audioPlayer.audioHandlers.onTimeUpdate}
+            onLoadedMetadata={audioPlayer.audioHandlers.onLoadedMetadata}
+            onCanPlay={audioPlayer.audioHandlers.onCanPlay}
+            onPlay={audioPlayer.audioHandlers.onPlay}
+            onPause={audioPlayer.audioHandlers.onPause}
+            onEnded={audioPlayer.audioHandlers.onEnded}
+          />
+          {audioPlayer.hasAudio && (
+            <RecordAudioPlayer
+              playing={audioPlayer.playing}
+              currentTimeMs={audioPlayer.currentAudioMs}
+              durationMs={audioPlayer.durationMs}
+              playbackRate={audioPlayer.playbackRate}
+              deleting={audioPlayer.deleting}
+              warning={audioPlayer.warning}
+              onDismissWarning={audioPlayer.dismissWarning}
+              onTogglePlay={audioPlayer.togglePlay}
+              onSeekMs={audioPlayer.seekToAudioMs}
+              onSkipSeconds={audioPlayer.skipSeconds}
+              onCycleSpeed={audioPlayer.cycleSpeed}
+              onDownload={audioPlayer.downloadAudio}
+              onDelete={audioPlayer.deleteAudio}
+            />
+          )}
+        </div>
       ) : null}
     </RecordsShell>
   );

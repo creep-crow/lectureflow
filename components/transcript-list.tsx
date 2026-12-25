@@ -25,6 +25,10 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryTranslation,
   highlighted = false,
   searchQuery,
+  onTimestampClick,
+  isAudioActive = false,
+  isAudioPlaying = false,
+  hasAudio = false,
 }: {
   segment: Segment;
   showTranslation: boolean;
@@ -32,6 +36,10 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryTranslation?: (segment: Segment) => void;
   highlighted?: boolean;
   searchQuery?: string;
+  onTimestampClick?: (segment: Segment) => void;
+  isAudioActive?: boolean;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
 }) {
   return (
     <BilingualTranscriptRow
@@ -41,6 +49,10 @@ export const TranscriptRow = memo(function TranscriptRow({
       onRetryTranslation={onRetryTranslation}
       highlighted={highlighted}
       searchQuery={searchQuery}
+      onTimestampClick={onTimestampClick}
+      isAudioActive={isAudioActive}
+      isAudioPlaying={isAudioPlaying}
+      hasAudio={hasAudio}
     />
   );
 });
@@ -53,6 +65,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryTranslation,
   highlighted,
   searchQuery,
+  onTimestampClick,
+  isAudioActive,
+  isAudioPlaying,
+  hasAudio,
   registerNode,
 }: {
   segment: Segment;
@@ -62,6 +78,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryTranslation?: (segment: Segment) => void;
   highlighted?: boolean;
   searchQuery?: string;
+  onTimestampClick?: (segment: Segment) => void;
+  isAudioActive?: boolean;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
   registerNode: (node: HTMLDivElement | null, key: string) => void;
 }) {
   const refCallback = useCallback(
@@ -79,6 +99,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         onRetryTranslation={onRetryTranslation}
         highlighted={highlighted}
         searchQuery={searchQuery}
+        onTimestampClick={onTimestampClick}
+        isAudioActive={isAudioActive}
+        isAudioPlaying={isAudioPlaying}
+        hasAudio={hasAudio}
       />
     </div>
   );
@@ -99,6 +123,10 @@ export const TranscriptList = memo(function TranscriptList({
   overscan = DEFAULT_OVERSCAN,
   fallbackCount = DEFAULT_FALLBACK_COUNT,
   highlightedSegmentId = null,
+  activeAudioSegmentId = null,
+  isAudioPlaying = false,
+  hasAudio = false,
+  onTimestampClick,
   searchQuery,
   scrollTarget = null,
 }: {
@@ -111,6 +139,10 @@ export const TranscriptList = memo(function TranscriptList({
   overscan?: number;
   fallbackCount?: number;
   highlightedSegmentId?: string | null;
+  activeAudioSegmentId?: string | null;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
+  onTimestampClick?: (segment: Segment) => void;
   searchQuery?: string;
   scrollTarget?: TranscriptScrollTarget | null;
 }) {
@@ -340,6 +372,10 @@ export const TranscriptList = memo(function TranscriptList({
         variant={variant}
         onRetryTranslation={onRetryTranslation}
         highlighted={highlightedSegmentId === segment.id}
+        isAudioActive={activeAudioSegmentId === segment.id}
+        isAudioPlaying={isAudioPlaying}
+        hasAudio={hasAudio}
+        onTimestampClick={onTimestampClick}
         searchQuery={searchQuery}
         registerNode={registerNode}
       />,

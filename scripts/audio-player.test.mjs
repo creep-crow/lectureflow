@@ -1,0 +1,547 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import ts from "typescript";
+
+const require = createRequire(import.meta.url);
+
+function asModule(code) {
+  return `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+}
+
+async function compileTs(relPath, replacements = [], jsx = false) {
+  const src = await readFile(new URL(relPath, import.meta.url), "utf8");
+  let code = ts.transpileModule(src, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: jsx ? ts.JsxEmit.React : ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  if (jsx && !/\bimport\s+React\b/.test(code)) {
+    code = `import React from "react";\n${code}`;
+  }
+  for (const [from, to] of replacements) {
+    code = code.replaceAll(from, to);
+  }
+  return code;
+}
+
+let cachedModules = null;
+async function loadAudioModules() {
+  if (cachedModules) return cachedModules;
+
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const audioStoreUrl = asModule(
+    await compileTs("../lib/audio-store.ts", [
+      ['from "./idb-helpers"', `from ${JSON.stringify(idbHelpersUrl)}`],
+      ['from "./audio-timeline"', `from ${JSON.stringify(timelineUrl)}`],
+    ]),
+  );
+  const recorderUrl = asModule(
+    await compileTs("../lib/live-audio-recorder.ts", [
+      ['from "./audio-store"', `from ${JSON.stringify(audioStoreUrl)}`],
+      ['from "./audio-timeline"', `from ${JSON.stringify(timelineUrl)}`],
+    ]),
+  );
+
+  const [timeline, audioStore, recorder] = await Promise.all([
+    import(timelineUrl),
+    import(audioStoreUrl),
+    import(recorderUrl),
+  ]);
+  cachedModules = { timeline, audioStore, recorder };
+  return cachedModules;
+}
+
+test("audio-timeline maps pause/resume timeline segments accurately in both directions", async () => {
+  const { timeline } = await loadAudioModules();
+
+  // Session 0: recorded 0..30s (timeline 0..30s)
+  // Paused from 30s to 50s (20s pause gap)
+  // Session 1: recorded 50s..80s (audio 30s..60s, sessionOffset 0..30s)
+  const segments = [
+    {
+      sessionIndex: 0,
+      timelineStartMs: 0,
+      timelineEndMs: 30_000,
+      audioStartMs: 0,
+      durationMs: 30_000,
+      mimeType: "audio/webm;codecs=opus",
+      startChunkIndex: 0,
+      endChunkIndex: 5,
+    },
+    {
+      sessionIndex: 1,
+      timelineStartMs: 50_000,
+      timelineEndMs: 80_000,
+      audioStartMs: 30_000,
+      durationMs: 30_000,
+      mimeType: "audio/webm;codecs=opus",
+      startChunkIndex: 6,
+      endChunkIndex: 11,
+    },
+  ];
+
+  // Midpoint of session 0
+  assert.deepEqual(timeline.timelineMsToPlaybackPosition(12_500, segments), {
+    sessionIndex: 0,
+    sessionOffsetMs: 12_500,
+    virtualAudioMs: 12_500,
+  });
+
+  // Inside pause gap -> snaps to start of session 1
+  assert.deepEqual(timeline.timelineMsToPlaybackPosition(40_000, segments), {
+    sessionIndex: 1,
+    sessionOffsetMs: 0,
+    virtualAudioMs: 30_000,
+  });
+
+  // Midpoint of session 1 (timeline 65s -> 15s into session 1, 45s total audio)
+  assert.deepEqual(timeline.timelineMsToPlaybackPosition(65_000, segments), {
+    sessionIndex: 1,
+    sessionOffsetMs: 15_000,
+    virtualAudioMs: 45_000,
+  });
+
+  // Reverse mapping: session 1 @ 15s -> timeline 65s
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(1, 15_000, segments),
+    65_000,
+  );
+
+  // Virtual audio ms -> session position
+  assert.deepEqual(timeline.virtualAudioMsToSessionPosition(45_000, segments), {
+    sessionIndex: 1,
+    sessionOffsetMs: 15_000,
+    virtualAudioMs: 45_000,
+  });
+  assert.equal(timeline.totalAudioDurationMs(segments, 0), 60_000);
+});
+
+test("audio-timeline finds active segment, cycles playback speeds, and guards keyboard shortcuts", async () => {
+  const { timeline } = await loadAudioModules();
+
+  const segs = [
+    { id: "s1", offset_ms: 0 },
+    { id: "s2", offset_ms: 10_000 },
+    { id: "s3", offset_ms: 25_000 },
+  ];
+  assert.equal(timeline.findActiveSegmentId(segs, 0), "s1");
+  assert.equal(timeline.findActiveSegmentId(segs, 9_500), "s1");
+  assert.equal(timeline.findActiveSegmentId(segs, 10_000), "s2");
+  assert.equal(timeline.findActiveSegmentId(segs, 40_000), "s3");
+  assert.equal(timeline.findActiveSegmentId([], 5_000), null);
+
+  assert.equal(timeline.nextPlaybackSpeed(0.75), 1);
+  assert.equal(timeline.nextPlaybackSpeed(1), 1.25);
+  assert.equal(timeline.nextPlaybackSpeed(1.25), 1.5);
+  assert.equal(timeline.nextPlaybackSpeed(1.5), 2);
+  assert.equal(timeline.nextPlaybackSpeed(2), 0.75);
+
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: " ",
+      code: "Space",
+      target: { tagName: "TEXTAREA" },
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    false,
+  );
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: "ArrowRight",
+      target: { tagName: "INPUT" },
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    false,
+  );
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: " ",
+      code: "Space",
+      target: { tagName: "DIV", isContentEditable: true },
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    false,
+  );
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: " ",
+      code: "Space",
+      target: { tagName: "DIV", isContentEditable: false },
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    false,
+  );
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: " ",
+      code: "Space",
+      target: { tagName: "DIV", isContentEditable: false },
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    true,
+  );
+  assert.equal(
+    timeline.shouldHandleAudioShortcut({
+      key: "ArrowLeft",
+      target: { tagName: "DIV", isContentEditable: false },
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+    }),
+    true,
+  );
+
+  assert.equal(timeline.audioFileExtension("audio/webm;codecs=opus"), ".webm");
+  assert.equal(timeline.audioFileExtension("audio/mp4"), ".m4a");
+  assert.equal(timeline.audioFileExtension("audio/mpeg"), ".mp3");
+  assert.equal(timeline.audioFileExtension("", "lecture.wav"), ".wav");
+});
+
+test("audio-store persists ordered live chunks, imported media blobs, enforces 200MB cap, and deletes cleanly", async () => {
+  const { audioStore } = await loadAudioModules();
+  const store = audioStore.createMemoryAudioStore();
+
+  const r0 = await store.appendLiveChunk({
+    classroomId: "cls-1",
+    sessionIndex: 0,
+    blob: new Blob(["hello-"], { type: "audio/webm;codecs=opus" }),
+    mimeType: "audio/webm;codecs=opus",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(r0.ok, true);
+
+  const r1 = await store.appendLiveChunk({
+    classroomId: "cls-1",
+    sessionIndex: 0,
+    blob: new Blob(["world"], { type: "audio/webm;codecs=opus" }),
+    mimeType: "audio/webm;codecs=opus",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  assert.equal(r1.ok, true);
+
+  const r2 = await store.appendLiveChunk({
+    classroomId: "cls-1",
+    sessionIndex: 1,
+    blob: new Blob(["resumed"], { type: "audio/webm;codecs=opus" }),
+    mimeType: "audio/webm;codecs=opus",
+    timelineStartMs: 20_000,
+    timelineEndMs: 24_000,
+    audioStartMs: 10_000,
+    durationMs: 4_000,
+  });
+  assert.equal(r2.ok, true);
+
+  const loaded = await store.getClassroomAudio("cls-1");
+  assert.ok(loaded);
+  assert.equal(loaded.sessions.length, 2);
+  assert.equal(await loaded.sessions[0].blob.text(), "hello-world");
+  assert.equal(await loaded.sessions[1].blob.text(), "resumed");
+  assert.equal(loaded.meta.timelineSegments.length, 2);
+
+  // Save imported media blob for another classroom
+  const imported = await store.saveMediaBlob({
+    classroomId: "cls-2",
+    blob: new Blob(["mp3-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "lecture.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 120_000,
+  });
+  assert.equal(imported.ok, true);
+
+  // Enforce 200MB size cap without throwing
+  const oversizedBlob = {
+    size: audioStore.MAX_AUDIO_STORE_BYTES + 1,
+    type: "audio/mp4",
+  };
+  const rejected = await store.saveMediaBlob({
+    classroomId: "cls-3",
+    blob: oversizedBlob,
+    source: "import",
+    fileName: "huge.mp4",
+    mimeType: "audio/mp4",
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.reason, "limit");
+
+  // Delete cls-1 while keeping cls-2 intact
+  await store.deleteClassroomAudio("cls-1");
+  assert.equal(await store.getClassroomAudio("cls-1"), null);
+  const stillThere = await store.getClassroomAudio("cls-2");
+  assert.ok(stillThere);
+  assert.equal(await stillThere.sessions[0].blob.text(), "mp3-bytes");
+});
+
+test("LiveAudioRecorder selects Opus/MP4 fallback at 32kbps, tracks pause/resume segments, and stays non-blocking on quota errors", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  class FakeMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/mp4";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/mp4";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob(["chunk-data"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+    requestData() {
+      this.ondataavailable?.({
+        data: new Blob(["chunk-data"], { type: this.mimeType }),
+      });
+    }
+  }
+
+  assert.equal(
+    recorder.selectSupportedAudioMimeType(FakeMediaRecorder),
+    "audio/mp4",
+  );
+
+  const store = audioStore.createMemoryAudioStore();
+  let wallMs = 1_000;
+  const warnings = [];
+  const live = new recorder.LiveAudioRecorder({
+    classroomId: "cls-live",
+    store,
+    recorderCtor: FakeMediaRecorder,
+    now: () => wallMs,
+    onWarning: (msg) => warnings.push(msg),
+  });
+
+  const fakeStream1 = { id: "stream-1" };
+  await live.attachStream(fakeStream1, 0);
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].options.audioBitsPerSecond, 32_000);
+  assert.equal(instances[0].options.mimeType, "audio/mp4");
+
+  // Record 15s, then pause/stop stream
+  wallMs = 16_000;
+  instances[0].requestData();
+  await live.attachStream(null, 15_000);
+
+  // Simulate 25s pause gap, then resume with new stream at timeline 40s
+  wallMs = 41_000;
+  const fakeStream2 = { id: "stream-2" };
+  await live.attachStream(fakeStream2, 40_000);
+  assert.equal(instances.length, 2);
+
+  // Record 15s more and stop
+  wallMs = 56_000;
+  await live.stop();
+
+  assert.equal(warnings.length, 0);
+  const loaded = await store.getClassroomAudio("cls-live");
+  assert.ok(loaded);
+  assert.equal(loaded.sessions.length, 2);
+  assert.equal(loaded.meta.timelineSegments.length, 2);
+  assert.equal(loaded.meta.timelineSegments[0].timelineStartMs, 0);
+  assert.equal(loaded.meta.timelineSegments[0].durationMs, 15_000);
+  assert.equal(loaded.meta.timelineSegments[1].timelineStartMs, 40_000);
+  assert.equal(loaded.meta.timelineSegments[1].audioStartMs, 15_000);
+  assert.equal(loaded.meta.timelineSegments[1].durationMs, 15_000);
+
+  // Quota failure must emit warning once and never throw
+  const quotaWarnings = [];
+  const failingStore = {
+    async appendLiveChunk() {
+      return { ok: false, reason: "quota", message: "本地存储空间不足" };
+    },
+    async saveMediaBlob() {
+      return { ok: false, reason: "quota", message: "本地存储空间不足" };
+    },
+    async getAudioMetadata() {
+      return null;
+    },
+    async getClassroomAudio() {
+      return null;
+    },
+    async deleteClassroomAudio() {},
+    close() {},
+  };
+  const liveQuota = new recorder.LiveAudioRecorder({
+    classroomId: "cls-quota",
+    store: failingStore,
+    recorderCtor: FakeMediaRecorder,
+    now: () => 1_000,
+    onWarning: (msg) => quotaWarnings.push(msg),
+  });
+  await liveQuota.attachStream(fakeStream1, 0);
+  await liveQuota.stop();
+  assert.equal(quotaWarnings.length, 1);
+  assert.match(quotaWarnings[0], /本地存储空间不足/);
+});
+
+test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render accessible audio controls", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RefreshCw = icon("refresh-cw");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const summaryMarkdownStubUrl = asModule(
+    `export function collectSummaryMarkdownTextRuns() { return []; }`,
+  );
+  const searchUrl = asModule(
+    await compileTs("../lib/transcript-search.ts", [
+      ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+      [
+        'from "@/lib/summary-markdown"',
+        `from ${JSON.stringify(summaryMarkdownStubUrl)}`,
+      ],
+    ]),
+  );
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const rowUrl = asModule(
+    await compileTs(
+      "../components/bilingual-transcript-row.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
+      ],
+      true,
+    ),
+  );
+
+  const [{ RecordAudioPlayer, MissingAudioPrompt }, { BilingualTranscriptRow }] =
+    await Promise.all([import(playerUrl), import(rowUrl)]);
+
+  const playerHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: true,
+      currentTimeMs: 42_000,
+      durationMs: 125_000,
+      playbackRate: 1.25,
+      deleting: false,
+      warning: null,
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(playerHtml, /role="region"/);
+  assert.match(playerHtml, /aria-label="课堂音频播放器"/);
+  assert.match(playerHtml, /aria-label="暂停播放"/);
+  assert.match(playerHtml, /aria-label="后退 5 秒"/);
+  assert.match(playerHtml, /aria-label="前进 5 秒"/);
+  assert.match(playerHtml, /1\.25x/);
+  assert.match(playerHtml, /00:42/);
+  assert.match(playerHtml, /02:05/);
+  assert.match(playerHtml, /aria-label="下载音频"/);
+  assert.match(playerHtml, /aria-label="删除本地录音"/);
+
+  const missingHtml = renderToStaticMarkup(
+    React.createElement(MissingAudioPrompt, {
+      attaching: false,
+      warning: null,
+      onDismissWarning() {},
+      onAttachFile: async () => {},
+    }),
+  );
+  assert.match(missingHtml, /关联本地音频/);
+  assert.match(missingHtml, /type="file"/);
+
+  const rowHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: {
+        id: "seg-1",
+        classroom_id: "cls-1",
+        seq: 0,
+        offset_ms: 42_000,
+        english: "Hello world",
+        chinese: "你好世界",
+        created_at: 1,
+      },
+      showTranslation: true,
+      variant: "archive",
+      isAudioActive: true,
+      isAudioPlaying: true,
+      hasAudio: true,
+      onTimestampClick() {},
+    }),
+  );
+  assert.match(rowHtml, /record-transcript is-audio-active/);
+  assert.match(rowHtml, /<button type="button" class="record-timestamp-btn is-active"/);
+  assert.match(rowHtml, /aria-pressed="true"/);
+  assert.match(rowHtml, /00:42/);
+  assert.match(rowHtml, /Hello world/);
+  assert.match(rowHtml, /你好世界/);
+});

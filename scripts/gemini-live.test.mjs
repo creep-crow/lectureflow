@@ -928,9 +928,30 @@ async function mountUseClassroom({
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
+  const audioStoreStubUrl = asModule(`
+    export function getClassroomAudioStore() {
+      return {
+        async saveMediaBlob() { return { ok: true, totalBytes: 0 }; },
+        async appendChunk() { return { ok: true, totalBytes: 0 }; },
+        async updateTimelineSegments() {},
+        async getClassroomAudio() { return null; },
+        async deleteClassroomAudio() {},
+      };
+    }
+  `);
+  const liveAudioRecorderStubUrl = asModule(`
+    export class LiveAudioRecorder {
+      attachStream() {}
+      pause() {}
+      resume() {}
+      async stop() {}
+    }
+  `);
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
+    ['from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreStubUrl)}`],
+    ['from "@/lib/live-audio-recorder"', `from ${JSON.stringify(liveAudioRecorderStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
     ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
     ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(resolvedNotesHookUrl)}`],

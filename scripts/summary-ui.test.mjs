@@ -676,12 +676,53 @@ test("archived record view blocks summary generation when notes.flush() returns 
     ]),
   );
 
+  const recordAudioPlayerHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        dismissWarning() {},
+        togglePlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+        },
+      };
+    }
+  `);
+  const recordAudioPlayerShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
+
   const recordPageUrl = asModule(
     await compileModule(
       "app/records/[id]/page.tsx",
       [
         ['"next/navigation"', JSON.stringify(nextNavShimUrl)],
         ['"@/components/classroom-link"', JSON.stringify(linkShimUrl)],
+        ['"@/components/record-audio-player"', JSON.stringify(recordAudioPlayerShimUrl)],
+        ['"@/hooks/use-record-audio-player"', JSON.stringify(recordAudioPlayerHookShimUrl)],
         ['"@/components/ui/switch"', JSON.stringify(switchShimUrl)],
         ['"@/components/ui/dialog"', JSON.stringify(dialogShimUrl)],
         ['"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl)],

@@ -893,6 +893,18 @@ export default function Home() {
             }
           }}
         />
+        {c.audioStorageWarning && !c.demo && (
+          <div className="storage-warning-banner" role="status">
+            <span>{c.audioStorageWarning}</span>
+            <button
+              type="button"
+              className="outline-btn"
+              onClick={c.dismissAudioStorageWarning}
+            >
+              知道了
+            </button>
+          </div>
+        )}
         {c.journalStorageState === "unavailable" && !c.demo && (
           <div className="storage-warning-banner" role="alert">
             <span>

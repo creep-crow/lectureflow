@@ -512,7 +512,15 @@ async function loadRecordsMediaImport() {
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
   );
+  const audioStoreStubUrl = asModule(`
+    export function getClassroomAudioStore() {
+      return {
+        async saveMediaBlob() { return { ok: true, totalBytes: 0 }; },
+      };
+    }
+  `);
   const recordsImportCode = (await compile("../lib/records-media-import.ts"))
+    .replace('from "@/lib/audio-store"', "from " + JSON.stringify(audioStoreStubUrl))
     .replace('from "@/lib/classroom-client"', "from " + JSON.stringify(clientUrl))
     .replace(
       'from "@/lib/connection-preferences"',
