@@ -963,29 +963,40 @@ export async function openMp4Demuxer(
     if (!stsz || !stsc || (!stco && !co64) || !stts) continue;
 
     const stszBody = stsz.start + stsz.headerSize;
+    if (stszBody + 12 > stsz.end) continue;
     const uniformSampleSize = u32be(moov, stszBody + 4);
     const sampleCount = u32be(moov, stszBody + 8);
     if (sampleCount === 0) continue;
+    if (uniformSampleSize === 0 && stszBody + 12 + sampleCount * 4 > stsz.end) {
+      continue;
+    }
 
     // Chunk offsets
     const chunkOffsets: number[] = [];
     if (stco) {
       const b = stco.start + stco.headerSize;
+      if (b + 8 > stco.end) continue;
       const count = u32be(moov, b + 4);
+      if (b + 8 + count * 4 > stco.end) continue;
       for (let i = 0; i < count; i++) {
         chunkOffsets.push(u32be(moov, b + 8 + i * 4));
       }
     } else if (co64) {
       const b = co64.start + co64.headerSize;
+      if (b + 8 > co64.end) continue;
       const count = u32be(moov, b + 4);
+      if (b + 8 + count * 8 > co64.end) continue;
       for (let i = 0; i < count; i++) {
         chunkOffsets.push(u64be(moov, b + 8 + i * 8));
       }
     }
+    if (chunkOffsets.length === 0) continue;
 
     // stsc entries
     const stscBody = stsc.start + stsc.headerSize;
+    if (stscBody + 8 > stsc.end) continue;
     const stscCount = u32be(moov, stscBody + 4);
+    if (stscCount === 0 || stscBody + 8 + stscCount * 12 > stsc.end) continue;
     const stscEntries: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
     for (let i = 0; i < stscCount; i++) {
       stscEntries.push({
@@ -996,7 +1007,9 @@ export async function openMp4Demuxer(
 
     // stts entries
     const sttsBody = stts.start + stts.headerSize;
+    if (sttsBody + 8 > stts.end) continue;
     const sttsCount = u32be(moov, sttsBody + 4);
+    if (sttsBody + 8 + sttsCount * 8 > stts.end) continue;
     const sttsEntries: Array<{ count: number; delta: number }> = [];
     for (let i = 0; i < sttsCount; i++) {
       sttsEntries.push({
@@ -1005,6 +1018,7 @@ export async function openMp4Demuxer(
       });
     }
 
+    const effectiveTimescale = timescale > 0 ? timescale : sampleRate || 48000;
     const config: DemuxedAudioConfig = {
       codec,
       sampleRate,
@@ -1016,6 +1030,8 @@ export async function openMp4Demuxer(
       uniformSampleSize !== 0
         ? uniformSampleSize
         : u32be(moov, stszBody + 12 + idx * 4);
+
+    const MAX_MP4_SAMPLE_BYTES = 16 * 1024 * 1024;
 
     async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
       let sampleIdx = 0;
@@ -1039,30 +1055,99 @@ export async function openMp4Demuxer(
         );
         if (samplesInChunk <= 0) continue;
 
-        let totalChunkBytes = 0;
-        for (let s = 0; s < samplesInChunk; s++) {
-          totalChunkBytes += getSampleSize(sampleIdx + s);
-        }
         const chunkStart = chunkOffsets[chunkIdx];
-        const chunkBytes = await readSlice(file, chunkStart, chunkStart + totalChunkBytes);
-        let rel = 0;
+        if (
+          !Number.isSafeInteger(chunkStart) ||
+          chunkStart < 0 ||
+          chunkStart >= file.size
+        ) {
+          throw new Error("Invalid MP4 chunk offset.");
+        }
+
+        let sampleFileOffset = chunkStart;
+        let bufStart = 0;
+        let buf: Uint8Array = new Uint8Array(0);
 
         for (let s = 0; s < samplesInChunk; s++) {
           if (signal?.aborted) return;
           const sz = getSampleSize(sampleIdx);
-          if (rel + sz > chunkBytes.length) break;
+          if (
+            !Number.isSafeInteger(sz) ||
+            sz < 0 ||
+            sz > MAX_MP4_SAMPLE_BYTES
+          ) {
+            throw new Error("Invalid MP4 sample size.");
+          }
+          if (sampleFileOffset + sz > file.size) {
+            throw new Error("MP4 sample extends past end of file.");
+          }
+
           const delta = sttsEntries[sttsIdx]?.delta ?? 1024;
-          const timestampUs = Math.round((currentPts / timescale) * 1_000_000);
-          const durationUs = Math.round((delta / timescale) * 1_000_000);
+          const timestampUs = Math.round((currentPts / effectiveTimescale) * 1_000_000);
+          const durationUs = Math.round((delta / effectiveTimescale) * 1_000_000);
           currentPts += delta;
           sttsRem--;
           if (sttsRem <= 0 && sttsIdx + 1 < sttsEntries.length) {
             sttsIdx++;
             sttsRem = sttsEntries[sttsIdx].count;
           }
-          const data = chunkBytes.slice(rel, rel + sz);
-          rel += sz;
           sampleIdx++;
+
+          if (sz === 0) {
+            continue;
+          }
+
+          let data: Uint8Array;
+          if (sz > READ_BLOCK_BYTES) {
+            data = new Uint8Array(sz);
+            let written = 0;
+            while (written < sz) {
+              if (signal?.aborted) return;
+              const toRead = Math.min(READ_BLOCK_BYTES, sz - written);
+              const part = await readSlice(
+                file,
+                sampleFileOffset + written,
+                sampleFileOffset + written + toRead,
+              );
+              if (part.length !== toRead) {
+                throw new Error("Unexpected EOF while reading MP4 sample.");
+              }
+              data.set(part, written);
+              written += part.length;
+            }
+          } else {
+            if (
+              sampleFileOffset < bufStart ||
+              sampleFileOffset + sz > bufStart + buf.length
+            ) {
+              let batchBytes = sz;
+              for (let k = s + 1; k < samplesInChunk; k++) {
+                const nextSz = getSampleSize(sampleIdx + (k - s - 1));
+                if (
+                  !Number.isSafeInteger(nextSz) ||
+                  nextSz < 0 ||
+                  batchBytes + nextSz > READ_BLOCK_BYTES ||
+                  sampleFileOffset + batchBytes + nextSz > file.size
+                ) {
+                  break;
+                }
+                batchBytes += nextSz;
+              }
+              buf = await readSlice(
+                file,
+                sampleFileOffset,
+                sampleFileOffset + batchBytes,
+              );
+              if (buf.length < sz) {
+                throw new Error("Unexpected EOF while reading MP4 sample.");
+              }
+              bufStart = sampleFileOffset;
+            }
+            const rel = sampleFileOffset - bufStart;
+            data = buf.slice(rel, rel + sz);
+          }
+
+          sampleFileOffset += sz;
           yield { data, timestampUs, durationUs, keyframe: true };
         }
       }
@@ -1246,26 +1331,143 @@ export async function openOggDemuxer(
 // 6. WebM / Matroska (EBML)
 // ---------------------------------------------------------------------------
 
+function ebmlVintLength(firstByte: number): number {
+  if (firstByte === 0) return 0;
+  let length = 1;
+  let mask = 0x80;
+  while (length <= 8 && (firstByte & mask) === 0) {
+    mask >>= 1;
+    length++;
+  }
+  return length <= 8 ? length : 0;
+}
+
 function readEbmlVint(
   buf: Uint8Array,
   offset: number,
   maskLeadingBit: boolean,
-): { value: number; length: number } | null {
+): { value: number; length: number; isUnknown: boolean } | null {
   if (offset >= buf.length) return null;
   const first = buf[offset];
-  if (first === 0) return null;
-  let length = 1;
-  let mask = 0x80;
-  while (length <= 8 && (first & mask) === 0) {
-    mask >>= 1;
-    length++;
-  }
-  if (length > 8 || offset + length > buf.length) return null;
+  const length = ebmlVintLength(first);
+  if (length === 0 || offset + length > buf.length) return null;
+  const mask = 0x80 >> (length - 1);
   let value = maskLeadingBit ? first & (mask - 1) : first;
+  let allOnes = maskLeadingBit && (first & (mask - 1)) === mask - 1;
   for (let i = 1; i < length; i++) {
-    value = value * 256 + buf[offset + i];
+    const byte = buf[offset + i];
+    if (byte !== 0xff) allOnes = false;
+    value = value * 256 + byte;
   }
-  return { value, length };
+  return { value, length, isUnknown: allOnes };
+}
+
+function unpackWebmBlockFrames(
+  payload: Uint8Array,
+  offset: number,
+  lacing: number,
+): Uint8Array[] {
+  if (lacing === 0) {
+    return [payload.slice(offset)];
+  }
+  if (offset >= payload.length) {
+    throw new Error("Malformed WebM laced block: missing frame count.");
+  }
+
+  const numFrames = payload[offset] + 1;
+  let p = offset + 1;
+
+  if (lacing === 2) {
+    // Fixed-size lacing: all frames have identical byte length.
+    const remaining = payload.length - p;
+    if (remaining <= 0 || remaining % numFrames !== 0) {
+      throw new Error("Malformed WebM fixed-size laced block.");
+    }
+    const frameSize = remaining / numFrames;
+    const frames: Uint8Array[] = [];
+    for (let i = 0; i < numFrames; i++) {
+      frames.push(payload.slice(p, p + frameSize));
+      p += frameSize;
+    }
+    return frames;
+  }
+
+  if (lacing === 1) {
+    // Xiph lacing: 255-continued byte sums for first (numFrames - 1) frames.
+    const sizes: number[] = [];
+    let totalExplicit = 0;
+    for (let i = 0; i < numFrames - 1; i++) {
+      let frameSize = 0;
+      while (true) {
+        if (p >= payload.length) {
+          throw new Error("Malformed WebM Xiph laced block: truncated frame size.");
+        }
+        const b = payload[p++];
+        frameSize += b;
+        if (b !== 255) break;
+      }
+      sizes.push(frameSize);
+      totalExplicit += frameSize;
+    }
+    const lastSize = payload.length - p - totalExplicit;
+    if (lastSize < 0) {
+      throw new Error("Malformed WebM Xiph laced block: frame sizes exceed payload.");
+    }
+    sizes.push(lastSize);
+
+    const frames: Uint8Array[] = [];
+    for (const sz of sizes) {
+      frames.push(payload.slice(p, p + sz));
+      p += sz;
+    }
+    return frames;
+  }
+
+  if (lacing === 3) {
+    // EBML lacing: unsigned VINT for frame 0, signed VINT deltas for frames 1..N-2.
+    const sizes: number[] = [];
+    let totalExplicit = 0;
+    if (numFrames > 1) {
+      const firstVint = readEbmlVint(payload, p, true);
+      if (!firstVint || firstVint.isUnknown) {
+        throw new Error("Malformed WebM EBML laced block: invalid initial frame size.");
+      }
+      p += firstVint.length;
+      let prevSize = firstVint.value;
+      sizes.push(prevSize);
+      totalExplicit += prevSize;
+
+      for (let i = 1; i < numFrames - 1; i++) {
+        const deltaVint = readEbmlVint(payload, p, true);
+        if (!deltaVint || deltaVint.isUnknown || deltaVint.length > 7) {
+          throw new Error("Malformed WebM EBML laced block: invalid frame size delta.");
+        }
+        p += deltaVint.length;
+        const bias = Math.pow(2, 7 * deltaVint.length - 1) - 1;
+        const nextSize = prevSize + (deltaVint.value - bias);
+        if (nextSize < 0) {
+          throw new Error("Malformed WebM EBML laced block: negative frame size.");
+        }
+        prevSize = nextSize;
+        sizes.push(nextSize);
+        totalExplicit += nextSize;
+      }
+    }
+    const lastSize = payload.length - p - totalExplicit;
+    if (lastSize < 0) {
+      throw new Error("Malformed WebM EBML laced block: frame sizes exceed payload.");
+    }
+    sizes.push(lastSize);
+
+    const frames: Uint8Array[] = [];
+    for (const sz of sizes) {
+      frames.push(payload.slice(p, p + sz));
+      p += sz;
+    }
+    return frames;
+  }
+
+  throw new Error(`Unsupported WebM lacing mode: ${lacing}`);
 }
 
 function readEbmlUint(buf: Uint8Array, offset: number, size: number): number {
@@ -1397,6 +1599,7 @@ export async function openWebmDemuxer(
   pos += segSize.length;
 
   let audioTrackNumber = -1;
+  let audioDefaultDurationNs = 0;
   let codec = "";
   let sampleRate = 48000;
   let numberOfChannels = 2;
@@ -1445,6 +1648,7 @@ export async function openWebmDemuxer(
           let ep = tp;
           let trackNum = -1;
           let trackType = 0;
+          let defaultDurationNs = 0;
           let codecId = "";
           let codecPrivate: Uint8Array | undefined;
           let sr = 48000;
@@ -1460,6 +1664,8 @@ export async function openWebmDemuxer(
               trackNum = readEbmlUint(head, ep, fsz.value);
             } else if (fid.value === 0x83) {
               trackType = readEbmlUint(head, ep, fsz.value);
+            } else if (fid.value === 0x23e383) {
+              defaultDurationNs = readEbmlUint(head, ep, fsz.value);
             } else if (fid.value === 0x86) {
               codecId = ascii(head, ep, fsz.value);
             } else if (fid.value === 0x63a2) {
@@ -1489,6 +1695,7 @@ export async function openWebmDemuxer(
           if (trackType === 2 && trackNum >= 0) {
             if (codecId === "A_OPUS") {
               audioTrackNumber = trackNum;
+              audioDefaultDurationNs = defaultDurationNs;
               codec = "opus";
               sampleRate = 48000;
               numberOfChannels = ch;
@@ -1496,6 +1703,7 @@ export async function openWebmDemuxer(
               break;
             } else if (codecId === "A_VORBIS") {
               audioTrackNumber = trackNum;
+              audioDefaultDurationNs = defaultDurationNs;
               codec = "vorbis";
               sampleRate = sr;
               numberOfChannels = ch;
@@ -1530,6 +1738,9 @@ export async function openWebmDemuxer(
     let clusterTimestamp = 0;
 
     const ensureBytes = async (needed: number): Promise<boolean> => {
+      if (needed > carry.length + (file.size - filePos)) {
+        return false;
+      }
       while (carry.length < needed && filePos < file.size) {
         if (signal?.aborted) return false;
         const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
@@ -1550,13 +1761,23 @@ export async function openWebmDemuxer(
 
     while (filePos < file.size || carry.length > 0) {
       if (signal?.aborted) return;
-      if (!(await ensureBytes(12))) break;
 
+      // Parse exact EBML element ID and size VINT header length so legal short
+      // terminal elements (e.g. a 9-byte SimpleBlock at EOF) are never dropped.
+      if (!(await ensureBytes(1))) break;
+      const idLen = ebmlVintLength(carry[0]);
+      if (idLen === 0 || idLen > 4) break;
+      if (!(await ensureBytes(idLen))) break;
       const id = readEbmlVint(carry, 0, false);
       if (!id) break;
+
+      if (!(await ensureBytes(id.length + 1))) break;
+      const szLen = ebmlVintLength(carry[id.length]);
+      if (szLen === 0) break;
+      const headerLen = id.length + szLen;
+      if (!(await ensureBytes(headerLen))) break;
       const sz = readEbmlVint(carry, id.length, true);
       if (!sz) break;
-      const headerLen = id.length + sz.length;
 
       // Container elements: step into Cluster (0x1F43B675) and BlockGroup (0xA0)
       if (id.value === 0x1f43b675 || id.value === 0xa0) {
@@ -1570,6 +1791,7 @@ export async function openWebmDemuxer(
       const isClusterTs = id.value === 0xe7;
 
       if (!isSimpleBlock && !isBlock && !isClusterTs) {
+        if (sz.isUnknown) break;
         const totalSkip = headerLen + sz.value;
         if (totalSkip <= carry.length) {
           consume(totalSkip);
@@ -1581,31 +1803,54 @@ export async function openWebmDemuxer(
         continue;
       }
 
+      if (sz.isUnknown) {
+        throw new Error("Unsupported unknown-size WebM block element.");
+      }
+
       if (!(await ensureBytes(headerLen + sz.value))) break;
       const payload = carry.subarray(headerLen, headerLen + sz.value);
 
       if (isClusterTs) {
         clusterTimestamp = readEbmlUint(payload, 0, payload.length);
-      } else if (payload.length > 4) {
-        const trackVint = readEbmlVint(payload, 0, true);
-        if (trackVint && trackVint.value === audioTrackNumber) {
-          const tcOff = trackVint.length;
-          if (tcOff + 3 <= payload.length) {
-            const relTc =
-              ((payload[tcOff] << 8) | payload[tcOff + 1]) << 16 >> 16;
-            const flags = payload[tcOff + 2];
-            const lacing = (flags >> 1) & 0x03;
-            if (lacing === 0) {
-              const data = payload.slice(tcOff + 3);
-              const tsUs = Math.max(
-                0,
-                Math.round(((clusterTimestamp + relTc) * timestampScale) / 1000),
-              );
-              consume(headerLen + sz.value);
-              yield { data, timestampUs: tsUs, keyframe: true };
-              continue;
-            }
+        consume(headerLen + sz.value);
+        continue;
+      }
+
+      const trackVint = readEbmlVint(payload, 0, true);
+      if (trackVint && trackVint.value === audioTrackNumber) {
+        const tcOff = trackVint.length;
+        if (tcOff + 3 > payload.length) {
+          throw new Error("Malformed WebM audio block header.");
+        }
+        const relTc =
+          ((payload[tcOff] << 8) | payload[tcOff + 1]) << 16 >> 16;
+        const flags = payload[tcOff + 2];
+        const lacing = (flags >> 1) & 0x03;
+
+        if (tcOff + 3 < payload.length) {
+          const frames = unpackWebmBlockFrames(payload, tcOff + 3, lacing);
+          const baseTsUs = Math.max(
+            0,
+            Math.round(((clusterTimestamp + relTc) * timestampScale) / 1000),
+          );
+          const defaultDurUs =
+            audioDefaultDurationNs > 0
+              ? Math.round(audioDefaultDurationNs / 1000)
+              : undefined;
+
+          consume(headerLen + sz.value);
+          for (let i = 0; i < frames.length; i++) {
+            if (signal?.aborted) return;
+            const frameTsUs =
+              defaultDurUs !== undefined ? baseTsUs + i * defaultDurUs : baseTsUs;
+            yield {
+              data: frames[i],
+              timestampUs: frameTsUs,
+              ...(defaultDurUs !== undefined ? { durationUs: defaultDurUs } : {}),
+              keyframe: true,
+            };
           }
+          continue;
         }
       }
 

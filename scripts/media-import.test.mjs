@@ -2396,5 +2396,531 @@ test("runRecordsMediaImport streams a multi-chunk WAV file and begins transcribi
   }
 });
 
+// ---------------------------------------------------------------------------
+// Demuxer regression tests: WebM lacing + short EOF + single-chunk M4A bounds
+// ---------------------------------------------------------------------------
+
+function concatUint8(...parts) {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function encodeEbmlVintSize(value) {
+  if (value < 0x7f) return new Uint8Array([0x80 | value]);
+  if (value < 0x3fff) {
+    return new Uint8Array([0x40 | (value >> 8), value & 0xff]);
+  }
+  if (value < 0x1fffff) {
+    return new Uint8Array([
+      0x20 | (value >> 16),
+      (value >> 8) & 0xff,
+      value & 0xff,
+    ]);
+  }
+  return new Uint8Array([
+    0x10 | (value >> 24),
+    (value >> 16) & 0xff,
+    (value >> 8) & 0xff,
+    value & 0xff,
+  ]);
+}
+
+function encodeEbmlElement(idBytes, payload) {
+  return concatUint8(new Uint8Array(idBytes), encodeEbmlVintSize(payload.length), payload);
+}
+
+function encodeEbmlUint(value) {
+  if (value === 0) return new Uint8Array([0]);
+  const bytes = [];
+  let v = value;
+  while (v > 0) {
+    bytes.unshift(v % 256);
+    v = Math.floor(v / 256);
+  }
+  return new Uint8Array(bytes);
+}
+
+function buildSimpleBlock(relTcMs, lacing, body) {
+  const header = new Uint8Array(4);
+  header[0] = 0x81; // track 1 VINT
+  header[1] = (relTcMs >> 8) & 0xff;
+  header[2] = relTcMs & 0xff;
+  header[3] = (lacing & 0x03) << 1; // flags
+  return encodeEbmlElement([0xa3], concatUint8(header, body));
+}
+
+function buildSyntheticWebm(clusterBlocks, { defaultDurationNs = 0 } = {}) {
+  const ebmlHeader = encodeEbmlElement([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array(0));
+  const info = encodeEbmlElement(
+    [0x15, 0x49, 0xa9, 0x66],
+    encodeEbmlElement([0x2a, 0xd7, 0xb1], encodeEbmlUint(1_000_000)),
+  );
+  const trackFields = [
+    encodeEbmlElement([0xd7], new Uint8Array([1])), // TrackNumber = 1
+    encodeEbmlElement([0x83], new Uint8Array([2])), // TrackType = audio (2)
+    encodeEbmlElement([0x86], new TextEncoder().encode("A_OPUS")),
+    encodeEbmlElement([0xe1], encodeEbmlElement([0x9f], new Uint8Array([1]))), // Channels = 1
+  ];
+  if (defaultDurationNs > 0) {
+    trackFields.push(
+      encodeEbmlElement([0x23, 0xe3, 0x83], encodeEbmlUint(defaultDurationNs)),
+    );
+  }
+  const tracks = encodeEbmlElement(
+    [0x16, 0x54, 0xae, 0x6b],
+    encodeEbmlElement([0xae], concatUint8(...trackFields)),
+  );
+  const clusterPayload = concatUint8(
+    encodeEbmlElement([0xe7], encodeEbmlUint(0)), // Cluster Timestamp = 0
+    ...clusterBlocks,
+  );
+  const cluster = encodeEbmlElement([0x1f, 0x43, 0xb6, 0x75], clusterPayload);
+  const segment = encodeEbmlElement(
+    [0x18, 0x53, 0x80, 0x67],
+    concatUint8(info, tracks, cluster),
+  );
+  return concatUint8(ebmlHeader, segment);
+}
+
+test("openWebmDemuxer unpacks mixed lacing (fixed, Xiph, EBML) and preserves legal 9-byte terminal block at EOF", async () => {
+  const { openWebmDemuxer } = await import(demuxerUrl);
+
+  // 1. Reproduce reviewer scenario: normal block at 0 ms, two fixed-laced frames
+  //    at 20 ms, and normal block at 60 ms (with 20 ms DefaultDuration).
+  const fixedPayload = concatUint8(
+    new Uint8Array([1]), // numFrames - 1 = 1 -> 2 frames
+    new Uint8Array([0x21, 0x22, 0x23, 0x24]),
+    new Uint8Array([0x31, 0x32, 0x33, 0x34]),
+  );
+
+  // 2. Xiph lacing (lacing = 1) with 3 frames including a >255-byte frame (260 B)
+  const xiphFrame0 = new Uint8Array(260).fill(0x41);
+  const xiphFrame1 = new Uint8Array([0x42, 0x43]);
+  const xiphFrame2 = new Uint8Array([0x44, 0x45, 0x46]);
+  const xiphPayload = concatUint8(
+    new Uint8Array([2]), // 3 frames
+    new Uint8Array([255, 5]), // frame 0 = 260 B
+    new Uint8Array([2]), // frame 1 = 2 B
+    xiphFrame0,
+    xiphFrame1,
+    xiphFrame2,
+  );
+
+  // 3. EBML lacing (lacing = 3) with 3 frames: 5 B, 3 B (delta -2), 6 B
+  //    frame 0 unsigned VINT: 0x80 | 5 = 0x85
+  //    frame 1 signed delta -2 with 1-byte bias 63: 63 - 2 = 61 -> 0x80 | 61 = 0xbd
+  const ebmlFrame0 = new Uint8Array([0x51, 0x52, 0x53, 0x54, 0x55]);
+  const ebmlFrame1 = new Uint8Array([0x61, 0x62, 0x63]);
+  const ebmlFrame2 = new Uint8Array([0x71, 0x72, 0x73, 0x74, 0x75, 0x76]);
+  const ebmlPayload = concatUint8(
+    new Uint8Array([2]), // 3 frames
+    new Uint8Array([0x85, 0xbd]),
+    ebmlFrame0,
+    ebmlFrame1,
+    ebmlFrame2,
+  );
+
+  // 4. Legal 9-byte terminal SimpleBlock at EOF:
+  //    1-byte ID (0xA3) + 1-byte size (0x87 = 7) + 4-byte block header + 3-byte frame = 9 bytes!
+  const terminalBlock = buildSimpleBlock(180, 0, new Uint8Array([0x91, 0x92, 0x93]));
+  assert.equal(terminalBlock.length, 9, "terminal SimpleBlock should be exactly 9 bytes");
+
+  const webmBytes = buildSyntheticWebm(
+    [
+      buildSimpleBlock(0, 0, new Uint8Array([0x11, 0x12, 0x13])),
+      buildSimpleBlock(20, 2, fixedPayload),
+      buildSimpleBlock(60, 0, new Uint8Array([0x40, 0x41])),
+      buildSimpleBlock(80, 1, xiphPayload),
+      buildSimpleBlock(140, 3, ebmlPayload),
+      terminalBlock,
+    ],
+    { defaultDurationNs: 20_000_000 },
+  );
+
+  const file = createVirtualSliceFile({
+    name: "mixed-lacing.webm",
+    type: "audio/webm",
+    size: webmBytes.length,
+    readRange: (start, end) => webmBytes.subarray(start, end),
+  });
+
+  const demuxer = await openWebmDemuxer(file);
+  assert.ok(demuxer, "WebM demuxer should open synthetic WebM");
+
+  const packets = [];
+  for await (const pkt of demuxer.packets()) {
+    packets.push(pkt);
+  }
+
+  assert.equal(packets.length, 11, "all 11 frames across normal, fixed, Xiph, EBML, and 9-byte EOF block must be emitted");
+  assert.deepEqual(
+    packets.map((p) => p.timestampUs),
+    [0, 20000, 40000, 60000, 80000, 100000, 120000, 140000, 160000, 180000, 180000],
+  );
+  assert.deepEqual(Array.from(packets[0].data), [0x11, 0x12, 0x13]);
+  assert.deepEqual(Array.from(packets[1].data), [0x21, 0x22, 0x23, 0x24]);
+  assert.deepEqual(Array.from(packets[2].data), [0x31, 0x32, 0x33, 0x34]);
+  assert.deepEqual(Array.from(packets[3].data), [0x40, 0x41]);
+  assert.equal(packets[4].data.length, 260);
+  assert.equal(packets[4].data[0], 0x41);
+  assert.deepEqual(Array.from(packets[5].data), [0x42, 0x43]);
+  assert.deepEqual(Array.from(packets[6].data), [0x44, 0x45, 0x46]);
+  assert.deepEqual(Array.from(packets[7].data), [0x51, 0x52, 0x53, 0x54, 0x55]);
+  assert.deepEqual(Array.from(packets[8].data), [0x61, 0x62, 0x63]);
+  assert.deepEqual(Array.from(packets[9].data), [0x71, 0x72, 0x73, 0x74, 0x75, 0x76]);
+  assert.deepEqual(Array.from(packets[10].data), [0x91, 0x92, 0x93]);
+});
+
+test("malformed WebM lacing falls back only before any chunk is emitted and fails instead of partial import mid-stream", async () => {
+  // Case A: Malformed fixed-size lacing on block 0 -> 0 chunks emitted -> safe Web Audio fallback
+  const badFixedPayload = concatUint8(
+    new Uint8Array([1]), // 2 frames
+    new Uint8Array([0x01, 0x02, 0x03]), // 3 bytes not divisible by 2!
+  );
+  const badFirstBlockWebm = buildSyntheticWebm([
+    buildSimpleBlock(0, 2, badFixedPayload),
+  ]);
+  const badFirstFile = {
+    ...createVirtualSliceFile({
+      name: "bad-lace-start.webm",
+      type: "audio/webm",
+      size: badFirstBlockWebm.length,
+      readRange: (start, end) => badFirstBlockWebm.subarray(start, end),
+    }),
+    async arrayBuffer() {
+      return badFirstBlockWebm.slice().buffer;
+    },
+  };
+
+  let fallbackUsed = false;
+  class FallbackAudioContext {
+    async decodeAudioData() {
+      fallbackUsed = true;
+      return { duration: 1, length: 16000, sampleRate: 16000, numberOfChannels: 1 };
+    }
+    async close() {}
+  }
+  class FallbackOfflineAudioContext {
+    constructor(ch, len) {
+      this.len = len;
+      this.destination = {};
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {} };
+    }
+    async startRendering() {
+      return { getChannelData: () => new Float32Array(this.len) };
+    }
+  }
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.data = init.data;
+    }
+  }
+  class MockAudioDecoder {
+    constructor({ output }) {
+      this._output = output;
+      this.state = "unconfigured";
+    }
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      // Emit 10s of 16 kHz audio per packet so 2 packets produce chunk 0 (18s)
+      const samples = new Float32Array(16000 * 10);
+      this._output({
+        format: "f32",
+        sampleRate: 16000,
+        numberOfFrames: samples.length,
+        numberOfChannels: 1,
+        copyTo(dest) {
+          new Float32Array(dest.buffer, dest.byteOffset, samples.length).set(samples);
+        },
+        close() {},
+      });
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const streamA = await openMediaChunkStream(badFirstFile, {
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+    AudioDecoderCtor: MockAudioDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: FallbackAudioContext,
+    OfflineAudioContextCtor: FallbackOfflineAudioContext,
+  });
+  const chunksA = [];
+  for await (const c of streamA.chunks) {
+    chunksA.push(c);
+  }
+  assert.equal(fallbackUsed, true, "malformed lacing before first chunk should safely fall back to Web Audio");
+  assert.equal(chunksA.length, 1);
+
+  // Case B: Valid blocks emit chunk 0 (20s >= 18s window), then block 2 has malformed lacing ->
+  // MUST throw an error instead of falling back or returning a partial import!
+  const badMidStreamWebm = buildSyntheticWebm([
+    buildSimpleBlock(0, 0, new Uint8Array([0x01, 0x02, 0x03])),
+    buildSimpleBlock(10000, 0, new Uint8Array([0x04, 0x05, 0x06])),
+    buildSimpleBlock(20000, 2, badFixedPayload),
+  ]);
+  const badMidFile = createVirtualSliceFile({
+    name: "bad-lace-mid.webm",
+    type: "audio/webm",
+    size: badMidStreamWebm.length,
+    readRange: (start, end) => badMidStreamWebm.subarray(start, end),
+  });
+
+  fallbackUsed = false;
+  const streamB = await openMediaChunkStream(badMidFile, {
+    useWorker: false,
+    disableHtmlAudioFallback: true,
+    AudioDecoderCtor: MockAudioDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: FallbackAudioContext,
+    OfflineAudioContextCtor: FallbackOfflineAudioContext,
+  });
+
+  const chunksB = [];
+  await assert.rejects(
+    async () => {
+      for await (const c of streamB.chunks) {
+        chunksB.push(c);
+      }
+    },
+    /Malformed WebM/,
+  );
+  assert.equal(chunksB.length, 1, "chunk 0 was already emitted before malformed block");
+  assert.equal(fallbackUsed, false, "must not fall back after emitting a chunk");
+});
+
+function buildMp4Box(type, body) {
+  const out = new Uint8Array(8 + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(body, 8);
+  return out;
+}
+
+function buildSingleChunkM4aHeader({
+  sampleCount,
+  sampleSize,
+  chunkOffset,
+  timescale = 48000,
+  sampleDelta = 1024,
+}) {
+  const ftyp = buildMp4Box("ftyp", new TextEncoder().encode("M4A \0\0\0\0M4A isom"));
+
+  const mvhdBody = new Uint8Array(100);
+  const mvhdView = new DataView(mvhdBody.buffer);
+  mvhdView.setUint32(12, timescale, false);
+  mvhdView.setUint32(16, Math.min(0xffffffff, sampleCount * sampleDelta), false);
+  const mvhd = buildMp4Box("mvhd", mvhdBody);
+
+  const mdhdBody = new Uint8Array(24);
+  const mdhdView = new DataView(mdhdBody.buffer);
+  mdhdView.setUint32(12, timescale, false);
+  mdhdView.setUint32(16, Math.min(0xffffffff, sampleCount * sampleDelta), false);
+  const mdhd = buildMp4Box("mdhd", mdhdBody);
+
+  const hdlrBody = new Uint8Array(24);
+  hdlrBody.set(new TextEncoder().encode("soun"), 8);
+  const hdlr = buildMp4Box("hdlr", hdlrBody);
+
+  // mp4a sample entry (36 bytes) inside stsd
+  const mp4aBody = new Uint8Array(28);
+  const mp4aView = new DataView(mp4aBody.buffer);
+  mp4aView.setUint16(16, 2, false); // channels
+  mp4aView.setUint32(24, timescale << 16, false); // sampleRate 16.16 fixed
+  const mp4a = buildMp4Box("mp4a", mp4aBody);
+  const stsdBody = new Uint8Array(8 + mp4a.length);
+  new DataView(stsdBody.buffer).setUint32(4, 1, false);
+  stsdBody.set(mp4a, 8);
+  const stsd = buildMp4Box("stsd", stsdBody);
+
+  const sttsBody = new Uint8Array(16);
+  const sttsView = new DataView(sttsBody.buffer);
+  sttsView.setUint32(4, 1, false);
+  sttsView.setUint32(8, sampleCount, false);
+  sttsView.setUint32(12, sampleDelta, false);
+  const stts = buildMp4Box("stts", sttsBody);
+
+  const stscBody = new Uint8Array(20);
+  const stscView = new DataView(stscBody.buffer);
+  stscView.setUint32(4, 1, false); // 1 entry
+  stscView.setUint32(8, 1, false); // firstChunk = 1
+  stscView.setUint32(12, sampleCount, false); // samplesPerChunk = all samples in 1 chunk!
+  stscView.setUint32(16, 1, false);
+  const stsc = buildMp4Box("stsc", stscBody);
+
+  const stszBody = new Uint8Array(12);
+  const stszView = new DataView(stszBody.buffer);
+  stszView.setUint32(4, sampleSize, false); // uniformSampleSize
+  stszView.setUint32(8, sampleCount, false);
+  const stsz = buildMp4Box("stsz", stszBody);
+
+  const stcoBody = new Uint8Array(12);
+  const stcoView = new DataView(stcoBody.buffer);
+  stcoView.setUint32(4, 1, false);
+  stcoView.setUint32(8, chunkOffset, false);
+  const stco = buildMp4Box("stco", stcoBody);
+
+  const stbl = buildMp4Box("stbl", concatUint8(stsd, stts, stsc, stsz, stco));
+  const minf = buildMp4Box("minf", stbl);
+  const mdia = buildMp4Box("mdia", concatUint8(mdhd, hdlr, minf));
+  const trak = buildMp4Box("trak", mdia);
+  const moov = buildMp4Box("moov", concatUint8(mvhd, trak));
+
+  return concatUint8(ftyp, moov);
+}
+
+test("openMp4Demuxer bounds reads <= 256 KiB on a virtual single-chunk .m4a (300,000 x 384 B) and validates offsets/lengths", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+
+  const sampleCount = 300_000;
+  const sampleSize = 384;
+  const mdatPayloadBytes = sampleCount * sampleSize; // 115,200,000 bytes!
+
+  // Measure header size with placeholder offset 0, then rebuild with exact mdat data offset.
+  const dummyHeader = buildSingleChunkM4aHeader({
+    sampleCount,
+    sampleSize,
+    chunkOffset: 0,
+  });
+  const mdatHeaderSize = 8;
+  const chunkOffset = dummyHeader.length + mdatHeaderSize;
+  const header = buildSingleChunkM4aHeader({
+    sampleCount,
+    sampleSize,
+    chunkOffset,
+  });
+  const mdatHeader = new Uint8Array(8);
+  new DataView(mdatHeader.buffer).setUint32(0, mdatHeaderSize + mdatPayloadBytes, false);
+  mdatHeader.set(new TextEncoder().encode("mdat"), 4);
+  const prefix = concatUint8(header, mdatHeader);
+  assert.equal(prefix.length, chunkOffset);
+
+  const totalVirtualSize = chunkOffset + mdatPayloadBytes;
+  const MAX_READ_WINDOW = 256 * 1024;
+  let maxSliceBytes = 0;
+  let sliceCalls = 0;
+
+  const virtualM4a = createVirtualSliceFile({
+    name: "single-chunk-2h.m4a",
+    type: "audio/mp4",
+    size: totalVirtualSize,
+    readRange(start, end) {
+      const len = end - start;
+      sliceCalls++;
+      if (len > maxSliceBytes) maxSliceBytes = len;
+      assert.ok(
+        len <= MAX_READ_WINDOW,
+        `expected every MP4 slice read <= ${MAX_READ_WINDOW} B, got ${len} B (${start}..${end})`,
+      );
+      const out = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        const pos = start + i;
+        if (pos < prefix.length) {
+          out[i] = prefix[pos];
+        } else {
+          const sampleIdx = Math.floor((pos - chunkOffset) / sampleSize);
+          const byteInSample = (pos - chunkOffset) % sampleSize;
+          out[i] = byteInSample === 0 ? sampleIdx & 0xff : (sampleIdx >> 8) & 0xff;
+        }
+      }
+      return out;
+    },
+  });
+
+  const demuxer = await openMp4Demuxer(virtualM4a);
+  assert.ok(demuxer, "MP4 demuxer should open virtual single-chunk .m4a");
+
+  // Consume 1,500 packets (~576 KiB -> spans 3 separate <=256 KiB read windows)
+  const controller = new AbortController();
+  let count = 0;
+  for await (const pkt of demuxer.packets(controller.signal)) {
+    assert.equal(pkt.data.length, sampleSize);
+    assert.equal(pkt.data[0], count & 0xff);
+    assert.equal(pkt.data[1], (count >> 8) & 0xff);
+    count++;
+    if (count === 1500) {
+      controller.abort();
+      break;
+    }
+  }
+
+  assert.equal(count, 1500);
+  assert.ok(maxSliceBytes <= MAX_READ_WINDOW, `maxSliceBytes=${maxSliceBytes} exceeded 256 KiB`);
+  assert.ok(sliceCalls >= 3, `expected bounded multi-window reads, got ${sliceCalls}`);
+
+  // Invalid chunk offset past EOF must throw an error instead of returning empty/partial data.
+  const badOffsetHeader = buildSingleChunkM4aHeader({
+    sampleCount: 10,
+    sampleSize: 384,
+    chunkOffset: 999_999,
+  });
+  const badOffsetFile = createVirtualSliceFile({
+    name: "bad-offset.m4a",
+    type: "audio/mp4",
+    size: badOffsetHeader.length + 1024,
+    readRange: (s, e) => badOffsetHeader.subarray(s, Math.min(e, badOffsetHeader.length)),
+  });
+  const badOffsetDemuxer = await openMp4Demuxer(badOffsetFile);
+  assert.ok(badOffsetDemuxer);
+  await assert.rejects(
+    async () => {
+      for await (const pkt of badOffsetDemuxer.packets()) {
+        assert.fail(`unexpected packet at ${pkt.timestampUs}`);
+      }
+    },
+    /Invalid MP4 chunk offset/,
+  );
+
+  // Sample extending past EOF must throw an error instead of truncating silently.
+  const truncatedHeader = buildSingleChunkM4aHeader({
+    sampleCount: 10,
+    sampleSize: 384,
+    chunkOffset: badOffsetHeader.length,
+  });
+  const truncatedFile = createVirtualSliceFile({
+    name: "truncated-sample.m4a",
+    type: "audio/mp4",
+    size: truncatedHeader.length + 500, // room for only 1 sample (384 B), 2nd extends past EOF
+    readRange(s, e) {
+      const out = new Uint8Array(e - s);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = s + i < truncatedHeader.length ? truncatedHeader[s + i] : 0xaa;
+      }
+      return out;
+    },
+  });
+  const truncatedDemuxer = await openMp4Demuxer(truncatedFile);
+  assert.ok(truncatedDemuxer);
+  const truncatedPackets = [];
+  await assert.rejects(
+    async () => {
+      for await (const pkt of truncatedDemuxer.packets()) {
+        truncatedPackets.push(pkt);
+      }
+    },
+    /extends past end of file/,
+  );
+  assert.equal(truncatedPackets.length, 1, "only sample 0 fits before EOF");
+});
+
+
 
 
