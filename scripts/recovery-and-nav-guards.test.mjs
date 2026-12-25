@@ -762,9 +762,24 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
     ]),
   );
+  const streamProcessorUrl = asModule(
+    await compileTs("../lib/media-stream-processor.ts", [
+      ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
+    ]),
+  );
+  const demuxerUrl = asModule(await compileTs("../lib/media-demuxer.ts"));
+  const decodeEngineUrl = asModule(
+    await compileTs("../lib/media-decode-engine.ts", [
+      ['from "./media-demuxer"', `from ${JSON.stringify(demuxerUrl)}`],
+      ['from "./media-stream-processor"', `from ${JSON.stringify(streamProcessorUrl)}`],
+    ]),
+  );
   const mediaImportUrl = asModule(
     await compileTs("../lib/media-import.ts", [
       ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
+      ['from "./media-decode-engine"', `from ${JSON.stringify(decodeEngineUrl)}`],
+      ['from "./media-demuxer"', `from ${JSON.stringify(demuxerUrl)}`],
+      ['from "./media-stream-processor"', `from ${JSON.stringify(streamProcessorUrl)}`],
       ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
     ]),

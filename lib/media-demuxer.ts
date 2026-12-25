@@ -15,6 +15,13 @@ export type SliceableMediaFile = {
 
 export type ProbedMediaInfo = {
   durationSeconds?: number;
+  /**
+   * True when durationSeconds comes from authoritative container metadata
+   * (e.g. WAV data size, MP3 Xing/Info/VBRI, MP4 mvhd, FLAC STREAMINFO, Ogg granule, WebM Info).
+   * False when durationSeconds is only a heuristic estimate (e.g. MP3 without Xing/VBRI)
+   * and must be used for progress estimation only, not pre-decode 2h rejection.
+   */
+  durationReliable?: boolean;
   sampleRate?: number;
   numberOfChannels?: number;
   container?: "wav" | "mp3" | "mp4" | "flac" | "ogg" | "webm";
@@ -402,6 +409,7 @@ async function probeMp3(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
             sampleRate: first.sampleRate,
             numberOfChannels: first.channels,
             durationSeconds: (frameCount * first.samplesPerFrame) / first.sampleRate,
+            durationReliable: true,
           };
         }
       }
@@ -418,6 +426,7 @@ async function probeMp3(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
         sampleRate: first.sampleRate,
         numberOfChannels: first.channels,
         durationSeconds: (frameCount * first.samplesPerFrame) / first.sampleRate,
+        durationReliable: true,
       };
     }
   }
@@ -462,6 +471,9 @@ async function probeMp3(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
     sampleRate: first.sampleRate,
     numberOfChannels: first.channels,
     durationSeconds,
+    // Without Xing/Info/VBRI, matching initial frame sizes does not prove CBR
+    // across the entire file; keep this duration as a progress estimate only.
+    durationReliable: false,
   };
 }
 
@@ -581,6 +593,192 @@ async function probeFlac(file: SliceableMediaFile): Promise<ProbedMediaInfo | nu
   };
 }
 
+const MAX_FLAC_FRAME_BYTES = 512 * 1024; // 512 KiB strict cap on buffered FLAC frame
+const MIN_FLAC_HEADER_BYTES = 6;
+const MAX_FLAC_HEADER_BYTES = 16;
+
+const FLAC_CRC8_TABLE = (() => {
+  const table = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    let crc = i;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x80) !== 0 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+    }
+    table[i] = crc;
+  }
+  return table;
+})();
+
+const FLAC_CRC16_TABLE = (() => {
+  const table = new Uint16Array(256);
+  for (let i = 0; i < 256; i++) {
+    let crc = i << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x8005) & 0xffff : (crc << 1) & 0xffff;
+    }
+    table[i] = crc;
+  }
+  return table;
+})();
+
+function flacCrc8(buf: Uint8Array, start: number, end: number): number {
+  let crc = 0;
+  for (let i = start; i < end; i++) {
+    crc = FLAC_CRC8_TABLE[crc ^ buf[i]];
+  }
+  return crc;
+}
+
+function flacCrc16(buf: Uint8Array, start: number, end: number): number {
+  let crc = 0;
+  for (let i = start; i < end; i++) {
+    crc = ((crc << 8) ^ FLAC_CRC16_TABLE[((crc >> 8) ^ buf[i]) & 0xff]) & 0xffff;
+  }
+  return crc;
+}
+
+function readFlacUtf8Number(
+  buf: Uint8Array,
+  offset: number,
+  maxBytes: number,
+): { value: number; length: number } | null {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  if ((first & 0x80) === 0) {
+    return { value: first, length: 1 };
+  }
+  let length = 0;
+  let value = 0;
+  if ((first & 0xe0) === 0xc0) {
+    length = 2;
+    value = first & 0x1f;
+  } else if ((first & 0xf0) === 0xe0) {
+    length = 3;
+    value = first & 0x0f;
+  } else if ((first & 0xf8) === 0xf0) {
+    length = 4;
+    value = first & 0x07;
+  } else if ((first & 0xfc) === 0xf8) {
+    length = 5;
+    value = first & 0x03;
+  } else if ((first & 0xfe) === 0xfc) {
+    length = 6;
+    value = first & 0x01;
+  } else if (first === 0xfe) {
+    length = 7;
+    value = 0;
+  } else {
+    return null;
+  }
+  if (length > maxBytes || offset + length > buf.length) return null;
+  for (let i = 1; i < length; i++) {
+    const b = buf[offset + i];
+    if ((b & 0xc0) !== 0x80) return null;
+    value = value * 64 + (b & 0x3f);
+  }
+  return { value, length };
+}
+
+const FLAC_SAMPLE_RATES = [
+  0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000,
+];
+
+type FlacFrameHeader = {
+  headerSize: number;
+  blockSize: number;
+  sampleRate: number;
+  channels: number;
+  blockingStrategy: number;
+};
+
+function parseFlacFrameHeader(
+  buf: Uint8Array,
+  offset: number,
+  streamSampleRate: number,
+  streamChannels: number,
+): FlacFrameHeader | null {
+  if (offset + MIN_FLAC_HEADER_BYTES > buf.length) return null;
+  if (buf[offset] !== 0xff || (buf[offset + 1] & 0xfe) !== 0xf8) return null;
+
+  const blockingStrategy = buf[offset + 1] & 0x01;
+  const blockSizeCode = (buf[offset + 2] >> 4) & 0x0f;
+  const sampleRateCode = buf[offset + 2] & 0x0f;
+  const channelAssign = (buf[offset + 3] >> 4) & 0x0f;
+  const sampleSizeCode = (buf[offset + 3] >> 1) & 0x07;
+  const reservedBit = buf[offset + 3] & 0x01;
+
+  if (
+    blockSizeCode === 0 ||
+    sampleRateCode === 15 ||
+    channelAssign > 10 ||
+    sampleSizeCode === 3 ||
+    sampleSizeCode === 7 ||
+    reservedBit !== 0
+  ) {
+    return null;
+  }
+
+  const channels = channelAssign <= 7 ? channelAssign + 1 : 2;
+  if (streamChannels > 0 && channels !== streamChannels) {
+    return null;
+  }
+
+  let pos = offset + 4;
+  const utf8 = readFlacUtf8Number(buf, pos, blockingStrategy === 1 ? 7 : 6);
+  if (!utf8) return null;
+  pos += utf8.length;
+
+  let blockSize: number;
+  if (blockSizeCode === 1) {
+    blockSize = 192;
+  } else if (blockSizeCode >= 2 && blockSizeCode <= 5) {
+    blockSize = 576 << (blockSizeCode - 2);
+  } else if (blockSizeCode === 6) {
+    if (pos + 1 > buf.length) return null;
+    blockSize = buf[pos] + 1;
+    pos += 1;
+  } else if (blockSizeCode === 7) {
+    if (pos + 2 > buf.length) return null;
+    blockSize = u16be(buf, pos) + 1;
+    pos += 2;
+  } else {
+    blockSize = 256 << (blockSizeCode - 8);
+  }
+
+  let sampleRate: number;
+  if (sampleRateCode === 0) {
+    sampleRate = streamSampleRate;
+  } else if (sampleRateCode <= 11) {
+    sampleRate = FLAC_SAMPLE_RATES[sampleRateCode];
+  } else if (sampleRateCode === 12) {
+    if (pos + 1 > buf.length) return null;
+    sampleRate = buf[pos] * 1000;
+    pos += 1;
+  } else if (sampleRateCode === 13) {
+    if (pos + 2 > buf.length) return null;
+    sampleRate = u16be(buf, pos);
+    pos += 2;
+  } else {
+    if (pos + 2 > buf.length) return null;
+    sampleRate = u16be(buf, pos) * 10;
+    pos += 2;
+  }
+
+  if (sampleRate <= 0 || blockSize <= 0) return null;
+  if (pos + 1 > buf.length) return null;
+
+  const expectedCrc8 = flacCrc8(buf, offset, pos);
+  if (buf[pos] !== expectedCrc8) return null;
+
+  return {
+    headerSize: pos + 1 - offset,
+    blockSize,
+    sampleRate,
+    channels,
+    blockingStrategy,
+  };
+}
+
 export async function openFlacDemuxer(
   file: SliceableMediaFile,
 ): Promise<{
@@ -608,37 +806,79 @@ export async function openFlacDemuxer(
 
   const audioStart = pos;
   const sampleRate = probed.sampleRate;
+  const numberOfChannels = probed.numberOfChannels;
   const config: DemuxedAudioConfig = {
     codec: "flac",
     sampleRate,
-    numberOfChannels: probed.numberOfChannels,
+    numberOfChannels,
     description,
   };
 
   async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
-    // Stream FLAC frames by locating frame sync codes (0xFFF8 or 0xFFF9)
     let filePos = audioStart;
-    let carry = new Uint8Array(0);
-    let frameIndex = 0;
+    let carry: Uint8Array = new Uint8Array(0);
+    let totalSamples = 0;
+    let scanPos = 0;
+
+    const appendNextBlock = async (): Promise<boolean> => {
+      if (filePos >= file.size) return false;
+      const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
+      if (nextEnd <= filePos) return false;
+      const block = await readSlice(file, filePos, nextEnd);
+      filePos = nextEnd;
+      if (block.length === 0) return false;
+      if (carry.length === 0) {
+        carry = block;
+      } else {
+        const merged = new Uint8Array(carry.length + block.length);
+        merged.set(carry, 0);
+        merged.set(block, carry.length);
+        carry = merged;
+      }
+      return true;
+    };
 
     while (filePos < file.size || carry.length > 0) {
       if (signal?.aborted) return;
+
       if (filePos < file.size && carry.length < 65536) {
-        const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-        const block = await readSlice(file, filePos, nextEnd);
-        filePos = nextEnd;
-        if (block.length > 0) {
-          const merged = new Uint8Array(carry.length + block.length);
-          merged.set(carry, 0);
-          merged.set(block, carry.length);
-          carry = merged;
-        }
+        await appendNextBlock();
+      }
+      if (carry.length === 0) break;
+
+      const currentHeader = parseFlacFrameHeader(
+        carry,
+        0,
+        sampleRate,
+        numberOfChannels,
+      );
+      if (!currentHeader) {
+        throw new Error("Invalid FLAC frame header.");
       }
 
-      // Find next frame boundary starting after byte 16
+      // A minimal valid FLAC frame needs header + >=1 subframe byte + 2-byte CRC-16.
+      const minFrameSize = currentHeader.headerSize + 3;
+      const startScan = Math.max(scanPos, minFrameSize);
+      const scanLimit =
+        filePos >= file.size
+          ? carry.length - MIN_FLAC_HEADER_BYTES
+          : carry.length - MAX_FLAC_HEADER_BYTES;
+
       let nextSync = -1;
-      for (let i = 16; i + 2 <= carry.length; i++) {
-        if (carry[i] === 0xff && (carry[i + 1] === 0xf8 || carry[i + 1] === 0xf9)) {
+      for (let i = startScan; i <= scanLimit; i++) {
+        if (carry[i] !== 0xff || (carry[i + 1] & 0xfe) !== 0xf8) {
+          continue;
+        }
+        const nextHeader = parseFlacFrameHeader(
+          carry,
+          i,
+          sampleRate,
+          numberOfChannels,
+        );
+        if (!nextHeader) continue;
+
+        const expectedCrc16 = u16be(carry, i - 2);
+        if (flacCrc16(carry, 0, i - 2) === expectedCrc16) {
           nextSync = i;
           break;
         }
@@ -647,32 +887,53 @@ export async function openFlacDemuxer(
       if (nextSync > 0) {
         const frame = carry.slice(0, nextSync);
         carry = carry.slice(nextSync);
+        scanPos = 0;
+        const timestampUs = Math.round(
+          (totalSamples / currentHeader.sampleRate) * 1_000_000,
+        );
+        const durationUs = Math.round(
+          (currentHeader.blockSize / currentHeader.sampleRate) * 1_000_000,
+        );
+        totalSamples += currentHeader.blockSize;
         yield {
           data: frame,
-          timestampUs: frameIndex * 1000,
+          timestampUs,
+          durationUs,
           keyframe: true,
         };
-        frameIndex++;
       } else if (filePos >= file.size) {
-        if (carry.length > 0) {
-          yield {
-            data: carry,
-            timestampUs: frameIndex * 1000,
-            keyframe: true,
-          };
-          carry = new Uint8Array(0);
+        if (carry.length < minFrameSize) {
+          throw new Error("Truncated FLAC frame at end of file.");
         }
+        const expectedCrc16 = u16be(carry, carry.length - 2);
+        if (flacCrc16(carry, 0, carry.length - 2) !== expectedCrc16) {
+          throw new Error("Invalid FLAC frame CRC-16 at end of file.");
+        }
+        const timestampUs = Math.round(
+          (totalSamples / currentHeader.sampleRate) * 1_000_000,
+        );
+        const durationUs = Math.round(
+          (currentHeader.blockSize / currentHeader.sampleRate) * 1_000_000,
+        );
+        totalSamples += currentHeader.blockSize;
+        const frame = carry;
+        carry = new Uint8Array(0);
+        yield {
+          data: frame,
+          timestampUs,
+          durationUs,
+          keyframe: true,
+        };
         break;
       } else {
-        // Need more bytes to find next sync
-        const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-        if (nextEnd === filePos) break;
-        const block = await readSlice(file, filePos, nextEnd);
-        filePos = nextEnd;
-        const merged = new Uint8Array(carry.length + block.length);
-        merged.set(carry, 0);
-        merged.set(block, carry.length);
-        carry = merged;
+        if (carry.length >= MAX_FLAC_FRAME_BYTES) {
+          throw new Error(
+            `FLAC frame exceeds maximum buffered size (${MAX_FLAC_FRAME_BYTES} bytes).`,
+          );
+        }
+        scanPos = Math.max(startScan, scanLimit + 1);
+        const appended = await appendNextBlock();
+        if (!appended) break;
       }
     }
   }

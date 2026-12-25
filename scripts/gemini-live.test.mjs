@@ -852,10 +852,11 @@ async function mountUseClassroom({
       return [];
     }
     export async function openMediaChunkStream() {
-      return { sampleRate: 16000, durationSeconds: 0, estimatedTotalChunks: 0, chunks: [], async close() {}, getDecodedDurationSeconds() { return 0; } };
+      const chunk = { index: 0, total: 1, startSample: 0, endSample: 16000, offsetMs: 0, hasOverlap: false, pcm: new Uint8Array(32000) };
+      return { sampleRate: 16000, durationSeconds: 1, estimatedTotalChunks: 1, chunks: [chunk], async close() {}, getDecodedDurationSeconds() { return 1; } };
     }
     export async function primeMediaChunkStream(stream) {
-      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: false };
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
     }
     export async function transcribeMediaChunks() {
       return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
@@ -1686,6 +1687,14 @@ test("useClassroom isIdleForSegmentSync and exportClassroom guard against stale 
         },
       ];
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
     export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
       onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
       const text1 = await transcribe("CHUNK1", undefined, undefined);
@@ -1988,6 +1997,14 @@ test("useClassroom invalidates pre-import poll and export responses that resolve
         },
       ];
     }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
+    }
     export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
       onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
       const text1 = await transcribe("CHUNK1", undefined, undefined);
@@ -2280,6 +2297,14 @@ test("useClassroom invalidates pre-import poll and export responses that resolve
           pcm: pcm.subarray(32000, 64000),
         },
       ];
+    }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return { sampleRate: decoded.sampleRate, durationSeconds: decoded.durationSeconds, estimatedTotalChunks: chunks.length, chunks, async close() {}, getDecodedDurationSeconds() { return decoded.durationSeconds; } };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: stream.estimatedTotalChunks, hasChunks: stream.chunks.length > 0 };
     }
     export async function transcribeMediaChunks({ chunks, signal, transcribe, onProgress, onChunkTranscript }) {
       onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
@@ -5893,6 +5918,79 @@ test("useClassroom importMedia({destination:'new'}) aborts previous classroom in
     assert.match(
       pageSrc,
       /exportDialog\.sessionKey === announcementSessionKey/,
+    );
+  } finally {
+    h.unmount();
+  }
+});
+
+test("useClassroom importMedia rejects clearly before POST /api/classrooms when primed stream has zero chunks", async () => {
+  const emptyMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return { pcm: new Uint8Array(0), sampleRate: 16000, durationSeconds: 0, sampleCount: 0 };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks() {
+      return [];
+    }
+    export async function openMediaChunkStream() {
+      return {
+        sampleRate: 16000,
+        durationSeconds: 0,
+        estimatedTotalChunks: 0,
+        chunks: (async function* () {})(),
+        async close() {},
+        getDecodedDurationSeconds() { return 0; },
+      };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return { chunks: stream.chunks, estimatedTotalChunks: 0, hasChunks: false };
+    }
+    export async function transcribeMediaChunks() {
+      throw new Error("transcribeMediaChunks must not be called on empty decode");
+    }
+  `);
+
+  const postClassroomCalls = [];
+  const h = await mountUseClassroom({
+    mediaImportModuleUrl: emptyMediaImportUrl,
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        postClassroomCalls.push({ url, init });
+        return {
+          id: "cls-should-not-create",
+          title: "Should Not Create",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url.startsWith("/api/classrooms")) {
+        return { classrooms: [] };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    await assert.rejects(
+      () =>
+        h.current.importMedia({
+          file: { name: "empty-laced.webm", size: 64, type: "audio/webm" },
+          title: "Empty WebM",
+          destination: "new",
+          onProgress: () => {},
+        }),
+      /有效音频/,
+    );
+    assert.equal(
+      postClassroomCalls.length,
+      0,
+      "useClassroom.importMedia must not POST /api/classrooms when primed.hasChunks is false",
     );
   } finally {
     h.unmount();

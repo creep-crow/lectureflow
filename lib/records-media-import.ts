@@ -139,6 +139,13 @@ export async function runRecordsMediaImport(
     };
   }
 
+  if (!primed.hasChunks) {
+    await stream.close();
+    throw new Error(
+      "未在所选文件中解码出有效音频，请检查文件是否损坏或包含音轨。",
+    );
+  }
+
   let classroom: Classroom;
   try {
     classroom = await api<Classroom>("/api/classrooms", {

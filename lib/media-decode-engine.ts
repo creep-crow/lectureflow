@@ -318,6 +318,11 @@ export async function* runStreamingDecode(
       emittedAnyChunk = true;
       yield finalChunk;
     }
+    if (!emittedAnyChunk) {
+      throw new WebCodecsUnsupportedError(
+        "WebCodecs streaming decode produced no audio frames.",
+      );
+    }
   } catch (err) {
     if (
       !emittedAnyChunk &&

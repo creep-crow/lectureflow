@@ -2579,6 +2579,11 @@ export function useClassroom() {
           cancelled: true,
         };
       }
+      if (!primed.hasChunks) {
+        throw new Error(
+          "未在所选文件中解码出有效音频，请检查文件是否损坏或包含音轨。",
+        );
+      }
 
       let targetClassroom = currentRef.current;
       let baseOffsetMs = 0;

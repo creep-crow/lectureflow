@@ -76,6 +76,7 @@ const {
   probeMediaDuration,
   estimateChunkCount,
   openMediaChunkStream,
+  primeMediaChunkStream,
 } = mediaImport;
 
 test("validateMediaFile accepts supported audio/video formats and rejects unsupported or oversized files", () => {
@@ -1647,10 +1648,19 @@ function buildWavBytes({ sampleRate, channels, durationSeconds, frequencyHz = 44
   return new Uint8Array(buf);
 }
 
-test("probeMediaDuration rejects a 3-hour 128 kbps MP3 (165 MiB) pre-decode with zero full-file read and zero PCM allocation", async () => {
+test("probeMediaDuration rejects a 3-hour 128 kbps MP3 (165 MiB) with reliable Info/Xing metadata pre-decode with zero full-file read and zero PCM allocation", async () => {
   const threeHoursSeconds = 3 * 60 * 60;
   const virtualSize = Math.floor((128000 / 8) * threeHoursSeconds); // ~172.8 MB (< 200 MiB)
   const frame = buildMp3CbrFrame(9, 1); // 128 kbps, 48 kHz, 384 bytes
+  const firstFrame = frame.slice();
+  // MPEG1 stereo sideInfo = 32 bytes -> Info/Xing header at offset 4 + 32 = 36
+  const totalFrames = Math.round((threeHoursSeconds * 48000) / 1152); // 450,000 frames
+  firstFrame[36] = 0x49; // 'I'
+  firstFrame[37] = 0x6e; // 'n'
+  firstFrame[38] = 0x66; // 'f'
+  firstFrame[39] = 0x6f; // 'o'
+  new DataView(firstFrame.buffer).setUint32(40, 0x01, false); // frames flag
+  new DataView(firstFrame.buffer).setUint32(44, totalFrames, false);
   let fullReadCalled = false;
   let audioCtxConstructed = false;
   let audioDecoderConstructed = false;
@@ -1662,7 +1672,8 @@ test("probeMediaDuration rejects a 3-hour 128 kbps MP3 (165 MiB) pre-decode with
     readRange(start, end) {
       const out = new Uint8Array(end - start);
       for (let i = 0; i < out.length; i++) {
-        out[i] = frame[(start + i) % frame.length];
+        const pos = start + i;
+        out[i] = pos < firstFrame.length ? firstFrame[pos] : frame[pos % frame.length];
       }
       return out;
     },
@@ -1676,6 +1687,7 @@ test("probeMediaDuration rejects a 3-hour 128 kbps MP3 (165 MiB) pre-decode with
     disableHtmlAudioFallback: true,
   });
   assert.equal(probed.container, "mp3");
+  assert.equal(probed.durationReliable, true);
   assert.ok(
     Math.abs(probed.durationSeconds - threeHoursSeconds) < 1,
     `expected ~${threeHoursSeconds}s, got ${probed.durationSeconds}`,
@@ -2239,6 +2251,7 @@ test("ImportMediaDialog progressStatusCopy reflects streaming decode and transcr
     "utf8",
   );
   const noopStub = asModule(`
+    export function useEffect() {}
     export function useRef(v) { return { current: v }; }
     export function useState(v) { return [v, () => {}]; }
     export const AlertCircle = () => null;
@@ -2920,6 +2933,402 @@ test("openMp4Demuxer bounds reads <= 256 KiB on a virtual single-chunk .m4a (300
     /extends past end of file/,
   );
   assert.equal(truncatedPackets.length, 1, "only sample 0 fits before EOF");
+});
+
+test("unindexed MP3 with 8 initial 128 kbps frames and 192 kbps body (6,000s actual) is not rejected as 8,999.9s; estimate is progress-only", async () => {
+  const frame128 = buildMp3CbrFrame(9, 1); // 128 kbps, 48 kHz -> 384 B
+  const frame192 = buildMp3CbrFrame(11, 1); // 192 kbps, 48 kHz -> 576 B
+  assert.equal(frame128.length, 384);
+  assert.equal(frame192.length, 576);
+
+  const initialCount = 8;
+  const totalFrames = 250_000; // 250,000 * 1152 / 48000 = 6,000s (1h 40m <= 2h)
+  const initialBytes = initialCount * frame128.length; // 3,072 B
+  const virtualSize =
+    initialBytes + (totalFrames - initialCount) * frame192.length; // 143,998,464 B
+  assert.equal(virtualSize, 143_998_464);
+
+  const virtualVbrMp3 = createVirtualSliceFile({
+    name: "unindexed-vbr-6000s.mp3",
+    type: "audio/mpeg",
+    size: virtualSize,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        const pos = start + i;
+        if (pos < initialBytes) {
+          out[i] = frame128[pos % frame128.length];
+        } else {
+          out[i] = frame192[(pos - initialBytes) % frame192.length];
+        }
+      }
+      return out;
+    },
+  });
+
+  const probed = await probeMediaDuration(virtualVbrMp3, {
+    disableHtmlAudioFallback: true,
+  });
+  assert.equal(probed.container, "mp3");
+  assert.equal(probed.durationReliable, false);
+  assert.ok(
+    probed.durationSeconds > 8999 && probed.durationSeconds < 9000,
+    `expected heuristic estimate ~8999.904s, got ${probed.durationSeconds}`,
+  );
+
+  // openMediaChunkStream must NOT reject pre-decode based on the unreliable 8,999.9s estimate,
+  // while still providing estimatedTotalChunks for progress display.
+  class MockDecoder {
+    constructor({ output }) {
+      this._output = output;
+      this.state = "unconfigured";
+    }
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      const samples = new Float32Array(1152);
+      samples.fill(0.1);
+      this._output({
+        format: "f32-planar",
+        sampleRate: 48000,
+        numberOfFrames: 1152,
+        numberOfChannels: 1,
+        copyTo(dest) {
+          new Float32Array(dest.buffer, dest.byteOffset, 1152).set(samples);
+        },
+        close() {},
+      });
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  const stream = await openMediaChunkStream(virtualVbrMp3, {
+    disableHtmlAudioFallback: true,
+    useWorker: false,
+    AudioDecoderCtor: MockDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+  });
+  assert.ok(
+    stream.estimatedTotalChunks > 0,
+    "unreliable estimate should still populate estimatedTotalChunks for progress UI",
+  );
+  const primed = await primeMediaChunkStream(stream);
+  assert.equal(primed.hasChunks, true, "stream must prime chunk 1 instead of false 2h rejection");
+  await stream.close();
+});
+
+test("empty decode falls back safely in openMediaChunkStream and fails clearly before POST /api/classrooms in runRecordsMediaImport", async () => {
+  // 1. openMediaChunkStream: if WebCodecs decoder emits 0 frames, fall back to Web Audio (or fail clearly)
+  const mp3Frame = buildMp3CbrFrame(9, 1);
+  const mp3Bytes = new Uint8Array(mp3Frame.length * 4);
+  for (let i = 0; i < 4; i++) mp3Bytes.set(mp3Frame, i * mp3Frame.length);
+  const mp3File = new File([mp3Bytes], "zero-output.mp3", {
+    type: "audio/mpeg",
+  });
+
+  class SilentNoOutputDecoder {
+    constructor() {
+      this.state = "unconfigured";
+    }
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      // Intentionally emits zero AudioData frames
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  let fallbackUsed = false;
+  const fallbackStream = await openMediaChunkStream(mp3File, {
+    disableHtmlAudioFallback: true,
+    useWorker: false,
+    AudioDecoderCtor: SilentNoOutputDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: class {
+      async decodeAudioData() {
+        fallbackUsed = true;
+        return { duration: 1, length: 16000, sampleRate: 16000, numberOfChannels: 1 };
+      }
+      async close() {}
+    },
+    OfflineAudioContextCtor: class {
+      constructor(_ch, len) {
+        this._len = len;
+      }
+      createBufferSource() {
+        return { connect() {}, start() {}, buffer: null };
+      }
+      async startRendering() {
+        return { getChannelData: () => new Float32Array(this._len) };
+      }
+    },
+  });
+  const primedFallback = await primeMediaChunkStream(fallbackStream);
+  assert.equal(fallbackUsed, true, "empty WebCodecs decode must fall back to Web Audio");
+  assert.equal(primedFallback.hasChunks, true);
+  await fallbackStream.close();
+
+  // 2. runRecordsMediaImport: an empty-data WAV (primed.hasChunks === false) must fail BEFORE POST /api/classrooms
+  const emptyWav = buildWavBytes({ sampleRate: 16000, channels: 1, durationSeconds: 0 });
+  const emptyWavFile = createVirtualSliceFile({
+    name: "empty.wav",
+    type: "audio/wav",
+    size: emptyWav.length,
+    readRange: (s, e) => emptyWav.subarray(s, e),
+  });
+
+  const origFetch = globalThis.fetch;
+  const apiRequests = [];
+  globalThis.fetch = async (url, init) => {
+    apiRequests.push({ url: String(url), method: init?.method ?? "GET" });
+    return new Response(JSON.stringify({ id: "should-not-exist" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    const { runRecordsMediaImport } = await loadRecordsMediaImport();
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: emptyWavFile,
+          title: "Empty Audio",
+          settings: {
+            geminiKey: "",
+            liveModel: "gemini-2.5-flash",
+            chunkModel: "gemini-2.5-flash",
+            translationProvider: "deepseek",
+            translationKey: "",
+            translationKeys: [],
+            translationModel: "deepseek-chat",
+            translationConcurrency: 1,
+            refinementEnabled: false,
+            refinementModel: "deepseek-chat",
+            mode: "live",
+            deviceId: "",
+          },
+          signal: new AbortController().signal,
+          onProgress: () => {},
+        }),
+      /有效音频/,
+    );
+    assert.equal(
+      apiRequests.length,
+      0,
+      `runRecordsMediaImport must not POST /api/classrooms on empty decode; got ${JSON.stringify(apiRequests)}`,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("openFlacDemuxer validates short 11-byte frames, ignores false sync in payload, derives sample timestamps, and bounds buffered frame size", async () => {
+  const { openFlacDemuxer } = await import(demuxerUrl);
+
+  const flacCrc8 = (buf, start, end) => {
+    let crc = 0;
+    for (let i = start; i < end; i++) {
+      crc ^= buf[i];
+      for (let b = 0; b < 8; b++) {
+        crc = (crc & 0x80) !== 0 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+      }
+    }
+    return crc;
+  };
+  const flacCrc16 = (buf, start, end) => {
+    let crc = 0;
+    for (let i = start; i < end; i++) {
+      crc ^= buf[i] << 8;
+      for (let b = 0; b < 8; b++) {
+        crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x8005) & 0xffff : (crc << 1) & 0xffff;
+      }
+    }
+    return crc;
+  };
+
+  const buildFlacStreamHeader = ({ sampleRate, channels, totalSamples }) => {
+    const head = new Uint8Array(42);
+    head.set([0x66, 0x4c, 0x61, 0x43], 0); // "fLaC"
+    head[4] = 0x80; // isLast=1, type=0 (STREAMINFO)
+    head[7] = 34;
+    head[18] = (sampleRate >> 12) & 0xff;
+    head[19] = (sampleRate >> 4) & 0xff;
+    head[20] = ((sampleRate & 0x0f) << 4) | (((channels - 1) & 0x07) << 1);
+    new DataView(head.buffer).setUint32(22, totalSamples >>> 0, false);
+    return head;
+  };
+
+  const buildFlacFrame = ({
+    frameNumber,
+    blockSizeCode = 0x0c, // 4096 samples
+    sampleRateCode = 0x0a, // 48 kHz
+    channelAssign = 0x00, // 1ch mono
+    sampleSizeCode = 0x04, // 16-bit
+    payloadLength,
+    mutatePayload,
+  }) => {
+    const header = new Uint8Array(6);
+    header[0] = 0xff;
+    header[1] = 0xf8; // fixed blocksize
+    header[2] = ((blockSizeCode & 0x0f) << 4) | (sampleRateCode & 0x0f);
+    header[3] = ((channelAssign & 0x0f) << 4) | ((sampleSizeCode & 0x07) << 1);
+    header[4] = frameNumber & 0x7f; // 1-byte UTF-8 frame number
+    header[5] = flacCrc8(header, 0, 5);
+
+    const frame = new Uint8Array(header.length + payloadLength + 2);
+    frame.set(header, 0);
+    if (mutatePayload) mutatePayload(frame.subarray(header.length, header.length + payloadLength));
+    const crc16 = flacCrc16(frame, 0, frame.length - 2);
+    frame[frame.length - 2] = (crc16 >> 8) & 0xff;
+    frame[frame.length - 1] = crc16 & 0xff;
+    return frame;
+  };
+
+  // Case 1: Four valid 11-byte mono 16-bit constant frames (6 header + 3 subframe + 2 CRC-16)
+  const shortFrames = [0, 1, 2, 3].map((n) =>
+    buildFlacFrame({ frameNumber: n, payloadLength: 3 }),
+  );
+  for (const f of shortFrames) assert.equal(f.length, 11);
+  const shortHead = buildFlacStreamHeader({
+    sampleRate: 48000,
+    channels: 1,
+    totalSamples: 4096 * 4,
+  });
+  const shortBytes = new Uint8Array(shortHead.length + 44);
+  shortBytes.set(shortHead, 0);
+  shortFrames.forEach((f, idx) => shortBytes.set(f, shortHead.length + idx * 11));
+
+  const shortFile = createVirtualSliceFile({
+    name: "short-frames.flac",
+    type: "audio/flac",
+    size: shortBytes.length,
+    readRange: (s, e) => shortBytes.subarray(s, e),
+  });
+  const shortDemuxer = await openFlacDemuxer(shortFile);
+  assert.ok(shortDemuxer);
+  const shortPackets = [];
+  for await (const pkt of shortDemuxer.packets()) shortPackets.push(pkt);
+  assert.deepEqual(
+    shortPackets.map((p) => p.data.length),
+    [11, 11, 11, 11],
+    "short 11-byte FLAC frames must not be merged or skipped",
+  );
+  assert.deepEqual(
+    shortPackets.map((p) => p.timestampUs),
+    [0, 85333, 170667, 256000],
+    "timestamps must derive from 4096 samples @ 48 kHz (85.333 ms per frame)",
+  );
+
+  // Case 2: Two 8201-byte frames with false sync FF F8 00 01 at payload offset 30
+  const frameA = buildFlacFrame({
+    frameNumber: 0,
+    payloadLength: 8201 - 8,
+    mutatePayload(payload) {
+      // offset 30 from frame start = offset 24 inside payload (6-byte header)
+      payload[24] = 0xff;
+      payload[25] = 0xf8;
+      payload[26] = 0x00;
+      payload[27] = 0x01;
+    },
+  });
+  const frameB = buildFlacFrame({ frameNumber: 1, payloadLength: 8201 - 8 });
+  assert.equal(frameA.length, 8201);
+  assert.equal(frameB.length, 8201);
+  const falseSyncHead = buildFlacStreamHeader({
+    sampleRate: 48000,
+    channels: 1,
+    totalSamples: 4096 * 2,
+  });
+  const falseSyncBytes = new Uint8Array(falseSyncHead.length + frameA.length + frameB.length);
+  falseSyncBytes.set(falseSyncHead, 0);
+  falseSyncBytes.set(frameA, falseSyncHead.length);
+  falseSyncBytes.set(frameB, falseSyncHead.length + frameA.length);
+
+  const falseSyncFile = createVirtualSliceFile({
+    name: "false-sync.flac",
+    type: "audio/flac",
+    size: falseSyncBytes.length,
+    readRange: (s, e) => falseSyncBytes.subarray(s, e),
+  });
+  const falseSyncDemuxer = await openFlacDemuxer(falseSyncFile);
+  assert.ok(falseSyncDemuxer);
+  const falseSyncPackets = [];
+  for await (const pkt of falseSyncDemuxer.packets()) falseSyncPackets.push(pkt);
+  assert.deepEqual(
+    falseSyncPackets.map((p) => p.data.length),
+    [8201, 8201],
+    "false sync FF F8 00 01 inside payload must not split the frame",
+  );
+  assert.deepEqual(
+    falseSyncPackets.map((p) => p.timestampUs),
+    [0, 85333],
+    "timestamps must advance by 85,333 us (4096 / 48000 s), not 1,000 us",
+  );
+
+  // Case 3: 4 MiB virtual body without another sync must abort with bounded buffer, not grow to 4 MiB
+  const validStartHeader = buildFlacFrame({ frameNumber: 0, payloadLength: 3 }).subarray(0, 6);
+  const bigHead = buildFlacStreamHeader({
+    sampleRate: 48000,
+    channels: 1,
+    totalSamples: 48000 * 60,
+  });
+  const bigSize = bigHead.length + 4 * 1024 * 1024;
+  let totalReadBytes = 0;
+  const bigNoSyncFile = createVirtualSliceFile({
+    name: "unbounded-body.flac",
+    type: "audio/flac",
+    size: bigSize,
+    readRange(s, e) {
+      totalReadBytes += e - s;
+      const out = new Uint8Array(e - s);
+      for (let i = 0; i < out.length; i++) {
+        const pos = s + i;
+        if (pos < bigHead.length) {
+          out[i] = bigHead[pos];
+        } else if (pos < bigHead.length + validStartHeader.length) {
+          out[i] = validStartHeader[pos - bigHead.length];
+        } else {
+          out[i] = 0x55; // no sync
+        }
+      }
+      return out;
+    },
+  });
+  const bigDemuxer = await openFlacDemuxer(bigNoSyncFile);
+  assert.ok(bigDemuxer);
+  await assert.rejects(async () => {
+    for await (const pkt of bigDemuxer.packets()) {
+      assert.fail(`unexpected FLAC packet of ${pkt.data.length} bytes`);
+    }
+  }, /maximum buffered size/);
+  assert.ok(
+    totalReadBytes <= 1024 * 1024,
+    `FLAC demuxer must stop reading well before 4 MiB; read ${totalReadBytes} bytes`,
+  );
 });
 
 

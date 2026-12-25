@@ -318,7 +318,8 @@ async function decodeAndRenderWithWebAudio(
 
   if (
     probed.durationSeconds !== undefined &&
-    Number.isFinite(probed.durationSeconds)
+    Number.isFinite(probed.durationSeconds) &&
+    probed.durationReliable !== false
   ) {
     if (probed.durationSeconds > maxDurationSeconds) {
       throw formatDurationLimitError(maxDurationSeconds, probed.durationSeconds);
@@ -772,9 +773,11 @@ export async function openMediaChunkStream(
     probed.durationSeconds > 0
       ? probed.durationSeconds
       : undefined;
+  let isDurationReliable = probed.durationReliable !== false;
 
   if (
     resolvedDurationSeconds !== undefined &&
+    isDurationReliable &&
     resolvedDurationSeconds > maxDurationSeconds
   ) {
     throw formatDurationLimitError(maxDurationSeconds, resolvedDurationSeconds);
@@ -850,6 +853,7 @@ export async function openMediaChunkStream(
       probed,
       onDurationResolved: (seconds) => {
         resolvedDurationSeconds = seconds;
+        isDurationReliable = true;
       },
     });
     activeIterator = fallback;
@@ -885,10 +889,12 @@ export async function openMediaChunkStream(
       }
     },
     getDecodedDurationSeconds() {
-      if (resolvedDurationSeconds !== undefined) {
+      if (resolvedDurationSeconds !== undefined && isDurationReliable) {
         return resolvedDurationSeconds;
       }
-      return maxEndSample > 0 ? maxEndSample / targetSampleRate : undefined;
+      return maxEndSample > 0
+        ? maxEndSample / targetSampleRate
+        : resolvedDurationSeconds;
     },
   };
 }
