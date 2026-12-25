@@ -63,6 +63,7 @@ export type RecordsImportParams = {
 type QueuedRecordsSegment = QueuedSegmentItem & {
   persistedPromise: Promise<boolean>;
   persisted?: boolean;
+  attempts: number;
 };
 
 type FlushOnceResult = {
@@ -233,6 +234,13 @@ export async function runRecordsMediaImport(
   let activeFlush: Promise<FlushOnceResult> | null = null;
   let lastSaveError: unknown;
 
+  const hasRetryableItems = (targets?: ReadonlySet<string>): boolean =>
+    [...saveQueue.values()].some(
+      (item) =>
+        (!targets || targets.has(item.segment.id)) &&
+        item.attempts < saveMaxAttempts,
+    );
+
   const hasUnacknowledgedSave = (id: string): boolean =>
     saveQueue.has(id) ||
     recoverablePendingIds.has(id) ||
@@ -309,6 +317,7 @@ export async function runRecordsMediaImport(
         version,
         seq,
         persistedPromise: Promise.resolve(false),
+        attempts: 0,
       };
       item.persistedPromise = trackJournalOp(
         (async () => {
@@ -348,6 +357,9 @@ export async function runRecordsMediaImport(
     if (!saveQueue.size || signal.aborted) {
       return { ok: true, progressed: false };
     }
+    if (!hasRetryableItems()) {
+      return { ok: false, progressed: false, error: lastSaveError };
+    }
     const task = (async (): Promise<FlushOnceResult> => {
       try {
         await Promise.all(
@@ -362,14 +374,24 @@ export async function runRecordsMediaImport(
             if (signal.aborted) {
               throw new DOMException("The operation was aborted.", "AbortError");
             }
-            await api(
-              `/api/classrooms/${encodeURIComponent(targetClassroomId)}/segments`,
-              {
-                method: "POST",
-                signal,
-                body: JSON.stringify({ segments: batchSegments }),
-              },
-            );
+            const attemptedItems = batchSegments
+              .map((seg) => saveQueue.get(seg.id))
+              .filter((item): item is QueuedRecordsSegment => Boolean(item));
+            try {
+              await api(
+                `/api/classrooms/${encodeURIComponent(targetClassroomId)}/segments`,
+                {
+                  method: "POST",
+                  signal,
+                  body: JSON.stringify({ segments: batchSegments }),
+                },
+              );
+            } catch (err) {
+              for (const item of attemptedItems) {
+                item.attempts += 1;
+              }
+              throw err;
+            }
           },
           onAck: async (item) => {
             const queued = item as QueuedRecordsSegment;
@@ -459,16 +481,23 @@ export async function runRecordsMediaImport(
     const hasPendingTargets = () =>
       [...saveQueue.keys()].some((id) => !targets || targets.has(id));
 
-    for (let attempt = 0; attempt < saveMaxAttempts; attempt++) {
-      if (signal.aborted) return false;
-      if (!hasPendingTargets()) return true;
+    let backoffAttempt = 0;
+    while (!signal.aborted && hasPendingTargets()) {
+      if (activeFlush) {
+        await activeFlush;
+        if (signal.aborted) return false;
+        if (!hasPendingTargets()) return true;
+      }
+      if (!hasRetryableItems(targets)) return false;
 
       let attemptError: unknown;
+      let sawFlushFailure = false;
       const drained = await drainSaves(
         () => saveQueue,
         async () => {
           const outcome = await flushOnce();
           if (!outcome.ok) {
+            sawFlushFailure = true;
             attemptError = outcome.error;
             return false;
           }
@@ -480,12 +509,13 @@ export async function runRecordsMediaImport(
 
       if (drained || !hasPendingTargets()) return true;
       if (signal.aborted) return false;
-      if (attempt + 1 >= saveMaxAttempts) return false;
+      if (!sawFlushFailure) return false;
+      if (!hasRetryableItems(targets)) return false;
       if (attemptError !== undefined && !isRetryableSaveError(attemptError)) {
         return false;
       }
 
-      const delay = computeBackoffDelay(attempt, {
+      const delay = computeBackoffDelay(backoffAttempt++, {
         baseDelayMs: saveBaseDelayMs,
         maxDelayMs: saveMaxDelayMs,
       });
@@ -654,7 +684,7 @@ export async function runRecordsMediaImport(
   });
 
   const flushTimer = setInterval(() => {
-    if (!signal.aborted && saveQueue.size > 0) {
+    if (!signal.aborted && hasRetryableItems()) {
       void flushOnce();
     }
   }, saveFlushIntervalMs);
@@ -664,6 +694,9 @@ export async function runRecordsMediaImport(
     translator.dispose();
   };
   signal.addEventListener("abort", onAbort, { once: true });
+
+  let saveExhaustedError: unknown = null;
+  let completedResult: ImportRunResult | null = null;
 
   try {
     const summary = await transcribeMediaChunks({
@@ -763,34 +796,46 @@ export async function runRecordsMediaImport(
       finalCounts.queuedSegments === 0 &&
       finalCounts.unpersistedSegments > 0
     ) {
-      throw lastSaveError ?? new Error("保存片段失败。");
+      saveExhaustedError = lastSaveError ?? new Error("保存片段失败。");
+      finished = true;
+      onProgress({
+        phase: "error",
+        durationSeconds: decoded.durationSeconds,
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+        classroomId,
+        ...finalCounts,
+        preview: latestPreview,
+      });
+    } else {
+      const finalPhase: "completed" | "partial" | "cancelled" = cancelled
+        ? "cancelled"
+        : finalCounts.queuedSegments > 0 ||
+            finalCounts.failedTranslations > 0 ||
+            finalCounts.unpersistedSegments > 0
+          ? "partial"
+          : "completed";
+
+      finished = true;
+      onProgress({
+        phase: finalPhase,
+        durationSeconds: decoded.durationSeconds,
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+        classroomId,
+        ...finalCounts,
+        preview: latestPreview,
+      });
+
+      completedResult = {
+        classroomId,
+        phase: finalPhase,
+        ...finalCounts,
+        cancelled,
+      };
     }
-    const finalPhase: "completed" | "partial" | "cancelled" = cancelled
-      ? "cancelled"
-      : finalCounts.queuedSegments > 0 ||
-          finalCounts.failedTranslations > 0 ||
-          finalCounts.unpersistedSegments > 0
-        ? "partial"
-        : "completed";
-
-    finished = true;
-    onProgress({
-      phase: finalPhase,
-      durationSeconds: decoded.durationSeconds,
-      completedChunks: summary.completedChunks,
-      currentChunk: summary.completedChunks,
-      totalChunks: summary.totalChunks,
-      classroomId,
-      ...finalCounts,
-      preview: latestPreview,
-    });
-
-    return {
-      classroomId,
-      phase: finalPhase,
-      ...finalCounts,
-      cancelled,
-    };
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
       translator.dispose();
@@ -844,4 +889,9 @@ export async function runRecordsMediaImport(
       activeJournal.close();
     }
   }
+
+  if (saveExhaustedError !== null) {
+    throw saveExhaustedError;
+  }
+  return completedResult!;
 }

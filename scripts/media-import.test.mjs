@@ -1838,4 +1838,360 @@ test("runRecordsMediaImport drains pending draft saves with retry before refinem
   }
 });
 
+test("runRecordsMediaImport enforces bounded per-revision retry budget and reports late success vs persistent 503 accurately with IndexedDB disabled", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  const env = createFakeAudioEnv(2);
+  const saveRetry = {
+    maxAttempts: 4,
+    baseDelayMs: 2,
+    maxDelayMs: 2,
+    flushIntervalMs: 60_000,
+  };
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    // 1. Late success on the final allowed retry attempt for the translated revision:
+    //    must resolve with phase="completed", savedSegments=1, queuedSegments=0, unpersistedSegments=0.
+    const lateEvents = [];
+    const lateAttemptsByRevision = new Map();
+    let lateTotalPosts = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-late-ok", title: "Late Success" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Late retry recovers before exhaustion." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "末次重试恢复成功。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-late-ok/segments") {
+        lateTotalPosts++;
+        const payload = JSON.parse(init.body);
+        const rev = payload.segments[0]?.chinese ? "draft" : "english";
+        const count = (lateAttemptsByRevision.get(rev) ?? 0) + 1;
+        lateAttemptsByRevision.set(rev, count);
+        if (rev === "draft" && count === saveRetry.maxAttempts) {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const lateResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Late Success",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: (ev) => lateEvents.push(ev),
+      saveRetry,
+    });
+
+    assert.equal(lateAttemptsByRevision.get("draft"), saveRetry.maxAttempts);
+    assert.ok(
+      lateTotalPosts <= 1 + saveRetry.maxAttempts,
+      `expected bounded POST count, saw ${lateTotalPosts}`,
+    );
+    assert.equal(lateResult.phase, "completed");
+    assert.equal(lateResult.savedSegments, 1);
+    assert.equal(lateResult.queuedSegments, 0);
+    assert.equal(lateResult.unpersistedSegments, 0);
+    assert.equal(lateResult.failedTranslations, 0);
+    const lateFinal = lateEvents.at(-1);
+    assert.equal(lateFinal?.phase, "completed");
+    assert.equal(lateFinal?.savedSegments, 1);
+    assert.equal(lateFinal?.queuedSegments, 0);
+    assert.equal(lateFinal?.unpersistedSegments, 0);
+
+    // 2. Five 503s followed by a 6th 200 must NOT trigger a second drain in catch:
+    //    budget exhausts within <= 5 POSTs (<= 4 for draft revision), never hits the 6th POST,
+    //    and reports phase="error" with savedSegments=0, queuedSegments=0, unpersistedSegments=1.
+    const reproEvents = [];
+    const reproAttemptsByRevision = new Map();
+    let reproTotalPosts = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-repro-503", title: "Bounded 503" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Bounded retry stops before a second drain." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "有界重试不应触发二次排空。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-repro-503/segments") {
+        reproTotalPosts++;
+        const payload = JSON.parse(init.body);
+        const rev = payload.segments[0]?.chinese ? "draft" : "english";
+        reproAttemptsByRevision.set(
+          rev,
+          (reproAttemptsByRevision.get(rev) ?? 0) + 1,
+        );
+        if (reproTotalPosts <= 5) {
+          return new Response(JSON.stringify({ error: "offline" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Bounded 503",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => reproEvents.push(ev),
+          saveRetry,
+        }),
+      /offline|503/i,
+    );
+
+    assert.ok(
+      reproTotalPosts <= 5,
+      `expected no duplicate catch drain (<= 5 POSTs), saw ${reproTotalPosts}`,
+    );
+    assert.equal(
+      reproAttemptsByRevision.get("draft"),
+      saveRetry.maxAttempts,
+      "draft revision must receive exact maxAttempts budget",
+    );
+    const reproFinal = reproEvents.at(-1);
+    assert.equal(reproFinal?.phase, "error");
+    assert.equal(reproFinal?.savedSegments, 0);
+    assert.equal(reproFinal?.queuedSegments, 0);
+    assert.equal(reproFinal?.unpersistedSegments, 1);
+
+    // 3. Single revision (translation fails) with persistent 503s: exact maxAttempts (4) POSTs.
+    const singleRevEvents = [];
+    let singleRevPosts = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-single-503", title: "Single Revision 503" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Single revision persistent 503." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-single-503/segments") {
+        singleRevPosts++;
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Single Revision 503",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => singleRevEvents.push(ev),
+          saveRetry,
+        }),
+      /offline|503/i,
+    );
+
+    assert.equal(
+      singleRevPosts,
+      saveRetry.maxAttempts,
+      `expected exact ${saveRetry.maxAttempts} POSTs for a single revision, saw ${singleRevPosts}`,
+    );
+    const singleRevFinal = singleRevEvents.at(-1);
+    assert.equal(singleRevFinal?.phase, "error");
+    assert.equal(singleRevFinal?.savedSegments, 0);
+    assert.equal(singleRevFinal?.queuedSegments, 0);
+    assert.equal(singleRevFinal?.unpersistedSegments, 1);
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport preserves real transcription exceptions while draining earlier chunks within retry budget", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+  const saveRetry = {
+    maxAttempts: 4,
+    baseDelayMs: 2,
+    maxDelayMs: 2,
+    flushIntervalMs: 60_000,
+  };
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    let transcribeCalls = 0;
+    let segmentPosts = 0;
+    const events = [];
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-transcribe-err", title: "Transcribe Error" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Chunk one completes before chunk two fails." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ error: "Invalid audio payload on chunk 2" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "第一段在第二段失败前完成。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-transcribe-err/segments") {
+        segmentPosts++;
+        // Fail first POST with transient 503, succeed on retry during catch drain.
+        if (segmentPosts === 1) {
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Transcribe Error",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+          saveRetry,
+        }),
+      /Invalid audio payload on chunk 2/,
+    );
+
+    assert.equal(transcribeCalls, 2);
+    assert.ok(segmentPosts >= 2, `expected retry save for chunk 1, saw ${segmentPosts}`);
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "error");
+    assert.equal(finalEvent?.savedSegments, 1);
+    assert.equal(finalEvent?.queuedSegments, 0);
+    assert.equal(finalEvent?.unpersistedSegments, 0);
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
 
