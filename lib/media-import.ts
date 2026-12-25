@@ -1370,6 +1370,7 @@ export type ChunkedMediaImportSession = {
   hasImportedSegments: () => boolean;
   getCounts: (options?: { includeInFlight?: boolean }) => ImportCounts;
   isPartial: (counts: ImportCounts) => boolean;
+  getTerminalError?: (counts: ImportCounts) => unknown;
   finishTranslation: () => Promise<unknown>;
   drainSaves: () => Promise<unknown>;
   finalizePendingSaves?: () => void | Promise<void>;
@@ -1445,6 +1446,8 @@ export async function runChunkedMediaImport(
   let currentChunk = 0;
   let totalChunks = 0;
   let transcribingDone = false;
+  let terminalError: unknown = null;
+  let completedResult: ImportRunResult | undefined;
 
   const getDurationSeconds = (): number | undefined =>
     decoded ? decoded.durationSeconds : mediaStream?.getDecodedDurationSeconds();
@@ -1614,37 +1617,63 @@ export async function runChunkedMediaImport(
       }
     }
 
-    const cancelled = summary.cancelled || signal.aborted;
-    if (cancelled) {
+    const cancelledBeforeFinalize = summary.cancelled || signal.aborted;
+    if (cancelledBeforeFinalize) {
       activeSession.disposeTranslator();
     }
     await activeSession.finalizePendingSaves?.();
-    const finalCounts = activeSession.getCounts({ includeInFlight: false });
-    const finalPhase: "completed" | "partial" | "cancelled" = cancelled
-      ? "cancelled"
-      : activeSession.isPartial(finalCounts)
-        ? "partial"
-        : "completed";
-
-    if (cancelled && activeSession.onAbortProgress) {
-      activeSession.onAbortProgress({
-        counts: finalCounts,
-        preview: activeSession.getPreview?.(),
-      });
-    } else {
-      emit(finalPhase, finalCounts, {
-        completedChunks: summary.completedChunks,
-        currentChunk: summary.completedChunks,
-        totalChunks: summary.totalChunks,
-      });
+    const cancelled = cancelledBeforeFinalize || signal.aborted;
+    if (cancelled && !cancelledBeforeFinalize) {
+      activeSession.disposeTranslator();
     }
+    const finalCounts = activeSession.getCounts({ includeInFlight: false });
+    const candidateError = !cancelled
+      ? activeSession.getTerminalError?.(finalCounts)
+      : undefined;
+    if (candidateError !== undefined && candidateError !== null) {
+      terminalError = candidateError;
+      if (activeSession.onError) {
+        activeSession.onError({
+          error: candidateError,
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          counts: finalCounts,
+          preview: activeSession.getPreview?.(),
+        });
+      } else {
+        emit("error", finalCounts, {
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          totalChunks: summary.totalChunks,
+        });
+      }
+    } else {
+      const finalPhase: "completed" | "partial" | "cancelled" = cancelled
+        ? "cancelled"
+        : activeSession.isPartial(finalCounts)
+          ? "partial"
+          : "completed";
 
-    return {
-      classroomId: activeSession.classroomId,
-      phase: finalPhase,
-      ...finalCounts,
-      cancelled,
-    };
+      if (cancelled && activeSession.onAbortProgress) {
+        activeSession.onAbortProgress({
+          counts: finalCounts,
+          preview: activeSession.getPreview?.(),
+        });
+      } else {
+        emit(finalPhase, finalCounts, {
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          totalChunks: summary.totalChunks,
+        });
+      }
+
+      completedResult = {
+        classroomId: activeSession.classroomId,
+        phase: finalPhase,
+        ...finalCounts,
+        cancelled,
+      };
+    }
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
       session?.disposeTranslator();
@@ -1685,4 +1714,9 @@ export async function runChunkedMediaImport(
     await mediaStream?.close();
     await session?.cleanup?.();
   }
+
+  if (terminalError !== null) {
+    throw terminalError;
+  }
+  return completedResult!;
 }
