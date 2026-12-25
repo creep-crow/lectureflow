@@ -3057,5 +3057,111 @@ test("flushSegmentBatch isEligible skips exhausted items while preserving full-q
   assert.equal(queue.has("seg-c"), false);
 });
 
+test("runRecordsMediaImport waits for entire local acknowledgement phase of an already-successful batch on cancellation", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(20);
+  const rawJournal = createSegmentJournal(null);
+  const controller = new AbortController();
+
+  let ackCalls = 0;
+  let abortedDuringFirstAck = false;
+  const journal = {
+    ...rawJournal,
+    async ackPending(classroomId, segmentId, version) {
+      ackCalls++;
+      if (ackCalls === 1) {
+        setTimeout(() => {
+          abortedDuringFirstAck = true;
+          controller.abort();
+        }, 1);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      return rawJournal.ackPending(classroomId, segmentId, version);
+    },
+  };
+
+  try {
+    let chunkIdx = 0;
+    const postOffsets = [];
+    const events = [];
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-cancel-ack-phase", title: "Cancel Ack Phase" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        if (idx === 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return new Response(
+          JSON.stringify({ text: `Short transcript ${idx + 1}.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-cancel-ack-phase/segments") {
+        const payload = JSON.parse(init.body);
+        postOffsets.push(payload.segments.map((s) => s.offset_ms));
+        if (postOffsets.length === 1) {
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cancel Ack Phase",
+      settings: baseImportSettings,
+      signal: controller.signal,
+      onProgress: (ev) => events.push(ev),
+      journal,
+    });
+
+    assert.equal(abortedDuringFirstAck, true, "expected abort during first ackPending");
+    assert.deepEqual(postOffsets, [[0], [0, 17000]]);
+    assert.equal(ackCalls, 2, "expected both segments in the 200 batch to be acknowledged");
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.savedSegments, 2);
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.transcribedSegments, 2);
+    assert.equal(events.at(-1)?.phase, "cancelled");
+    assert.equal(events.at(-1)?.savedSegments, 2);
+    assert.equal(events.at(-1)?.queuedSegments, 0);
+    assert.deepEqual(
+      await journal.listAllPending(),
+      [],
+      "journal pending list must be empty when both segments were acknowledged",
+    );
+  } finally {
+    rawJournal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
 
 

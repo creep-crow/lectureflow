@@ -127,6 +127,37 @@ export async function runRecordsMediaImport(
         });
         return op;
       };
+      const pendingAckPhases = new Set<Promise<unknown>>();
+      const trackAckPhase = (op: Promise<unknown>) => {
+        pendingAckPhases.add(op);
+        void op.finally(() => {
+          pendingAckPhases.delete(op);
+        });
+      };
+      let ackPhaseHandoff: Promise<void> | null = null;
+      let resolveAckPhaseHandoff: (() => void) | null = null;
+      const clearAckPhaseHandoff = () => {
+        resolveAckPhaseHandoff?.();
+        ackPhaseHandoff = null;
+        resolveAckPhaseHandoff = null;
+      };
+      const waitForLocalAcks = async () => {
+        while (
+          ackPhaseHandoff ||
+          pendingAckPhases.size > 0 ||
+          journalOps.size > 0
+        ) {
+          if (ackPhaseHandoff) {
+            await ackPhaseHandoff;
+          }
+          if (pendingAckPhases.size > 0) {
+            await Promise.allSettled([...pendingAckPhases]);
+          }
+          if (journalOps.size > 0) {
+            await Promise.allSettled([...journalOps]);
+          }
+        }
+      };
       let nextVersion = 0;
       let nextSeq = 0;
       const seqById = new Map<string, number>();
@@ -336,6 +367,10 @@ export async function runRecordsMediaImport(
                       body: JSON.stringify({ segments: batchSegments }),
                     },
                   );
+                  clearAckPhaseHandoff();
+                  ackPhaseHandoff = new Promise<void>((resolve) => {
+                    resolveAckPhaseHandoff = resolve;
+                  });
                 } catch (err) {
                   if (!isAbortError(err) && !signal.aborted) {
                     for (const item of attemptedItems) {
@@ -344,6 +379,10 @@ export async function runRecordsMediaImport(
                   }
                   throw err;
                 }
+              },
+              onAckPhase: (ackPromise) => {
+                trackAckPhase(ackPromise);
+                clearAckPhaseHandoff();
               },
               onAck: async (item) => {
                 const queued = item as QueuedRecordsSegment;
@@ -424,6 +463,7 @@ export async function runRecordsMediaImport(
             lastSaveError = err;
             return { ok: false, progressed: false, error: err };
           } finally {
+            clearAckPhaseHandoff();
             activeFlush = null;
           }
         })();
@@ -490,9 +530,7 @@ export async function runRecordsMediaImport(
             remaining.map((item) => item.persistedPromise),
           );
         }
-        if (journalOps.size > 0) {
-          await Promise.allSettled([...journalOps]);
-        }
+        await waitForLocalAcks();
         inFlightSaveIds.clear();
         for (const item of saveQueue.values()) {
           if (latestVersionById.get(item.segment.id) !== item.version) continue;
@@ -723,9 +761,7 @@ export async function runRecordsMediaImport(
           signal.removeEventListener("abort", onAbort);
           translator.dispose();
           pool.dispose?.();
-          if (journalOps.size > 0) {
-            await Promise.allSettled([...journalOps]);
-          }
+          await waitForLocalAcks();
           if (ownsJournal) {
             journalClosed = true;
             activeJournal.close();
