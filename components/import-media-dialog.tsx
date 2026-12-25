@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { formatTime } from "@/lib/classroom-types";
 import { toRecoveryError } from "@/lib/classroom-client";
+import type { MissingConnectionKeys } from "@/lib/connection-preferences";
 import {
   IMPORT_CHUNK_SECONDS,
   MAX_IMPORT_DURATION_SECONDS,
@@ -42,7 +43,7 @@ export type ImportMediaDialogProps = {
   appendCurrentDisabledReason?: string;
   canCreateNew?: boolean;
   createNewDisabledReason?: string;
-  missingGeminiKey?: boolean;
+  missingConnectionKeys?: MissingConnectionKeys | null;
   onOpenSettings?: () => void;
   resolvePreviewChinese?: (segmentId: string) => string | undefined;
   onRunImport: (params: {
@@ -131,7 +132,18 @@ function buildOutcomeBreakdown(progress: ImportProgressState): string[] {
   return parts;
 }
 
-export function progressStatusCopy(progress: ImportProgressState): string {
+export function progressStatusCopy(
+  progress: ImportProgressState,
+  isCancelling = false,
+): string {
+  if (
+    isCancelling &&
+    (progress.phase === "decoding" ||
+      progress.phase === "transcribing" ||
+      progress.phase === "translating")
+  ) {
+    return "正在取消导入，等待当前请求中止并保存已完成片段…";
+  }
   switch (progress.phase) {
     case "decoding":
       return "正在浏览器本地解析音频并准备流式分段（16 kHz 单声道）…";
@@ -216,6 +228,67 @@ export function resolveEffectiveImportDestination(
   return destination;
 }
 
+export function missingKeysNotice(
+  missing?: MissingConnectionKeys | null,
+): { banner: string; startError: string } | null {
+  if (!missing || (!missing.gemini && !missing.translation)) return null;
+  if (missing.gemini && missing.translation) {
+    return {
+      banner:
+        "尚未配置 Gemini API Key 和翻译 API Key，配置后即可开始本地解码、转写与中文翻译。",
+      startError:
+        "请先在连接设置中配置 Gemini API Key 和翻译 API Key，再导入音视频文件。",
+    };
+  }
+  if (missing.gemini) {
+    return {
+      banner: "尚未配置 Gemini API Key，配置后即可开始本地解码与转写。",
+      startError:
+        "请先在连接设置中配置 Gemini API Key，再导入音视频文件。",
+    };
+  }
+  return {
+    banner: "尚未配置翻译 API Key，配置后即可在转写时同步生成中文译文。",
+    startError:
+      "请先在连接设置中配置翻译 API Key，再导入音视频文件。",
+  };
+}
+
+export function shouldShowDestinationToggle(
+  canAppendCurrent: boolean,
+  appendCurrentDisabledReason?: string,
+): boolean {
+  return Boolean(canAppendCurrent || appendCurrentDisabledReason);
+}
+
+export type PartialRecoveryState = {
+  classroomId: string;
+  savedSegments: number;
+  queuedSegments: number;
+};
+
+export function resolvePartialRecovery(
+  progress: ImportProgressState,
+  lastResult: ImportRunResult | null,
+): PartialRecoveryState | null {
+  if (progress.phase !== "cancelled" && progress.phase !== "error") {
+    return null;
+  }
+  const classroomId = lastResult?.classroomId ?? progress.classroomId;
+  const savedSegments = Math.max(
+    progress.savedSegments,
+    lastResult?.savedSegments ?? 0,
+  );
+  const queuedSegments = Math.max(
+    progress.queuedSegments,
+    lastResult?.queuedSegments ?? 0,
+  );
+  if (!classroomId || (savedSegments <= 0 && queuedSegments <= 0)) {
+    return null;
+  }
+  return { classroomId, savedSegments, queuedSegments };
+}
+
 export function ImportMediaDialog({
   open,
   onOpenChange,
@@ -224,7 +297,7 @@ export function ImportMediaDialog({
   appendCurrentDisabledReason,
   canCreateNew = true,
   createNewDisabledReason,
-  missingGeminiKey = false,
+  missingConnectionKeys = null,
   onOpenSettings,
   resolvePreviewChinese,
   onRunImport,
@@ -242,6 +315,7 @@ export function ImportMediaDialog({
   const [errorMessage, setErrorMessage] = useState("");
   const [progress, setProgress] = useState<ImportProgressState>(INITIAL_PROGRESS);
   const [lastResult, setLastResult] = useState<ImportRunResult | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -254,6 +328,13 @@ export function ImportMediaDialog({
     progress.phase === "decoding" ||
     progress.phase === "transcribing" ||
     progress.phase === "translating";
+  const importBusy = isRunning || isCancelling;
+  const missingKeysCopy = missingKeysNotice(missingConnectionKeys);
+  const hasMissingKeys = Boolean(missingKeysCopy);
+  const showDestinationToggle = shouldShowDestinationToggle(
+    canAppendCurrent,
+    appendCurrentDisabledReason,
+  );
   const effectiveDestination = resolveEffectiveImportDestination(
     destination,
     canCreateNew,
@@ -277,13 +358,14 @@ export function ImportMediaDialog({
     setErrorMessage("");
     setProgress(INITIAL_PROGRESS);
     setLastResult(null);
+    setIsCancelling(false);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
   }
 
   function handleOpenChange(nextOpen: boolean) {
-    if (!nextOpen && isRunning) {
+    if (!nextOpen && importBusy) {
       return;
     }
     if (!nextOpen) {
@@ -293,7 +375,7 @@ export function ImportMediaDialog({
   }
 
   function acceptFile(file: File | null | undefined) {
-    if (!file || isRunning) return;
+    if (!file || importBusy) return;
     const validation = validateMediaFile(file);
     if (!validation.ok) {
       setErrorMessage(validation.error);
@@ -307,10 +389,16 @@ export function ImportMediaDialog({
     setLastResult(null);
   }
 
+  function handleCancelClick() {
+    if (!isRunning || isCancelling) return;
+    setIsCancelling(true);
+    onCancelImport();
+  }
+
   async function handleStartImport() {
-    if (!selectedFile || isRunning) return;
-    if (missingGeminiKey) {
-      setErrorMessage("请先在连接设置中配置 Gemini API Key，再导入音视频文件。");
+    if (!selectedFile || importBusy) return;
+    if (missingKeysCopy) {
+      setErrorMessage(missingKeysCopy.startError);
       return;
     }
     if (createNewBlocked) {
@@ -327,6 +415,7 @@ export function ImportMediaDialog({
     }
     setErrorMessage("");
     setLastResult(null);
+    setIsCancelling(false);
     setProgress({
       ...INITIAL_PROGRESS,
       phase: "decoding",
@@ -339,22 +428,22 @@ export function ImportMediaDialog({
         destination: effectiveDestination,
         onProgress: (event) => {
           if (!mountedRef.current) return;
-          setProgress({
+          setProgress((prev) => ({
             phase: event.phase,
-            durationSeconds: event.durationSeconds,
+            durationSeconds: event.durationSeconds ?? prev.durationSeconds,
             completedChunks: event.completedChunks,
             currentChunk: event.currentChunk,
             totalChunks: event.totalChunks,
             retrying: event.retrying,
-            classroomId: event.classroomId,
+            classroomId: event.classroomId ?? prev.classroomId,
             savedSegments: event.savedSegments,
             queuedSegments: event.queuedSegments ?? 0,
             failedTranslations: event.failedTranslations ?? 0,
             unpersistedTranslations: event.unpersistedTranslations ?? 0,
             unpersistedSegments: event.unpersistedSegments ?? 0,
             transcribedSegments: event.transcribedSegments ?? event.savedSegments,
-            preview: event.preview,
-          });
+            preview: event.preview ?? prev.preview,
+          }));
         },
       });
       if (!mountedRef.current) return;
@@ -392,12 +481,17 @@ export function ImportMediaDialog({
       setProgress((prev) =>
         prev.phase === "error" ? prev : { ...prev, phase: "error" },
       );
+    } finally {
+      if (mountedRef.current) {
+        setIsCancelling(false);
+      }
     }
   }
 
   const percent = computeProgressPercent(progress);
-  const statusText = progressStatusCopy(progress);
+  const statusText = progressStatusCopy(progress, isCancelling);
   const warningNotice = progressWarningNotice(progress);
+  const partialRecovery = resolvePartialRecovery(progress, lastResult);
   const showProgress = progress.phase !== "idle";
   const showStatusMetrics =
     showProgress &&
@@ -419,21 +513,38 @@ export function ImportMediaDialog({
 
   const startDisabled =
     !selectedFile ||
-    isRunning ||
+    importBusy ||
+    hasMissingKeys ||
     createNewBlocked ||
     appendCurrentBlocked ||
     (effectiveDestination === "new" && !title.trim());
+
+  const retryButtonLabel =
+    progress.phase === "error" || progress.phase === "cancelled"
+      ? effectiveDestination === "new"
+        ? "重新导入（新建课堂）"
+        : "重新导入"
+      : "开始导入";
+
+  const partialRecoveryHint =
+    progress.phase === "error" && partialRecovery
+      ? `已保留 ${partialRecovery.savedSegments + partialRecovery.queuedSegments} 段内容。${
+          effectiveDestination === "new"
+            ? "点击“重新导入（新建课堂）”将创建新课堂，建议先查看已保留内容。"
+            : "建议先查看已保留内容。"
+        }`
+      : "";
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         className="import-dialog"
-        showCloseButton={!isRunning}
+        showCloseButton={!importBusy}
         onEscapeKeyDown={(e) => {
-          if (isRunning) e.preventDefault();
+          if (importBusy) e.preventDefault();
         }}
         onPointerDownOutside={(e) => {
-          if (isRunning) e.preventDefault();
+          if (importBusy) e.preventDefault();
         }}
       >
         <div className="import-dialog-header">
@@ -450,7 +561,7 @@ export function ImportMediaDialog({
             accept={MEDIA_FILE_ACCEPT}
             className="sr-only"
             aria-label="选择本地音视频文件"
-            disabled={isRunning}
+            disabled={importBusy}
             onChange={(e) => {
               acceptFile(e.target.files?.[0]);
               e.target.value = "";
@@ -520,7 +631,7 @@ export function ImportMediaDialog({
               <button
                 type="button"
                 className="import-replace-btn"
-                disabled={isRunning}
+                disabled={importBusy}
                 onClick={() => fileInputRef.current?.click()}
               >
                 更换文件
@@ -543,59 +654,63 @@ export function ImportMediaDialog({
                     ? currentClassroomTitle
                     : title
                 }
-                disabled={isRunning || effectiveDestination === "current"}
+                disabled={importBusy || effectiveDestination === "current"}
                 onChange={(e) => setTitle(e.target.value)}
               />
             </label>
 
             <div className="import-destination-row">
               <span className="import-destination-label">导入位置</span>
-              <div
-                className="import-segment-control"
-                role="group"
-                aria-label="导入位置"
-              >
-                <button
-                  type="button"
-                  className={
-                    "import-segment-btn " +
-                    (effectiveDestination === "new" ? "is-active" : "")
-                  }
-                  aria-pressed={effectiveDestination === "new"}
-                  disabled={isRunning || !canCreateNew}
-                  title={!canCreateNew ? transitionGuardMessage : undefined}
-                  onClick={() => {
-                    if (canCreateNew) setDestination("new");
-                  }}
+              {showDestinationToggle ? (
+                <div
+                  className="import-segment-control"
+                  role="group"
+                  aria-label="导入位置"
                 >
-                  新建课堂
-                </button>
-                <button
-                  type="button"
-                  className={
-                    "import-segment-btn " +
-                    (effectiveDestination === "current" ? "is-active" : "")
-                  }
-                  aria-pressed={effectiveDestination === "current"}
-                  disabled={isRunning || !canAppendCurrent}
-                  title={
-                    canAppendCurrent
-                      ? `追加到当前课堂：${currentClassroomTitle || ""}`
-                      : appendGuardMessage
-                  }
-                  onClick={() => {
-                    if (canAppendCurrent) setDestination("current");
-                  }}
-                >
-                  追加到当前课堂
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    className={
+                      "import-segment-btn " +
+                      (effectiveDestination === "new" ? "is-active" : "")
+                    }
+                    aria-pressed={effectiveDestination === "new"}
+                    disabled={importBusy || !canCreateNew}
+                    title={!canCreateNew ? transitionGuardMessage : undefined}
+                    onClick={() => {
+                      if (canCreateNew) setDestination("new");
+                    }}
+                  >
+                    新建课堂
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      "import-segment-btn " +
+                      (effectiveDestination === "current" ? "is-active" : "")
+                    }
+                    aria-pressed={effectiveDestination === "current"}
+                    disabled={importBusy || !canAppendCurrent}
+                    title={
+                      canAppendCurrent
+                        ? `追加到当前课堂：${currentClassroomTitle || ""}`
+                        : appendGuardMessage
+                    }
+                    onClick={() => {
+                      if (canAppendCurrent) setDestination("current");
+                    }}
+                  >
+                    追加到当前课堂
+                  </button>
+                </div>
+              ) : (
+                <span className="import-destination-badge">新建课堂</span>
+              )}
             </div>
           </div>
 
           {/* Classroom Transition Guard Notice */}
           {(createNewBlocked || appendCurrentBlocked) &&
-            !isRunning &&
+            !importBusy &&
             !errorMessage && (
               <div className="import-alert is-warning" role="status">
                 <AlertCircle size={16} aria-hidden="true" />
@@ -611,12 +726,12 @@ export function ImportMediaDialog({
               </div>
             )}
 
-          {/* Missing Gemini Key Notice */}
-          {missingGeminiKey && !errorMessage && (
+          {/* Missing Connection Keys Notice */}
+          {missingKeysCopy && !errorMessage && (
             <div className="import-alert is-warning" role="status">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
-                <span>尚未配置 Gemini API Key，配置后即可开始本地解码与转写。</span>
+                <span>{missingKeysCopy.banner}</span>
                 {onOpenSettings && (
                   <button
                     type="button"
@@ -639,8 +754,11 @@ export function ImportMediaDialog({
             <div className="import-alert is-error" role="alert">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
-                <span>{errorMessage}</span>
-                {missingGeminiKey && onOpenSettings && (
+                <span>
+                  {errorMessage}
+                  {partialRecoveryHint ? ` ${partialRecoveryHint}` : ""}
+                </span>
+                {hasMissingKeys && onOpenSettings && (
                   <button
                     type="button"
                     className="import-alert-action"
@@ -685,7 +803,14 @@ export function ImportMediaDialog({
                   )}
                   <span>{statusText}</span>
                 </span>
-                <span className="import-progress-percent">{percent}%</span>
+                <span
+                  className={
+                    "import-progress-percent" +
+                    (progress.phase === "error" ? " is-error" : "")
+                  }
+                >
+                  {percent}%
+                </span>
               </div>
               <div
                 className="import-progress-track"
@@ -767,9 +892,21 @@ export function ImportMediaDialog({
               <button
                 type="button"
                 className="outline-btn import-cancel-btn"
-                onClick={onCancelImport}
+                disabled={isCancelling}
+                onClick={handleCancelClick}
               >
-                取消导入
+                {isCancelling ? (
+                  <>
+                    <Loader2
+                      size={14}
+                      className="import-spinner"
+                      aria-hidden="true"
+                    />
+                    正在取消并清理…
+                  </>
+                ) : (
+                  "取消导入"
+                )}
               </button>
             ) : progress.phase === "completed" ||
               progress.phase === "partial" ? (
@@ -801,23 +938,6 @@ export function ImportMediaDialog({
               </>
             ) : (
               <>
-                {progress.phase === "cancelled" &&
-                  onOpenClassroom &&
-                  lastResult?.classroomId &&
-                  (lastResult.savedSegments > 0 ||
-                    lastResult.queuedSegments > 0) && (
-                    <button
-                      type="button"
-                      className="outline-btn"
-                      onClick={() => {
-                        const id = lastResult.classroomId!;
-                        handleOpenChange(false);
-                        onOpenClassroom(id);
-                      }}
-                    >
-                      查看已保留内容
-                    </button>
-                  )}
                 <button
                   type="button"
                   className="outline-btn"
@@ -827,14 +947,29 @@ export function ImportMediaDialog({
                 </button>
                 <button
                   type="button"
-                  className="primary-btn"
+                  className={
+                    partialRecovery && onOpenClassroom
+                      ? "outline-btn"
+                      : "primary-btn"
+                  }
                   disabled={startDisabled}
                   onClick={() => void handleStartImport()}
                 >
-                  {progress.phase === "error" || progress.phase === "cancelled"
-                    ? "重新导入"
-                    : "开始导入"}
+                  {retryButtonLabel}
                 </button>
+                {partialRecovery && onOpenClassroom && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => {
+                      const id = partialRecovery.classroomId;
+                      handleOpenChange(false);
+                      onOpenClassroom(id);
+                    }}
+                  >
+                    查看已保留内容
+                  </button>
+                )}
               </>
             )}
           </div>

@@ -28,15 +28,25 @@ const { TranslationKeyPool } = await moduleAt(
     'from "./retry-after"': "from " + JSON.stringify(retryAfterUrl),
   },
 );
+const zodUrl = import.meta.resolve("zod");
+const translationConfigUrl = asModule(
+  (await compileAt("../lib/translation-config.ts")).replace(
+    'from "zod"',
+    "from " + JSON.stringify(zodUrl),
+  ),
+);
 const {
   readConnectionSettings,
   saveConnectionSettings,
   clearConnectionSettings,
   translationKeys,
   missingConnectionKeys,
+  resolveMissingConnectionKeys,
   applyTranslationPreset,
   applyTranslationProtocol,
-} = await moduleAt("../lib/connection-preferences.ts");
+} = await moduleAt("../lib/connection-preferences.ts", {
+  'from "./translation-config"': "from " + JSON.stringify(translationConfigUrl),
+});
 const defaults = {
   geminiKey: "",
   deepseekKey: "",
@@ -338,6 +348,55 @@ test("missingConnectionKeys identifies missing Gemini and translation keys accur
     missingConnectionKeys(
       { ...defaults, geminiKey: "gm-key", translationKeys: ["sk-2"] },
       { gemini: false, hasServerTranslationKey: false },
+    ),
+    null,
+  );
+});
+test("resolveMissingConnectionKeys combines usesDefaultTranslationKey and server credential status", () => {
+  assert.equal(
+    resolveMissingConnectionKeys(defaults, {
+      gemini: true,
+      deepseek: true,
+    }),
+    null,
+  );
+  // OpenAI or custom relay URL cannot use the default DeepSeek server key
+  assert.deepEqual(
+    resolveMissingConnectionKeys(
+      {
+        ...defaults,
+        geminiKey: "gm-key",
+        translationProtocol: "openai",
+        translationUrl: "https://api.openai.com/v1",
+      },
+      { gemini: false, deepseek: true },
+    ),
+    { gemini: false, translation: true },
+  );
+  // Malformed translation URL safely falls back to requiring a browser translation key
+  assert.deepEqual(
+    resolveMissingConnectionKeys(
+      {
+        ...defaults,
+        geminiKey: "gm-key",
+        translationProtocol: "deepseek",
+        translationUrl: "http://localhost:8080",
+      },
+      { gemini: false, deepseek: true },
+    ),
+    { gemini: false, translation: true },
+  );
+  // Explicit browser translation key satisfies translation requirement even on custom OpenAI endpoint
+  assert.equal(
+    resolveMissingConnectionKeys(
+      {
+        ...defaults,
+        geminiKey: "gm-key",
+        deepseekKey: "sk-custom",
+        translationProtocol: "openai",
+        translationUrl: "https://relay.example.com/v1/chat/completions",
+      },
+      { gemini: false, deepseek: false },
     ),
     null,
   );

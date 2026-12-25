@@ -112,7 +112,10 @@ const classroomClientUrl = asModule(
     ),
 );
 const connectionPreferencesUrl = asModule(
-  await compileTs("lib/connection-preferences.ts"),
+  (await compileTs("lib/connection-preferences.ts")).replace(
+    'from "./translation-config"',
+    "from " + JSON.stringify(translationConfigUrl),
+  ),
 );
 const summaryClientUrl = asModule(
   (await compileTs("lib/summary-client.ts"))

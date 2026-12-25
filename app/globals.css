@@ -3820,6 +3820,18 @@ details summary {
   color: var(--text-secondary);
 }
 
+.import-destination-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #d5e2db;
+  background: #f2f8f5;
+  color: #165442;
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .import-segment-control {
   display: inline-flex;
   padding: 3px;
@@ -3938,6 +3950,10 @@ details summary {
   color: var(--primary);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+}
+
+.import-progress-percent.is-error {
+  color: var(--destructive);
 }
 
 .import-progress-track {
@@ -4059,6 +4075,12 @@ details summary {
 .import-footer-actions .primary-btn {
   padding: 8px 14px;
   font-size: 13px;
+}
+
+.import-cancel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 @media (max-width: 520px) {

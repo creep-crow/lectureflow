@@ -45,7 +45,10 @@ import {
   type RecordListView,
 } from "@/lib/transcript-search";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
-import { readConnectionSettings } from "@/lib/connection-preferences";
+import {
+  readConnectionSettings,
+  resolveMissingConnectionKeys,
+} from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
 import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
@@ -786,7 +789,10 @@ export default function RecordsPage() {
         open={importOpen}
         onOpenChange={setImportOpen}
         canAppendCurrent={false}
-        missingGeminiKey={!importSettings.geminiKey.trim() && !configured.gemini}
+        missingConnectionKeys={resolveMissingConnectionKeys(
+          importSettings,
+          configured,
+        )}
         onOpenSettings={() => router.push("/")}
         onRunImport={async ({ file, title: nextTitle, onProgress }) => {
           const abort = new AbortController();
@@ -794,18 +800,29 @@ export default function RecordsPage() {
           lastImportSignalRef.current = abort.signal;
           importingRef.current = true;
           setImporting(true);
+          let createdClassroomId: string | null = null;
           try {
             const result = await runRecordsMediaImport({
               file,
               title: nextTitle,
               settings: importSettings,
               signal: abort.signal,
-              onProgress,
+              onProgress: (event) => {
+                if (event.classroomId) {
+                  createdClassroomId = event.classroomId;
+                }
+                onProgress(event);
+              },
             });
             if (result.cancelled && result.classroomId && mountedRef.current) {
               reload();
             }
             return result;
+          } catch (err) {
+            if (createdClassroomId && mountedRef.current) {
+              reload();
+            }
+            throw err;
           } finally {
             if (importAbortRef.current === abort) {
               importAbortRef.current = null;

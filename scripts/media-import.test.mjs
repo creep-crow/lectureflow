@@ -5697,3 +5697,215 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
     env.restore();
   }
 });
+
+test("ImportMediaDialog helpers handle missing translation keys, cancelling state, mid-run error recovery, and destination toggle visibility", async () => {
+  const source = await readFile(
+    new URL("../components/import-media-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const noopStub = asModule(`
+    export function useEffect() {}
+    export function useRef(v) { return { current: v }; }
+    export function useState(v) { return [v, () => {}]; }
+    export const AlertCircle = () => null;
+    export const CheckCircle2 = () => null;
+    export const FileAudio = () => null;
+    export const FileVideo = () => null;
+    export const Loader2 = () => null;
+    export const Settings2 = () => null;
+    export const Upload = () => null;
+    export const Dialog = () => null;
+    export const DialogContent = () => null;
+    export const DialogDescription = () => null;
+    export const DialogTitle = () => null;
+    export const formatTime = () => "00:00";
+    export const toRecoveryError = (e) => ({ message: String(e) });
+  `);
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  const helpersOnly = compiled
+    .slice(0, compiled.indexOf("export function ImportMediaDialog"))
+    .replaceAll('from "react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "lucide-react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/components/ui/dialog"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-types"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
+    .replaceAll(
+      'from "@/lib/media-import"',
+      "from " + JSON.stringify(compiledMediaImportUrl),
+    );
+
+  const {
+    missingKeysNotice,
+    progressStatusCopy,
+    resolvePartialRecovery,
+    shouldShowDestinationToggle,
+  } = await import(asModule(helpersOnly));
+
+  // Missing keys preflight copy
+  assert.equal(missingKeysNotice(null), null);
+  assert.equal(missingKeysNotice({ gemini: false, translation: false }), null);
+
+  const missingTranslation = missingKeysNotice({
+    gemini: false,
+    translation: true,
+  });
+  assert.ok(missingTranslation);
+  assert.match(missingTranslation.banner, /翻译 API Key/);
+  assert.doesNotMatch(missingTranslation.banner, /Gemini/);
+  assert.match(missingTranslation.startError, /翻译 API Key/);
+
+  const missingGemini = missingKeysNotice({
+    gemini: true,
+    translation: false,
+  });
+  assert.ok(missingGemini);
+  assert.match(missingGemini.banner, /Gemini API Key/);
+  assert.doesNotMatch(missingGemini.banner, /翻译 API Key/);
+
+  const missingBoth = missingKeysNotice({ gemini: true, translation: true });
+  assert.ok(missingBoth);
+  assert.match(missingBoth.banner, /Gemini API Key/);
+  assert.match(missingBoth.banner, /翻译 API Key/);
+
+  // Pending cancelling copy during active phases
+  for (const phase of ["decoding", "transcribing", "translating"]) {
+    const copy = progressStatusCopy(
+      {
+        phase,
+        completedChunks: 1,
+        currentChunk: 2,
+        totalChunks: 4,
+        savedSegments: 2,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 2,
+      },
+      true,
+    );
+    assert.match(copy, /正在取消导入/);
+  }
+  // Once settled to cancelled/error, cancelling flag does not override terminal status copy
+  assert.match(
+    progressStatusCopy(
+      {
+        phase: "error",
+        completedChunks: 2,
+        currentChunk: 3,
+        totalChunks: 4,
+        savedSegments: 5,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 5,
+      },
+      true,
+    ),
+    /导入中断 · 已确认保存 5 段/,
+  );
+
+  // Mid-run error recovery when lastResult is null
+  const errorWithSaved = resolvePartialRecovery(
+    {
+      phase: "error",
+      completedChunks: 3,
+      currentChunk: 4,
+      totalChunks: 6,
+      classroomId: "cls-partial-err",
+      savedSegments: 18,
+      queuedSegments: 2,
+      failedTranslations: 0,
+      transcribedSegments: 20,
+    },
+    null,
+  );
+  assert.deepEqual(errorWithSaved, {
+    classroomId: "cls-partial-err",
+    savedSegments: 18,
+    queuedSegments: 2,
+  });
+
+  // Error with queued-only segments is also recoverable
+  const errorWithQueuedOnly = resolvePartialRecovery(
+    {
+      phase: "error",
+      completedChunks: 1,
+      currentChunk: 2,
+      totalChunks: 4,
+      classroomId: "cls-queued-err",
+      savedSegments: 0,
+      queuedSegments: 3,
+      failedTranslations: 0,
+      transcribedSegments: 3,
+    },
+    null,
+  );
+  assert.deepEqual(errorWithQueuedOnly, {
+    classroomId: "cls-queued-err",
+    savedSegments: 0,
+    queuedSegments: 3,
+  });
+
+  // Error with no saved or queued segments yields null
+  assert.equal(
+    resolvePartialRecovery(
+      {
+        phase: "error",
+        completedChunks: 0,
+        currentChunk: 1,
+        totalChunks: 4,
+        classroomId: "cls-empty-err",
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      },
+      null,
+    ),
+    null,
+  );
+
+  // Cancelled recovery uses lastResult when available
+  assert.deepEqual(
+    resolvePartialRecovery(
+      {
+        phase: "cancelled",
+        completedChunks: 1,
+        currentChunk: 2,
+        totalChunks: 4,
+        classroomId: undefined,
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      },
+      {
+        classroomId: "cls-cancel-1",
+        phase: "cancelled",
+        savedSegments: 4,
+        queuedSegments: 1,
+        failedTranslations: 0,
+        transcribedSegments: 5,
+        cancelled: true,
+      },
+    ),
+    {
+      classroomId: "cls-cancel-1",
+      savedSegments: 4,
+      queuedSegments: 1,
+    },
+  );
+
+  // Destination toggle visibility
+  assert.equal(shouldShowDestinationToggle(false, undefined), false);
+  assert.equal(shouldShowDestinationToggle(false, ""), false);
+  assert.equal(
+    shouldShowDestinationToggle(false, "当前页面没有可追加的活跃课堂"),
+    true,
+  );
+  assert.equal(shouldShowDestinationToggle(true, undefined), true);
+});
