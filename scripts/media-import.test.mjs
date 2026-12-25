@@ -20,6 +20,18 @@ async function compile(path) {
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
+const topTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const topPollingUrl = asModule(await compile("../lib/classroom-polling.ts"));
+const topSemanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
+const topClientUrl = asModule(
+  (await compile("../lib/classroom-client.ts"))
+    .replace('from "./classroom-types"', "from " + JSON.stringify(topTypesUrl))
+    .replace('from "./classroom-polling"', "from " + JSON.stringify(topPollingUrl))
+    .replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(topSemanticUrl),
+    ),
+);
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
@@ -29,6 +41,7 @@ const { MAX_JOB_PCM_BYTES, wavBase64 } = await import(chunksUrl);
 const mediaImport = await import(
   asModule(
     (await compile("../lib/media-import.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(topClientUrl))
       .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
@@ -49,6 +62,9 @@ const {
   decodeAndResampleMedia,
   slicePcmIntoChunks,
   transcribeMediaChunks,
+  waitWithAbort,
+  transcribeGeminiChunk,
+  runChunkedMediaImport,
 } = mediaImport;
 
 test("validateMediaFile accepts supported audio/video formats and rejects unsupported or oversized files", () => {
@@ -451,6 +467,7 @@ async function loadRecordsMediaImport() {
   );
   const mediaImportUrl = asModule(
     (await compile("../lib/media-import.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
       .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
@@ -870,6 +887,7 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   `);
   const mediaImportUrl = asModule(
     (await compile("../lib/media-import.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(topClientUrl))
       .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
@@ -1547,6 +1565,320 @@ test("runRecordsMediaImport emits final non-in-flight error counts before throwi
     });
     globalThis.fetch = origFetch;
     env.restore();
+  }
+});
+
+test("waitWithAbort resolves values, short-circuits pre-aborted signals, resolves aborted mid-flight without unhandled rejections, and propagates non-abort rejections", async () => {
+  // 1. Resolves normally when not aborted
+  const okController = new AbortController();
+  const okResult = await waitWithAbort(Promise.resolve("done"), okController.signal);
+  assert.deepEqual(okResult, { aborted: false, value: "done" });
+
+  // 2. Pre-aborted signal short-circuits and suppresses rejection of the ignored promise
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preResult = await waitWithAbort(
+    Promise.reject(new Error("late failure after pre-abort")),
+    preAborted.signal,
+  );
+  assert.deepEqual(preResult, { aborted: true });
+
+  // 3. Mid-flight abort resolves promptly and suppresses subsequent rejection
+  const midAbort = new AbortController();
+  let rejectPending;
+  const pending = new Promise((_resolve, reject) => {
+    rejectPending = reject;
+  });
+  const waitPromise = waitWithAbort(pending, midAbort.signal);
+  midAbort.abort();
+  const midResult = await waitPromise;
+  assert.deepEqual(midResult, { aborted: true });
+  rejectPending(new Error("late failure after mid-abort"));
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 4. Non-abort rejection propagates normally
+  const errController = new AbortController();
+  await assert.rejects(
+    () => waitWithAbort(Promise.reject(new Error("boom")), errController.signal),
+    /boom/,
+  );
+});
+
+test("transcribeGeminiChunk posts expected payload and optional x-gemini-key header", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ text: "Hello world." }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const controller = new AbortController();
+    const text1 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-1",
+      geminiKey: "secret-key",
+      previousTranscript: "prior text",
+      signal: controller.signal,
+    });
+    assert.equal(text1, "Hello world.");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/gemini/transcribe");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.headers["x-gemini-key"], "secret-key");
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      audio: "BASE64_AUDIO",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-1",
+      previousTranscript: "prior text",
+    });
+
+    const text2 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO_2",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-2",
+    });
+    assert.equal(text2, "Hello world.");
+    assert.equal(calls[1].init.headers["x-gemini-key"], undefined);
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      audio: "BASE64_AUDIO_2",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-2",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("runChunkedMediaImport handles completed, partial, pre-setup abort, translating abort, and error paths", async () => {
+  const fakeFile = {
+    name: "lecture.mp3",
+    size: 1024,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  };
+  const fakeDecode = async () => ({
+    pcm: new Uint8Array(32000),
+    sampleRate: 16000,
+    durationSeconds: 1,
+    sampleCount: 16000,
+  });
+  const fakeSlice = (pcm) => [
+    {
+      index: 0,
+      total: 1,
+      startSample: 0,
+      endSample: 16000,
+      offsetMs: 0,
+      hasOverlap: false,
+      pcm,
+    },
+  ];
+
+  // 1. Completed path with dynamic transcribeConfig getter and cleanup hook
+  {
+    const events = [];
+    let cleaned = false;
+    let seenConfig;
+    let imported = 0;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async (params) => {
+        seenConfig = params;
+        return "Hello class.";
+      },
+      setup: async () => ({
+        classroomId: "cls-ok",
+        transcribeConfig: () => ({ geminiKey: "dyn-key", chunkModel: "gemini-2.5-flash" }),
+        onChunkTranscript: () => {
+          imported = 1;
+        },
+        hasImportedSegments: () => imported > 0,
+        getCounts: () => ({
+          savedSegments: imported,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: imported,
+        }),
+        isPartial: () => false,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        disposeTranslator: () => {},
+        cleanup: () => {
+          cleaned = true;
+        },
+      }),
+    });
+    assert.equal(result.phase, "completed");
+    assert.equal(result.cancelled, false);
+    assert.equal(result.classroomId, "cls-ok");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(seenConfig.geminiKey, "dyn-key");
+    assert.equal(seenConfig.classroomId, "cls-ok");
+    assert.equal(cleaned, true);
+    assert.equal(events[0].phase, "decoding");
+    assert.ok(events.some((e) => e.phase === "translating"));
+    assert.equal(events.at(-1)?.phase, "completed");
+  }
+
+  // 2. Partial path when isPartial returns true
+  {
+    const events = [];
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Partial sentence.",
+      setup: async () => ({
+        classroomId: "cls-partial",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 0,
+          queuedSegments: 1,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: (counts) => counts.queuedSegments > 0,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        disposeTranslator: () => {},
+      }),
+    });
+    assert.equal(result.phase, "partial");
+    assert.equal(result.queuedSegments, 1);
+    assert.equal(events.at(-1)?.phase, "partial");
+  }
+
+  // 3. Pre-setup abort skips setup and returns cancelled
+  {
+    const controller = new AbortController();
+    let setupCalled = false;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: () => {},
+      decode: async () => {
+        controller.abort();
+        return fakeDecode();
+      },
+      slice: fakeSlice,
+      setup: async () => {
+        setupCalled = true;
+        throw new Error("should not run");
+      },
+    });
+    assert.equal(setupCalled, false);
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.classroomId, null);
+  }
+
+  // 4. Translating abort disposes translator, skips drainSaves, and returns cancelled
+  {
+    const controller = new AbortController();
+    const events = [];
+    let disposed = 0;
+    let drained = 0;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Abort during translate.",
+      setup: async () => ({
+        classroomId: "cls-abort-tr",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 1,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: () => false,
+        finishTranslation: () =>
+          new Promise(() => {
+            queueMicrotask(() => controller.abort());
+          }),
+        drainSaves: async () => {
+          drained++;
+        },
+        disposeTranslator: () => {
+          disposed++;
+        },
+      }),
+    });
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(drained, 0);
+    assert.ok(disposed >= 1);
+    assert.equal(events.at(-1)?.phase, "cancelled");
+  }
+
+  // 5. Non-abort error drains saves, calls onError (when provided), runs cleanup, and rethrows
+  {
+    let drained = 0;
+    let onErrorCalled = 0;
+    let cleaned = 0;
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: fakeFile,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          decode: fakeDecode,
+          slice: fakeSlice,
+          transcribeChunk: async () => "Chunk before save failure.",
+          setup: async () => ({
+            classroomId: "cls-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async () => {
+              throw new Error("save failed 503");
+            },
+            hasImportedSegments: () => true,
+            getCounts: () => ({
+              savedSegments: 0,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              unpersistedSegments: 1,
+              transcribedSegments: 1,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {
+              drained++;
+            },
+            disposeTranslator: () => {},
+            onError: ({ counts }) => {
+              onErrorCalled++;
+              assert.equal(counts.unpersistedSegments, 1);
+            },
+            cleanup: () => {
+              cleaned++;
+            },
+          }),
+        }),
+      /save failed 503/,
+    );
+    assert.equal(drained, 1);
+    assert.equal(onErrorCalled, 1);
+    assert.equal(cleaned, 1);
   }
 });
 
