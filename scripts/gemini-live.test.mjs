@@ -1619,6 +1619,308 @@ test("useClassroom isIdleForSegmentSync blocks segment reload during connecting,
   }
 });
 
+test("useClassroom isIdleForSegmentSync and exportClassroom guard against stale reloads during importMedia", async () => {
+  const env = setupBrowserEnv();
+  const inFlightPollStarted = deferred();
+  const inFlightPollGate = deferred();
+  const chunk1Emitted = deferred();
+  const chunk2Gate = deferred();
+  let readFullCalls = 0;
+  let gateNextReadFull = false;
+  let refreshCalls = 0;
+  let serverSegmentsRevision = 2;
+
+  const classroomBase = {
+    id: "cls-import-guard",
+    title: "Import Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Existing notes",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const initialSegment = {
+    id: "seg-existing",
+    english: "Existing segment before import",
+    chinese: "导入前的已有片段",
+    offset_ms: 1000,
+  };
+  let serverSegments = [initialSegment];
+
+  const twoChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(64000),
+        sampleRate: 16000,
+        durationSeconds: 2,
+        sampleCount: 32000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [
+        {
+          index: 0,
+          total: 2,
+          startSample: 0,
+          endSample: 16000,
+          offsetMs: 0,
+          hasOverlap: false,
+          pcm: pcm.subarray(0, 32000),
+        },
+        {
+          index: 1,
+          total: 2,
+          startSample: 16000,
+          endSample: 32000,
+          offsetMs: 1000,
+          hasOverlap: false,
+          pcm: pcm.subarray(32000, 64000),
+        },
+      ];
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      onProgress?.({ completedChunks: 0, currentChunk: 1, totalChunks: chunks.length });
+      const text1 = await transcribe("CHUNK1", undefined, undefined);
+      if (text1.trim()) {
+        await onChunkTranscript?.({
+          text: text1.trim(),
+          offsetMs: 0,
+          chunkIndex: 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 1, currentChunk: 1, totalChunks: chunks.length });
+      globalThis.__testChunk1Emitted.resolve();
+
+      onProgress?.({ completedChunks: 1, currentChunk: 2, totalChunks: chunks.length });
+      await globalThis.__testChunk2Gate.promise;
+      const text2 = await transcribe("CHUNK2", text1.trim(), undefined);
+      if (text2.trim()) {
+        await onChunkTranscript?.({
+          text: text2.trim(),
+          offsetMs: 1000,
+          chunkIndex: 2,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: 2, currentChunk: 2, totalChunks: chunks.length });
+      return { completedChunks: 2, totalChunks: 2, emittedCount: 2, cancelled: false };
+    }
+  `);
+
+  globalThis.__testChunk1Emitted = chunk1Emitted;
+  globalThis.__testChunk2Gate = chunk2Gate;
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    mediaImportModuleUrl: twoChunkMediaImportUrl,
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      if (gateNextReadFull) {
+        gateNextReadFull = false;
+        inFlightPollStarted.resolve();
+        await inFlightPollGate.promise;
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: 2,
+          },
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      if (readFullCalls === 1) {
+        return {
+          classroom: classroomBase,
+          segments: [initialSegment],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [
+          ...serverSegments,
+          {
+            id: "seg-post-import-server",
+            english: "Server reconciled segment after import",
+            chinese: "",
+            offset_ms: 9000,
+          },
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshClassroomIfStaleImpl: async () => {
+      refreshCalls++;
+      return {
+        classroom: {
+          ...classroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [initialSegment],
+        analyses: [],
+        changed: true,
+        segmentsReloaded: true,
+      };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroomBase] };
+      }
+      if (path === "/api/classrooms/cls-import-guard/segments") {
+        const body = JSON.parse(options?.body ?? "{}");
+        const incoming = Array.isArray(body.segments) ? body.segments : [];
+        serverSegments = [...serverSegments, ...incoming];
+        serverSegmentsRevision++;
+        return { ok: true, count: incoming.length };
+      }
+      if (path === "/api/gemini/transcribe") {
+        const body = JSON.parse(options?.body ?? "{}");
+        return {
+          text:
+            body.audio === "CHUNK1"
+              ? "Imported chunk one transcript"
+              : "Imported chunk two transcript",
+        };
+      }
+      if (path.startsWith("/api/classrooms/cls-import-guard")) {
+        return {
+          classroom: {
+            ...classroomBase,
+            segments_revision: serverSegmentsRevision,
+          },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    await mounted.current.loadClassroom(classroomBase.id);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomBase.id);
+    // Reset counter after loadClassroom() loaded the classroom.
+    readFullCalls = 0;
+
+    // 1. Start an in-flight poll right before importMedia begins.
+    gateNextReadFull = true;
+    const inFlightPollPromise = mounted.triggerPoll();
+    await inFlightPollStarted.promise;
+    assert.equal(readFullCalls, 1);
+
+    // 2. Start multi-chunk importMedia (append) and wait until Chunk 1 is emitted and flushed.
+    const importPromise = mounted.current.importMedia({
+      file: { name: "lecture.mp3", size: 2048, type: "audio/mpeg" },
+      title: "Import Guard",
+      destination: "append",
+      onProgress: () => {},
+    });
+    await chunk1Emitted.promise;
+    await tick();
+    await tick();
+    mounted.flushRender();
+
+    assert.equal(mounted.current.importing, true);
+    assert.equal(mounted.current.status, "idle");
+    assert.ok(
+      mounted.current.segments.some(
+        (s) => s.english === "Imported chunk one transcript",
+      ),
+      "Chunk 1 must be present in local segments during import",
+    );
+
+    // 3. Resolve the earlier in-flight poll while importMedia is active -> must NOT clobber Chunk 1.
+    inFlightPollGate.resolve();
+    await inFlightPollPromise;
+    mounted.flushRender();
+    assert.ok(
+      mounted.current.segments.some(
+        (s) => s.english === "Imported chunk one transcript",
+      ),
+      "in-flight poll resolving during import must not clobber imported segments",
+    );
+
+    // 4. Trigger a new poll during active import -> must skip readFullClassroom completely.
+    await mounted.triggerPoll();
+    assert.equal(
+      readFullCalls,
+      1,
+      "polling must skip readFullClassroom while importingRef.current is true",
+    );
+
+    // 5. Export during active import -> must use local fallback without calling refreshClassroomIfStale.
+    const exportedPayloads = [];
+    const exportResult = await mounted.current.exportClassroom((payload) => {
+      exportedPayloads.push(payload);
+    });
+    mounted.flushRender();
+    assert.equal(
+      refreshCalls,
+      0,
+      "exportClassroom must skip refreshClassroomIfStale during active import",
+    );
+    assert.ok(exportResult, "exportClassroom must return the fallback payload");
+    assert.equal(exportedPayloads.length, 1);
+    assert.equal(exportedPayloads[0].options?.stale, true);
+    assert.ok(
+      exportedPayloads[0].data.segments.some(
+        (s) => s.english === "Imported chunk one transcript",
+      ),
+      "fallback export must include live imported segments",
+    );
+    assert.ok(
+      mounted.current.segments.some(
+        (s) => s.english === "Imported chunk one transcript",
+      ),
+      "exportClassroom during import must not overwrite live segments",
+    );
+
+    // 6. Finish Chunk 2 and complete importMedia -> polling resumes and reconciles from server.
+    chunk2Gate.resolve();
+    const importResult = await importPromise;
+    await tick();
+    mounted.flushRender();
+    assert.equal(importResult.phase, "completed");
+    assert.equal(mounted.current.importing, false);
+    assert.ok(
+      mounted.current.segments.some(
+        (s) => s.english === "Imported chunk two transcript",
+      ),
+    );
+
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      2,
+      "polling must resume readFullClassroom after importMedia completes",
+    );
+    assert.ok(
+      mounted.current.segments.some(
+        (s) => s.english === "Server reconciled segment after import",
+      ),
+      "post-import poll must reconcile segments from server",
+    );
+  } finally {
+    inFlightPollGate.resolve();
+    chunk2Gate.resolve();
+    delete globalThis.__testChunk1Emitted;
+    delete globalThis.__testChunk2Gate;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom stays in idle and ignores late live events after an internal stopped clears recorder.current", async () => {
   const env = setupBrowserEnv();
   const mockChunksUrl = asModule(`

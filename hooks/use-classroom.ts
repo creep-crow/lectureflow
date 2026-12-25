@@ -1091,6 +1091,7 @@ export function useClassroom() {
     () =>
       statusRef.current === "idle" &&
       !recorder.current &&
+      !importingRef.current &&
       queue.current.size === 0 &&
       !flushing.current &&
       pendingRef.current === 0 &&
@@ -2118,6 +2119,9 @@ export function useClassroom() {
       fallback,
       deliver,
       refresh: async (isCurrent) => {
+        if (importingRef.current) {
+          return fallback;
+        }
         exportAbortRef.current?.abort();
         const abort = new AbortController();
         exportAbortRef.current = abort;
