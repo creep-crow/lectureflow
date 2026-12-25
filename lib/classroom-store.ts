@@ -718,23 +718,22 @@ async function searchClassroomsLike(
   }
 
   const hitsCte = branches.join("\nUNION ALL\n");
+  const rankedOrderDate = trash ? "r.deleted_at" : "r.created_at";
 
-  const countStmt = d1
+  const searchStmt = d1
     .prepare(
-      `WITH hits AS (${hitsCte})
-      SELECT COUNT(DISTINCT classroom_id) AS n FROM hits`,
-    )
-    .bind(...branchParams);
-
-  const pageStmt = d1
-    .prepare(
-      `WITH hits AS (${hitsCte}),
-      agg AS (
+      `WITH hits AS MATERIALIZED (
+        ${hitsCte}
+      ),
+      agg AS MATERIALIZED (
         SELECT classroom_id, COUNT(*) AS match_count, SUM(weight) AS rank_score
         FROM hits
         GROUP BY classroom_id
       ),
-      ranked AS (
+      total_count AS (
+        SELECT COUNT(*) AS total FROM agg
+      ),
+      ranked AS MATERIALIZED (
         SELECT
           c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,
           (length(c.notes)>0) AS has_notes,
@@ -744,53 +743,106 @@ async function searchClassroomsLike(
         JOIN classrooms AS c ON c.id=agg.classroom_id AND c.owner=?
         ORDER BY agg.rank_score DESC, ${orderDate} DESC, c.id DESC
         LIMIT 30 OFFSET ?
+      ),
+      numbered_snippets AS (
+        SELECT
+          h.classroom_id,
+          h.source_type,
+          h.offset_ms,
+          h.content,
+          ROW_NUMBER() OVER (
+            PARTITION BY h.classroom_id
+            ORDER BY h.source_order ASC, COALESCE(h.offset_ms, 0) ASC
+          ) AS rn
+        FROM hits AS h
+        WHERE h.classroom_id IN (SELECT id FROM ranked)
+      ),
+      snippets_by_classroom AS (
+        SELECT
+          classroom_id,
+          json_group_array(
+            json_object(
+              'source_type', source_type,
+              'offset_ms', offset_ms,
+              'content', content
+            ) ORDER BY rn ASC
+          ) AS snippets_json
+        FROM numbered_snippets
+        WHERE rn <= ?
+        GROUP BY classroom_id
       )
-      SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,match_count,
-        (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
-        (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
-        (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
-      FROM ranked`,
+      SELECT
+        tc.total AS total_count,
+        r.id,
+        r.title,
+        r.created_at,
+        r.revision,
+        r.segments_revision,
+        r.deleted_at,
+        r.has_notes,
+        r.match_count,
+        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM segments WHERE owner=r.owner AND classroom_id=r.id) END AS segment_count,
+        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM analyses WHERE owner=r.owner AND classroom_id=r.id) END AS analysis_count,
+        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT substr(english,1,220) FROM segments WHERE owner=r.owner AND classroom_id=r.id ORDER BY seq LIMIT 1) END AS excerpt,
+        s.snippets_json
+      FROM total_count AS tc
+      LEFT JOIN ranked AS r ON 1=1
+      LEFT JOIN snippets_by_classroom AS s ON s.classroom_id = r.id
+      ORDER BY r.rank_score DESC, ${rankedOrderDate} DESC, r.id DESC`,
     )
-    .bind(...branchParams, owner, offset);
+    .bind(...branchParams, owner, offset, MAX_SNIPPETS_PER_CLASSROOM);
 
-  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
-  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
-  const rawClassrooms = rowsResult.results as ClassroomRecord[];
-  if (!rawClassrooms.length) {
+  const [rowsResult] = await d1.batch([searchStmt]);
+  type LikeSearchRow = Omit<ClassroomRecord, "id"> & {
+    id: string | null;
+    total_count: number;
+    snippets_json: string | null;
+  };
+  const rows = rowsResult.results as LikeSearchRow[];
+  const total = Number(rows[0]?.total_count ?? 0);
+  if (!rows.length || rows[0].id === null) {
     return {
-      classrooms: rawClassrooms,
+      classrooms: [] as ClassroomRecord[],
       total,
       nextOffset: null,
     };
   }
 
-  const ids = rawClassrooms.map((c) => c.id);
-  const idPlaceholders = ids.map(() => "?").join(",");
-  const snippetRows = (
-    await d1
-      .prepare(
-        `WITH hits AS (${hitsCte}),
-        numbered AS (
-          SELECT
-            classroom_id,
-            source_type,
-            offset_ms,
-            content,
-            ROW_NUMBER() OVER (
-              PARTITION BY classroom_id
-              ORDER BY source_order ASC, COALESCE(offset_ms, 0) ASC
-            ) AS rn
-          FROM hits
-          WHERE classroom_id IN (${idPlaceholders})
-        )
-        SELECT classroom_id,source_type,offset_ms,content
-        FROM numbered
-        WHERE rn <= ?
-        ORDER BY classroom_id, rn`,
-      )
-      .bind(...branchParams, ...ids, MAX_SNIPPETS_PER_CLASSROOM)
-      .all<SnippetRow>()
-  ).results;
+  const rawClassrooms: ClassroomRecord[] = [];
+  const snippetRows: SnippetRow[] = [];
+  for (const row of rows) {
+    if (row.id === null) continue;
+    const {
+      total_count: _totalCount,
+      snippets_json: snippetsJson,
+      ...classroomFields
+    } = row;
+    void _totalCount;
+    rawClassrooms.push({
+      ...classroomFields,
+      id: row.id,
+    } as ClassroomRecord);
+    if (snippetsJson) {
+      let parsed: Array<{
+        source_type: SearchMatchSource;
+        offset_ms: number | null;
+        content: string;
+      }>;
+      try {
+        parsed = JSON.parse(snippetsJson) as typeof parsed;
+      } catch {
+        continue;
+      }
+      for (const snippet of parsed) {
+        snippetRows.push({
+          classroom_id: row.id,
+          source_type: snippet.source_type,
+          offset_ms: snippet.offset_ms,
+          content: snippet.content,
+        });
+      }
+    }
+  }
 
   const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
   return {

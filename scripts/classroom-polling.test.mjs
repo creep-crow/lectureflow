@@ -663,7 +663,7 @@ test("Export freshness and resume test: Tab B refreshes Tab A's new segment, com
       /from\s+["']\.\/semantic-translation["']/g,
       `from ${JSON.stringify(realSemanticUrl)}`,
     );
-  const { computeResumeBase, formatClassroomMarkdown, refreshClassroomIfStale } =
+  const { buildClassroomExport, computeResumeBase, refreshClassroomIfStale } =
     await import(
       "data:text/javascript;base64," +
         Buffer.from(clientCompiled).toString("base64"),
@@ -718,14 +718,17 @@ test("Export freshness and resume test: Tab B refreshes Tab A's new segment, com
     assert.equal(refreshed.segments.length, 1);
     assert.ok(computeResumeBase(refreshed.segments, 0, false) >= 121000);
 
-    const markdown = formatClassroomMarkdown({
-      classroom: {
-        title: refreshed.classroom.title,
-        notes: tabBUnsavedDraft,
+    const markdown = buildClassroomExport(
+      {
+        classroom: {
+          title: refreshed.classroom.title,
+          notes: tabBUnsavedDraft,
+        },
+        segments: refreshed.segments,
+        analyses: refreshed.analyses,
       },
-      segments: refreshed.segments,
-      analyses: refreshed.analyses,
-    });
+      { format: "md" },
+    ).content;
     assert.match(markdown, /New segment from Tab A\./);
     assert.match(markdown, /来自标签页 A 的新片段。/);
     assert.match(markdown, /Tab B unsaved local note draft/);
