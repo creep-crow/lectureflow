@@ -755,6 +755,22 @@ test("Export/reload merge preserves unacknowledged local segment versions over s
         },
       ).outputText,
     ).toString("base64");
+  const idbHelpersUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      ts.transpileModule(
+        await readFile(
+          new URL("../lib/idb-helpers.ts", import.meta.url),
+          "utf8",
+        ),
+        {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+          },
+        },
+      ).outputText,
+    ).toString("base64");
   const journalCompiled = ts
     .transpileModule(
       await readFile(
@@ -769,6 +785,10 @@ test("Export/reload merge preserves unacknowledged local segment versions over s
       },
     )
     .outputText.replace(
+      /from\s+["']\.\/idb-helpers["']/g,
+      `from ${JSON.stringify(idbHelpersUrl)}`,
+    )
+    .replace(
       /from\s+["']\.\/semantic-translation["']/g,
       `from ${JSON.stringify(realSemanticUrl)}`,
     );

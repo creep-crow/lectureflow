@@ -1,4 +1,5 @@
 import type { Segment } from "./classroom-types";
+import { requestToPromise, transactionDone } from "./idb-helpers";
 import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export type PersistedSegment = Pick<
@@ -209,22 +210,50 @@ export function mergePendingSegments(
   return applyReloadTranslationErrors(combined);
 }
 
-function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
-      reject(request.error ?? new Error("IndexedDB request failed."));
-  });
-}
+type TransactionGuard = (fn: () => void) => () => void;
 
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () =>
-      reject(tx.error ?? new Error("IndexedDB transaction failed."));
-    tx.onabort = () =>
-      reject(tx.error ?? new Error("IndexedDB transaction aborted."));
-  });
+async function runReadWriteTransaction(
+  db: IDBDatabase,
+  stores: string | string[],
+  run: (tx: IDBTransaction, guard: TransactionGuard) => void,
+): Promise<void> {
+  const tx = db.transaction(stores, "readwrite");
+  const done = transactionDone(tx);
+  let txError: unknown = null;
+  let hasTxError = false;
+
+  const fail = (err: unknown) => {
+    if (!hasTxError) {
+      hasTxError = true;
+      txError = err;
+    }
+    try {
+      tx.abort();
+    } catch {
+      // ignore if already aborting
+    }
+  };
+
+  const guard: TransactionGuard = (fn) => () => {
+    try {
+      fn();
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  try {
+    run(tx, guard);
+  } catch (err) {
+    fail(err);
+  }
+
+  try {
+    await done;
+  } catch (err) {
+    throw hasTxError ? txError : err;
+  }
+  if (hasTxError) throw txError;
 }
 
 export type RestoreQuarantinedResult = {
@@ -353,14 +382,11 @@ export function createSegmentJournal(
         memoryPending.set(entry.key, nextEntry);
         return;
       }
-      const tx = db.transaction(PENDING_STORE, "readwrite");
-      const done = transactionDone(tx);
-      const store = tx.objectStore(PENDING_STORE);
-      let txError: unknown = null;
-      const written: { entry: PendingJournalEntry | null } = { entry: null };
-      const getReq = store.get(entry.key);
-      getReq.onsuccess = () => {
-        try {
+      let written: PendingJournalEntry | null = null;
+      await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+        const store = tx.objectStore(PENDING_STORE);
+        const getReq = store.get(entry.key);
+        getReq.onsuccess = guard(() => {
           const existing = getReq.result as PendingJournalEntry | undefined;
           if (existing && entry.version < existing.version) {
             return;
@@ -369,27 +395,14 @@ export function createSegmentJournal(
             ? { ...entry, seq: existing.seq }
             : entry;
           store.put(nextEntry);
-          written.entry = nextEntry;
-        } catch (err) {
-          txError = err;
-          written.entry = null;
-          try {
-            tx.abort();
-          } catch {
-            // ignore if already aborting
-          }
-        }
-      };
-      try {
-        await done;
-      } catch (err) {
-        throw txError ?? err;
-      }
-      if (txError) throw txError;
-      if (written.entry) {
+          written = nextEntry;
+        });
+      });
+      if (written !== null) {
+        const committed: PendingJournalEntry = written;
         const existingMem = memoryPending.get(entry.key);
-        if (!existingMem || written.entry.version >= existingMem.version) {
-          memoryPending.set(entry.key, written.entry);
+        if (!existingMem || committed.version >= existingMem.version) {
+          memoryPending.set(entry.key, committed);
         }
       }
     },
@@ -404,32 +417,16 @@ export function createSegmentJournal(
         }
         return;
       }
-      const tx = db.transaction(PENDING_STORE, "readwrite");
-      const done = transactionDone(tx);
-      const store = tx.objectStore(PENDING_STORE);
-      let txError: unknown = null;
-      const getReq = store.get(key);
-      getReq.onsuccess = () => {
-        try {
+      await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+        const store = tx.objectStore(PENDING_STORE);
+        const getReq = store.get(key);
+        getReq.onsuccess = guard(() => {
           const stored = getReq.result as PendingJournalEntry | undefined;
           if (stored && stored.version === version) {
             store.delete(key);
           }
-        } catch (err) {
-          txError = err;
-          try {
-            tx.abort();
-          } catch {
-            // ignore if already aborting
-          }
-        }
-      };
-      try {
-        await done;
-      } catch (err) {
-        throw txError ?? err;
-      }
-      if (txError) throw txError;
+        });
+      });
       const existingMem = memoryPending.get(key);
       if (existingMem && existingMem.version === version) {
         memoryPending.delete(key);
@@ -461,30 +458,29 @@ export function createSegmentJournal(
         }
         return false;
       }
-      const tx = db.transaction([PENDING_STORE, QUARANTINE_STORE], "readwrite");
-      const done = transactionDone(tx);
-      const pendingStore = tx.objectStore(PENDING_STORE);
-      const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-      let txError: unknown = null;
       let moved = false;
       let reconciledEntry: QuarantinedSegment | null = null;
 
-      const getReq = pendingStore.get(entry.key);
-      getReq.onsuccess = () => {
-        try {
-          const stored = getReq.result as PendingJournalEntry | undefined;
-          if (stored) {
-            if (stored.version !== expectedVersion) {
+      await runReadWriteTransaction(
+        db,
+        [PENDING_STORE, QUARANTINE_STORE],
+        (tx, guard) => {
+          const pendingStore = tx.objectStore(PENDING_STORE);
+          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+          const getReq = pendingStore.get(entry.key);
+          getReq.onsuccess = guard(() => {
+            const stored = getReq.result as PendingJournalEntry | undefined;
+            if (stored) {
+              if (stored.version !== expectedVersion) {
+                return;
+              }
+              pendingStore.delete(entry.key);
+              quarantineStore.put(nextEntry);
+              moved = true;
               return;
             }
-            pendingStore.delete(entry.key);
-            quarantineStore.put(nextEntry);
-            moved = true;
-            return;
-          }
-          const getQReq = quarantineStore.get(entry.key);
-          getQReq.onsuccess = () => {
-            try {
+            const getQReq = quarantineStore.get(entry.key);
+            getQReq.onsuccess = guard(() => {
               const existingQuarantine = getQReq.result as
                 | QuarantinedSegment
                 | undefined;
@@ -499,35 +495,10 @@ export function createSegmentJournal(
                 reconciledEntry = existingQuarantine;
                 moved = true;
               }
-            } catch (err) {
-              txError = err;
-              moved = false;
-              reconciledEntry = null;
-              try {
-                tx.abort();
-              } catch {
-                // ignore if already aborting
-              }
-            }
-          };
-        } catch (err) {
-          txError = err;
-          moved = false;
-          reconciledEntry = null;
-          try {
-            tx.abort();
-          } catch {
-            // ignore if already aborting
-          }
-        }
-      };
-
-      try {
-        await done;
-      } catch (err) {
-        throw txError ?? err;
-      }
-      if (txError) throw txError;
+            });
+          });
+        },
+      );
 
       if (moved) {
         const existingMem = memoryPending.get(entry.key);
@@ -564,52 +535,40 @@ export function createSegmentJournal(
         return moved;
       }
 
-      const tx = db.transaction([PENDING_STORE, QUARANTINE_STORE], "readwrite");
-      const done = transactionDone(tx);
-      const pendingStore = tx.objectStore(PENDING_STORE);
-      const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-      let txError: unknown = null;
       let moved: QuarantinedSegment[] = [];
 
-      const getAllReq = pendingStore.index(CLASSROOM_INDEX).getAll(classroomId);
-      getAllReq.onsuccess = () => {
-        try {
-          const rows = (
-            (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
-          ).sort((a, b) => a.seq - b.seq);
-          const nextMoved: QuarantinedSegment[] = [];
-          for (const row of rows) {
-            const entry: QuarantinedSegment = {
-              key: row.key,
-              classroomId: row.classroomId,
-              segment: row.segment,
-              status,
-              reason,
-              quarantinedAt: now,
-              sourceVersion: row.version,
-            };
-            pendingStore.delete(row.key);
-            quarantineStore.put(entry);
-            nextMoved.push(entry);
-          }
-          moved = nextMoved;
-        } catch (err) {
-          txError = err;
-          moved = [];
-          try {
-            tx.abort();
-          } catch {
-            // ignore if already aborting
-          }
-        }
-      };
-
-      try {
-        await done;
-      } catch (err) {
-        throw txError ?? err;
-      }
-      if (txError) throw txError;
+      await runReadWriteTransaction(
+        db,
+        [PENDING_STORE, QUARANTINE_STORE],
+        (tx, guard) => {
+          const pendingStore = tx.objectStore(PENDING_STORE);
+          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+          const getAllReq = pendingStore
+            .index(CLASSROOM_INDEX)
+            .getAll(classroomId);
+          getAllReq.onsuccess = guard(() => {
+            const rows = (
+              (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
+            ).sort((a, b) => a.seq - b.seq);
+            const nextMoved: QuarantinedSegment[] = [];
+            for (const row of rows) {
+              const entry: QuarantinedSegment = {
+                key: row.key,
+                classroomId: row.classroomId,
+                segment: row.segment,
+                status,
+                reason,
+                quarantinedAt: now,
+                sourceVersion: row.version,
+              };
+              pendingStore.delete(row.key);
+              quarantineStore.put(entry);
+              nextMoved.push(entry);
+            }
+            moved = nextMoved;
+          });
+        },
+      );
 
       for (const entry of moved) {
         memoryPending.delete(entry.key);
@@ -633,23 +592,22 @@ export function createSegmentJournal(
         memoryPending.set(entry.key, entry);
         return { restored: true, pending: entry };
       }
-      const tx = db.transaction([QUARANTINE_STORE, PENDING_STORE], "readwrite");
-      const done = transactionDone(tx);
-      const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-      const pendingStore = tx.objectStore(PENDING_STORE);
-      let txError: unknown = null;
       let quarantineExisted = false;
       let outcome: RestoreQuarantinedResult = { restored: false };
 
-      const getQReq = quarantineStore.get(entry.key);
-      getQReq.onsuccess = () => {
-        try {
-          const existingQuarantine = getQReq.result as
-            | QuarantinedSegment
-            | undefined;
-          const getPReq = pendingStore.get(entry.key);
-          getPReq.onsuccess = () => {
-            try {
+      await runReadWriteTransaction(
+        db,
+        [QUARANTINE_STORE, PENDING_STORE],
+        (tx, guard) => {
+          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+          const pendingStore = tx.objectStore(PENDING_STORE);
+          const getQReq = quarantineStore.get(entry.key);
+          getQReq.onsuccess = guard(() => {
+            const existingQuarantine = getQReq.result as
+              | QuarantinedSegment
+              | undefined;
+            const getPReq = pendingStore.get(entry.key);
+            getPReq.onsuccess = guard(() => {
               const existingPending = getPReq.result as
                 | PendingJournalEntry
                 | undefined;
@@ -666,35 +624,10 @@ export function createSegmentJournal(
               pendingStore.put(entry);
               quarantineStore.delete(entry.key);
               outcome = { restored: true, pending: entry };
-            } catch (err) {
-              txError = err;
-              quarantineExisted = false;
-              outcome = { restored: false };
-              try {
-                tx.abort();
-              } catch {
-                // ignore if already aborting
-              }
-            }
-          };
-        } catch (err) {
-          txError = err;
-          quarantineExisted = false;
-          outcome = { restored: false };
-          try {
-            tx.abort();
-          } catch {
-            // ignore if already aborting
-          }
-        }
-      };
-
-      try {
-        await done;
-      } catch (err) {
-        throw txError ?? err;
-      }
-      if (txError) throw txError;
+            });
+          });
+        },
+      );
 
       if (quarantineExisted) {
         memoryQuarantine.delete(entry.key);

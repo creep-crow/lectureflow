@@ -1,3 +1,5 @@
+import { requestToPromise, transactionDone } from "./idb-helpers";
+
 export const JOURNAL_DB_NAME = "lectureflow-journal";
 export const JOURNAL_DB_VERSION = 1;
 export const NOTES_STORE_NAME = "notes";
@@ -20,24 +22,6 @@ export type JournalBackend = {
     expectedWriteId?: string | null,
   ): Promise<void>;
 };
-
-function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
-      reject(request.error ?? new Error("IndexedDB request failed"));
-  });
-}
-
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () =>
-      reject(tx.error ?? new Error("IndexedDB transaction failed"));
-    tx.onabort = () =>
-      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
-  });
-}
 
 export function createIndexedDbBackend(
   factory?: IDBFactory,

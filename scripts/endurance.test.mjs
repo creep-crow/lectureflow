@@ -176,8 +176,11 @@ async function loadModules() {
       .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl))
       .replaceAll("'./retry-after'", JSON.stringify(retryAfterUrl)),
   );
+  const idbHelpersUrl = asDataUrl(await compileTs("lib/idb-helpers.ts"));
   const segmentJournalUrl = asDataUrl(
     (await compileTs("lib/segment-journal.ts"))
+      .replaceAll('"./idb-helpers"', JSON.stringify(idbHelpersUrl))
+      .replaceAll("'./idb-helpers'", JSON.stringify(idbHelpersUrl))
       .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
       .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl)),
   );

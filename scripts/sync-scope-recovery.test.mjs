@@ -51,8 +51,10 @@ const clientUrl = asModule(
     ['"./semantic-translation"', JSON.stringify(semanticUrl)],
   ]),
 );
+const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
 const journalUrl = asModule(
   await compileTs("../lib/segment-journal.ts", [
+    ['"./idb-helpers"', JSON.stringify(idbHelpersUrl)],
     ['"./semantic-translation"', JSON.stringify(semanticUrl)],
   ]),
 );
