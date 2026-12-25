@@ -452,9 +452,9 @@ test("Transport authenticates models and completions, blocks redirects and malfo
     /重定向/,
   );
   assert.equal(
-    provider.completionText({
+    provider.completionResult({
       choices: [{ message: { content: "译文" }, finish_reason: "stop" }],
-    }),
+    }).text,
     "译文",
   );
   for (const data of [
@@ -463,7 +463,7 @@ test("Transport authenticates models and completions, blocks redirects and malfo
     { choices: [{ message: { content: "截断" }, finish_reason: "length" }] },
     { choices: [{ message: { content: 17 } }] },
   ])
-    assert.throws(() => provider.completionText(data));
+    assert.throws(() => provider.completionResult(data));
 });
 
 test("IP range classifier rejects loopback, private, link-local, CGNAT, ULA, unspecified, and IPv4-mapped IPv6 addresses", () => {
@@ -854,9 +854,6 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
       if (next instanceof Error) throw next;
       const content = next ?? "因为其不可逆，仅译当前句";
       return { choices: [{ message: { content } }] };
-    }
-    export function completionText(data) {
-      return data.choices[0].message.content;
     }
     export function completionResult(data) {
       return { text: data.choices[0].message.content, usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, reasoningTokens: null, audioTokens: null } };

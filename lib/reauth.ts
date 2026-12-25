@@ -2,10 +2,6 @@ export type ReauthResult =
   | { ok: true; method: "silent" | "popup" }
   | { ok: false; message: string };
 
-export function isAuthErrorMessage(message: string): boolean {
-  return message.includes("登录") || message.includes("打开本地课堂");
-}
-
 async function checkAuthenticated(
   fetchImpl: typeof fetch,
 ): Promise<boolean> {

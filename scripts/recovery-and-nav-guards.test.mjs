@@ -85,6 +85,19 @@ const appShellUrl = asModule(
   ),
 );
 
+const recordsShellUrl = asModule(
+  await compileTs(
+    "../components/records-shell.tsx",
+    [
+      ['"next/navigation"', JSON.stringify(nextNavStubUrl)],
+      ['"@/components/classroom-link"', JSON.stringify(classroomLinkUrl)],
+      ['"@/components/app-shell"', JSON.stringify(appShellUrl)],
+      ['"@/lib/navigation-guard"', JSON.stringify(navGuardUrl)],
+    ],
+    true,
+  ),
+);
+
 const {
   api,
   ApiError,
@@ -97,6 +110,7 @@ const { RecoveryBanner } = await import(recoveryBannerUrl);
 const { default: ClassroomLink, NavigationGuardProvider } =
   await import(classroomLinkUrl);
 const { AppShell } = await import(appShellUrl);
+const { RecordsShell } = await import(recordsShellUrl);
 
 test("api() preserves HTTP status and structured error code on ApiError", async () => {
   const origFetch = globalThis.fetch;
@@ -598,4 +612,402 @@ test("Routes use typed RecoveryBanner without Chinese substring auth checks and 
   // Requirement 6 & 7: home page enforces busy in guardClassroomLeave and locks AppShell navigation
   assert.match(homeSrc, /busy:\s*c\.busy/);
   assert.match(homeSrc, /navigationLocked=\{locked\}/);
+});
+
+test("RecordsShell locks brand and navigation links while navigationLocked is true", () => {
+  const reason = "正在导入音视频，请等待完成或取消后再离开当前页面。";
+  const lockedHtml = renderToStaticMarkup(
+    React.createElement(
+      RecordsShell,
+      {
+        navigationLocked: true,
+        navigationLockedReason: reason,
+        onBeforeNavigate: () => false,
+        onLockedNavigate: () => {},
+      },
+      React.createElement("div", null, "records"),
+    ),
+  );
+  assert.match(
+    lockedHtml,
+    /<a[^>]*class="brand is-locked"[^>]*aria-disabled="true"/,
+  );
+  assert.match(
+    lockedHtml,
+    /<a[^>]*href="\/"[^>]*class="is-locked"[^>]*aria-disabled="true"/,
+  );
+  assert.match(
+    lockedHtml,
+    /<a[^>]*href="\/records"[^>]*class="is-locked"[^>]*aria-disabled="true"/,
+  );
+  assert.match(lockedHtml, new RegExp(reason));
+
+  const unlockedHtml = renderToStaticMarkup(
+    React.createElement(
+      RecordsShell,
+      {
+        navigationLocked: false,
+      },
+      React.createElement("div", null, "records"),
+    ),
+  );
+  assert.doesNotMatch(unlockedHtml, /aria-disabled="true"/);
+  assert.doesNotMatch(unlockedHtml, /is-locked/);
+});
+
+test("RecordsPage and ImportMediaDialog wire beforeunload, navigation lock, unmount abort, and mounted guards", async () => {
+  const [recordsSrc, dialogSrc] = await Promise.all([
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+    readFile(
+      new URL("../components/import-media-dialog.tsx", import.meta.url),
+      "utf8",
+    ),
+  ]);
+
+  // RecordsPage tracks importing state/ref, mountedRef, and lastImportSignalRef
+  assert.match(recordsSrc, /const importingRef = useRef\(false\);/);
+  assert.match(recordsSrc, /const mountedRef = useRef\(true\);/);
+  assert.match(recordsSrc, /const \[importing, setImporting\] = useState\(false\);/);
+
+  // RecordsPage registers beforeunload guard on importingRef.current
+  assert.match(recordsSrc, /window\.addEventListener\("beforeunload", unload\)/);
+  assert.match(recordsSrc, /if \(importingRef\.current\)\s*\{\s*e\.preventDefault\(\);\s*e\.returnValue = "";/);
+
+  // RecordsPage aborts active import on unmount and resets mountedRef on mount (Strict Mode safe)
+  assert.match(
+    recordsSrc,
+    /mountedRef\.current = true;[\s\S]*return \(\) => \{[\s\S]*mountedRef\.current = false;[\s\S]*importAbortRef\.current\?\.abort\(\);/,
+  );
+
+  // RecordsPage passes navigation lock props to RecordsShell
+  assert.match(recordsSrc, /<RecordsShell[\s\S]*onBeforeNavigate=\{beforeNavigate\}/);
+  assert.match(recordsSrc, /<RecordsShell[\s\S]*navigationLocked=\{importing\}/);
+  assert.match(recordsSrc, /<RecordsShell[\s\S]*navigationLockedReason=/);
+  assert.match(recordsSrc, /<RecordsShell[\s\S]*onLockedNavigate=/);
+
+  // RecordsPage clears active import refs/state only when importAbortRef.current === abort
+  assert.match(
+    recordsSrc,
+    /if \(importAbortRef\.current === abort\)\s*\{\s*importAbortRef\.current = null;\s*importingRef\.current = false;/,
+  );
+
+  // RecordsPage guards cancelled reload() and onCompleted router.push against unmount / abort
+  assert.match(
+    recordsSrc,
+    /if \(result\.cancelled && result\.classroomId && mountedRef\.current\)/,
+  );
+  assert.match(
+    recordsSrc,
+    /onCompleted=\{\(result\) => \{\s*if \(\s*!mountedRef\.current \|\|\s*result\.cancelled \|\|\s*lastImportSignalRef\.current\?\.aborted\s*\)/,
+  );
+
+  // ImportMediaDialog guards async progress, completion, and catch handlers with mountedRef
+  assert.match(dialogSrc, /const mountedRef = useRef\(true\);/);
+  assert.match(
+    dialogSrc,
+    /mountedRef\.current = true;[\s\S]*return \(\) => \{\s*mountedRef\.current = false;\s*\};/,
+  );
+  const mountedGuards = dialogSrc.match(/if \(!mountedRef\.current\) return;/g) || [];
+  assert.ok(
+    mountedGuards.length >= 3,
+    `Expected mountedRef guards in onProgress, after await onRunImport, and catch; found ${mountedGuards.length}`,
+  );
+});
+
+async function loadRecordsMediaImportForGuardTest() {
+  const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
+  const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const chunksUrl = asModule(
+    await compileTs("../lib/gemini-chunks.ts", [
+      ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
+      ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+    ]),
+  );
+  const translationStreamUrl = asModule(
+    await compileTs("../lib/translation-stream.ts"),
+  );
+  const translationClientUrl = asModule(
+    await compileTs("../lib/translation-client.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+      ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+      ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
+    ]),
+  );
+  const zodUrl = import.meta.resolve("zod");
+  const translationConfigUrl = asModule(
+    await compileTs("../lib/translation-config.ts", [
+      ['from "zod"', `from ${JSON.stringify(zodUrl)}`],
+    ]),
+  );
+  const prefsUrl = asModule(
+    await compileTs("../lib/connection-preferences.ts", [
+      ['from "./translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
+    ]),
+  );
+  const keyPoolUrl = asModule(
+    await compileTs("../lib/translation-key-pool.ts", [
+      ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+    ]),
+  );
+  const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const segmentJournalUrl = asModule(
+    await compileTs("../lib/segment-journal.ts", [
+      ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
+    ]),
+  );
+  const segmentSyncUrl = asModule(await compileTs("../lib/segment-sync.ts"));
+  const fastTranslationUrl = asModule(
+    await compileTs("../lib/fast-translation.ts", [
+      ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+      ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
+    ]),
+  );
+  const mediaImportUrl = asModule(
+    await compileTs("../lib/media-import.ts", [
+      ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
+      ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
+      ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+    ]),
+  );
+  const recordsImportUrl = asModule(
+    await compileTs("../lib/records-media-import.ts", [
+      ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+      ['from "@/lib/connection-preferences"', `from ${JSON.stringify(prefsUrl)}`],
+      ['from "@/lib/fast-translation"', `from ${JSON.stringify(fastTranslationUrl)}`],
+      ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportUrl)}`],
+      ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueUrl)}`],
+      ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalUrl)}`],
+      ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncUrl)}`],
+      ['from "@/lib/translation-client"', `from ${JSON.stringify(translationClientUrl)}`],
+      ['from "@/lib/translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
+      ['from "@/lib/translation-key-pool"', `from ${JSON.stringify(keyPoolUrl)}`],
+    ]),
+  );
+  return import(recordsImportUrl);
+}
+
+test("Records import lifecycle: beforeunload blocks during import, unmount abort stops post-unmount API/journal writes and suppresses router.push", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImportForGuardTest();
+
+  const origFetch = globalThis.fetch;
+  const origAudioContext = globalThis.AudioContext;
+  const origOfflineAudioContext = globalThis.OfflineAudioContext;
+
+  let unmounted = false;
+  let importing = false;
+  let activeAbort = null;
+  let lastSignal = null;
+  const postUnmountApiCalls = [];
+  const postUnmountJournalWrites = [];
+  const routerPushCalls = [];
+  const reloadCalls = [];
+  const progressAfterUnmount = [];
+
+  // Simulate RecordsPage beforeunload handler
+  const dispatchBeforeUnload = () => {
+    let prevented = false;
+    const event = {
+      returnValue: undefined,
+      preventDefault() {
+        prevented = true;
+      },
+    };
+    if (importing) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    return { prevented, returnValue: event.returnValue };
+  };
+
+  // Before import starts, beforeunload must not block
+  assert.deepEqual(dispatchBeforeUnload(), {
+    prevented: false,
+    returnValue: undefined,
+  });
+
+  // 2-chunk audio (50s -> 2 chunks at 45s/chunk)
+  const durationSeconds = 50;
+  class MockAudioContext {
+    async decodeAudioData() {
+      return {
+        duration: durationSeconds,
+        length: Math.round(durationSeconds * 48000),
+        sampleRate: 48000,
+      };
+    }
+    async close() {}
+  }
+  class MockOfflineAudioContext {
+    constructor(_channels, length) {
+      this.length = length;
+      this.destination = {};
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {} };
+    }
+    async startRendering() {
+      return { getChannelData: () => new Float32Array(this.length) };
+    }
+  }
+  globalThis.AudioContext = MockAudioContext;
+  globalThis.OfflineAudioContext = MockOfflineAudioContext;
+
+  let resolveTranscribeGate;
+  const transcribeStarted = new Promise((resolve) => {
+    resolveTranscribeGate = resolve;
+  });
+
+  globalThis.fetch = async (url, init = {}) => {
+    const path = String(url);
+    if (unmounted) {
+      postUnmountApiCalls.push(path);
+    }
+    if (path === "/api/classrooms") {
+      return new Response(
+        JSON.stringify({ id: "cls-unmount-1", title: "Lecture" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (path === "/api/gemini/transcribe") {
+      resolveTranscribeGate();
+      return await new Promise((resolve, reject) => {
+        const signal = init.signal;
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        // Would resolve later if not aborted
+        setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(
+            new Response(
+              JSON.stringify({ text: "This should never be processed after unmount." }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }, 50);
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const fakeJournal = {
+    async isDurable() {
+      return true;
+    },
+    async putPending() {
+      if (unmounted) postUnmountJournalWrites.push("putPending");
+    },
+    async ackPending() {
+      if (unmounted) postUnmountJournalWrites.push("ackPending");
+    },
+    close() {},
+  };
+
+  const fakeFile = {
+    name: "lecture.mp3",
+    size: 4096,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  };
+
+  try {
+    const abort = new AbortController();
+    activeAbort = abort;
+    lastSignal = abort.signal;
+    importing = true;
+
+    // During active import, beforeunload must block
+    assert.deepEqual(dispatchBeforeUnload(), {
+      prevented: true,
+      returnValue: "",
+    });
+
+    const runPromise = (async () => {
+      try {
+        const result = await runRecordsMediaImport({
+          file: fakeFile,
+          title: "Lecture",
+          settings: {
+            geminiKey: "test-key",
+            deepseekKey: "",
+            chunkModel: "gemini-2.5-flash",
+            translationKeys: "",
+            translationModel: "deepseek-chat",
+            translationUrl: "",
+            translationProtocol: "openai",
+            translationStream: false,
+            translationConcurrency: 1,
+            translationThinking: "off",
+            translationThinkingControl: "auto",
+          },
+          signal: abort.signal,
+          journal: fakeJournal,
+          onProgress: (ev) => {
+            if (unmounted) {
+              // ImportMediaDialog checks mountedRef.current before calling setProgress
+              return;
+            }
+            progressAfterUnmount.push(ev.phase);
+          },
+        });
+        if (result.cancelled && result.classroomId && !unmounted) {
+          reloadCalls.push("cancelled-reload");
+        }
+        return result;
+      } finally {
+        if (activeAbort === abort) {
+          activeAbort = null;
+          importing = false;
+        }
+      }
+    })();
+
+    // Wait until transcribe is in-flight, then simulate RecordsPage + ImportMediaDialog unmount
+    await transcribeStarted;
+    unmounted = true;
+    importing = false;
+    activeAbort?.abort();
+    activeAbort = null;
+
+    const result = await runPromise;
+    assert.equal(result.cancelled, true);
+
+    // Simulate guarded onCompleted callback from RecordsPage
+    const onCompleted = (res) => {
+      if (unmounted || res.cancelled || lastSignal?.aborted) {
+        return;
+      }
+      reloadCalls.push("completed-reload");
+      if (res.phase === "completed" && res.classroomId) {
+        routerPushCalls.push(`/?classroom=${encodeURIComponent(res.classroomId)}`);
+      }
+    };
+    onCompleted(result);
+    // Even if a stale completed result somehow arrived after unmount, router.push is still suppressed
+    onCompleted({ ...result, cancelled: false, phase: "completed" });
+
+    // Wait past the mock timer window to confirm no stray background calls fire
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.deepEqual(postUnmountApiCalls, []);
+    assert.deepEqual(postUnmountJournalWrites, []);
+    assert.deepEqual(routerPushCalls, []);
+    assert.deepEqual(reloadCalls, []);
+    assert.deepEqual(dispatchBeforeUnload(), {
+      prevented: false,
+      returnValue: undefined,
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.AudioContext = origAudioContext;
+    globalThis.OfflineAudioContext = origOfflineAudioContext;
+  }
 });

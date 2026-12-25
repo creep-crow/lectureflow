@@ -388,10 +388,6 @@ export function completionResult(data: unknown): {
   };
 }
 
-export function completionText(data: unknown) {
-  return completionResult(data).text;
-}
-
 /** Parses a JSON object from model output, stripping optional leading/trailing markdown code fences. */
 export function parseJsonObject(content: string): Record<string, unknown> {
   let trimmed = content.replace(/^\uFEFF/, "").trim();
