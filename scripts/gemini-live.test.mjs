@@ -2513,11 +2513,14 @@ test("useClassroom invalidates pre-import poll and export responses that resolve
     assert.equal(refreshCalls, 1);
 
     // 2. Start append import, wait for chunk 1 to emit & flush, then cancel import.
+    const progressEvents = [];
     const importPromise = mounted.current.importMedia({
       file: { name: "lecture.mp3", size: 2048, type: "audio/mpeg" },
       title: "Import Gen Cancelled",
       destination: "append",
-      onProgress: () => {},
+      onProgress: (event) => {
+        progressEvents.push(event);
+      },
     });
     await chunk1Emitted.promise;
     await tick();
@@ -2530,6 +2533,14 @@ test("useClassroom invalidates pre-import poll and export responses that resolve
     assert.equal(importResult.phase, "cancelled");
     assert.equal(importResult.cancelled, true);
     assert.equal(mounted.current.importing, false);
+    const finalProgress = progressEvents.at(-1);
+    assert.ok(finalProgress, "must emit a final cancelled progress event");
+    assert.equal(finalProgress.phase, "cancelled");
+    assert.equal(finalProgress.completedChunks, 1);
+    assert.equal(finalProgress.currentChunk, 1);
+    assert.equal(finalProgress.totalChunks, 2);
+    assert.equal(finalProgress.durationSeconds, 2);
+    assert.equal(finalProgress.savedSegments, 1);
     assert.deepEqual(
       mounted.current.rawSegments.map((s) => s.english),
       [

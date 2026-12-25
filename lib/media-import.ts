@@ -250,6 +250,7 @@ function createFallbackMemoryLimitError(): Error {
 }
 
 type AudioContextLike = {
+  sampleRate?: number;
   decodeAudioData: (audioData: ArrayBuffer) => Promise<AudioBuffer>;
   close?: () => Promise<void> | void;
 };
@@ -312,44 +313,19 @@ async function decodeAndRenderWithWebAudio(
     throw new Error(validation.error);
   }
 
-  // Pre-decode duration & memory ceiling check using container metadata before reading full file.
+  // Pre-decode duration check using container metadata before touching Web Audio.
   const probed =
     options.probed ??
     (await probeMediaDuration(file, { signal, disableHtmlAudioFallback }));
   if (signal?.aborted) throw createAbortError();
 
-  if (
+  const hasReliableDuration =
     probed.durationSeconds !== undefined &&
     Number.isFinite(probed.durationSeconds) &&
-    probed.durationReliable !== false
-  ) {
-    if (probed.durationSeconds > maxDurationSeconds) {
-      throw formatDurationLimitError(maxDurationSeconds, probed.durationSeconds);
-    }
-    const estSampleRate = probed.sampleRate ?? 48000;
-    const estChannels = probed.numberOfChannels ?? 2;
-    const estFloat32Bytes = probed.durationSeconds * estSampleRate * estChannels * 4;
-    if (estFloat32Bytes > maxFallbackPcmBytes) {
-      throw createFallbackMemoryLimitError();
-    }
-  } else if (
-    probed.container === "mp3" &&
-    typeof file.slice === "function"
-  ) {
-    // Unindexed / unreliable-duration MP3 on the non-streaming Web Audio fallback path:
-    // scan frame headers in bounded windows before calling file.arrayBuffer() or decodeAudioData().
-    const bounds = await scanMp3DecodedBounds(file as SliceableMediaFile, {
-      maxDurationSeconds,
-      maxFloat32Bytes: maxFallbackPcmBytes,
-      signal,
-    });
-    if (signal?.aborted) throw createAbortError();
-    if (bounds?.exceeded === "duration") {
-      throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
-    }
-    if (bounds?.exceeded === "memory") {
-      throw createFallbackMemoryLimitError();
-    }
+    probed.durationReliable !== false;
+
+  if (hasReliableDuration && probed.durationSeconds! > maxDurationSeconds) {
+    throw formatDurationLimitError(maxDurationSeconds, probed.durationSeconds!);
   }
 
   const globalAudio = globalThis as unknown as {
@@ -382,27 +358,71 @@ async function decodeAndRenderWithWebAudio(
     );
   }
 
-  let rawBuffer: ArrayBuffer | null = await file.arrayBuffer();
-  if (signal?.aborted) {
-    rawBuffer = null;
-    throw createAbortError();
-  }
-
   const audioCtx = new AudioCtx();
+  let rawBuffer: ArrayBuffer | null = null;
   let decoded: AudioBuffer | null = null;
   try {
+    const contextSampleRate =
+      typeof audioCtx.sampleRate === "number" &&
+      Number.isFinite(audioCtx.sampleRate) &&
+      audioCtx.sampleRate > 0
+        ? audioCtx.sampleRate
+        : undefined;
+
+    if (hasReliableDuration) {
+      const sourceSampleRate = probed.sampleRate ?? 48000;
+      const effectiveSampleRate =
+        contextSampleRate !== undefined
+          ? Math.max(sourceSampleRate, contextSampleRate)
+          : sourceSampleRate;
+      const estChannels = probed.numberOfChannels ?? 2;
+      const estFloat32Bytes =
+        probed.durationSeconds! * effectiveSampleRate * estChannels * 4;
+      if (estFloat32Bytes > maxFallbackPcmBytes) {
+        throw createFallbackMemoryLimitError();
+      }
+    } else if (
+      probed.container === "mp3" &&
+      typeof file.slice === "function"
+    ) {
+      // Unindexed / unreliable-duration MP3 on the non-streaming Web Audio fallback path:
+      // scan frame headers in bounded windows before calling file.arrayBuffer() or decodeAudioData(),
+      // accounting for both source PCM size and AudioContext output resampling rate.
+      const bounds = await scanMp3DecodedBounds(file as SliceableMediaFile, {
+        maxDurationSeconds,
+        maxFloat32Bytes: maxFallbackPcmBytes,
+        outputSampleRate: contextSampleRate,
+        signal,
+      });
+      if (signal?.aborted) throw createAbortError();
+      if (bounds?.exceeded === "duration") {
+        throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
+      }
+      if (bounds?.exceeded === "memory") {
+        throw createFallbackMemoryLimitError();
+      }
+    }
+
+    rawBuffer = await file.arrayBuffer();
+    if (signal?.aborted) {
+      rawBuffer = null;
+      throw createAbortError();
+    }
+
     // Pass rawBuffer directly without duplicating via rawBuffer.slice(0).
     const inputBuffer = rawBuffer;
     rawBuffer = null;
-    decoded = await audioCtx.decodeAudioData(inputBuffer);
-  } catch (err) {
-    if (isAbortError(err)) throw err;
-    if (isMediaMemoryError(err)) {
-      throw createFallbackMemoryLimitError();
+    try {
+      decoded = await audioCtx.decodeAudioData(inputBuffer);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      if (isMediaMemoryError(err)) {
+        throw createFallbackMemoryLimitError();
+      }
+      throw new Error(
+        "浏览器无法解码该文件的音轨。文件可能已损坏、不包含音轨，或使用了当前浏览器不支持的编码格式。",
+      );
     }
-    throw new Error(
-      "浏览器无法解码该文件的音轨。文件可能已损坏、不包含音轨，或使用了当前浏览器不支持的编码格式。",
-    );
   } finally {
     rawBuffer = null;
     try {
@@ -1128,6 +1148,7 @@ export async function transcribeMediaChunks(
   const knownArrayLength = Array.isArray(chunks) ? chunks.length : undefined;
   let lastReportedTotal = knownArrayLength ?? Math.max(0, estimatedTotalChunks);
   let i = 0;
+  let inOnChunkTranscript = false;
 
   try {
     for await (const chunk of chunks) {
@@ -1245,12 +1266,14 @@ export async function transcribeMediaChunks(
           lastTranscript = raw;
           overlapAnchor = raw;
           emittedCount++;
+          inOnChunkTranscript = true;
           await onChunkTranscript?.({
             text: deduped,
             offsetMs: chunk.offsetMs,
             chunkIndex: currentChunkNumber,
             totalChunks,
           });
+          inOnChunkTranscript = false;
         } else {
           overlapAnchor = "";
         }
@@ -1264,7 +1287,7 @@ export async function transcribeMediaChunks(
       i++;
     }
   } catch (err) {
-    if (signal?.aborted || isAbortError(err)) {
+    if (!inOnChunkTranscript && (signal?.aborted || isAbortError(err))) {
       return {
         completedChunks,
         totalChunks: lastReportedTotal,
@@ -1654,18 +1677,11 @@ export async function runChunkedMediaImport(
           ? "partial"
           : "completed";
 
-      if (cancelled && activeSession.onAbortProgress) {
-        activeSession.onAbortProgress({
-          counts: finalCounts,
-          preview: activeSession.getPreview?.(),
-        });
-      } else {
-        emit(finalPhase, finalCounts, {
-          completedChunks: summary.completedChunks,
-          currentChunk: summary.completedChunks,
-          totalChunks: summary.totalChunks,
-        });
-      }
+      emit(finalPhase, finalCounts, {
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+      });
 
       completedResult = {
         classroomId: activeSession.classroomId,

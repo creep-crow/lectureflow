@@ -3917,6 +3917,321 @@ test("unindexed MP3 with 8 initial 128 kbps frames and 192 kbps body (6,000s act
   await shortFallbackStream.close();
 });
 
+test("Web Audio fallback accounts for AudioContext output sample rate before full read/decode (scanned & reliable duration, source guard, close on early exit)", async () => {
+  // Repro: virtual unindexed MPEG-2 Layer III file: 16 kHz stereo, 100,000 frames of 576 bytes
+  // (header FF F3 C8 00), 3,600 seconds.
+  // Source Float32 PCM = 3600 * 16000 * 2 * 4 = 460,800,000 B (< 512 MiB).
+  // With a 48 kHz AudioContext, resampled output = 3600 * 48000 * 2 * 4 = 1,382,400,000 B (> 512 MiB).
+  const frame16k = new Uint8Array(576);
+  frame16k[0] = 0xff;
+  frame16k[1] = 0xf3;
+  frame16k[2] = 0xc8;
+  frame16k[3] = 0x00;
+
+  const totalFrames = 100_000;
+  const virtualSize = totalFrames * frame16k.length;
+  let fullReadCalls = 0;
+  let decodeAudioDataCalls = 0;
+  let audioCtxCloseCalls = 0;
+  let maxSliceBytes = 0;
+  let totalSliceBytes = 0;
+
+  const unindexed16kFile = createVirtualSliceFile({
+    name: "unindexed-16khz-3600s.mp3",
+    type: "audio/mpeg",
+    size: virtualSize,
+    readRange(start, end) {
+      const len = end - start;
+      if (len > maxSliceBytes) maxSliceBytes = len;
+      totalSliceBytes += len;
+      const out = new Uint8Array(len);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frame16k[(start + i) % frame16k.length];
+      }
+      return out;
+    },
+    onFullRead() {
+      fullReadCalls++;
+    },
+  });
+
+  class UnsupportedWebCodecsDecoder {
+    static async isConfigSupported() {
+      return { supported: false };
+    }
+  }
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+  class Context48k {
+    constructor() {
+      this.sampleRate = 48000;
+    }
+    async decodeAudioData() {
+      decodeAudioDataCalls++;
+      return { duration: 3600, length: 3600 * 48000, sampleRate: 48000, numberOfChannels: 2 };
+    }
+    async close() {
+      audioCtxCloseCalls++;
+    }
+  }
+  class DummyOfflineAudioContext {
+    constructor(_ch, len) {
+      this._len = len;
+    }
+    createBufferSource() {
+      return { connect() {}, start() {}, buffer: null };
+    }
+    async startRendering() {
+      return { getChannelData: () => new Float32Array(this._len) };
+    }
+  }
+
+  // 1a. Scanned unindexed 16 kHz 3,600s MP3 on openMediaChunkStream fallback path
+  await assert.rejects(
+    async () => {
+      const s = await openMediaChunkStream(unindexed16kFile, {
+        disableHtmlAudioFallback: true,
+        useWorker: false,
+        AudioDecoderCtor: UnsupportedWebCodecsDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        AudioContextCtor: Context48k,
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      });
+      try {
+        await primeMediaChunkStream(s);
+      } finally {
+        await s.close();
+      }
+    },
+    /内存.*上限/,
+  );
+  assert.equal(fullReadCalls, 0, "must never call file.arrayBuffer() on over-budget 48 kHz output");
+  assert.equal(decodeAudioDataCalls, 0, "must never call decodeAudioData() on over-budget 48 kHz output");
+  assert.equal(audioCtxCloseCalls, 1, "must close AudioContext on early preflight exit");
+  assert.ok(maxSliceBytes <= 256 * 1024, `slices must stay <= 256 KiB; saw ${maxSliceBytes}`);
+  assert.ok(
+    totalSliceBytes < virtualSize * 0.5,
+    `scan must stop early once 48 kHz output exceeds 512 MiB; scanned ${totalSliceBytes} / ${virtualSize}`,
+  );
+
+  // 1b. Direct decodeAndResampleMedia also enforces context output rate and closes AudioContext
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(unindexed16kFile, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: Context48k,
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      }),
+    /内存.*上限/,
+  );
+  assert.equal(fullReadCalls, 0);
+  assert.equal(decodeAudioDataCalls, 0);
+  assert.equal(audioCtxCloseCalls, 2);
+
+  // 2. Reliable-duration low-rate file (16 kHz stereo 8-bit 3,600s WAV: 115.2 MB file < 200 MB)
+  // Source Float32 PCM = 460,800,000 B (< 512 MiB), 48 kHz AudioContext output = 1,382,400,000 B (> 512 MiB).
+  const wavHeader16k = new Uint8Array(44);
+  const wavView16k = new DataView(wavHeader16k.buffer);
+  wavHeader16k.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  const dataBytes16k = 3600 * 16000 * 2; // 115,200,000 B (8-bit stereo 16 kHz)
+  wavView16k.setUint32(4, 36 + dataBytes16k, true);
+  wavHeader16k.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+  wavHeader16k.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+  wavView16k.setUint32(16, 16, true);
+  wavView16k.setUint16(20, 1, true); // PCM
+  wavView16k.setUint16(22, 2, true); // stereo
+  wavView16k.setUint32(24, 16000, true);
+  wavView16k.setUint32(28, 16000 * 2, true);
+  wavView16k.setUint16(32, 2, true);
+  wavView16k.setUint16(34, 8, true);
+  wavHeader16k.set([0x64, 0x61, 0x74, 0x61], 36); // data
+  wavView16k.setUint32(40, dataBytes16k, true);
+
+  let wav16kFullReads = 0;
+  let wav16kDecodes = 0;
+  let wav16kCloses = 0;
+  const reliableLowRateWav = createVirtualSliceFile({
+    name: "reliable-16khz-3600s.wav",
+    type: "audio/wav",
+    size: 44 + dataBytes16k,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        const pos = start + i;
+        if (pos < wavHeader16k.length) out[i] = wavHeader16k[pos];
+      }
+      return out;
+    },
+    onFullRead() {
+      wav16kFullReads++;
+    },
+  });
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(reliableLowRateWav, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          constructor() {
+            this.sampleRate = 48000;
+          }
+          async decodeAudioData() {
+            wav16kDecodes++;
+            return { duration: 3600, length: 3600 * 48000, sampleRate: 48000, numberOfChannels: 2 };
+          }
+          async close() {
+            wav16kCloses++;
+          }
+        },
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      }),
+    /内存.*上限/,
+  );
+  assert.equal(wav16kFullReads, 0, "reliable low-rate file must reject before arrayBuffer()");
+  assert.equal(wav16kDecodes, 0, "reliable low-rate file must reject before decodeAudioData()");
+  assert.equal(wav16kCloses, 1, "reliable low-rate file must close AudioContext on early exit");
+
+  // 3. Source-size guard is preserved when sourceSampleRate > AudioContext.sampleRate
+  // 96 kHz stereo 8-bit 1,000s WAV (192 MB file < 200 MB):
+  // source Float32 = 768,000,000 B (> 512 MiB), 44.1 kHz output = 352,800,000 B (< 512 MiB).
+  const wavHeader96k = new Uint8Array(44);
+  const wavView96k = new DataView(wavHeader96k.buffer);
+  wavHeader96k.set([0x52, 0x49, 0x46, 0x46], 0);
+  const dataBytes96k = 1000 * 96000 * 2; // 192,000,000 B (8-bit stereo 96 kHz)
+  wavView96k.setUint32(4, 36 + dataBytes96k, true);
+  wavHeader96k.set([0x57, 0x41, 0x56, 0x45], 8);
+  wavHeader96k.set([0x66, 0x6d, 0x74, 0x20], 12);
+  wavView96k.setUint32(16, 16, true);
+  wavView96k.setUint16(20, 1, true);
+  wavView96k.setUint16(22, 2, true);
+  wavView96k.setUint32(24, 96000, true);
+  wavView96k.setUint32(28, 96000 * 2, true);
+  wavView96k.setUint16(32, 2, true);
+  wavView96k.setUint16(34, 8, true);
+  wavHeader96k.set([0x64, 0x61, 0x74, 0x61], 36);
+  wavView96k.setUint32(40, dataBytes96k, true);
+
+  let wav96kFullReads = 0;
+  let wav96kDecodes = 0;
+  let wav96kCloses = 0;
+  const highSourceRateWav = createVirtualSliceFile({
+    name: "high-source-96khz.wav",
+    type: "audio/wav",
+    size: 44 + dataBytes96k,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        const pos = start + i;
+        if (pos < wavHeader96k.length) out[i] = wavHeader96k[pos];
+      }
+      return out;
+    },
+    onFullRead() {
+      wav96kFullReads++;
+    },
+  });
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(highSourceRateWav, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          constructor() {
+            this.sampleRate = 44100;
+          }
+          async decodeAudioData() {
+            wav96kDecodes++;
+            return { duration: 1000, length: 1000 * 44100, sampleRate: 44100, numberOfChannels: 2 };
+          }
+          async close() {
+            wav96kCloses++;
+          }
+        },
+        OfflineAudioContextCtor: DummyOfflineAudioContext,
+      }),
+    /内存.*上限/,
+  );
+  assert.equal(wav96kFullReads, 0, "source-size guard must still reject before arrayBuffer()");
+  assert.equal(wav96kDecodes, 0, "source-size guard must still reject before decodeAudioData()");
+  assert.equal(wav96kCloses, 1, "source-size guard must close AudioContext on early exit");
+
+  // 4. Short low-rate (16 kHz stereo) unindexed MP3 still succeeds on 48 kHz Web Audio fallback
+  const short16kBytes = new Uint8Array(frame16k.length * 30); // ~1.08s
+  for (let i = 0; i < 30; i++) short16kBytes.set(frame16k, i * frame16k.length);
+  const short16kFile = new File([short16kBytes], "short-16khz.mp3", { type: "audio/mpeg" });
+  let short16kDecodeCalls = 0;
+  let short16kCloseCalls = 0;
+  const short16kStream = await openMediaChunkStream(short16kFile, {
+    disableHtmlAudioFallback: true,
+    useWorker: false,
+    AudioDecoderCtor: UnsupportedWebCodecsDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: class {
+      constructor() {
+        this.sampleRate = 48000;
+      }
+      async decodeAudioData() {
+        short16kDecodeCalls++;
+        return { duration: 1.08, length: Math.round(1.08 * 48000), sampleRate: 48000, numberOfChannels: 2 };
+      }
+      async close() {
+        short16kCloseCalls++;
+      }
+    },
+    OfflineAudioContextCtor: DummyOfflineAudioContext,
+  });
+  const primedShort16k = await primeMediaChunkStream(short16kStream);
+  assert.equal(short16kDecodeCalls, 1, "short 16 kHz MP3 must succeed on 48 kHz fallback");
+  assert.equal(short16kCloseCalls, 1);
+  assert.equal(primedShort16k.hasChunks, true);
+  await short16kStream.close();
+
+  // 5. Streaming WebCodecs path is NOT limited by the 512 MiB fallback cap on the 16 kHz 3,600s MP3
+  class Streaming16kDecoder {
+    constructor(init) {
+      this._output = init.output;
+      this.state = "unconfigured";
+    }
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode(chunk) {
+      const samples = new Float32Array(576);
+      this._output({
+        format: "f32",
+        sampleRate: 16000,
+        numberOfFrames: 576,
+        numberOfChannels: 1,
+        timestamp: chunk.init.timestamp,
+        copyTo(dest) {
+          new Float32Array(dest.buffer, dest.byteOffset, samples.length).set(samples);
+        },
+        close() {},
+      });
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+  const streaming16k = await openMediaChunkStream(unindexed16kFile, {
+    disableHtmlAudioFallback: true,
+    useWorker: false,
+    AudioDecoderCtor: Streaming16kDecoder,
+    EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    AudioContextCtor: Context48k,
+    OfflineAudioContextCtor: DummyOfflineAudioContext,
+  });
+  const primedStreaming16k = await primeMediaChunkStream(streaming16k);
+  assert.equal(primedStreaming16k.hasChunks, true, "streaming WebCodecs path must not be blocked by fallback cap");
+  assert.equal(fullReadCalls, 0);
+  await streaming16k.close();
+});
+
 test("empty decode falls back safely in openMediaChunkStream and fails clearly before POST /api/classrooms in runRecordsMediaImport", async () => {
   // 1. openMediaChunkStream: if WebCodecs decoder emits 0 frames, fall back to Web Audio (or fail clearly)
   const mp3Frame = buildMp3CbrFrame(9, 1);

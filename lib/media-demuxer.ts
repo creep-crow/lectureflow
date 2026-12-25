@@ -494,11 +494,19 @@ export async function scanMp3DecodedBounds(
   options: {
     maxDurationSeconds?: number;
     maxFloat32Bytes?: number;
+    outputSampleRate?: number;
     signal?: AbortSignal;
   } = {},
 ): Promise<Mp3DecodedBoundsResult | null> {
   if (file.size < 16) return null;
   if (options.signal?.aborted) return null;
+
+  const outputSampleRate =
+    typeof options.outputSampleRate === "number" &&
+    Number.isFinite(options.outputSampleRate) &&
+    options.outputSampleRate > 0
+      ? options.outputSampleRate
+      : undefined;
 
   const prefix = await readSlice(file, 0, Math.min(file.size, 10));
   const id3Size = parseId3v2Size(prefix);
@@ -551,8 +559,14 @@ export async function scanMp3DecodedBounds(
       if (offset + h.frameLength > carry.length) {
         break;
       }
-      durationSeconds += h.samplesPerFrame / h.sampleRate;
-      float32Bytes += h.samplesPerFrame * h.channels * 4;
+      const frameDurationSeconds = h.samplesPerFrame / h.sampleRate;
+      durationSeconds += frameDurationSeconds;
+      const sourceFrameBytes = h.samplesPerFrame * h.channels * 4;
+      const outputFrameBytes =
+        outputSampleRate !== undefined
+          ? frameDurationSeconds * outputSampleRate * h.channels * 4
+          : sourceFrameBytes;
+      float32Bytes += Math.max(sourceFrameBytes, outputFrameBytes);
       frameCount++;
       offset += h.frameLength;
 
