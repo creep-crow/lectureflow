@@ -764,6 +764,7 @@ async function loadRecordsMediaImportForGuardTest() {
   );
   const mediaImportUrl = asModule(
     await compileTs("../lib/media-import.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
       ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],

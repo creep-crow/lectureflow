@@ -1883,4 +1883,165 @@ test("runChunkedMediaImport handles completed, partial, pre-setup abort, transla
   }
 });
 
+test("runChunkedMediaImport awaits finalizePendingSaves before computing final counts on completion, cancellation, and errors", async () => {
+  const fakeFile = {
+    name: "lecture.mp3",
+    size: 1024,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  };
+  const fakeDecode = async () => ({
+    pcm: new Uint8Array(32000),
+    sampleRate: 16000,
+    durationSeconds: 1,
+    sampleCount: 16000,
+  });
+  const fakeSlice = (pcm) => [
+    {
+      index: 0,
+      total: 1,
+      startSample: 0,
+      endSample: 16000,
+      offsetMs: 0,
+      hasOverlap: false,
+      pcm,
+    },
+  ];
+
+  // 1. Normal completion awaits finalizePendingSaves before getCounts({ includeInFlight: false })
+  {
+    let finalized = false;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Done.",
+      setup: async () => ({
+        classroomId: "cls-fin-ok",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: (opts) => ({
+          savedSegments: opts?.includeInFlight === false && finalized ? 1 : 0,
+          queuedSegments: finalized ? 0 : 1,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: (counts) => counts.queuedSegments > 0,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        finalizePendingSaves: async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          finalized = true;
+        },
+        disposeTranslator: () => {},
+      }),
+    });
+    assert.equal(finalized, true);
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(result.queuedSegments, 0);
+  }
+
+  // 2. Cancellation via thrown AbortError awaits finalizePendingSaves before computing cancelCounts
+  {
+    const controller = new AbortController();
+    let finalized = false;
+    let progressQueued;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: () => {},
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Cancelled mid-chunk.",
+      setup: async () => ({
+        classroomId: "cls-fin-abort",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: async () => {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        },
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 0,
+          queuedSegments: finalized ? 1 : 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: () => false,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        finalizePendingSaves: async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          finalized = true;
+        },
+        disposeTranslator: () => {},
+        onAbortProgress: ({ counts }) => {
+          progressQueued = counts.queuedSegments;
+        },
+      }),
+    });
+    assert.equal(finalized, true);
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.queuedSegments, 1);
+    assert.equal(progressQueued, 1);
+  }
+
+  // 3. Non-abort error awaits drainSaves then finalizePendingSaves before onError counts
+  {
+    const order = [];
+    let finalized = false;
+    let errorUnpersisted;
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: fakeFile,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          decode: fakeDecode,
+          slice: fakeSlice,
+          transcribeChunk: async () => "Error path.",
+          setup: async () => ({
+            classroomId: "cls-fin-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async () => {
+              throw new Error("boom 503");
+            },
+            hasImportedSegments: () => true,
+            getCounts: () => ({
+              savedSegments: 0,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              unpersistedSegments: finalized ? 1 : 0,
+              transcribedSegments: 1,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {
+              order.push("drain");
+            },
+            finalizePendingSaves: async () => {
+              await new Promise((r) => setTimeout(r, 5));
+              order.push("finalize");
+              finalized = true;
+            },
+            disposeTranslator: () => {},
+            onError: ({ counts }) => {
+              order.push("onError");
+              errorUnpersisted = counts.unpersistedSegments;
+            },
+          }),
+        }),
+      /boom 503/,
+    );
+    assert.deepEqual(order, ["drain", "finalize", "onError"]);
+    assert.equal(errorUnpersisted, 1);
+  }
+});
+
 

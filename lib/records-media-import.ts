@@ -445,6 +445,11 @@ export async function runRecordsMediaImport(
           (counts.unpersistedSegments ?? 0) > 0,
         finishTranslation: () => translator.finish(),
         drainSaves: () => saveChain.catch(() => {}),
+        finalizePendingSaves: async () => {
+          if (journalOps.size > 0) {
+            await Promise.allSettled([...journalOps]);
+          }
+        },
         disposeTranslator: () => {
           translator.dispose();
         },

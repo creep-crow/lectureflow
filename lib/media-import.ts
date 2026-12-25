@@ -784,6 +784,7 @@ export type ChunkedMediaImportSession = {
   isPartial: (counts: ImportCounts) => boolean;
   finishTranslation: () => Promise<unknown>;
   drainSaves: () => Promise<unknown>;
+  finalizePendingSaves?: () => void | Promise<void>;
   disposeTranslator: () => void;
   getPreview?: () => ImportPreview | undefined;
   onAbortProgress?: (info: {
@@ -950,6 +951,7 @@ export async function runChunkedMediaImport(
     if (cancelled) {
       activeSession.disposeTranslator();
     }
+    await activeSession.finalizePendingSaves?.();
     const finalCounts = activeSession.getCounts({ includeInFlight: false });
     const finalPhase: "completed" | "partial" | "cancelled" = cancelled
       ? "cancelled"
@@ -972,6 +974,7 @@ export async function runChunkedMediaImport(
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
       session?.disposeTranslator();
+      await session?.finalizePendingSaves?.();
       const cancelCounts = session
         ? session.getCounts({ includeInFlight: false })
         : { ...EMPTY_IMPORT_COUNTS };
@@ -991,8 +994,9 @@ export async function runChunkedMediaImport(
       };
     }
     if (session?.hasImportedSegments()) {
-      await session.drainSaves().catch(() => {});
+      await waitWithAbort(session.drainSaves(), signal).catch(() => {});
     }
+    await session?.finalizePendingSaves?.();
     if (session?.onError) {
       session.onError({
         error: err,
