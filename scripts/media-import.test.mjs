@@ -869,6 +869,7 @@ test("ImportMediaDialog status copy distinguishes acknowledged saves, queued syn
   );
   // Extract pure helper functions via minimal stubbed import
   const noopStub = asModule(`
+    export function useEffect() {}
     export function useRef(v) { return { current: v }; }
     export function useState(v) { return [v, () => {}]; }
     export const AlertCircle = () => null;

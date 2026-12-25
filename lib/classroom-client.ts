@@ -1399,13 +1399,6 @@ export function buildClassroomExport(
   };
 }
 
-export function formatClassroomMarkdown(
-  data: ClassroomExportData,
-  options?: ClassroomExportOptions,
-): string {
-  return buildClassroomExport(data, { ...options, format: "md" }).content;
-}
-
 export function downloadClassroom(
   data: ClassroomExportData,
   options?: ClassroomExportOptions,

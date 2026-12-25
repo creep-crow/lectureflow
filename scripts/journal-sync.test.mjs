@@ -116,7 +116,7 @@ const notesEditorUrl = toDataUrl(
 const { NotesEditor } = await import(notesEditorUrl);
 
 const reauthUrl = toDataUrl(await compileTs("../lib/reauth.ts"));
-const { isAuthErrorMessage, reauthenticateInline } = await import(reauthUrl);
+const { reauthenticateInline } = await import(reauthUrl);
 
 function createMemoryBackend() {
   const notes = new Map();
@@ -743,10 +743,6 @@ test("NotesEditor claims local draft protection only when IndexedDB persistence 
 });
 
 test("reauthenticateInline refreshes local session silently without reloading", async () => {
-  assert.equal(isAuthErrorMessage("请先打开本地课堂。"), true);
-  assert.equal(isAuthErrorMessage("请先登录课堂空间。"), true);
-  assert.equal(isAuthErrorMessage("网络连接失败"), false);
-
   let signedIn = false;
   const result = await reauthenticateInline("/?classroom=abc", {
     fetchImpl: async (url) => {

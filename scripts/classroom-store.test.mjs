@@ -3756,5 +3756,487 @@ test("soft-deleting a classroom between batches returns 404 in readClassroomTran
   }
 });
 
+test("short-query LIKE search preserves totals, ranking weights, tie-breaking, snippet priority, grouped English joins, trash isolation, and out-of-range offsets across all scopes", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "like-equiv-owner";
+    const otherOwner = "like-other-owner";
+    const insertClassroom = sqlite.prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,deleted_at) VALUES (?,?,?,?,?,?,?)",
+    );
+    const insertSegment = sqlite.prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
+    );
+    const insertAnalysis = sqlite.prepare(
+      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+    );
+
+    // Seed 33 active classrooms matching "矩阵" with distinct ranking weights and ties:
+    // - rank-title: title match only -> weight 3.0
+    // - rank-multi: title (3.0) + notes (1.5) + summary (1.3) + chinese (1.0) + chinese (1.0) = 7.8, 5 hits -> snippets capped at 3 ordered by source_order (chinese@1000, chinese@2000, notes)
+    // - rank-notes: notes match only -> weight 1.5
+    // - rank-summary: summary match only -> weight 1.3
+    // - rank-tie-b & rank-tie-a: both chinese match only (weight 1.0) with identical created_at -> tie-break id DESC (rank-tie-b before rank-tie-a)
+    // - bulk-00..bulk-26 (27 classrooms): chinese match (weight 1.0) with older created_at -> total = 33 (> 30 page size)
+    insertClassroom.run(
+      "rank-multi",
+      owner,
+      "矩阵综合课",
+      "2026-01-10T00:00:00.000Z",
+      "笔记包含矩阵性质",
+      1,
+      null,
+    );
+    insertSegment.run(
+      "seg-multi-2",
+      "rank-multi",
+      owner,
+      2000,
+      "Second English line",
+      "第二个矩阵字幕",
+      "[]",
+      null,
+    );
+    insertSegment.run(
+      "seg-multi-1",
+      "rank-multi",
+      owner,
+      1000,
+      "First English line",
+      "第一个矩阵字幕",
+      "[]",
+      null,
+    );
+    insertAnalysis.run(
+      "ana-multi",
+      "rank-multi",
+      owner,
+      "总结标题",
+      "总结中的矩阵推导",
+      "2026-01-10T01:00:00.000Z",
+    );
+
+    insertClassroom.run(
+      "rank-title",
+      owner,
+      "矩阵标题优先",
+      "2026-01-09T00:00:00.000Z",
+      "",
+      1,
+      null,
+    );
+
+    insertClassroom.run(
+      "rank-notes",
+      owner,
+      "普通标题A",
+      "2026-01-09T00:00:00.000Z",
+      "重点复习矩阵分解",
+      1,
+      null,
+    );
+
+    insertClassroom.run(
+      "rank-summary",
+      owner,
+      "普通标题B",
+      "2026-01-09T00:00:00.000Z",
+      "",
+      1,
+      null,
+    );
+    insertAnalysis.run(
+      "ana-summary",
+      "rank-summary",
+      owner,
+      "矩阵摘要",
+      "正文不含关键词",
+      "2026-01-09T01:00:00.000Z",
+    );
+
+    insertClassroom.run(
+      "rank-tie-a",
+      owner,
+      "普通标题C",
+      "2026-01-08T12:00:00.000Z",
+      "",
+      1,
+      null,
+    );
+    insertSegment.run(
+      "seg-tie-a",
+      "rank-tie-a",
+      owner,
+      500,
+      "Tie A",
+      "矩阵A",
+      "[]",
+      null,
+    );
+
+    insertClassroom.run(
+      "rank-tie-b",
+      owner,
+      "普通标题D",
+      "2026-01-08T12:00:00.000Z",
+      "",
+      1,
+      null,
+    );
+    insertSegment.run(
+      "seg-tie-b",
+      "rank-tie-b",
+      owner,
+      500,
+      "Tie B",
+      "矩阵B",
+      "[]",
+      null,
+    );
+
+    for (let i = 0; i < 27; i++) {
+      const id = `bulk-${String(i).padStart(2, "0")}`;
+      const createdAt = `2026-01-01T00:${String(i).padStart(2, "0")}:00.000Z`;
+      insertClassroom.run(id, owner, `Bulk ${i}`, createdAt, "", 1, null);
+      insertSegment.run(
+        `seg-bulk-${i}`,
+        id,
+        owner,
+        100 * i,
+        `Bulk english ${i}`,
+        `批量矩阵字幕 ${i}`,
+        "[]",
+        null,
+      );
+    }
+
+    // Grouped English fragments matching 2-char "0." across split decimal boundary
+    insertClassroom.run(
+      "grouped-en",
+      owner,
+      "Grouped English Class",
+      "2026-01-11T00:00:00.000Z",
+      "",
+      1,
+      null,
+    );
+    const g1 = "seg-grp-1";
+    const g2 = "seg-grp-2";
+    insertSegment.run(
+      g1,
+      "grouped-en",
+      owner,
+      4200,
+      "Threshold 0",
+      "阈值零点五",
+      JSON.stringify([g1, g2]),
+      g1,
+    );
+    insertSegment.run(
+      g2,
+      "grouped-en",
+      owner,
+      4800,
+      ".5 percent",
+      "",
+      "[]",
+      g1,
+    );
+
+    // Trash classrooms (2 matching "矩阵" with deleted_at ordering)
+    insertClassroom.run(
+      "trash-old",
+      owner,
+      "回收站矩阵旧",
+      "2026-01-05T00:00:00.000Z",
+      "",
+      1,
+      "2026-02-01T00:00:00.000Z",
+    );
+    insertClassroom.run(
+      "trash-new",
+      owner,
+      "回收站矩阵新",
+      "2026-01-04T00:00:00.000Z",
+      "",
+      1,
+      "2026-02-05T00:00:00.000Z",
+    );
+
+    // Other owner isolation
+    insertClassroom.run(
+      "other-owner-class",
+      otherOwner,
+      "矩阵隔离测试",
+      "2026-01-20T00:00:00.000Z",
+      "矩阵笔记",
+      1,
+      null,
+    );
+
+    // 1. Scope "all" page 1: verifies ranking weights, tie-breaking, snippet cap & priority, and nextOffset
+    const allPage1 = await store.managedClassrooms(owner, false, "矩阵", 0, "all");
+    assert.equal(allPage1.total, 33);
+    assert.equal(allPage1.classrooms.length, 30);
+    assert.equal(allPage1.nextOffset, 30);
+    assert.deepEqual(
+      allPage1.classrooms.slice(0, 6).map((c) => c.id),
+      [
+        "rank-multi",
+        "rank-title",
+        "rank-notes",
+        "rank-summary",
+        "rank-tie-b",
+        "rank-tie-a",
+      ],
+    );
+    const multi = allPage1.classrooms[0];
+    assert.equal(multi.match_count, 5);
+    assert.equal(multi.segment_count, 2);
+    assert.equal(multi.analysis_count, 1);
+    assert.equal(multi.has_notes, 1);
+    assert.equal(multi.excerpt, "Second English line");
+    assert.equal("total_count" in multi, false);
+    assert.equal("snippets_json" in multi, false);
+    assert.deepEqual(
+      multi.matches.map((m) => ({ source: m.source, offset_ms: m.offset_ms })),
+      [
+        { source: "chinese", offset_ms: 1000 },
+        { source: "chinese", offset_ms: 2000 },
+        { source: "notes", offset_ms: null },
+      ],
+    );
+
+    // 2. Scope "all" page 2 and out-of-range offset preserve exact total
+    const allPage2 = await store.managedClassrooms(owner, false, "矩阵", 30, "all");
+    assert.equal(allPage2.total, 33);
+    assert.equal(allPage2.classrooms.length, 3);
+    assert.equal(allPage2.nextOffset, null);
+    assert.deepEqual(
+      allPage2.classrooms.map((c) => c.id),
+      ["bulk-02", "bulk-01", "bulk-00"],
+    );
+
+    const outOfRange = await store.managedClassrooms(owner, false, "矩阵", 60, "all");
+    assert.equal(outOfRange.total, 33);
+    assert.deepEqual(outOfRange.classrooms, []);
+    assert.equal(outOfRange.nextOffset, null);
+
+    // 3. Individual scopes: transcript, notes, summary
+    const transcriptRes = await store.managedClassrooms(
+      owner,
+      false,
+      "矩阵",
+      0,
+      "transcript",
+    );
+    assert.equal(transcriptRes.total, 30);
+    assert.equal(transcriptRes.classrooms[0].id, "rank-multi");
+    assert.equal(transcriptRes.classrooms[0].match_count, 2);
+    assert.equal(transcriptRes.nextOffset, null);
+
+    const notesRes = await store.managedClassrooms(owner, false, "矩阵", 0, "notes");
+    assert.equal(notesRes.total, 2);
+    assert.deepEqual(
+      notesRes.classrooms.map((c) => c.id),
+      ["rank-multi", "rank-notes"],
+    );
+    assert.equal(notesRes.classrooms[0].matches[0].source, "notes");
+
+    const notesOutOfRange = await store.managedClassrooms(
+      owner,
+      false,
+      "矩阵",
+      10,
+      "notes",
+    );
+    assert.equal(notesOutOfRange.total, 2);
+    assert.deepEqual(notesOutOfRange.classrooms, []);
+    assert.equal(notesOutOfRange.nextOffset, null);
+
+    const summaryRes = await store.managedClassrooms(
+      owner,
+      false,
+      "矩阵",
+      0,
+      "summary",
+    );
+    assert.equal(summaryRes.total, 2);
+    assert.deepEqual(
+      summaryRes.classrooms.map((c) => c.id),
+      ["rank-multi", "rank-summary"],
+    );
+    assert.equal(summaryRes.classrooms[0].matches[0].source, "summary");
+
+    // 4. Trash view respects deleted_at filter and deleted_at DESC ordering
+    const trashRes = await store.managedClassrooms(owner, true, "矩阵", 0, "all");
+    assert.equal(trashRes.total, 2);
+    assert.deepEqual(
+      trashRes.classrooms.map((c) => c.id),
+      ["trash-new", "trash-old"],
+    );
+    assert.equal(trashRes.nextOffset, null);
+
+    const trashOutOfRange = await store.managedClassrooms(owner, true, "矩阵", 30, "all");
+    assert.equal(trashOutOfRange.total, 2);
+    assert.deepEqual(trashOutOfRange.classrooms, []);
+    assert.equal(trashOutOfRange.nextOffset, null);
+
+    // 5. Grouped English fragment matching via joinEnglishFragments
+    const groupedRes = await store.managedClassrooms(
+      owner,
+      false,
+      "0.",
+      0,
+      "transcript",
+    );
+    assert.equal(groupedRes.total, 1);
+    assert.deepEqual(
+      groupedRes.classrooms.map((c) => c.id),
+      ["grouped-en"],
+    );
+    assert.equal(groupedRes.classrooms[0].matches[0].source, "english");
+    assert.equal(groupedRes.classrooms[0].matches[0].offset_ms, 4200);
+    assert.match(
+      groupedRes.classrooms[0].matches[0].text,
+      /Threshold 0\.5 percent/,
+    );
+
+    // 6. Zero-match query
+    const zeroRes = await store.managedClassrooms(owner, false, "无", 0, "all");
+    assert.equal(zeroRes.total, 0);
+    assert.deepEqual(zeroRes.classrooms, []);
+    assert.equal(zeroRes.nextOffset, null);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("searchClassroomsLike executes a single WITH hits AS MATERIALIZED statement instead of triple hitsCte evaluation", async () => {
+  const queries = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql, params) => queries.push({ sql, params }),
+    (stmts) => batches.push(stmts),
+  );
+
+  try {
+    const owner = "like-qcount-owner";
+    sqlite
+      .prepare(
+        "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,deleted_at) VALUES (?,?,?,?,?,?,?)",
+      )
+      .run(
+        "c-qcount",
+        owner,
+        "矩阵课程",
+        "2026-01-01T00:00:00.000Z",
+        "矩阵笔记",
+        1,
+        null,
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
+      )
+      .run("s-qcount", "c-qcount", owner, 1000, "AI lecture", "矩阵字幕");
+    sqlite
+      .prepare(
+        "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+      )
+      .run(
+        "a-qcount",
+        "c-qcount",
+        owner,
+        "矩阵总结",
+        "矩阵正文",
+        "2026-01-01T01:00:00.000Z",
+      );
+
+    // Scopes "all" and "transcript": at most 2 SQL statements total (1 grouped English scan + 1 materialized hits query)
+    for (const scope of ["all", "transcript"]) {
+      queries.length = 0;
+      batches.length = 0;
+      const res = await store.managedClassrooms(owner, false, "矩阵", 0, scope);
+      assert.equal(res.total, 1);
+      assert.equal(res.classrooms.length, 1);
+      assert.ok(res.classrooms[0].matches.length >= 1);
+
+      const hitsStmts = queries.filter((q) => /\bWITH\s+hits\s+AS\b/i.test(q.sql));
+      assert.equal(
+        hitsStmts.length,
+        1,
+        `Scope "${scope}" must evaluate hitsCte once, got ${hitsStmts.length}`,
+      );
+      assert.match(
+        hitsStmts[0].sql,
+        /\bWITH\s+hits\s+AS\s+MATERIALIZED\b/i,
+        `Scope "${scope}" must materialize hits CTE`,
+      );
+      assert.equal(
+        queries.length,
+        2,
+        `Scope "${scope}" must execute 2 statements total (grouped scan + single materialized hits query), got ${queries.length}`,
+      );
+      assert.equal(batches.length, 1);
+      assert.equal(batches[0].length, 1);
+    }
+
+    // Scopes "notes" and "summary": exactly 1 SQL statement total
+    for (const scope of ["notes", "summary"]) {
+      queries.length = 0;
+      batches.length = 0;
+      const res = await store.managedClassrooms(owner, false, "矩阵", 0, scope);
+      assert.equal(res.total, 1);
+      assert.equal(res.classrooms.length, 1);
+      assert.equal(res.classrooms[0].matches.length, 1);
+
+      const hitsStmts = queries.filter((q) => /\bWITH\s+hits\s+AS\b/i.test(q.sql));
+      assert.equal(
+        hitsStmts.length,
+        1,
+        `Scope "${scope}" must evaluate hitsCte once, got ${hitsStmts.length}`,
+      );
+      assert.match(
+        hitsStmts[0].sql,
+        /\bWITH\s+hits\s+AS\s+MATERIALIZED\b/i,
+        `Scope "${scope}" must materialize hits CTE`,
+      );
+      assert.equal(
+        queries.length,
+        1,
+        `Scope "${scope}" must execute exactly 1 statement total, got ${queries.length}`,
+      );
+      assert.equal(batches.length, 1);
+      assert.equal(batches[0].length, 1);
+    }
+
+    // FTS5-missing fallback (3+ char query) also uses single materialized hits statement
+    sqlite.exec("DROP TABLE classroom_search_fts");
+    queries.length = 0;
+    batches.length = 0;
+    const fallbackRes = await store.managedClassrooms(
+      owner,
+      false,
+      "矩阵总结",
+      0,
+      "summary",
+    );
+    assert.equal(fallbackRes.total, 1);
+    assert.equal(fallbackRes.classrooms[0].id, "c-qcount");
+    const fallbackHitsStmts = queries.filter((q) =>
+      /\bWITH\s+hits\s+AS\b/i.test(q.sql),
+    );
+    assert.equal(fallbackHitsStmts.length, 1);
+    assert.match(
+      fallbackHitsStmts[0].sql,
+      /\bWITH\s+hits\s+AS\s+MATERIALIZED\b/i,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
+
 
 
