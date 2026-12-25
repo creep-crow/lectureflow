@@ -26,8 +26,10 @@ const semanticUrl = asModule(
     [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
   ]),
 );
+const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
 const journalUrl = asModule(
   await compileTs("../lib/segment-journal.ts", [
+    [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
     [
       /from\s+"\.\/semantic-translation"/g,
       `from ${JSON.stringify(semanticUrl)}`,

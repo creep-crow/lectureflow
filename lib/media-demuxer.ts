@@ -1412,6 +1412,12 @@ export async function openMp4Demuxer(
           yield { data, timestampUs, durationUs, keyframe: true };
         }
       }
+
+      if (!signal?.aborted && sampleIdx < sampleCount) {
+        throw new Error(
+          `Incomplete MP4 sample table: expected ${sampleCount} samples, got ${sampleIdx}.`,
+        );
+      }
     }
 
     return { config, packets };
@@ -1690,7 +1696,7 @@ function unpackWebmBlockFrames(
     let totalExplicit = 0;
     if (numFrames > 1) {
       const firstVint = readEbmlVint(payload, p, true);
-      if (!firstVint || firstVint.isUnknown) {
+      if (!firstVint || firstVint.length > 7) {
         throw new Error("Malformed WebM EBML laced block: invalid initial frame size.");
       }
       p += firstVint.length;
@@ -1700,7 +1706,7 @@ function unpackWebmBlockFrames(
 
       for (let i = 1; i < numFrames - 1; i++) {
         const deltaVint = readEbmlVint(payload, p, true);
-        if (!deltaVint || deltaVint.isUnknown || deltaVint.length > 7) {
+        if (!deltaVint || deltaVint.length > 7) {
           throw new Error("Malformed WebM EBML laced block: invalid frame size delta.");
         }
         p += deltaVint.length;
@@ -2027,18 +2033,35 @@ export async function openWebmDemuxer(
       // terminal elements (e.g. a 9-byte SimpleBlock at EOF) are never dropped.
       if (!(await ensureBytes(1))) break;
       const idLen = ebmlVintLength(carry[0]);
-      if (idLen === 0 || idLen > 4) break;
-      if (!(await ensureBytes(idLen))) break;
+      if (idLen === 0 || idLen > 4) {
+        throw new Error("Malformed WebM element ID.");
+      }
+      if (!(await ensureBytes(idLen))) {
+        if (signal?.aborted) return;
+        throw new Error("Truncated WebM element ID at end of file.");
+      }
       const id = readEbmlVint(carry, 0, false);
-      if (!id) break;
+      if (!id) {
+        throw new Error("Malformed WebM element ID.");
+      }
 
-      if (!(await ensureBytes(id.length + 1))) break;
+      if (!(await ensureBytes(id.length + 1))) {
+        if (signal?.aborted) return;
+        throw new Error("Truncated WebM element size at end of file.");
+      }
       const szLen = ebmlVintLength(carry[id.length]);
-      if (szLen === 0) break;
+      if (szLen === 0) {
+        throw new Error("Malformed WebM element size.");
+      }
       const headerLen = id.length + szLen;
-      if (!(await ensureBytes(headerLen))) break;
+      if (!(await ensureBytes(headerLen))) {
+        if (signal?.aborted) return;
+        throw new Error("Truncated WebM element header at end of file.");
+      }
       const sz = readEbmlVint(carry, id.length, true);
-      if (!sz) break;
+      if (!sz) {
+        throw new Error("Malformed WebM element size.");
+      }
 
       // Container elements: step into Cluster (0x1F43B675) and BlockGroup (0xA0)
       if (id.value === 0x1f43b675 || id.value === 0xa0) {
@@ -2068,7 +2091,10 @@ export async function openWebmDemuxer(
         throw new Error("Unsupported unknown-size WebM block element.");
       }
 
-      if (!(await ensureBytes(headerLen + sz.value))) break;
+      if (!(await ensureBytes(headerLen + sz.value))) {
+        if (signal?.aborted) return;
+        throw new Error("Truncated WebM block element at end of file.");
+      }
       const payload = carry.subarray(headerLen, headerLen + sz.value);
 
       if (isClusterTs) {
@@ -2088,7 +2114,7 @@ export async function openWebmDemuxer(
         const flags = payload[tcOff + 2];
         const lacing = (flags >> 1) & 0x03;
 
-        if (tcOff + 3 < payload.length) {
+        if (lacing !== 0 || tcOff + 3 < payload.length) {
           const frames = unpackWebmBlockFrames(payload, tcOff + 3, lacing);
           const baseTsUs = Math.max(
             0,

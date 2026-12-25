@@ -862,6 +862,65 @@ async function mountUseClassroom({
       return { completedChunks: 0, totalChunks: 0, emittedCount: 0, cancelled: false };
     }
   `);
+  const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realGeminiChunksUrl = asModule(
+    (await compileTs("../lib/gemini-chunks.ts"))
+      .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`)
+      .replace('from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`),
+  );
+  const realStreamProcessorUrl = asModule(
+    (await compileTs("../lib/media-stream-processor.ts")).replace(
+      'from "./gemini-chunks"',
+      `from ${JSON.stringify(realGeminiChunksUrl)}`,
+    ),
+  );
+  const realDemuxerUrl = asModule(await compileTs("../lib/media-demuxer.ts"));
+  const realDecodeEngineUrl = asModule(
+    (await compileTs("../lib/media-decode-engine.ts"))
+      .replace('from "./media-demuxer"', `from ${JSON.stringify(realDemuxerUrl)}`)
+      .replace(
+        'from "./media-stream-processor"',
+        `from ${JSON.stringify(realStreamProcessorUrl)}`,
+      ),
+  );
+  const realMediaImportUrl = asModule(
+    (await compileTs("../lib/media-import.ts"))
+      .replace('from "./classroom-client"', `from ${JSON.stringify(clientStubUrl)}`)
+      .replace('from "./gemini-chunks"', `from ${JSON.stringify(realGeminiChunksUrl)}`)
+      .replace(
+        'from "./media-decode-engine"',
+        `from ${JSON.stringify(realDecodeEngineUrl)}`,
+      )
+      .replace('from "./media-demuxer"', `from ${JSON.stringify(realDemuxerUrl)}`)
+      .replace(
+        'from "./media-stream-processor"',
+        `from ${JSON.stringify(realStreamProcessorUrl)}`,
+      )
+      .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`)
+      .replace('from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`),
+  );
+  const resolvedMediaImportUrl = asModule(`
+    import * as real from ${JSON.stringify(realMediaImportUrl)};
+    import * as stub from ${JSON.stringify(mediaImportModuleUrl ?? mediaImportStubUrl)};
+    export * from ${JSON.stringify(realMediaImportUrl)};
+    export function runChunkedMediaImport(options) {
+      return real.runChunkedMediaImport({
+        ...(stub.openMediaChunkStream
+          ? {
+              openStream: stub.openMediaChunkStream,
+              ...(stub.primeMediaChunkStream
+                ? { primeStream: stub.primeMediaChunkStream }
+                : {}),
+            }
+          : {
+              decode: stub.decodeAndResampleMedia,
+              slice: stub.slicePcmIntoChunks,
+            }),
+        transcribeChunks: stub.transcribeMediaChunks,
+        ...options,
+      });
+    }
+  `);
   const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
   const exportRecoveryStubUrl = asModule(
     (await compileTs("../lib/export-recovery.ts")).replace(
@@ -882,7 +941,7 @@ async function mountUseClassroom({
     ['from "@/lib/gemini-failover"', `from ${JSON.stringify(failoverStubUrl)}`],
     ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveModuleUrl)}`],
     ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
-    ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportModuleUrl ?? mediaImportStubUrl)}`],
+    ['from "@/lib/media-import"', `from ${JSON.stringify(resolvedMediaImportUrl)}`],
     ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
     [
       'from "@/lib/connection-preferences"',

@@ -20,6 +20,18 @@ async function compile(path) {
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
+const topTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const topPollingUrl = asModule(await compile("../lib/classroom-polling.ts"));
+const topSemanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
+const topClientUrl = asModule(
+  (await compile("../lib/classroom-client.ts"))
+    .replace('from "./classroom-types"', "from " + JSON.stringify(topTypesUrl))
+    .replace('from "./classroom-polling"', "from " + JSON.stringify(topPollingUrl))
+    .replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(topSemanticUrl),
+    ),
+);
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
@@ -43,6 +55,7 @@ const decodeEngineUrl = asModule(
 );
 const compiledMediaImportUrl = asModule(
   (await compile("../lib/media-import.ts"))
+    .replace('from "./classroom-client"', "from " + JSON.stringify(topClientUrl))
     .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
     .replace(
       'from "./media-decode-engine"',
@@ -77,6 +90,9 @@ const {
   estimateChunkCount,
   openMediaChunkStream,
   primeMediaChunkStream,
+  waitWithAbort,
+  transcribeGeminiChunk,
+  runChunkedMediaImport,
 } = mediaImport;
 
 test("validateMediaFile accepts supported audio/video formats and rejects unsupported or oversized files", () => {
@@ -462,11 +478,14 @@ async function loadRecordsMediaImport() {
     ),
   );
   const saveQueueUrl = asModule(await compile("../lib/save-queue.ts"));
+  const idbHelpersUrl = asModule(await compile("../lib/idb-helpers.ts"));
   const segmentJournalUrl = asModule(
-    (await compile("../lib/segment-journal.ts")).replace(
-      'from "./semantic-translation"',
-      "from " + JSON.stringify(semanticUrl),
-    ),
+    (await compile("../lib/segment-journal.ts"))
+      .replace('from "./idb-helpers"', "from " + JSON.stringify(idbHelpersUrl))
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticUrl),
+      ),
   );
   const segmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
   const fastTranslationUrl = asModule(
@@ -477,7 +496,22 @@ async function loadRecordsMediaImport() {
         "from " + JSON.stringify(semanticUrl),
       ),
   );
-  const mediaImportUrl = compiledMediaImportUrl;
+  const mediaImportUrl = asModule(
+    (await compile("../lib/media-import.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
+      .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
+      .replace(
+        'from "./media-decode-engine"',
+        "from " + JSON.stringify(decodeEngineUrl),
+      )
+      .replace('from "./media-demuxer"', "from " + JSON.stringify(demuxerUrl))
+      .replace(
+        'from "./media-stream-processor"',
+        "from " + JSON.stringify(streamProcessorUrl),
+      )
+      .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
+  );
   const recordsImportCode = (await compile("../lib/records-media-import.ts"))
     .replace('from "@/lib/classroom-client"', "from " + JSON.stringify(clientUrl))
     .replace(
@@ -2410,6 +2444,92 @@ test("runRecordsMediaImport streams a multi-chunk WAV file and begins transcribi
   }
 });
 
+test("waitWithAbort resolves values, short-circuits pre-aborted signals, resolves aborted mid-flight without unhandled rejections, and propagates non-abort rejections", async () => {
+  // 1. Resolves normally when not aborted
+  const okController = new AbortController();
+  const okResult = await waitWithAbort(Promise.resolve("done"), okController.signal);
+  assert.deepEqual(okResult, { aborted: false, value: "done" });
+
+  // 2. Pre-aborted signal short-circuits and suppresses rejection of the ignored promise
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preResult = await waitWithAbort(
+    Promise.reject(new Error("late failure after pre-abort")),
+    preAborted.signal,
+  );
+  assert.deepEqual(preResult, { aborted: true });
+
+  // 3. Mid-flight abort resolves promptly and suppresses subsequent rejection
+  const midAbort = new AbortController();
+  let rejectPending;
+  const pending = new Promise((_resolve, reject) => {
+    rejectPending = reject;
+  });
+  const waitPromise = waitWithAbort(pending, midAbort.signal);
+  midAbort.abort();
+  const midResult = await waitPromise;
+  assert.deepEqual(midResult, { aborted: true });
+  rejectPending(new Error("late failure after mid-abort"));
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 4. Non-abort rejection propagates normally
+  const errController = new AbortController();
+  await assert.rejects(
+    () => waitWithAbort(Promise.reject(new Error("boom")), errController.signal),
+    /boom/,
+  );
+});
+
+test("transcribeGeminiChunk posts expected payload and optional x-gemini-key header", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ text: "Hello world." }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const controller = new AbortController();
+    const text1 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-1",
+      geminiKey: "secret-key",
+      previousTranscript: "prior text",
+      signal: controller.signal,
+    });
+    assert.equal(text1, "Hello world.");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/gemini/transcribe");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.headers["x-gemini-key"], "secret-key");
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      audio: "BASE64_AUDIO",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-1",
+      previousTranscript: "prior text",
+    });
+
+    const text2 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO_2",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-2",
+    });
+    assert.equal(text2, "Hello world.");
+    assert.equal(calls[1].init.headers["x-gemini-key"], undefined);
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      audio: "BASE64_AUDIO_2",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-2",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Demuxer regression tests: WebM lacing + short EOF + single-chunk M4A bounds
 // ---------------------------------------------------------------------------
@@ -3331,6 +3451,582 @@ test("openFlacDemuxer validates short 11-byte frames, ignores false sync in payl
   );
 });
 
+test("openWebmDemuxer accepts all-ones VINT encodings in EBML lacing (0xff vs 0x603f delta, 0xff vs 0x407f first frame) and rejects truncated blocks & missing lacing counts", async () => {
+  const { openWebmDemuxer } = await import(demuxerUrl);
 
+  // 1. EBML lace delta 0xff (+64 from 8 -> 72, remaining 8) vs equivalent 2-byte 0x60 0x3f
+  const payload88 = new Uint8Array(88);
+  payload88.fill(0x11, 0, 8);
+  payload88.fill(0x22, 8, 80);
+  payload88.fill(0x33, 80, 88);
 
+  const ebmlDelta1Byte = concatUint8(new Uint8Array([0x02, 0x88, 0xff]), payload88);
+  const ebmlDelta2Byte = concatUint8(new Uint8Array([0x02, 0x88, 0x60, 0x3f]), payload88);
+
+  // 2. EBML lace 127-byte first frame: 1-byte 0xff vs equivalent 2-byte 0x40 0x7f
+  const payload135 = new Uint8Array(135);
+  payload135.fill(0x44, 0, 127);
+  payload135.fill(0x55, 127, 135);
+
+  const ebmlFirst1Byte = concatUint8(new Uint8Array([0x01, 0xff]), payload135);
+  const ebmlFirst2Byte = concatUint8(new Uint8Array([0x01, 0x40, 0x7f]), payload135);
+
+  const validWebm = buildSyntheticWebm(
+    [
+      buildSimpleBlock(0, 3, ebmlDelta1Byte),
+      buildSimpleBlock(60, 3, ebmlDelta2Byte),
+      buildSimpleBlock(120, 3, ebmlFirst1Byte),
+      buildSimpleBlock(160, 3, ebmlFirst2Byte),
+    ],
+    { defaultDurationNs: 20_000_000 },
+  );
+
+  const validDemuxer = await openWebmDemuxer(
+    createVirtualSliceFile({
+      name: "ebml-all-ones-lace.webm",
+      type: "audio/webm",
+      size: validWebm.length,
+      readRange: (s, e) => validWebm.subarray(s, e),
+    }),
+  );
+  assert.ok(validDemuxer);
+  const packets = [];
+  for await (const pkt of validDemuxer.packets()) {
+    packets.push(pkt);
+  }
+  assert.deepEqual(
+    packets.map((p) => p.data.length),
+    [8, 72, 8, 8, 72, 8, 127, 8, 127, 8],
+    "1-byte all-ones VINT (0xff) and 2-byte equivalents (0x603f, 0x407f) must unpack identically",
+  );
+  assert.equal(packets[0].data[0], 0x11);
+  assert.equal(packets[1].data[0], 0x22);
+  assert.equal(packets[2].data[0], 0x33);
+  assert.equal(packets[6].data[0], 0x44);
+  assert.equal(packets[7].data[0], 0x55);
+
+  // 3. Truncated SimpleBlock at EOF after earlier valid chunks MUST reject instead of partial completion
+  const badFixedPayload = concatUint8(
+    new Uint8Array([1]),
+    new Uint8Array([0x01, 0x02, 0x03]),
+  );
+  const truncatedWebm = buildSyntheticWebm([
+    buildSimpleBlock(0, 0, new Uint8Array([0x01, 0x02, 0x03])),
+    buildSimpleBlock(10000, 0, new Uint8Array([0x04, 0x05, 0x06])),
+    buildSimpleBlock(20000, 2, badFixedPayload).subarray(0, 7),
+  ]);
+  const truncatedDemuxer = await openWebmDemuxer(
+    createVirtualSliceFile({
+      name: "truncated-block-eof.webm",
+      type: "audio/webm",
+      size: truncatedWebm.length,
+      readRange: (s, e) => truncatedWebm.subarray(s, e),
+    }),
+  );
+  assert.ok(truncatedDemuxer);
+  const seenBeforeTrunc = [];
+  await assert.rejects(
+    async () => {
+      for await (const pkt of truncatedDemuxer.packets()) {
+        seenBeforeTrunc.push(pkt);
+      }
+    },
+    /Truncated WebM/,
+  );
+  assert.equal(seenBeforeTrunc.length, 2);
+
+  // 4. Laced block missing its lacing frame count byte MUST reject
+  const missingCountWebm = buildSyntheticWebm([
+    buildSimpleBlock(0, 0, new Uint8Array([0x01, 0x02, 0x03])),
+    buildSimpleBlock(20000, 2, new Uint8Array(0)),
+  ]);
+  const missingCountDemuxer = await openWebmDemuxer(
+    createVirtualSliceFile({
+      name: "missing-lace-count.webm",
+      type: "audio/webm",
+      size: missingCountWebm.length,
+      readRange: (s, e) => missingCountWebm.subarray(s, e),
+    }),
+  );
+  assert.ok(missingCountDemuxer);
+  const missingCountSeen = [];
+  await assert.rejects(
+    async () => {
+      for await (const pkt of missingCountDemuxer.packets()) {
+        missingCountSeen.push(pkt);
+      }
+    },
+    /missing frame count/i,
+  );
+  assert.equal(missingCountSeen.length, 1);
+});
+
+test("openMp4Demuxer rejects when stco/stsc yields fewer samples than stsz declares", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+
+  // Build an M4A where stsz/stts declare 4 samples, but the single chunk in stco/stsc only has 2 samples.
+  const ftyp = buildMp4Box("ftyp", new TextEncoder().encode("M4A \0\0\0\0M4A isom"));
+  const timescale = 48000;
+  const mvhdBody = new Uint8Array(100);
+  new DataView(mvhdBody.buffer).setUint32(12, timescale, false);
+  new DataView(mvhdBody.buffer).setUint32(16, 4 * 1024, false);
+  const mvhd = buildMp4Box("mvhd", mvhdBody);
+  const mdhdBody = new Uint8Array(24);
+  new DataView(mdhdBody.buffer).setUint32(12, timescale, false);
+  new DataView(mdhdBody.buffer).setUint32(16, 4 * 1024, false);
+  const mdhd = buildMp4Box("mdhd", mdhdBody);
+  const hdlrBody = new Uint8Array(24);
+  hdlrBody.set(new TextEncoder().encode("soun"), 8);
+  const hdlr = buildMp4Box("hdlr", hdlrBody);
+  const mp4aBody = new Uint8Array(28);
+  new DataView(mp4aBody.buffer).setUint16(16, 2, false);
+  new DataView(mp4aBody.buffer).setUint32(24, timescale << 16, false);
+  const mp4a = buildMp4Box("mp4a", mp4aBody);
+  const stsdBody = new Uint8Array(8 + mp4a.length);
+  new DataView(stsdBody.buffer).setUint32(4, 1, false);
+  stsdBody.set(mp4a, 8);
+  const stsd = buildMp4Box("stsd", stsdBody);
+  const sttsBody = new Uint8Array(16);
+  new DataView(sttsBody.buffer).setUint32(4, 1, false);
+  new DataView(sttsBody.buffer).setUint32(8, 4, false); // 4 samples
+  new DataView(sttsBody.buffer).setUint32(12, 1024, false);
+  const stts = buildMp4Box("stts", sttsBody);
+  const stscBody = new Uint8Array(20);
+  new DataView(stscBody.buffer).setUint32(4, 1, false);
+  new DataView(stscBody.buffer).setUint32(8, 1, false);
+  new DataView(stscBody.buffer).setUint32(12, 2, false); // only 2 samples per chunk!
+  new DataView(stscBody.buffer).setUint32(16, 1, false);
+  const stsc = buildMp4Box("stsc", stscBody);
+  const stszBody = new Uint8Array(12);
+  new DataView(stszBody.buffer).setUint32(4, 16, false);
+  new DataView(stszBody.buffer).setUint32(8, 4, false); // stsz declares 4 samples
+  const stsz = buildMp4Box("stsz", stszBody);
+
+  const buildWithOffset = (chunkOffset) => {
+    const stcoBody = new Uint8Array(12);
+    new DataView(stcoBody.buffer).setUint32(4, 1, false); // only 1 chunk
+    new DataView(stcoBody.buffer).setUint32(8, chunkOffset, false);
+    const stco = buildMp4Box("stco", stcoBody);
+    const stbl = buildMp4Box("stbl", concatUint8(stsd, stts, stsc, stsz, stco));
+    const minf = buildMp4Box("minf", stbl);
+    const mdia = buildMp4Box("mdia", concatUint8(mdhd, hdlr, minf));
+    const trak = buildMp4Box("trak", mdia);
+    const moov = buildMp4Box("moov", concatUint8(mvhd, trak));
+    return concatUint8(ftyp, moov);
+  };
+
+  const headerLen = buildWithOffset(0).length;
+  const header = buildWithOffset(headerLen + 8);
+  const mdat = buildMp4Box("mdat", new Uint8Array(64));
+  const fullBytes = concatUint8(header, mdat);
+
+  const demuxer = await openMp4Demuxer(
+    createVirtualSliceFile({
+      name: "incomplete-sample-table.m4a",
+      type: "audio/mp4",
+      size: fullBytes.length,
+      readRange: (s, e) => fullBytes.subarray(s, e),
+    }),
+  );
+  assert.ok(demuxer);
+  const emitted = [];
+  await assert.rejects(
+    async () => {
+      for await (const pkt of demuxer.packets()) {
+        emitted.push(pkt);
+      }
+    },
+    /Incomplete MP4 sample table/,
+  );
+  assert.equal(emitted.length, 2);
+});
+
+test("runChunkedMediaImport handles completed, partial, pre-setup abort, translating abort, and error paths", async () => {
+  const fakeFile = {
+    name: "lecture.mp3",
+    size: 1024,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  };
+  const fakeDecode = async () => ({
+    pcm: new Uint8Array(32000),
+    sampleRate: 16000,
+    durationSeconds: 1,
+    sampleCount: 16000,
+  });
+  const fakeSlice = (pcm) => [
+    {
+      index: 0,
+      total: 1,
+      startSample: 0,
+      endSample: 16000,
+      offsetMs: 0,
+      hasOverlap: false,
+      pcm,
+    },
+  ];
+
+  // 1. Completed path with dynamic transcribeConfig getter and cleanup hook
+  {
+    const events = [];
+    let cleaned = false;
+    let seenConfig;
+    let imported = 0;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async (params) => {
+        seenConfig = params;
+        return "Hello class.";
+      },
+      setup: async () => ({
+        classroomId: "cls-ok",
+        transcribeConfig: () => ({ geminiKey: "dyn-key", chunkModel: "gemini-2.5-flash" }),
+        onChunkTranscript: () => {
+          imported = 1;
+        },
+        hasImportedSegments: () => imported > 0,
+        getCounts: () => ({
+          savedSegments: imported,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: imported,
+        }),
+        isPartial: () => false,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        disposeTranslator: () => {},
+        cleanup: () => {
+          cleaned = true;
+        },
+      }),
+    });
+    assert.equal(result.phase, "completed");
+    assert.equal(result.cancelled, false);
+    assert.equal(result.classroomId, "cls-ok");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(seenConfig.geminiKey, "dyn-key");
+    assert.equal(seenConfig.classroomId, "cls-ok");
+    assert.equal(cleaned, true);
+    assert.equal(events[0].phase, "decoding");
+    assert.ok(events.some((e) => e.phase === "translating"));
+    assert.equal(events.at(-1)?.phase, "completed");
+  }
+
+  // 2. Partial path when isPartial returns true
+  {
+    const events = [];
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Partial sentence.",
+      setup: async () => ({
+        classroomId: "cls-partial",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 0,
+          queuedSegments: 1,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: (counts) => counts.queuedSegments > 0,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        disposeTranslator: () => {},
+      }),
+    });
+    assert.equal(result.phase, "partial");
+    assert.equal(result.queuedSegments, 1);
+    assert.equal(events.at(-1)?.phase, "partial");
+  }
+
+  // 3. Pre-setup abort skips setup and returns cancelled
+  {
+    const controller = new AbortController();
+    let setupCalled = false;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: () => {},
+      decode: async () => {
+        controller.abort();
+        return fakeDecode();
+      },
+      slice: fakeSlice,
+      setup: async () => {
+        setupCalled = true;
+        throw new Error("should not run");
+      },
+    });
+    assert.equal(setupCalled, false);
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.classroomId, null);
+  }
+
+  // 4. Translating abort disposes translator, skips drainSaves, and returns cancelled
+  {
+    const controller = new AbortController();
+    const events = [];
+    let disposed = 0;
+    let drained = 0;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: (ev) => events.push(ev),
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Abort during translate.",
+      setup: async () => ({
+        classroomId: "cls-abort-tr",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 1,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: () => false,
+        finishTranslation: () =>
+          new Promise(() => {
+            queueMicrotask(() => controller.abort());
+          }),
+        drainSaves: async () => {
+          drained++;
+        },
+        disposeTranslator: () => {
+          disposed++;
+        },
+      }),
+    });
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(drained, 0);
+    assert.ok(disposed >= 1);
+    assert.equal(events.at(-1)?.phase, "cancelled");
+  }
+
+  // 5. Non-abort error drains saves, calls onError (when provided), runs cleanup, and rethrows
+  {
+    let drained = 0;
+    let onErrorCalled = 0;
+    let cleaned = 0;
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: fakeFile,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          decode: fakeDecode,
+          slice: fakeSlice,
+          transcribeChunk: async () => "Chunk before save failure.",
+          setup: async () => ({
+            classroomId: "cls-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async () => {
+              throw new Error("save failed 503");
+            },
+            hasImportedSegments: () => true,
+            getCounts: () => ({
+              savedSegments: 0,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              unpersistedSegments: 1,
+              transcribedSegments: 1,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {
+              drained++;
+            },
+            disposeTranslator: () => {},
+            onError: ({ counts }) => {
+              onErrorCalled++;
+              assert.equal(counts.unpersistedSegments, 1);
+            },
+            cleanup: () => {
+              cleaned++;
+            },
+          }),
+        }),
+      /save failed 503/,
+    );
+    assert.equal(drained, 1);
+    assert.equal(onErrorCalled, 1);
+    assert.equal(cleaned, 1);
+  }
+});
+
+test("runChunkedMediaImport awaits finalizePendingSaves before computing final counts on completion, cancellation, and errors", async () => {
+  const fakeFile = {
+    name: "lecture.mp3",
+    size: 1024,
+    type: "audio/mpeg",
+    async arrayBuffer() {
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+  };
+  const fakeDecode = async () => ({
+    pcm: new Uint8Array(32000),
+    sampleRate: 16000,
+    durationSeconds: 1,
+    sampleCount: 16000,
+  });
+  const fakeSlice = (pcm) => [
+    {
+      index: 0,
+      total: 1,
+      startSample: 0,
+      endSample: 16000,
+      offsetMs: 0,
+      hasOverlap: false,
+      pcm,
+    },
+  ];
+
+  // 1. Normal completion awaits finalizePendingSaves before getCounts({ includeInFlight: false })
+  {
+    let finalized = false;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Done.",
+      setup: async () => ({
+        classroomId: "cls-fin-ok",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: () => {},
+        hasImportedSegments: () => true,
+        getCounts: (opts) => ({
+          savedSegments: opts?.includeInFlight === false && finalized ? 1 : 0,
+          queuedSegments: finalized ? 0 : 1,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: (counts) => counts.queuedSegments > 0,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        finalizePendingSaves: async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          finalized = true;
+        },
+        disposeTranslator: () => {},
+      }),
+    });
+    assert.equal(finalized, true);
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(result.queuedSegments, 0);
+  }
+
+  // 2. Cancellation via thrown AbortError awaits finalizePendingSaves before computing cancelCounts
+  {
+    const controller = new AbortController();
+    let finalized = false;
+    let progressQueued;
+    const result = await runChunkedMediaImport({
+      file: fakeFile,
+      signal: controller.signal,
+      onProgress: () => {},
+      decode: fakeDecode,
+      slice: fakeSlice,
+      transcribeChunk: async () => "Cancelled mid-chunk.",
+      setup: async () => ({
+        classroomId: "cls-fin-abort",
+        transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+        onChunkTranscript: async () => {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        },
+        hasImportedSegments: () => true,
+        getCounts: () => ({
+          savedSegments: 0,
+          queuedSegments: finalized ? 1 : 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        isPartial: () => false,
+        finishTranslation: async () => {},
+        drainSaves: async () => {},
+        finalizePendingSaves: async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          finalized = true;
+        },
+        disposeTranslator: () => {},
+        onAbortProgress: ({ counts }) => {
+          progressQueued = counts.queuedSegments;
+        },
+      }),
+    });
+    assert.equal(finalized, true);
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.queuedSegments, 1);
+    assert.equal(progressQueued, 1);
+  }
+
+  // 3. Non-abort error awaits drainSaves then finalizePendingSaves before onError counts
+  {
+    const order = [];
+    let finalized = false;
+    let errorUnpersisted;
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: fakeFile,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          decode: fakeDecode,
+          slice: fakeSlice,
+          transcribeChunk: async () => "Error path.",
+          setup: async () => ({
+            classroomId: "cls-fin-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async () => {
+              throw new Error("boom 503");
+            },
+            hasImportedSegments: () => true,
+            getCounts: () => ({
+              savedSegments: 0,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              unpersistedSegments: finalized ? 1 : 0,
+              transcribedSegments: 1,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {
+              order.push("drain");
+            },
+            finalizePendingSaves: async () => {
+              await new Promise((r) => setTimeout(r, 5));
+              order.push("finalize");
+              finalized = true;
+            },
+            disposeTranslator: () => {},
+            onError: ({ counts }) => {
+              order.push("onError");
+              errorUnpersisted = counts.unpersistedSegments;
+            },
+          }),
+        }),
+      /boom 503/,
+    );
+    assert.deepEqual(order, ["drain", "finalize", "onError"]);
+    assert.equal(errorUnpersisted, 1);
+  }
+});
 

@@ -54,7 +54,13 @@ export function toRecoveryError(error, fallback = "操作未完成，请重试�
 `);
 const { ApiError } = await import(clientStubUrl);
 
-const localJournalUrl = toDataUrl(await compileTs("../lib/local-journal.ts"));
+const idbHelpersUrl = toDataUrl(await compileTs("../lib/idb-helpers.ts"));
+
+const localJournalUrl = toDataUrl(
+  await compileTs("../lib/local-journal.ts", [
+    [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
+  ]),
+);
 const { LocalJournal, createIndexedDbBackend } = await import(localJournalUrl);
 
 const semanticTranslationUrl = toDataUrl(
@@ -63,6 +69,7 @@ const semanticTranslationUrl = toDataUrl(
 
 const segmentJournalUrl = toDataUrl(
   await compileTs("../lib/segment-journal.ts", [
+    [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
     [
       /from\s+"\.\/semantic-translation"/g,
       `from ${JSON.stringify(semanticTranslationUrl)}`,

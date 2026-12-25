@@ -750,8 +750,10 @@ async function loadRecordsMediaImportForGuardTest() {
     ]),
   );
   const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
   const segmentJournalUrl = asModule(
     await compileTs("../lib/segment-journal.ts", [
+      ['from "./idb-helpers"', `from ${JSON.stringify(idbHelpersUrl)}`],
       ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
     ]),
   );
@@ -776,6 +778,7 @@ async function loadRecordsMediaImportForGuardTest() {
   );
   const mediaImportUrl = asModule(
     await compileTs("../lib/media-import.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
       ['from "./media-decode-engine"', `from ${JSON.stringify(decodeEngineUrl)}`],
       ['from "./media-demuxer"', `from ${JSON.stringify(demuxerUrl)}`],
