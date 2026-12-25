@@ -434,11 +434,14 @@ async function loadRecordsMediaImport() {
     ),
   );
   const saveQueueUrl = asModule(await compile("../lib/save-queue.ts"));
+  const idbHelpersUrl = asModule(await compile("../lib/idb-helpers.ts"));
   const segmentJournalUrl = asModule(
-    (await compile("../lib/segment-journal.ts")).replace(
-      'from "./semantic-translation"',
-      "from " + JSON.stringify(semanticUrl),
-    ),
+    (await compile("../lib/segment-journal.ts"))
+      .replace('from "./idb-helpers"', "from " + JSON.stringify(idbHelpersUrl))
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticUrl),
+      ),
   );
   const segmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
   const fastTranslationUrl = asModule(
