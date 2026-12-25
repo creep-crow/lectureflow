@@ -255,6 +255,7 @@ export function useClassroom() {
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
     importingRef = useRef(false),
+    importGenerationRef = useRef(0),
     importAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () =>
@@ -1091,6 +1092,7 @@ export function useClassroom() {
     () =>
       statusRef.current === "idle" &&
       !recorder.current &&
+      !importingRef.current &&
       queue.current.size === 0 &&
       !flushing.current &&
       pendingRef.current === 0 &&
@@ -1185,6 +1187,7 @@ export function useClassroom() {
     return startClassroomPolling({
       intervalMs: 6000,
       poll: async (signal) => {
+        const importGeneration = importGenerationRef.current;
         const known =
           currentRef.current?.id === id
             ? {
@@ -1207,6 +1210,7 @@ export function useClassroom() {
           signal.aborted ||
           currentRef.current?.id !== id ||
           demoRef.current ||
+          importGenerationRef.current !== importGeneration ||
           isClassroomPollUnchanged(data)
         )
           return;
@@ -1233,6 +1237,7 @@ export function useClassroom() {
             signal.aborted ||
             currentRef.current?.id !== id ||
             demoRef.current ||
+            importGenerationRef.current !== importGeneration ||
             !isIdleForSegmentSync()
           )
             return;
@@ -2118,6 +2123,10 @@ export function useClassroom() {
       fallback,
       deliver,
       refresh: async (isCurrent) => {
+        if (importingRef.current) {
+          return fallback;
+        }
+        const importGeneration = importGenerationRef.current;
         exportAbortRef.current?.abort();
         const abort = new AbortController();
         exportAbortRef.current = abort;
@@ -2128,7 +2137,11 @@ export function useClassroom() {
             analyses: capturedAnalyses,
             signal: abort.signal,
           });
-          if (!isCurrent() || abort.signal.aborted) {
+          if (
+            !isCurrent() ||
+            abort.signal.aborted ||
+            importGenerationRef.current !== importGeneration
+          ) {
             return fallback;
           }
           const pending = pendingForClassroom(active.id);
@@ -2155,7 +2168,8 @@ export function useClassroom() {
             refreshed.changed &&
             isCurrent() &&
             currentRef.current?.id === active.id &&
-            !demoRef.current
+            !demoRef.current &&
+            importGenerationRef.current === importGeneration
           ) {
             applyAnalyses(refreshed.analyses);
             if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
@@ -2490,6 +2504,7 @@ export function useClassroom() {
     const abortController = new AbortController();
     importAbortRef.current = abortController;
     importingRef.current = true;
+    importGenerationRef.current += 1;
     setImporting(true);
     setError("");
     let targetId: string | null = null;
