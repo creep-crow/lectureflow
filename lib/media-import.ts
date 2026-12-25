@@ -1,3 +1,4 @@
+import { api } from "./classroom-client";
 import {
   MAX_JOB_PCM_BYTES,
   formatPreviousTranscript,
@@ -17,7 +18,6 @@ export const IMPORT_BYTES_PER_SECOND =
   IMPORT_SAMPLE_RATE * IMPORT_BYTES_PER_SAMPLE;
 export const IMPORT_CHUNK_SECONDS = 18;
 export const IMPORT_OVERLAP_SECONDS = 1;
-export const IMPORT_MIN_TAIL_SECONDS = 0.1;
 
 export const MAX_IMPORT_FILE_BYTES = 200 * 1024 * 1024; // 200 MB
 export const MAX_IMPORT_DURATION_SECONDS = 2 * 60 * 60; // 2 hours
@@ -696,4 +696,348 @@ export async function transcribeMediaChunks(
     emittedCount,
     cancelled: false,
   };
+}
+
+export async function waitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return { aborted: true };
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          resolve({ aborted: false, value });
+        }
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
+export type TranscribeGeminiChunkParams = {
+  audio: string;
+  model: string;
+  classroomId: string;
+  geminiKey?: string;
+  previousTranscript?: string;
+  signal?: AbortSignal;
+};
+
+export async function transcribeGeminiChunk(
+  params: TranscribeGeminiChunkParams,
+): Promise<string> {
+  const result = await api<{ text: string }>("/api/gemini/transcribe", {
+    method: "POST",
+    signal: params.signal,
+    headers: params.geminiKey ? { "x-gemini-key": params.geminiKey } : {},
+    body: JSON.stringify({
+      audio: params.audio,
+      model: params.model,
+      classroomId: params.classroomId,
+      ...(params.previousTranscript
+        ? { previousTranscript: params.previousTranscript }
+        : {}),
+    }),
+  });
+  return result.text;
+}
+
+export type ImportCounts = {
+  savedSegments: number;
+  queuedSegments: number;
+  failedTranslations: number;
+  transcribedSegments: number;
+  unpersistedTranslations?: number;
+  unpersistedSegments?: number;
+};
+
+export type ImportTranscribeConfig = {
+  geminiKey?: string;
+  chunkModel: string;
+};
+
+export type ChunkedMediaImportSession = {
+  classroomId: string;
+  transcribeConfig: ImportTranscribeConfig | (() => ImportTranscribeConfig);
+  onChunkTranscript: (result: ChunkTranscriptResult) => void | Promise<void>;
+  hasImportedSegments: () => boolean;
+  getCounts: (options?: { includeInFlight?: boolean }) => ImportCounts;
+  isPartial: (counts: ImportCounts) => boolean;
+  getTerminalError?: (counts: ImportCounts) => unknown;
+  finishTranslation: () => Promise<unknown>;
+  drainSaves: () => Promise<unknown>;
+  finalizePendingSaves?: () => void | Promise<void>;
+  disposeTranslator: () => void;
+  getPreview?: () => ImportPreview | undefined;
+  onAbortProgress?: (info: {
+    counts: ImportCounts;
+    preview?: ImportPreview;
+  }) => void;
+  onError?: (info: {
+    error: unknown;
+    completedChunks: number;
+    currentChunk: number;
+    counts: ImportCounts;
+    preview?: ImportPreview;
+  }) => void;
+  cleanup?: () => void | Promise<void>;
+};
+
+export type RunChunkedMediaImportOptions = {
+  file: Pick<File, "arrayBuffer" | "name" | "size" | "type">;
+  signal: AbortSignal;
+  onProgress: (event: ImportProgressEvent) => void;
+  setup: (context: {
+    decoded: DecodedMediaPcm;
+    chunks: readonly MediaPcmChunk[];
+    getProgressState: () => { completedChunks: number; currentChunk: number };
+    emitChunkProgress: (chunkIndex: number, totalChunks: number) => void;
+  }) => Promise<ChunkedMediaImportSession> | ChunkedMediaImportSession;
+  decode?: typeof decodeAndResampleMedia;
+  slice?: typeof slicePcmIntoChunks;
+  transcribeChunks?: typeof transcribeMediaChunks;
+  transcribeChunk?: typeof transcribeGeminiChunk;
+};
+
+const EMPTY_IMPORT_COUNTS: ImportCounts = {
+  savedSegments: 0,
+  queuedSegments: 0,
+  failedTranslations: 0,
+  transcribedSegments: 0,
+};
+
+export async function runChunkedMediaImport(
+  options: RunChunkedMediaImportOptions,
+): Promise<ImportRunResult> {
+  const {
+    file,
+    signal,
+    onProgress,
+    setup,
+    decode = decodeAndResampleMedia,
+    slice = slicePcmIntoChunks,
+    transcribeChunks = transcribeMediaChunks,
+    transcribeChunk = transcribeGeminiChunk,
+  } = options;
+
+  let decoded: DecodedMediaPcm | undefined;
+  let chunks: MediaPcmChunk[] = [];
+  let session: ChunkedMediaImportSession | undefined;
+  let completedChunks = 0;
+  let currentChunk = 0;
+  let terminalError: unknown = null;
+  let completedResult: ImportRunResult | undefined;
+
+  const emit = (
+    phase: ImportPhase,
+    counts: ImportCounts,
+    extra: Partial<ImportProgressEvent> = {},
+  ) =>
+    onProgress({
+      phase,
+      ...(decoded ? { durationSeconds: decoded.durationSeconds } : {}),
+      completedChunks,
+      currentChunk,
+      totalChunks: chunks.length,
+      ...(session ? { classroomId: session.classroomId } : {}),
+      ...counts,
+      preview: session?.getPreview?.(),
+      ...extra,
+    });
+
+  try {
+    onProgress({
+      phase: "decoding",
+      completedChunks: 0,
+      currentChunk: 0,
+      totalChunks: 0,
+      ...EMPTY_IMPORT_COUNTS,
+    });
+
+    decoded = await decode(file, { signal });
+    chunks = slice(decoded.pcm, { sampleRate: decoded.sampleRate });
+
+    if (signal.aborted) {
+      return {
+        classroomId: null,
+        phase: "cancelled",
+        ...EMPTY_IMPORT_COUNTS,
+        cancelled: true,
+      };
+    }
+
+    session = await setup({
+      decoded,
+      chunks,
+      getProgressState: () => ({ completedChunks, currentChunk }),
+      emitChunkProgress: (chunkIndex, totalChunks) => {
+        if (!session) return;
+        emit("transcribing", session.getCounts(), {
+          completedChunks: chunkIndex,
+          currentChunk: chunkIndex,
+          totalChunks,
+        });
+      },
+    });
+
+    const activeSession = session;
+    const summary = await transcribeChunks({
+      chunks,
+      sampleRate: decoded.sampleRate,
+      signal,
+      transcribe: (audio, previousTranscript, reqSignal) => {
+        const cfg =
+          typeof activeSession.transcribeConfig === "function"
+            ? activeSession.transcribeConfig()
+            : activeSession.transcribeConfig;
+        return transcribeChunk({
+          audio,
+          model: cfg.chunkModel,
+          classroomId: activeSession.classroomId,
+          geminiKey: cfg.geminiKey,
+          previousTranscript,
+          signal: reqSignal,
+        });
+      },
+      onProgress: (info) => {
+        completedChunks = info.completedChunks;
+        currentChunk = info.currentChunk;
+        emit("transcribing", activeSession.getCounts(), {
+          totalChunks: info.totalChunks,
+          retrying: info.retrying,
+        });
+      },
+      onChunkTranscript: (result) => activeSession.onChunkTranscript(result),
+    });
+
+    if (
+      !summary.cancelled &&
+      !signal.aborted &&
+      activeSession.hasImportedSegments()
+    ) {
+      emit("translating", activeSession.getCounts(), {
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+      });
+      const finishOutcome = await waitWithAbort(
+        activeSession.finishTranslation(),
+        signal,
+      );
+      if (finishOutcome.aborted || signal.aborted) {
+        activeSession.disposeTranslator();
+      } else {
+        await waitWithAbort(activeSession.drainSaves(), signal);
+      }
+    }
+
+    const cancelled = summary.cancelled || signal.aborted;
+    if (cancelled) {
+      activeSession.disposeTranslator();
+    }
+    await activeSession.finalizePendingSaves?.();
+    const finalCounts = activeSession.getCounts({ includeInFlight: false });
+    const candidateError = !cancelled
+      ? activeSession.getTerminalError?.(finalCounts)
+      : undefined;
+    if (candidateError !== undefined && candidateError !== null) {
+      terminalError = candidateError;
+      if (activeSession.onError) {
+        activeSession.onError({
+          error: candidateError,
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          counts: finalCounts,
+          preview: activeSession.getPreview?.(),
+        });
+      } else {
+        emit("error", finalCounts, {
+          completedChunks: summary.completedChunks,
+          currentChunk: summary.completedChunks,
+          totalChunks: summary.totalChunks,
+        });
+      }
+    } else {
+      const finalPhase: "completed" | "partial" | "cancelled" = cancelled
+        ? "cancelled"
+        : activeSession.isPartial(finalCounts)
+          ? "partial"
+          : "completed";
+
+      emit(finalPhase, finalCounts, {
+        completedChunks: summary.completedChunks,
+        currentChunk: summary.completedChunks,
+        totalChunks: summary.totalChunks,
+      });
+
+      completedResult = {
+        classroomId: activeSession.classroomId,
+        phase: finalPhase,
+        ...finalCounts,
+        cancelled,
+      };
+    }
+  } catch (err) {
+    if (isAbortError(err) || signal.aborted) {
+      session?.disposeTranslator();
+      await session?.finalizePendingSaves?.();
+      const cancelCounts = session
+        ? session.getCounts({ includeInFlight: false })
+        : { ...EMPTY_IMPORT_COUNTS };
+      if (session?.onAbortProgress) {
+        session.onAbortProgress({
+          counts: cancelCounts,
+          preview: session.getPreview?.(),
+        });
+      } else {
+        emit("cancelled", cancelCounts);
+      }
+      return {
+        classroomId: session?.classroomId ?? null,
+        phase: "cancelled",
+        ...cancelCounts,
+        cancelled: true,
+      };
+    }
+    if (session?.hasImportedSegments()) {
+      await waitWithAbort(session.drainSaves(), signal).catch(() => {});
+    }
+    await session?.finalizePendingSaves?.();
+    if (session?.onError) {
+      session.onError({
+        error: err,
+        completedChunks,
+        currentChunk,
+        counts: session.getCounts({ includeInFlight: false }),
+        preview: session.getPreview?.(),
+      });
+    }
+    throw err;
+  } finally {
+    await session?.cleanup?.();
+  }
+
+  if (terminalError !== null) {
+    throw terminalError;
+  }
+  return completedResult!;
 }

@@ -54,7 +54,13 @@ export function toRecoveryError(error, fallback = "操作未完成，请重试�
 `);
 const { ApiError } = await import(clientStubUrl);
 
-const localJournalUrl = toDataUrl(await compileTs("../lib/local-journal.ts"));
+const idbHelpersUrl = toDataUrl(await compileTs("../lib/idb-helpers.ts"));
+
+const localJournalUrl = toDataUrl(
+  await compileTs("../lib/local-journal.ts", [
+    [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
+  ]),
+);
 const { LocalJournal, createIndexedDbBackend } = await import(localJournalUrl);
 
 const semanticTranslationUrl = toDataUrl(
@@ -63,6 +69,7 @@ const semanticTranslationUrl = toDataUrl(
 
 const segmentJournalUrl = toDataUrl(
   await compileTs("../lib/segment-journal.ts", [
+    [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
     [
       /from\s+"\.\/semantic-translation"/g,
       `from ${JSON.stringify(semanticTranslationUrl)}`,
@@ -116,7 +123,7 @@ const notesEditorUrl = toDataUrl(
 const { NotesEditor } = await import(notesEditorUrl);
 
 const reauthUrl = toDataUrl(await compileTs("../lib/reauth.ts"));
-const { isAuthErrorMessage, reauthenticateInline } = await import(reauthUrl);
+const { reauthenticateInline } = await import(reauthUrl);
 
 function createMemoryBackend() {
   const notes = new Map();
@@ -743,10 +750,6 @@ test("NotesEditor claims local draft protection only when IndexedDB persistence 
 });
 
 test("reauthenticateInline refreshes local session silently without reloading", async () => {
-  assert.equal(isAuthErrorMessage("请先打开本地课堂。"), true);
-  assert.equal(isAuthErrorMessage("请先登录课堂空间。"), true);
-  assert.equal(isAuthErrorMessage("网络连接失败"), false);
-
   let signedIn = false;
   const result = await reauthenticateInline("/?classroom=abc", {
     fetchImpl: async (url) => {

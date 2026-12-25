@@ -1,5 +1,5 @@
 "use client";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -231,6 +231,7 @@ export function ImportMediaDialog({
   onOpenClassroom,
 }: ImportMediaDialogProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [mediaKind, setMediaKind] = useState<"audio" | "video">("audio");
   const [title, setTitle] = useState("");
@@ -239,6 +240,13 @@ export function ImportMediaDialog({
   const [errorMessage, setErrorMessage] = useState("");
   const [progress, setProgress] = useState<ImportProgressState>(INITIAL_PROGRESS);
   const [lastResult, setLastResult] = useState<ImportRunResult | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isRunning =
     progress.phase === "decoding" ||
@@ -328,6 +336,7 @@ export function ImportMediaDialog({
         title: title.trim(),
         destination: effectiveDestination,
         onProgress: (event) => {
+          if (!mountedRef.current) return;
           setProgress({
             phase: event.phase,
             durationSeconds: event.durationSeconds,
@@ -346,6 +355,7 @@ export function ImportMediaDialog({
           });
         },
       });
+      if (!mountedRef.current) return;
       setLastResult(result);
       const nextPhase: ImportPhase = result.cancelled
         ? "cancelled"
@@ -370,6 +380,7 @@ export function ImportMediaDialog({
         onCompleted?.(result);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       if (isAbortError(err)) {
         setProgress((prev) => ({ ...prev, phase: "cancelled" }));
         return;
