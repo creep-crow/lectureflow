@@ -8334,6 +8334,20 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
     }),
   });
 
+  const waitUntil = async (predicate, label, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      h.flushRender();
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    h.flushRender();
+    assert.ok(
+      predicate(),
+      `Timed out waiting for: ${label} (raw=${JSON.stringify(h.current.rawSegments)}, unsaved=${h.current.unsaved}, persisted=${persisted.size}, rev=${h.current.current?.segments_revision})`,
+    );
+  };
+
   try {
     await tick();
     await h.current.newClassroom("Live Conflict Lecture");
@@ -8348,12 +8362,26 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
     await h.current.start();
     await tick();
 
-    // Emit s1 (persisted + translated) and s2 (persisted, translation still in flight).
+    // Emit s1 and wait for its initial persist and fast translation draft to land.
     liveStub.__emitFinal("Sentence one.", 1000);
-    await tick(40);
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 1 &&
+        h.current.rawSegments[0].chinese === "第一句原始译文。" &&
+        persisted.size === 1,
+      "s1 translated and initially persisted",
+    );
+
+    // Emit s2 (onFinal triggers immediate flush of s1's translation + s2; s2 translation remains in flight).
     liveStub.__emitFinal("Sentence two in flight.", 2000);
-    await tick(40);
-    h.flushRender();
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 2 &&
+        h.current.unsaved === 0 &&
+        persisted.size === 2 &&
+        h.current.current.segments_revision >= 3,
+      "s2 persisted with in-flight translation",
+    );
 
     assert.equal(h.current.rawSegments.length, 2);
     const s1 = h.current.rawSegments[0];
@@ -8371,10 +8399,13 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
 
     // While refresh fetch is in flight, s3 is spoken and acknowledged out of queue.current.
     liveStub.__emitFinal("Sentence three acknowledged mid-refresh.", 3000);
-    await tick(40);
-    h.flushRender();
-    assert.equal(h.current.rawSegments.length, 3);
-    assert.equal(h.current.unsaved, 0);
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 3 &&
+        h.current.unsaved === 0 &&
+        h.current.current.segments_revision > revBeforeRefresh,
+      "s3 acknowledged mid-refresh",
+    );
     const revAfterS3 = h.current.current.segments_revision;
     assert.ok(revAfterS3 > revBeforeRefresh);
 
@@ -8545,11 +8576,26 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
     }),
   });
 
-  try {
-    await tick(30);
-    await h.current.loadClassroom(classroom.id);
-    await tick(30);
+  const waitUntil = async (predicate, label, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      h.flushRender();
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
     h.flushRender();
+    assert.ok(predicate(), `Timed out waiting for: ${label}`);
+  };
+
+  try {
+    await tick();
+    await h.current.loadClassroom(classroom.id);
+    await waitUntil(
+      () =>
+        h.current.current?.id === classroom.id &&
+        h.current.rawSegments.length === 1,
+      "classroom loaded",
+    );
 
     // Initially loaded at rev 3 (nextReadRev); advance via contiguous commits to 5.
     h.current.commitSegmentEditResult(classroom.id, {
@@ -8570,8 +8616,10 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
     // Retry quarantined seg-missing (absent from segmentsRef.current) ->
     // isBatchReflectedInSnapshot returns false -> segmentsRevisionKnownRef cleared!
     await h.current.retryQuarantinedSegment("seg-missing", classroom.id);
-    await tick(40);
-    h.flushRender();
+    await waitUntil(
+      () => h.current.getExpectedSegmentsRevisionForEdit() === undefined,
+      "flush clears segmentsRevisionKnownRef when isBatchReflectedInSnapshot returns false",
+    );
     assert.equal(
       h.current.getExpectedSegmentsRevisionForEdit(),
       undefined,

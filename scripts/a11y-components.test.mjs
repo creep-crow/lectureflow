@@ -1008,3 +1008,72 @@ test("collapsed assistant toggle button and records scope filter expose valid AR
   assert.match(filterGroupMatch[0], /aria-pressed=\{view === "active"\}/);
   assert.match(filterGroupMatch[0], /aria-pressed=\{view === "trash"\}/);
 });
+
+test("TranscriptList renders alert and preserves draft when activeEdit targets a segment merged out of displaySegments", () => {
+  const mergedDisplaySegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "First sentence. Second sentence.",
+      chinese: "第一句和第二句已合并翻译。",
+      translation_group: ["seg-1", "seg-2"],
+    },
+  ];
+  const makeEditor = (segmentId) => ({
+    activeEdit: {
+      segmentId,
+      field: "english",
+      originalEnglish: "Second sentence.",
+      originalChinese: "第二句。",
+      draft: "Second sentence edited locally.",
+      initialCaretOffset: 0,
+      saving: false,
+      error: {
+        message: "该片段已不存在或已合并，请复制草稿后刷新页面。",
+      },
+    },
+    retranslatePrompt: null,
+    isSegmentEditable: () => true,
+    hasActiveEdit: () => true,
+    startEdit: () => {},
+    updateDraft: () => {},
+    cancelEdit: () => {},
+    commitEdit: async () => false,
+    retryCommit: async () => false,
+    dismissError: () => {},
+    triggerRetranslate: async () => {},
+    dismissRetranslate: () => {},
+  });
+
+  // When seg-2 was merged into seg-1 and removed from displaySegments, the alert & draft remain visible.
+  const orphanedHtml = renderToStaticMarkup(
+    React.createElement(TranscriptList, {
+      segments: mergedDisplaySegments,
+      showTranslation: true,
+      variant: "live",
+      scrollContainerRef: { current: null },
+      segmentEditor: makeEditor("seg-2"),
+    }),
+  );
+  assert.match(orphanedHtml, /class="segment-edit-orphan-banner"/);
+  assert.match(orphanedHtml, /data-orphaned-segment-id="seg-2"/);
+  assert.match(orphanedHtml, /role="alert"/);
+  assert.match(orphanedHtml, /该片段已不存在或已合并，请复制草稿后刷新页面。/);
+  assert.match(orphanedHtml, /aria-label="已保留的编辑草稿"/);
+  assert.match(orphanedHtml, /Second sentence edited locally\./);
+  assert.match(orphanedHtml, /复制草稿/);
+  assert.match(orphanedHtml, /放弃更改/);
+  assert.match(orphanedHtml, /第一句和第二句已合并翻译。/);
+
+  // When activeEdit targets an existing visible row (seg-1), no orphan banner is rendered.
+  const inlineHtml = renderToStaticMarkup(
+    React.createElement(TranscriptList, {
+      segments: mergedDisplaySegments,
+      showTranslation: true,
+      variant: "live",
+      scrollContainerRef: { current: null },
+      segmentEditor: makeEditor("seg-1"),
+    }),
+  );
+  assert.doesNotMatch(inlineHtml, /segment-edit-orphan-banner/);
+});
