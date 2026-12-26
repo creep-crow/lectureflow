@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseEnv } from 'node:util';
@@ -67,6 +68,25 @@ export async function backupLocalDatabase(sourcePath, backupPath) {
   }
 }
 
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
+
+async function assertPathAbsent(filePath, label) {
+  try {
+    await lstat(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error(`目标路径已存在${label}，请恢复到新的空白路径，已停止恢复：${filePath}`);
+}
+
+async function assertRestoreTargetClear(targetPath) {
+  await assertPathAbsent(targetPath, '数据库文件');
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    await assertPathAbsent(`${targetPath}${suffix}`, ` SQLite 辅助文件（${suffix}）`);
+  }
+}
+
 export async function restoreLocalDatabase(backupPath, targetPath) {
   let backupInfo;
   try {
@@ -81,18 +101,25 @@ export async function restoreLocalDatabase(backupPath, targetPath) {
     throw new Error(`本地数据库备份文件无效：${backupPath}`);
   }
   verifySqliteDatabase(backupPath);
+  await assertRestoreTargetClear(targetPath);
   await mkdir(path.dirname(targetPath), { recursive: true });
   const tempPath = `${targetPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await copyFile(backupPath, tempPath);
     verifySqliteDatabase(tempPath);
-    await rm(`${targetPath}-wal`, { force: true });
-    await rm(`${targetPath}-shm`, { force: true });
-    await rename(tempPath, targetPath);
+    await assertRestoreTargetClear(targetPath);
+    try {
+      await link(tempPath, targetPath);
+    } catch (error) {
+      if (error.code === 'EPERM' || error.code === 'EXDEV' || error.code === 'ENOTSUP') {
+        await copyFile(tempPath, targetPath, fsConstants.COPYFILE_EXCL);
+      } else {
+        throw error;
+      }
+    }
     return targetPath;
-  } catch (error) {
+  } finally {
     await rm(tempPath, { force: true }).catch(() => {});
-    throw error;
   }
 }
 

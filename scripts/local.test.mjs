@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
@@ -1051,7 +1051,7 @@ function queryWranglerD1Batch(wranglerArgs, configPath, persistDir, runtimeDir, 
 test('prepareDatabase upgrades a populated 0009 database with a restorable backup of the actual persistent DB', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-upgrade-0009-'));
   try {
-    const { distServerDir, runtimeDir, persistDir, sqlitePath } = await createPopulated0009Workspace(tempDir);
+    const { distServerDir, runtimeDir, persistDir } = await createPopulated0009Workspace(tempDir);
 
     const prepared = await prepareDatabase({ runtimeDir, persistDir, distServerDir });
     assert.ok(prepared.backupPath, 'expected upgrade from 0009 to create a pre-migration backup');
@@ -1085,9 +1085,11 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
       { source_type: 'summary', source_id: 'ana-1' },
     ]);
 
-    // Verify the backup can be restored over the upgraded persistent DB (clearing WAL sidecars)
-    // and reproduces the exact pre-0010 schema, classrooms, segments, analyses, and FTS5 index.
-    await restoreLocalDatabase(prepared.backupPath, sqlitePath);
+    // Verify the backup can be restored to a fresh persistDir and reproduces
+    // the exact pre-0010 schema, classrooms, segments, analyses, and FTS5 index.
+    const restoredPersistDir = path.join(tempDir, '.wrangler', 'restored-state');
+    const restoredSqlitePath = resolveLocalD1SqlitePath(restoredPersistDir, TEST_D1_DATABASE_ID);
+    await restoreLocalDatabase(prepared.backupPath, restoredSqlitePath);
     const [
       restoredMigrations,
       restoredTableInfo,
@@ -1098,7 +1100,7 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
     ] = queryWranglerD1Batch(
       prepared.wranglerArgs,
       prepared.configPath,
-      persistDir,
+      restoredPersistDir,
       runtimeDir,
       [
         'SELECT name FROM d1_migrations ORDER BY name',
@@ -1167,6 +1169,107 @@ test('prepareDatabase aborts migration when backup fails and backupLocalDatabase
     await assert.rejects(() => access(missingSource));
     await assert.rejects(() => access(missingBackup));
   } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('restoreLocalDatabase refuses existing targets and sidecars without destroying uncheckpointed WAL rows or the backup', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-restore-guard-'));
+  const targetPath = path.join(tempDir, 'target.sqlite');
+  const backupSourcePath = path.join(tempDir, 'backup-source.sqlite');
+  const backupPath = path.join(tempDir, 'backup.sqlite');
+  const straySidecarTarget = path.join(tempDir, 'stray.sqlite');
+  const strayWalPath = `${straySidecarTarget}-wal`;
+  try {
+    // 1. Create a WAL-mode target DB with a checkpointed base row.
+    const targetDb = new DatabaseSync(targetPath);
+    try {
+      targetDb.exec('PRAGMA journal_mode = WAL;');
+      targetDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      targetDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('base-1', 'checkpointed base row');
+      targetDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } finally {
+      targetDb.close();
+    }
+
+    // 2. Write a second committed row in a child process and exit before checkpointing.
+    runNode([
+      '-e',
+      [
+        'const { DatabaseSync } = require("node:sqlite");',
+        'const db = new DatabaseSync(process.argv[1]);',
+        'db.exec("PRAGMA wal_autocheckpoint = 0;");',
+        'db.prepare("INSERT INTO items (id, value) VALUES (?, ?)").run("wal-2", "uncheckpointed wal row");',
+        'process.exit(0);',
+      ].join(' '),
+      targetPath,
+    ], { capture: true });
+
+    const walBefore = await stat(`${targetPath}-wal`);
+    assert.ok(walBefore.isFile() && walBefore.size > 0, 'expected non-empty -wal sidecar before restore attempt');
+
+    const verifyBefore = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsBefore = verifyBefore.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsBefore, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyBefore.close();
+    }
+
+    // 3. Create a valid, different backup database.
+    const backupSourceDb = new DatabaseSync(backupSourcePath);
+    try {
+      backupSourceDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      backupSourceDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('backup-1', 'valid backup row');
+    } finally {
+      backupSourceDb.close();
+    }
+    await backupLocalDatabase(backupSourcePath, backupPath);
+
+    // 4. Mark target read-only and attempt restore onto the existing target.
+    await chmod(targetPath, 0o444);
+    await assert.rejects(() => restoreLocalDatabase(backupPath, targetPath), /目标路径已存在/);
+
+    // 5. Verify WAL sidecar, both committed target rows, and the backup are all preserved.
+    const walAfter = await stat(`${targetPath}-wal`);
+    assert.ok(walAfter.isFile() && walAfter.size > 0, 'expected -wal sidecar to remain intact after failed restore');
+
+    await chmod(targetPath, 0o644);
+    const verifyAfter = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsAfter = verifyAfter.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsAfter, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyAfter.close();
+    }
+
+    const verifyBackup = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        verifyBackup.prepare('PRAGMA integrity_check').all().map(row => ({ ...row })),
+        [{ integrity_check: 'ok' }],
+      );
+      assert.deepEqual(
+        verifyBackup.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'backup-1', value: 'valid backup row' }],
+      );
+    } finally {
+      verifyBackup.close();
+    }
+
+    // 6. Also refuse restoring to a path that has an orphaned sidecar without deleting the sidecar.
+    await writeFile(strayWalPath, 'live-wal-marker', 'utf8');
+    await assert.rejects(() => restoreLocalDatabase(backupPath, straySidecarTarget), /目标路径已存在 SQLite 辅助文件/);
+    assert.equal(await readFile(strayWalPath, 'utf8'), 'live-wal-marker');
+    await assert.rejects(() => access(straySidecarTarget));
+  } finally {
+    await chmod(targetPath, 0o644).catch(() => {});
     await rm(tempDir, { recursive: true, force: true });
   }
 });
