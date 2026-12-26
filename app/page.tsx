@@ -1859,7 +1859,6 @@ export default function Home() {
             : undefined
         }
         defaultLanguage={translation ? "bilingual" : "en"}
-        onError={c.setError}
         onDownload={(data, options) => {
           downloadClassroom(data, options);
           if (
