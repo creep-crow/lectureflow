@@ -1,6 +1,11 @@
 import type { Settings } from "@/hooks/use-classroom";
+import { sleepWithAbort } from "@/lib/abortable-sleep";
 import { api } from "@/lib/classroom-client";
-import type { Classroom, Segment } from "@/lib/classroom-types";
+import type {
+  Classroom,
+  Segment,
+  SegmentWriteResponse,
+} from "@/lib/classroom-types";
 import { translationKeys } from "@/lib/connection-preferences";
 import {
   FastTranslator,
@@ -78,21 +83,6 @@ function isRetryableSaveError(error: unknown): boolean {
     return status === 0 || status === 408 || status === 429 || status >= 500;
   }
   return true;
-}
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(!signal.aborted);
-    }, Math.max(0, ms));
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 export async function runRecordsMediaImport(
@@ -355,7 +345,7 @@ export async function runRecordsMediaImport(
                 const attemptedItems =
                   batchItems as readonly QueuedRecordsSegment[];
                 try {
-                  await api(
+                  await api<SegmentWriteResponse>(
                     `/api/classrooms/${encodeURIComponent(targetClassroomId)}/segments`,
                     {
                       method: "POST",
@@ -607,11 +597,14 @@ export async function runRecordsMediaImport(
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
           }
           if (!snapshotMatches(segments, window.expected)) return false;
-          await api(`/api/classrooms/${encodeURIComponent(classroomId)}/refine`, {
-            method: "POST",
-            signal,
-            body: JSON.stringify({ expected: window.expected, groups }),
-          });
+          await api<SegmentWriteResponse>(
+            `/api/classrooms/${encodeURIComponent(classroomId)}/refine`,
+            {
+              method: "POST",
+              signal,
+              body: JSON.stringify({ expected: window.expected, groups }),
+            },
+          );
           if (signal.aborted || !snapshotMatches(segments, window.expected)) {
             return false;
           }

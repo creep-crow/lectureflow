@@ -709,7 +709,9 @@ test("ImportMediaDialog preserves selected file and classroom title when opening
         open: true,
         onOpenChange: (next) => openChanges.push(next),
         canAppendCurrent: false,
-        missingGeminiKey,
+        missingConnectionKeys: missingGeminiKey
+          ? { gemini: true, translation: false }
+          : null,
         onOpenSettings: () => {
           settingsOpens += 1;
         },
@@ -817,4 +819,89 @@ test("Records and record detail routes wire RecordsShell settings trigger and sc
   // /records/[id] wires RecordsShell to openSettingsDialog and mounts scope="summary"
   assert.match(detailSrc, /<RecordsShell[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\(false\)\}/);
   assert.match(detailSrc, /<ConnectionSettings[\s\S]*scope="summary"/);
+});
+
+test("ImportMediaDialog renders saved and queued counts separately on mid-run error without double-counting an overlapping segment", async () => {
+  const { ImportMediaDialog } = await loadImportMediaDialog();
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    const openedClassrooms = [];
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ImportMediaDialog, {
+          open: true,
+          onOpenChange: () => {},
+          canAppendCurrent: false,
+          missingConnectionKeys: null,
+          onOpenClassroom: (id) => openedClassrooms.push(id),
+          onRunImport: async ({ onProgress }) => {
+            onProgress({
+              phase: "error",
+              completedChunks: 1,
+              currentChunk: 2,
+              totalChunks: 2,
+              classroomId: "cls-overlap-dom",
+              savedSegments: 1,
+              queuedSegments: 1,
+              failedTranslations: 0,
+              transcribedSegments: 1,
+            });
+            throw new Error("Chunk two rejected by provider.");
+          },
+          onCancelImport: () => {},
+        }),
+      );
+    });
+
+    const fileInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        (n.type === "file" || n.getAttribute("type") === "file"),
+    )[0];
+    await act(async () => {
+      getReactProps(fileInput).onChange({
+        target: {
+          files: [{ name: "lecture-two-chunks.wav", size: 4096, type: "audio/wav" }],
+          value: "C:\\fakepath\\lecture-two-chunks.wav",
+        },
+      });
+    });
+
+    const startBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("开始导入"),
+    )[0];
+    assert.ok(startBtn, "开始导入 button should render");
+
+    await act(async () => {
+      await getReactProps(startBtn).onClick();
+    });
+
+    assert.match(container.textContent, /Chunk two rejected by provider\./);
+    assert.match(container.textContent, /已确认保存 1 段，待同步 1 段/);
+    assert.doesNotMatch(container.textContent, /已保留\s*2\s*段/);
+
+    const viewBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("查看已保留内容"),
+    )[0];
+    assert.ok(viewBtn, "查看已保留内容 recovery CTA should render");
+
+    await act(async () => {
+      getReactProps(viewBtn).onClick();
+    });
+    assert.deepEqual(openedClassrooms, ["cls-overlap-dom"]);
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
 });

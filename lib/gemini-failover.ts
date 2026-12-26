@@ -1,3 +1,4 @@
+import { sleepUntilAbort } from "./abortable-sleep";
 import { GeminiChunks, type GeminiChunksOptions } from "./gemini-chunks";
 import {
   GeminiLive,
@@ -58,21 +59,6 @@ export type GeminiFailoverOptions = {
 const DEFAULT_PROBE_INTERVALS_MS = [15000, 30000, 60000, 120000, 240000];
 const DEFAULT_MAX_PROBES = 5;
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 type BufferedFinal = { text: string; at?: number };
 
 type DrainBarrier = {
@@ -127,7 +113,7 @@ export class GeminiFailoverController {
     this.maxProbes = Math.max(0, options.maxProbes ?? DEFAULT_MAX_PROBES);
     this.liveOptions = options.liveOptions;
     this.chunkOptions = options.chunkOptions;
-    this.sleepFn = options.sleep ?? defaultSleep;
+    this.sleepFn = options.sleep ?? sleepUntilAbort;
   }
 
   get lifecycleState(): FailoverLifecycleState {

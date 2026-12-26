@@ -8,6 +8,7 @@ import {
   type BufferedPcmFrame,
   type CaptureHealthEvent,
 } from "./mic-capture";
+import { sleepUntilAbort } from "./abortable-sleep";
 import { parseRetryAfterMs } from "./retry-after";
 
 type Callbacks = {
@@ -66,21 +67,6 @@ type PendingJob = {
   hasOverlap: boolean;
 };
 
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function tailPcmBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
   const alignedMax = maxBytes - (maxBytes % 2);
   if (alignedMax <= 0 || chunks.length === 0) return new Uint8Array(0);
@@ -105,7 +91,11 @@ function tailPcmBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
 }
 
 function normalizeWord(token: string): string {
-  return token.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  if (/^[-\u2013\u2014]+$/.test(token)) return "-";
+  return token
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 }
 
 export function trimOverlap(
@@ -125,6 +115,7 @@ export function trimOverlap(
   if (maxLen < minLen) return current.trim();
   for (let k = maxLen; k >= minLen; k--) {
     let match = true;
+    let hasWordToken = false;
     for (let i = 0; i < k; i++) {
       const a = normalizeWord(prevTokens[prevTokens.length - k + i]);
       const b = normalizeWord(currTokens[i]);
@@ -132,8 +123,13 @@ export function trimOverlap(
         match = false;
         break;
       }
+      if (/[\p{L}\p{N}]/u.test(a)) {
+        hasWordToken = true;
+      }
     }
-    if (match) return currTokens.slice(k).join(" ");
+    if (match && hasWordToken) {
+      return currTokens.slice(k).join(" ");
+    }
   }
   return current.trim();
 }
@@ -309,7 +305,7 @@ export class GeminiChunks {
       this.overlapBytes = rawOverlapBytes - (rawOverlapBytes % 2);
     }
     this.coalesce = options.coalesce ?? true;
-    this.sleepFn = options.sleep ?? defaultSleep;
+    this.sleepFn = options.sleep ?? sleepUntilAbort;
     this.randomFn = options.random ?? (() => Math.random());
     this.nowFn = options.now ?? (() => Date.now());
   }
