@@ -371,6 +371,7 @@ export default function Home() {
     onCommitSuccess: c.commitSegmentEditResult,
     onRefreshOnConflict: c.refreshSegmentsForConflict,
     markSegmentEdited: c.markSegmentEdited,
+    onCancelSegmentEdit: c.cancelSegmentEdit,
     onEditStart: handleLiveEditStart,
     onFocusSegment: handleLiveFocusSegment,
   });

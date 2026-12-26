@@ -5559,6 +5559,221 @@ test("saveSegments distinguishes explicit_retry after clearing a manual translat
   }
 });
 
+test("saveSegments explicit_retry compares English snapshot atomically in regular and mixed batches with consistent FTS", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "explicit-retry-snapshot-owner";
+    const room = await store.createClassroom(
+      owner,
+      "Explicit Retry English Snapshot",
+    );
+
+    const segA = crypto.randomUUID();
+    const initial = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(initial, { saved: 1, segments_revision: 1 });
+
+    // Edit A's English to "First new" and keep Chinese cleared -> manually_edited=1, rev=2.
+    const edited = await store.updateSegment(owner, room.id, segA, {
+      english: "First new",
+      chinese: "",
+      expected_segments_revision: 1,
+    });
+    assert.equal(edited.segments_revision, 2);
+    assert.equal(edited.segment.english, "First new");
+    assert.equal(edited.segment.chinese, "");
+    assert.equal(edited.segment.manually_edited, true);
+
+    // 1. Regular batch: mismatched English snapshot must be skipped (saved=0, rev=2) and FTS stays consistent.
+    const staleRegular = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First",
+        chinese: "Stale Draft",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    assert.deepEqual(staleRegular, { saved: 0, segments_revision: 2 });
+    const afterStaleRegular = await store.readClassroom(owner, room.id);
+    assert.equal(afterStaleRegular.segments[0]?.english, "First new");
+    assert.equal(afterStaleRegular.segments[0]?.chinese, "");
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "Stale Draft",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      0,
+    );
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "First new",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      1,
+    );
+
+    // 2. Mixed batch: mismatched explicit_retry on A alongside a valid new grouped pair [B, C]
+    //    must skip A (saved=2 for B & C only) while persisting [B, C] and keeping FTS consistent.
+    const segB = crypto.randomUUID();
+    const segC = crypto.randomUUID();
+    const staleMixed = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First",
+        chinese: "Stale Mixed Draft",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Second part one",
+        chinese: "第二组合译文",
+        translation_group: [segB, segC],
+      },
+      {
+        id: segC,
+        offset_ms: 3000,
+        english: "second part two",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(staleMixed, { saved: 2, segments_revision: 3 });
+    const afterStaleMixed = await store.readClassroom(owner, room.id);
+    const rowA1 = afterStaleMixed.segments.find((s) => s.id === segA);
+    assert.equal(rowA1?.english, "First new");
+    assert.equal(rowA1?.chinese, "");
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "Stale Mixed Draft",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      0,
+    );
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "第二组合译文",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      1,
+    );
+
+    // 3. Mixed batch: matching English snapshot ("First new") on A alongside new grouped pair [D, E]
+    //    must persist A and [D, E] (saved=3) and index the fresh translation in FTS.
+    const segD = crypto.randomUUID();
+    const segE = crypto.randomUUID();
+    const matchedMixed = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First new",
+        chinese: "Matched Mixed Translation",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      {
+        id: segD,
+        offset_ms: 4000,
+        english: "Third part one",
+        chinese: "第三组合译文",
+        translation_group: [segD, segE],
+      },
+      {
+        id: segE,
+        offset_ms: 5000,
+        english: "third part two",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(matchedMixed, { saved: 3, segments_revision: 4 });
+    const afterMatchedMixed = await store.readClassroom(owner, room.id);
+    const rowA2 = afterMatchedMixed.segments.find((s) => s.id === segA);
+    assert.equal(rowA2?.english, "First new");
+    assert.equal(rowA2?.chinese, "Matched Mixed Translation");
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "Matched Mixed Translation",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      1,
+    );
+
+    // 4. Regular batch: edit A again to "First newer" with empty Chinese, then matching explicit_retry succeeds.
+    const editedAgain = await store.updateSegment(owner, room.id, segA, {
+      english: "First newer",
+      chinese: "",
+      expected_segments_revision: 4,
+    });
+    assert.equal(editedAgain.segments_revision, 5);
+    const matchedRegular = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First newer",
+        chinese: "Matched Regular Translation",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    assert.deepEqual(matchedRegular, { saved: 1, segments_revision: 6 });
+    const afterMatchedRegular = await store.readClassroom(owner, room.id);
+    const rowA3 = afterMatchedRegular.segments.find((s) => s.id === segA);
+    assert.equal(rowA3?.english, "First newer");
+    assert.equal(rowA3?.chinese, "Matched Regular Translation");
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "Matched Regular Translation",
+          0,
+          "transcript",
+        )
+      ).classrooms.length,
+      1,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both JS pre-check and SQLite permitted CTE without overwriting chinese", async () => {
   let injectRace = false;
   let injectedRace = false;

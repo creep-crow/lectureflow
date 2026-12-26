@@ -3398,6 +3398,45 @@ test("findSupersededPendingEntries and mergePendingSegments preserve explicit_re
   assert.equal(merged[0].chinese, "新鲜重试译文");
   assert.equal(merged[1].id, "seg-filled");
   assert.equal(merged[1].chinese, "Manual Chinese");
+
+  // Mismatched English snapshot on explicit_retry must be treated as superseded.
+  const mismatchServer = [
+    {
+      seq: 1,
+      id: "seg-renamed",
+      offset_ms: 1000,
+      english: "First new",
+      chinese: "",
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const mismatchPending = [
+    {
+      key: journalKey("cls-retry", "seg-renamed"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-renamed",
+        offset_ms: 1000,
+        english: "First",
+        chinese: "Stale Draft",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 4,
+      seq: 1,
+      updatedAt: 3000,
+    },
+  ];
+  assert.deepEqual(
+    findSupersededPendingEntries(mismatchServer, mismatchPending).map(
+      (e) => e.segment.id,
+    ),
+    ["seg-renamed"],
+  );
+  const mergedMismatch = mergePendingSegments(mismatchServer, mismatchPending);
+  assert.equal(mergedMismatch[0].english, "First new");
+  assert.equal(mergedMismatch[0].chinese, "");
 });
 
 

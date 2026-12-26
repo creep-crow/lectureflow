@@ -141,7 +141,8 @@ function isAllowedExplicitRetryForManualRow(
     Boolean(pending.explicit_retry) &&
     !pending.translation_group?.length &&
     Boolean(pending.chinese.trim()) &&
-    !serverRow.chinese.trim()
+    !serverRow.chinese.trim() &&
+    serverRow.english === pending.english
   );
 }
 

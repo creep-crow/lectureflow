@@ -1562,12 +1562,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       const caseGuard = !includeManuallyEdited
         ? ""
         : useExplicitRetry
-          ? " AND (segments.manually_edited=0 OR (trim(segments.chinese)='' AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
+          ? " AND (segments.manually_edited=0 OR (trim(segments.chinese)='' AND segments.english IS excluded.english AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
           : " AND segments.manually_edited=0";
       const whereGuard = !includeManuallyEdited
         ? ""
         : useExplicitRetry
-          ? " AND (segments.manually_edited=0 OR (trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND trim(segments.chinese)='' AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
+          ? " AND (segments.manually_edited=0 OR (trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND trim(segments.chinese)='' AND segments.english IS excluded.english AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
           : " AND segments.manually_edited=0";
       const params: (string | number)[] = [id, owner, incomingJson, id, owner];
       if (useExplicitRetry) {
@@ -1825,12 +1825,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     const caseGuard = !includeManuallyEdited
       ? ""
       : useExplicitRetry
-        ? " AND (segments.manually_edited=0 OR (trim(segments.chinese)='' AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
+        ? " AND (segments.manually_edited=0 OR (trim(segments.chinese)='' AND segments.english IS excluded.english AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
         : " AND segments.manually_edited=0";
     const whereGuard = !includeManuallyEdited
       ? ""
       : useExplicitRetry
-        ? " AND (segments.manually_edited=0 OR (trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND trim(segments.chinese)='' AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
+        ? " AND (segments.manually_edited=0 OR (trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND trim(segments.chinese)='' AND segments.english IS excluded.english AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
         : " AND segments.manually_edited=0";
     const params = useExplicitRetry
       ? [...insertParams, explicitRetryJson, explicitRetryJson]

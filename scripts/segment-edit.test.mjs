@@ -1700,3 +1700,115 @@ test("useSegmentEditor startEdit calls markSegmentEdited with follower IDs and c
   assert.equal(editor.activeEdit, null);
 });
 
+test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, and segment switch without firing on committed save", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  setApiHandler(async () => ({
+    segment: {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "Second edited",
+      chinese: "第二段",
+      translation_group: [],
+      manually_edited: true,
+    },
+    cleared_segment_ids: [],
+    segments_revision: 3,
+  }));
+
+  const cancelCalls = [];
+  const rawSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "First part one",
+      chinese: "",
+      translation_group: ["seg-1", "seg-1b"],
+    },
+    {
+      id: "seg-1b",
+      offset_ms: 1500,
+      english: "part two",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "Second",
+      chinese: "第二段",
+      translation_group: [],
+    },
+  ];
+  const visible = displaySegments(rawSegments);
+
+  const makeOptions = () => ({
+    classroomId: "cls-cancel-cb",
+    visibleSegments: visible,
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: () => () => {},
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+    markSegmentEdited: () => {},
+    onCancelSegmentEdit: (classroomId, anchorId, clearedIds) => {
+      cancelCalls.push({ classroomId, anchorId, clearedIds });
+    },
+  });
+
+  let editor = render(makeOptions());
+
+  // 1. Open seg-1 then cancelEdit -> notifies onCancelSegmentEdit with follower IDs.
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  editor.cancelEdit();
+  editor = render(makeOptions());
+  assert.deepEqual(cancelCalls, [
+    { classroomId: "cls-cancel-cb", anchorId: "seg-1", clearedIds: ["seg-1b"] },
+  ]);
+
+  // 2. Open seg-1 english, switch to seg-1 chinese (same segment -> NO cancel), then unchanged commit -> cancels.
+  editor.startEdit(visible[0], "english", 0);
+  editor = render(makeOptions());
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 1);
+  await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 2);
+  assert.deepEqual(cancelCalls[1], {
+    classroomId: "cls-cancel-cb",
+    anchorId: "seg-1",
+    clearedIds: ["seg-1b"],
+  });
+
+  // 3. Open seg-1, switch directly to seg-2 -> cancels seg-1.
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  editor.startEdit(visible[1], "english", 0);
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 3);
+  assert.deepEqual(cancelCalls[2], {
+    classroomId: "cls-cancel-cb",
+    anchorId: "seg-1",
+    clearedIds: ["seg-1b"],
+  });
+
+  // 4. Edit seg-2 and commit successfully -> does NOT fire onCancelSegmentEdit.
+  editor.updateDraft("Second edited");
+  editor = render(makeOptions());
+  const ok = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(ok, true);
+  assert.equal(cancelCalls.length, 3);
+});
+

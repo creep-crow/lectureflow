@@ -472,6 +472,7 @@ async function mountUseClassroom({
   semanticTranslationModuleUrl,
   fastTranslationModuleUrl,
   segmentEditModuleUrl,
+  withSegmentEditor = false,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -997,6 +998,52 @@ async function mountUseClassroom({
       ),
   );
   let hookCode = await compileTs("../hooks/use-classroom.ts");
+  let resolvedSegmentEditUrl = segmentEditModuleUrl;
+  let runSegmentEditorHook = null;
+  let latestEditor = null;
+  if (withSegmentEditor) {
+    if (!resolvedSegmentEditUrl) {
+      const stubPrefsUrl = asModule(`export function translationKeys() { return []; }`);
+      const stubConfigUrl = asModule(
+        `export function translationStageOptions() { return {}; }`,
+      );
+      const segEditCode = (await compileTs("../lib/segment-edit.ts"))
+        .replaceAll(
+          'from "./classroom-client"',
+          `from ${JSON.stringify(clientStubUrl)}`,
+        )
+        .replaceAll(
+          'from "./connection-preferences"',
+          `from ${JSON.stringify(stubPrefsUrl)}`,
+        )
+        .replaceAll(
+          'from "./translation-config"',
+          `from ${JSON.stringify(stubConfigUrl)}`,
+        )
+        .replaceAll(
+          'from "./classroom-types"',
+          `from ${JSON.stringify(typesStubUrl)}`,
+        );
+      resolvedSegmentEditUrl = asModule(segEditCode);
+    }
+    const editorCode = (await compileTs("../hooks/use-segment-editor.ts"))
+      .replaceAll('from "react"', `from ${JSON.stringify(reactStubUrl)}`)
+      .replaceAll(
+        'from "@/lib/classroom-client"',
+        `from ${JSON.stringify(clientStubUrl)}`,
+      )
+      .replaceAll(
+        'from "@/lib/classroom-types"',
+        `from ${JSON.stringify(typesStubUrl)}`,
+      )
+      .replaceAll(
+        'from "@/lib/segment-edit"',
+        `from ${JSON.stringify(resolvedSegmentEditUrl)}`,
+      );
+    ({ useSegmentEditor: runSegmentEditorHook } = await import(
+      asModule(editorCode)
+    ));
+  }
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     [
@@ -1053,7 +1100,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/segment-edit"',
-      `from ${JSON.stringify(segmentEditModuleUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
+      `from ${JSON.stringify(resolvedSegmentEditUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -1114,6 +1161,22 @@ async function mountUseClassroom({
     memoIdx = 0;
     effectIdx = 0;
     latestHook = runClassroomHook();
+    if (runSegmentEditorHook) {
+      latestEditor = runSegmentEditorHook({
+        classroomId: latestHook.demo ? null : (latestHook.current?.id ?? null),
+        visibleSegments: latestHook.segments,
+        showTranslation: true,
+        enabled: !latestHook.demo && Boolean(latestHook.current) && !latestHook.busy,
+        getExpectedSegmentsRevision:
+          latestHook.getExpectedSegmentsRevisionForEdit,
+        settings: latestHook.settings,
+        onApplyOptimistic: latestHook.applySegmentEditOptimistic,
+        onCommitSuccess: latestHook.commitSegmentEditResult,
+        onRefreshOnConflict: latestHook.refreshSegmentsForConflict,
+        markSegmentEdited: latestHook.markSegmentEdited,
+        onCancelSegmentEdit: latestHook.cancelSegmentEdit,
+      });
+    }
     for (const slot of effectSlots) {
       if (slot.pending) {
         slot.pending = false;
@@ -1191,6 +1254,10 @@ async function mountUseClassroom({
     get current() {
       if (renderScheduled) render();
       return latestHook;
+    },
+    get editor() {
+      if (renderScheduled) render();
+      return latestEditor;
     },
     flushRender() {
       if (renderScheduled) render();
@@ -7005,6 +7072,286 @@ test("useClassroom failed manual edit rollback after invalidating an in-flight d
     assert.equal(h.current.segments[1].chinese, "手动二号");
     assert.equal(Boolean(h.current.segments[1].translationError), false);
     assert.equal(postSegmentsCalls.length, 3);
+  } finally {
+    await h.current.stop();
+    h.unmount();
+    env.restore();
+  }
+});
+
+test("useSegmentEditor wired to useClassroom tracks initial draft cancellation and #126 pin/unpin across open -> cancel and open -> save failure", async () => {
+  const env = setupBrowserEnv();
+  const controllableLiveUrl = asModule(`
+    let latestCb = null;
+    export function __emitFinal(text) {
+      latestCb?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(cb) {
+        this.cb = cb;
+        latestCb = cb;
+      }
+      async start() {
+        this.cb.onState?.("live");
+      }
+      async startWithMic() {
+        this.cb.onState?.("live");
+      }
+      async stop() {
+        this.cb.onState?.("stopped");
+      }
+      async cleanup() {}
+      isCaptureActive() { return true; }
+      getActiveDeviceId() { return "default"; }
+      async resumeCapture() { return true; }
+      async rebindMic() { return true; }
+    }
+  `);
+  const controllableLiveMod = await import(controllableLiveUrl);
+
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationBaseUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      )
+      .replaceAll(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(asModule("export {};"))}`,
+      ),
+  );
+  const spyFastTranslationUrl = asModule(`
+    export * from ${JSON.stringify(realFastTranslationBaseUrl)};
+    import { FastTranslator as BaseFastTranslator } from ${JSON.stringify(realFastTranslationBaseUrl)};
+    export const __instances = [];
+    export class FastTranslator extends BaseFastTranslator {
+      constructor(opts) {
+        super(opts);
+        __instances.push(this);
+      }
+    }
+  `);
+  const spyFastTranslationMod = await import(spyFastTranslationUrl);
+
+  let translateCalls = 0;
+  const translateDeferreds = [];
+  const postSegmentsCalls = [];
+  const persistedSegments = new Map();
+  let patchCalls = 0;
+
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: controllableLiveUrl,
+    fastTranslationModuleUrl: spyFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    withSegmentEditor: true,
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        translateCalls += 1;
+        let resolve;
+        const promise = new Promise((res) => {
+          resolve = res;
+        });
+        translateDeferreds.push({ resolve });
+        const translation = await promise;
+        return { translation };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-editor-open-flow",
+          title: "Editor Open Flow Classroom",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (
+        url === "/api/classrooms/cls-editor-open-flow/segments" &&
+        init?.method === "POST"
+      ) {
+        const body = JSON.parse(init.body);
+        postSegmentsCalls.push(body);
+        for (const seg of body.segments) {
+          persistedSegments.set(seg.id, { ...seg });
+        }
+        return {
+          ok: true,
+          saved: body.segments.length,
+          segments_revision: postSegmentsCalls.length,
+        };
+      }
+      if (
+        url.startsWith("/api/classrooms/cls-editor-open-flow/segments/") &&
+        init?.method === "PATCH"
+      ) {
+        patchCalls += 1;
+        const err = new Error("Simulated PATCH failure");
+        err.status = 500;
+        throw err;
+      }
+      if (url === "/api/gemini/token") {
+        return { token: "tok" };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.start();
+    await tick();
+    assert.equal(h.current.current?.id, "cls-editor-open-flow");
+
+    // --- Sequence A: open -> cancel ---
+    controllableLiveMod.__emitFinal("Attention weights align source tokens.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(translateCalls, 1);
+    const segA = h.current.segments[0];
+    const translator = spyFastTranslationMod.__instances.at(-1);
+    assert.ok(translator);
+    assert.equal(segA.chinese, "");
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(h.current.translationPending, 1);
+    assert.equal(translator.isPinned(segA.id), false);
+
+    // Open editor: cancels active draft and pins segA.
+    h.editor.startEdit(segA, "chinese", 0);
+    await tick();
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+    assert.equal(translator.isPinned(segA.id), true);
+
+    // Cancel editor: releases pin and exposes retry (translationError=true).
+    h.editor.cancelEdit();
+    await tick();
+    assert.equal(h.editor.activeEdit, null);
+    assert.equal(translator.isPinned(segA.id), false);
+    assert.equal(h.current.segments[0].chinese, "");
+    assert.equal(h.current.segments[0].translationError, true);
+    assert.equal(h.current.hasTranslationErrors, true);
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+
+    // Late original draft must still be ignored after cancel.
+    translateDeferreds[0].resolve("迟到的取消旧译文");
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(h.current.segments[0].chinese, "");
+    assert.equal(h.current.segments[0].translationError, true);
+    assert.equal(postSegmentsCalls.length, 1);
+
+    // User retries translation and it succeeds cleanly.
+    h.current.retryTranslation(h.current.segments[0]);
+    await tick();
+    assert.equal(translateCalls, 2);
+    assert.equal(h.current.draftPending, 1);
+    translateDeferreds[1].resolve("注意力权重对齐源词元。");
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(h.current.segments[0].chinese, "注意力权重对齐源词元。");
+    assert.equal(Boolean(h.current.segments[0].translationError), false);
+    assert.equal(postSegmentsCalls.length, 2);
+
+    // --- Sequence B: open -> save failure (rollback) ---
+    controllableLiveMod.__emitFinal("Layer normalization stabilizes training.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(translateCalls, 3);
+    const segB = h.current.segments[1];
+    assert.equal(segB.chinese, "");
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(h.current.translationPending, 1);
+    assert.equal(translator.isPinned(segB.id), false);
+
+    // Open editor: calls markSegmentEdited (cancels draft & pins segB).
+    h.editor.startEdit(segB, "chinese", 0);
+    await tick();
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+    assert.equal(translator.isPinned(segB.id), true);
+
+    // Type manual translation and commit -> PATCH fails -> rollback runs.
+    h.editor.updateDraft("手动层归一化译文");
+    await tick();
+    const ok = await h.editor.commitEdit();
+    await tick();
+    assert.equal(ok, false);
+    assert.equal(patchCalls, 1);
+
+    // Rollback must restore empty Chinese, expose translationError=true, and unpin segB.
+    assert.equal(translator.isPinned(segB.id), false);
+    assert.equal(h.current.segments[1].chinese, "");
+    assert.equal(h.current.segments[1].translationError, true);
+    assert.equal(h.current.hasTranslationErrors, true);
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+
+    // Discarding the failed editor keeps translationError=true and unpinned state intact.
+    h.editor.cancelEdit();
+    await tick();
+    assert.equal(h.editor.activeEdit, null);
+    assert.equal(translator.isPinned(segB.id), false);
+    assert.equal(h.current.segments[1].translationError, true);
+
+    // Late original draft for segB must remain suppressed.
+    translateDeferreds[2].resolve("迟到的失败保存旧译文");
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(h.current.segments[1].chinese, "");
+    assert.equal(h.current.segments[1].translationError, true);
+    assert.equal(postSegmentsCalls.length, 3);
+
+    // --- Sequence C: direct markSegmentEdited before applySegmentEditOptimistic -> rollback ---
+    controllableLiveMod.__emitFinal("Residual connections ease optimization.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(translateCalls, 4);
+    const segC = h.current.segments[2];
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(translator.isPinned(segC.id), false);
+
+    h.current.markSegmentEdited("cls-editor-open-flow", segC.id);
+    await tick();
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(translator.isPinned(segC.id), true);
+
+    const rollbackC = h.current.applySegmentEditOptimistic(
+      "cls-editor-open-flow",
+      segC.id,
+      segC.english,
+      "手动残差连接译文",
+    );
+    await tick();
+    rollbackC();
+    await tick();
+
+    assert.equal(translator.isPinned(segC.id), false);
+    assert.equal(h.current.segments[2].chinese, "");
+    assert.equal(h.current.segments[2].translationError, true);
+    assert.equal(h.current.hasTranslationErrors, true);
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
   } finally {
     await h.current.stop();
     h.unmount();

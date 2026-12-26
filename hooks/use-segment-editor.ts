@@ -56,6 +56,12 @@ export type UseSegmentEditorOptions = {
     anchorId: string,
     clearedIds?: readonly string[],
   ) => void;
+  /** Called when abandoning an open edit without saving (cancel, unchanged commit, or switching segments). */
+  onCancelSegmentEdit?: (
+    classroomId: string,
+    anchorId: string,
+    clearedIds?: readonly string[],
+  ) => void;
   /** Called when entering edit mode (e.g. to pause live auto-follow). */
   onEditStart?: (segmentId: string) => void;
   /** Called when keyboard navigation targets a row that may need scrolling. */
@@ -96,6 +102,7 @@ export function useSegmentEditor(
     onCommitSuccess,
     onRefreshOnConflict,
     markSegmentEdited,
+    onCancelSegmentEdit,
     onEditStart,
     onFocusSegment,
   } = options;
@@ -105,6 +112,9 @@ export function useSegmentEditor(
     useState<SegmentRetranslatePrompt | null>(null);
 
   const activeEditRef = useRef<ActiveSegmentEdit | null>(null);
+  const activeEditClearedIdsRef = useRef<readonly string[] | undefined>(
+    undefined,
+  );
   const retranslateRef = useRef<SegmentRetranslatePrompt | null>(null);
   const classroomIdRef = useRef<string | null>(classroomId);
   const operationEpochRef = useRef<number>(0);
@@ -148,6 +158,7 @@ export function useSegmentEditor(
       classroomIdRef.current = classroomId;
       operationEpochRef.current += 1;
       activeEditRef.current = null;
+      activeEditClearedIdsRef.current = undefined;
       retranslateRef.current = null;
       setActiveEdit(null);
       setRetranslatePrompt(null);
@@ -169,6 +180,21 @@ export function useSegmentEditor(
       field: EditableSegmentField,
       caretOffset: number | null,
     ) => {
+      const activeClassroomId = classroomIdRef.current;
+      const prevEdit = activeEditRef.current;
+      const prevClearedIds = activeEditClearedIdsRef.current;
+      if (
+        activeClassroomId &&
+        prevEdit &&
+        !prevEdit.saving &&
+        prevEdit.segmentId !== segment.id
+      ) {
+        onCancelSegmentEdit?.(
+          activeClassroomId,
+          prevEdit.segmentId,
+          prevClearedIds,
+        );
+      }
       const value = field === "english" ? segment.english : segment.chinese;
       const next: ActiveSegmentEdit = {
         segmentId: segment.id,
@@ -181,21 +207,21 @@ export function useSegmentEditor(
         error: null,
         pendingCommit: null,
       };
+      const clearedIds =
+        segment.translation_group &&
+        segment.translation_group.length > 1 &&
+        segment.translation_group[0] === segment.id
+          ? segment.translation_group.slice(1)
+          : undefined;
       activeEditRef.current = next;
+      activeEditClearedIdsRef.current = clearedIds;
       setActiveEdit(next);
-      const activeClassroomId = classroomIdRef.current;
       if (activeClassroomId) {
-        const clearedIds =
-          segment.translation_group &&
-          segment.translation_group.length > 1 &&
-          segment.translation_group[0] === segment.id
-            ? segment.translation_group.slice(1)
-            : undefined;
         markSegmentEdited?.(activeClassroomId, segment.id, clearedIds);
       }
       onEditStart?.(segment.id);
     },
-    [markSegmentEdited, onEditStart],
+    [markSegmentEdited, onCancelSegmentEdit, onEditStart],
   );
 
   const startEdit = useCallback(
@@ -243,9 +269,15 @@ export function useSegmentEditor(
   const cancelEdit = useCallback(() => {
     const current = activeEditRef.current;
     if (!current || current.saving) return;
+    const activeClassroomId = classroomIdRef.current;
+    const clearedIds = activeEditClearedIdsRef.current;
     activeEditRef.current = null;
+    activeEditClearedIdsRef.current = undefined;
     setActiveEdit(null);
-  }, []);
+    if (activeClassroomId) {
+      onCancelSegmentEdit?.(activeClassroomId, current.segmentId, clearedIds);
+    }
+  }, [onCancelSegmentEdit]);
 
   const persistValues = useCallback(
     async (
@@ -350,6 +382,7 @@ export function useSegmentEditor(
         }
 
         activeEditRef.current = null;
+        activeEditClearedIdsRef.current = undefined;
         setActiveEdit(null);
         return true;
       } catch (err) {
@@ -459,8 +492,18 @@ export function useSegmentEditor(
             }
           }
         }
+        const activeClassroomId = classroomIdRef.current;
+        const clearedIds = activeEditClearedIdsRef.current;
         activeEditRef.current = null;
+        activeEditClearedIdsRef.current = undefined;
         setActiveEdit(null);
+        if (activeClassroomId) {
+          onCancelSegmentEdit?.(
+            activeClassroomId,
+            current.segmentId,
+            clearedIds,
+          );
+        }
         return true;
       }
 
@@ -499,6 +542,7 @@ export function useSegmentEditor(
     },
     [
       getExpectedSegmentsRevision,
+      onCancelSegmentEdit,
       onFocusSegment,
       openEditorFor,
       persistValues,
