@@ -924,3 +924,95 @@ test("useSegmentEditor delayed rejection during triggerRetranslate after classro
   assert.deepEqual(rawSegments, classroom2Segments);
   assert.equal(editor.retranslatePrompt, null);
 });
+
+test("FastTranslator.invalidate suppresses delayed draft resolution, delayed draft error, and allows subsequent re-translation", async () => {
+  const retryAfterUrl = await compileTsToDataUrl("../lib/retry-after.ts");
+  const fastTranslationUrl = await compileTsToDataUrl(
+    "../lib/fast-translation.ts",
+    [
+      ['"./retry-after"', JSON.stringify(retryAfterUrl)],
+      ['"./semantic-translation"', JSON.stringify(semanticUrl)],
+    ],
+  );
+  const { FastTranslator } = await import(fastTranslationUrl);
+
+  const d1 = createDeferred();
+  const d2 = createDeferred();
+  const d3 = createDeferred();
+  const queues = new Map([
+    ["s1", [d1, d3]],
+    ["s2", [d2]],
+  ]);
+  const drafts = [];
+  const errors = [];
+  let latestPending = { drafts: 0, polishing: false };
+  const rows = [
+    { id: "s1", offset_ms: 0, english: "First sentence.", chinese: "" },
+    { id: "s2", offset_ms: 1000, english: "Second sentence.", chinese: "" },
+  ];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (fragment) => {
+        const next = queues.get(fragment.id)?.shift();
+        assert.ok(next, `unexpected translate call for ${fragment.id}`);
+        return next.promise;
+      },
+      refine: async () => [],
+      onDraft: (fragment, translation) => {
+        drafts.push({ id: fragment.id, translation });
+      },
+      onRefined: async () => true,
+      onPending: (count, polishing) => {
+        latestPending = { drafts: count, polishing };
+      },
+      onError: (message, ids, stage) => {
+        errors.push({ message, ids, stage });
+      },
+    },
+    { debounce: 50, maxWait: 200 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "First sentence." });
+    translator.append({ id: "s2", text: "Second sentence." });
+    assert.equal(latestPending.drafts, 2);
+
+    // Invalidate both segments while their translations are in flight.
+    translator.invalidate(["s1", "s2"]);
+    assert.equal(latestPending.drafts, 0);
+    assert.equal(translator.has("s1"), false);
+    assert.equal(translator.has("s2"), false);
+
+    // Delayed draft resolution for s1 and delayed error for s2 must both be ignored.
+    d1.resolve("旧翻译");
+    d2.reject(new Error("network failed"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(drafts, []);
+    assert.deepEqual(errors, []);
+
+    // A later explicit append for s1 (e.g. user clicked retry translation) still works.
+    translator.append({ id: "s1", text: "First sentence." });
+    d3.resolve("新的重译");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(drafts, [{ id: "s1", translation: "新的重译" }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("app/page.tsx applies active-edit guard to importing into a new classroom", async () => {
+  const pageSource = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(pageSource, /const activeSegmentEdit = Boolean\(segmentEditor\.activeEdit\);/);
+  assert.match(pageSource, /activeSegmentEdit\s*\?\s*segmentEditGuardMessage/);
+  assert.match(pageSource, /canCreateNew=\{!locked && !activeSegmentEdit\}/);
+  assert.match(
+    pageSource,
+    /params\.destination === "new" \|\|\s*!c\.current \|\|\s*c\.demo \|\|\s*!canAppendImportToCurrent\)\s*&&\s*hasActiveEdit\(\)/,
+  );
+});

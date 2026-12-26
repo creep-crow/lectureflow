@@ -496,6 +496,7 @@ export class FastTranslator {
   private rejectedDrafts = new Map<string, string>();
   private dirtySeq = 0;
   private refineTask?: Promise<boolean>;
+  private invalidatedDuringRefine = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
   private recoveryAt = 0;
@@ -530,6 +531,40 @@ export class FastTranslator {
   }
   has(id: string) {
     return this.pending.has(id);
+  }
+  invalidate(ids: readonly string[]) {
+    if (this.disposed || !ids.length) return;
+    let changed = false;
+    for (const id of ids) {
+      if (this.refineTask) {
+        this.invalidatedDuringRefine.add(id);
+      }
+      const item = this.pending.get(id);
+      if (item) {
+        item.attempt++;
+        if (item.task) {
+          this.tasks.delete(item.task);
+          item.task = undefined;
+        }
+        this.pending.delete(id);
+        changed = true;
+      }
+      if (this.dirty.delete(id)) changed = true;
+      if (this.rejectedDrafts.delete(id)) changed = true;
+      if (this.failedRefines.delete(id)) changed = true;
+    }
+    if (!changed) return;
+    if (!this.hasActiveDirty()) {
+      this.dirtySince = 0;
+    }
+    if (!this.hasRecoveringItems()) {
+      this.finishDeadline = undefined;
+    }
+    this.scheduleRecovery();
+    this.wakeRecoveryWaiters();
+    this.pump();
+    this.scheduleRefinement();
+    this.notify();
   }
   append(fragment: Fragment) {
     if (this.disposed || this.has(fragment.id)) return;
@@ -725,7 +760,12 @@ export class FastTranslator {
         resolve();
       };
       const onWake = () => {
-        if (this.disposed || !this.finishing || this.hasRecoveringItems())
+        if (
+          this.disposed ||
+          !this.finishing ||
+          this.hasRecoveringItems() ||
+          this.tasks.size === 0
+        )
           done();
       };
       this.recoveryWaiters.add(onWake);
@@ -948,10 +988,14 @@ export class FastTranslator {
       const version = this.dirty.get(id);
       if (version !== undefined) dirtyVersions.set(id, version);
     }
+    this.invalidatedDuringRefine.clear();
     const task = (async () => {
       try {
         const groups = await this.callbacks.refine(window);
         if (this.disposed) return false;
+        if (ids.some((id) => this.invalidatedDuringRefine.has(id))) {
+          return false;
+        }
         validateGroups(window.fragments, groups, true);
         if (!snapshotMatches(this.callbacks.snapshot(), window.expected)) {
           this.handleStalledRefine(ids, dirtyVersions);
@@ -975,6 +1019,9 @@ export class FastTranslator {
         return true;
       } catch (error) {
         if (this.disposed) return false;
+        if (ids.some((id) => this.invalidatedDuringRefine.has(id))) {
+          return false;
+        }
         this.stalledRefines = 0;
         this.quarantineFailedRefine(ids, dirtyVersions);
         this.reportRefineFailure(
@@ -984,6 +1031,7 @@ export class FastTranslator {
         return false;
       }
     })().finally(() => {
+      this.invalidatedDuringRefine.clear();
       this.refineTask = undefined;
       this.scheduleRefinement();
       this.notify();

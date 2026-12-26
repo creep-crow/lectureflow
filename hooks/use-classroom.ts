@@ -256,6 +256,8 @@ export function useClassroom() {
     capturePausedRef = useRef(false),
     activeDeviceIdRef = useRef(""),
     segmentsRevisionKnownRef = useRef(true),
+    segmentEditRevisionRef = useRef(new Map<string, number>()),
+    draftEnqueueRevisionRef = useRef(new Map<string, number>()),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -807,6 +809,46 @@ export function useClassroom() {
       ),
     [flush],
   );
+  const markSegmentEdited = useCallback(
+    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+      const affected = new Set<string>([anchorId]);
+      if (clearedIds) {
+        for (const id of clearedIds) affected.add(id);
+      }
+      const anchor = segmentsRef.current.find((row) => row.id === anchorId);
+      if (anchor?.translation_group?.length) {
+        for (const memberId of anchor.translation_group) {
+          affected.add(memberId);
+        }
+      }
+      for (const segId of affected) {
+        const key = `${classroomId}:${segId}`;
+        segmentEditRevisionRef.current.set(
+          key,
+          (segmentEditRevisionRef.current.get(key) ?? 0) + 1,
+        );
+      }
+      if (semantic.current && semanticId.current === classroomId) {
+        semantic.current.invalidate?.([...affected]);
+      }
+    },
+    [],
+  );
+  const appendForTranslation = useCallback(
+    (
+      translator: FastTranslator,
+      classroomId: string,
+      fragment: { id: string; text: string },
+    ) => {
+      const key = `${classroomId}:${fragment.id}`;
+      draftEnqueueRevisionRef.current.set(
+        key,
+        segmentEditRevisionRef.current.get(key) ?? 0,
+      );
+      translator.append(fragment);
+    },
+    [],
+  );
   const semanticFor = useCallback(
     (id: string) => {
       if (semantic.current && semanticId.current === id)
@@ -833,6 +875,13 @@ export function useClassroom() {
         refine,
         onDraft: (fragment, translation) => {
           if (currentRef.current?.id !== id) return;
+          const editKey = `${id}:${fragment.id}`;
+          if (
+            (draftEnqueueRevisionRef.current.get(editKey) ?? 0) !==
+            (segmentEditRevisionRef.current.get(editKey) ?? 0)
+          ) {
+            return;
+          }
           if (collectRefinedSegmentIds(segmentsRef.current).has(fragment.id)) {
             return;
           }
@@ -908,9 +957,20 @@ export function useClassroom() {
           if (importingRef.current && importAbortRef.current?.signal.aborted) {
             return;
           }
+          const activeIds =
+            stage === "draft"
+              ? ids.filter((segId) => {
+                  const editKey = `${id}:${segId}`;
+                  return (
+                    (draftEnqueueRevisionRef.current.get(editKey) ?? 0) ===
+                    (segmentEditRevisionRef.current.get(editKey) ?? 0)
+                  );
+                })
+              : ids;
+          if (!activeIds.length) return;
           updateSegments((rows) =>
             rows.map((s) =>
-              ids.includes(s.id)
+              activeIds.includes(s.id)
                 ? {
                     ...s,
                     ...(stage === "draft"
@@ -936,6 +996,7 @@ export function useClassroom() {
     semantic.current?.dispose();
     semantic.current = null;
     semanticId.current = "";
+    draftEnqueueRevisionRef.current.clear();
     keyPool.current?.pool.dispose?.();
     keyPool.current = null;
     pendingRef.current = 0;
@@ -1506,7 +1567,10 @@ export function useClassroom() {
           updateSegments((rows) => [...rows, ...parts]);
           for (const segment of parts) {
             enqueue(id, segment);
-            translator.append({ id: segment.id, text: segment.english });
+            appendForTranslation(translator, id, {
+              id: segment.id,
+              text: segment.english,
+            });
           }
           void flush();
         },
@@ -1832,7 +1896,10 @@ export function useClassroom() {
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
             if (s.chinese || s.translation_group?.length) break;
-            translator.append({ id: s.id, text: s.english });
+            appendForTranslation(translator, active.id, {
+              id: s.id,
+              text: s.english,
+            });
           }
         }
       }
@@ -1843,7 +1910,7 @@ export function useClassroom() {
       );
       void translator.finish();
     },
-    [semanticFor, updateSegments],
+    [appendForTranslation, semanticFor, updateSegments],
   );
   async function showDemo(): Promise<boolean> {
     if (hasClassroomTransitionBlocker()) {
@@ -2385,7 +2452,10 @@ export function useClassroom() {
         );
         for (const seg of failedDrafts) {
           if (!translator.has(seg.id)) {
-            translator.append({ id: seg.id, text: seg.english });
+            appendForTranslation(translator, id, {
+              id: seg.id,
+              text: seg.english,
+            });
           }
         }
         void translator.finish();
@@ -2581,7 +2651,10 @@ export function useClassroom() {
               };
               for (const segment of parts) {
                 enqueue(classroomId, segment);
-                translator.append({ id: segment.id, text: segment.english });
+                appendForTranslation(translator, classroomId, {
+                  id: segment.id,
+                  text: segment.english,
+                });
               }
               void flush();
               emitChunkProgress(chunkIndex, totalChunks);
@@ -2681,6 +2754,7 @@ export function useClassroom() {
       if (demoRef.current || currentRef.current?.id !== classroomId) {
         return () => {};
       }
+      markSegmentEdited(classroomId, anchorId, clearedIds);
       let patch: SegmentEditOptimisticPatch | null = null;
       updateSegments((rows) => {
         const applied = applyOptimisticSegmentEdit(
@@ -2704,11 +2778,16 @@ export function useClassroom() {
         );
       };
     },
-    [updateSegments],
+    [markSegmentEdited, updateSegments],
   );
   const commitSegmentEditResult = useCallback(
     (classroomId: string, result: SegmentEditPatchResult) => {
       if (demoRef.current || currentRef.current?.id !== classroomId) return;
+      markSegmentEdited(
+        classroomId,
+        result.segment.id,
+        result.cleared_segment_ids,
+      );
       segmentsRevisionKnownRef.current = true;
       updateSegments((rows) =>
         applyLocalSegmentEdit(
@@ -2728,7 +2807,7 @@ export function useClassroom() {
         setCurrent(updated);
       }
     },
-    [updateSegments],
+    [markSegmentEdited, updateSegments],
   );
   const refreshSegmentsForConflict = useCallback(async () => {
     const active = currentRef.current;

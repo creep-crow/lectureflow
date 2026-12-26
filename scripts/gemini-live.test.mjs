@@ -470,6 +470,7 @@ async function mountUseClassroom({
   mediaImportModuleUrl,
   semanticTranslationModuleUrl,
   fastTranslationModuleUrl,
+  segmentEditModuleUrl,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -745,6 +746,7 @@ async function mountUseClassroom({
   const fastTranslationStubUrl = asModule(`
     export class FastTranslator {
       append() {}
+      invalidate() {}
       resume() {}
       async finish() {}
       dispose() {}
@@ -1006,7 +1008,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/segment-edit"',
-      `from ${JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
+      `from ${JSON.stringify(segmentEditModuleUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -6410,5 +6412,191 @@ test("useClassroom importMedia rejects clearly before POST /api/classrooms when 
     );
   } finally {
     h.unmount();
+  }
+});
+
+test("useClassroom delayed initial translation draft does not overwrite a confirmed manual edit or send a second /segments POST", async () => {
+  const env = setupBrowserEnv();
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const stubSegmentClientUrl = asModule(
+    `export async function api() { throw new Error("unexpected api"); }`,
+  );
+  const stubSegmentPrefsUrl = asModule(
+    `export function translationKeys() { return []; }`,
+  );
+  const stubSegmentConfigUrl = asModule(
+    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(stubSegmentPrefsUrl)}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(stubSegmentConfigUrl)}`,
+      ),
+  );
+
+  const controllableLiveUrl = asModule(`
+    let latestCb = null;
+    export function __emitFinal(text) {
+      latestCb?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(cb) {
+        this.cb = cb;
+        latestCb = cb;
+      }
+      async start() {
+        this.cb.onState?.("live");
+      }
+      async startWithMic() {
+        this.cb.onState?.("live");
+      }
+      async stop() {
+        this.cb.onState?.("stopped");
+      }
+      async cleanup() {}
+      isCaptureActive() { return true; }
+      getActiveDeviceId() { return "default"; }
+      async resumeCapture() { return true; }
+      async rebindMic() { return true; }
+    }
+  `);
+  const controllableLiveMod = await import(controllableLiveUrl);
+
+  const persistedSegments = new Map();
+  const postSegmentsCalls = [];
+  let resolveInitialDraft;
+  const initialDraftPromise = new Promise((resolve) => {
+    resolveInitialDraft = resolve;
+  });
+  let translateCalls = 0;
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: controllableLiveUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        translateCalls += 1;
+        const translation = await initialDraftPromise;
+        return { translation };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-edit-race",
+          title: "Race Test Classroom",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (url === "/api/classrooms/cls-edit-race/segments" && init?.method === "POST") {
+        const body = JSON.parse(init.body);
+        postSegmentsCalls.push(body);
+        for (const seg of body.segments) {
+          persistedSegments.set(seg.id, { ...seg });
+        }
+        return { ok: true };
+      }
+      if (url === "/api/gemini/token") {
+        return { token: "tok" };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.start();
+    await tick();
+    assert.equal(h.current.current?.id, "cls-edit-race");
+
+    // Emit finalized English segment; English save completes while translation is held in flight.
+    controllableLiveMod.__emitFinal("Gradient descent minimizes the loss.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(postSegmentsCalls.length, 1);
+    assert.equal(translateCalls, 1);
+    assert.equal(h.current.segments.length, 1);
+    const seg = h.current.segments[0];
+    assert.equal(seg.chinese, "");
+    assert.equal(persistedSegments.get(seg.id)?.chinese, "");
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(h.current.translationPending, 1);
+
+    // Manually edit the blank Chinese field and confirm PATCH with "手动译文".
+    h.current.applySegmentEditOptimistic(
+      "cls-edit-race",
+      seg.id,
+      seg.english,
+      "手动译文",
+    );
+    persistedSegments.set(seg.id, {
+      ...persistedSegments.get(seg.id),
+      chinese: "手动译文",
+    });
+    h.current.commitSegmentEditResult("cls-edit-race", {
+      segment: {
+        id: seg.id,
+        offset_ms: seg.offset_ms,
+        english: seg.english,
+        chinese: "手动译文",
+      },
+      cleared_segment_ids: [],
+      segments_revision: 2,
+    });
+    await tick();
+    assert.equal(h.current.segments[0].chinese, "手动译文");
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+
+    // Resolve the delayed initial draft translation as "翻译".
+    resolveInitialDraft("翻译");
+    await tick();
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Both UI and persisted text must remain "手动译文", and no second /segments POST is sent.
+    assert.equal(h.current.segments[0].chinese, "手动译文");
+    assert.equal(h.current.rawSegments[0].chinese, "手动译文");
+    assert.equal(persistedSegments.get(seg.id)?.chinese, "手动译文");
+    assert.equal(
+      postSegmentsCalls.length,
+      1,
+      "Delayed draft after manual edit must not send a second /segments POST",
+    );
+    assert.equal(h.current.error, "");
+  } finally {
+    await h.current.stop();
+    h.unmount();
+    env.restore();
   }
 });

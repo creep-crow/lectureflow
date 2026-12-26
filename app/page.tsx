@@ -374,6 +374,7 @@ export default function Home() {
     onFocusSegment: handleLiveFocusSegment,
   });
   const { hasActiveEdit } = segmentEditor;
+  const activeSegmentEdit = Boolean(segmentEditor.activeEdit);
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
       if (summary.generating || hasActiveEdit()) {
@@ -436,13 +437,15 @@ export default function Home() {
           ? "正在加载课堂数据，请稍候再试。"
           : summary.generating
             ? summaryGeneratingGuardMessage
-            : c.translationPending > 0
-              ? "当前课堂仍有待完成的翻译任务，请等待翻译完成后再新建课堂。"
-              : blockingUnsaved > 0
-                ? c.activeSyncPaused
-                  ? "当前课堂自动保存已暂停，请重试同步或导出备份后再新建课堂。"
-                  : "当前课堂仍有未保存的转写，请等待同步完成后再新建课堂。"
-                : "",
+            : activeSegmentEdit
+              ? segmentEditGuardMessage
+              : c.translationPending > 0
+                ? "当前课堂仍有待完成的翻译任务，请等待翻译完成后再新建课堂。"
+                : blockingUnsaved > 0
+                  ? c.activeSyncPaused
+                    ? "当前课堂自动保存已暂停，请重试同步或导出备份后再新建课堂。"
+                    : "当前课堂仍有未保存的转写，请等待同步完成后再新建课堂。"
+                  : "",
     startDisabled =
       c.busy ||
       c.importing ||
@@ -1474,10 +1477,10 @@ export default function Home() {
                       c.importing ||
                       c.busy ||
                       summary.generating ||
-                      (!canAppendImportToCurrent && locked)
+                      (!canAppendImportToCurrent && (locked || activeSegmentEdit))
                     }
                     title={
-                      !canAppendImportToCurrent && locked
+                      !canAppendImportToCurrent && (locked || activeSegmentEdit)
                         ? importTransitionDisabledReason
                         : undefined
                     }
@@ -1771,7 +1774,7 @@ export default function Home() {
         currentClassroomTitle={c.demo ? null : c.current?.title}
         canAppendCurrent={canAppendImportToCurrent}
         appendCurrentDisabledReason={appendCurrentImportDisabledReason}
-        canCreateNew={!locked}
+        canCreateNew={!locked && !activeSegmentEdit}
         createNewDisabledReason={importTransitionDisabledReason}
         missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
         onOpenSettings={openConnectionSettings}
@@ -1784,6 +1787,16 @@ export default function Home() {
             summary.generating
           ) {
             return Promise.reject(new Error(summaryGeneratingGuardMessage));
+          }
+          if (
+            (params.destination === "new" ||
+              !c.current ||
+              c.demo ||
+              !canAppendImportToCurrent) &&
+            hasActiveEdit()
+          ) {
+            c.setError(segmentEditGuardMessage);
+            return Promise.reject(new Error(segmentEditGuardMessage));
           }
           if (params.destination === "new" || !c.current || c.demo) {
             setExportDialog({ sessionKey: null, data: null });
