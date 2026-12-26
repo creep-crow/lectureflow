@@ -1437,3 +1437,98 @@ test("computeCaretOffsetFromClick supports caretRangeFromPoint and container chi
     },
   );
 });
+
+test("useSegmentEditor startEdit calls markSegmentEdited with follower IDs and commitEdit re-checks canEditSegment before sending PATCH", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchCalls = [];
+  setApiHandler(async (path, init) => {
+    patchCalls.push({ path, method: init.method, body: JSON.parse(init.body) });
+    return {
+      segment: {
+        id: "seg-a",
+        offset_ms: 1000,
+        english: "Manual English",
+        chinese: "手动译文",
+        translation_group: ["seg-a", "seg-b"],
+        manually_edited: true,
+      },
+      cleared_segment_ids: ["seg-b"],
+      segments_revision: 3,
+    };
+  });
+
+  const markCalls = [];
+  let editable = true;
+  const rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Draft part one",
+      chinese: "初译",
+      translation_group: ["seg-a", "seg-b"],
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "part two.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const makeOptions = () => ({
+    classroomId: "cls-guard",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    canEditSegment: () => editable,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: () => () => {},
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+    markSegmentEdited: (classroomId, anchorId, clearedIds) => {
+      markCalls.push({ classroomId, anchorId, clearedIds });
+    },
+  });
+
+  let editor = render(makeOptions());
+  const visibleA = displaySegments(rawSegments)[0];
+  editor.startEdit(visibleA, "chinese", visibleA.chinese.length);
+  editor = render(makeOptions());
+
+  // startEdit cancels in-flight drafts for anchor and follower segments.
+  assert.deepEqual(markCalls, [
+    { classroomId: "cls-guard", anchorId: "seg-a", clearedIds: ["seg-b"] },
+  ]);
+
+  editor.updateDraft("手动译文");
+  editor = render(makeOptions());
+
+  // Segment becomes temporarily ineligible (e.g. pending save in queue) before commit.
+  editable = false;
+  editor = render(makeOptions());
+  const blockedOk = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(blockedOk, false);
+  assert.equal(patchCalls.length, 0);
+  assert.match(editor.activeEdit?.error?.message ?? "", /正在同步/);
+
+  // Once eligible again, retryCommit succeeds and sends PATCH.
+  editable = true;
+  editor = render(makeOptions());
+  const retryOk = await editor.retryCommit();
+  editor = render(makeOptions());
+  assert.equal(retryOk, true);
+  assert.equal(patchCalls.length, 1);
+  assert.equal(editor.activeEdit, null);
+});
+

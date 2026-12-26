@@ -7012,6 +7012,232 @@ test("useClassroom failed manual edit rollback after invalidating an in-flight d
   }
 });
 
+test("useClassroom purges pending queue/journal on manual edit and invalidates segmentsRevisionKnownRef when flush snapshot mismatches", async () => {
+  const env = setupBrowserEnv();
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const stubSegmentClientUrl = asModule(
+    `export async function api() { throw new Error("unexpected api call"); }`,
+  );
+  const stubSegmentPrefsUrl = asModule(
+    `export function translationKeys() { return []; }`,
+  );
+  const stubSegmentConfigUrl = asModule(
+    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
+      .replaceAll('from "./connection-preferences"', `from ${JSON.stringify(stubSegmentPrefsUrl)}`)
+      .replaceAll('from "./translation-config"', `from ${JSON.stringify(stubSegmentConfigUrl)}`),
+  );
+
+  const ackedPendingCalls = [];
+  const pendingInJournal = new Map();
+  const customJournalUrl = asModule(`
+    export function journalKey(classroomId, segmentId) {
+      return classroomId + ":" + segmentId;
+    }
+    export function filterQuarantinedForClassroom(list, classroomId) {
+      return list.filter((item) => item.classroomId === classroomId);
+    }
+    export function collectRefinedSegmentIds() { return new Set(); }
+    export function groupOrphanedQuarantined() { return []; }
+    export function findSupersededPendingEntries() { return []; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function createSegmentJournal() {
+      return {
+        async putPending(entry) {
+          globalThis.__TEST_JOURNAL_PENDING__.set(entry.key, entry);
+        },
+        async ackPending(classroomId, segmentId, version) {
+          globalThis.__TEST_JOURNAL_ACKS__.push({ classroomId, segmentId, version });
+          const key = classroomId + ":" + segmentId;
+          const existing = globalThis.__TEST_JOURNAL_PENDING__.get(key);
+          if (existing && existing.version === version) {
+            globalThis.__TEST_JOURNAL_PENDING__.delete(key);
+          }
+        },
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return [...globalThis.__TEST_JOURNAL_PENDING__.values()]; },
+        async listPendingForClassroom() { return []; },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+  globalThis.__TEST_JOURNAL_PENDING__ = pendingInJournal;
+  globalThis.__TEST_JOURNAL_ACKS__ = ackedPendingCalls;
+
+  const controllableLiveUrl = asModule(`
+    let latestCb = null;
+    export function __emitFinal(text) {
+      latestCb?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(cb) {
+        this.cb = cb;
+        latestCb = cb;
+      }
+      async start() { this.cb.onState?.("live"); }
+      async startWithMic() { this.cb.onState?.("live"); }
+      async stop() { this.cb.onState?.("stopped"); }
+      async cleanup() {}
+      isCaptureActive() { return true; }
+      getActiveDeviceId() { return "default"; }
+      async resumeCapture() { return true; }
+      async rebindMic() { return true; }
+    }
+  `);
+  const controllableLiveMod = await import(controllableLiveUrl);
+
+  let postCount = 0;
+  let releaseSecondPost;
+  const secondPostGate = new Promise((resolve) => {
+    releaseSecondPost = resolve;
+  });
+  let resolveDraft;
+  const draftPromise = new Promise((resolve) => {
+    resolveDraft = resolve;
+  });
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: controllableLiveUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    segmentJournalModuleUrl: customJournalUrl,
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        const translation = await draftPromise;
+        return { translation };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-purge-rev",
+          title: "Purge & Rev Test",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (url === "/api/classrooms/cls-purge-rev/segments" && init?.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          return { saved: 1, segments_revision: 1 };
+        }
+        // Hold the draft POST in flight while a manual edit commits.
+        await secondPostGate;
+        return { saved: 1, segments_revision: 3 };
+      }
+      if (url === "/api/gemini/token") {
+        return { token: "tok" };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.start();
+    await tick();
+
+    // 1. Finalize English segment; initial POST succeeds with segments_revision=1.
+    controllableLiveMod.__emitFinal("Original English");
+    await tick();
+    await tick();
+    await tick();
+    assert.equal(postCount, 1);
+    assert.equal(h.current.getExpectedSegmentsRevisionForEdit(), 1);
+    const seg = h.current.segments[0];
+
+    // 2. Draft translation resolves, enqueuing into queue.current + SegmentJournal and starting POST #2 (held).
+    resolveDraft("Auto Draft Chinese");
+    await tick();
+    await tick();
+    await tick();
+    assert.equal(postCount, 2);
+    assert.equal(h.current.unpersistedSegmentIds.has(seg.id), true);
+    assert.equal(pendingInJournal.size, 1);
+
+    // 3. Manual edit applies & commits while POST #2 is in flight -> purges queue & acknowledges journal.
+    h.current.applySegmentEditOptimistic(
+      "cls-purge-rev",
+      seg.id,
+      "Manual English",
+      "Manual Chinese",
+    );
+    await tick();
+    assert.equal(h.current.unpersistedSegmentIds.has(seg.id), false);
+    assert.equal(pendingInJournal.size, 0);
+    assert.ok(
+      ackedPendingCalls.some(
+        (entry) =>
+          entry.classroomId === "cls-purge-rev" && entry.segmentId === seg.id,
+      ),
+      "Expected applySegmentEditOptimistic to ackPending in SegmentJournal",
+    );
+
+    h.current.commitSegmentEditResult("cls-purge-rev", {
+      segment: {
+        id: seg.id,
+        offset_ms: seg.offset_ms,
+        english: "Manual English",
+        chinese: "Manual Chinese",
+        manually_edited: true,
+      },
+      cleared_segment_ids: [],
+      segments_revision: 2,
+    });
+    await tick();
+    assert.equal(h.current.getExpectedSegmentsRevisionForEdit(), 2);
+
+    // 4. Held POST #2 finishes with segments_revision=3; snapshot no longer matches sent draft,
+    //    so flush must clear segmentsRevisionKnownRef instead of keeping stale revision 2.
+    releaseSecondPost();
+    await tick();
+    await tick();
+    await tick();
+    assert.equal(h.current.segments[0].english, "Manual English");
+    assert.equal(h.current.segments[0].chinese, "Manual Chinese");
+    assert.equal(
+      h.current.getExpectedSegmentsRevisionForEdit(),
+      undefined,
+      "Expected flush snapshot mismatch to invalidate segmentsRevisionKnownRef",
+    );
+  } finally {
+    delete globalThis.__TEST_JOURNAL_PENDING__;
+    delete globalThis.__TEST_JOURNAL_ACKS__;
+    await h.current.stop();
+    h.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom advances segments_revision on contiguous save/refine writes, avoids reloads on poll/resume/export, and reloads on revision gaps or ignores background classroom writes", async () => {
   const env = setupBrowserEnv();
   let serverSegmentsRevision = 0;

@@ -822,10 +822,7 @@ export function useClassroom() {
               isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
             ) {
               advanceLocalSegmentsRevision(classroomId, res.segments_revision);
-            } else if (
-              typeof res?.segments_revision !== "number" &&
-              currentRef.current?.id === classroomId
-            ) {
+            } else if (currentRef.current?.id === classroomId) {
               segmentsRevisionKnownRef.current = false;
             }
           },
@@ -3007,6 +3004,40 @@ export function useClassroom() {
     if (!segmentsRevisionKnownRef.current) return undefined;
     return currentRef.current?.segments_revision;
   }, []);
+  const purgePendingForEditedSegments = useCallback(
+    (
+      classroomId: string,
+      anchorId: string,
+      clearedIds?: readonly string[],
+    ) => {
+      const affected = new Set<string>([anchorId]);
+      if (clearedIds) {
+        for (const id of clearedIds) affected.add(id);
+      }
+      const anchor = segmentsRef.current.find((row) => row.id === anchorId);
+      if (anchor?.translation_group?.length) {
+        for (const memberId of anchor.translation_group) {
+          affected.add(memberId);
+        }
+      }
+      const journal = getJournal();
+      let removed = false;
+      for (const segId of affected) {
+        const queued = queue.current.get(segId);
+        if (queued && queued.classroomId === classroomId) {
+          queue.current.delete(segId);
+          removed = true;
+          void journal
+            .ackPending(classroomId, segId, queued.version)
+            .catch(() => undefined);
+        }
+      }
+      if (removed) {
+        syncQueueState();
+      }
+    },
+    [getJournal, syncQueueState],
+  );
   const applySegmentEditOptimistic = useCallback(
     (
       classroomId: string,
@@ -3024,6 +3055,7 @@ export function useClassroom() {
         anchorId,
         clearedIds,
       );
+      purgePendingForEditedSegments(classroomId, anchorId, clearedIds);
       const editKey = `${classroomId}:${anchorId}`;
       const editRevisionAtApply =
         segmentEditRevisionRef.current.get(editKey) ?? 0;
@@ -3079,12 +3111,17 @@ export function useClassroom() {
         });
       };
     },
-    [markSegmentEdited, updateSegments],
+    [markSegmentEdited, purgePendingForEditedSegments, updateSegments],
   );
   const commitSegmentEditResult = useCallback(
     (classroomId: string, result: SegmentEditPatchResult) => {
       if (demoRef.current || currentRef.current?.id !== classroomId) return;
       markSegmentEdited(
+        classroomId,
+        result.segment.id,
+        result.cleared_segment_ids,
+      );
+      purgePendingForEditedSegments(
         classroomId,
         result.segment.id,
         result.cleared_segment_ids,
@@ -3108,7 +3145,7 @@ export function useClassroom() {
         setCurrent(updated);
       }
     },
-    [markSegmentEdited, updateSegments],
+    [markSegmentEdited, purgePendingForEditedSegments, updateSegments],
   );
   const refreshSegmentsForConflict = useCallback(async () => {
     const active = currentRef.current;
@@ -3117,6 +3154,7 @@ export function useClassroom() {
     if (currentRef.current?.id !== active.id) return null;
     segmentsRevisionKnownRef.current = true;
     const pending = pendingForClassroom(active.id);
+    pruneSupersededPending(active.id, full.segments, pending);
     const mergedSegments = mergePendingSegments(full.segments, pending);
     updateSegments(() => mergedSegments);
     const updatedClassroom: Classroom = {
@@ -3131,7 +3169,7 @@ export function useClassroom() {
       segmentsRevision: updatedClassroom.segments_revision ?? 0,
       segments: displaySegments(mergedSegments),
     };
-  }, [applyAnalyses, pendingForClassroom, updateSegments]);
+  }, [applyAnalyses, pendingForClassroom, pruneSupersededPending, updateSegments]);
   return {
     settings,
     setSettings,
@@ -3193,6 +3231,7 @@ export function useClassroom() {
     refining,
     unpersistedSegmentIds,
     getExpectedSegmentsRevisionForEdit,
+    markSegmentEdited,
     applySegmentEditOptimistic,
     commitSegmentEditResult,
     refreshSegmentsForConflict,

@@ -37,6 +37,7 @@ export type Segment = {
   refinementError?: boolean;
   /** Raw fragment IDs translated together; only the first fragment stores this. */
   translation_group?: string[];
+  manually_edited?: boolean;
 };
 export type Analysis = {
   id: string;

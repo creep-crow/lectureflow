@@ -133,11 +133,18 @@ export function findSupersededPendingEntries(
 ): PendingJournalEntry[] {
   if (!pendingEntries.length || !serverSegments.length) return [];
   const refinedServerIds = collectRefinedSegmentIds(serverSegments);
-  if (!refinedServerIds.size) return [];
+  const manuallyEditedServerIds = new Set<string>();
+  for (const row of serverSegments) {
+    if (row.manually_edited) {
+      manuallyEditedServerIds.add(row.id);
+    }
+  }
+  if (!refinedServerIds.size && !manuallyEditedServerIds.size) return [];
   return pendingEntries.filter(
     (entry) =>
       !entry.segment.translation_group?.length &&
-      refinedServerIds.has(entry.segment.id),
+      (refinedServerIds.has(entry.segment.id) ||
+        manuallyEditedServerIds.has(entry.segment.id)),
   );
 }
 
@@ -161,7 +168,7 @@ export function mergePendingSegments(
     seen.add(row.id);
     if (
       !pending.segment.translation_group?.length &&
-      refinedServerIds.has(row.id)
+      (refinedServerIds.has(row.id) || Boolean(row.manually_edited))
     ) {
       return row;
     }

@@ -3263,4 +3263,75 @@ test("SegmentJournal waits for in-flight mutations in listAllPending, listPendin
   memJournal.close();
 });
 
+test("verifyBug1: findSupersededPendingEntries and mergePendingSegments skip stale ungrouped drafts for manually edited server rows on reload", () => {
+  const serverSegments = [
+    {
+      seq: 1,
+      id: "seg-edited",
+      offset_ms: 1000,
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-unedited",
+      offset_ms: 2000,
+      english: "Unedited English",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-bug1", "seg-edited"),
+      classroomId: "cls-bug1",
+      segment: {
+        id: "seg-edited",
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "Auto Draft Chinese",
+        translation_group: [],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-bug1", "seg-unedited"),
+      classroomId: "cls-bug1",
+      segment: {
+        id: "seg-unedited",
+        offset_ms: 2000,
+        english: "Unedited English",
+        chinese: "Pending Draft Chinese",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 2000,
+    },
+  ];
+
+  const superseded = findSupersededPendingEntries(serverSegments, pendingEntries);
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    ["seg-edited"],
+  );
+
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged.length, 2);
+  // Manually edited row preserves both English and Chinese from server.
+  assert.equal(merged[0].id, "seg-edited");
+  assert.equal(merged[0].english, "Manual English");
+  assert.equal(merged[0].chinese, "Manual Chinese");
+  assert.equal(merged[0].manually_edited, true);
+  // Unedited row still merges its pending draft translation.
+  assert.equal(merged[1].id, "seg-unedited");
+  assert.equal(merged[1].english, "Unedited English");
+  assert.equal(merged[1].chinese, "Pending Draft Chinese");
+});
+
+
 

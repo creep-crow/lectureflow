@@ -5178,5 +5178,128 @@ test("saveSegments and refineTranslations return authoritative segments_revision
   }
 });
 
+test("verifyBug1: updateSegment marks manually_edited and both saveSegments conflict paths protect manual edits without bumping segments_revision", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "manual-edit-protect-owner";
+    const room = await store.createClassroom(owner, "Manual Edit Protection");
+
+    // 1. Initial English segment persisted with empty chinese (segments_revision -> 1).
+    const seg1 = crypto.randomUUID();
+    const segUnedited = crypto.randomUUID();
+    const initialRes = await store.saveSegments(owner, room.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "",
+        translation_group: [],
+      },
+      {
+        id: segUnedited,
+        offset_ms: 2000,
+        english: "Unedited English",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(initialRes.segments_revision, 1);
+
+    // 2. Manual edit commits English & Chinese (segments_revision -> 2, manually_edited = 1).
+    const edited = await store.updateSegment(owner, room.id, seg1, {
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      expected_segments_revision: 1,
+      expected_english: "Original English",
+      expected_chinese: "",
+    });
+    assert.equal(edited.segments_revision, 2);
+    assert.equal(edited.segment.manually_edited, true);
+
+    const dbRowAfterEdit = sqlite
+      .prepare("SELECT english, chinese, manually_edited FROM segments WHERE id=?")
+      .get(seg1);
+    assert.equal(dbRowAfterEdit.english, "Manual English");
+    assert.equal(dbRowAfterEdit.chinese, "Manual Chinese");
+    assert.equal(dbRowAfterEdit.manually_edited, 1);
+
+    // 3. Delayed ungrouped saveSegments with Auto Draft Chinese must NOT overwrite manual text
+    //    and must NOT bump segments_revision from 2 to 3.
+    const delayedUngroupedRes = await store.saveSegments(owner, room.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "Auto Draft Chinese",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(delayedUngroupedRes.segments_revision, 2);
+
+    const readAfterUngrouped = await store.readClassroom(owner, room.id);
+    const seg1AfterUngrouped = readAfterUngrouped.segments.find((s) => s.id === seg1);
+    assert.equal(seg1AfterUngrouped?.english, "Manual English");
+    assert.equal(seg1AfterUngrouped?.chinese, "Manual Chinese");
+    assert.equal(seg1AfterUngrouped?.manually_edited, true);
+
+    // 4. Automatic draft translation STILL populates chinese for unedited segments.
+    const draftForUnedited = await store.saveSegments(owner, room.id, [
+      {
+        id: segUnedited,
+        offset_ms: 2000,
+        english: "Unedited English",
+        chinese: "自动草稿译文",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(draftForUnedited.segments_revision, 3);
+    const readAfterUneditedDraft = await store.readClassroom(owner, room.id);
+    const uneditedRow = readAfterUneditedDraft.segments.find((s) => s.id === segUnedited);
+    assert.equal(uneditedRow?.chinese, "自动草稿译文");
+    assert.equal(uneditedRow?.manually_edited, undefined);
+
+    // 5. Delayed mixed grouped + ungrouped saveSegments must ALSO leave manually edited seg1 untouched
+    //    while saving the new grouped pair cleanly.
+    const segG1 = crypto.randomUUID();
+    const segG2 = crypto.randomUUID();
+    const mixedRes = await store.saveSegments(owner, room.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "Mixed Batch Stale Draft",
+        translation_group: [],
+      },
+      {
+        id: segG1,
+        offset_ms: 3000,
+        english: "Grouped part one",
+        chinese: "合并后的新译文。",
+        translation_group: [segG1, segG2],
+      },
+      {
+        id: segG2,
+        offset_ms: 4000,
+        english: "and part two.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(mixedRes.segments_revision, 4);
+
+    const readAfterMixed = await store.readClassroom(owner, room.id);
+    const seg1AfterMixed = readAfterMixed.segments.find((s) => s.id === seg1);
+    const g1AfterMixed = readAfterMixed.segments.find((s) => s.id === segG1);
+    assert.equal(seg1AfterMixed?.english, "Manual English");
+    assert.equal(seg1AfterMixed?.chinese, "Manual Chinese");
+    assert.equal(seg1AfterMixed?.manually_edited, true);
+    assert.equal(g1AfterMixed?.chinese, "合并后的新译文。");
+    assert.deepEqual(g1AfterMixed?.translation_group, [segG1, segG2]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+
 
 
