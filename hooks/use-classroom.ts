@@ -255,7 +255,8 @@ export function useClassroom() {
     [capturePaused, setCapturePaused] = useState(false),
     [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
     [audioStorageWarning, setAudioStorageWarning] = useState(""),
-    [importing, setImporting] = useState(false);
+    [importing, setImporting] = useState(false),
+    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>({});
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -764,6 +765,7 @@ export function useClassroom() {
         chinese: segment.chinese,
         offset_ms: segment.offset_ms,
         translation_group: segment.translation_group,
+        ...(segment.speaker ? { speaker: segment.speaker } : {}),
       });
       const version = ++nextVersionRef.current;
       const existing = queue.current.get(normalized.id);
@@ -2263,6 +2265,7 @@ export function useClassroom() {
           chinese: item.segment.chinese,
           offset_ms: item.segment.offset_ms,
           translation_group: item.segment.translation_group,
+          ...(item.segment.speaker ? { speaker: item.segment.speaker } : {}),
         });
         const version = ++nextVersionRef.current;
         const seq = ++nextSeqRef.current;
@@ -3198,8 +3201,8 @@ export function useClassroom() {
   }, [applyAnalyses, pendingForClassroom, updateSegments]);
 
   const speakerLabels: SpeakerLabels = useMemo(
-    () => current?.speaker_labels ?? {},
-    [current?.speaker_labels],
+    () => (demo && !current ? demoSpeakerLabels : (current?.speaker_labels ?? {})),
+    [demo, current, demoSpeakerLabels],
   );
 
   const availableSpeakers = useMemo(() => {
@@ -3312,10 +3315,22 @@ export function useClassroom() {
     async (speakerId: string, displayName: string) => {
       const active = currentRef.current;
       const previousClassroom = active;
+      const cleaned = displayName.trim();
+      if (!active && demo) {
+        setDemoSpeakerLabels((prev) => {
+          const next = { ...prev };
+          if (cleaned) {
+            next[speakerId] = cleaned;
+          } else {
+            delete next[speakerId];
+          }
+          return next;
+        });
+        return;
+      }
       const nextLabels: SpeakerLabels = {
         ...(active?.speaker_labels ?? {}),
       };
-      const cleaned = displayName.trim();
       if (cleaned) {
         nextLabels[speakerId] = cleaned;
       } else {
@@ -3358,6 +3373,7 @@ export function useClassroom() {
         setClassrooms((rows) =>
           rows.map((row) => (row.id === active.id ? mergedClassroom : row)),
         );
+        syncNotesFromServer(mergedClassroom);
       } catch (e) {
         if (previousClassroom && currentRef.current?.id === active.id) {
           currentRef.current = previousClassroom;
@@ -3371,7 +3387,7 @@ export function useClassroom() {
         report(e);
       }
     },
-    [demo, report],
+    [demo, report, syncNotesFromServer],
   );
 
   return {

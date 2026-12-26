@@ -296,6 +296,14 @@ function buildSegmentUpsertFtsStmts(
   classroomId: string,
   segmentIds: string[],
   groupEnglish?: GroupEnglishFtsSync,
+  committedRows?: {
+    id: string;
+    chinese: string;
+    translation_group: string;
+    translation_anchor_id: string | null;
+    speaker?: string | null;
+  }[],
+  withSpeakers = false,
 ): PreparedStatement[] {
   if (!segmentIds.length) return [];
   const idsJson = JSON.stringify(segmentIds);
@@ -333,11 +341,40 @@ function buildSegmentUpsertFtsStmts(
   }
   const overridesJson = JSON.stringify(groupEnglish.overrides);
   const removedJson = JSON.stringify(groupEnglish.removedIds);
+  const hasCommittedGuard = Boolean(committedRows?.length);
+  const committedJson = hasCommittedGuard ? JSON.stringify(committedRows) : "";
+  const committedCte = hasCommittedGuard
+    ? `WITH committed AS MATERIALIZED (
+      SELECT 1 FROM classrooms
+      WHERE id=? AND owner=? AND deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1
+          FROM json_each(?) AS c
+          LEFT JOIN segments AS s
+            ON s.id=json_extract(c.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+          WHERE s.id IS NULL
+            OR s.chinese IS NOT json_extract(c.value,'$.chinese')
+            OR s.translation_group IS NOT json_extract(c.value,'$.translation_group')
+            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')${
+              withSpeakers
+                ? "\n            OR s.speaker IS NOT json_extract(c.value,'$.speaker')"
+                : ""
+            }
+        )
+    )
+    `
+    : "";
+  const committedPrefix = hasCommittedGuard
+    ? [classroomId, owner, committedJson, owner, classroomId]
+    : [];
+  const committedCond = hasCommittedGuard
+    ? "EXISTS (SELECT 1 FROM committed) AND "
+    : "";
   return [
     d1
       .prepare(
-        `DELETE FROM classroom_search_fts
-        WHERE rowid IN (
+        `${committedCte}DELETE FROM classroom_search_fts
+        WHERE ${committedCond}rowid IN (
           SELECT k.doc_id
           FROM segments AS s
           JOIN classroom_search_fts_keys AS k
@@ -356,25 +393,34 @@ function buildSegmentUpsertFtsStmts(
             AND s.translation_anchor_id<>s.id
         )`,
       )
-      .bind(idsJson, owner, classroomId, removedJson, owner, classroomId),
+      .bind(
+        ...committedPrefix,
+        idsJson,
+        owner,
+        classroomId,
+        removedJson,
+        owner,
+        classroomId,
+      ),
     d1
       .prepare(
-        `INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        `${committedCte}INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
         SELECT owner,classroom_id,'english',id
         FROM segments
-        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
+        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
         UNION ALL
         SELECT s.owner,s.classroom_id,'english',s.id
         FROM json_each(?) AS ov
         JOIN segments AS s
           ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
         UNION ALL
         SELECT owner,classroom_id,'chinese',id
         FROM segments
-        WHERE id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
       )
       .bind(
+        ...committedPrefix,
         idsJson,
         owner,
         classroomId,
@@ -387,12 +433,12 @@ function buildSegmentUpsertFtsStmts(
       ),
     d1
       .prepare(
-        `INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        `${committedCte}INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
         SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
         FROM segments AS s
         JOIN classroom_search_fts_keys AS k
           ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
+        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
         UNION ALL
         SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
         FROM json_each(?) AS ov
@@ -400,15 +446,16 @@ function buildSegmentUpsertFtsStmts(
           ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
         JOIN classroom_search_fts_keys AS k
           ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
         UNION ALL
         SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
         FROM segments AS s
         JOIN classroom_search_fts_keys AS k
           ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-        WHERE s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
+        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
       )
       .bind(
+        ...committedPrefix,
         idsJson,
         owner,
         classroomId,
@@ -434,7 +481,9 @@ function buildRefineChineseFtsStmts(
     chinese: string;
     translation_group: string;
     translation_anchor_id: string | null;
+    speaker?: string | null;
   }[],
+  withSpeakers = false,
 ): PreparedStatement[] {
   if (!segmentIds.length) return [];
   const idsJson = JSON.stringify(segmentIds);
@@ -453,7 +502,11 @@ function buildRefineChineseFtsStmts(
             OR s.english IS NOT json_extract(c.value,'$.english')
             OR s.chinese IS NOT json_extract(c.value,'$.chinese')
             OR s.translation_group IS NOT json_extract(c.value,'$.translation_group')
-            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')
+            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')${
+              withSpeakers
+                ? "\n            OR s.speaker IS NOT json_extract(c.value,'$.speaker')"
+                : ""
+            }
         )
     )`;
   return [
@@ -1786,6 +1839,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     expected_new: number;
     chinese: string | null;
     translation_group: string | null;
+    existing_speaker: string | null;
+    expected_speaker: string | null;
   }[] = [];
   for (const s of grouped) {
     const ids = s.translation_group!;
@@ -1849,6 +1904,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         ),
       ),
     });
+    const expectedGroupSpeaker = anchorSpeaker || null;
     memberUpdates.push({
       id: s.id,
       anchor_id: s.id,
@@ -1856,6 +1912,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       expected_new: existingById.has(s.id) ? 0 : 1,
       chinese: s.chinese,
       translation_group: groupJson,
+      existing_speaker: existingById.get(s.id)?.speaker ?? null,
+      expected_speaker: expectedGroupSpeaker,
     });
     for (const memberId of ids.slice(1)) {
       removedEnglishIds.push(memberId);
@@ -1866,6 +1924,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         expected_new: existingById.has(memberId) ? 0 : 1,
         chinese: "",
         translation_group: null,
+        existing_speaker: existingById.get(memberId)?.speaker ?? null,
+        expected_speaker: expectedGroupSpeaker,
       });
     }
   }
@@ -1942,7 +2002,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           json_extract(value,'$.anchor_id') AS anchor_id,
           json_extract(value,'$.is_anchor') AS is_anchor,
           json_extract(value,'$.expected_new') AS expected_new,
-          json_extract(value,'$.translation_group') AS translation_group
+          json_extract(value,'$.translation_group') AS translation_group,
+          json_extract(value,'$.existing_speaker') AS existing_speaker
         FROM json_each(?)
       ),
       permitted AS MATERIALIZED (
@@ -1965,7 +2026,15 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           OR (
             s.id IS NOT NULL
             AND (s.classroom_id<>? OR s.owner<>?)
-          )
+          )${
+            withSpeakers
+              ? `
+          OR (
+            s.id IS NOT NULL
+            AND s.speaker IS NOT u.existing_speaker
+          )`
+              : ""
+          }
           OR (
             s.translation_anchor_id IS NOT NULL
             AND s.translation_anchor_id<>u.anchor_id
@@ -2018,7 +2087,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           json_extract(value,'$.anchor_id') AS anchor_id,
           json_extract(value,'$.is_anchor') AS is_anchor,
           json_extract(value,'$.chinese') AS chinese,
-          json_extract(value,'$.translation_group') AS translation_group
+          json_extract(value,'$.translation_group') AS translation_group,
+          json_extract(value,'$.expected_speaker') AS expected_speaker
         FROM json_each(?)
       ),
       permitted AS MATERIALIZED (
@@ -2027,7 +2097,9 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         AND NOT EXISTS (
           SELECT 1 FROM updates AS u LEFT JOIN segments AS s
           ON s.id=u.id AND s.classroom_id=? AND s.owner=?
-          WHERE s.id IS NULL
+          WHERE s.id IS NULL${
+            withSpeakers ? "\n            OR s.speaker IS NOT u.expected_speaker" : ""
+          }
             OR (
               s.translation_anchor_id IS NOT NULL
               AND s.translation_anchor_id<>u.anchor_id
@@ -2070,6 +2142,13 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
     )
     .bind(id, owner);
+  const committedGroupedRows = memberUpdates.map((u) => ({
+    id: u.id,
+    chinese: u.chinese ?? "",
+    translation_group: u.is_anchor === 1 ? (u.translation_group ?? "[]") : "[]",
+    translation_anchor_id: u.anchor_id,
+    ...(withSpeakers ? { speaker: u.expected_speaker } : {}),
+  }));
   const [, updateResult, , revResult] = await batchWithFtsFallback(
     d1,
     [insertStmt, updateStmt, bumpRevStmt, readRevStmt],
@@ -2088,6 +2167,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           overrides: englishOverrides,
           removedIds: removedEnglishIds,
         },
+        committedGroupedRows,
+        withSpeakers,
       ),
     },
   );
@@ -2126,10 +2207,10 @@ export async function refineTranslations(
   }
   const d1 = db();
   const placeholders = ids.map(() => "?").join(",");
-  const joined = await withSpeakerColumnsFallback(d1, (withSpeakers) =>
-    d1
-      .prepare(
-        `SELECT
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  const joined = await d1
+    .prepare(
+      `SELECT
         c.id AS classroom_id,
         c.segments_revision AS segments_revision,
         s.id,
@@ -2145,20 +2226,19 @@ export async function refineTranslations(
         AND s.id IN (${placeholders})
       WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
       ORDER BY s.seq`,
-      )
-      .bind(...ids, id, owner)
-      .all<{
-        classroom_id: string;
-        segments_revision: number;
-        id: string | null;
-        seq: number | null;
-        english: string | null;
-        chinese: string | null;
-        translation_group: string | null;
-        translation_anchor_id: string | null;
-        speaker?: string | null;
-      }>(),
-  );
+    )
+    .bind(...ids, id, owner)
+    .all<{
+      classroom_id: string;
+      segments_revision: number;
+      id: string | null;
+      seq: number | null;
+      english: string | null;
+      chinese: string | null;
+      translation_group: string | null;
+      translation_anchor_id: string | null;
+      speaker?: string | null;
+    }>();
   if (!joined.results.length) throw new HttpError(404, "未找到课堂。");
   const sources = joined.results.filter(
     (
@@ -2245,7 +2325,9 @@ export async function refineTranslations(
         json_extract(value,'$.id') AS id,
         json_extract(value,'$.english') AS english,
         json_extract(value,'$.chinese') AS chinese,
-        json_extract(value,'$.translation_group') AS translation_group
+        json_extract(value,'$.translation_group') AS translation_group${
+          withSpeakers ? ",\n        json_extract(value,'$.speaker') AS speaker" : ""
+        }
       FROM json_each(?)
     ),
     desired AS (
@@ -2262,7 +2344,9 @@ export async function refineTranslations(
         SELECT 1 FROM expected AS e LEFT JOIN segments AS s
         ON s.id=e.id AND s.classroom_id=? AND s.owner=?
         WHERE s.id IS NULL OR s.english IS NOT e.english OR s.chinese<>e.chinese
-        OR s.translation_group<>e.translation_group
+        OR s.translation_group<>e.translation_group${
+          withSpeakers ? "\n        OR s.speaker IS NOT e.speaker" : ""
+        }
         OR (
           s.translation_anchor_id IS NOT NULL
           AND s.translation_anchor_id NOT IN (SELECT id FROM expected)
@@ -2280,11 +2364,12 @@ export async function refineTranslations(
     )
     .bind(
       JSON.stringify(
-        expected.map((r) => ({
+        expected.map((r, i) => ({
           id: r.id,
           english: r.english,
           chinese: r.chinese,
           translation_group: r.translation_group || [],
+          ...(withSpeakers ? { speaker: sources[i].speaker ?? null } : {}),
         })),
       ),
       JSON.stringify(desired),
@@ -2330,6 +2415,7 @@ export async function refineTranslations(
     chinese: desired[i].chinese,
     translation_group: JSON.stringify(desired[i].translation_group),
     translation_anchor_id: desired[i].translation_anchor_id,
+    ...(withSpeakers ? { speaker: sources[i].speaker ?? null } : {}),
   }));
   const [result, , revResult] = await batchWithFtsFallback(
     d1,
@@ -2345,6 +2431,7 @@ export async function refineTranslations(
           removedIds: removedEnglishIds,
         },
         committedRows,
+        withSpeakers,
       ),
     },
   );
@@ -2358,6 +2445,7 @@ export async function refineTranslations(
     | undefined;
   if (!revRow) throw new HttpError(404, "未找到课堂。");
   return { saved: ids.length, segments_revision: revRow.segments_revision };
+  });
 }
 export async function readClassroomTranscriptForSummary(
   owner: string,

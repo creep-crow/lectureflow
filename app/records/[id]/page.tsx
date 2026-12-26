@@ -227,7 +227,11 @@ export default function RecordDetail() {
       );
     },
   });
-  const { loadClassroom: loadNotesForClassroom, hasPendingWork } = notes;
+  const {
+    loadClassroom: loadNotesForClassroom,
+    hasPendingWork,
+    syncFromServer: syncNotesFromServer,
+  } = notes;
   const summaryDisabledReason = !data
     ? "课堂加载完成后即可生成总结。"
     : data.segments.length === 0
@@ -651,6 +655,7 @@ export default function RecordDetail() {
         }
         const saved = body as unknown as Classroom;
         revisionRef.current = saved.revision;
+        syncNotesFromServer(saved);
         setData((prev) =>
           prev && prev.classroom.id === classroomId
             ? {
@@ -671,7 +676,7 @@ export default function RecordDetail() {
         setError(toRecoveryError(e));
       }
     },
-    [data],
+    [data, syncNotesFromServer],
   );
   const handleApplySegmentOptimistic = useCallback(
     (

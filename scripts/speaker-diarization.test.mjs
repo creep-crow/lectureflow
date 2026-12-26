@@ -193,11 +193,27 @@ async function loadModules() {
   return { types, semantic, resilience, fast, client, media, store };
 }
 
-test("migration 0010 upgrades a 0009 DB cleanly and preserves legacy classrooms without speaker metadata", async () => {
+test("migration 0011 upgrades a 0009 DB cleanly (with or without PR #135 0010 migration in either order) and preserves legacy classrooms without speaker metadata", async () => {
   const { store } = await loadModules();
-  const sqlite = new DatabaseSync(":memory:");
-  await applyMigrations(sqlite, "0009_fts_grouped_segments.sql");
-  activeDb = createD1Adapter(sqlite);
+  const sql0010ManuallyEdited =
+    "ALTER TABLE `segments` ADD `manually_edited` integer DEFAULT 0 NOT NULL;";
+  const sql0011 = await readFile(
+    path.join(root, "drizzle/0011_speaker_diarization.sql"),
+    "utf8",
+  );
+  const runSqlStatements = (sqlite, sql) => {
+    for (const stmt of sql
+      .split("--> statement-breakpoint")
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      sqlite.exec(stmt);
+    }
+  };
+
+  // Order A: 0009 -> 0011 -> 0010 (speaker diarization merges first, then #135)
+  const sqliteA = new DatabaseSync(":memory:");
+  await applyMigrations(sqliteA, "0009_fts5_grouped_backfill.sql");
+  activeDb = createD1Adapter(sqliteA);
 
   const created = await store.createClassroom("u1", "Legacy Lecture");
   await store.saveSegments("u1", created.id, [
@@ -210,25 +226,238 @@ test("migration 0010 upgrades a 0009 DB cleanly and preserves legacy classrooms 
     },
   ]);
 
-  // Apply 0010 migration on top of populated 0009 database
-  const sql0010 = await readFile(
-    path.join(root, "drizzle/0010_speaker_diarization.sql"),
-    "utf8",
-  );
-  for (const stmt of sql0010
-    .split("--> statement-breakpoint")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    sqlite.exec(stmt);
-  }
+  runSqlStatements(sqliteA, sql0011);
+  runSqlStatements(sqliteA, sql0010ManuallyEdited);
 
-  // Fresh D1 wrapper so weakset cache treats post-0010 DB as migrated
-  activeDb = createD1Adapter(sqlite);
-  const loaded = await store.readClassroom("u1", created.id);
-  assert.deepEqual(loaded.classroom.speaker_labels, {});
-  assert.equal(loaded.segments.length, 1);
-  assert.equal(loaded.segments[0].speaker, undefined);
-  assert.equal("speaker" in loaded.segments[0], false);
+  // Fresh D1 wrapper so weakset cache treats post-0011 DB as migrated
+  activeDb = createD1Adapter(sqliteA);
+  const loadedA = await store.readClassroom("u1", created.id);
+  assert.deepEqual(loadedA.classroom.speaker_labels, {});
+  assert.equal(loadedA.segments.length, 1);
+  assert.equal(loadedA.segments[0].speaker, undefined);
+  assert.equal("speaker" in loadedA.segments[0], false);
+  const colsA = sqliteA
+    .prepare("PRAGMA table_info(segments)")
+    .all()
+    .map((r) => r.name);
+  assert.ok(colsA.includes("speaker"));
+  assert.ok(colsA.includes("manually_edited"));
+  sqliteA.close();
+
+  // Order B: 0009 -> 0010 -> 0011 (#135 merges first, then speaker diarization)
+  const sqliteB = new DatabaseSync(":memory:");
+  await applyMigrations(sqliteB, "0009_fts5_grouped_backfill.sql");
+  runSqlStatements(sqliteB, sql0010ManuallyEdited);
+  runSqlStatements(sqliteB, sql0011);
+  const colsB = sqliteB
+    .prepare("PRAGMA table_info(segments)")
+    .all()
+    .map((r) => r.name);
+  assert.ok(colsB.includes("speaker"));
+  assert.ok(colsB.includes("manually_edited"));
+  sqliteB.close();
+});
+
+test("concurrent speaker relabel between SELECT and batch rejects refineTranslations and grouped saveSegments with 409 and leaves FTS unchanged", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  const baseAdapter = createD1Adapter(sqlite);
+  activeDb = baseAdapter;
+
+  const readFtsRows = (classroomId) =>
+    sqlite
+      .prepare(
+        "SELECT source_type, source_id, content FROM classroom_search_fts WHERE classroom_id=? ORDER BY source_type, source_id",
+      )
+      .all(classroomId);
+
+  try {
+    const owner = "u-race";
+    const room = await store.createClassroom(owner, "Diarization Race");
+    const s1 = crypto.randomUUID();
+    const s2 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "Alpha hypothesis starts here.",
+        chinese: "阿尔法假设从这里开始。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "Beta observation follows next.",
+        chinese: "贝塔观察紧随其后。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+
+    // Case 1: refineTranslations reads two speaker_1 segments; concurrent PATCH
+    // relabels s2 to speaker_2 before refineTranslations submits its batch.
+    let refineIntercepted = false;
+    let revAfterPatch = -1;
+    let ftsAfterPatch = null;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !refineIntercepted &&
+          stmts.some((s) => /\bUPDATE\s+segments\s+SET/i.test(s._sql))
+        ) {
+          refineIntercepted = true;
+          activeDb = baseAdapter;
+          const patched = await store.updateSegment(owner, room.id, s2, {
+            speaker: "speaker_2",
+          });
+          assert.equal(patched.segment.speaker, "speaker_2");
+          revAfterPatch = patched.segments_revision;
+          ftsAfterPatch = readFtsRows(room.id);
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: s1,
+              english: "Alpha hypothesis starts here.",
+              chinese: "阿尔法假设从这里开始。",
+              translation_group: [],
+            },
+            {
+              id: s2,
+              english: "Beta observation follows next.",
+              chinese: "贝塔观察紧随其后。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [s1, s2], translation: "不应提交的跨发言人精修译文。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+    assert.equal(refineIntercepted, true);
+
+    const afterRefine = await store.readClassroom(owner, room.id);
+    assert.equal(afterRefine.classroom.segments_revision, revAfterPatch);
+    const row1 = afterRefine.segments.find((r) => r.id === s1);
+    const row2 = afterRefine.segments.find((r) => r.id === s2);
+    assert.equal(row1.speaker, "speaker_1");
+    assert.equal(row2.speaker, "speaker_2");
+    assert.deepEqual(row1.translation_group, []);
+    assert.deepEqual(row2.translation_group, []);
+    assert.equal(row1.chinese, "阿尔法假设从这里开始。");
+    assert.equal(row2.chinese, "贝塔观察紧随其后。");
+    assert.deepEqual(readFtsRows(room.id), ftsAfterPatch);
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "跨发言人精修", 0, "transcript"))
+        .total,
+      0,
+    );
+
+    // Case 2: grouped saveSegments reads two speaker_1 segments; concurrent PATCH
+    // relabels s4 to speaker_2 before saveSegments submits its batch.
+    const s3 = crypto.randomUUID();
+    const s4 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s3,
+        offset_ms: 3000,
+        english: "Gamma premise begins.",
+        chinese: "伽马前提开始。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: s4,
+        offset_ms: 4000,
+        english: "Delta conclusion ends.",
+        chinese: "德尔塔结论结束。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+
+    let saveIntercepted = false;
+    let revAfterSavePatch = -1;
+    let ftsAfterSavePatch = null;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !saveIntercepted &&
+          stmts.some((s) => /\bINSERT\s+INTO\s+segments/i.test(s._sql))
+        ) {
+          saveIntercepted = true;
+          activeDb = baseAdapter;
+          const patched = await store.updateSegment(owner, room.id, s4, {
+            speaker: "speaker_2",
+          });
+          assert.equal(patched.segment.speaker, "speaker_2");
+          revAfterSavePatch = patched.segments_revision;
+          ftsAfterSavePatch = readFtsRows(room.id);
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: s3,
+            offset_ms: 3000,
+            english: "Gamma premise begins.",
+            chinese: "不应提交的跨发言人分组译文。",
+            translation_group: [s3, s4],
+            speaker: "speaker_1",
+          },
+          {
+            id: s4,
+            offset_ms: 4000,
+            english: "Delta conclusion ends.",
+            chinese: "",
+            translation_group: [],
+            speaker: "speaker_1",
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+    assert.equal(saveIntercepted, true);
+
+    const afterSave = await store.readClassroom(owner, room.id);
+    assert.equal(afterSave.classroom.segments_revision, revAfterSavePatch);
+    const row3 = afterSave.segments.find((r) => r.id === s3);
+    const row4 = afterSave.segments.find((r) => r.id === s4);
+    assert.equal(row3.speaker, "speaker_1");
+    assert.equal(row4.speaker, "speaker_2");
+    assert.deepEqual(row3.translation_group, []);
+    assert.deepEqual(row4.translation_group, []);
+    assert.equal(row3.chinese, "伽马前提开始。");
+    assert.equal(row4.chinese, "德尔塔结论结束。");
+    assert.deepEqual(readFtsRows(room.id), ftsAfterSavePatch);
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "跨发言人分组", 0, "transcript"))
+        .total,
+      0,
+    );
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Delta", 0, "transcript"))
+        .total,
+      1,
+    );
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
 });
 
 test("classroom-store persists speaker IDs, enforces cross-speaker merge rejection, supports speaker reassignment and global speaker_labels with 409", async () => {
