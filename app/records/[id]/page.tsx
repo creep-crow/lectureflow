@@ -158,6 +158,8 @@ export default function RecordDetail() {
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
   const segmentsRevisionRef = useRef<number>(0);
+  const speakerAssignSeqRef = useRef(0);
+  const speakerAssignTokenBySegRef = useRef(new Map<string, number>());
   const exportAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () => new ClassroomExportController({ initialScopeId: id }),
@@ -530,17 +532,35 @@ export default function RecordDetail() {
         segment.id,
         ...(segment.translation_group ?? []),
       ]);
-      const previousSegments = data.segments;
+      const token = ++speakerAssignSeqRef.current;
+      for (const segId of targetIds) {
+        speakerAssignTokenBySegRef.current.set(`${classroomId}:${segId}`, token);
+      }
+      const isRowCurrent = (rowId: string) =>
+        speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
+        token;
+      const patchRowSpeaker = (
+        row: Segment,
+        nextSpeaker: string | null | undefined,
+      ): Segment => {
+        const cleaned = nextSpeaker?.trim() || null;
+        if (cleaned) {
+          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
+        }
+        if (row.speaker === undefined) return row;
+        const rest = { ...row };
+        delete rest.speaker;
+        return rest;
+      };
+      const previousSpeakers = new Map<string, string | null | undefined>();
       setData((prev) => {
         if (!prev || prev.classroom.id !== classroomId) return prev;
         return {
           ...prev,
           segments: prev.segments.map((row) => {
             if (!targetIds.has(row.id)) return row;
-            if (normalized) return { ...row, speaker: normalized };
-            const rest = { ...row };
-            delete rest.speaker;
-            return rest;
+            previousSpeakers.set(row.id, row.speaker);
+            return patchRowSpeaker(row, normalized);
           }),
         };
       });
@@ -583,20 +603,29 @@ export default function RecordDetail() {
               segments_revision: res.segments_revision,
             },
             segments: prev.segments.map((row) => {
-              if (!targetIds.has(row.id)) return row;
-              if (savedSpeaker) return { ...row, speaker: savedSpeaker };
-              const rest = { ...row };
-              delete rest.speaker;
-              return rest;
+              if (!targetIds.has(row.id) || !isRowCurrent(row.id)) return row;
+              return patchRowSpeaker(row, savedSpeaker);
             }),
           };
         });
       } catch (e) {
-        setData((prev) =>
-          prev && prev.classroom.id === classroomId
-            ? { ...prev, segments: previousSegments }
-            : prev,
-        );
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== classroomId) return prev;
+          let changed = false;
+          const nextSegments = prev.segments.map((row) => {
+            if (
+              !targetIds.has(row.id) ||
+              !isRowCurrent(row.id) ||
+              !previousSpeakers.has(row.id)
+            ) {
+              return row;
+            }
+            const reverted = patchRowSpeaker(row, previousSpeakers.get(row.id));
+            if (reverted !== row) changed = true;
+            return reverted;
+          });
+          return changed ? { ...prev, segments: nextSegments } : prev;
+        });
         setError(toRecoveryError(e));
       }
     },
