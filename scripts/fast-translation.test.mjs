@@ -870,6 +870,7 @@ function referenceRefinementWindow(rows, dirty) {
     fragments: selected.map((r) => ({ id: r.id, text: r.english })),
     expected: selected.map((r) => ({
       id: r.id,
+      english: r.english,
       chinese: r.chinese,
       translation_group: r.translation_group || [],
     })),
@@ -889,6 +890,7 @@ function referenceSnapshotMatches(rows, expected) {
     const row = rows.find((r) => r.id === prior.id);
     return (
       !!row &&
+      row.english === prior.english &&
       row.chinese === prior.chinese &&
       JSON.stringify(row.translation_group || []) ===
         JSON.stringify(prior.translation_group || [])
@@ -1039,11 +1041,13 @@ test("snapshotMatches matches linear scan semantics across tail, head, mutated, 
   }));
   const tailExpected = rows.slice(24).map((r) => ({
     id: r.id,
+    english: r.english,
     chinese: r.chinese,
     translation_group: r.translation_group,
   }));
   const headExpected = rows.slice(0, 3).map((r) => ({
     id: r.id,
+    english: r.english,
     chinese: r.chinese,
     translation_group: r.translation_group,
   }));
@@ -1053,13 +1057,17 @@ test("snapshotMatches matches linear scan semantics across tail, head, mutated, 
     headExpected,
     [
       ...tailExpected.slice(0, -1),
+      { ...tailExpected.at(-1), english: "Changed English" },
+    ],
+    [
+      ...tailExpected.slice(0, -1),
       { ...tailExpected.at(-1), chinese: "changed" },
     ],
     [
       { ...headExpected[0], translation_group: ["m0"] },
       ...headExpected.slice(1),
     ],
-    [...tailExpected, { id: "missing", chinese: "", translation_group: [] }],
+    [...tailExpected, { id: "missing", english: "", chinese: "", translation_group: [] }],
   ];
   for (const expected of cases) {
     assert.equal(
@@ -3315,5 +3323,113 @@ test("Retrying a failed multi-segment group via its translated anchor clears fai
     assert.deepEqual(f.counts.at(-1), [0, false]);
   } finally {
     f.translator.dispose();
+  }
+});
+
+test("snapshotMatches returns false when only english changes and applyRefinement skips stale groups", () => {
+  const rows = [
+    {
+      id: "e1",
+      english: "Quantum mechanics applies here.",
+      chinese: "经典力学适用于此。",
+      translation_group: [],
+    },
+  ];
+  const expected = [
+    {
+      id: "e1",
+      english: "Classical mechanics applies here.",
+      chinese: "经典力学适用于此。",
+      translation_group: [],
+    },
+  ];
+  assert.equal(snapshotMatches(rows, expected), false);
+  const next = applyRefinement(rows, expected, [
+    { ids: ["e1"], translation: "过期精修译文。" },
+  ]);
+  assert.equal(next, rows);
+  assert.equal(next[0].chinese, "经典力学适用于此。");
+});
+
+test("FastTranslator.polish preserves dirty and rejectedDrafts when invalidate fires while onRefined awaits persistence, and tracks refiningIds", async () => {
+  let resolveOnRefined;
+  let onRefinedStartedResolve;
+  const onRefinedStarted = new Promise((resolve) => {
+    onRefinedStartedResolve = resolve;
+  });
+  let refineCalls = 0;
+  let observedRefiningIdsDuringRefine = [];
+  const rows = [
+    { id: "s1", english: "Because classical", chinese: "", translation_group: [] },
+    { id: "s2", english: "theory breaks down.", chinese: "", translation_group: [] },
+  ];
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "s2") {
+          return { translation: "坏初译", fidelityPassed: false };
+        }
+        return "初译:s1";
+      },
+      refine: async (window) => {
+        refineCalls += 1;
+        if (refineCalls === 1) {
+          observedRefiningIdsDuringRefine = [...translator.getRefiningIds()];
+        }
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `精修#${refineCalls}:${frag.id}`,
+        }));
+      },
+      onDraft: (frag, translation) => {
+        const target = rows.find((r) => r.id === frag.id);
+        if (target) target.chinese = translation;
+      },
+      onRefined: async (window, groups) => {
+        if (refineCalls === 1) {
+          onRefinedStartedResolve();
+          await new Promise((resolve) => {
+            resolveOnRefined = resolve;
+          });
+          // Simulate persistence returning true just as invalidate fired on s1.
+          return true;
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: () => {},
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Because classical" });
+    translator.append({ id: "s2", text: "theory breaks down." });
+
+    await onRefinedStarted;
+    assert.deepEqual(observedRefiningIdsDuringRefine, ["s1", "s2"]);
+    assert.deepEqual([...translator.getRefiningIds()], ["s1", "s2"]);
+
+    // Manual edit invalidates s1 while onRefined is awaiting persistence.
+    rows[0] = { ...rows[0], english: "Because quantum" };
+    translator.invalidate(["s1"]);
+    assert.equal(translator.hasInvalidatedDuringRefine(["s1", "s2"]), true);
+
+    resolveOnRefined();
+    await translator.finish();
+
+    // s2's dirty and rejectedDrafts were NOT cleared by the invalidated polish run,
+    // so a second refinement pass ran specifically for s2 and applied its translation.
+    assert.equal(refineCalls, 2);
+    assert.equal(rows[0].english, "Because quantum");
+    assert.equal(rows[0].chinese, "初译:s1");
+    assert.equal(rows[1].chinese, "精修#2:s2");
+    assert.deepEqual([...translator.getRefiningIds()], []);
+  } finally {
+    translator.dispose();
   }
 });

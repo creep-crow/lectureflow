@@ -524,11 +524,13 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   for (let i = 0; i < 20; i += 2) {
     expected.push({
       id: windowIds[i],
+      english: `Seed ${i}`,
       chinese: `已有 ${i}`,
       translation_group: [windowIds[i], windowIds[i + 1]],
     });
     expected.push({
       id: windowIds[i + 1],
+      english: `Seed ${i + 1}`,
       chinese: "",
       translation_group: [],
     });
@@ -679,8 +681,8 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
         owner,
         c1.id,
         [
-          { id: s2.id, chinese: "", translation_group: [] },
-          { id: s3.id, chinese: "初译3", translation_group: [] },
+          { id: s2.id, english: s2.english, chinese: "", translation_group: [] },
+          { id: s3.id, english: s3.english, chinese: "初译3", translation_group: [] },
         ],
         [{ ids: [s2.id, s3.id], translation: "非法跨组" }],
       ),
@@ -692,9 +694,9 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
     owner,
     c1.id,
     [
-      { id: s1.id, chinese: "合并1-2", translation_group: [s1.id, s2.id] },
-      { id: s2.id, chinese: "", translation_group: [] },
-      { id: s3.id, chinese: "初译3", translation_group: [] },
+      { id: s1.id, english: s1.english, chinese: "合并1-2", translation_group: [s1.id, s2.id] },
+      { id: s2.id, english: s2.english, chinese: "", translation_group: [] },
+      { id: s3.id, english: s3.english, chinese: "初译3", translation_group: [] },
     ],
     [
       { ids: [s1.id], translation: "拆分1" },
@@ -746,7 +748,7 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
       store.refineTranslations(
         owner,
         c1.id,
-        [{ id: foreignSeg.id, chinese: foreignSeg.chinese, translation_group: [] }],
+        [{ id: foreignSeg.id, english: foreignSeg.english, chinese: foreignSeg.chinese, translation_group: [] }],
         [{ ids: [foreignSeg.id], translation: "跨用户整理" }],
       ),
     (err) => err.status === 409,
@@ -756,7 +758,7 @@ test("saveSegments protects covered rows from late drafts, rejects partial overl
       store.refineTranslations(
         owner,
         c1.id,
-        [{ id: other.id, chinese: other.chinese, translation_group: [] }],
+        [{ id: other.id, english: other.english, chinese: other.chinese, translation_group: [] }],
         [{ ids: [other.id], translation: "跨课堂整理" }],
       ),
     (err) => err.status === 409,
@@ -980,8 +982,8 @@ test("Refinement propagation test: refineTranslations increments segments_revisi
     assert.equal(before.revision, 0);
 
     const expected = [
-      { id: s1.id, chinese: "初译1", translation_group: [] },
-      { id: s2.id, chinese: "初译2", translation_group: [] },
+      { id: s1.id, english: s1.english, chinese: "初译1", translation_group: [] },
+      { id: s2.id, english: s2.english, chinese: "初译2", translation_group: [] },
     ];
     const groups = [{ ids: [s1.id, s2.id], translation: "你好世界，你好吗？" }];
     await store.refineTranslations(owner, room.id, expected, groups);
@@ -2086,6 +2088,7 @@ test("FTS5 cross-class search stays synchronized across all store mutations, sup
     [
       {
         id: s2,
+        english: "Backpropagation requires caching activations from forward pass.",
         chinese: "前向传播需要缓存激活值。",
         translation_group: [],
       },
@@ -2444,7 +2447,7 @@ test("failed FTS index update rolls back canonical writes and revisions atomical
     store.refineTranslations(
       owner,
       c.id,
-      [{ id: seg1, chinese: "基础运动学课程。", translation_group: [] }],
+      [{ id: seg1, english: "Baseline kinematics lecture.", chinese: "基础运动学课程。", translation_group: [] }],
       [{ ids: [seg1], translation: "不应提交的新译文。" }],
     ),
     /simulated FTS index write failure/,
@@ -2692,11 +2695,13 @@ test("live segment appends avoid unindexed FTS DELETE scans and FTS deletes use 
     [
       {
         id: "perf-live-1",
+        english: "Live streaming segment one.",
         chinese: "实时流片段一。",
         translation_group: [],
       },
       {
         id: "perf-live-2",
+        english: "Live streaming segment two.",
         chinese: "实时流片段二。",
         translation_group: [],
       },
@@ -2781,14 +2786,14 @@ test("pre-0008 migration fallback preserves canonical writes and 409 conflict ha
   await store.refineTranslations(
     owner,
     c.id,
-    [{ id: s1, chinese: "旧版译文。", translation_group: [] }],
+    [{ id: s1, english: "Legacy transcript sentence.", chinese: "旧版译文。", translation_group: [] }],
     [{ ids: [s1], translation: "旧版精修译文。" }],
   );
   await assert.rejects(
     store.refineTranslations(
       owner,
       c.id,
-      [{ id: s1, chinese: "旧版译文。", translation_group: [] }],
+      [{ id: s1, english: "Legacy transcript sentence.", chinese: "旧版译文。", translation_group: [] }],
       [{ ids: [s1], translation: "冲突译文。" }],
     ),
     (err) => err?.status === 409,
@@ -3087,11 +3092,13 @@ test("grouped saveSegments clears absorbed member chinese in segments and FTS5, 
     [
       {
         id: s1,
+        english: "Do not exceed",
         chinese: "每次剂量请勿超过0.25毫克。",
         translation_group: [s1, s2],
       },
       {
         id: s2,
+        english: "0.25 mg per dose.",
         chinese: "",
         translation_group: [],
       },
@@ -3129,8 +3136,8 @@ test("grouped saveSegments clears absorbed member chinese in segments and FTS5, 
     owner,
     c.id,
     [
-      { id: s1, chinese: "切勿超过", translation_group: [s1] },
-      { id: s2, chinese: "单次0.25毫克。", translation_group: [s2] },
+      { id: s1, english: "Do not exceed", chinese: "切勿超过", translation_group: [s1] },
+      { id: s2, english: "0.25 mg per dose.", chinese: "单次0.25毫克。", translation_group: [s2] },
     ],
     [{ ids: [s1, s2], translation: "单次剂量不得超过0.25毫克。" }],
   );
@@ -3713,9 +3720,9 @@ test("concurrent conflicting refineTranslations and grouped saveSegments do not 
       owner,
       c1.id,
       [
-        { id: r1, chinese: "甲", translation_group: [] },
-        { id: r2, chinese: "乙", translation_group: [] },
-        { id: r3, chinese: "丙", translation_group: [] },
+        { id: r1, english: "Alpha", chinese: "甲", translation_group: [] },
+        { id: r2, english: "Beta", chinese: "乙", translation_group: [] },
+        { id: r3, english: "Gamma", chinese: "丙", translation_group: [] },
       ],
       [{ ids: [r1, r2, r3], translation: "甲乙丙" }],
     ),
@@ -3723,8 +3730,8 @@ test("concurrent conflicting refineTranslations and grouped saveSegments do not 
       owner,
       c1.id,
       [
-        { id: r1, chinese: "甲", translation_group: [] },
-        { id: r2, chinese: "乙", translation_group: [] },
+        { id: r1, english: "Alpha", chinese: "甲", translation_group: [] },
+        { id: r2, english: "Beta", chinese: "乙", translation_group: [] },
       ],
       [{ ids: [r1, r2], translation: "甲乙" }],
     ),
@@ -4898,8 +4905,8 @@ test("updateSegment atomically normalizes grouped multi-fragment rows and preven
       owner,
       created.id,
       [
-        { id: segA, chinese: "薛定谔方程描述", translation_group: [] },
-        { id: segB, chinese: "量子波演化。", translation_group: [] },
+        { id: segA, english: "Schrodinger equation describes", chinese: "薛定谔方程描述", translation_group: [] },
+        { id: segB, english: "quantom wave evolution.", chinese: "量子波演化。", translation_group: [] },
       ],
       [
         {
@@ -5097,6 +5104,7 @@ test("saveSegments and refineTranslations return authoritative segments_revision
     const windowRows = allSegments.slice(0, 4);
     const expected = windowRows.map((r) => ({
       id: r.id,
+      english: r.english,
       chinese: r.chinese,
       translation_group: [],
     }));
@@ -5174,6 +5182,152 @@ test("saveSegments and refineTranslations return authoritative segments_revision
     assert.equal("unchanged" in pollAfterGap, false);
     assert.equal(pollAfterGap.classroom.segments_revision, 65);
   } finally {
+    sqlite.close();
+  }
+});
+
+test("refineTranslations rejects with 409 when English-only updateSegment commits between SELECT and write batch, keeping classroom_search_fts synced on latest English", async () => {
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  try {
+    const owner = "owner-verify-bug2";
+    const room = await store.createClassroom(owner, "Quantum Physics");
+    const seg1 = crypto.randomUUID();
+    const seg2 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "Classical mechanics applies here.",
+        chinese: "经典力学适用于此。",
+        translation_group: [seg1],
+      },
+      {
+        id: seg2,
+        offset_ms: 2000,
+        english: "Second sentence stays stable.",
+        chinese: "第二句保持稳定。",
+        translation_group: [],
+      },
+    ]);
+
+    // Case 1: Same translation_group ([seg1] -> [seg1]) — English-only edit commits
+    // right between refineTranslations's initial SELECT and its write batch.
+    let intercepted = false;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !intercepted &&
+          stmts.some((s) => /\bUPDATE\s+segments\s+SET/i.test(s._sql))
+        ) {
+          intercepted = true;
+          activeDb = baseAdapter;
+          const editRes = await store.updateSegment(owner, room.id, seg1, {
+            english: "Quantum mechanics applies here.",
+            chinese: "经典力学适用于此。",
+          });
+          assert.equal(editRes.segment.english, "Quantum mechanics applies here.");
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: seg1,
+              english: "Classical mechanics applies here.",
+              chinese: "经典力学适用于此。",
+              translation_group: [seg1],
+            },
+          ],
+          [{ ids: [seg1], translation: "精修后的过期译文。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+    assert.equal(intercepted, true, "Expected concurrent updateSegment to run before refine batch");
+
+    const afterSingle = await store.readClassroom(owner, room.id);
+    const row1 = afterSingle.segments.find((s) => s.id === seg1);
+    assert.equal(row1.english, "Quantum mechanics applies here.");
+    assert.equal(row1.chinese, "经典力学适用于此。");
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Quantum", 0, "transcript")).total,
+      1,
+      "classroom_search_fts must match edited English term Quantum",
+    );
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Classical", 0, "transcript")).total,
+      0,
+      "classroom_search_fts must not match stale English term Classical",
+    );
+
+    // Case 2: Non-overlapping English edit on seg1 while refineTranslations commits on seg2
+    // must BOTH succeed without false conflicts.
+    const seg3 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: seg3,
+        offset_ms: 3000,
+        english: "Third sentence completes the thought.",
+        chinese: "第三句补全意思。",
+        translation_group: [],
+      },
+    ]);
+    let nonOverlapIntercepted = false;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !nonOverlapIntercepted &&
+          stmts.some((s) => /\bUPDATE\s+segments\s+SET/i.test(s._sql))
+        ) {
+          nonOverlapIntercepted = true;
+          activeDb = baseAdapter;
+          await store.updateSegment(owner, room.id, seg1, {
+            english: "Relativistic quantum mechanics applies here.",
+            chinese: "经典力学适用于此。",
+          });
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    const nonOverlapRes = await store.refineTranslations(
+      owner,
+      room.id,
+      [
+        {
+          id: seg2,
+          english: "Second sentence stays stable.",
+          chinese: "第二句保持稳定。",
+          translation_group: [],
+        },
+        {
+          id: seg3,
+          english: "Third sentence completes the thought.",
+          chinese: "第三句补全意思。",
+          translation_group: [],
+        },
+      ],
+      [{ ids: [seg2, seg3], translation: "第二和第三句合并精修。" }],
+    );
+    assert.equal(nonOverlapIntercepted, true);
+    assert.equal(nonOverlapRes.saved, 2);
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Relativistic", 0, "transcript")).total,
+      1,
+    );
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "合并精修", 0, "transcript")).total,
+      1,
+    );
+  } finally {
+    activeDb = baseAdapter;
     sqlite.close();
   }
 });
