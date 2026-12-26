@@ -53,7 +53,7 @@ import {
   translationKeys,
 } from "@/lib/connection-preferences";
 import { TranslationKeyPool } from "@/lib/translation-key-pool";
-import { translationApi } from "@/lib/translation-client";
+import { createTranslationCallbacks } from "@/lib/translation-request";
 import {
   clampSegmentOffset,
   drainSaves,
@@ -76,14 +76,11 @@ import {
 import { summarizeWorkspaceSyncScope } from "@/lib/sync-scope";
 import {
   DEEPSEEK_URL,
-  translationStageOptions,
   type TranslationProtocol,
-  type TranslationStage,
 } from "@/lib/translation-config";
 import {
   applyReloadTranslationErrors,
   displaySegments,
-  type TranslationGroup,
 } from "@/lib/semantic-translation";
 import {
   FastTranslator,
@@ -816,84 +813,24 @@ export function useClassroom() {
         return semantic.current;
       semantic.current?.dispose();
       semanticId.current = id;
-      function requestTranslation<T>(
-        path: string,
-        payload: Record<string, unknown>,
-        stage: TranslationStage,
-      ) {
-        const config = { ...settingsRef.current };
-        const { thinking, thinkingControl } = translationStageOptions(
-          stage,
-          config.translationThinking,
-          config.translationThinkingControl,
-        );
-        const importSignal = importingRef.current
-          ? importAbortRef.current?.signal
-          : undefined;
-        return poolFor(config).run((key) =>
-          translationApi<T>(
-            path,
-            {
-              method: "POST",
-              signal: importSignal,
-              timeoutMs: config.translationStream || thinking ? 180000 : 55000,
-              headers: key ? { "x-translation-key": key } : {},
-              body: JSON.stringify({
-                ...payload,
-                classroomId: id,
-                model: config.translationModel,
-                baseUrl: config.translationUrl,
-                protocol: config.translationProtocol,
-                stream: config.translationStream,
-                thinking,
-                thinkingControl,
-              }),
-            },
-            config.translationStream,
-            (event) => {
-              if (currentRef.current?.id !== id) return;
-              setThinkingActive(event.thinking);
-              if (event.characters)
-                setStreamCharacters((n) => n + event.characters);
-            },
-          ),
-        );
-      }
+      const { translate, refine } = createTranslationCallbacks({
+        classroomId: id,
+        getConfig: () => ({ ...settingsRef.current }),
+        getPool: (config) => poolFor(config),
+        getSignal: () =>
+          importingRef.current ? importAbortRef.current?.signal : undefined,
+        onProgress: (event) => {
+          if (currentRef.current?.id !== id) return;
+          setThinkingActive(event.thinking);
+          if (event.characters)
+            setStreamCharacters((n) => n + event.characters);
+        },
+      });
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
-        translate: async (fragment, context, lookback) => {
-          const result = await requestTranslation<{
-            translation: string;
-            fidelityPassed?: boolean;
-          }>(
-            "/api/translate",
-            {
-              text: fragment.text,
-              context,
-              ...(lookback.length ? { lookback } : {}),
-            },
-            "draft",
-          );
-          return result.fidelityPassed === false
-            ? { translation: result.translation, fidelityPassed: false }
-            : result.translation;
-        },
-        refine: async (window) => {
-          const result = await requestTranslation<{
-            groups: TranslationGroup[];
-          }>(
-            "/api/translate/segments",
-            {
-              fragments: window.fragments,
-              drafts: window.drafts,
-              context: window.context,
-              force: true,
-            },
-            "refine",
-          );
-          return result.groups;
-        },
+        translate,
+        refine,
         onDraft: (fragment, translation) => {
           if (currentRef.current?.id !== id) return;
           if (collectRefinedSegmentIds(segmentsRef.current).has(fragment.id)) {
@@ -2668,6 +2605,19 @@ export function useClassroom() {
               } else {
                 translator.dispose();
               }
+              if (currentRef.current?.id !== classroomId) return;
+              updateSegments((rows) => {
+                const reloaded = applyReloadTranslationErrors(rows);
+                let changed = false;
+                const next = rows.map((row, index) => {
+                  if (!importedSegmentIds.has(row.id)) return row;
+                  const nextError = reloaded[index].translationError;
+                  if (Boolean(row.translationError) === nextError) return row;
+                  changed = true;
+                  return { ...row, translationError: nextError };
+                });
+                return changed ? next : rows;
+              });
             },
             getPreview: () => latestPreview,
             onAbortProgress: ({ counts, preview }) => {

@@ -6,7 +6,7 @@ const compiled = ts.transpileModule(
   await readFile(new URL("../lib/save-queue.ts", import.meta.url), "utf8"),
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } },
 ).outputText;
-const { drainSaves } = await import(
+const { drainSaves, isSplittableSaveError } = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
 );
 
@@ -72,4 +72,24 @@ test("A fresh request without queue progress stops safely; unrelated pending sav
   assert.equal(calls, 0);
   assert.equal(await drainSaves(() => queue, flush, () => false), false);
   assert.equal(calls, 1);
+});
+
+test("isSplittableSaveError matches only splittable 4xx statuses", () => {
+  for (const status of [400, 409, 413, 422]) {
+    assert.equal(
+      isSplittableSaveError(Object.assign(new Error("bad"), { status })),
+      true,
+      `status ${status} should be splittable`,
+    );
+  }
+  for (const status of [0, 401, 403, 404, 408, 429, 500, 503]) {
+    assert.equal(
+      isSplittableSaveError(Object.assign(new Error("other"), { status })),
+      false,
+      `status ${status} should not be splittable`,
+    );
+  }
+  for (const value of [new Error("network"), null, undefined, "422", { status: "422" }]) {
+    assert.equal(isSplittableSaveError(value), false);
+  }
 });

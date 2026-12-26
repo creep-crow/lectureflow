@@ -468,6 +468,7 @@ async function mountUseClassroom({
   saveQueueModuleUrl,
   segmentJournalModuleUrl,
   mediaImportModuleUrl,
+  semanticTranslationModuleUrl,
   fastTranslationModuleUrl,
 }) {
   const stateSlots = [];
@@ -928,6 +929,17 @@ async function mountUseClassroom({
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
+  const translationRequestUrl = asModule(
+    (await compileTs("../lib/translation-request.ts"))
+      .replace(
+        'from "./translation-client"',
+        `from ${JSON.stringify(translationClientStubUrl)}`,
+      )
+      .replace(
+        'from "./translation-config"',
+        `from ${JSON.stringify(translationConfigStubUrl)}`,
+      ),
+  );
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -952,6 +964,10 @@ async function mountUseClassroom({
       `from ${JSON.stringify(keyPoolStubUrl)}`,
     ],
     [
+      'from "@/lib/translation-request"',
+      `from ${JSON.stringify(translationRequestUrl)}`,
+    ],
+    [
       'from "@/lib/translation-client"',
       `from ${JSON.stringify(translationClientStubUrl)}`,
     ],
@@ -967,7 +983,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/semantic-translation"',
-      `from ${JSON.stringify(semanticStubUrl)}`,
+      `from ${JSON.stringify(semanticTranslationModuleUrl ?? semanticStubUrl)}`,
     ],
     [
       'from "@/lib/fast-translation"',
@@ -4569,6 +4585,7 @@ test("useClassroom importMedia honors cancelImport during translating (delayed f
     assert.equal(result.classroomId, "cls-cancel-finish");
     assert.equal(result.savedSegments, 1, "already acknowledged segment must be retained");
     assert.equal(result.queuedSegments, 0);
+    assert.equal(result.failedTranslations, 1, "uncovered untranslated row must be counted as failedTranslations on cancel");
     assert.equal(result.transcribedSegments, 1);
     assert.ok(
       elapsedSinceTranslating < 100,
@@ -4583,8 +4600,15 @@ test("useClassroom importMedia honors cancelImport during translating (delayed f
       hFinishCancel.current.segments[0].english,
       "Already acknowledged before translating cancel.",
     );
+    assert.equal(
+      hFinishCancel.current.segments[0].translationError,
+      true,
+      "uncovered untranslated imported row must be flagged with translationError=true on cancel",
+    );
+    assert.equal(hFinishCancel.current.error, "", "cancelling must not surface a global error banner");
     assert.equal(events.at(-1)?.phase, "cancelled");
     assert.equal(events.at(-1)?.savedSegments, 1);
+    assert.equal(events.at(-1)?.failedTranslations, 1);
   } finally {
     hFinishCancel.unmount();
     delete globalThis.__delayedFinishDisposed;
@@ -4711,6 +4735,304 @@ test("useClassroom importMedia honors cancelImport during translating (delayed f
     assert.equal(events.at(-1)?.phase, "cancelled");
   } finally {
     hSaveCancel.unmount();
+  }
+});
+
+test("useClassroom importMedia cancel cleanup flags only uncovered untranslated imported rows, preserves translated and grouped rows, and allows retryTranslation", async () => {
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realSemanticTranslationUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const fourChunkMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia() {
+      return {
+        pcm: new Uint8Array(128000),
+        sampleRate: 16000,
+        durationSeconds: 4,
+        sampleCount: 64000,
+      };
+    }
+    export function isAbortError(e) {
+      return Boolean(e && typeof e === "object" && e.name === "AbortError");
+    }
+    export function slicePcmIntoChunks(pcm) {
+      return [0, 1, 2, 3].map((index) => ({
+        index,
+        total: 4,
+        startSample: index * 16000,
+        endSample: (index + 1) * 16000,
+        offsetMs: index * 1000,
+        hasOverlap: false,
+        pcm: pcm.slice(index * 32000, (index + 1) * 32000),
+      }));
+    }
+    export async function openMediaChunkStream(file, opts) {
+      const decoded = await decodeAndResampleMedia(file, opts);
+      const chunks = slicePcmIntoChunks(decoded.pcm);
+      return {
+        sampleRate: decoded.sampleRate,
+        durationSeconds: decoded.durationSeconds,
+        estimatedTotalChunks: chunks.length,
+        chunks,
+        async close() {},
+        getDecodedDurationSeconds() { return decoded.durationSeconds; },
+      };
+    }
+    export async function primeMediaChunkStream(stream) {
+      return {
+        chunks: stream.chunks,
+        estimatedTotalChunks: stream.estimatedTotalChunks,
+        hasChunks: stream.chunks.length > 0,
+      };
+    }
+    export async function transcribeMediaChunks({ chunks, transcribe, onProgress, onChunkTranscript }) {
+      for (let i = 0; i < chunks.length; i++) {
+        onProgress?.({ completedChunks: i, currentChunk: i + 1, totalChunks: chunks.length });
+        const text = await transcribe("AAAA", undefined, undefined);
+        await onChunkTranscript?.({
+          text: text.trim(),
+          offsetMs: chunks[i].offsetMs,
+          chunkIndex: i + 1,
+          totalChunks: chunks.length,
+        });
+      }
+      onProgress?.({ completedChunks: chunks.length, currentChunk: chunks.length, totalChunks: chunks.length });
+      return { completedChunks: chunks.length, totalChunks: chunks.length, emittedCount: chunks.length, cancelled: false };
+    }
+  `);
+
+  const cancelParityTranslatorUrl = asModule(`
+    globalThis.__cancelParityInstances = 0;
+    globalThis.__cancelParityRetryIds = [];
+    export function applyRefinement(rows, expected, groups) {
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const next = new Map();
+      for (const group of groups) {
+        const leaderId = group.ids[0];
+        for (const id of group.ids) {
+          const row = byId.get(id);
+          if (!row) continue;
+          next.set(id, {
+            ...row,
+            chinese: id === leaderId ? group.translation : "",
+            translation_group: [...group.ids],
+            translationError: false,
+            refinementError: false,
+          });
+        }
+      }
+      return rows.map((row) => next.get(row.id) ?? row);
+    }
+    export function snapshotMatches() { return true; }
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        this.instanceId = ++globalThis.__cancelParityInstances;
+        this.items = [];
+        this.disposed = false;
+      }
+      has(id) {
+        return this.items.some((item) => item.id === id);
+      }
+      append(fragment) {
+        this.items.push(fragment);
+        if (this.instanceId === 1) {
+          if (this.items.length === 1) {
+            this.opts.onDraft(fragment, "第一段初译");
+          } else if (this.items.length === 2) {
+            this.opts.onDraft(fragment, "第二段初译");
+          } else if (this.items.length === 3) {
+            this.opts.onDraft(fragment, "第三段初译");
+          }
+          // 4th fragment remains untranslated until finish/cancel
+        } else {
+          globalThis.__cancelParityRetryIds.push(fragment.id);
+        }
+      }
+      async finish() {
+        if (this.instanceId === 1) {
+          const [first, second] = this.items;
+          if (first && second) {
+            await this.opts.onRefined(
+              {
+                expected: [
+                  { id: first.id, english: first.text, chinese: "第一段初译" },
+                  { id: second.id, english: second.text, chinese: "第二段初译" },
+                ],
+              },
+              [{ ids: [first.id, second.id], translation: "合并后的第一二段译文" }],
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return;
+        }
+        // Retry translator instance translates all appended fragments cleanly unless delayed for append cancel
+        if (globalThis.__cancelParityDelayAppendFinish) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return;
+        }
+        for (const item of this.items) {
+          if (this.disposed) return;
+          this.opts.onDraft(item, "第四段重试译文");
+        }
+      }
+      retryRefinement() {}
+      dispose() {
+        this.disposed = true;
+        // Simulate an aborted in-flight draft error callback during teardown
+        const fourth = this.items[3];
+        if (this.instanceId === 1 && fourth) {
+          this.opts.onError("已取消", [fourth.id], "draft");
+        }
+      }
+    }
+  `);
+
+  let transcribeStep = 0;
+  const sentences = [
+    "First grouped leader sentence.",
+    "Second grouped follower sentence.",
+    "Third standalone translated sentence.",
+    "Fourth untranslated sentence awaiting retry.",
+  ];
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    mediaImportModuleUrl: fourChunkMediaImportUrl,
+    semanticTranslationModuleUrl: realSemanticTranslationUrl,
+    fastTranslationModuleUrl: cancelParityTranslatorUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return { id: "cls-cancel-parity", title: "Cancel Parity", notes: "", revision: 1 };
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (path === "/api/gemini/transcribe") {
+        const text = sentences[transcribeStep] ?? "Extra sentence.";
+        transcribeStep++;
+        return { text };
+      }
+      if (path === "/api/classrooms/cls-cancel-parity/segments") {
+        return { ok: true };
+      }
+      if (path === "/api/classrooms/cls-cancel-parity/refine") {
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    await tick();
+    const events = [];
+    let cancelScheduled = false;
+    const result = await h.current.importMedia({
+      file: { name: "lecture.mp3", size: 4096, type: "audio/mpeg" },
+      title: "Cancel Parity",
+      destination: "new",
+      onProgress: (ev) => {
+        events.push(ev);
+        if (ev.phase === "translating" && !cancelScheduled) {
+          cancelScheduled = true;
+          // Allow the initial refine of segments 1+2 to complete before cancelling
+          setTimeout(() => h.current.cancelImport(), 25);
+        }
+      },
+    });
+    await tick();
+
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.transcribedSegments, 4);
+    assert.equal(
+      result.failedTranslations,
+      1,
+      "only the uncovered untranslated 4th row should be counted in failedTranslations",
+    );
+    assert.equal(events.at(-1)?.phase, "cancelled");
+    assert.equal(events.at(-1)?.failedTranslations, 1);
+    assert.equal(
+      h.current.error,
+      "",
+      "abort error suppression in onError must prevent global error banners",
+    );
+
+    const raw = h.current.rawSegments;
+    assert.equal(raw.length, 4);
+    // Row 1: translated group leader
+    assert.equal(raw[0].chinese, "合并后的第一二段译文");
+    assert.ok(!raw[0].translationError, "translated leader must not have translationError");
+    // Row 2: covered group follower (empty chinese, covered by row 1's translation_group)
+    assert.equal(raw[1].chinese, "");
+    assert.deepEqual(raw[1].translation_group, [raw[0].id, raw[1].id]);
+    assert.ok(!raw[1].translationError, "covered group follower must not be flagged with translationError");
+    // Row 3: standalone translated row
+    assert.equal(raw[2].chinese, "第三段初译");
+    assert.ok(!raw[2].translationError, "standalone translated row must not have translationError");
+    // Row 4: uncovered untranslated row
+    assert.equal(raw[3].chinese, "");
+    assert.equal(raw[3].translationError, true, "uncovered untranslated row must be flagged with translationError=true");
+    assert.equal(h.current.hasTranslationErrors, true);
+
+    // Retry translation on the flagged 4th row without reloading
+    h.current.retryTranslation(raw[3]);
+    await tick(3);
+
+    assert.deepEqual(globalThis.__cancelParityRetryIds, [raw[3].id]);
+    const retried = h.current.rawSegments[3];
+    assert.equal(retried.chinese, "第四段重试译文", "retryTranslation must translate the cancelled row");
+    assert.equal(retried.translationError, false, "retryTranslation must clear translationError");
+    assert.equal(h.current.hasTranslationErrors, false);
+
+    // Append into existing classroom: cancel cleanup must scope updates to importedSegmentIds
+    // while leaving pre-existing rows untouched.
+    globalThis.__cancelParityDelayAppendFinish = true;
+    const existingRawSnapshot = [...h.current.rawSegments];
+    const preExistingUntranslatedId = existingRawSnapshot[1].id;
+    let appendCancelScheduled = false;
+    const appendEvents = [];
+    const appendResult = await h.current.importMedia({
+      file: { name: "lecture-part2.mp3", size: 4096, type: "audio/mpeg" },
+      title: "Cancel Parity",
+      destination: "current",
+      onProgress: (ev) => {
+        appendEvents.push(ev);
+        if (ev.phase === "translating" && !appendCancelScheduled) {
+          appendCancelScheduled = true;
+          setTimeout(() => h.current.cancelImport(), 10);
+        }
+      },
+    });
+    await tick();
+
+    assert.equal(appendResult.phase, "cancelled");
+    assert.equal(appendResult.failedTranslations, 4);
+    assert.equal(appendEvents.at(-1)?.failedTranslations, 4);
+    assert.equal(h.current.rawSegments.length, 8);
+    assert.strictEqual(
+      h.current.rawSegments[0],
+      existingRawSnapshot[0],
+      "pre-existing translated leader row must remain untouched by append cancel cleanup",
+    );
+    assert.strictEqual(
+      h.current.rawSegments[1],
+      existingRawSnapshot[1],
+      "pre-existing group follower row must remain untouched by append cancel cleanup",
+    );
+    assert.equal(h.current.rawSegments[1].id, preExistingUntranslatedId);
+    assert.ok(!h.current.rawSegments[1].translationError);
+    for (const appendedRow of h.current.rawSegments.slice(4)) {
+      assert.equal(
+        appendedRow.translationError,
+        true,
+        "newly appended uncovered untranslated rows must be flagged with translationError=true",
+      );
+    }
+  } finally {
+    h.unmount();
+    delete globalThis.__cancelParityInstances;
+    delete globalThis.__cancelParityRetryIds;
+    delete globalThis.__cancelParityDelayAppendFinish;
   }
 });
 
