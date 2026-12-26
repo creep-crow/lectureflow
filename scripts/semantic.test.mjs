@@ -187,7 +187,14 @@ test("applyReloadTranslationErrors excludes covered group members and flags only
       chinese: "",
       translation_group: ["e1", "e2"],
     },
-    { id: "e2", english: "Uncovered follower", chinese: "", translation_group: [] },
+    { id: "e2", english: "Covered follower of empty anchor", chinese: "", translation_group: [] },
+    {
+      id: "w1",
+      english: "Whitespace anchor",
+      chinese: "   ",
+      translation_group: ["w1", "w2"],
+    },
+    { id: "w2", english: "Covered follower of whitespace anchor", chinese: "", translation_group: [] },
   ]);
 
   assert.deepEqual(
@@ -199,7 +206,9 @@ test("applyReloadTranslationErrors excludes covered group members and flags only
       ["u1", true],
       ["t1", false],
       ["e1", true],
-      ["e2", true],
+      ["e2", false],
+      ["w1", true],
+      ["w2", false],
     ],
   );
 

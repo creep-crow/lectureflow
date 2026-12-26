@@ -471,6 +471,7 @@ export async function readFullClassroom(
   );
   let classroom: ClassroomData["classroom"] | undefined,
     analyses: ClassroomData["analyses"] | undefined,
+    retiredSegmentIds: string[] | undefined,
     cursor: number | null = 0,
     pagesLoaded = 0;
   const segments: ClassroomData["segments"] = [];
@@ -481,6 +482,9 @@ export async function readFullClassroom(
           segments: segments.slice(),
           analyses,
           nextCursor: cursor,
+          ...(retiredSegmentIds?.length
+            ? { retired_segment_ids: retiredSegmentIds }
+            : {}),
         }
       : undefined;
   do {
@@ -519,6 +523,7 @@ export async function readFullClassroom(
         throw new ApiError(500, "服务返回了不完整的课堂数据，请重试。");
       classroom = page.classroom;
       analyses = page.analyses;
+      retiredSegmentIds = page.retired_segment_ids;
     }
     segments.push(...page.segments);
     cursor = page.nextCursor;
@@ -530,6 +535,9 @@ export async function readFullClassroom(
           segments: segments.slice(),
           analyses: analyses!,
           nextCursor: cursor,
+          ...(retiredSegmentIds?.length
+            ? { retired_segment_ids: retiredSegmentIds }
+            : {}),
         },
         { pagesLoaded, complete: cursor === null },
       );
@@ -540,6 +548,9 @@ export async function readFullClassroom(
     segments,
     analyses: analyses!,
     nextCursor: null,
+    ...(retiredSegmentIds?.length
+      ? { retired_segment_ids: retiredSegmentIds }
+      : {}),
   };
 }
 export function computeResumeBase(
@@ -580,6 +591,7 @@ export async function refreshClassroomIfStale({
   classroom: Classroom;
   segments: Segment[];
   analyses: Analysis[];
+  retired_segment_ids?: string[];
 }> {
   const path = buildClassroomPollPath(classroom.id, {
     revision: classroom.revision,
@@ -610,6 +622,9 @@ export async function refreshClassroomIfStale({
       classroom: full.classroom,
       segments: full.segments,
       analyses: full.analyses,
+      ...(full.retired_segment_ids?.length
+        ? { retired_segment_ids: full.retired_segment_ids }
+        : {}),
     };
   }
   return {

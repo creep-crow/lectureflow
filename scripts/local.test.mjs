@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
@@ -11,13 +11,7 @@ import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { spawn } from 'node:child_process';
-import {
-  backupLocalD1Database,
-  inferLegacyMigrations,
-  localD1SqlitePath,
-  prepareDatabase,
-  restoreLocalD1Backup,
-} from './local-db.mjs';
+import { backupLocalD1Database, inferLegacyMigrations, localD1SqlitePath, prepareDatabase, restoreLocalDatabase } from './local-db.mjs';
 import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn, startLocalServer } from './local-server.mjs';
 import { acquireSetupLock, root, runNode, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
 import { trackLocalProcess } from './local-process.mjs';
@@ -969,214 +963,509 @@ test('startLocalServer preserves session cookies across restarts when using secr
   }
 });
 
-async function seedPopulated0010Database(persistTo, databaseId) {
-  const sqlitePath = localD1SqlitePath(persistTo, databaseId);
+async function seedPopulated0009LocalDb(persistDir, databaseId) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const sqlitePath = localD1SqlitePath(persistDir, databaseId);
   await mkdir(path.dirname(sqlitePath), { recursive: true });
-  const journal = JSON.parse(
-    await readFile(path.join(root, 'drizzle/meta/_journal.json'), 'utf8'),
-  );
-  const idx0010 = journal.entries.findIndex(e => e.tag === '0010_segments_manually_edited');
-  const idx0011 = journal.entries.findIndex(e => e.tag === '0011_speaker_diarization');
-  assert.ok(idx0010 >= 0 && idx0011 > idx0010, '0010_segments_manually_edited must precede 0011_speaker_diarization');
-
   const db = new DatabaseSync(sqlitePath);
   try {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);');
-    for (const entry of journal.entries.slice(0, idx0010 + 1)) {
-      const sql = await readFile(path.join(root, 'drizzle', `${entry.tag}.sql`), 'utf8');
+    const journal = JSON.parse(await readFile(path.join(root, 'drizzle/meta/_journal.json'), 'utf8'));
+    const upto0007 = journal.entries.filter(entry => entry.idx <= 7);
+    for (const entry of upto0007) {
+      const sql = await readFile(path.join(root, 'drizzle', entry.tag + '.sql'), 'utf8');
       for (const stmt of sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)) {
         db.exec(stmt);
       }
-      db.prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES (?)').run(`${entry.tag}.sql`);
+      db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(entry.tag + '.sql');
     }
     db.prepare(
-      'INSERT INTO classrooms (id, owner, title, created_at, notes, revision, segments_revision) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('cls-upgrade-0010', 'local', 'Populated 0010 Class', 1700000000000, 'keep notes', 2, 3);
+      "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, segments_revision) VALUES ('cls-0009', 'local', 'Linear Algebra 0009', 1700000000000, 'Eigenvalues notes', 2, 1)",
+    ).run();
     db.prepare(
-      'INSERT INTO segments (seq, id, classroom_id, owner, offset_ms, english, chinese, manually_edited) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(1, 'seg-manual-1', 'cls-upgrade-0010', 'local', 1500, 'Manual English line.', '手动翻译内容', 1);
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES ('seg-0009-1', 'cls-0009', 'local', 1000, 'Determinant preserves orientation.', '行列式保持定向。', '[]')",
+    ).run();
+    const ftsMigrations = journal.entries.filter(entry => entry.idx === 8 || entry.idx === 9);
+    for (const entry of ftsMigrations) {
+      const sql = await readFile(path.join(root, 'drizzle', entry.tag + '.sql'), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)) {
+        db.exec(stmt);
+      }
+      db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(entry.tag + '.sql');
+    }
   } finally {
     db.close();
   }
   return sqlitePath;
 }
 
-test('prepareDatabase backs up and upgrades a populated 0010 local DB to 0011, preserving manual edits and restorable backup', async () => {
+test('prepareDatabase backs up a populated 0009 local DB before applying pending migrations and produces a restorable snapshot', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-db-upgrade-'));
   const databaseId = '00000000-0000-4000-8000-000000000000';
   try {
-    const distServerDir = path.join(tempDir, 'dist', 'server');
-    await mkdir(distServerDir, { recursive: true });
-    const wranglerConfigSource = path.join(distServerDir, 'wrangler.json');
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDir = path.join(tempDir, 'wrangler-state');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
     await writeFile(
-      wranglerConfigSource,
+      sourceConfigPath,
       JSON.stringify({
         name: 'lectureflow',
-        main: 'index.js',
         compatibility_date: '2026-05-15',
-        d1_databases: [
-          {
-            binding: 'DB',
-            database_name: 'site-creator-d1',
-            database_id: databaseId,
-          },
-        ],
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
       }),
     );
-    const persistTo = path.join(tempDir, '.wrangler', 'state');
-    const runtimeDir = path.join(tempDir, '.sites-runtime');
-    const sqlitePath = await seedPopulated0010Database(persistTo, databaseId);
 
-    const prepared = await prepareDatabase({
-      rootDir: tempDir,
-      runtimeDir,
-      persistTo,
-      migrationsDir: path.join(root, 'drizzle'),
-      wranglerConfigSource,
-      envFile: path.join(tempDir, '.env'),
-    });
+    const liveSqlitePath = await seedPopulated0009LocalDb(persistDir, databaseId);
+    const result = await prepareDatabase({ runtimeDir, persistDir, sourceConfigPath });
 
-    assert.ok(prepared.backupPath, 'expected a pre-migration backup file');
-    assert.ok(prepared.backupPath.endsWith('.sqlite'));
-    const backupStat = await stat(prepared.backupPath);
-    assert.ok(backupStat.size > 0, 'backup file must be non-empty');
+    assert.ok(result.backupPath, 'expected prepareDatabase to create a pre-migration backup');
+    assert.ok(result.backupPath.startsWith(path.join(runtimeDir, 'backups')));
+    const backupInfo = await stat(result.backupPath);
+    assert.ok(backupInfo.size > 0);
 
-    // Verify upgraded DB has 0010 before 0011, preserves manual edits, and adds speaker columns
-    const upgraded = new DatabaseSync(sqlitePath, { readOnly: true });
+    // 1. Live DB was upgraded through 0010, 0011, and 0012 while preserving existing data and FTS5.
+    const { DatabaseSync } = await import('node:sqlite');
+    const liveDb = new DatabaseSync(liveSqlitePath, { readOnly: true });
     try {
-      const migrations = upgraded.prepare('SELECT id, name FROM d1_migrations ORDER BY id').all().map(r => r.name);
-      const pos0010 = migrations.indexOf('0010_segments_manually_edited.sql');
-      const pos0011 = migrations.indexOf('0011_speaker_diarization.sql');
-      assert.ok(pos0010 >= 0 && pos0011 > pos0010, `expected 0010 before 0011, got ${JSON.stringify(migrations)}`);
-
-      const cls = upgraded.prepare('SELECT id, title, speaker_labels FROM classrooms WHERE id = ?').get('cls-upgrade-0010');
-      assert.equal(cls.title, 'Populated 0010 Class');
-      assert.equal(cls.speaker_labels, '{}');
-
-      const seg = upgraded.prepare('SELECT id, english, chinese, manually_edited, speaker FROM segments WHERE id = ?').get('seg-manual-1');
-      assert.equal(seg.english, 'Manual English line.');
-      assert.equal(seg.chinese, '手动翻译内容');
-      assert.equal(seg.manually_edited, 1);
-      assert.equal(seg.speaker, null);
+      const migrations = liveDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(migrations.includes('0011_speaker_diarization.sql'));
+      assert.ok(migrations.includes('0012_retired_segments.sql'));
+      const segCols = liveDb.prepare('PRAGMA table_info(segments)').all().map(r => r.name);
+      assert.ok(segCols.includes('manually_edited'));
+      assert.ok(segCols.includes('speaker'));
+      const clsCols = liveDb.prepare('PRAGMA table_info(classrooms)').all().map(r => r.name);
+      assert.ok(clsCols.includes('speaker_labels'));
+      const retiredTable = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'").get();
+      assert.equal(retiredTable?.name, 'retired_segments');
+      const classroom = liveDb.prepare("SELECT title, notes, speaker_labels FROM classrooms WHERE id = 'cls-0009'").get();
+      assert.deepEqual({ ...classroom }, { title: 'Linear Algebra 0009', notes: 'Eigenvalues notes', speaker_labels: '{}' });
+      const ftsHits = liveDb.prepare("SELECT content FROM classroom_search_fts WHERE classroom_search_fts MATCH 'Determinant'").all();
+      assert.equal(ftsHits.length, 1);
     } finally {
-      upgraded.close();
+      liveDb.close();
     }
 
-    // Verify the backup can be restored to a fresh Wrangler state directory and queried via Wrangler
-    const restoredPersistTo = path.join(tempDir, 'restored-state');
-    const restoredSqlitePath = localD1SqlitePath(restoredPersistTo, databaseId);
-    await restoreLocalD1Backup(prepared.backupPath, restoredSqlitePath);
-    const restoredQuery = JSON.parse(
-      runNode(
-        [
-          ...prepared.wranglerArgs,
-          'd1',
-          'execute',
-          'DB',
-          '--local',
-          '--config',
-          prepared.configPath,
-          '--persist-to',
-          restoredPersistTo,
-          '--command',
-          'SELECT id, english, chinese, manually_edited FROM segments',
-          '--json',
-        ],
-        { capture: true, env: { CI: '1' } },
-      ),
-    );
-    assert.deepEqual(restoredQuery[0].results, [
-      {
-        id: 'seg-manual-1',
-        english: 'Manual English line.',
-        chinese: '手动翻译内容',
-        manually_edited: 1,
-      },
-    ]);
-    const restoredMigrations = JSON.parse(
-      runNode(
-        [
-          ...prepared.wranglerArgs,
-          'd1',
-          'execute',
-          'DB',
-          '--local',
-          '--config',
-          prepared.configPath,
-          '--persist-to',
-          restoredPersistTo,
-          '--command',
-          'SELECT name FROM d1_migrations ORDER BY id',
-          '--json',
-        ],
-        { capture: true, env: { CI: '1' } },
-      ),
-    )[0].results.map(r => r.name);
-    assert.ok(restoredMigrations.includes('0010_segments_manually_edited.sql'));
-    assert.equal(restoredMigrations.includes('0011_speaker_diarization.sql'), false);
+    // 2. Restoring the backup snapshot into a fresh state directory recovers the exact pre-upgrade 0009 DB.
+    const restoredPersistDir = path.join(tempDir, 'restored-state');
+    const restoredSqlitePath = localD1SqlitePath(restoredPersistDir, databaseId);
+    await mkdir(path.dirname(restoredSqlitePath), { recursive: true });
+    await copyFile(result.backupPath, restoredSqlitePath);
+
+    const mf = new Miniflare({
+      modules: true,
+      script: `
+        export default {
+          async fetch(req, env) {
+            const url = new URL(req.url);
+            if (url.pathname === '/check') {
+              const classrooms = (await env.DB.prepare('SELECT id, title, notes FROM classrooms').all()).results;
+              const segments = (await env.DB.prepare('SELECT id, english, chinese FROM segments').all()).results;
+              const fts = (await env.DB.prepare("SELECT content FROM classroom_search_fts WHERE classroom_search_fts MATCH 'Determinant'").all()).results;
+              const migrations = (await env.DB.prepare('SELECT name FROM d1_migrations ORDER BY name').all()).results.map(r => r.name);
+              return Response.json({ classrooms, segments, fts, migrations });
+            }
+            return new Response('not found', { status: 404 });
+          }
+        };
+      `,
+      cf: false,
+      d1Persist: path.join(restoredPersistDir, 'v3', 'd1'),
+      d1Databases: { DB: databaseId },
+      log: new Log(LogLevel.ERROR),
+      telemetry: { enabled: false },
+    });
+    try {
+      await mf.ready;
+      const restored = await (await mf.dispatchFetch('http://127.0.0.1/check')).json();
+      assert.deepEqual(restored.classrooms, [{ id: 'cls-0009', title: 'Linear Algebra 0009', notes: 'Eigenvalues notes' }]);
+      assert.deepEqual(restored.segments, [{ id: 'seg-0009-1', english: 'Determinant preserves orientation.', chinese: '行列式保持定向。' }]);
+      assert.equal(restored.fts.length, 1);
+      assert.ok(restored.migrations.includes('0009_fts5_grouped_backfill.sql'));
+      assert.ok(!restored.migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(!restored.migrations.includes('0011_speaker_diarization.sql'));
+      assert.ok(!restored.migrations.includes('0012_retired_segments.sql'));
+    } finally {
+      await mf.dispose();
+    }
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
 
-test('prepareDatabase aborts migration if pre-upgrade backup fails', async () => {
+test('prepareDatabase aborts without applying migrations when pre-migration backup fails', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-db-backup-fail-'));
   const databaseId = '00000000-0000-4000-8000-000000000000';
   try {
-    const distServerDir = path.join(tempDir, 'dist', 'server');
-    await mkdir(distServerDir, { recursive: true });
-    const wranglerConfigSource = path.join(distServerDir, 'wrangler.json');
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDir = path.join(tempDir, 'wrangler-state');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
     await writeFile(
-      wranglerConfigSource,
+      sourceConfigPath,
       JSON.stringify({
         name: 'lectureflow',
-        main: 'index.js',
         compatibility_date: '2026-05-15',
-        d1_databases: [
-          {
-            binding: 'DB',
-            database_name: 'site-creator-d1',
-            database_id: databaseId,
-          },
-        ],
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
       }),
     );
-    const persistTo = path.join(tempDir, '.wrangler', 'state');
-    const runtimeDir = path.join(tempDir, '.sites-runtime');
-    const sqlitePath = await seedPopulated0010Database(persistTo, databaseId);
 
-    // Block backup directory creation by placing a regular file at runtimeDir/backups
-    await mkdir(runtimeDir, { recursive: true });
-    await writeFile(path.join(runtimeDir, 'backups'), 'not-a-directory');
-
-    await assert.rejects(() =>
-      prepareDatabase({
-        rootDir: tempDir,
+    const liveSqlitePath = await seedPopulated0009LocalDb(persistDir, databaseId);
+    await assert.rejects(
+      () => prepareDatabase({
         runtimeDir,
-        persistTo,
-        migrationsDir: path.join(root, 'drizzle'),
-        wranglerConfigSource,
-        envFile: path.join(tempDir, '.env'),
+        persistDir,
+        sourceConfigPath,
+        backupDb: async () => {
+          throw new Error('simulated backup failure: disk full');
+        },
       }),
+      /simulated backup failure: disk full/,
     );
 
-    // Migration 0011 must NOT have been applied when backup failed
-    const db = new DatabaseSync(sqlitePath, { readOnly: true });
+    // Pending migrations must NOT have been applied.
+    const { DatabaseSync } = await import('node:sqlite');
+    const liveDb = new DatabaseSync(liveSqlitePath, { readOnly: true });
     try {
-      const migrations = db.prepare('SELECT name FROM d1_migrations').all().map(r => r.name);
-      assert.equal(migrations.includes('0011_speaker_diarization.sql'), false);
-      const segCols = db.prepare('PRAGMA table_info(segments)').all().map(r => r.name);
-      assert.equal(segCols.includes('speaker'), false);
+      const migrations = liveDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(!migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(!migrations.includes('0011_speaker_diarization.sql'));
+      assert.ok(!migrations.includes('0012_retired_segments.sql'));
+      const segCols = liveDb.prepare('PRAGMA table_info(segments)').all().map(r => r.name);
+      assert.ok(!segCols.includes('manually_edited'));
+      assert.ok(!segCols.includes('speaker'));
+      const retiredTable = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'").get();
+      assert.equal(retiredTable, undefined);
+      const classroom = liveDb.prepare("SELECT title FROM classrooms WHERE id = 'cls-0009'").get();
+      assert.equal(classroom?.title, 'Linear Algebra 0009');
     } finally {
-      db.close();
+      liveDb.close();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('backupLocalD1Database preserves a pre-existing verified backup without clobbering or deleting it', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-backup-noclobber-'));
+  try {
+    const sourceA = path.join(tempDir, 'source-a.sqlite');
+    const sourceB = path.join(tempDir, 'source-b.sqlite');
+    const backupDir = path.join(tempDir, 'backups');
+    const backupPath = path.join(backupDir, 'classrooms-existing.sqlite');
+
+    const dbA = new DatabaseSync(sourceA);
+    try {
+      dbA.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      dbA.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('a', 'first-verified-backup');
+    } finally {
+      dbA.close();
     }
 
-    // Direct backupLocalD1Database rejects missing source DB without creating a backup file
-    const missingBackup = path.join(tempDir, 'missing.sqlite');
-    await assert.rejects(() =>
-      backupLocalD1Database(path.join(tempDir, 'does-not-exist.sqlite'), missingBackup),
+    const dbB = new DatabaseSync(sourceB);
+    try {
+      dbB.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      dbB.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('b', 'second-db-attempt');
+    } finally {
+      dbB.close();
+    }
+
+    // First backup creates and verifies backupPath.
+    await backupLocalD1Database(sourceA, backupPath);
+
+    // Second backup targeting the same path must fail without deleting or replacing the prior backup.
+    await assert.rejects(() => backupLocalD1Database(sourceB, backupPath), /目标备份文件已存在/);
+
+    const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        verifyDb.prepare('PRAGMA integrity_check').all().map(row => ({ ...row })),
+        [{ integrity_check: 'ok' }],
+      );
+      assert.deepEqual(
+        verifyDb.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'a', value: 'first-verified-backup' }],
+      );
+    } finally {
+      verifyDb.close();
+    }
+
+    // No stray temporary staging files should remain from the failed attempt.
+    assert.deepEqual(await readdir(backupDir), [path.basename(backupPath)]);
+
+    // Missing source DBs fail cleanly without creating empty source or backup files.
+    const missingSource = path.join(tempDir, 'nonexistent.sqlite');
+    const missingBackup = path.join(backupDir, 'missing-backup.sqlite');
+    await assert.rejects(() => backupLocalD1Database(missingSource, missingBackup), /本地数据库文件不存在或为空/);
+    await assert.rejects(() => access(missingSource));
+    await assert.rejects(() => access(missingBackup));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareDatabase uses unique backup destinations when multiple upgrades occur within the same millisecond', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-backup-unique-'));
+  const databaseId = '00000000-0000-4000-8000-000000000000';
+  const originalNow = Date.now;
+  try {
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDirA = path.join(tempDir, 'wrangler-state-a');
+    const persistDirB = path.join(tempDir, 'wrangler-state-b');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
+    await writeFile(
+      sourceConfigPath,
+      JSON.stringify({
+        name: 'lectureflow',
+        compatibility_date: '2026-05-15',
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
+      }),
     );
+
+    await seedPopulated0009LocalDb(persistDirA, databaseId);
+    await seedPopulated0009LocalDb(persistDirB, databaseId);
+
+    Date.now = () => 1700000000000;
+    const first = await prepareDatabase({ runtimeDir, persistDir: persistDirA, sourceConfigPath });
+    const second = await prepareDatabase({ runtimeDir, persistDir: persistDirB, sourceConfigPath });
+
+    assert.ok(first.backupPath && second.backupPath);
+    assert.notEqual(first.backupPath, second.backupPath);
+    assert.equal(path.dirname(first.backupPath), path.join(runtimeDir, 'backups'));
+    assert.equal(path.dirname(second.backupPath), path.join(runtimeDir, 'backups'));
+
+    const backupFiles = (await readdir(path.join(runtimeDir, 'backups'))).sort();
+    assert.deepEqual(
+      backupFiles,
+      [path.basename(first.backupPath), path.basename(second.backupPath)].sort(),
+    );
+  } finally {
+    Date.now = originalNow;
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('restoreLocalDatabase restores to a fresh path and refuses existing targets or sidecars without destroying uncheckpointed WAL rows', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-restore-guard-'));
+  const targetPath = path.join(tempDir, 'target.sqlite');
+  const backupSourcePath = path.join(tempDir, 'backup-source.sqlite');
+  const backupPath = path.join(tempDir, 'backup.sqlite');
+  const freshTargetPath = path.join(tempDir, 'restored', 'fresh.sqlite');
+  const straySidecarTarget = path.join(tempDir, 'stray.sqlite');
+  const strayWalPath = `${straySidecarTarget}-wal`;
+  try {
+    // 1. Create a WAL-mode target DB with a checkpointed base row.
+    const targetDb = new DatabaseSync(targetPath);
+    try {
+      targetDb.exec('PRAGMA journal_mode = WAL;');
+      targetDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      targetDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('base-1', 'checkpointed base row');
+      targetDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } finally {
+      targetDb.close();
+    }
+
+    // 2. Write a second committed row in a child process and exit before checkpointing.
+    runNode([
+      '-e',
+      [
+        'const { DatabaseSync } = require("node:sqlite");',
+        'const db = new DatabaseSync(process.argv[1]);',
+        'db.exec("PRAGMA wal_autocheckpoint = 0;");',
+        'db.prepare("INSERT INTO items (id, value) VALUES (?, ?)").run("wal-2", "uncheckpointed wal row");',
+        'process.exit(0);',
+      ].join(' '),
+      targetPath,
+    ], { capture: true });
+
+    const walBefore = await stat(`${targetPath}-wal`);
+    assert.ok(walBefore.isFile() && walBefore.size > 0, 'expected non-empty -wal sidecar before restore attempt');
+
+    const verifyBefore = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsBefore = verifyBefore.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsBefore, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyBefore.close();
+    }
+
+    // 3. Create a valid, different backup database.
+    const backupSourceDb = new DatabaseSync(backupSourcePath);
+    try {
+      backupSourceDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      backupSourceDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('backup-1', 'valid backup row');
+    } finally {
+      backupSourceDb.close();
+    }
+    await backupLocalD1Database(backupSourcePath, backupPath);
+
+    // 4. Mark target read-only and attempt restore onto the existing target.
+    await chmod(targetPath, 0o444);
+    await assert.rejects(() => restoreLocalDatabase(backupPath, targetPath), /目标路径已存在/);
+
+    // 5. Verify WAL sidecar, both committed target rows, and the backup are all preserved.
+    const walAfter = await stat(`${targetPath}-wal`);
+    assert.ok(walAfter.isFile() && walAfter.size > 0, 'expected -wal sidecar to remain intact after failed restore');
+
+    await chmod(targetPath, 0o644);
+    const verifyAfter = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsAfter = verifyAfter.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsAfter, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyAfter.close();
+    }
+
+    const verifyBackup = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        verifyBackup.prepare('PRAGMA integrity_check').all().map(row => ({ ...row })),
+        [{ integrity_check: 'ok' }],
+      );
+      assert.deepEqual(
+        verifyBackup.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'backup-1', value: 'valid backup row' }],
+      );
+    } finally {
+      verifyBackup.close();
+    }
+
+    // 6. Refuse restoring to a path that has an orphaned sidecar without deleting the sidecar.
+    await writeFile(strayWalPath, 'live-wal-marker', 'utf8');
+    await assert.rejects(() => restoreLocalDatabase(backupPath, straySidecarTarget), /目标路径已存在 SQLite 辅助文件/);
+    assert.equal(await readFile(strayWalPath, 'utf8'), 'live-wal-marker');
+    await assert.rejects(() => access(straySidecarTarget));
+
+    // 7. Restoring into a fresh path succeeds and preserves backup contents.
+    await restoreLocalDatabase(backupPath, freshTargetPath);
+    const restoredDb = new DatabaseSync(freshTargetPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        restoredDb.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'backup-1', value: 'valid backup row' }],
+      );
+    } finally {
+      restoredDb.close();
+    }
+  } finally {
+    await chmod(targetPath, 0o644).catch(() => {});
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareDatabase upgrades a populated local DB that already applied 0012_retired_segments by applying 0011_speaker_diarization cleanly', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-db-upgrade-0012-'));
+  const databaseId = '00000000-0000-4000-8000-000000000000';
+  try {
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDir = path.join(tempDir, 'wrangler-state');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
+    await writeFile(
+      sourceConfigPath,
+      JSON.stringify({
+        name: 'lectureflow',
+        compatibility_date: '2026-05-15',
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
+      }),
+    );
+
+    const liveSqlitePath = localD1SqlitePath(persistDir, databaseId);
+    await mkdir(path.dirname(liveSqlitePath), { recursive: true });
+    const journal = JSON.parse(await readFile(path.join(root, 'drizzle/meta/_journal.json'), 'utf8'));
+    const tags = journal.entries.map(entry => entry.tag);
+    assert.ok(tags.includes('0010_segments_manually_edited'));
+    assert.ok(tags.includes('0011_speaker_diarization'));
+    assert.ok(tags.includes('0012_retired_segments'));
+    assert.ok(
+      tags.indexOf('0010_segments_manually_edited') < tags.indexOf('0011_speaker_diarization') &&
+      tags.indexOf('0011_speaker_diarization') < tags.indexOf('0012_retired_segments'),
+      `expected 0010 < 0011 < 0012 in journal, got ${JSON.stringify(tags)}`,
+    );
+
+    // Seed a local DB that upgraded on main through 0010 and 0012 (without 0011 yet).
+    const seedDb = new DatabaseSync(liveSqlitePath);
+    try {
+      seedDb.exec('PRAGMA journal_mode = WAL;');
+      seedDb.exec('CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);');
+      const runEntries = async (entries) => {
+        for (const entry of entries) {
+          const sql = await readFile(path.join(root, 'drizzle', `${entry.tag}.sql`), 'utf8');
+          for (const stmt of sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)) {
+            seedDb.exec(stmt);
+          }
+          seedDb.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(`${entry.tag}.sql`);
+        }
+      };
+      await runEntries(journal.entries.filter(entry => entry.idx <= 7));
+      seedDb.prepare(
+        "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, segments_revision) VALUES ('cls-0012', 'local', 'Main 0012 Class', 1700000000000, 'keep notes', 4, 5)",
+      ).run();
+      seedDb.prepare(
+        "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES ('seg-0012-1', 'cls-0012', 'local', 1000, 'Edited anchor line.', '', '[]')",
+      ).run();
+      await runEntries(
+        journal.entries.filter(
+          entry => entry.idx >= 8 && entry.tag !== '0011_speaker_diarization',
+        ),
+      );
+      seedDb.prepare(
+        "UPDATE segments SET manually_edited = 1 WHERE id = 'seg-0012-1'",
+      ).run();
+      seedDb.prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES ('seg-0012-retired', 'cls-0012', 'local', 'seg-0012-1')",
+      ).run();
+    } finally {
+      seedDb.close();
+    }
+
+    const result = await prepareDatabase({ runtimeDir, persistDir, sourceConfigPath });
+    assert.ok(result.backupPath, 'expected prepareDatabase to back up the 0012 DB before applying 0011');
+    const backupInfo = await stat(result.backupPath);
+    assert.ok(backupInfo.size > 0);
+
+    // Live DB now has 0010, 0011, and 0012 applied while preserving manual edits, retired_segments, and FTS5.
+    const liveDb = new DatabaseSync(liveSqlitePath, { readOnly: true });
+    try {
+      const migrations = liveDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(migrations.includes('0011_speaker_diarization.sql'));
+      assert.ok(migrations.includes('0012_retired_segments.sql'));
+
+      const classroom = liveDb.prepare("SELECT title, notes, speaker_labels FROM classrooms WHERE id = 'cls-0012'").get();
+      assert.deepEqual({ ...classroom }, { title: 'Main 0012 Class', notes: 'keep notes', speaker_labels: '{}' });
+
+      const segment = liveDb.prepare("SELECT english, chinese, manually_edited, speaker FROM segments WHERE id = 'seg-0012-1'").get();
+      assert.deepEqual({ ...segment }, { english: 'Edited anchor line.', chinese: '', manually_edited: 1, speaker: null });
+
+      const retired = liveDb.prepare("SELECT id, anchor_id FROM retired_segments WHERE id = 'seg-0012-retired'").get();
+      assert.deepEqual({ ...retired }, { id: 'seg-0012-retired', anchor_id: 'seg-0012-1' });
+
+      const ftsHits = liveDb.prepare("SELECT content FROM classroom_search_fts WHERE classroom_search_fts MATCH 'anchor'").all();
+      assert.equal(ftsHits.length, 1);
+    } finally {
+      liveDb.close();
+    }
+
+    // Restoring the pre-0011 backup recovers the pre-upgrade 0012 state cleanly.
+    const restoredPath = path.join(tempDir, 'restored-0012.sqlite');
+    await restoreLocalDatabase(result.backupPath, restoredPath);
+    const restoredDb = new DatabaseSync(restoredPath, { readOnly: true });
+    try {
+      const migrations = restoredDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(!migrations.includes('0011_speaker_diarization.sql'));
+      assert.ok(migrations.includes('0012_retired_segments.sql'));
+      const retired = restoredDb.prepare("SELECT id, anchor_id FROM retired_segments WHERE id = 'seg-0012-retired'").get();
+      assert.deepEqual({ ...retired }, { id: 'seg-0012-retired', anchor_id: 'seg-0012-1' });
+    } finally {
+      restoredDb.close();
+    }
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }

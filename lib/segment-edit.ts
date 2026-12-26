@@ -252,6 +252,7 @@ export function applyLocalSegmentEdit(
   english: string,
   chinese: string,
   clearedIds?: readonly string[],
+  translationGroup?: readonly string[],
   manuallyEdited?: boolean,
 ): Segment[] {
   const { segments } = applyOptimisticSegmentEdit(
@@ -262,6 +263,24 @@ export function applyLocalSegmentEdit(
     chinese,
     clearedIds,
   );
+  if (translationGroup !== undefined && translationGroup.length === 0) {
+    const removedIds = new Set<string>(clearedIds ?? []);
+    removedIds.delete(anchorId);
+    const next: Segment[] = [];
+    for (const row of segments) {
+      if (removedIds.has(row.id)) continue;
+      if (row.id === anchorId) {
+        next.push({
+          ...row,
+          translation_group: [],
+          ...(manuallyEdited ? { manually_edited: true } : {}),
+        });
+      } else {
+        next.push(row);
+      }
+    }
+    return next;
+  }
   if (!manuallyEdited) return segments;
   return segments.map((row) =>
     row.id === anchorId ? { ...row, manually_edited: true } : row,
