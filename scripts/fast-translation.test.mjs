@@ -870,6 +870,7 @@ function referenceRefinementWindow(rows, dirty) {
     fragments: selected.map((r) => ({ id: r.id, text: r.english })),
     expected: selected.map((r) => ({
       id: r.id,
+      english: r.english,
       chinese: r.chinese,
       translation_group: r.translation_group || [],
     })),
@@ -889,6 +890,7 @@ function referenceSnapshotMatches(rows, expected) {
     const row = rows.find((r) => r.id === prior.id);
     return (
       !!row &&
+      (prior.english === undefined || row.english === prior.english) &&
       row.chinese === prior.chinese &&
       JSON.stringify(row.translation_group || []) ===
         JSON.stringify(prior.translation_group || [])
@@ -3313,6 +3315,317 @@ test("Retrying a failed multi-segment group via its translated anchor clears fai
     );
     assert.equal(f.rows().find((r) => r.id === "c")?.chinese, "新润色:c+d");
     assert.deepEqual(f.counts.at(-1), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Case 2A: pinned edited ungrouped continuation acts as hard slice boundary while staying readable in completedContext", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `润色:${frag.id}`,
+        }));
+      },
+    },
+    [
+      {
+        id: "seg-1",
+        english: "We should administer",
+        chinese: "",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "seg-2",
+        english: "ten milligrams daily.",
+        chinese: "每天十毫克。",
+        offset_ms: 1000,
+        translation_group: [],
+      },
+      {
+        id: "seg-3",
+        english: "Monitor blood pressure closely.",
+        chinese: "密切监测血压。",
+        offset_ms: 2000,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // User manually edits ungrouped continuation seg-2 -> pinned in FastTranslator.
+    f.setRows(
+      f.rows().map((r) =>
+        r.id === "seg-2" ? { ...r, chinese: "手动修正：每天十毫克。" } : r,
+      ),
+    );
+    f.translator.invalidate(["seg-2"]);
+    assert.equal(f.translator.isPinned("seg-2"), true);
+
+    // Neighbor seg-1 finishes drafting as an unfinished clause and schedules refinement.
+    f.translator.append({ id: "seg-1", text: "We should administer" });
+    await f.translator.finish();
+
+    // seg-1 must refine alone without absorbing or overwriting pinned seg-2.
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["seg-1"],
+    );
+    assert.equal(f.rows().find((r) => r.id === "seg-1")?.chinese, "润色:seg-1");
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-2")?.chinese,
+      "手动修正：每天十毫克。",
+    );
+    assert.deepEqual(
+      f.rows().find((r) => r.id === "seg-2")?.translation_group,
+      [],
+    );
+
+    // Pinned seg-2 remains readable in read-only completedContext for following segments.
+    const ctx = completedContext(f.rows(), "seg-3");
+    assert.ok(
+      ctx.some(
+        (item) =>
+          item.english === "ten milligrams daily." &&
+          item.chinese === "手动修正：每天十毫克。",
+      ),
+      "edited segment must remain in read-only completedContext",
+    );
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Case 2B: unfinished neighbor draft completion does not re-dirty or overwrite pinned grouped manual Chinese", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `润色:${frag.id}`,
+        }));
+      },
+    },
+    [
+      {
+        id: "seg-b1",
+        english: "Because the patient has",
+        chinese: "",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "seg-b2",
+        english: "severe renal impairment",
+        chinese: "手动分组译文：严重肾功能不全，需减量。",
+        offset_ms: 1000,
+        translation_group: ["seg-b2", "seg-b3"],
+      },
+      {
+        id: "seg-b3",
+        english: "we must reduce the dose.",
+        chinese: "",
+        offset_ms: 2000,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // User manually edited grouped seg-b2 (invalidating the whole group).
+    f.translator.invalidate(["seg-b2", "seg-b3"]);
+
+    // Unfinished neighbor seg-b1 completes its draft.
+    f.translator.append({ id: "seg-b1", text: "Because the patient has" });
+    await f.translator.finish();
+
+    // Only seg-b1 is refined; grouped seg-b2 + seg-b3 remain untouched.
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["seg-b1"],
+    );
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-b2")?.chinese,
+      "手动分组译文：严重肾功能不全，需减量。",
+    );
+    assert.deepEqual(
+      f.rows().find((r) => r.id === "seg-b2")?.translation_group,
+      ["seg-b2", "seg-b3"],
+    );
+    assert.equal(f.rows().find((r) => r.id === "seg-b3")?.chinese, "");
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Case 2C: flipping English during in-flight refinement fails snapshotMatches and discards stale Chinese", async () => {
+  let releaseRefine;
+  const refineGate = new Promise((resolve) => {
+    releaseRefine = resolve;
+  });
+  let refineStarted;
+  const startedPromise = new Promise((resolve) => {
+    refineStarted = resolve;
+  });
+  let onRefinedCalls = 0;
+
+  const f = fixture(
+    {
+      translate: async () => "应该给药。",
+      refine: async (window) => {
+        f.refines.push(window);
+        refineStarted();
+        await refineGate;
+        return [{ ids: ["seg-c1"], translation: "过时的肯定译文：务必给药。" }];
+      },
+      onRefined: async (window, groups) => {
+        onRefinedCalls++;
+        const next = applyRefinement(f.rows(), window.expected, groups);
+        if (next === f.rows()) return false;
+        f.setRows(next);
+        return true;
+      },
+    },
+    [
+      {
+        id: "seg-c1",
+        english: "Do administer the drug",
+        chinese: "",
+        offset_ms: 0,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.translator.append({ id: "seg-c1", text: "Do administer the drug" });
+    await startedPromise;
+
+    assert.equal(f.refines.length, 1);
+    assert.equal(f.refines[0].expected[0].english, "Do administer the drug");
+
+    // Flip English polarity while refinement is in flight (keeping Chinese unchanged)
+    // and invalidate seg-c1 as the inline edit path does.
+    const mutatedRows = f.rows().map((r) =>
+      r.id === "seg-c1" ? { ...r, english: "Do not administer the drug." } : r,
+    );
+    f.setRows(mutatedRows);
+
+    // Client snapshotMatches must reject English mismatch even when Chinese and group match.
+    assert.equal(snapshotMatches(mutatedRows, f.refines[0].expected), false);
+    assert.equal(
+      applyRefinement(mutatedRows, f.refines[0].expected, [
+        { ids: ["seg-c1"], translation: "过时的肯定译文：务必给药。" },
+      ]),
+      mutatedRows,
+    );
+
+    f.translator.invalidate(["seg-c1"]);
+
+    // Release the in-flight refinement response.
+    releaseRefine();
+    await f.translator.finish();
+
+    // Stale Chinese must not overwrite seg-c1.
+    assert.equal(onRefinedCalls, 0);
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-c1")?.english,
+      "Do not administer the drug.",
+    );
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-c1")?.chinese,
+      "应该给药。",
+    );
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("unpin releases rolled-back optimistic edit pins and retryRefinements clears committed pins", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((frag) => frag.id),
+            translation: `合并润色:${window.fragments.map((frag) => frag.id).join("+")}`,
+          },
+        ];
+      },
+    },
+    [
+      {
+        id: "seg-1",
+        english: "If the dose is",
+        chinese: "初译:seg-1",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "seg-2",
+        english: "exceeded stop immediately.",
+        chinese: "初译:seg-2",
+        offset_ms: 1000,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // 1. Optimistic edit pins seg-2, then rolls back via unpin -> seg-2 is no longer pinned.
+    f.translator.invalidate(["seg-2"]);
+    assert.equal(f.translator.isPinned("seg-2"), true);
+    f.translator.unpin(["seg-2"]);
+    assert.equal(f.translator.isPinned("seg-2"), false);
+
+    // With seg-2 unpinned, refining seg-1 can merge seg-1 + seg-2 normally.
+    f.translator.retryRefinement("seg-1");
+    await f.translator.finish();
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["seg-1", "seg-2"],
+    );
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-1")?.chinese,
+      "合并润色:seg-1+seg-2",
+    );
+
+    // 2. Committed edit pins grouped [seg-1, seg-2]; explicit retryRefinement clears the pin.
+    f.translator.invalidate(["seg-1", "seg-2"]);
+    assert.equal(f.translator.isPinned("seg-1"), true);
+    assert.equal(f.translator.isPinned("seg-2"), true);
+    assert.equal(
+      refinementWindow(
+        f.rows(),
+        new Set(["seg-1"]),
+        undefined,
+        undefined,
+        new Set(["seg-1", "seg-2"]),
+      ),
+      undefined,
+    );
+
+    f.translator.retryRefinement("seg-1");
+    await f.translator.finish();
+    assert.equal(f.translator.isPinned("seg-1"), false);
+    assert.equal(f.translator.isPinned("seg-2"), false);
+    assert.equal(f.refines.length, 2);
+    assert.deepEqual(
+      f.refines[1].fragments.map((frag) => frag.id),
+      ["seg-1", "seg-2"],
+    );
   } finally {
     f.translator.dispose();
   }

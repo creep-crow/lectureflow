@@ -5178,5 +5178,111 @@ test("saveSegments and refineTranslations return authoritative segments_revision
   }
 });
 
+test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both JS pre-check and SQLite permitted CTE without overwriting chinese", async () => {
+  let injectRace = false;
+  let injectedRace = false;
+  let raceSegId = "";
+  let sqlite;
+  sqlite = await createMigratedDb(undefined, () => {
+    if (injectRace && !injectedRace) {
+      injectedRace = true;
+      sqlite
+        .prepare("UPDATE segments SET english=? WHERE id=?")
+        .run("Never administer the drug.", raceSegId);
+    }
+  });
+  try {
+    const owner = "english-guard-owner";
+    const room = await store.createClassroom(owner, "English Guard Lecture");
+    const segId = crypto.randomUUID();
+    raceSegId = segId;
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 0,
+        english: "Do administer the drug.",
+        chinese: "初译：应该给药。",
+        translation_group: [],
+      },
+    ]);
+
+    // 1. JS pre-check: edit English in D1 (keeping Chinese unchanged), then attempt stale refine.
+    await store.updateSegment(owner, room.id, segId, {
+      english: "Do not administer the drug.",
+      chinese: "初译：应该给药。",
+    });
+    const revBefore = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+
+    await assert.rejects(
+      store.refineTranslations(
+        owner,
+        room.id,
+        [
+          {
+            id: segId,
+            english: "Do administer the drug.",
+            chinese: "初译：应该给药。",
+            translation_group: [],
+          },
+        ],
+        [{ ids: [segId], translation: "过时润色：务必给药。" }],
+      ),
+      (err) => err?.status === 409,
+    );
+
+    const afterPreCheck = sqlite
+      .prepare("SELECT english, chinese FROM segments WHERE id=?")
+      .get(segId);
+    assert.equal(afterPreCheck.english, "Do not administer the drug.");
+    assert.equal(afterPreCheck.chinese, "初译：应该给药。");
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBefore,
+    );
+
+    // 2. SQLite permitted CTE race: mutate s.english after JS pre-check SELECT, right before d1.batch() UPDATE.
+    injectRace = true;
+    try {
+      await assert.rejects(
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: segId,
+              english: "Do not administer the drug.",
+              chinese: "初译：应该给药。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [segId], translation: "并发过时润色：不要给药。" }],
+        ),
+        (err) => err?.status === 409,
+      );
+    } finally {
+      injectRace = false;
+    }
+
+    assert.equal(injectedRace, true);
+    const afterCteRace = sqlite
+      .prepare("SELECT english, chinese FROM segments WHERE id=?")
+      .get(segId);
+    assert.equal(afterCteRace.english, "Never administer the drug.");
+    assert.equal(afterCteRace.chinese, "初译：应该给药。");
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBefore,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
 
 

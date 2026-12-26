@@ -1927,6 +1927,8 @@ export async function refineTranslations(
   if (
     sources.every(
       (r, i) =>
+        (expected[i].english === undefined ||
+          r.english === expected[i].english) &&
         r.chinese === desired[i].chinese &&
         r.translation_group === JSON.stringify(desired[i].translation_group) &&
         r.translation_anchor_id === desired[i].translation_anchor_id,
@@ -1940,6 +1942,8 @@ export async function refineTranslations(
   if (
     sources.some(
       (r, i) =>
+        (expected[i].english !== undefined &&
+          r.english !== expected[i].english) ||
         r.chinese !== expected[i].chinese ||
         r.translation_group !==
           JSON.stringify(expected[i].translation_group || []) ||
@@ -1957,6 +1961,7 @@ export async function refineTranslations(
     WITH expected AS (
       SELECT
         json_extract(value,'$.id') AS id,
+        json_extract(value,'$.english') AS english,
         json_extract(value,'$.chinese') AS chinese,
         json_extract(value,'$.translation_group') AS translation_group
       FROM json_each(?)
@@ -1974,7 +1979,9 @@ export async function refineTranslations(
       AND NOT EXISTS (
         SELECT 1 FROM expected AS e LEFT JOIN segments AS s
         ON s.id=e.id AND s.classroom_id=? AND s.owner=?
-        WHERE s.id IS NULL OR s.chinese<>e.chinese
+        WHERE s.id IS NULL
+        OR (e.english IS NOT NULL AND s.english<>e.english)
+        OR s.chinese<>e.chinese
         OR s.translation_group<>e.translation_group
         OR (
           s.translation_anchor_id IS NOT NULL
