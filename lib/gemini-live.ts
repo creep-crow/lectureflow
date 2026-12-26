@@ -786,11 +786,11 @@ export class GeminiLive {
       this.ringBuffer.length >= this.options.ringBufferCapacity
     ) {
       if (
-        this.tryFallback(
+        this.tryBackgroundFallback(
           "实时连接重连期间音频缓存已满，已自动切换至分段转写。",
           undefined,
           pcm,
-        ).triggered
+        )
       ) {
         return;
       }
@@ -1013,6 +1013,19 @@ export class GeminiLive {
       triggered: true,
       done: result ? Promise.resolve(result) : undefined,
     };
+  }
+
+  private tryBackgroundFallback(
+    reason: string,
+    error?: unknown,
+    extraPcm?: BufferedPcmFrame,
+  ): boolean {
+    const fallback = this.tryFallback(reason, error, extraPcm);
+    if (!fallback.triggered) return false;
+    void fallback.done?.catch(() => {
+      // Failover controller reports startup errors via onError and updates state.
+    });
+    return true;
   }
 
   async start(deviceId = "") {
@@ -1638,7 +1651,7 @@ export class GeminiLive {
               );
               if (!settled) failConnect(error, Boolean(usedHandle));
               else if (isCurrent) {
-                if (!this.tryFallback(error.message, error).triggered) {
+                if (!this.tryBackgroundFallback(error.message, error)) {
                   this.fail(error.message);
                 }
               }
@@ -1681,7 +1694,7 @@ export class GeminiLive {
               const msg = "Gemini 返回了无法解析的数据，已停止采集。";
               if (!settled && this.callbacks.onFallback) {
                 failConnect(new Error(msg));
-              } else if (!this.tryFallback(msg).triggered) {
+              } else if (!this.tryBackgroundFallback(msg)) {
                 this.fail(msg);
               }
             }
@@ -1842,7 +1855,7 @@ export class GeminiLive {
               );
               if (!settled) failStandby(error, Boolean(usedHandle));
               else if (isCurrent) {
-                if (!this.tryFallback(error.message, error).triggered) {
+                if (!this.tryBackgroundFallback(error.message, error)) {
                   this.fail(error.message);
                 }
               }
@@ -1925,7 +1938,7 @@ export class GeminiLive {
               );
             else if (this.socket === ws) {
               const msg = "Gemini 返回了无法解析的数据，已停止采集。";
-              if (!this.tryFallback(msg).triggered) this.fail(msg);
+              if (!this.tryBackgroundFallback(msg)) this.fail(msg);
             }
           });
       };
@@ -2049,9 +2062,9 @@ export class GeminiLive {
       if (this.sessionReconnects >= this.maxSessionReconnects) {
         if (
           !this.stopping &&
-          !this.tryFallback(
+          !this.tryBackgroundFallback(
             "实时连接频繁断开，已自动切换至分段转写。",
-          ).triggered
+          )
         ) {
           this.fail(
             "实时连接频繁断开，已达到本次会话重连上限，请检查网络或密钥后重试。",
@@ -2066,9 +2079,9 @@ export class GeminiLive {
       if (this.reconnectTimestamps.length >= this.maxReconnectsPerWindow) {
         if (
           !this.stopping &&
-          !this.tryFallback(
+          !this.tryBackgroundFallback(
             "实时连接在短时间内多次断开，已自动切换至分段转写。",
-          ).triggered
+          )
         ) {
           this.fail(
             "实时连接在短时间内多次断开，已停止自动重连，请稍后重试。",
@@ -2127,7 +2140,7 @@ export class GeminiLive {
       if (this.active && !this.stopping) {
         const message =
           last instanceof Error ? last.message : "实时连接已断开。";
-        if (!this.tryFallback(message, last).triggered) {
+        if (!this.tryBackgroundFallback(message, last)) {
           this.fail(message);
         }
       }
