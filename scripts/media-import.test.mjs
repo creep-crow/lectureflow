@@ -5973,6 +5973,426 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
   }
 });
 
+test("ImportMediaDialog helpers handle missing translation keys, cancelling state, mid-run error recovery, and destination toggle visibility", async () => {
+  const source = await readFile(
+    new URL("../components/import-media-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const noopStub = asModule(`
+    export function useEffect() {}
+    export function useRef(v) { return { current: v }; }
+    export function useState(v) { return [v, () => {}]; }
+    export const AlertCircle = () => null;
+    export const CheckCircle2 = () => null;
+    export const FileAudio = () => null;
+    export const FileVideo = () => null;
+    export const Loader2 = () => null;
+    export const Settings2 = () => null;
+    export const Upload = () => null;
+    export const Dialog = () => null;
+    export const DialogContent = () => null;
+    export const DialogDescription = () => null;
+    export const DialogTitle = () => null;
+    export const formatTime = () => "00:00";
+    export const toRecoveryError = (e) => ({ message: String(e) });
+  `);
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  const helpersOnly = compiled
+    .slice(0, compiled.indexOf("export function ImportMediaDialog"))
+    .replaceAll('from "react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "lucide-react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/components/ui/dialog"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-types"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
+    .replaceAll(
+      'from "@/lib/media-import"',
+      "from " + JSON.stringify(compiledMediaImportUrl),
+    );
+
+  const {
+    buildPartialRecoveryHint,
+    missingKeysNotice,
+    progressStatusCopy,
+    resolvePartialRecovery,
+    shouldShowDestinationToggle,
+  } = await import(asModule(helpersOnly));
+
+  // Missing keys preflight copy
+  assert.equal(missingKeysNotice(null), null);
+  assert.equal(missingKeysNotice({ gemini: false, translation: false }), null);
+
+  const missingTranslation = missingKeysNotice({
+    gemini: false,
+    translation: true,
+  });
+  assert.ok(missingTranslation);
+  assert.match(missingTranslation.banner, /翻译 API Key/);
+  assert.doesNotMatch(missingTranslation.banner, /Gemini/);
+  assert.match(missingTranslation.startError, /翻译 API Key/);
+
+  const missingGemini = missingKeysNotice({
+    gemini: true,
+    translation: false,
+  });
+  assert.ok(missingGemini);
+  assert.match(missingGemini.banner, /Gemini API Key/);
+  assert.doesNotMatch(missingGemini.banner, /翻译 API Key/);
+
+  const missingBoth = missingKeysNotice({ gemini: true, translation: true });
+  assert.ok(missingBoth);
+  assert.match(missingBoth.banner, /Gemini API Key/);
+  assert.match(missingBoth.banner, /翻译 API Key/);
+
+  // Pending cancelling copy during active phases
+  for (const phase of ["decoding", "transcribing", "translating"]) {
+    const copy = progressStatusCopy(
+      {
+        phase,
+        completedChunks: 1,
+        currentChunk: 2,
+        totalChunks: 4,
+        savedSegments: 2,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 2,
+      },
+      true,
+    );
+    assert.match(copy, /正在取消导入/);
+  }
+  // Once settled to cancelled/error, cancelling flag does not override terminal status copy
+  assert.match(
+    progressStatusCopy(
+      {
+        phase: "error",
+        completedChunks: 2,
+        currentChunk: 3,
+        totalChunks: 4,
+        savedSegments: 5,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 5,
+      },
+      true,
+    ),
+    /导入中断 · 已确认保存 5 段/,
+  );
+
+  // Mid-run error recovery when lastResult is null
+  const errorWithSaved = resolvePartialRecovery(
+    {
+      phase: "error",
+      completedChunks: 3,
+      currentChunk: 4,
+      totalChunks: 6,
+      classroomId: "cls-partial-err",
+      savedSegments: 18,
+      queuedSegments: 2,
+      failedTranslations: 0,
+      transcribedSegments: 20,
+    },
+    null,
+  );
+  assert.deepEqual(errorWithSaved, {
+    classroomId: "cls-partial-err",
+    savedSegments: 18,
+    queuedSegments: 2,
+  });
+
+  // Error with queued-only segments is also recoverable
+  const errorWithQueuedOnly = resolvePartialRecovery(
+    {
+      phase: "error",
+      completedChunks: 1,
+      currentChunk: 2,
+      totalChunks: 4,
+      classroomId: "cls-queued-err",
+      savedSegments: 0,
+      queuedSegments: 3,
+      failedTranslations: 0,
+      transcribedSegments: 3,
+    },
+    null,
+  );
+  assert.deepEqual(errorWithQueuedOnly, {
+    classroomId: "cls-queued-err",
+    savedSegments: 0,
+    queuedSegments: 3,
+  });
+
+  // Error with no saved or queued segments yields null
+  assert.equal(
+    resolvePartialRecovery(
+      {
+        phase: "error",
+        completedChunks: 0,
+        currentChunk: 1,
+        totalChunks: 4,
+        classroomId: "cls-empty-err",
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      },
+      null,
+    ),
+    null,
+  );
+
+  // Cancelled recovery uses lastResult when available
+  assert.deepEqual(
+    resolvePartialRecovery(
+      {
+        phase: "cancelled",
+        completedChunks: 1,
+        currentChunk: 2,
+        totalChunks: 4,
+        classroomId: undefined,
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      },
+      {
+        classroomId: "cls-cancel-1",
+        phase: "cancelled",
+        savedSegments: 4,
+        queuedSegments: 1,
+        failedTranslations: 0,
+        transcribedSegments: 5,
+        cancelled: true,
+      },
+    ),
+    {
+      classroomId: "cls-cancel-1",
+      savedSegments: 4,
+      queuedSegments: 1,
+    },
+  );
+
+  // Partial recovery hint separates saved vs queued states without double-counting
+  const overlapHint = buildPartialRecoveryHint(
+    { classroomId: "cls-overlap", savedSegments: 1, queuedSegments: 1 },
+    "error",
+    "new",
+  );
+  assert.match(overlapHint, /已确认保存 1 段/);
+  assert.match(overlapHint, /待同步 1 段/);
+  assert.doesNotMatch(overlapHint, /2\s*段/);
+  assert.match(overlapHint, /重新导入（新建课堂）/);
+
+  const savedOnlyHint = buildPartialRecoveryHint(
+    { classroomId: "cls-saved", savedSegments: 2, queuedSegments: 0 },
+    "error",
+    "current",
+  );
+  assert.match(savedOnlyHint, /已确认保存 2 段内容/);
+  assert.doesNotMatch(savedOnlyHint, /待同步/);
+  assert.doesNotMatch(savedOnlyHint, /新建课堂/);
+
+  const queuedOnlyHint = buildPartialRecoveryHint(
+    { classroomId: "cls-queued", savedSegments: 0, queuedSegments: 3 },
+    "error",
+    "new",
+  );
+  assert.match(queuedOnlyHint, /已暂存待同步 3 段内容/);
+  assert.doesNotMatch(queuedOnlyHint, /已确认保存/);
+
+  assert.equal(
+    buildPartialRecoveryHint(
+      { classroomId: "cls-cancel", savedSegments: 1, queuedSegments: 1 },
+      "cancelled",
+      "new",
+    ),
+    "",
+  );
+  assert.equal(buildPartialRecoveryHint(null, "error", "new"), "");
+
+  // Destination toggle visibility
+  assert.equal(shouldShowDestinationToggle(false, undefined), false);
+  assert.equal(shouldShowDestinationToggle(false, ""), false);
+  assert.equal(
+    shouldShowDestinationToggle(false, "当前页面没有可追加的活跃课堂"),
+    true,
+  );
+  assert.equal(shouldShowDestinationToggle(true, undefined), true);
+});
+
+test("two-chunk records import with chunk 1 saved, translation journaled, and chunk 2 terminally rejected does not double-count retained segments", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const source = await readFile(
+    new URL("../components/import-media-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const noopStub = asModule(`
+    export function useEffect() {}
+    export function useRef(v) { return { current: v }; }
+    export function useState(v) { return [v, () => {}]; }
+    export const AlertCircle = () => null;
+    export const CheckCircle2 = () => null;
+    export const FileAudio = () => null;
+    export const FileVideo = () => null;
+    export const Loader2 = () => null;
+    export const Settings2 = () => null;
+    export const Upload = () => null;
+    export const Dialog = () => null;
+    export const DialogContent = () => null;
+    export const DialogDescription = () => null;
+    export const DialogTitle = () => null;
+    export const formatTime = () => "00:00";
+    export const toRecoveryError = (e) => ({ message: String(e) });
+  `);
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.Preserve,
+    },
+  }).outputText;
+  const helpersOnly = compiled
+    .slice(0, compiled.indexOf("export function ImportMediaDialog"))
+    .replaceAll('from "react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "lucide-react"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/components/ui/dialog"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-types"', "from " + JSON.stringify(noopStub))
+    .replaceAll('from "@/lib/classroom-client"', "from " + JSON.stringify(noopStub))
+    .replaceAll(
+      'from "@/lib/media-import"',
+      "from " + JSON.stringify(compiledMediaImportUrl),
+    );
+  const { buildPartialRecoveryHint, resolvePartialRecovery } = await import(
+    asModule(helpersOnly)
+  );
+
+  const origFetch = globalThis.fetch;
+  // 22s WAV -> 2 chunks (0..18s, 17..22s)
+  const wavBytes = buildWavBytes({
+    sampleRate: 16000,
+    channels: 1,
+    durationSeconds: 22,
+  });
+  const wavFile = createVirtualSliceFile({
+    name: "two-chunk-overlap.wav",
+    type: "audio/wav",
+    size: wavBytes.length,
+    readRange: (start, end) => wavBytes.subarray(start, end),
+  });
+  const journal = createSegmentJournal(null);
+
+  let transcribeCount = 0;
+  let segmentPostCount = 0;
+  let resolveTranslationSavedAttempt;
+  const translationSaveAttempted = new Promise((resolve) => {
+    resolveTranslationSavedAttempt = resolve;
+  });
+  const progressEvents = [];
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const reqPath = String(url);
+      if (reqPath === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-two-chunk-overlap", title: "Overlap Test" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (reqPath === "/api/gemini/transcribe") {
+        transcribeCount += 1;
+        if (transcribeCount === 1) {
+          return new Response(
+            JSON.stringify({ text: "Chunk one spoken text." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        // Wait until chunk 1's English save succeeded and its translated version
+        // has been journaled and failed to flush transiently before rejecting chunk 2.
+        await translationSaveAttempted;
+        return new Response(
+          JSON.stringify({ error: "Chunk two rejected by provider." }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (reqPath === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "第一段中文译文。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (reqPath.endsWith("/segments") && init?.method === "POST") {
+        segmentPostCount += 1;
+        const body = JSON.parse(init.body);
+        if (segmentPostCount === 1 && !body.segments[0]?.chinese) {
+          // Chunk 1 English segment saves successfully -> acknowledgedIds has seg1
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        // Translation update save fails transiently -> remains journaled in recoverablePendingIds
+        resolveTranslationSavedAttempt();
+        return new Response(
+          JSON.stringify({ error: "Temporary save outage" }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: wavFile,
+          title: "Overlap Test",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          journal,
+          saveRetry: { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 1 },
+          onProgress: (event) => progressEvents.push(event),
+        }),
+      /Chunk two rejected by provider/,
+    );
+
+    const errorEvent = [...progressEvents]
+      .reverse()
+      .find((event) => event.phase === "error");
+    assert.ok(errorEvent, "expected terminal error progress event");
+    assert.equal(errorEvent.classroomId, "cls-two-chunk-overlap");
+    assert.equal(errorEvent.savedSegments, 1);
+    assert.equal(errorEvent.queuedSegments, 1);
+    assert.equal(errorEvent.transcribedSegments, 1);
+
+    const partialRecovery = resolvePartialRecovery(errorEvent, null);
+    assert.deepEqual(partialRecovery, {
+      classroomId: "cls-two-chunk-overlap",
+      savedSegments: 1,
+      queuedSegments: 1,
+    });
+
+    const hint = buildPartialRecoveryHint(
+      partialRecovery,
+      errorEvent.phase,
+      "new",
+    );
+    assert.match(hint, /已确认保存 1 段/);
+    assert.match(hint, /待同步 1 段/);
+    assert.doesNotMatch(hint, /已保留\s*2\s*段/);
+    assert.doesNotMatch(hint, /2\s*段/);
+  } finally {
+    globalThis.fetch = origFetch;
+    journal.close();
+  }
+});
+
 test("runRecordsMediaImport honors explicit retainLocalAudio opt-in and persists measured durationMs only when enabled", async () => {
   const { runRecordsMediaImport, createSegmentJournal } =
     await loadRecordsMediaImport();

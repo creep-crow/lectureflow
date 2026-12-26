@@ -1,4 +1,5 @@
 import type { Settings } from "../hooks/use-classroom";
+import { usesDefaultTranslationKey } from "./translation-config";
 
 export const CONNECTION_STORAGE_KEY = "lectureflow.connections.v1";
 type StorageAccess = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -99,6 +100,33 @@ export function missingConnectionKeys(
   const translation =
     !translationKeys(settings).length && !configured.hasServerTranslationKey;
   return gemini || translation ? { gemini, translation } : null;
+}
+export function resolveMissingConnectionKeys(
+  settings: Pick<
+    Settings,
+    | "geminiKey"
+    | "deepseekKey"
+    | "translationKeys"
+    | "translationProtocol"
+    | "translationUrl"
+  >,
+  configured: { gemini: boolean; deepseek: boolean },
+): MissingConnectionKeys | null {
+  let hasServerTranslationKey = false;
+  if (configured.deepseek) {
+    try {
+      hasServerTranslationKey = usesDefaultTranslationKey(
+        settings.translationProtocol,
+        settings.translationUrl,
+      );
+    } catch {
+      hasServerTranslationKey = false;
+    }
+  }
+  return missingConnectionKeys(settings, {
+    gemini: configured.gemini,
+    hasServerTranslationKey,
+  });
 }
 export function applyTranslationPreset(
   draft: Settings,

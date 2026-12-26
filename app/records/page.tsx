@@ -49,6 +49,7 @@ import { initialSettings, type Settings } from "@/hooks/use-classroom";
 import {
   clearConnectionSettings,
   readConnectionSettings,
+  resolveMissingConnectionKeys,
   saveConnectionSettings,
 } from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
@@ -801,7 +802,10 @@ export default function RecordsPage() {
         open={importOpen}
         onOpenChange={setImportOpen}
         canAppendCurrent={false}
-        missingGeminiKey={!importSettings.geminiKey.trim() && !configured.gemini}
+        missingConnectionKeys={resolveMissingConnectionKeys(
+          importSettings,
+          configured,
+        )}
         defaultRetainLocalAudio={importSettings.retainLocalAudio}
         onOpenSettings={openSettingsDialog}
         onRunImport={async ({
@@ -815,6 +819,7 @@ export default function RecordsPage() {
           lastImportSignalRef.current = abort.signal;
           importingRef.current = true;
           setImporting(true);
+          let createdClassroomId: string | null = null;
           try {
             const result = await runRecordsMediaImport({
               file,
@@ -822,12 +827,22 @@ export default function RecordsPage() {
               settings: importSettings,
               retainLocalAudio,
               signal: abort.signal,
-              onProgress,
+              onProgress: (event) => {
+                if (event.classroomId) {
+                  createdClassroomId = event.classroomId;
+                }
+                onProgress(event);
+              },
             });
             if (result.cancelled && result.classroomId && mountedRef.current) {
               reload();
             }
             return result;
+          } catch (err) {
+            if (createdClassroomId && mountedRef.current) {
+              reload();
+            }
+            throw err;
           } finally {
             if (importAbortRef.current === abort) {
               importAbortRef.current = null;

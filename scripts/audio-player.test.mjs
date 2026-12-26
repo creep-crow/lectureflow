@@ -795,7 +795,19 @@ test("buildAudioDownloadItems exports mixed-container sessions separately withou
 });
 
 test("connection preferences default retainLocalAudio to false and persist explicit opt-in", async () => {
-  const prefsUrl = asModule(await compileTs("../lib/connection-preferences.ts"));
+  const zodUrl = import.meta.resolve("zod");
+  const translationConfigUrl = asModule(
+    (await compileTs("../lib/translation-config.ts")).replace(
+      'from "zod"',
+      `from ${JSON.stringify(zodUrl)}`,
+    ),
+  );
+  const prefsUrl = asModule(
+    (await compileTs("../lib/connection-preferences.ts")).replace(
+      'from "./translation-config"',
+      `from ${JSON.stringify(translationConfigUrl)}`,
+    ),
+  );
   const { readConnectionSettings, saveConnectionSettings } = await import(prefsUrl);
 
   const defaults = {
