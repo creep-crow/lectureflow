@@ -645,6 +645,609 @@ test("audio-store and LiveAudioRecorder degrade gracefully when indexedDB getter
   }
 });
 
+function createFakeAudioIndexedDB() {
+  const metaMap = new Map();
+  const chunksMap = new Map();
+  const handles = [];
+  let openCount = 0;
+  let blockNextOpen = false;
+  let closeAfterOpenCount = 0;
+
+  function makeInvalidStateError() {
+    const err = new Error(
+      "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+    );
+    err.name = "InvalidStateError";
+    return err;
+  }
+
+  function createHandle() {
+    const storeNames = new Set();
+    const db = {
+      isClosed: false,
+      closeCalls: 0,
+      onclose: null,
+      onversionchange: null,
+      objectStoreNames: {
+        contains: (name) => storeNames.has(name),
+      },
+      createObjectStore(name) {
+        storeNames.add(name);
+        return {
+          createIndex() {},
+        };
+      },
+      close() {
+        db.closeCalls += 1;
+        db.isClosed = true;
+      },
+      simulateAbnormalClose({ emitOnClose = true } = {}) {
+        db.isClosed = true;
+        if (emitOnClose) {
+          db.onclose?.();
+        }
+      },
+      simulateVersionChange() {
+        db.onversionchange?.();
+      },
+      transaction() {
+        if (db.isClosed) {
+          throw makeInvalidStateError();
+        }
+        let aborted = false;
+        let pendingRequests = 0;
+        let completeScheduled = false;
+        const scheduleComplete = () => {
+          if (completeScheduled || aborted || pendingRequests > 0) return;
+          completeScheduled = true;
+          setTimeout(() => {
+            completeScheduled = false;
+            if (!aborted && pendingRequests === 0) {
+              tx.oncomplete?.();
+            }
+          }, 0);
+        };
+        const makeTxRequest = (value) => {
+          pendingRequests += 1;
+          const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            req.result = value;
+            req.onsuccess?.();
+            pendingRequests -= 1;
+            scheduleComplete();
+          });
+          return req;
+        };
+        const tx = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          abort() {
+            aborted = true;
+            queueMicrotask(() => {
+              tx.onabort?.();
+            });
+          },
+          objectStore(name) {
+            if (name === "metadata") {
+              return {
+                get: (key) => makeTxRequest(metaMap.get(key)),
+                put: (val) => {
+                  metaMap.set(val.classroomId, structuredClone(val));
+                  return makeTxRequest(val.classroomId);
+                },
+                delete: (key) => {
+                  metaMap.delete(key);
+                  return makeTxRequest(undefined);
+                },
+              };
+            }
+            if (name === "chunks") {
+              return {
+                put: (val) => {
+                  chunksMap.set(`${val.classroomId}:${val.chunkIndex}`, val);
+                  return makeTxRequest([val.classroomId, val.chunkIndex]);
+                },
+                delete: (key) => {
+                  chunksMap.delete(`${key[0]}:${key[1]}`);
+                  return makeTxRequest(undefined);
+                },
+                index() {
+                  return {
+                    getAll: (classroomId) =>
+                      makeTxRequest(
+                        [...chunksMap.values()].filter(
+                          (c) => c.classroomId === classroomId,
+                        ),
+                      ),
+                    getAllKeys: (classroomId) =>
+                      makeTxRequest(
+                        [...chunksMap.values()]
+                          .filter((c) => c.classroomId === classroomId)
+                          .map((c) => [c.classroomId, c.chunkIndex]),
+                      ),
+                  };
+                },
+              };
+            }
+            throw new Error(`Unknown store: ${name}`);
+          },
+        };
+        scheduleComplete();
+        return tx;
+      },
+    };
+    handles.push(db);
+    return db;
+  }
+
+  const factory = {
+    open() {
+      openCount += 1;
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      if (blockNextOpen) {
+        blockNextOpen = false;
+        queueMicrotask(() => {
+          req.onblocked?.();
+        });
+        return req;
+      }
+      const db = createHandle();
+      if (closeAfterOpenCount > 0) {
+        closeAfterOpenCount -= 1;
+        db.isClosed = true;
+      }
+      req.result = db;
+      queueMicrotask(() => {
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  return {
+    factory,
+    handles,
+    getOpenCount: () => openCount,
+    setBlockNextOpen: (v) => {
+      blockNextOpen = v;
+    },
+    setCloseAfterOpenCount: (n) => {
+      closeAfterOpenCount = n;
+    },
+  };
+}
+
+test("createClassroomAudioStore recovers from db.onclose, db.onversionchange, request.onblocked, and closed-connection InvalidStateError", async () => {
+  const { audioStore } = await loadAudioModules();
+
+  // 1. db.onclose clears cached dbPromise and reopens cleanly
+  const idb1 = createFakeAudioIndexedDB();
+  const store1 = audioStore.createClassroomAudioStore({
+    indexedDB: idb1.factory,
+  });
+
+  const write1 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["part-1-"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(write1.ok, true);
+  assert.equal(idb1.getOpenCount(), 1);
+
+  idb1.handles[0].simulateAbnormalClose({ emitOnClose: true });
+
+  const write2 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["part-2"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  assert.equal(write2.ok, true);
+  assert.equal(idb1.getOpenCount(), 2);
+
+  // Stale onclose from handle[0] must NOT clear handle[1]
+  idb1.handles[0].onclose?.();
+  const loadedAfterStaleClose = await store1.getClassroomAudio("cls-recover");
+  assert.ok(loadedAfterStaleClose);
+  assert.equal(await loadedAfterStaleClose.sessions[0].blob.text(), "part-1-part-2");
+  assert.equal(idb1.getOpenCount(), 2);
+
+  // 2. db.onversionchange closes old handle, clears dbPromise, and reopens on next op
+  idb1.handles[1].simulateVersionChange();
+  assert.equal(idb1.handles[1].closeCalls, 1);
+  assert.equal(idb1.handles[1].isClosed, true);
+
+  const metaAfterVersionChange = await store1.getAudioMetadata("cls-recover");
+  assert.ok(metaAfterVersionChange);
+  assert.equal(metaAfterVersionChange.chunkCount, 2);
+  assert.equal(idb1.getOpenCount(), 3);
+
+  // Stale onversionchange from handle[0] must NOT invalidate handle[2]
+  idb1.handles[0].simulateVersionChange();
+  assert.ok(await store1.getAudioMetadata("cls-recover"));
+  assert.equal(idb1.getOpenCount(), 3);
+
+  // 3. InvalidStateError without onclose triggers a single reopen-and-retry across methods
+  idb1.handles[2].simulateAbnormalClose({ emitOnClose: false });
+  const write3 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["-part-3"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 15_000,
+    audioStartMs: 0,
+    durationMs: 15_000,
+  });
+  assert.equal(write3.ok, true);
+  assert.equal(idb1.getOpenCount(), 4);
+
+  // Retry on saveMediaBlob, updateSessionDuration, getClassroomAudio, and deleteClassroomAudio
+  idb1.handles[3].simulateAbnormalClose({ emitOnClose: false });
+  const savedMedia = await store1.saveMediaBlob({
+    classroomId: "cls-media-retry",
+    blob: new Blob(["mp3-retry"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "retry.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 10_000,
+  });
+  assert.equal(savedMedia.ok, true);
+  assert.equal(idb1.getOpenCount(), 5);
+
+  idb1.handles[4].simulateAbnormalClose({ emitOnClose: false });
+  await store1.updateSessionDuration("cls-media-retry", 0, 25_000);
+  assert.equal(idb1.getOpenCount(), 6);
+  const updatedMeta = await store1.getAudioMetadata("cls-media-retry");
+  assert.equal(updatedMeta?.durationMs, 25_000);
+
+  idb1.handles[5].simulateAbnormalClose({ emitOnClose: false });
+  await store1.deleteClassroomAudio("cls-media-retry");
+  assert.equal(idb1.getOpenCount(), 7);
+  assert.equal(await store1.getAudioMetadata("cls-media-retry"), null);
+
+  // Persistent InvalidStateError only retries once (does not loop infinitely)
+  idb1.handles[6].simulateAbnormalClose({ emitOnClose: false });
+  idb1.setCloseAfterOpenCount(1);
+  const failedRetry = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["fail"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 20_000,
+    audioStartMs: 0,
+    durationMs: 20_000,
+  });
+  assert.equal(failedRetry.ok, false);
+  assert.equal(failedRetry.reason, "error");
+  assert.equal(idb1.getOpenCount(), 8);
+
+  // 4. request.onblocked rejects cleanly and clears dbPromise so subsequent ops recover
+  const idbBlocked = createFakeAudioIndexedDB();
+  idbBlocked.setBlockNextOpen(true);
+  const storeBlocked = audioStore.createClassroomAudioStore({
+    indexedDB: idbBlocked.factory,
+  });
+
+  const blockedRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["blocked"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.reason, "error");
+  assert.equal(idbBlocked.getOpenCount(), 1);
+
+  const unblockedRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["unblocked"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(unblockedRes.ok, true);
+  assert.equal(idbBlocked.getOpenCount(), 2);
+
+  // 5. Explicit store.close() closes handle and prevents automatic reopening
+  storeBlocked.close();
+  await Promise.resolve();
+  assert.equal(idbBlocked.handles[0].isClosed, true);
+  const afterCloseRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["after-close"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  assert.equal(afterCloseRes.ok, false);
+  assert.equal(afterCloseRes.reason, "unsupported");
+  assert.equal(await storeBlocked.getAudioMetadata("cls-blocked"), null);
+  assert.equal(idbBlocked.getOpenCount(), 2);
+});
+
+test("LiveAudioRecorder retries failed chunks in order and stops without saving incomplete recordings on unrecoverable errors", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  class FakeMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.onstop?.();
+    }
+    emitChunk(label) {
+      this.ondataavailable?.({
+        data: new Blob([label], { type: this.mimeType }),
+      });
+    }
+  }
+
+  // 1. "unsupported" immediately disables, warns once, and stops MediaRecorder
+  const unsupportedWarnings = [];
+  let unsupportedCalls = 0;
+  const unsupportedStore = {
+    async appendLiveChunk() {
+      unsupportedCalls += 1;
+      return {
+        ok: false,
+        reason: "unsupported",
+        message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+      };
+    },
+    async saveMediaBlob() {
+      return { ok: false, reason: "unsupported", message: "unsupported" };
+    },
+    async getAudioMetadata() {
+      return null;
+    },
+    async getClassroomAudio() {
+      return null;
+    },
+    async deleteClassroomAudio() {},
+    close() {},
+  };
+
+  const liveUnsupported = new recorder.LiveAudioRecorder({
+    classroomId: "cls-unsupported",
+    store: unsupportedStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 0,
+    now: () => 1_000,
+    onWarning: (msg) => unsupportedWarnings.push(msg),
+  });
+  await liveUnsupported.attachStream({ id: "mic-unsupported" }, 0);
+  const recUnsupported = instances[instances.length - 1];
+  assert.equal(recUnsupported.state, "recording");
+
+  recUnsupported.emitChunk("c1");
+  recUnsupported.emitChunk("c2");
+  await liveUnsupported.stop();
+
+  assert.equal(recUnsupported.state, "inactive");
+  assert.equal(unsupportedCalls, 1);
+  assert.equal(unsupportedWarnings.length, 1);
+  assert.match(unsupportedWarnings[0], /不支持本地 IndexedDB/);
+
+  // 2. First-chunk transient failure retries the same chunk in order and preserves all 4 chunks (including header)
+  const recoveryBackingStore = audioStore.createMemoryAudioStore();
+  let recoveryAttempts = 0;
+  const attemptedRecoveryLabels = [];
+  const recoveryStore = {
+    ...recoveryBackingStore,
+    async appendLiveChunk(input) {
+      recoveryAttempts += 1;
+      attemptedRecoveryLabels.push(await input.blob.text());
+      if (recoveryAttempts === 1) {
+        return {
+          ok: false,
+          reason: "error",
+          message: "transient first-chunk error",
+        };
+      }
+      return recoveryBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const recoveryWarnings = [];
+  let recoveryClock = 2_000;
+  const liveRecovery = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-recovery",
+    store: recoveryStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => {
+      recoveryClock += 250;
+      return recoveryClock;
+    },
+    onWarning: (msg) => recoveryWarnings.push(msg),
+  });
+  await liveRecovery.attachStream({ id: "mic-recovery" }, 0);
+  const recRecovery = instances[instances.length - 1];
+
+  // Emit all 4 chunks back-to-back while chunk 0 is failing & retrying
+  recRecovery.emitChunk("WEBM-HEADER|");
+  recRecovery.emitChunk("cluster-1|");
+  recRecovery.emitChunk("cluster-2|");
+  recRecovery.emitChunk("cluster-3");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(recRecovery.state, "recording");
+  await liveRecovery.stop();
+
+  assert.equal(recoveryWarnings.length, 0);
+  assert.deepEqual(attemptedRecoveryLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-2|",
+    "cluster-3",
+  ]);
+  const recoveredAudio = await recoveryBackingStore.getClassroomAudio(
+    "cls-first-chunk-recovery",
+  );
+  assert.ok(recoveredAudio);
+  assert.equal(recoveredAudio.meta.chunkCount, 4);
+  assert.equal(
+    await recoveredAudio.sessions[0].blob.text(),
+    "WEBM-HEADER|cluster-1|cluster-2|cluster-3",
+  );
+
+  // 3. Unrecoverable first-chunk failure stops after bounded retries, warns once, and leaves no headerless suffix in store
+  const unrecoverableBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedUnrecoverableLabels = [];
+  const unrecoverableStore = {
+    ...unrecoverableBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedUnrecoverableLabels.push(text);
+      if (text === "WEBM-HEADER|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return unrecoverableBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const unrecoverableWarnings = [];
+  const liveUnrecoverable = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-unrecoverable",
+    store: unrecoverableStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 3_000,
+    onWarning: (msg) => unrecoverableWarnings.push(msg),
+  });
+  await liveUnrecoverable.attachStream({ id: "mic-unrecoverable" }, 0);
+  const recUnrecoverable = instances[instances.length - 1];
+
+  // Even though chunks 1-3 would succeed if attempted, they must NOT be written after chunk 0 fails permanently
+  recUnrecoverable.emitChunk("WEBM-HEADER|");
+  recUnrecoverable.emitChunk("cluster-1|");
+  recUnrecoverable.emitChunk("cluster-2|");
+  recUnrecoverable.emitChunk("cluster-3");
+  await liveUnrecoverable.stop();
+
+  assert.equal(recUnrecoverable.state, "inactive");
+  assert.deepEqual(attemptedUnrecoverableLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+  ]);
+  assert.equal(unrecoverableWarnings.length, 1);
+  assert.match(unrecoverableWarnings[0], /本地音频保存失败/);
+  assert.equal(
+    await unrecoverableBackingStore.getAudioMetadata(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+  assert.equal(
+    await unrecoverableBackingStore.getClassroomAudio(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+
+  // 4. Unrecoverable mid-session failure stops cleanly without appending post-gap chunks
+  const midFailBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedMidFailLabels = [];
+  const midFailStore = {
+    ...midFailBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedMidFailLabels.push(text);
+      if (text === "cluster-1|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return midFailBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const midFailWarnings = [];
+  const liveMidFail = new recorder.LiveAudioRecorder({
+    classroomId: "cls-mid-chunk-unrecoverable",
+    store: midFailStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 4_000,
+    onWarning: (msg) => midFailWarnings.push(msg),
+  });
+  await liveMidFail.attachStream({ id: "mic-mid-fail" }, 0);
+  const recMidFail = instances[instances.length - 1];
+
+  recMidFail.emitChunk("WEBM-HEADER|");
+  recMidFail.emitChunk("cluster-1|");
+  recMidFail.emitChunk("cluster-2");
+  await liveMidFail.stop();
+
+  assert.equal(recMidFail.state, "inactive");
+  assert.deepEqual(attemptedMidFailLabels, [
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-1|",
+    "cluster-1|",
+  ]);
+  assert.equal(midFailWarnings.length, 1);
+  const midFailAudio = await midFailBackingStore.getClassroomAudio(
+    "cls-mid-chunk-unrecoverable",
+  );
+  assert.ok(midFailAudio);
+  assert.equal(midFailAudio.meta.chunkCount, 1);
+  assert.equal(await midFailAudio.sessions[0].blob.text(), "WEBM-HEADER|");
+});
+
 test("appended imports persist measured durationMs and seek accurately in both session A and session B", async () => {
   const { audioStore, timeline } = await loadAudioModules();
   const store = audioStore.createMemoryAudioStore();
