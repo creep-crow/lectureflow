@@ -13,6 +13,7 @@ const schema = z
             chinese: z.string().max(16000),
             // Empty means an initial translation has not been grouped yet.
             translation_group: z.array(identifier).max(20).optional(),
+            explicit_retry: z.boolean().optional(),
           })
           .strict(),
       )

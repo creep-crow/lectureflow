@@ -36,6 +36,7 @@ export const segments = sqliteTable(
     chinese: text("chinese").notNull().default(""),
     translationGroup: text("translation_group").notNull().default("[]"),
     translationAnchorId: text("translation_anchor_id"),
+    manuallyEdited: integer("manually_edited").notNull().default(0),
   },
   (t) => [
     index("idx_segments_classroom_seq").on(t.classroomId, t.seq),
