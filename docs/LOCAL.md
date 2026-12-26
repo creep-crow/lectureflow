@@ -109,7 +109,7 @@ LECTUREFLOW_NPM_REGISTRY=https://registry.npmjs.org bash start.sh
 ## 数据与备份
 
 - `.wrangler/state`：本地 SQLite 课堂数据库。原文、译文、笔记、总结都在本机；网页和 MCP 共用同一份数据。
-- `.sites-runtime/backups`：需要升级已有数据库时创建的 SQL 备份。
+- `.sites-runtime/backups`：需要升级已有数据库时创建的 SQLite 备份。
 - `.sites-runtime/toolchain`：下载的 Node.js；`.sites-runtime/backend` 为本地配置及密钥副本。
 - `.sites-runtime/npm-cache`：本项目的 npm 下载缓存，卸载时清理。
 - `.env`：可选服务器密钥与自定义翻译域名允许列表（`TRANSLATION_ALLOWED_HOSTS`），首次复制模板，重复启动不会覆盖；修改后需重启本地服务生效。

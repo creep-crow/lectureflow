@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
@@ -10,9 +11,15 @@ import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { spawn } from 'node:child_process';
-import { inferLegacyMigrations } from './local-db.mjs';
+import {
+  backupLocalDatabase,
+  inferLegacyMigrations,
+  prepareDatabase,
+  resolveLocalD1SqlitePath,
+  restoreLocalDatabase,
+} from './local-db.mjs';
 import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn, startLocalServer } from './local-server.mjs';
-import { acquireSetupLock, root, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
+import { acquireSetupLock, root, runNode, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
 import { trackLocalProcess } from './local-process.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -958,6 +965,208 @@ test('startLocalServer preserves session cookies across restarts when using secr
     assert.deepEqual(await res.json(), { ok: true });
   } finally {
     await owned?.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+const TEST_D1_DATABASE_ID = '00000000-0000-4000-8000-000000000000';
+
+async function createPopulated0009Workspace(tempDir) {
+  const distServerDir = path.join(tempDir, 'dist', 'server');
+  const runtimeDir = path.join(tempDir, '.sites-runtime');
+  const persistDir = path.join(tempDir, '.wrangler', 'state');
+  await mkdir(distServerDir, { recursive: true });
+  await mkdir(runtimeDir, { recursive: true });
+  await writeFile(path.join(distServerDir, 'index.js'), 'export default { fetch() { return new Response("ok"); } };\n', 'utf8');
+  await writeFile(path.join(distServerDir, 'wrangler.json'), JSON.stringify({
+    name: 'lectureflow',
+    compatibility_date: '2026-05-15',
+    compatibility_flags: ['nodejs_compat'],
+    main: 'index.js',
+    d1_databases: [
+      {
+        binding: 'DB',
+        database_name: 'site-creator-d1',
+        database_id: TEST_D1_DATABASE_ID,
+      },
+    ],
+  }, null, 2), 'utf8');
+
+  const sqlitePath = resolveLocalD1SqlitePath(persistDir, TEST_D1_DATABASE_ID);
+  await mkdir(path.dirname(sqlitePath), { recursive: true });
+
+  const journal = JSON.parse(await readFile(path.join(root, 'drizzle', 'meta', '_journal.json'), 'utf8'));
+  const pre0010Entries = journal.entries.filter(entry => entry.idx <= 9);
+  assert.equal(pre0010Entries.length, 10, 'expected migrations 0000 through 0009');
+
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);');
+    for (const entry of pre0010Entries) {
+      const sql = await readFile(path.join(root, 'drizzle', `${entry.tag}.sql`), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint')) {
+        if (stmt.trim()) db.exec(stmt);
+      }
+      db.prepare('INSERT OR IGNORE INTO d1_migrations(name) VALUES (?)').run(`${entry.tag}.sql`);
+    }
+    db.prepare(
+      'INSERT INTO classrooms (id, owner, title, created_at, notes, revision, segments_revision) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('cls-0009', 'local_seedy', 'Quantum Mechanics', 1700000000000, 'Wavefunction notes', 2, 3);
+    db.prepare(
+      'INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group, translation_anchor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('seg-1', 'cls-0009', 'local_seedy', 1000, 'Schrodinger equation governs state evolution.', '薛定谔方程决定状态演化。', '[]', null);
+    db.prepare(
+      'INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group, translation_anchor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('seg-2a', 'cls-0009', 'local_seedy', 2000, 'Superposition combines', '叠加态组合多个本征态。', '["seg-2a","seg-2b"]', 'seg-2a');
+    db.prepare(
+      'INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group, translation_anchor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('seg-2b', 'cls-0009', 'local_seedy', 3000, 'multiple eigenstates.', '', '[]', 'seg-2a');
+    db.prepare(
+      'INSERT INTO analyses (id, classroom_id, owner, title, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('ana-1', 'cls-0009', 'local_seedy', 'Lecture Summary', 'Key takeaways on eigenstates', 1700000005000);
+
+    // Populate FTS5 tables using the real 0008 + 0009 backfill migrations.
+    for (const tag of ['0008_fts5_cross_class_search', '0009_fts5_grouped_backfill']) {
+      const sql = await readFile(path.join(root, 'drizzle', `${tag}.sql`), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint')) {
+        if (stmt.trim()) db.exec(stmt);
+      }
+    }
+  } finally {
+    db.close();
+  }
+
+  return { distServerDir, runtimeDir, persistDir, sqlitePath };
+}
+
+function queryWranglerD1Batch(wranglerArgs, configPath, persistDir, runtimeDir, statements) {
+  const stdout = runNode(
+    [...wranglerArgs, 'd1', 'execute', 'DB', '--local', '--config', configPath, '--persist-to', persistDir, '--command', statements.join('; '), '--json'],
+    { capture: true, env: { CI: '1', SITES_RUNTIME_ROOT: runtimeDir } },
+  );
+  return JSON.parse(stdout).map(entry => entry.results);
+}
+
+test('prepareDatabase upgrades a populated 0009 database with a restorable backup of the actual persistent DB', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-upgrade-0009-'));
+  try {
+    const { distServerDir, runtimeDir, persistDir, sqlitePath } = await createPopulated0009Workspace(tempDir);
+
+    const prepared = await prepareDatabase({ runtimeDir, persistDir, distServerDir });
+    assert.ok(prepared.backupPath, 'expected upgrade from 0009 to create a pre-migration backup');
+    assert.equal(path.dirname(prepared.backupPath), path.join(runtimeDir, 'backups'));
+    assert.ok(prepared.backupPath.endsWith('.sqlite'));
+    const backupStat = await stat(prepared.backupPath);
+    assert.ok(backupStat.isFile() && backupStat.size > 0, 'expected non-empty SQLite backup file');
+
+    // Verify upgraded DB in persistDir has 0010 applied and preserves all data + FTS5.
+    const [upgradedMigrations, upgradedTableInfo, upgradedSegments, upgradedFts] = queryWranglerD1Batch(
+      prepared.wranglerArgs,
+      prepared.configPath,
+      persistDir,
+      runtimeDir,
+      [
+        'SELECT name FROM d1_migrations ORDER BY name',
+        'PRAGMA table_info(segments)',
+        'SELECT id, english, chinese, manually_edited FROM segments ORDER BY id',
+        "SELECT source_type, source_id FROM classroom_search_fts WHERE classroom_search_fts MATCH 'eigenstates' ORDER BY source_type, source_id",
+      ],
+    );
+    assert.ok(upgradedMigrations.some(row => row.name === '0010_segments_manually_edited.sql'));
+    assert.ok(upgradedTableInfo.map(row => row.name).includes('manually_edited'));
+    assert.deepEqual(upgradedSegments, [
+      { id: 'seg-1', english: 'Schrodinger equation governs state evolution.', chinese: '薛定谔方程决定状态演化。', manually_edited: 0 },
+      { id: 'seg-2a', english: 'Superposition combines', chinese: '叠加态组合多个本征态。', manually_edited: 0 },
+      { id: 'seg-2b', english: 'multiple eigenstates.', chinese: '', manually_edited: 0 },
+    ]);
+    assert.deepEqual(upgradedFts, [
+      { source_type: 'english', source_id: 'seg-2a' },
+      { source_type: 'summary', source_id: 'ana-1' },
+    ]);
+
+    // Verify the backup can be restored over the upgraded persistent DB (clearing WAL sidecars)
+    // and reproduces the exact pre-0010 schema, classrooms, segments, analyses, and FTS5 index.
+    await restoreLocalDatabase(prepared.backupPath, sqlitePath);
+    const [
+      restoredMigrations,
+      restoredTableInfo,
+      restoredClassrooms,
+      restoredSegments,
+      restoredAnalyses,
+      restoredFts,
+    ] = queryWranglerD1Batch(
+      prepared.wranglerArgs,
+      prepared.configPath,
+      persistDir,
+      runtimeDir,
+      [
+        'SELECT name FROM d1_migrations ORDER BY name',
+        'PRAGMA table_info(segments)',
+        'SELECT id, title, notes, revision, segments_revision FROM classrooms',
+        'SELECT id, english, chinese, translation_group, translation_anchor_id FROM segments ORDER BY id',
+        'SELECT id, title, content FROM analyses',
+        "SELECT source_type, source_id FROM classroom_search_fts WHERE classroom_search_fts MATCH 'Schrodinger' ORDER BY source_type",
+      ],
+    );
+    assert.equal(restoredMigrations.length, 10);
+    assert.equal(restoredMigrations.some(row => row.name === '0010_segments_manually_edited.sql'), false);
+    assert.equal(restoredTableInfo.map(row => row.name).includes('manually_edited'), false);
+    assert.deepEqual(restoredClassrooms, [
+      { id: 'cls-0009', title: 'Quantum Mechanics', notes: 'Wavefunction notes', revision: 2, segments_revision: 3 },
+    ]);
+    assert.deepEqual(restoredSegments, [
+      { id: 'seg-1', english: 'Schrodinger equation governs state evolution.', chinese: '薛定谔方程决定状态演化。', translation_group: '[]', translation_anchor_id: null },
+      { id: 'seg-2a', english: 'Superposition combines', chinese: '叠加态组合多个本征态。', translation_group: '["seg-2a","seg-2b"]', translation_anchor_id: 'seg-2a' },
+      { id: 'seg-2b', english: 'multiple eigenstates.', chinese: '', translation_group: '[]', translation_anchor_id: 'seg-2a' },
+    ]);
+    assert.deepEqual(restoredAnalyses, [
+      { id: 'ana-1', title: 'Lecture Summary', content: 'Key takeaways on eigenstates' },
+    ]);
+    assert.deepEqual(restoredFts, [{ source_type: 'english', source_id: 'seg-1' }]);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareDatabase aborts migration when backup fails and backupLocalDatabase rejects missing source DBs', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-backup-fail-'));
+  try {
+    const { distServerDir, runtimeDir, persistDir, sqlitePath } = await createPopulated0009Workspace(tempDir);
+
+    await assert.rejects(
+      () => prepareDatabase({
+        runtimeDir,
+        persistDir,
+        distServerDir,
+        backupDatabase: async () => {
+          throw new Error('simulated backup failure');
+        },
+      }),
+      /simulated backup failure/,
+    );
+
+    // Confirm 0010 migration was NOT applied and original 0009 data remains untouched.
+    const db = new DatabaseSync(sqlitePath, { readOnly: true });
+    try {
+      const migrations = db.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(row => row.name);
+      assert.equal(migrations.length, 10);
+      assert.equal(migrations.includes('0010_segments_manually_edited.sql'), false);
+      const segmentColumns = db.prepare('PRAGMA table_info(segments)').all().map(row => row.name);
+      assert.equal(segmentColumns.includes('manually_edited'), false);
+      const classroom = db.prepare('SELECT id, title FROM classrooms WHERE id = ?').get('cls-0009');
+      assert.equal(classroom?.title, 'Quantum Mechanics');
+    } finally {
+      db.close();
+    }
+
+    // Confirm backupLocalDatabase fails cleanly without creating an empty source or backup file.
+    const missingSource = path.join(tempDir, 'nonexistent.sqlite');
+    const missingBackup = path.join(tempDir, 'out', 'backup.sqlite');
+    await assert.rejects(() => backupLocalDatabase(missingSource, missingBackup), /未找到本地持久化数据库文件/);
+    await assert.rejects(() => access(missingSource));
+    await assert.rejects(() => access(missingBackup));
+  } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
