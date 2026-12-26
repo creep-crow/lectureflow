@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toRecoveryError, type RecoveryError } from "@/lib/classroom-client";
 import type { Segment } from "@/lib/classroom-types";
 import {
@@ -479,7 +479,7 @@ export function useSegmentEditor(
         (canEditSegmentRef.current && !canEditSegmentRef.current(targetSegment))
       ) {
         const blockedError: RecoveryError = {
-          message: "该片段正在同步，请稍候重试保存。",
+          message: "当前片段正在同步、整理或暂不可保存，请稍后重试。",
         };
         const blockedState: ActiveSegmentEdit = {
           ...current,
@@ -519,6 +519,26 @@ export function useSegmentEditor(
       current.field === "chinese" ? current.draft : current.originalChinese;
 
     if (current.error?.status === 409) {
+      const currentSeg = visibleSegmentsRef.current.find(
+        (seg) => seg.id === current.segmentId,
+      );
+      const locked =
+        !enabledRef.current ||
+        (currentSeg !== undefined &&
+          canEditSegmentRef.current !== undefined &&
+          !canEditSegmentRef.current(currentSeg));
+      if (locked) {
+        const lockedError: RecoveryError = {
+          message: "当前片段正在整理或暂不可保存，请稍后重试。",
+        };
+        const lockedState: ActiveSegmentEdit = {
+          ...current,
+          error: lockedError,
+        };
+        activeEditRef.current = lockedState;
+        setActiveEdit(lockedState);
+        return false;
+      }
       const epoch = operationEpochRef.current;
       const refreshingState: ActiveSegmentEdit = {
         ...current,
@@ -695,18 +715,34 @@ export function useSegmentEditor(
     return currentDraft !== currentOriginal;
   }, []);
 
-  return {
-    activeEdit,
-    retranslatePrompt,
-    isSegmentEditable,
-    startEdit,
-    updateDraft,
-    cancelEdit,
-    commitEdit,
-    retryCommit,
-    dismissError,
-    triggerRetranslate,
-    dismissRetranslate,
-    hasActiveEdit,
-  };
+  return useMemo(
+    () => ({
+      activeEdit,
+      retranslatePrompt,
+      isSegmentEditable,
+      startEdit,
+      updateDraft,
+      cancelEdit,
+      commitEdit,
+      retryCommit,
+      dismissError,
+      triggerRetranslate,
+      dismissRetranslate,
+      hasActiveEdit,
+    }),
+    [
+      activeEdit,
+      retranslatePrompt,
+      isSegmentEditable,
+      startEdit,
+      updateDraft,
+      cancelEdit,
+      commitEdit,
+      retryCommit,
+      dismissError,
+      triggerRetranslate,
+      dismissRetranslate,
+      hasActiveEdit,
+    ],
+  );
 }
