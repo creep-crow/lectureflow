@@ -57,6 +57,7 @@ export type RetranslateSettings = {
   translationProtocol: TranslationProtocol;
   translationThinking: boolean;
   translationThinkingControl: boolean;
+  customVocabulary?: string;
 };
 
 export const SEGMENT_ENGLISH_MAX_LENGTH = 12000;
@@ -251,15 +252,118 @@ export function applyLocalSegmentEdit(
   english: string,
   chinese: string,
   clearedIds?: readonly string[],
+  manuallyEdited?: boolean,
 ): Segment[] {
-  return applyOptimisticSegmentEdit(
+  const { segments } = applyOptimisticSegmentEdit(
     rawSegments,
     "",
     anchorId,
     english,
     chinese,
     clearedIds,
-  ).segments;
+  );
+  if (!manuallyEdited) return segments;
+  return segments.map((row) =>
+    row.id === anchorId ? { ...row, manually_edited: true } : row,
+  );
+}
+
+/**
+ * Reconciles only the conflicted segment and its translation_group members
+ * (across both local and server snapshots) without touching other active live
+ * segments, running reload translation error flagging, or discarding live
+ * segments absent from the fetched server snapshot.
+ */
+export function reconcileConflictSegment(
+  currentSegments: readonly Segment[],
+  serverSegments: readonly Segment[],
+  conflictSegmentId?: string,
+): Segment[] {
+  if (!conflictSegmentId) {
+    return currentSegments.slice();
+  }
+
+  const affectedIds = new Set<string>([conflictSegmentId]);
+  const expandGroup = (rows: readonly Segment[]) => {
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const row of rows) {
+        const group = row.translation_group;
+        if (!group?.length) continue;
+        if (
+          affectedIds.has(row.id) ||
+          group.some((memberId) => affectedIds.has(memberId))
+        ) {
+          if (!affectedIds.has(row.id)) {
+            affectedIds.add(row.id);
+            grew = true;
+          }
+          for (const memberId of group) {
+            if (!affectedIds.has(memberId)) {
+              affectedIds.add(memberId);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+  };
+  expandGroup(currentSegments);
+  expandGroup(serverSegments);
+  expandGroup(currentSegments);
+
+  const serverById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    if (affectedIds.has(row.id)) {
+      serverById.set(row.id, row);
+    }
+  }
+
+  const seen = new Set<string>();
+  const next: Segment[] = [];
+  for (const row of currentSegments) {
+    if (!affectedIds.has(row.id)) {
+      next.push(row);
+      continue;
+    }
+    seen.add(row.id);
+    const serverRow = serverById.get(row.id);
+    if (serverRow) {
+      next.push({ ...serverRow });
+    }
+  }
+
+  const missingServerMembers: Segment[] = [];
+  for (const row of serverSegments) {
+    if (affectedIds.has(row.id) && !seen.has(row.id)) {
+      seen.add(row.id);
+      missingServerMembers.push({ ...row });
+    }
+  }
+
+  if (!missingServerMembers.length) {
+    return next;
+  }
+
+  missingServerMembers.sort((a, b) => a.offset_ms - b.offset_ms);
+  const combined: Segment[] = [];
+  let nIdx = 0;
+  let mIdx = 0;
+  while (nIdx < next.length && mIdx < missingServerMembers.length) {
+    if (next[nIdx].offset_ms <= missingServerMembers[mIdx].offset_ms) {
+      combined.push(next[nIdx++]);
+    } else {
+      combined.push(missingServerMembers[mIdx++]);
+    }
+  }
+  while (nIdx < next.length) {
+    combined.push(next[nIdx++]);
+  }
+  while (mIdx < missingServerMembers.length) {
+    combined.push(missingServerMembers[mIdx++]);
+  }
+  return combined;
 }
 
 /**
@@ -409,11 +513,17 @@ export type RetranslateApiResponse = {
 export function buildRetranslateContext(
   segments: readonly Segment[],
   segmentId: string,
+  glossary?: string,
 ): { context: string; lookback: string[] } {
   const index = segments.findIndex((seg) => seg.id === segmentId);
   if (index <= 0) {
     return { context: "", lookback: [] };
   }
+  const trimmedGlossary = glossary?.trim() || "";
+  const glossarySize = trimmedGlossary
+    ? JSON.stringify(trimmedGlossary).length
+    : 0;
+  const budget = Math.max(0, RETRANSLATE_CONTEXT_BUDGET - glossarySize);
   const start = Math.max(0, index - 3);
   const contextLines: string[] = [];
   const lookback: string[] = [];
@@ -427,14 +537,14 @@ export function buildRetranslateContext(
       const nextSize =
         candidateContextLines.join("\n").length +
         JSON.stringify(lookback).length;
-      if (nextSize > RETRANSLATE_CONTEXT_BUDGET) continue;
+      if (nextSize > budget) continue;
       contextLines.push(`${english} => ${chinese}`);
     } else {
       const candidateLookback = [...lookback, english];
       const nextSize =
         contextLines.join("\n").length +
         JSON.stringify(candidateLookback).length;
-      if (nextSize > RETRANSLATE_CONTEXT_BUDGET) continue;
+      if (nextSize > budget) continue;
       lookback.push(english);
     }
   }
@@ -459,7 +569,12 @@ export async function requestSegmentRetranslation({
   segmentId: string;
   settings: RetranslateSettings;
 }): Promise<string> {
-  const { context, lookback } = buildRetranslateContext(segments, segmentId);
+  const glossary = settings.customVocabulary?.trim();
+  const { context, lookback } = buildRetranslateContext(
+    segments,
+    segmentId,
+    glossary,
+  );
   const { thinking, thinkingControl } = translationStageOptions(
     "draft",
     settings.translationThinking,
@@ -475,6 +590,7 @@ export async function requestSegmentRetranslation({
       text,
       context,
       ...(lookback.length ? { lookback } : {}),
+      ...(glossary ? { glossary } : {}),
       classroomId,
       model: settings.translationModel,
       baseUrl: settings.translationUrl,

@@ -19,6 +19,7 @@ export type TranslationRequestConfig = {
   translationStream: boolean;
   translationThinking: boolean;
   translationThinkingControl: boolean;
+  customVocabulary?: string;
 };
 
 export type TranslationRequestPool = {
@@ -63,6 +64,7 @@ export function createTranslationCallbacks<
       config.translationThinkingControl,
     );
     const signal = getSignal?.();
+    const glossary = config.customVocabulary?.trim();
     return getPool(config).run((key) =>
       translationApi<T>(
         path,
@@ -73,6 +75,7 @@ export function createTranslationCallbacks<
           headers: key ? { "x-translation-key": key } : {},
           body: JSON.stringify({
             ...payload,
+            ...(glossary ? { glossary } : {}),
             classroomId,
             model: config.translationModel,
             baseUrl: config.translationUrl,

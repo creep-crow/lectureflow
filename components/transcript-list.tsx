@@ -436,6 +436,12 @@ export const TranscriptList = memo(function TranscriptList({
     ],
   );
 
+  const orphanedActiveEdit = useMemo(() => {
+    const active = segmentEditor?.activeEdit ?? null;
+    if (!active) return null;
+    return segments.some((seg) => seg.id === active.segmentId) ? null : active;
+  }, [segmentEditor?.activeEdit, segments]);
+
   const items = [];
   for (let i = range.startIndex; i <= range.endIndex; i++) {
     const segment = segments[i];
@@ -475,6 +481,59 @@ export const TranscriptList = memo(function TranscriptList({
 
   return (
     <div className="virtual-transcript-list">
+      {orphanedActiveEdit && (
+        <div
+          className="segment-edit-orphan-banner"
+          data-segment-edit-control="true"
+          data-orphaned-segment-id={orphanedActiveEdit.segmentId}
+        >
+          <div className="segment-edit-error" role="alert">
+            <span>
+              {orphanedActiveEdit.error?.message ??
+                "该片段已不存在或已合并，请复制草稿后刷新页面。"}
+            </span>
+            <div className="segment-edit-error-actions">
+              <button
+                type="button"
+                className="segment-edit-action-btn is-primary"
+                data-segment-edit-control="true"
+                onClick={() => {
+                  if (
+                    typeof navigator !== "undefined" &&
+                    navigator.clipboard &&
+                    typeof navigator.clipboard.writeText === "function"
+                  ) {
+                    void navigator.clipboard
+                      .writeText(orphanedActiveEdit.draft)
+                      .catch(() => {});
+                  }
+                }}
+              >
+                复制草稿
+              </button>
+              {segmentEditor?.cancelEdit && (
+                <button
+                  type="button"
+                  className="segment-edit-action-btn"
+                  data-segment-edit-control="true"
+                  onClick={segmentEditor.cancelEdit}
+                >
+                  放弃更改
+                </button>
+              )}
+            </div>
+          </div>
+          <textarea
+            className="segment-edit-orphan-draft"
+            data-segment-edit-control="true"
+            readOnly
+            rows={2}
+            aria-label="已保留的编辑草稿"
+            value={orphanedActiveEdit.draft}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        </div>
+      )}
       {range.topSpacer > 0 && (
         <div
           className="virtual-transcript-spacer"

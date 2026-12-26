@@ -102,6 +102,7 @@ import {
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  reconcileConflictSegment,
   revertOptimisticSegmentEdit,
   type SegmentEditOptimisticPatch,
   type SegmentEditPatchResult,
@@ -143,6 +144,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
   retainLocalAudio: boolean;
+  customVocabulary: string;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -160,6 +162,7 @@ export const initialSettings: Settings = {
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
   retainLocalAudio: false,
+  customVocabulary: "",
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -263,6 +266,7 @@ export function useClassroom() {
     >("idle"),
     recorder = useRef<GeminiFailoverController | null>(null),
     audioRecorderRef = useRef<LiveAudioRecorder | null>(null),
+    audioStopPromiseRef = useRef<Promise<void> | null>(null),
     started = useRef(0),
     offset = useRef(0),
     elapsedRef = useRef(0),
@@ -400,6 +404,27 @@ export function useClassroom() {
         offset.current + Math.max(0, performance.now() - started.current),
       ),
     );
+  }, []);
+  const stopAudioRecorder = useCallback((target: LiveAudioRecorder | null) => {
+    if (!target) {
+      return audioStopPromiseRef.current ?? Promise.resolve();
+    }
+    if (audioRecorderRef.current === target) {
+      audioRecorderRef.current = null;
+    }
+    const prev = audioStopPromiseRef.current;
+    const stopTask = target.stop().catch(() => undefined);
+    const run = (
+      prev
+        ? Promise.allSettled([prev, stopTask]).then(() => undefined)
+        : stopTask
+    ).finally(() => {
+      if (audioStopPromiseRef.current === run) {
+        audioStopPromiseRef.current = null;
+      }
+    });
+    audioStopPromiseRef.current = run;
+    return run;
   }, []);
   const pauseCaptureTimer = useCallback(() => {
     if (capturePausedRef.current) return;
@@ -1335,8 +1360,7 @@ export function useClassroom() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
-      void audioRecorderRef.current?.stop();
-      audioRecorderRef.current = null;
+      void stopAudioRecorder(audioRecorderRef.current);
       semantic.current?.dispose();
       keyPool.current?.pool.dispose?.();
       keyPool.current = null;
@@ -1352,6 +1376,7 @@ export function useClassroom() {
     report,
     retryPendingNotes,
     setElapsedBoundary,
+    stopAudioRecorder,
     updateSegments,
   ]);
   const isIdleForSegmentSync = useCallback(
@@ -1781,6 +1806,11 @@ export function useClassroom() {
           }
         }
       }
+      while (audioStopPromiseRef.current) {
+        await audioStopPromiseRef.current;
+        if (startRunRef.current !== runId || cancellingConnectRef.current)
+          return;
+      }
       const retainedAudioEndMs = !fresh
         ? await getClassroomAudioStore()
             .getAudioMetadata(id)
@@ -1789,7 +1819,7 @@ export function useClassroom() {
             )
             .catch(() => 0)
         : 0;
-      if (startRunRef.current !== runId) return;
+      if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const translator = semanticFor(id);
       // `elapsedRef.current` holds the previous session's end time for this classroom
       // (or the last segment offset right after loadClassroom / resume refresh).
@@ -1940,10 +1970,7 @@ export function useClassroom() {
             publishLevel(0);
             clearCaptureHealth();
             if (recorder.current === live) recorder.current = null;
-            if (audioRecorderRef.current === liveAudioRecorder) {
-              audioRecorderRef.current = null;
-            }
-            void liveAudioRecorder?.stop();
+            void stopAudioRecorder(liveAudioRecorder);
             void translator.finish();
           }
         },
@@ -1986,6 +2013,7 @@ export function useClassroom() {
           },
           transcribe: async (audio, previousTranscript) => {
             const s = settingsRef.current;
+            const customVocabulary = s.customVocabulary.trim();
             const result = await api<{ text: string }>(
               "/api/gemini/transcribe",
               {
@@ -1996,13 +2024,20 @@ export function useClassroom() {
                   model: s.chunkModel,
                   classroomId: id,
                   ...(previousTranscript ? { previousTranscript } : {}),
+                  ...(customVocabulary ? { customVocabulary } : {}),
                 }),
               },
             );
             return result.text;
           },
         },
-        { preferredMode: settingsRef.current.mode },
+        (() => {
+          const customVocabulary = settingsRef.current.customVocabulary.trim();
+          return {
+            preferredMode: settingsRef.current.mode,
+            ...(customVocabulary ? { liveOptions: { customVocabulary } } : {}),
+          };
+        })(),
       );
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
@@ -2012,10 +2047,7 @@ export function useClassroom() {
         connectAbortRef.current = null;
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
         await live.cleanup();
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         if (startRunRef.current === runId) {
           setInterim("");
           setElapsedBoundary(previousElapsed);
@@ -2035,10 +2067,7 @@ export function useClassroom() {
     } catch (e) {
       if (startRunRef.current !== runId) return;
       if (cancellingConnectRef.current) {
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -2049,10 +2078,7 @@ export function useClassroom() {
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -2092,7 +2118,7 @@ export function useClassroom() {
     try {
       await Promise.allSettled([
         active?.cleanup() ?? Promise.resolve(),
-        activeAudio?.stop() ?? Promise.resolve(),
+        stopAudioRecorder(activeAudio),
       ]);
     } finally {
       cancellingConnectRef.current = false;
@@ -2106,12 +2132,13 @@ export function useClassroom() {
     const activeAudio = audioRecorderRef.current;
     audioRecorderRef.current = null;
     if (!active) {
-      void activeAudio?.stop();
+      const audioStop = stopAudioRecorder(activeAudio);
       setInterim("");
       setFallbackActive(false);
       setFailoverProbeState("idle");
       clearCaptureHealth();
       updateStatus("idle");
+      await audioStop;
       return;
     }
     updateStatus("stopping");
@@ -2119,7 +2146,7 @@ export function useClassroom() {
       try {
         await Promise.allSettled([
           active.stop(),
-          activeAudio?.stop() ?? Promise.resolve(),
+          stopAudioRecorder(activeAudio),
         ]);
       } finally {
         if (recorder.current === active) recorder.current = null;
@@ -2967,32 +2994,35 @@ export function useClassroom() {
           const shouldRetainAudio =
             params.retainLocalAudio ?? settingsRef.current.retainLocalAudio;
           const audioStore = shouldRetainAudio ? getClassroomAudioStore() : null;
-          const initialAudioDurationMs = Math.max(
-            0,
-            Math.round((getDurationSeconds() ?? 0) * 1000),
-          );
+          let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
-          const audioRetentionOp: Promise<void> = audioStore
-            ? audioStore
-                .saveMediaBlob({
-                  classroomId,
-                  blob: params.file,
-                  source: "import",
-                  fileName: params.file.name,
-                  mimeType: params.file.type,
-                  durationMs: initialAudioDurationMs,
-                  timelineStartMs: baseOffsetMs,
-                  append: isAppendingToCurrent,
-                })
-                .then((res) => {
-                  if (res.ok) {
-                    retainedSessionIndex = res.sessionIndex ?? 0;
-                  } else if (res.reason === "quota" || res.reason === "limit") {
-                    setAudioStorageWarning(res.message);
-                  }
-                })
-                .catch(() => undefined)
-            : Promise.resolve();
+          let audioRetentionOp: Promise<void> | null = null;
+          const startAudioRetention = () => {
+            if (!audioStore || audioRetentionOp) return;
+            savedAudioDurationMs = Math.max(
+              0,
+              Math.round((getDurationSeconds() ?? 0) * 1000),
+            );
+            audioRetentionOp = audioStore
+              .saveMediaBlob({
+                classroomId,
+                blob: params.file,
+                source: "import",
+                fileName: params.file.name,
+                mimeType: params.file.type,
+                durationMs: savedAudioDurationMs,
+                timelineStartMs: baseOffsetMs,
+                append: isAppendingToCurrent,
+              })
+              .then((res) => {
+                if (res.ok) {
+                  retainedSessionIndex = res.sessionIndex ?? 0;
+                } else if (res.reason === "quota" || res.reason === "limit") {
+                  setAudioStorageWarning(res.message);
+                }
+              })
+              .catch(() => undefined);
+          };
           const translator = semanticFor(classroomId);
 
           return {
@@ -3000,6 +3030,7 @@ export function useClassroom() {
             transcribeConfig: () => ({
               geminiKey: settingsRef.current.geminiKey,
               chunkModel: settingsRef.current.chunkModel,
+              customVocabulary: settingsRef.current.customVocabulary,
             }),
             onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
               const lastOffset = maxSegmentOffset(segmentsRef.current);
@@ -3012,6 +3043,7 @@ export function useClassroom() {
               );
               const parts = splitFinalizedUtterance(text, nextOffset);
               if (!parts.length) return;
+              startAudioRetention();
               const finalOffset = parts[parts.length - 1].offset_ms;
               setElapsedBoundary(finalOffset);
               updateSegments((rows) => [...rows, ...parts]);
@@ -3081,13 +3113,14 @@ export function useClassroom() {
               });
             },
             cleanup: async () => {
+              if (!audioRetentionOp) return;
               await audioRetentionOp;
               if (audioStore && retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),
                 );
-                if (finalDurationMs > initialAudioDurationMs) {
+                if (finalDurationMs > savedAudioDurationMs) {
                   await audioStore
                     .updateSessionDuration?.(
                       classroomId,
@@ -3365,7 +3398,6 @@ export function useClassroom() {
         result.segment.id,
         result.cleared_segment_ids,
       );
-      segmentsRevisionKnownRef.current = true;
       updateSegments((rows) =>
         applyLocalSegmentEdit(
           rows,
@@ -3373,42 +3405,91 @@ export function useClassroom() {
           result.segment.english,
           result.segment.chinese,
           result.cleared_segment_ids,
+          result.segment.manually_edited ?? true,
         ),
       );
       if (currentRef.current && currentRef.current.id === classroomId) {
-        const updated: Classroom = {
-          ...currentRef.current,
-          segments_revision: result.segments_revision,
-        };
-        currentRef.current = updated;
-        setCurrent(updated);
+        const localRev = currentRef.current.segments_revision ?? 0;
+        const nextRev = nextLocalSegmentsRevision(
+          localRev,
+          result.segments_revision,
+        );
+        if (nextRev === result.segments_revision) {
+          segmentsRevisionKnownRef.current = true;
+        } else if (result.segments_revision > localRev) {
+          segmentsRevisionKnownRef.current = false;
+        }
+        advanceLocalSegmentsRevision(classroomId, result.segments_revision);
       }
     },
-    [markSegmentEdited, purgePendingForEditedSegments, updateSegments],
+    [
+      advanceLocalSegmentsRevision,
+      markSegmentEdited,
+      purgePendingForEditedSegments,
+      updateSegments,
+    ],
   );
-  const refreshSegmentsForConflict = useCallback(async () => {
-    const active = currentRef.current;
-    if (!active || demoRef.current) return null;
-    const full = await readFullClassroom(active.id);
-    if (currentRef.current?.id !== active.id) return null;
-    segmentsRevisionKnownRef.current = true;
-    const pending = pendingForClassroom(active.id);
-    pruneSupersededPending(active.id, full.segments, pending);
-    const mergedSegments = mergePendingSegments(full.segments, pending);
-    updateSegments(() => mergedSegments);
-    const updatedClassroom: Classroom = {
-      ...currentRef.current,
-      title: full.classroom.title,
-      segments_revision: full.classroom.segments_revision ?? 0,
-    };
-    currentRef.current = updatedClassroom;
-    setCurrent(updatedClassroom);
-    applyAnalyses(full.analyses);
-    return {
-      segmentsRevision: updatedClassroom.segments_revision ?? 0,
-      segments: displaySegments(mergedSegments),
-    };
-  }, [applyAnalyses, pendingForClassroom, pruneSupersededPending, updateSegments]);
+  const refreshSegmentsForConflict = useCallback(
+    async (conflictSegmentId?: string) => {
+      const active = currentRef.current;
+      if (!active || demoRef.current) return null;
+      const idleBeforeFetch = isIdleForSegmentSync();
+      const full = await readFullClassroom(active.id);
+      if (currentRef.current?.id !== active.id) return null;
+      const localRev = currentRef.current.segments_revision ?? 0;
+      const fetchedRev = full.classroom.segments_revision ?? 0;
+      if (fetchedRev < localRev) return null;
+      if (idleBeforeFetch && isIdleForSegmentSync()) {
+        const pending = pendingForClassroom(active.id);
+        pruneSupersededPending(active.id, full.segments, pending);
+        const mergedSegments = mergePendingSegments(full.segments, pending);
+        updateSegments(() => mergedSegments);
+        segmentsRevisionKnownRef.current = true;
+        const updatedClassroom: Classroom = {
+          ...currentRef.current,
+          title: full.classroom.title,
+          segments_revision: fetchedRev,
+        };
+        currentRef.current = updatedClassroom;
+        setCurrent(updatedClassroom);
+        applyAnalyses(full.analyses);
+        return {
+          segmentsRevision: fetchedRev,
+          segments: displaySegments(mergedSegments),
+        };
+      }
+      let reconciledSegments: Segment[] = segmentsRef.current;
+      updateSegments((rows) => {
+        reconciledSegments = reconcileConflictSegment(
+          rows,
+          full.segments,
+          conflictSegmentId,
+        );
+        return reconciledSegments;
+      });
+      segmentsRevisionKnownRef.current = false;
+      if (full.classroom.title !== currentRef.current.title) {
+        const updatedClassroom: Classroom = {
+          ...currentRef.current,
+          title: full.classroom.title,
+          segments_revision: localRev,
+        };
+        currentRef.current = updatedClassroom;
+        setCurrent(updatedClassroom);
+      }
+      return {
+        segmentsRevision: undefined,
+        segments: displaySegments(reconciledSegments),
+      };
+    },
+    [
+      applyAnalyses,
+      isIdleForSegmentSync,
+      pendingForClassroom,
+      pruneSupersededPending,
+      updateSegments,
+    ],
+  );
   return {
     settings,
     setSettings,

@@ -76,6 +76,7 @@ const bilingualRowUrl = await compileTsToDataUrl(
 const {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  reconcileConflictSegment,
   revertOptimisticSegmentEdit,
   buildRetranslateContext,
   resolveNextEditableTarget,
@@ -248,6 +249,26 @@ test("buildRetranslateContext separates translated context from untranslated loo
   assert.ok(
     oversizedCtx.context.length +
       JSON.stringify(oversizedCtx.lookback).length <=
+      11000,
+  );
+
+  // Glossary serialized size is subtracted from the shared 11,000-char budget.
+  const largeGlossary = "T".repeat(1024);
+  const glossarySegments = [
+    { id: "g1", offset_ms: 0, english: "A".repeat(5200), chinese: "甲" },
+    { id: "g2", offset_ms: 1000, english: "B".repeat(5200), chinese: "乙" },
+    { id: "g3", offset_ms: 2000, english: "Target", chinese: "目标" },
+  ];
+  const withGlossaryCtx = buildRetranslateContext(
+    glossarySegments,
+    "g3",
+    largeGlossary,
+  );
+  assert.equal(withGlossaryCtx.context, `${"B".repeat(5200)} => 乙`);
+  assert.ok(
+    withGlossaryCtx.context.length +
+      JSON.stringify(withGlossaryCtx.lookback).length +
+      JSON.stringify(largeGlossary).length <=
       11000,
   );
 });
@@ -1402,6 +1423,174 @@ test("FastTranslator.invalidate suppresses delayed draft resolution, delayed dra
   }
 });
 
+test("requestSegmentRetranslation forwards trimmed customVocabulary as glossary and omits whitespace-only values", async () => {
+  const captured = [];
+  const captureClientUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `export async function api(path, init) {
+         globalThis.__capturedRetranslateCalls.push({ path, init, body: JSON.parse(init.body) });
+         return { translation: "反向传播计算梯度。" };
+       }`,
+    ).toString("base64");
+  const captureSegmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
+    ['"./classroom-client"', JSON.stringify(captureClientUrl)],
+    ['"./connection-preferences"', JSON.stringify(stubPrefsUrl)],
+    ['"./translation-config"', JSON.stringify(stubConfigUrl)],
+  ]);
+  const { requestSegmentRetranslation } = await import(captureSegmentEditUrl);
+
+  const segments = [
+    { id: "s1", offset_ms: 0, english: "First sentence.", chinese: "第一句。" },
+    { id: "s2", offset_ms: 1000, english: "Backpropagation computes gradients.", chinese: "" },
+  ];
+  const baseSettings = {
+    deepseekKey: "",
+    translationKeys: [],
+    translationModel: "deepseek-chat",
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+
+  globalThis.__capturedRetranslateCalls = captured;
+  try {
+    await requestSegmentRetranslation({
+      classroomId: "cls-1",
+      text: "Backpropagation computes gradients.",
+      segments,
+      segmentId: "s2",
+      settings: {
+        ...baseSettings,
+        customVocabulary: "  backpropagation = 反向传播  ",
+      },
+    });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].path, "/api/translate");
+    assert.equal(captured[0].body.glossary, "backpropagation = 反向传播");
+
+    await requestSegmentRetranslation({
+      classroomId: "cls-1",
+      text: "Backpropagation computes gradients.",
+      segments,
+      segmentId: "s2",
+      settings: {
+        ...baseSettings,
+        customVocabulary: "   \n\t  ",
+      },
+    });
+    assert.equal(captured.length, 2);
+    assert.equal(captured[1].path, "/api/translate");
+    assert.equal("glossary" in captured[1].body, false);
+  } finally {
+    delete globalThis.__capturedRetranslateCalls;
+  }
+});
+
+test("useSegmentEditor triggerRetranslate carries customVocabulary through settings and omits whitespace-only glossary", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const translateBodies = [];
+  setApiHandler(async (path, init) => {
+    const body = JSON.parse(init.body);
+    if (path === "/api/translate") {
+      translateBodies.push(body);
+      return { translation: "反向传播计算梯度。" };
+    }
+    if (init.method === "PATCH") {
+      return {
+        segment: {
+          id: "seg-a",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 3,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Old English.",
+      chinese: "旧中文。",
+      translation_group: [],
+    },
+  ];
+  let customVocabulary = "  backpropagation = 反向传播  ";
+
+  const makeOptions = () => ({
+    classroomId: "cls-1",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "deepseek-chat",
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      translationThinking: false,
+      translationThinkingControl: false,
+      customVocabulary,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {};
+    },
+    onCommitSuccess: (_classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(makeOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Backpropagation computes gradients.");
+  editor = render(makeOptions());
+  assert.equal(await editor.commitEdit(), true);
+  editor = render(makeOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-a");
+
+  await editor.triggerRetranslate();
+  assert.equal(translateBodies.length, 1);
+  assert.equal(translateBodies[0].glossary, "backpropagation = 反向传播");
+
+  customVocabulary = "   \n  ";
+  editor = render(makeOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Backpropagation computes exact gradients.");
+  editor = render(makeOptions());
+  assert.equal(await editor.commitEdit(), true);
+  editor = render(makeOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-a");
+
+  await editor.triggerRetranslate();
+  assert.equal(translateBodies.length, 2);
+  assert.equal("glossary" in translateBodies[1], false);
+});
+
 test("app/page.tsx applies active-edit guard to importing into a new classroom", async () => {
   const pageSource = await readFile(
     new URL("../app/page.tsx", import.meta.url),
@@ -1604,6 +1793,260 @@ test("computeCaretOffsetFromClick supports caretRangeFromPoint and container chi
       assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 10);
     },
   );
+});
+
+test("reconcileConflictSegment updates only conflicted segment and its translation_group while preserving in-flight and post-snapshot live segments", () => {
+  const local = [
+    {
+      id: "s0",
+      offset_ms: 500,
+      english: "Intro.",
+      chinese: "引言。",
+      translation_group: [],
+    },
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "Part one",
+      chinese: "第一部分",
+      translation_group: ["s1", "s1b"],
+    },
+    {
+      id: "s1b",
+      offset_ms: 1200,
+      english: "part two.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "In-flight untranslated live speech.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s3",
+      offset_ms: 3000,
+      english: "Post-snapshot acknowledged live speech.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const server = [
+    {
+      id: "s0",
+      offset_ms: 500,
+      english: "Intro edited in another window.",
+      chinese: "其他窗口改过的引言。",
+      translation_group: [],
+    },
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "Part one, part two (server).",
+      chinese: "第一、二部分（服务端）。",
+      translation_group: ["s1", "s1b"],
+    },
+    {
+      id: "s1b",
+      offset_ms: 1200,
+      english: "",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "In-flight untranslated live speech.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const reconciled = reconcileConflictSegment(local, server, "s1");
+  assert.equal(reconciled.length, 5);
+  // Unrelated s0 is untouched during scoped live conflict reconciliation.
+  assert.equal(reconciled[0].english, "Intro.");
+  // Conflicted group (s1, s1b) is updated from server.
+  assert.equal(reconciled[1].english, "Part one, part two (server).");
+  assert.equal(reconciled[1].chinese, "第一、二部分（服务端）。");
+  assert.equal(reconciled[2].english, "");
+  // In-flight untranslated s2 stays untouched without translationError: true.
+  assert.equal(reconciled[3].id, "s2");
+  assert.equal(reconciled[3].chinese, "");
+  assert.equal(reconciled[3].translationError, undefined);
+  // Newly acknowledged s3 absent from server snapshot is preserved.
+  assert.equal(reconciled[4].id, "s3");
+  assert.equal(reconciled[4].english, "Post-snapshot acknowledged live speech.");
+  assert.equal(reconciled[4].translationError, undefined);
+
+  // Cross-window merge: server merged s1 into s0's translation_group.
+  const localUngrouped = [
+    { id: "s0", offset_ms: 500, english: "First", chinese: "第一", translation_group: [] },
+    { id: "s1", offset_ms: 1000, english: "Second", chinese: "第二", translation_group: [] },
+    { id: "s2", offset_ms: 2000, english: "Live", chinese: "", translation_group: [] },
+  ];
+  const serverMerged = [
+    {
+      id: "s0",
+      offset_ms: 500,
+      english: "First",
+      chinese: "第一和第二",
+      translation_group: ["s0", "s1"],
+    },
+    { id: "s1", offset_ms: 1000, english: "Second", chinese: "", translation_group: [] },
+  ];
+  const reconciledMerge = reconcileConflictSegment(
+    localUngrouped,
+    serverMerged,
+    "s1",
+  );
+  assert.deepEqual(reconciledMerge[0].translation_group, ["s0", "s1"]);
+  assert.equal(reconciledMerge[1].chinese, "");
+  assert.equal(reconciledMerge[2].id, "s2");
+  assert.equal(reconciledMerge[2].translationError, undefined);
+  const displayedMerge = displaySegments(reconciledMerge);
+  assert.equal(displayedMerge.find((row) => row.id === "s1"), undefined);
+});
+
+test("useSegmentEditor omits expected_segments_revision on commitEdit, retryCommit, and triggerRetranslate and passes segmentId to onRefreshOnConflict", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchBodies = [];
+  const refreshCalls = [];
+  let failNextPatch409 = true;
+
+  setApiHandler(async (path, init) => {
+    if (path === "/api/translate") {
+      return { translation: "重新翻译的中文。" };
+    }
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      patchBodies.push(body);
+      if (failNextPatch409) {
+        failNextPatch409 = false;
+        throw { status: 409, message: "该段译文已在其他窗口更新，请刷新后重试保存。" };
+      }
+      return {
+        segment: {
+          id: "seg-1",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 12,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "Old English.",
+      chinese: "旧译文。",
+      translation_group: [],
+    },
+  ];
+
+  const baseOptions = () => ({
+    classroomId: "cls-1",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 99,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        if (!applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          classroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: (_classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async (segmentId) => {
+      refreshCalls.push(segmentId);
+      rawSegments = [
+        {
+          id: "seg-1",
+          offset_ms: 1000,
+          english: "Old English.",
+          chinese: "其他窗口新译文。",
+          translation_group: [],
+        },
+      ];
+      return {
+        segmentsRevision: 11,
+        segments: displaySegments(rawSegments),
+      };
+    },
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("New English.");
+  editor = render(baseOptions());
+
+  // 1. Initial commitEdit -> omits expected_segments_revision, hits 409.
+  assert.equal(await editor.commitEdit(), false);
+  editor = render(baseOptions());
+  assert.equal(editor.activeEdit?.error?.status, 409);
+
+  // 2. retryCommit -> passes segmentId to onRefreshOnConflict, omits expected_segments_revision.
+  assert.equal(await editor.retryCommit(), true);
+  editor = render(baseOptions());
+  assert.deepEqual(refreshCalls, ["seg-1"]);
+
+  // 3. triggerRetranslate -> omits expected_segments_revision.
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-1");
+  await editor.triggerRetranslate();
+  editor = render(baseOptions());
+
+  assert.equal(patchBodies.length, 3);
+  for (const body of patchBodies) {
+    assert.equal(
+      "expected_segments_revision" in body,
+      false,
+      "Single-segment PATCH must not send classroom-wide expected_segments_revision",
+    );
+  }
+  assert.equal(patchBodies[0].expected_english, "Old English.");
+  assert.equal(patchBodies[0].expected_chinese, "旧译文。");
+  assert.equal(patchBodies[1].expected_english, "Old English.");
+  assert.equal(patchBodies[1].expected_chinese, "其他窗口新译文。");
+  assert.equal(patchBodies[2].expected_english, "New English.");
+  assert.equal(patchBodies[2].expected_chinese, "其他窗口新译文。");
 });
 
 test("useSegmentEditor startEdit calls markSegmentEdited with follower IDs and commitEdit re-checks canEditSegment before sending PATCH", async () => {
@@ -1811,4 +2254,3 @@ test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, 
   assert.equal(ok, true);
   assert.equal(cancelCalls.length, 3);
 });
-

@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const asModule = (code) =>
@@ -905,6 +908,20 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -932,6 +949,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
@@ -1636,6 +1654,20 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(realInlineRenameUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -1663,6 +1695,7 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
@@ -2059,6 +2092,20 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -2086,6 +2133,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
     .replaceAll('"@/lib/classroom-client"', JSON.stringify(clientShimUrl))
+    .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
@@ -3890,6 +3938,800 @@ test("readFullClassroom defaults to limit=400 (8 requests for 3,000 segments), c
   } finally {
     Array.prototype.slice = origSlice;
     globalThis.fetch = origFetch;
+  }
+});
+
+test("RecordDetail edit and retranslation paths do not advance cached segments_revision across gaps so pre-export refresh recovers concurrently inserted SQLite rows", async () => {
+  const { createElement: h, act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const reactUrl = import.meta.resolve("react");
+  const lucideUrl = import.meta.resolve("lucide-react");
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+  );
+
+  // Build an in-memory SQLite database with all real migrations applied.
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  const migrationFiles = (
+    await readdir(path.join(repoRoot, "drizzle"))
+  )
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of migrationFiles) {
+    const sql = await readFile(path.join(repoRoot, "drizzle", file), "utf8");
+    for (const stmt of sql.split("--> statement-breakpoint")) {
+      const trimmed = stmt.trim();
+      if (trimmed) sqlite.exec(trimmed);
+    }
+  }
+
+  function createD1Adapter(dbInstance) {
+    function prepare(sql) {
+      return {
+        _sql: sql,
+        _params: [],
+        bind(...params) {
+          this._params = params;
+          return this;
+        },
+        async first() {
+          const row = dbInstance.prepare(this._sql).get(...this._params);
+          return row ?? null;
+        },
+        async all() {
+          const results = dbInstance.prepare(this._sql).all(...this._params);
+          return { results };
+        },
+        async run() {
+          const info = dbInstance.prepare(this._sql).run(...this._params);
+          return { meta: { changes: Number(info.changes) } };
+        },
+      };
+    }
+    return {
+      prepare,
+      async batch(stmts) {
+        const results = [];
+        dbInstance.exec("BEGIN");
+        try {
+          for (const s of stmts) {
+            const isWrite = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+              s._sql,
+            );
+            if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+              results.push({
+                results: dbInstance.prepare(s._sql).all(...s._params),
+              });
+            } else {
+              const info = dbInstance.prepare(s._sql).run(...s._params);
+              results.push({ meta: { changes: Number(info.changes) } });
+            }
+          }
+          dbInstance.exec("COMMIT");
+        } catch (error) {
+          dbInstance.exec("ROLLBACK");
+          throw error;
+        }
+        return results;
+      },
+    };
+  }
+
+  const prevTestDb = globalThis.__TEST_RECORD_DETAIL_SQLITE_DB__;
+  globalThis.__TEST_RECORD_DETAIL_SQLITE_DB__ = createD1Adapter(sqlite);
+  const storeServerStubUrl = asModule(`
+    export class HttpError extends Error {
+      constructor(status, message) { super(message); this.status = status; }
+    }
+    export function db() { return globalThis.__TEST_RECORD_DETAIL_SQLITE_DB__; }
+  `);
+  const storeCode = (await compileTs("../lib/classroom-store.ts"))
+    .replaceAll('"./server"', JSON.stringify(storeServerStubUrl))
+    .replaceAll("'./server'", JSON.stringify(storeServerStubUrl))
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
+  const store = await import(asModule(storeCode));
+
+  const owner = "owner-gap-test";
+  const created = await store.createClassroom(owner, "SQLite Gap Regression");
+  const classroomId = created.id;
+  await store.saveSegments(owner, classroomId, [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Original alpha.",
+      chinese: "原始甲",
+    },
+  ]);
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevFetch = globalThis.fetch;
+
+  const { fakeWindow, fakeDoc, FakeElement, FakeIFrameElement } =
+    createFakeDom();
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.requestAnimationFrame = (cb) => {
+    cb(0);
+    return 1;
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url) === "/api/config") {
+      return jsonResponse({ gemini: false, deepseek: true });
+    }
+    throw new Error(`Unexpected fetch: ${String(url)}`);
+  };
+
+  const patchBodies = [];
+  const pollLog = [];
+  let fullReadCount = 0;
+  let capturedTranscriptProps = null;
+  let capturedExportDialogProps = null;
+
+  globalThis.__testRecordDetailGap = {
+    setTranscriptProps(props) {
+      capturedTranscriptProps = props;
+    },
+    setExportDialogProps(props) {
+      capturedExportDialogProps = props;
+    },
+    async api(reqPath, options) {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      if (method === "POST" && reqPath === "/api/translate") {
+        return {
+          translation: "重译后的甲",
+          fidelityPassed: true,
+        };
+      }
+      const patchMatch = reqPath.match(
+        /^\/api\/classrooms\/([^/]+)\/segments\/([^/?]+)$/,
+      );
+      if (method === "PATCH" && patchMatch) {
+        const [, rawCid, rawSegId] = patchMatch;
+        patchBodies.push({
+          classroomId: decodeURIComponent(rawCid),
+          segmentId: decodeURIComponent(rawSegId),
+          body,
+        });
+        try {
+          return await store.updateSegment(
+            owner,
+            decodeURIComponent(rawCid),
+            decodeURIComponent(rawSegId),
+            body,
+          );
+        } catch (err) {
+          throw new ApiError(err.status ?? 500, err.message);
+        }
+      }
+      throw new Error(`Unexpected api call: ${method} ${reqPath}`);
+    },
+    async readFull(reqId) {
+      fullReadCount += 1;
+      const full = await store.readClassroom(owner, reqId);
+      return {
+        classroom: full.classroom,
+        segments: full.segments,
+        analyses: full.analyses,
+        nextCursor: null,
+      };
+    },
+    async refresh(params) {
+      return refreshClassroomIfStale({
+        ...params,
+        pollFn: async (pollPath) => {
+          const parsed = new URL(pollPath, "http://127.0.0.1");
+          const known = {
+            revision: Number(parsed.searchParams.get("knownRevision") ?? "0"),
+            segmentsRevision: parsed.searchParams.has("knownSegmentsRevision")
+              ? Number(parsed.searchParams.get("knownSegmentsRevision"))
+              : undefined,
+            analysisCount: Number(
+              parsed.searchParams.get("knownAnalysisCount") ?? "0",
+            ),
+            latestAnalysisId:
+              parsed.searchParams.get("knownLatestAnalysisId") ?? "",
+          };
+          const response = await store.readClassroomPoll(
+            owner,
+            classroomId,
+            known,
+          );
+          pollLog.push({
+            path: pollPath,
+            knownSegmentsRevision: known.segmentsRevision,
+            unchanged: Boolean(response && response.unchanged === true),
+          });
+          return response;
+        },
+        readFullFn: (reqId) => globalThis.__testRecordDetailGap.readFull(reqId),
+      });
+    },
+  };
+
+  const wiredClientShimUrl = asModule(`
+    export class ApiError extends Error {
+      constructor(status, message, meta) {
+        super(message);
+        this.status = status;
+        this.code = typeof meta === "object" && meta ? meta.code : undefined;
+      }
+    }
+    export function api(reqPath, options) {
+      return globalThis.__testRecordDetailGap.api(reqPath, options);
+    }
+    export function readFullClassroom(id, signal, options) {
+      return globalThis.__testRecordDetailGap.readFull(id, signal, options);
+    }
+    export function refreshClassroomIfStale(params) {
+      return globalThis.__testRecordDetailGap.refresh(params);
+    }
+    export function downloadClassroom() {}
+    export function isAuthRecoveryError(error) {
+      return Boolean(error && error.status === 401);
+    }
+    export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
+      if (error && typeof error === "object") {
+        return {
+          message:
+            typeof error.message === "string" && error.message
+              ? error.message
+              : fallback,
+          status: typeof error.status === "number" ? error.status : undefined,
+        };
+      }
+      return { message: typeof error === "string" && error ? error : fallback };
+    }
+  `);
+
+  const zodUrl = import.meta.resolve("zod");
+  const translationConfigUrl = asModule(
+    (await compileTs("../lib/translation-config.ts")).replaceAll(
+      '"zod"',
+      JSON.stringify(zodUrl),
+    ),
+  );
+  const connectionPreferencesUrl = asModule(
+    (await compileTs("../lib/connection-preferences.ts")).replaceAll(
+      '"./translation-config"',
+      JSON.stringify(translationConfigUrl),
+    ),
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('"./classroom-client"', JSON.stringify(wiredClientShimUrl))
+      .replaceAll(
+        '"./connection-preferences"',
+        JSON.stringify(connectionPreferencesUrl),
+      )
+      .replaceAll(
+        '"./translation-config"',
+        JSON.stringify(translationConfigUrl),
+      )
+      .replaceAll('"./classroom-types"', JSON.stringify(typesUrl)),
+  );
+  const realUseSegmentEditorUrl = asModule(
+    (await compileTs("../hooks/use-segment-editor.ts"))
+      .replaceAll('"react"', JSON.stringify(reactUrl))
+      .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+      .replaceAll('"@/lib/segment-edit"', JSON.stringify(realSegmentEditUrl))
+      .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl)),
+  );
+  const nextNavShimUrl = asModule(
+    `export function useParams() { return { id: ${JSON.stringify(classroomId)} }; }`,
+  );
+  const linkShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export default function Link({ children, href, ...rest }) {
+      return React.createElement("a", { href, ...rest }, children);
+    }
+  `);
+  const switchShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Switch({ checked, onCheckedChange }) {
+      return React.createElement("button", { type: "button", onClick: () => onCheckedChange(!checked) });
+    }
+  `);
+  const dialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Dialog({ open, children }) { return open ? React.createElement("div", null, children) : null; }
+    export function DialogContent({ children }) { return React.createElement("div", null, children); }
+  `);
+  const exportDialogShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function ClassroomExportDialog(props) {
+      globalThis.__testRecordDetailGap.setExportDialogProps(props);
+      return props.open ? React.createElement("div", { "data-export-open": "true" }) : null;
+    }
+  `);
+  const transcriptListShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function TranscriptList(props) {
+      globalThis.__testRecordDetailGap.setTranscriptProps(props);
+      return React.createElement("div", { "data-testid": "transcript-list" });
+    }
+  `);
+  const connectionSettingsShimUrl = asModule(
+    "export function ConnectionSettings() { return null; }",
+  );
+  const copyTranscriptShimUrl = asModule(
+    "export function CopyTranscriptButton() { return null; }",
+  );
+  const inlineTitleRenameShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function InlineTitleRename({ children }) { return React.createElement("div", null, children); }
+  `);
+  const mcpDialogShimUrl = asModule(
+    "export function McpSummaryDialog() { return null; }",
+  );
+  const summaryMarkdownShimUrl = asModule(
+    "export function SummaryMarkdown() { return null; }",
+  );
+  const summaryPanelActionsShimUrl = asModule(
+    "export function SummaryActionControls() { return null; }",
+  );
+  const transcriptSearchBarShimUrl = asModule(
+    "export function TranscriptSearchBar() { return null; }",
+  );
+  const notesEditorShimUrl = asModule(
+    "export function NotesEditor() { return null; }",
+  );
+  const recoveryBannerShimUrl = asModule(
+    "export function RecoveryBanner() { return null; }",
+  );
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) { return React.createElement("div", null, children); }
+  `);
+  const notesHookShimUrl = asModule(`
+    const stableLoadClassroom = () => {};
+    const stableHasPendingWork = () => false;
+    const stableNoop = () => {};
+    const stableAsyncTrue = async () => true;
+    const stableNotes = {
+      draft: "",
+      saving: false,
+      savedAt: null,
+      error: null,
+      conflict: null,
+      hasPendingWork: stableHasPendingWork,
+      loadClassroom: stableLoadClassroom,
+      setDraft: stableNoop,
+      flush: stableAsyncTrue,
+      retryPending: stableAsyncTrue,
+      acceptRemote: stableNoop,
+      overwriteRemote: stableAsyncTrue,
+      dismissError: stableNoop,
+      syncFromServer: stableNoop,
+    };
+    export function useNotesAutosave() {
+      return stableNotes;
+    }
+  `);
+  const classroomSummaryHookShimUrl = asModule(`
+    export function useClassroomSummary() {
+      return {
+        generating: false,
+        streamText: "",
+        error: null,
+        generate: async () => {},
+        stop() {},
+        dismissError() {},
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = {
+      geminiKey: "",
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "deepseek-chat",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    };
+  `);
+  const reauthUrl = asModule(
+    "export async function reauthenticateInline() { return { ok: true }; }",
+  );
+  const transcriptSearchUrl = asModule(
+    (await compileTs("../lib/transcript-search.ts")).replaceAll(
+      "@/lib/summary-markdown",
+      summaryMarkdownLibUrl,
+    ),
+  );
+  const recordAudioPlayerHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        dismissWarning() {},
+        togglePlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+        },
+      };
+    }
+  `);
+  const recordAudioPlayerShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
+
+  let pageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  pageSource = pageSource
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
+    .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll(
+      '"@/components/record-audio-player"',
+      JSON.stringify(recordAudioPlayerShimUrl),
+    )
+    .replaceAll(
+      '"@/hooks/use-record-audio-player"',
+      JSON.stringify(recordAudioPlayerHookShimUrl),
+    )
+    .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
+    .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
+    .replaceAll(
+      '"@/components/classroom-export-dialog"',
+      JSON.stringify(exportDialogShimUrl),
+    )
+    .replaceAll(
+      '"@/components/connection-settings"',
+      JSON.stringify(connectionSettingsShimUrl),
+    )
+    .replaceAll(
+      '"@/components/copy-transcript-button"',
+      JSON.stringify(copyTranscriptShimUrl),
+    )
+    .replaceAll(
+      '"@/components/inline-title-rename"',
+      JSON.stringify(inlineTitleRenameShimUrl),
+    )
+    .replaceAll(
+      '"@/components/mcp-summary-dialog"',
+      JSON.stringify(mcpDialogShimUrl),
+    )
+    .replaceAll(
+      '"@/components/summary-markdown"',
+      JSON.stringify(summaryMarkdownShimUrl),
+    )
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(summaryMarkdownLibUrl),
+    )
+    .replaceAll(
+      '"@/components/summary-panel-actions"',
+      JSON.stringify(summaryPanelActionsShimUrl),
+    )
+    .replaceAll(
+      '"@/components/transcript-search-bar"',
+      JSON.stringify(transcriptSearchBarShimUrl),
+    )
+    .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
+    .replaceAll(
+      '"@/components/recovery-banner"',
+      JSON.stringify(recoveryBannerShimUrl),
+    )
+    .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
+    .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-classroom-summary"',
+      JSON.stringify(classroomSummaryHookShimUrl),
+    )
+    .replaceAll(
+      '"@/hooks/use-segment-editor"',
+      JSON.stringify(realUseSegmentEditorUrl),
+    )
+    .replaceAll('"@/lib/segment-edit"', JSON.stringify(realSegmentEditUrl))
+    .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
+    .replaceAll(
+      '"@/lib/connection-preferences"',
+      JSON.stringify(connectionPreferencesUrl),
+    )
+    .replaceAll(
+      '"@/components/transcript-list"',
+      JSON.stringify(transcriptListShimUrl),
+    )
+    .replaceAll('"@/lib/classroom-client"', JSON.stringify(wiredClientShimUrl))
+    .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
+    .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
+    .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
+
+  const { default: RecordDetail } = await import(
+    asModule(
+      `import React from ${JSON.stringify(reactUrl)};\n` +
+        ts.transpileModule(pageSource, {
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ES2022,
+            jsx: ts.JsxEmit.React,
+          },
+        }).outputText,
+    ),
+  );
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  const findExportButton = () =>
+    findAll(
+      container,
+      (el) => el.tagName === "BUTTON" && el.textContent.trim() === "导出",
+    )[0];
+
+  try {
+    await act(async () => {
+      root = createRoot(container);
+      root.render(h(RecordDetail));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(fullReadCount, 1);
+    assert.deepEqual(
+      capturedTranscriptProps.segments.map((s) => s.id),
+      ["seg-a"],
+      "RecordDetail initially loads only segment A at v1",
+    );
+
+    // 1. Another client inserts segment B at segments_revision = 2.
+    const insertB = await store.saveSegments(owner, classroomId, [
+      {
+        id: "seg-b",
+        offset_ms: 2000,
+        english: "Concurrent beta.",
+        chinese: "并发乙",
+      },
+    ]);
+    assert.equal(insertB.segments_revision, 2);
+
+    // 2. Record detail edits segment A -> succeeds at v3 without expected_segments_revision.
+    await act(async () => {
+      const segA = capturedTranscriptProps.segments.find(
+        (s) => s.id === "seg-a",
+      );
+      capturedTranscriptProps.segmentEditor.startEdit(segA, "english", null);
+    });
+    await act(async () => {
+      capturedTranscriptProps.segmentEditor.updateDraft("Edited alpha.");
+    });
+    let commitOk = false;
+    await act(async () => {
+      commitOk = await capturedTranscriptProps.segmentEditor.commitEdit();
+    });
+    assert.equal(commitOk, true, "editing untouched segment A must succeed despite concurrent insert B");
+    assert.equal(patchBodies.length, 1);
+    assert.equal(
+      "expected_segments_revision" in patchBodies[0].body,
+      false,
+      "edit PATCH must omit global expected_segments_revision",
+    );
+    assert.equal(patchBodies[0].body.expected_english, "Original alpha.");
+    assert.equal(patchBodies[0].body.expected_chinese, "原始甲");
+    assert.ok(
+      capturedTranscriptProps.segmentEditor.retranslatePrompt,
+      "editing English should open the retranslate prompt for seg-a",
+    );
+
+    // 3. Export after edit gap: pre-export refresh must poll with v1 (not v3), reload, and export both A and B.
+    const exportBtn1 = findExportButton();
+    assert.ok(exportBtn1, "export button must be rendered");
+    await act(async () => {
+      exportBtn1.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(pollLog.length, 1);
+    assert.equal(
+      pollLog[0].knownSegmentsRevision,
+      1,
+      "gap edit (v1 -> v3) must not advance cached segments_revision to 3",
+    );
+    assert.equal(
+      pollLog[0].unchanged,
+      false,
+      "SQLite poll with knownSegmentsRevision=1 must detect server v3",
+    );
+    assert.equal(fullReadCount, 2, "pre-export refresh must reload full classroom on gap");
+    assert.equal(capturedExportDialogProps.open, true);
+    assert.deepEqual(
+      capturedExportDialogProps.data.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+      })),
+      [
+        { id: "seg-a", english: "Edited alpha.", chinese: "原始甲" },
+        { id: "seg-b", english: "Concurrent beta.", chinese: "并发乙" },
+      ],
+      "export after edit must include both edited A and concurrently inserted B",
+    );
+
+    await act(async () => {
+      capturedExportDialogProps.onOpenChange(false);
+    });
+
+    // 4. Another client inserts segment C at segments_revision = 4.
+    const insertC = await store.saveSegments(owner, classroomId, [
+      {
+        id: "seg-c",
+        offset_ms: 4000,
+        english: "Concurrent gamma.",
+        chinese: "并发丙",
+      },
+    ]);
+    assert.equal(insertC.segments_revision, 4);
+
+    // 5. Record detail retranslates segment A -> succeeds at v5 without expected_segments_revision.
+    await act(async () => {
+      await capturedTranscriptProps.segmentEditor.triggerRetranslate();
+    });
+    assert.equal(patchBodies.length, 2);
+    assert.equal(
+      "expected_segments_revision" in patchBodies[1].body,
+      false,
+      "retranslation PATCH must omit global expected_segments_revision",
+    );
+    assert.equal(patchBodies[1].body.expected_english, "Edited alpha.");
+    assert.equal(patchBodies[1].body.expected_chinese, "原始甲");
+
+    // 6. Export after retranslation gap: pre-export refresh must poll with v3 (not v5), reload, and export A, B, and C.
+    const exportBtn2 = findExportButton();
+    await act(async () => {
+      exportBtn2.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(pollLog.length, 2);
+    assert.equal(
+      pollLog[1].knownSegmentsRevision,
+      3,
+      "gap retranslation (v3 -> v5) must not advance cached segments_revision to 5",
+    );
+    assert.equal(pollLog[1].unchanged, false);
+    assert.equal(fullReadCount, 3, "pre-export refresh must reload full classroom after retranslation gap");
+    assert.deepEqual(
+      capturedExportDialogProps.data.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+      })),
+      [
+        { id: "seg-a", english: "Edited alpha.", chinese: "重译后的甲" },
+        { id: "seg-b", english: "Concurrent beta.", chinese: "并发乙" },
+        { id: "seg-c", english: "Concurrent gamma.", chinese: "并发丙" },
+      ],
+      "export after retranslation must include retranslated A plus concurrently inserted B and C",
+    );
+
+    await act(async () => {
+      capturedExportDialogProps.onOpenChange(false);
+    });
+
+    // 7. Contiguous edit (no concurrent insert, v5 -> v6) advances cached segments_revision to 6 so export poll is unchanged:true.
+    await act(async () => {
+      const segA = capturedTranscriptProps.segments.find(
+        (s) => s.id === "seg-a",
+      );
+      capturedTranscriptProps.segmentEditor.startEdit(segA, "chinese", null);
+    });
+    await act(async () => {
+      capturedTranscriptProps.segmentEditor.updateDraft("手动修改甲");
+    });
+    await act(async () => {
+      const ok = await capturedTranscriptProps.segmentEditor.commitEdit();
+      assert.equal(ok, true);
+    });
+
+    const exportBtn3 = findExportButton();
+    await act(async () => {
+      exportBtn3.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(pollLog.length, 3);
+    assert.equal(
+      pollLog[2].knownSegmentsRevision,
+      6,
+      "contiguous edit (v5 -> v6) must advance cached segments_revision to 6",
+    );
+    assert.equal(pollLog[2].unchanged, true);
+    assert.equal(
+      fullReadCount,
+      3,
+      "contiguous edit must not trigger an unnecessary full classroom reload on export",
+    );
+    assert.deepEqual(
+      capturedExportDialogProps.data.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+      })),
+      [
+        { id: "seg-a", english: "Edited alpha.", chinese: "手动修改甲" },
+        { id: "seg-b", english: "Concurrent beta.", chinese: "并发乙" },
+        { id: "seg-c", english: "Concurrent gamma.", chinese: "并发丙" },
+      ],
+    );
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    sqlite.close();
+    delete globalThis.__testRecordDetailGap;
+    globalThis.__TEST_RECORD_DETAIL_SQLITE_DB__ = prevTestDb;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.fetch = prevFetch;
   }
 });
 

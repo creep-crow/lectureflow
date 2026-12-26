@@ -1,6 +1,15 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, type ReactNode } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import {
   parseSummaryMarkdown,
   type InlineNode,
@@ -23,6 +32,31 @@ type HighlightContext = {
   activeMatchIndex: number | null;
   counter: { current: number };
 };
+
+function findTimestampOffsetMs(
+  target: EventTarget | null,
+  boundary: EventTarget | null,
+): number | null {
+  let node = target as {
+    tagName?: string;
+    getAttribute?: (name: string) => string | null;
+    parentNode?: unknown;
+  } | null;
+  while (node && node !== boundary) {
+    if (
+      typeof node.getAttribute === "function" &&
+      node.tagName?.toUpperCase() === "BUTTON"
+    ) {
+      const raw = node.getAttribute("data-timestamp-ms");
+      if (raw !== null) {
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : null;
+      }
+    }
+    node = (node.parentNode as typeof node) ?? null;
+  }
+  return null;
+}
 
 function renderHighlightedText(
   text: string,
@@ -56,8 +90,8 @@ function renderHighlightedText(
 function renderInlineNodes(
   nodes: InlineNode[],
   keyPrefix: string,
-  onTimestampClick?: (offsetMs: number) => void,
-  activeTimestampMs?: number | null,
+  clickableTimestamps: boolean,
+  activeTimestampMs: number | null,
   highlight?: HighlightContext,
 ): ReactNode[] {
   return nodes.map((node, index) => {
@@ -83,7 +117,7 @@ function renderInlineNodes(
             {renderInlineNodes(
               node.children,
               key,
-              onTimestampClick,
+              clickableTimestamps,
               activeTimestampMs,
               highlight,
             )}
@@ -95,7 +129,7 @@ function renderInlineNodes(
             {renderInlineNodes(
               node.children,
               key,
-              onTimestampClick,
+              clickableTimestamps,
               activeTimestampMs,
               highlight,
             )}
@@ -103,26 +137,21 @@ function renderInlineNodes(
         );
       case "timestamp": {
         const isActive =
-          activeTimestampMs !== undefined &&
-          activeTimestampMs !== null &&
-          activeTimestampMs === node.offsetMs;
+          activeTimestampMs !== null && activeTimestampMs === node.offsetMs;
         const chipClass = isActive
           ? "summary-timestamp-chip is-active"
           : "summary-timestamp-chip";
         const labelNode = renderHighlightedText(node.label, key, highlight);
-        if (onTimestampClick) {
+        if (clickableTimestamps) {
           return (
             <button
               key={key}
               type="button"
               className={chipClass}
-              onMouseDown={(e) => {
-                if (e.button === 0) e.preventDefault();
-              }}
-              onClick={() => onTimestampClick(node.offsetMs)}
               aria-label={`跳转到 ${node.label}`}
               title={`跳转到课堂原文 ${node.label}`}
               data-segment-edit-control="true"
+              data-timestamp-ms={node.offsetMs}
             >
               {labelNode}
             </button>
@@ -141,8 +170,8 @@ function renderInlineNodes(
 function renderBlocks(
   blocks: MarkdownBlock[],
   keyPrefix: string,
-  onTimestampClick?: (offsetMs: number) => void,
-  activeTimestampMs?: number | null,
+  clickableTimestamps: boolean,
+  activeTimestampMs: number | null,
   highlight?: HighlightContext,
 ): ReactNode[] {
   return blocks.map((block, index) => {
@@ -152,7 +181,7 @@ function renderBlocks(
         const children = renderInlineNodes(
           block.children,
           key,
-          onTimestampClick,
+          clickableTimestamps,
           activeTimestampMs,
           highlight,
         );
@@ -189,7 +218,7 @@ function renderBlocks(
             {renderInlineNodes(
               block.children,
               key,
-              onTimestampClick,
+              clickableTimestamps,
               activeTimestampMs,
               highlight,
             )}
@@ -203,7 +232,7 @@ function renderBlocks(
                 {renderInlineNodes(
                   item,
                   `${key}-li${itemIndex}`,
-                  onTimestampClick,
+                  clickableTimestamps,
                   activeTimestampMs,
                   highlight,
                 )}
@@ -219,7 +248,7 @@ function renderBlocks(
                 {renderInlineNodes(
                   item,
                   `${key}-li${itemIndex}`,
-                  onTimestampClick,
+                  clickableTimestamps,
                   activeTimestampMs,
                   highlight,
                 )}
@@ -233,7 +262,7 @@ function renderBlocks(
             {renderBlocks(
               block.blocks,
               key,
-              onTimestampClick,
+              clickableTimestamps,
               activeTimestampMs,
               highlight,
             )}
@@ -258,7 +287,7 @@ function renderBlocks(
   });
 }
 
-export function SummaryMarkdown({
+export const SummaryMarkdown = memo(function SummaryMarkdown({
   content,
   className,
   onTimestampClick,
@@ -270,6 +299,8 @@ export function SummaryMarkdown({
   const rootRef = useRef<HTMLDivElement>(null);
   const blocks = useMemo(() => parseSummaryMarkdown(content), [content]);
   const trimmedQuery = searchQuery?.trim() ?? "";
+  const clickableTimestamps = Boolean(onTimestampClick);
+  const normalizedActiveTimestampMs = activeTimestampMs ?? null;
   const rootClass = className
     ? `summary-markdown ${className}`
     : "summary-markdown";
@@ -286,23 +317,58 @@ export function SummaryMarkdown({
     }
   }, [activeMatchIndex, scrollSeq, trimmedQuery]);
 
-  const highlight: HighlightContext | undefined = trimmedQuery
-    ? {
-        query: trimmedQuery,
-        activeMatchIndex,
-        counter: { current: 0 },
+  const handleMouseDown = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      if (!onTimestampClick || e.button !== 0) return;
+      if (findTimestampOffsetMs(e.target, e.currentTarget) !== null) {
+        e.preventDefault();
       }
-    : undefined;
+    },
+    [onTimestampClick],
+  );
+
+  const handleClick = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      if (!onTimestampClick) return;
+      const offsetMs = findTimestampOffsetMs(e.target, e.currentTarget);
+      if (offsetMs !== null) {
+        onTimestampClick(offsetMs);
+      }
+    },
+    [onTimestampClick],
+  );
+
+  const renderedBlocks = useMemo(() => {
+    const highlight: HighlightContext | undefined = trimmedQuery
+      ? {
+          query: trimmedQuery,
+          activeMatchIndex,
+          counter: { current: 0 },
+        }
+      : undefined;
+    return renderBlocks(
+      blocks,
+      "md",
+      clickableTimestamps,
+      normalizedActiveTimestampMs,
+      highlight,
+    );
+  }, [
+    blocks,
+    clickableTimestamps,
+    normalizedActiveTimestampMs,
+    trimmedQuery,
+    activeMatchIndex,
+  ]);
 
   return (
-    <div className={rootClass} ref={rootRef}>
-      {renderBlocks(
-        blocks,
-        "md",
-        onTimestampClick,
-        activeTimestampMs,
-        highlight,
-      )}
+    <div
+      className={rootClass}
+      ref={rootRef}
+      onMouseDown={onTimestampClick ? handleMouseDown : undefined}
+      onClick={onTimestampClick ? handleClick : undefined}
+    >
+      {renderedBlocks}
     </div>
   );
-}
+});

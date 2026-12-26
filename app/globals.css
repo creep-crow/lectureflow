@@ -2552,6 +2552,17 @@ details summary {
   resize: vertical;
   white-space: pre-wrap;
 }
+.vocab-input {
+  min-height: 68px;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+.vocab-counter {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 .key-list-input.masked {
   -webkit-text-security: disc;
 }
@@ -3382,6 +3393,42 @@ details summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.record-audio-warning-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.record-audio-warning-action {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid #d7be82;
+  background: #fff9ea;
+  color: #6b4e11;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.record-audio-warning-action:hover:not(:disabled) {
+  background: #f8ecd0;
+  border-color: #c2a052;
+  filter: none;
+}
+.record-audio-warning-action.is-danger {
+  border-color: #e6b8b8;
+  background: #fff5f5;
+  color: var(--destructive);
+}
+.record-audio-warning-action.is-danger:hover:not(:disabled) {
+  background: #fdecec;
+  border-color: var(--destructive);
+}
+.record-audio-warning-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .record-audio-warning-close {
   padding: 2px;
@@ -3412,6 +3459,11 @@ details summary {
   background: #1f6b56;
   filter: none;
 }
+.record-audio-play-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
 .record-audio-play-icon {
   margin-left: 2px;
 }
@@ -3437,6 +3489,10 @@ details summary {
   background: #edf4f0;
   color: var(--primary);
   filter: none;
+}
+.record-audio-skip-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 .record-audio-skip-num {
   position: absolute;
@@ -4659,6 +4715,39 @@ details summary {
 }
 .segment-edit-action-btn.is-primary:hover {
   filter: brightness(0.95);
+}
+.segment-edit-orphan-banner {
+  position: sticky;
+  top: 8px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  box-shadow: 0 4px 14px rgba(153, 27, 27, 0.08);
+}
+.segment-edit-orphan-banner .segment-edit-error {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.segment-edit-orphan-draft {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #1f2b27;
+  background: #ffffff;
+  border: 1px solid #fca5a5;
+  border-radius: 6px;
+  padding: 6px 8px;
 }
 .segment-retranslate-bar {
   margin-top: 8px;
