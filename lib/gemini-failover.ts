@@ -576,7 +576,7 @@ export class GeminiFailoverController {
     if (handoff.mic) {
       void handoff.mic.release();
     }
-    return chunks.start(this.lastDeviceId).then(
+    return chunks.start(this.lastDeviceId, handoff.bufferedPcm).then(
       () => {
         if (
           this.state !== "fallback" ||
@@ -595,6 +595,15 @@ export class GeminiFailoverController {
           if (this.state === "fallback") {
             this.state = "stopped";
           }
+        }
+        if (this.state !== "disposed" && this.state !== "stopping") {
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : typeof err === "string" && err
+                ? err
+                : "无法启动分段转写。";
+          this.callbacks.onError(message);
         }
         throw err;
       },

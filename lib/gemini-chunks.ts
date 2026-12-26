@@ -396,7 +396,7 @@ export class GeminiChunks {
     }
   }
 
-  async start(deviceId = "") {
+  async start(deviceId = "", bufferedPcm: BufferedPcmFrame[] = []) {
     this.stopped = false;
     this.stopping = false;
     this.callbacks.onState("connecting");
@@ -413,6 +413,16 @@ export class GeminiChunks {
         if (started) await this.mic.release();
         return;
       }
+      for (const frame of bufferedPcm) {
+        if (!this.active) break;
+        this.handleFrame(
+          frame.bytes,
+          Math.min(1, frame.rawLevel * 5),
+          frame.rawLevel,
+          frame.at,
+        );
+      }
+      if (!this.active) return;
       this.callbacks.onState("live");
     } catch (e) {
       await this.cleanup();

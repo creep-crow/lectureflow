@@ -4099,5 +4099,338 @@ test("Internal Chunked auth stop during a second fallback while earlier chunk A 
   }
 });
 
+test("enterFallback with stopped microphone passes bufferedPcm into chunks.start and preserves buffered speech", async () => {
+  const fake = setupFakeBrowser();
+  const wavPayloads = [];
+  const finals = [];
+  const errors = [];
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          return {
+            token: "initial-token",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async (audio) => {
+        wavPayloads.push(Buffer.from(audio, "base64"));
+        return "Recovered speech after mic restart";
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: {
+        sleep: async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        },
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(fake.getUserMediaCalls, 1);
+
+    // Close live socket to enter reconnect and buffer speech frames
+    fake.sockets[0].close();
+    fake.sendSpeechFrames(15, 0x55);
+
+    // Simulate microphone no longer running before failover triggers
+    await controller.activeLive.mic.release();
+    assert.equal(controller.activeLive.mic.isRunning(), false);
+
+    const deadline = Date.now() + 2000;
+    while (
+      (!controller.isFallbackActive || fake.getUserMediaCalls < 2) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(
+      fake.getUserMediaCalls,
+      2,
+      "chunks.start must reopen microphone when handoff mic is not running",
+    );
+
+    await controller.stop();
+    assert.equal(errors.length, 0);
+    assert.equal(wavPayloads.length, 1);
+    const pcm = wavPayloads[0].subarray(44);
+    assert.equal(pcm.length, 15 * 3200);
+    assert.ok(
+      pcm.every((b) => b === 0x55),
+      "replayed PCM must match the buffered frames from before failover",
+    );
+    assert.deepEqual(finals, ["Recovered speech after mic restart"]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Rejected chunks.start during runtime failover calls onError, transitions to stopped, and produces zero unhandled rejections", async () => {
+  const fake = setupFakeBrowser();
+  const states = [];
+  const errors = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  let tokenCalls = 0;
+  const origGetUserMedia = navigator.mediaDevices.getUserMedia;
+  let gumCalls = 0;
+  navigator.mediaDevices.getUserMedia = async (...args) => {
+    gumCalls++;
+    if (gumCalls === 1) {
+      return origGetUserMedia.apply(navigator.mediaDevices, args);
+    }
+    throw Object.assign(new Error("Permission denied"), {
+      name: "NotAllowedError",
+    });
+  };
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          return {
+            token: "initial-token",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "should not transcribe",
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (msg) => {
+        if (msg) errors.push(msg);
+      },
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(states.at(-1), "live");
+
+    // Release mic so runtime failover goes through chunks.start(), which will reject
+    await controller.activeLive.mic.release();
+    fake.sockets[0].close();
+
+    const deadline = Date.now() + 2000;
+    while (
+      (controller.lifecycleState !== "stopped" || errors.length === 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.equal(states.at(-1), "stopped");
+    assert.equal(
+      errors.length,
+      1,
+      "rejected chunks.start during runtime failover must surface error via onError",
+    );
+    assert.match(errors[0], /麦克风权限|Permission denied/);
+    assert.deepEqual(
+      unhandled,
+      [],
+      "runtime failover rejection must not produce unhandled promise rejections",
+    );
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiChunks.start does not replay bufferedPcm if mic.start rejects or cleanup runs while mic.start is pending", async () => {
+  const fake = setupFakeBrowser();
+  let transcribeCalls = 0;
+  const bufferedPcm = Array.from({ length: 60 }, (_, i) => {
+    const bytes = new Uint8Array(3200);
+    bytes.fill(0x33);
+    return { bytes, rawLevel: 0.02, at: 1000 + i * 100 };
+  });
+
+  // Case 1: mic.start rejects -> bufferedPcm must not be replayed
+  const origGetUserMedia = navigator.mediaDevices.getUserMedia;
+  navigator.mediaDevices.getUserMedia = async () => {
+    throw Object.assign(new Error("Mic busy"), { name: "NotReadableError" });
+  };
+  const chunksReject = new GeminiChunks({
+    transcribe: async () => {
+      transcribeCalls++;
+      return "should not run";
+    },
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+  });
+
+  // Case 2: cleanup runs while mic.start is pending -> bufferedPcm must not be replayed
+  let resolveGum;
+  const pendingGum = new Promise((r) => {
+    resolveGum = r;
+  });
+  const chunksAbort = new GeminiChunks({
+    transcribe: async () => {
+      transcribeCalls++;
+      return "should not run";
+    },
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+  });
+
+  try {
+    await assert.rejects(() => chunksReject.start("", bufferedPcm));
+    assert.equal(transcribeCalls, 0);
+
+    navigator.mediaDevices.getUserMedia = () => pendingGum;
+    const startPromise = chunksAbort.start("", bufferedPcm);
+    await tick();
+    await chunksAbort.cleanup();
+    resolveGum(await origGetUserMedia.call(navigator.mediaDevices));
+    await startPromise;
+    await tick();
+    assert.equal(transcribeCalls, 0);
+  } finally {
+    await chunksReject.cleanup();
+    await chunksAbort.cleanup();
+    fake.restore();
+  }
+});
+
+test("enterFallback does not emit onError when controller is already stopping or disposed before chunks.start rejects", async () => {
+  for (const action of ["stop", "cleanup"]) {
+    const fake = setupFakeBrowser();
+    const errors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const origGetUserMedia = navigator.mediaDevices.getUserMedia;
+    let gumCalls = 0;
+    let rejectSecondGum;
+    const secondGumStarted = new Promise((r) => {
+      navigator.mediaDevices.getUserMedia = (...args) => {
+        gumCalls++;
+        if (gumCalls === 1) {
+          return origGetUserMedia.apply(navigator.mediaDevices, args);
+        }
+        r();
+        return new Promise((_, reject) => {
+          rejectSecondGum = reject;
+        });
+      };
+    });
+
+    let tokenCalls = 0;
+    const controller = new GeminiFailoverController(
+      {
+        token: async () => {
+          tokenCalls++;
+          if (tokenCalls === 1) {
+            return {
+              token: "initial-token",
+              model: "gemini-3.5-transcribe-live",
+              config: {},
+            };
+          }
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        },
+        transcribe: async () => "",
+        onFinal() {},
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (msg) => {
+          if (msg) errors.push(msg);
+        },
+      },
+      {
+        preferredMode: "live",
+        maxProbes: 0,
+        liveOptions: {
+          sleep: async () => {
+            await tick();
+          },
+        },
+      },
+    );
+
+    try {
+      await controller.start();
+      await controller.activeLive.mic.release();
+      fake.sockets[0].close();
+      await secondGumStarted;
+
+      const teardownPromise =
+        action === "stop" ? controller.stop() : controller.cleanup();
+      rejectSecondGum(
+        Object.assign(new Error("Permission denied"), {
+          name: "NotAllowedError",
+        }),
+      );
+      await teardownPromise;
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.deepEqual(
+        errors,
+        [],
+        `onError must not fire when controller is ${action === "stop" ? "stopping" : "disposed"}`,
+      );
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+});
+
 
 
