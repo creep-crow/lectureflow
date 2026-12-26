@@ -2,6 +2,7 @@ import {
   demuxWavMonoFloat32Stream,
   openStreamingPacketDemuxer,
   parseWavHeader,
+  resolveWavPcmFormat,
   type DemuxedAudioConfig,
   type SliceableMediaFile,
 } from "./media-demuxer";
@@ -152,13 +153,14 @@ export async function* runStreamingDecode(
   // Fast path: WAV PCM can be streamed directly via file.slice() without WebCodecs!
   const wavHeader = await parseWavHeader(file);
   if (wavHeader) {
+    const wavPcmFormat = resolveWavPcmFormat(wavHeader);
     if (
-      (wavHeader.audioFormat === 1 &&
+      (wavPcmFormat === 1 &&
         (wavHeader.bitsPerSample === 8 ||
           wavHeader.bitsPerSample === 16 ||
           wavHeader.bitsPerSample === 24 ||
           wavHeader.bitsPerSample === 32)) ||
-      (wavHeader.audioFormat === 3 && wavHeader.bitsPerSample === 32)
+      (wavPcmFormat === 3 && wavHeader.bitsPerSample === 32)
     ) {
       const resampler = new StreamingResampler(
         wavHeader.sampleRate,
