@@ -38,6 +38,7 @@ import {
   type SegmentJournal,
 } from "@/lib/segment-journal";
 import { splitFinalizedUtterance } from "@/lib/segment-sync";
+import { applyReloadTranslationErrors } from "@/lib/semantic-translation";
 import { TranslationKeyPool } from "@/lib/translation-key-pool";
 import { createTranslationCallbacks } from "@/lib/translation-request";
 
@@ -247,6 +248,9 @@ export async function runRecordsMediaImport(
         const failed = new Set<string>(failedTranslationIds);
         for (const id of unpersistedTranslationIds) {
           failed.add(id);
+        }
+        for (const id of unpersistedSegmentIds) {
+          failed.delete(id);
         }
         return {
           savedSegments: acknowledgedIds.size,
@@ -677,6 +681,7 @@ export async function runRecordsMediaImport(
           geminiKey: settings.geminiKey,
           chunkModel: settings.chunkModel,
           diarize: true,
+          customVocabulary: settings.customVocabulary,
         },
         onChunkTranscript: ({
           text,
@@ -745,6 +750,11 @@ export async function runRecordsMediaImport(
         finalizePendingSaves,
         disposeTranslator: () => {
           translator.dispose();
+          for (const row of applyReloadTranslationErrors(segments)) {
+            if (row.translationError) {
+              failedTranslationIds.add(row.id);
+            }
+          }
         },
         getPreview: () => latestPreview,
         onError: ({ completedChunks, currentChunk, counts, preview }) => {

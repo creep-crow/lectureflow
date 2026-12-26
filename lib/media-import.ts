@@ -1444,12 +1444,14 @@ export type TranscribeGeminiChunkParams = {
   previousTranscript?: string;
   previousSpeakers?: PreviousSpeakerTurn[];
   diarize?: boolean;
+  customVocabulary?: string;
   signal?: AbortSignal;
 };
 
 export async function transcribeGeminiChunk(
   params: TranscribeGeminiChunkParams,
 ): Promise<string> {
+  const customVocabulary = params.customVocabulary?.trim();
   const result = await api<{ text: string }>("/api/gemini/transcribe", {
     method: "POST",
     signal: params.signal,
@@ -1461,6 +1463,7 @@ export async function transcribeGeminiChunk(
       ...(params.previousTranscript
         ? { previousTranscript: params.previousTranscript }
         : {}),
+      ...(customVocabulary ? { customVocabulary } : {}),
     }),
   });
   return result.text;
@@ -1469,6 +1472,7 @@ export async function transcribeGeminiChunk(
 export async function transcribeGeminiChunkDiarized(
   params: TranscribeGeminiChunkParams,
 ): Promise<TranscribeChunkResponse> {
+  const customVocabulary = params.customVocabulary?.trim();
   const result = await api<{ text: string; turns?: ChunkTranscriptTurn[] }>(
     "/api/gemini/transcribe",
     {
@@ -1486,6 +1490,7 @@ export async function transcribeGeminiChunkDiarized(
         ...(params.previousSpeakers?.length
           ? { previousSpeakers: params.previousSpeakers }
           : {}),
+        ...(customVocabulary ? { customVocabulary } : {}),
       }),
     },
   );
@@ -1508,6 +1513,7 @@ export type ImportTranscribeConfig = {
   geminiKey?: string;
   chunkModel: string;
   diarize?: boolean;
+  customVocabulary?: string;
 };
 
 export type ChunkedMediaImportSession = {
@@ -1726,6 +1732,7 @@ export async function runChunkedMediaImport(
             previousTranscript,
             previousSpeakers,
             diarize: true,
+            customVocabulary: cfg.customVocabulary,
             signal: reqSignal,
           });
         }
@@ -1736,6 +1743,7 @@ export async function runChunkedMediaImport(
           geminiKey: cfg.geminiKey,
           previousTranscript,
           ...(cfg.diarize ? { diarize: true, previousSpeakers } : {}),
+          customVocabulary: cfg.customVocabulary,
           signal: reqSignal,
         });
       },
@@ -1851,6 +1859,7 @@ export async function runChunkedMediaImport(
         cancelled: true,
       };
     }
+    session?.disposeTranslator();
     if (session?.hasImportedSegments()) {
       await waitWithAbort(session.drainSaves(), signal).catch(() => {});
     }

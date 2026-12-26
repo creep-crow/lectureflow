@@ -157,6 +157,7 @@ function collectRefinementSlice(
   dirty: Set<string>,
   rejectedDrafts?: ReadonlyMap<string, string>,
   failedRefines?: ReadonlySet<string>,
+  pinnedEdited?: ReadonlySet<string>,
 ) {
   const sliceEnd = Math.min(rows.length, startAnchorIndex + 20);
   const byId = new Map<string, Segment>();
@@ -176,13 +177,13 @@ function collectRefinementSlice(
       continue;
     }
     if (selected.length > 0 && (unit.speaker ?? "") !== sliceSpeaker) break;
-    if (failedRefines?.has(unit.id)) break;
+    if (failedRefines?.has(unit.id) || pinnedEdited?.has(unit.id)) break;
     const unitChinese = unit.chinese || rejectedDrafts?.get(unit.id) || "";
     if (!unitChinese) break;
     const ids = unit.translation_group?.length
       ? unit.translation_group
       : [unit.id];
-    if (ids.some((id) => failedRefines?.has(id))) break;
+    if (ids.some((id) => failedRefines?.has(id) || pinnedEdited?.has(id))) break;
     if (selected.length + ids.length > 20) break;
     const sources: Segment[] = [];
     let nextEnglishSize = 0;
@@ -342,12 +343,14 @@ export function refinementWindow(
   dirty: Set<string>,
   rejectedDrafts?: ReadonlyMap<string, string>,
   failedRefines?: ReadonlySet<string>,
+  pinnedEdited?: ReadonlySet<string>,
 ): RefinementWindow | undefined {
   if (!dirty.size || !rows.length) return;
   const dirtyIndices: number[] = [];
   for (let i = rows.length - 1; i >= 0 && dirtyIndices.length < dirty.size; i--) {
     const id = rows[i].id;
-    if (dirty.has(id) && !failedRefines?.has(id)) dirtyIndices.push(i);
+    if (dirty.has(id) && !failedRefines?.has(id) && !pinnedEdited?.has(id))
+      dirtyIndices.push(i);
   }
   if (!dirtyIndices.length) return;
   dirtyIndices.reverse();
@@ -360,13 +363,17 @@ export function refinementWindow(
     const anchorIds = anchorRow.translation_group?.length
       ? anchorRow.translation_group
       : [anchorRow.id];
-    if (anchorIds.some((id) => failedRefines?.has(id))) continue;
+    if (
+      anchorIds.some((id) => failedRefines?.has(id) || pinnedEdited?.has(id))
+    )
+      continue;
     const { selected, hasDirty } = collectRefinementSlice(
       rows,
       anchor,
       dirty,
       rejectedDrafts,
       failedRefines,
+      pinnedEdited,
     );
     if (!selected.length || !hasDirty) continue;
     return {
@@ -506,6 +513,7 @@ export class FastTranslator {
   private refineTask?: Promise<boolean>;
   private refiningIds = new Set<string>();
   private invalidatedDuringRefine = new Set<string>();
+  private pinnedEdited = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
   private recoveryAt = 0;
@@ -541,6 +549,19 @@ export class FastTranslator {
   has(id: string) {
     return this.pending.has(id);
   }
+  isPinned(id: string) {
+    return this.pinnedEdited.has(id);
+  }
+  unpin(ids: readonly string[]) {
+    if (this.disposed || !ids.length) return;
+    let changed = false;
+    for (const id of ids) {
+      if (this.pinnedEdited.delete(id)) changed = true;
+    }
+    if (!changed) return;
+    this.scheduleRefinement();
+    this.notify();
+  }
   getRefiningIds(): ReadonlySet<string> {
     return new Set(this.refiningIds);
   }
@@ -552,6 +573,7 @@ export class FastTranslator {
     let changed = false;
     const cancelledDraftIds: string[] = [];
     for (const id of ids) {
+      this.pinnedEdited.add(id);
       if (this.refineTask) {
         this.invalidatedDuringRefine.add(id);
       }
@@ -599,6 +621,7 @@ export class FastTranslator {
     this.rejectedDrafts.delete(fragment.id);
     this.dirty.delete(fragment.id);
     this.failedRefines.delete(fragment.id);
+    this.pinnedEdited.delete(fragment.id);
     this.pending.set(fragment.id, {
       fragment,
       state: "queued",
@@ -615,14 +638,16 @@ export class FastTranslator {
   }
   private hasActiveDirty() {
     for (const id of this.dirty.keys()) {
-      if (!this.failedRefines.has(id)) return true;
+      if (!this.failedRefines.has(id) && !this.pinnedEdited.has(id))
+        return true;
     }
     return false;
   }
   private activeDirtySet() {
     const active = new Set<string>();
     for (const id of this.dirty.keys()) {
-      if (!this.failedRefines.has(id)) active.add(id);
+      if (!this.failedRefines.has(id) && !this.pinnedEdited.has(id))
+        active.add(id);
     }
     return active;
   }
@@ -907,16 +932,26 @@ export class FastTranslator {
             : undefined;
           let dirtied = false;
           if (prevUnfinished) {
-            if (prev?.chinese) {
+            if (
+              prev?.chinese &&
+              !prev.ids.some((id) => this.pinnedEdited.has(id))
+            ) {
               prev.ids.forEach((id) => this.markDirty(id));
             }
-            this.markDirty(item.fragment.id);
-            dirtied = true;
+            if (!this.pinnedEdited.has(item.fragment.id)) {
+              this.markDirty(item.fragment.id);
+              dirtied = true;
+            }
           } else if (currentUnfinished || !standalone || draftFidelityFailed) {
-            this.markDirty(item.fragment.id);
-            dirtied = true;
+            if (!this.pinnedEdited.has(item.fragment.id)) {
+              this.markDirty(item.fragment.id);
+              dirtied = true;
+            }
           }
-          if (next?.chinese) {
+          if (
+            next?.chinese &&
+            !next.ids.some((id) => this.pinnedEdited.has(id))
+          ) {
             next.ids.forEach((id) => this.markDirty(id));
             dirtied = true;
           }
@@ -1007,6 +1042,7 @@ export class FastTranslator {
       this.activeDirtySet(),
       this.rejectedDrafts,
       this.failedRefines,
+      this.pinnedEdited,
     );
     if (!window) return Promise.resolve(false); // A failed initial translation separates windows.
     const ids = window.fragments.map((f) => f.id);
@@ -1100,6 +1136,7 @@ export class FastTranslator {
     const { clearFailed, toMarkDirty } = this.resolveRetryIds(ids);
     for (const id of clearFailed) {
       this.failedRefines.delete(id);
+      this.pinnedEdited.delete(id);
     }
     for (const id of toMarkDirty) {
       this.markDirty(id);
@@ -1244,6 +1281,7 @@ export class FastTranslator {
             this.activeDirtySet(),
             this.rejectedDrafts,
             this.failedRefines,
+            this.pinnedEdited,
           )
         )
           break;

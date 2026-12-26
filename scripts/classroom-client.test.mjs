@@ -905,6 +905,20 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -1636,6 +1650,20 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(realInlineRenameUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -2059,6 +2087,20 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
+    .replaceAll(
+      '"@/components/summary-card"',
+      JSON.stringify(
+        asModule(
+          `import React from ${JSON.stringify(reactUrl)}; export function SummaryCard({ analysis }) { return React.createElement("article", { className: "record-analysis" }, React.createElement("h3", null, analysis.title), React.createElement("div", { className: "summary-markdown" }, analysis.content)); }`,
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(
+        asModule("export function collectSummaryMarkdownTimestampOffsets() { return new Set(); }"),
+      ),
+    )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
