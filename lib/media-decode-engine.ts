@@ -37,6 +37,13 @@ export type AudioDecoderLike = {
   decode: (chunk: unknown) => void;
   flush: () => Promise<void>;
   close: () => void;
+  addEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: { once?: boolean },
+  ) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+  ondequeue?: (() => void) | null;
 };
 
 export type AudioDecoderCtorLike = {
@@ -77,6 +84,29 @@ function createAbortErr(): Error {
   const err = new Error("已取消导入。");
   err.name = "AbortError";
   return err;
+}
+
+function isAbortErrorLike(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
 }
 
 /**
@@ -205,6 +235,13 @@ export async function* runStreamingDecode(
   const readyChunks: StreamMediaPcmChunk[] = [];
   let decodeError: unknown = null;
   let emittedAnyChunk = false;
+  let wakeQueueWaiter: (() => void) | null = null;
+
+  const notifyQueueWaiter = () => {
+    const wake = wakeQueueWaiter;
+    wakeQueueWaiter = null;
+    wake?.();
+  };
 
   const decoder = new DecoderCtor({
     output(frame: AudioDataLike) {
@@ -229,10 +266,12 @@ export async function* runStreamingDecode(
         } catch {
           // Ignore close errors on already-closed AudioData.
         }
+        notifyQueueWaiter();
       }
     },
     error(err: unknown) {
       if (!decodeError) decodeError = err;
+      notifyQueueWaiter();
     },
   });
 
@@ -244,8 +283,70 @@ export async function* runStreamingDecode(
     } catch {
       // Ignore close errors during abort.
     }
+    notifyQueueWaiter();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
+
+  const MAX_QUEUE_PACKETS = 16;
+
+  const waitForQueueProgress = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (
+        signal?.aborted ||
+        decodeError ||
+        decoder.state === "closed" ||
+        typeof decoder.decodeQueueSize !== "number" ||
+        decoder.decodeQueueSize < MAX_QUEUE_PACKETS
+      ) {
+        resolve();
+        return;
+      }
+
+      let settled = false;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      const hasEventTarget = typeof decoder.addEventListener === "function";
+      const hasOnDequeue = !hasEventTarget && "ondequeue" in decoder;
+      const prevOnDequeue = hasOnDequeue ? decoder.ondequeue : undefined;
+
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        if (wakeQueueWaiter === onWake) {
+          wakeQueueWaiter = null;
+        }
+        if (hasEventTarget) {
+          decoder.removeEventListener?.("dequeue", onWake);
+        } else if (hasOnDequeue && decoder.ondequeue === onDequeueHandler) {
+          decoder.ondequeue = prevOnDequeue ?? null;
+        }
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        resolve();
+      };
+
+      const onWake = () => {
+        cleanup();
+      };
+
+      const onDequeueHandler = () => {
+        try {
+          prevOnDequeue?.();
+        } finally {
+          cleanup();
+        }
+      };
+
+      wakeQueueWaiter = onWake;
+      if (hasEventTarget) {
+        decoder.addEventListener!("dequeue", onWake, { once: true });
+      } else if (hasOnDequeue) {
+        decoder.ondequeue = onDequeueHandler;
+      } else {
+        fallbackTimer = setTimeout(onWake, 0);
+      }
+    });
 
   try {
     try {
@@ -257,7 +358,6 @@ export async function* runStreamingDecode(
     }
 
     const packetStream = demuxer.packets(signal);
-    const MAX_QUEUE_PACKETS = 16;
 
     for await (const packet of packetStream) {
       if (signal?.aborted) throw createAbortErr();
@@ -271,12 +371,20 @@ export async function* runStreamingDecode(
       });
       decoder.decode(encoded);
 
-      // Apply backpressure: wait for decoder output if queue builds up or chunks are ready.
+      // Apply backpressure via dequeue events without resetting codec state via mid-stream flush().
       if (
         typeof decoder.decodeQueueSize === "number" &&
         decoder.decodeQueueSize >= MAX_QUEUE_PACKETS
       ) {
-        await decoder.flush();
+        while (
+          typeof decoder.decodeQueueSize === "number" &&
+          decoder.decodeQueueSize >= MAX_QUEUE_PACKETS
+        ) {
+          if (signal?.aborted) throw createAbortErr();
+          if (decodeError) throw decodeError;
+          if (decoder.state === "closed") break;
+          await waitForQueueProgress();
+        }
       } else if (readyChunks.length === 0) {
         // Yield to microtask/event loop so decoder callbacks can run.
         await Promise.resolve();
@@ -324,23 +432,26 @@ export async function* runStreamingDecode(
       );
     }
   } catch (err) {
+    if (signal?.aborted) {
+      throw createAbortErr();
+    }
+    const effectiveError = decodeError ?? err;
     if (
       !emittedAnyChunk &&
-      !(err instanceof WebCodecsUnsupportedError) &&
-      !(
-        typeof err === "object" &&
-        err !== null &&
-        "name" in err &&
-        (err as { name?: unknown }).name === "AbortError"
-      ) &&
-      !(err instanceof Error && err.message.includes("上限"))
+      !(effectiveError instanceof WebCodecsUnsupportedError) &&
+      !(effectiveError instanceof Error && effectiveError.message.includes("上限"))
     ) {
       // Allow fallback to Web Audio if WebCodecs failed before emitting any chunk
       throw new WebCodecsUnsupportedError(
-        err instanceof Error ? err.message : "WebCodecs decode failed.",
+        getErrorMessage(effectiveError, "WebCodecs decode failed."),
       );
     }
-    throw err;
+    if (emittedAnyChunk && isAbortErrorLike(effectiveError)) {
+      throw new Error(
+        getErrorMessage(effectiveError, "WebCodecs decode failed."),
+      );
+    }
+    throw effectiveError;
   } finally {
     signal?.removeEventListener("abort", onAbort);
     try {

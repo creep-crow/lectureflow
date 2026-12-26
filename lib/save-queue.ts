@@ -61,6 +61,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "保存片段失败。";
 }
 
+export type QuarantineOutcome = boolean | "superseded" | void;
+
 export type FlushBatchResult = {
   ok: boolean;
   progressed: boolean;
@@ -85,7 +87,7 @@ export async function flushSegmentBatch(options: {
     item: QueuedSegmentItem,
     status: number,
     reason: string,
-  ) => Promise<boolean | void> | boolean | void;
+  ) => Promise<QuarantineOutcome> | QuarantineOutcome;
   isEligible?: (item: QueuedSegmentItem) => boolean;
   pausedClassrooms?: ReadonlySet<string>;
   maxBatchSize?: number;
@@ -159,6 +161,15 @@ export async function flushSegmentBatch(options: {
       error?: unknown;
     };
 
+    const isSuperseded = (target: QueuedSegmentItem): boolean => {
+      const current = queue.get(target.segment.id);
+      return (
+        !current ||
+        current.classroomId !== target.classroomId ||
+        current.version !== target.version
+      );
+    };
+
     const quarantineClassroom = async (err: unknown): Promise<SliceOutcome> => {
       classroomQuarantined = true;
       const reason = errorMessage(err);
@@ -166,22 +177,25 @@ export async function flushSegmentBatch(options: {
         (item) => item.classroomId === classroomId,
       );
       let movedAny = false;
-      let skippedAny = false;
+      let deferredAny = false;
       for (const item of remaining) {
         const quarantined = await onQuarantine(item, 404, reason);
+        if (quarantined === "superseded") {
+          continue;
+        }
         if (quarantined !== false) {
           quarantinedCount++;
           quarantined404Count++;
           movedAny = true;
-        } else {
-          skippedAny = true;
+        } else if (!isSuperseded(item)) {
+          deferredAny = true;
         }
       }
       return {
         ok: true,
         progressed: movedAny,
         pauseSync: false,
-        deferred: skippedAny,
+        deferred: deferredAny,
       };
     };
 
@@ -255,6 +269,42 @@ export async function flushSegmentBatch(options: {
         singleProbes++;
         const item = slice[0];
 
+        const quarantineSingle = async (
+          target: QueuedSegmentItem,
+          quarantineStatus: number,
+          err: unknown,
+        ): Promise<SliceOutcome> => {
+          const quarantined = await onQuarantine(
+            target,
+            quarantineStatus,
+            errorMessage(err),
+          );
+          if (quarantined === "superseded") {
+            return {
+              ok: true,
+              progressed: false,
+              pauseSync: false,
+              deferred: false,
+            };
+          }
+          const moved = quarantined !== false;
+          if (moved) {
+            quarantinedCount++;
+            return {
+              ok: true,
+              progressed: true,
+              pauseSync: false,
+              deferred: false,
+            };
+          }
+          return {
+            ok: true,
+            progressed: false,
+            pauseSync: false,
+            deferred: !isSuperseded(target),
+          };
+        };
+
         if (status === 409) {
           if (item.segment.translation_group?.length) {
             const stripped: PersistedSegment = {
@@ -278,15 +328,7 @@ export async function flushSegmentBatch(options: {
                 retryStatus !== undefined &&
                 isSplittableSaveError(retryError)
               ) {
-                const quarantined = await onQuarantine(
-                  item,
-                  retryStatus,
-                  errorMessage(retryError),
-                );
-                if (quarantined !== false) {
-                  quarantinedCount++;
-                }
-                return { ok: true, progressed: true, pauseSync: false };
+                return quarantineSingle(item, retryStatus, retryError);
               }
               return {
                 ok: false,
@@ -296,27 +338,11 @@ export async function flushSegmentBatch(options: {
               };
             }
           }
-          const quarantined = await onQuarantine(
-            item,
-            status,
-            errorMessage(error),
-          );
-          if (quarantined !== false) {
-            quarantinedCount++;
-          }
-          return { ok: true, progressed: true, pauseSync: false };
+          return quarantineSingle(item, status, error);
         }
 
         if (QUARANTINE_STATUSES.has(status)) {
-          const quarantined = await onQuarantine(
-            item,
-            status,
-            errorMessage(error),
-          );
-          if (quarantined !== false) {
-            quarantinedCount++;
-          }
-          return { ok: true, progressed: true, pauseSync: false };
+          return quarantineSingle(item, status, error);
         }
 
         return { ok: false, progressed: false, pauseSync: false, error };

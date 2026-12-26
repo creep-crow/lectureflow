@@ -1184,7 +1184,7 @@ export async function transcribeMediaChunks(
           lastError = undefined;
           break;
         } catch (err) {
-          if (signal?.aborted || isAbortError(err)) {
+          if (signal?.aborted || (!signal && isAbortError(err))) {
             return {
               completedChunks,
               totalChunks,
@@ -1221,7 +1221,7 @@ export async function transcribeMediaChunks(
           try {
             await sleep(delay, signal);
           } catch (sleepErr) {
-            if (signal?.aborted || isAbortError(sleepErr)) {
+            if (signal?.aborted || (!signal && isAbortError(sleepErr))) {
               return {
                 completedChunks,
                 totalChunks,
@@ -1273,7 +1273,10 @@ export async function transcribeMediaChunks(
       i++;
     }
   } catch (err) {
-    if (!inOnChunkTranscript && (signal?.aborted || isAbortError(err))) {
+    if (
+      !inOnChunkTranscript &&
+      (signal?.aborted || (!signal && isAbortError(err)))
+    ) {
       return {
         completedChunks,
         totalChunks: lastReportedTotal,
@@ -1677,7 +1680,7 @@ export async function runChunkedMediaImport(
       };
     }
   } catch (err) {
-    if (isAbortError(err) || signal.aborted) {
+    if (signal.aborted) {
       session?.disposeTranslator();
       await session?.finalizePendingSaves?.();
       const cancelCounts = session

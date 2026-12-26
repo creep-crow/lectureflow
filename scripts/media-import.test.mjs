@@ -62,6 +62,8 @@ const decodeEngineUrl = asModule(
       "from " + JSON.stringify(streamProcessorUrl),
     ),
 );
+const { runStreamingDecode, WebCodecsUnsupportedError } =
+  await import(decodeEngineUrl);
 const compiledMediaImportUrl = asModule(
   (await compile("../lib/media-import.ts"))
     .replace(
@@ -5973,6 +5975,817 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
   }
 });
 
+test("runStreamingDecode drains backpressure via dequeue without mid-stream flush() across addEventListener, ondequeue, and fallback mocks", async () => {
+  const frameCount = 40;
+  const frameBytes = buildMp3CbrFrame(9, 1); // 384 bytes
+  const virtualMp3 = createVirtualSliceFile({
+    name: "backpressure.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * frameCount,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.05);
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // 1. addEventListener("dequeue") mode
+  {
+    let flushCalls = 0;
+    let maxQueueSize = 0;
+    let dequeueDispatches = 0;
+    let activeListeners = 0;
+
+    class EventTargetDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._listeners = new Set();
+        this._pending = [];
+        this._draining = false;
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+      }
+      addEventListener(type, listener) {
+        if (type === "dequeue") {
+          this._listeners.add(listener);
+          activeListeners = this._listeners.size;
+        }
+      }
+      removeEventListener(type, listener) {
+        if (type === "dequeue") {
+          this._listeners.delete(listener);
+          activeListeners = this._listeners.size;
+        }
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize > maxQueueSize) {
+          maxQueueSize = this.decodeQueueSize;
+        }
+        if (!this._draining && this.decodeQueueSize >= 16) {
+          this._draining = true;
+          setTimeout(() => {
+            this._draining = false;
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+            dequeueDispatches++;
+            for (const fn of [...this._listeners]) {
+              this._listeners.delete(fn);
+              activeListeners = this._listeners.size;
+              fn();
+            }
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: EventTargetDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.ok(maxQueueSize >= 16, `expected queue to reach >= 16, got ${maxQueueSize}`);
+    assert.ok(dequeueDispatches >= 2, `expected dequeue dispatches >= 2, got ${dequeueDispatches}`);
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+    assert.equal(activeListeners, 0, "dequeue listeners must be cleaned up");
+  }
+
+  // 2. ondequeue-only mode (preserves and restores prior handler)
+  {
+    let flushCalls = 0;
+    let priorCalls = 0;
+    let restoredHandler = null;
+    const initialHandler = () => {
+      priorCalls++;
+    };
+
+    class OnDequeueDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._pending = [];
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+        this.ondequeue = initialHandler;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize >= 16) {
+          setTimeout(() => {
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+            this.ondequeue?.();
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        restoredHandler = this.ondequeue;
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: OnDequeueDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+    assert.ok(priorCalls >= 1, "existing ondequeue handler should be preserved");
+    assert.equal(restoredHandler, initialHandler, "ondequeue handler must be restored");
+  }
+
+  // 3. Fallback mock without addEventListener or ondequeue (wakes via output callback / event loop)
+  {
+    let flushCalls = 0;
+
+    class MinimalQueueDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._pending = [];
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize >= 16) {
+          setTimeout(() => {
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: MinimalQueueDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+  }
+});
+
+test("pre-chunk-0 WebCodecs flush AbortError wraps as WebCodecsUnsupportedError and falls back to Web Audio", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const fullMp3 = new Uint8Array(frameBytes.length * 10);
+  for (let i = 0; i < 10; i++) {
+    fullMp3.set(frameBytes, i * frameBytes.length);
+  }
+  const virtualMp3 = {
+    ...createVirtualSliceFile({
+      name: "pre-chunk0-fail.mp3",
+      type: "audio/mpeg",
+      size: fullMp3.length,
+      readRange(start, end) {
+        return fullMp3.subarray(start, end);
+      },
+    }),
+    async arrayBuffer() {
+      return fullMp3.buffer.slice(0);
+    },
+  };
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // Case A: error callback fires with EncodingError and flush() rejects with AbortError
+  class ErrorThenFlushAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ error }) {
+      this._error = error;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {}
+    async flush() {
+      this._error(new DOMException("Invalid AAC/MP3 frame", "EncodingError"));
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const controllerA = new AbortController();
+  await assert.rejects(
+    async () => {
+      const iter = runStreamingDecode(virtualMp3, {
+        signal: controllerA.signal,
+        AudioDecoderCtor: ErrorThenFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      });
+      await iter.next();
+    },
+    (err) => {
+      assert.ok(err instanceof WebCodecsUnsupportedError);
+      assert.match(err.message, /Invalid AAC\/MP3 frame/);
+      return true;
+    },
+  );
+
+  // Case B: flush() rejects with AbortError before error callback fires while signal.aborted is false
+  class BareFlushAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor() {
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {}
+    async flush() {
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const controllerB = new AbortController();
+  await assert.rejects(
+    async () => {
+      const iter = runStreamingDecode(virtualMp3, {
+        signal: controllerB.signal,
+        AudioDecoderCtor: BareFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      });
+      await iter.next();
+    },
+    (err) => {
+      assert.ok(err instanceof WebCodecsUnsupportedError);
+      return true;
+    },
+  );
+
+  // Verify openMediaChunkStream + runChunkedMediaImport fall back to Web Audio instead of cancelling
+  let webAudioFallbackUsed = false;
+  const fallbackSamples = new Float32Array(16000 * 2);
+  fallbackSamples.fill(0.1);
+  class MockFallbackAudioContext {
+    constructor() {
+      this.sampleRate = 16000;
+    }
+    async decodeAudioData() {
+      webAudioFallbackUsed = true;
+      return {
+        duration: 2,
+        sampleRate: 16000,
+        numberOfChannels: 1,
+        length: fallbackSamples.length,
+        getChannelData() {
+          return fallbackSamples;
+        },
+      };
+    }
+    async close() {}
+  }
+  class MockFallbackOfflineAudioContext {
+    constructor() {
+      this.destination = {};
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect() {},
+        start() {},
+      };
+    }
+    async startRendering() {
+      return {
+        getChannelData() {
+          return fallbackSamples;
+        },
+      };
+    }
+  }
+
+  const controllerImport = new AbortController();
+  const transcribed = [];
+  const result = await runChunkedMediaImport({
+    file: virtualMp3,
+    signal: controllerImport.signal,
+    onProgress: () => {},
+    openStream: (file, streamOptions) =>
+      openMediaChunkStream(file, {
+        ...streamOptions,
+        useWorker: false,
+        disableHtmlAudioFallback: true,
+        AudioDecoderCtor: ErrorThenFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        AudioContextCtor: MockFallbackAudioContext,
+        OfflineAudioContextCtor: MockFallbackOfflineAudioContext,
+      }),
+    transcribeChunk: async () => "Fallback decoded lecture text.",
+    setup: async () => ({
+      classroomId: "cls-fallback-ok",
+      transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+      onChunkTranscript: async ({ text }) => {
+        transcribed.push(text);
+      },
+      hasImportedSegments: () => transcribed.length > 0,
+      getCounts: () => ({
+        savedSegments: transcribed.length,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: transcribed.length,
+      }),
+      isPartial: () => false,
+      finishTranslation: async () => {},
+      drainSaves: async () => {},
+      disposeTranslator: () => {},
+    }),
+  });
+
+  assert.equal(webAudioFallbackUsed, true, "expected Web Audio fallback to run");
+  assert.equal(result.phase, "completed");
+  assert.equal(result.cancelled, false);
+  assert.equal(result.savedSegments, 1);
+});
+
+test("post-chunk-0 WebCodecs failure and non-aborted AbortError report error instead of silent cancellation", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const virtualMp3 = createVirtualSliceFile({
+    name: "post-chunk0-fail.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * 22,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.1);
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // Case A: error callback fires after chunk 0 emitted, and flush() rejects with AbortError
+  class PostChunkErrorDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this._count = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._count++;
+      if (this._count <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+      }
+    }
+    async flush() {
+      this._error(new DOMException("Corrupt packet mid-stream", "EncodingError"));
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  {
+    const controller = new AbortController();
+    let onErrorCalled = false;
+    let onAbortCalled = false;
+    const saved = [];
+
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: virtualMp3,
+          signal: controller.signal,
+          onProgress: () => {},
+          openStream: (file, streamOptions) =>
+            openMediaChunkStream(file, {
+              ...streamOptions,
+              useWorker: false,
+              disableHtmlAudioFallback: true,
+              AudioDecoderCtor: PostChunkErrorDecoder,
+              EncodedAudioChunkCtor: MockEncodedAudioChunk,
+            }),
+          transcribeChunk: async () => "Chunk 0 transcript.",
+          setup: async () => ({
+            classroomId: "cls-post-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async ({ text }) => {
+              saved.push(text);
+            },
+            hasImportedSegments: () => saved.length > 0,
+            getCounts: () => ({
+              savedSegments: saved.length,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              transcribedSegments: saved.length,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {},
+            disposeTranslator: () => {},
+            onAbortProgress: () => {
+              onAbortCalled = true;
+            },
+            onError: ({ error }) => {
+              onErrorCalled = true;
+              assert.match(String(error?.message || ""), /Corrupt packet mid-stream/);
+            },
+          }),
+        }),
+      (err) => {
+        assert.notEqual(err.name, "AbortError");
+        assert.match(err.message, /Corrupt packet mid-stream/);
+        return true;
+      },
+    );
+
+    assert.equal(onErrorCalled, true, "onError must be invoked for post-chunk-0 decoder failure");
+    assert.equal(onAbortCalled, false, "onAbortProgress must not be invoked when signal.aborted is false");
+  }
+
+  // Case B: bare flush() AbortError after chunk 0 emitted without error callback
+  class PostChunkBareAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this._count = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._count++;
+      if (this._count <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+      }
+    }
+    async flush() {
+      this.state = "closed";
+      throw new DOMException("Decoder closed mid-flush", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  {
+    const controller = new AbortController();
+    const emitted = [];
+    await assert.rejects(
+      async () => {
+        for await (const chunk of runStreamingDecode(virtualMp3, {
+          signal: controller.signal,
+          AudioDecoderCtor: PostChunkBareAbortDecoder,
+          EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        })) {
+          emitted.push(chunk);
+        }
+      },
+      (err) => {
+        assert.equal(err.name, "Error", "non-aborted post-chunk-0 AbortError must be wrapped as Error");
+        assert.match(err.message, /Decoder closed mid-flush/);
+        return true;
+      },
+    );
+    assert.equal(emitted.length, 1);
+  }
+
+  // Case C: transcribeMediaChunks requires signal.aborted when signal is provided, but still cancels when no signal is provided
+  {
+    const dummyChunks = [
+      { pcm: new Uint8Array(3200), offsetMs: 0, hasOverlap: false },
+    ];
+    const unAborted = new AbortController();
+    await assert.rejects(
+      () =>
+        transcribeMediaChunks({
+          chunks: dummyChunks,
+          sampleRate: 16000,
+          signal: unAborted.signal,
+          transcribe: async () => {
+            throw new DOMException("Spurious abort", "AbortError");
+          },
+        }),
+      (err) => err?.name === "AbortError",
+    );
+
+    const noSignalResult = await transcribeMediaChunks({
+      chunks: dummyChunks,
+      sampleRate: 16000,
+      transcribe: async () => {
+        throw new DOMException("No-signal abort", "AbortError");
+      },
+    });
+    assert.equal(noSignalResult.cancelled, true);
+  }
+});
+
+test("genuine AbortController.abort() cancels dequeue backpressure wait and runChunkedMediaImport cleanly", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const virtualMp3 = createVirtualSliceFile({
+    name: "abort-during-dequeue.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * 40,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.05);
+
+  let decoderClosed = false;
+  let flushCalls = 0;
+  const controller = new AbortController();
+
+  class StalledQueueDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this._decoded = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._decoded++;
+      // Emit chunk 0 (19 frames) so setup() creates a session, then stall on dequeue backpressure.
+      if (this._decoded <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+        return;
+      }
+      this.decodeQueueSize++;
+      if (this.decodeQueueSize === 16) {
+        setTimeout(() => controller.abort(), 5);
+      }
+    }
+    async flush() {
+      flushCalls++;
+    }
+    close() {
+      this.state = "closed";
+      decoderClosed = true;
+    }
+  }
+
+  const progressPhases = [];
+  let finalized = false;
+
+  const result = await runChunkedMediaImport({
+    file: virtualMp3,
+    signal: controller.signal,
+    onProgress: (ev) => {
+      progressPhases.push(ev.phase);
+    },
+    openStream: (file, streamOptions) =>
+      openMediaChunkStream(file, {
+        ...streamOptions,
+        useWorker: false,
+        disableHtmlAudioFallback: true,
+        AudioDecoderCtor: StalledQueueDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      }),
+    transcribeChunk: async () => "Chunk 0 before abort.",
+    setup: async () => ({
+      classroomId: "cls-genuine-abort",
+      transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+      onChunkTranscript: async () => {},
+      hasImportedSegments: () => false,
+      getCounts: () => ({
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      }),
+      isPartial: () => false,
+      finishTranslation: async () => {},
+      drainSaves: async () => {},
+      finalizePendingSaves: async () => {
+        finalized = true;
+      },
+      disposeTranslator: () => {},
+    }),
+  });
+
+  assert.equal(decoderClosed, true, "decoder must close when aborted during dequeue wait");
+  assert.equal(flushCalls, 0, "flush() must not be called when aborted mid-stream");
+  assert.equal(finalized, true, "finalizePendingSaves must run on genuine cancellation");
+  assert.equal(progressPhases.at(-1), "cancelled", "final progress phase must be cancelled");
+  assert.equal(result.phase, "cancelled");
+  assert.equal(result.cancelled, true);
+});
+
 test("ImportMediaDialog helpers handle missing translation keys, cancelling state, mid-run error recovery, and destination toggle visibility", async () => {
   const source = await readFile(
     new URL("../components/import-media-dialog.tsx", import.meta.url),
@@ -6489,6 +7302,252 @@ test("runRecordsMediaImport honors explicit retainLocalAudio opt-in and persists
         updatedDurations.some((u) => u.classroomId === "cls-retain-2" && u.durationMs > 0),
       "expected measured durationMs to be persisted for retained import",
     );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("Repro A: runRecordsMediaImport leaves zero zombie pending entries when version 2 is enqueued while version 1 putPending is delayed", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+
+  // Controllable in-memory IDBFactory that delays pending puts on demand
+  const databases = new Map();
+  const pendingDelays = [];
+  const clone = (val) => structuredClone(val);
+  const controllableIdb = {
+    delayNext(storeName, op, promise) {
+      pendingDelays.push({ storeName, op, promise });
+    },
+    open(name, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction() {
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+            const makeTxRequest = (storeName, op, run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              const idx = pendingDelays.findIndex(
+                (d) => d.storeName === storeName && d.op === op,
+              );
+              const delay =
+                idx === -1 ? null : pendingDelays.splice(idx, 1)[0].promise;
+              const execute = () => {
+                try {
+                  if (settled) return;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              };
+              if (delay) {
+                void delay.then(execute);
+              } else {
+                queueMicrotask(execute);
+              }
+              scheduleFinishCheck();
+              return r;
+            };
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                settled = true;
+              },
+              objectStore(targetName) {
+                const s = state.stores.get(targetName);
+                return {
+                  put(value) {
+                    const copy = clone(value);
+                    return makeTxRequest(targetName, "put", () => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return makeTxRequest(targetName, "get", () => {
+                      const found = s.rows.get(key);
+                      return found ? clone(found) : undefined;
+                    });
+                  },
+                  delete(key) {
+                    return makeTxRequest(targetName, "delete", () => {
+                      s.rows.delete(key);
+                      return undefined;
+                    });
+                  },
+                  getAll() {
+                    return makeTxRequest(targetName, "getAll", () =>
+                      [...s.rows.values()].map((r) => clone(r)),
+                    );
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(query) {
+                        return makeTxRequest(targetName, "index.getAll", () =>
+                          [...s.rows.values()]
+                            .filter(
+                              (r) =>
+                                query === undefined || r[keyPath] === query,
+                            )
+                            .map((r) => clone(r)),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            scheduleFinishCheck();
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+
+  let releaseV1Put;
+  const v1PutGate = new Promise((resolve) => {
+    releaseV1Put = resolve;
+  });
+  let releaseV2Put;
+  const v2PutGate = new Promise((resolve) => {
+    releaseV2Put = resolve;
+  });
+  controllableIdb.delayNext("pending", "put", v1PutGate);
+  controllableIdb.delayNext("pending", "put", v2PutGate);
+
+  const journal = createSegmentJournal(controllableIdb);
+  try {
+    let translateStarted = false;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-repro-a", title: "Repro A" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Rapid translation arrives during v1 write." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        translateStarted = true;
+        // Return translation immediately so v2 is enqueued while v1 putPending is still delayed
+        setTimeout(() => {
+          releaseV1Put();
+          setTimeout(() => releaseV2Put(), 10);
+        }, 5);
+        return new Response(
+          JSON.stringify({ translation: "快速译文在第一版写入期间到达。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        return new Response(JSON.stringify({ groups: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Repro A",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+    });
+
+    assert.equal(translateStarted, true);
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(result.queuedSegments, 0);
+    assert.deepEqual(
+      await journal.listAllPending(),
+      [],
+      "Repro A: completed media import must leave zero zombie pending entries in IndexedDB",
+    );
+
+    const reopened = createSegmentJournal(controllableIdb);
+    assert.deepEqual(await reopened.listAllPending(), []);
+    reopened.close();
   } finally {
     journal.close();
     globalThis.fetch = origFetch;

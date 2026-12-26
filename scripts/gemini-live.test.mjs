@@ -7400,3 +7400,330 @@ test("useClassroom importMedia append flow uses retained session end as lower bo
     h.unmount();
   }
 });
+
+test("useClassroom does not pause classroom when hanging v1 POST rejects with 422 after translated v2 is enqueued, and subsequent speech saves proceed", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const controlledFastTranslationUrl = asModule(`
+    let latestInstance = null;
+    export function __emitDraft(fragment, translation) {
+      latestInstance?.opts?.onDraft?.(fragment, translation);
+    }
+    export function __getAppended() {
+      return latestInstance ? [...latestInstance.items] : [];
+    }
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        this.items = [];
+        latestInstance = this;
+      }
+      append(item) {
+        this.items.push(item);
+      }
+      resume() {}
+      has(id) {
+        return this.items.some((i) => i.id === id);
+      }
+      async finish() {}
+      dispose() {
+        this.items = [];
+      }
+      retryRefinement() {}
+    }
+    export function applyRefinement(s) { return s; }
+    export function snapshotMatches() { return true; }
+  `);
+  const fastTranslationStub = await import(controlledFastTranslationUrl);
+
+  const classroom = {
+    id: "cls-live-v1-v2",
+    title: "Live Superseded 422 Test",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const postedBatches = [];
+  let rejectFirstPost = null;
+  let firstPostStarted = null;
+  const firstPostReady = new Promise((resolve) => {
+    firstPostStarted = resolve;
+  });
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    fastTranslationModuleUrl: controlledFastTranslationUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-live-v1-v2", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        const body = JSON.parse(options.body);
+        postedBatches.push(body.segments);
+        if (postedBatches.length === 1) {
+          firstPostStarted?.();
+          return new Promise((_resolve, reject) => {
+            rejectFirstPost = reject;
+          });
+        }
+        return { saved: body.segments.length };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Superseded 422 Test");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    // 1. Emit English v1 -> triggers POST #1 which hangs
+    liveStub.__emitFinal("First live sentence.", 1000);
+    await firstPostReady;
+    await tick();
+    h.flushRender();
+    assert.equal(postedBatches.length, 1);
+    assert.equal(postedBatches[0].length, 1);
+    assert.equal(postedBatches[0][0].chinese, "");
+
+    // 2. While POST #1 is hanging, enqueue translated v2 of the same segment
+    const appended = fastTranslationStub.__getAppended();
+    assert.equal(appended.length, 1);
+    fastTranslationStub.__emitDraft(appended[0], "第一句译文。");
+    await tick();
+    h.flushRender();
+
+    // 3. Reject hanging v1 POST with 422 -> superseded version must NOT pause classroom
+    rejectFirstPost?.(Object.assign(new Error("Validation failed"), { status: 422 }));
+    await tick(60);
+    h.flushRender();
+
+    assert.equal(
+      h.current.syncPaused,
+      false,
+      "superseded v1 422 must not pause sync",
+    );
+    assert.equal(h.current.activeSyncPaused, false);
+    assert.equal(h.current.pausedClassroomCount, 0);
+    assert.deepEqual(
+      h.current.quarantined,
+      [],
+      "superseded v1 422 must not quarantine the superseded revision",
+    );
+
+    // 4. Emit next normal speech segment -> subsequent POST #2 must proceed and flush both v2 and seg2
+    liveStub.__emitFinal("Second live sentence.", 2000);
+    await tick(80);
+    h.flushRender();
+
+    assert.equal(
+      postedBatches.length,
+      2,
+      "subsequent normal speech segment must trigger POST #2",
+    );
+    assert.equal(postedBatches[1].length, 2);
+    assert.equal(postedBatches[1][0].chinese, "第一句译文。");
+    assert.equal(postedBatches[1][1].english, "Second live sentence.");
+    assert.equal(h.current.unsaved, 0);
+    assert.equal(h.current.syncPaused, false);
+    assert.equal(h.current.activeSyncPaused, false);
+    assert.equal(h.current.pausedClassroomCount, 0);
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom pauses classroom when a current non-superseded segment fails 422 and cannot be isolated", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const nonIsolatingJournalUrl = asModule(`
+    export function journalKey(classroomId, segmentId) {
+      return classroomId + ":" + segmentId;
+    }
+    export function collectRefinedSegmentIds() { return new Set(); }
+    export function findSupersededPendingEntries() { return []; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function filterQuarantinedForClassroom(q, id) {
+      return q.filter((item) => item.classroomId === id);
+    }
+    export function groupOrphanedQuarantined() { return []; }
+    export function createSegmentJournal() {
+      return {
+        async putPending() {},
+        async ackPending() {},
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return []; },
+        async listPendingForClassroom() { return []; },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+
+  const classroom = {
+    id: "cls-live-unisolatable",
+    title: "Live Unisolatable 422 Test",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  let postCount = 0;
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    segmentJournalModuleUrl: nonIsolatingJournalUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-live-unisolatable", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        postCount++;
+        throw Object.assign(new Error("Validation failed"), { status: 422 });
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Unisolatable 422 Test");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    liveStub.__emitFinal("Bad current segment.", 1000);
+    await tick(60);
+    h.flushRender();
+
+    assert.equal(postCount, 1);
+    assert.equal(h.current.unsaved, 1);
+    assert.equal(h.current.syncPaused, true);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(h.current.pausedClassroomCount, 1);
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});

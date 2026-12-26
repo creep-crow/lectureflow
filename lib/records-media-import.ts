@@ -194,15 +194,11 @@ export async function runRecordsMediaImport(
       const unpersistedSegmentIds = new Set<string>();
       let latestPreview: ImportPreview | undefined;
 
-      const canPersistToReloadableJournal = async (): Promise<boolean> => {
-        if (!ownsJournal) return true;
-        if (typeof activeJournal.isDurable !== "function") return false;
-        try {
-          return await activeJournal.isDurable();
-        } catch {
-          return false;
-        }
-      };
+      const reloadableJournal = !ownsJournal
+        ? true
+        : typeof activeJournal.isDurable === "function"
+          ? await activeJournal.isDurable().catch(() => false)
+          : false;
 
       const saveMaxAttempts = Math.max(
         1,
@@ -314,35 +310,40 @@ export async function runRecordsMediaImport(
             persistedPromise: Promise.resolve(false),
             attempts: 0,
           };
-          item.persistedPromise = trackJournalOp(
-            (async () => {
-              const reloadable = await canPersistToReloadableJournal();
-              if (!reloadable) {
-                item.persisted = false;
-                if (latestVersionById.get(normalized.id) === version) {
-                  recoverablePendingIds.delete(normalized.id);
-                }
-                return false;
-              }
-              try {
-                await activeJournal.putPending(entry);
-                item.persisted = true;
-                if (
-                  latestVersionById.get(normalized.id) === version &&
-                  saveQueue.get(normalized.id)?.version === version
-                ) {
-                  recoverablePendingIds.add(normalized.id);
-                }
-                return true;
-              } catch {
-                item.persisted = false;
-                if (latestVersionById.get(normalized.id) === version) {
-                  recoverablePendingIds.delete(normalized.id);
-                }
-                return false;
-              }
-            })(),
-          );
+          if (!reloadableJournal) {
+            item.persisted = false;
+            if (latestVersionById.get(normalized.id) === version) {
+              recoverablePendingIds.delete(normalized.id);
+            }
+          } else {
+            let putOp: Promise<void>;
+            try {
+              putOp = activeJournal.putPending(entry);
+            } catch (err) {
+              putOp = Promise.reject(err);
+            }
+            item.persistedPromise = trackJournalOp(
+              putOp.then(
+                () => {
+                  item.persisted = true;
+                  if (
+                    latestVersionById.get(normalized.id) === version &&
+                    saveQueue.get(normalized.id)?.version === version
+                  ) {
+                    recoverablePendingIds.add(normalized.id);
+                  }
+                  return true;
+                },
+                () => {
+                  item.persisted = false;
+                  if (latestVersionById.get(normalized.id) === version) {
+                    recoverablePendingIds.delete(normalized.id);
+                  }
+                  return false;
+                },
+              ),
+            );
+          }
           saveQueue.set(normalized.id, item);
         }
       };
@@ -438,9 +439,12 @@ export async function runRecordsMediaImport(
               onQuarantine: async (item, statusCode, reason) => {
                 const current = saveQueue.get(item.segment.id);
                 if (current?.version !== item.version) {
-                  return false;
+                  return "superseded";
                 }
-                if (current.persisted && !(ownsJournal && journalClosed)) {
+                if (
+                  current.persisted !== false &&
+                  !(ownsJournal && journalClosed)
+                ) {
                   await trackJournalOp(
                     activeJournal
                       .quarantinePending(
