@@ -161,6 +161,47 @@ function computeMetaDurationMs(
   return Math.max(maxEnd, Math.max(0, fallbackMs));
 }
 
+export function applySessionDurationUpdate(
+  existing: ClassroomAudioMeta,
+  sessionIndex: number,
+  durationMs: number,
+): ClassroomAudioMeta | null {
+  const normalizedMs = Math.max(0, Math.round(durationMs));
+  if (normalizedMs <= 0) return null;
+  const matching = existing.timelineSegments.filter(
+    (seg) => seg.sessionIndex === sessionIndex,
+  );
+  if (matching.length !== 1) return null;
+  if (normalizedMs <= matching[0].durationMs) return null;
+
+  let runningAudioMs = 0;
+  const timelineSegments = existing.timelineSegments.map((seg) => {
+    const nextDurationMs =
+      seg.sessionIndex === sessionIndex
+        ? normalizedMs
+        : Math.max(0, seg.durationMs);
+    const nextTimelineEndMs =
+      seg.sessionIndex === sessionIndex
+        ? seg.timelineStartMs + nextDurationMs
+        : seg.timelineEndMs;
+    const nextSeg: AudioTimelineSegment = {
+      ...seg,
+      audioStartMs: runningAudioMs,
+      durationMs: nextDurationMs,
+      timelineEndMs: nextTimelineEndMs,
+    };
+    runningAudioMs += nextDurationMs;
+    return nextSeg;
+  });
+
+  return {
+    ...existing,
+    durationMs: computeMetaDurationMs(timelineSegments),
+    timelineSegments,
+    updatedAt: Date.now(),
+  };
+}
+
 function assembleSessions(
   meta: ClassroomAudioMeta,
   chunks: readonly AudioChunkRecord[],
@@ -534,24 +575,13 @@ export function createClassroomAudioStore(options?: {
           await transactionDone(tx);
           return;
         }
-        let changed = false;
-        const timelineSegments = existing.timelineSegments.map((seg) => {
-          if (seg.sessionIndex !== sessionIndex) return seg;
-          if (normalizedMs <= seg.durationMs) return seg;
-          changed = true;
-          return {
-            ...seg,
-            durationMs: normalizedMs,
-            timelineEndMs: seg.timelineStartMs + normalizedMs,
-          };
-        });
-        if (changed) {
-          metaStore.put({
-            ...existing,
-            durationMs: computeMetaDurationMs(timelineSegments),
-            timelineSegments,
-            updatedAt: Date.now(),
-          } satisfies ClassroomAudioMeta);
+        const updated = applySessionDurationUpdate(
+          existing,
+          sessionIndex,
+          normalizedMs,
+        );
+        if (updated) {
+          metaStore.put(updated satisfies ClassroomAudioMeta);
         }
         await transactionDone(tx);
       } catch {
@@ -850,24 +880,13 @@ export function createMemoryAudioStore(options?: {
       if (normalizedMs <= 0) return;
       const existing = metas.get(classroomId);
       if (!existing) return;
-      let changed = false;
-      const timelineSegments = existing.timelineSegments.map((seg) => {
-        if (seg.sessionIndex !== sessionIndex) return seg;
-        if (normalizedMs <= seg.durationMs) return seg;
-        changed = true;
-        return {
-          ...seg,
-          durationMs: normalizedMs,
-          timelineEndMs: seg.timelineStartMs + normalizedMs,
-        };
-      });
-      if (changed) {
-        metas.set(classroomId, {
-          ...existing,
-          durationMs: computeMetaDurationMs(timelineSegments),
-          timelineSegments,
-          updatedAt: Date.now(),
-        });
+      const updated = applySessionDurationUpdate(
+        existing,
+        sessionIndex,
+        normalizedMs,
+      );
+      if (updated) {
+        metas.set(classroomId, updated);
       }
     },
 

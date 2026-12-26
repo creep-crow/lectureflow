@@ -582,6 +582,15 @@ test("audio-store and LiveAudioRecorder degrade gracefully when indexedDB getter
   try {
     const store = audioStore.createClassroomAudioStore();
     const warnings = [];
+    // Verify default getClassroomAudioStore() path inside LiveAudioRecorder constructor does not throw
+    const defaultLive = new recorder.LiveAudioRecorder({
+      classroomId: "cls-denied-idb-default",
+      recorderCtor: null,
+      onWarning: (msg) => warnings.push(msg),
+    });
+    await defaultLive.attachStream({ id: "mic-default" }, 0);
+    await defaultLive.stop();
+
     const live = new recorder.LiveAudioRecorder({
       classroomId: "cls-denied-idb",
       store,
@@ -816,5 +825,239 @@ test("connection preferences default retainLocalAudio to false and persist expli
   assert.equal(readConnectionSettings(storage, defaults).retainLocalAudio, false);
   saveConnectionSettings(storage, { ...defaults, retainLocalAudio: true });
   assert.equal(readConnectionSettings(storage, defaults).retainLocalAudio, true);
+});
+
+test("attachLocalFile and handleLoadedMetadata persist durationMs so seeking in attached A before appended B selects A", async () => {
+  const { audioStore, timeline } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  // Minimal React hook harness to run useRecordAudioPlayer directly
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioPlayerHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioPlayerHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioPlayerMemoryStore = memoryStore;
+  globalThis.__audioStoreApplySessionDurationUpdate =
+    audioStore.applySessionDurationUpdate;
+  globalThis.__audioStoreMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioStoreMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioStoreApplySessionDurationUpdate;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioPlayerMemoryStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer } = await import(asModule(hookCode));
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let nextProbeDuration = 30;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:test-audio-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "audio");
+      const listeners = new Map();
+      const el = {
+        preload: "",
+        duration: nextProbeDuration,
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        removeAttribute() {},
+        load() {},
+        set src(_v) {
+          queueMicrotask(() => {
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              listeners.get("loadedmetadata")?.();
+            } else {
+              listeners.get("error")?.();
+            }
+          });
+        },
+      };
+      return el;
+    },
+  };
+
+  try {
+    const audioEl = {
+      currentTime: 0,
+      duration: 30,
+      playbackRate: 1,
+      paused: true,
+      readyState: 2,
+      play: async () => {},
+      pause: () => {},
+    };
+    const useRenderPlayer = (classroomId) => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: audioEl },
+        classroomId,
+        classroomTitle: "Attached Multi-Session",
+        segments: [],
+      });
+    };
+
+    // Case 1: attachLocalFile measures 30s duration before saving A, then B is appended at 30s.
+    nextProbeDuration = 30;
+    let player = useRenderPlayer("cls-attach-a");
+    const fileA = new File(["attached-A-bytes"], "part-a.mp3", {
+      type: "audio/mpeg",
+    });
+    await player.attachLocalFile(fileA);
+
+    const metaAfterAttach = await memoryStore.getAudioMetadata("cls-attach-a");
+    assert.ok(metaAfterAttach);
+    assert.equal(metaAfterAttach.timelineSegments[0].durationMs, 30_000);
+    assert.equal(metaAfterAttach.timelineSegments[0].timelineEndMs, 30_000);
+
+    // Append session B starting at 30s (duration 40s)
+    const appendB = await memoryStore.saveMediaBlob({
+      classroomId: "cls-attach-a",
+      blob: new Blob(["appended-B-bytes"], { type: "audio/mpeg" }),
+      source: "import",
+      fileName: "part-b.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 40_000,
+      timelineStartMs: 30_000,
+      append: true,
+    });
+    assert.equal(appendB.ok, true);
+
+    const loaded1 = await memoryStore.getClassroomAudio("cls-attach-a");
+    assert.ok(loaded1);
+    assert.equal(loaded1.meta.timelineSegments[1].audioStartMs, 30_000);
+    // Seeking to 10s in A must select session 0 (offset 10s), NOT session B
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(10_000, loaded1.meta.timelineSegments),
+      { sessionIndex: 0, sessionOffsetMs: 10_000, virtualAudioMs: 10_000 },
+    );
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(45_000, loaded1.meta.timelineSegments),
+      { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 45_000 },
+    );
+
+    // Case 2: Attached file A saved with durationMs: 0, B appended at 30s, then handleLoadedMetadata
+    // measures A's 30s duration and persists it into timelineSegments (shifting B's audioStartMs to 30s).
+    stateValues.length = 0;
+    refs.length = 0;
+    effects.length = 0;
+    nextProbeDuration = Number.NaN; // simulate unreadable duration during initial attach
+    player = useRenderPlayer("cls-attach-zero");
+    await player.attachLocalFile(fileA);
+
+    const metaZero = await memoryStore.getAudioMetadata("cls-attach-zero");
+    assert.ok(metaZero);
+    assert.equal(metaZero.timelineSegments[0].durationMs, 0);
+
+    // Append B starting at 30s while A still has durationMs: 0
+    await memoryStore.saveMediaBlob({
+      classroomId: "cls-attach-zero",
+      blob: new Blob(["appended-B-bytes"], { type: "audio/mpeg" }),
+      source: "import",
+      fileName: "part-b.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 40_000,
+      timelineStartMs: 30_000,
+      append: true,
+    });
+
+    // Reload hook from store and fire handleLoadedMetadata with duration = 30s for session 0
+    stateValues.length = 0;
+    refs.length = 0;
+    effects.length = 0;
+    player = useRenderPlayer("cls-attach-zero");
+    effects[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer("cls-attach-zero");
+    audioEl.duration = 30;
+    player.audioHandlers.onLoadedMetadata();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const loaded2 = await memoryStore.getClassroomAudio("cls-attach-zero");
+    assert.ok(loaded2);
+    assert.equal(loaded2.meta.timelineSegments[0].durationMs, 30_000);
+    assert.equal(loaded2.meta.timelineSegments[0].timelineEndMs, 30_000);
+    assert.equal(loaded2.meta.timelineSegments[1].audioStartMs, 30_000);
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(10_000, loaded2.meta.timelineSegments),
+      { sessionIndex: 0, sessionOffsetMs: 10_000, virtualAudioMs: 10_000 },
+    );
+    assert.deepEqual(
+      timeline.virtualAudioMsToSessionPosition(10_000, loaded2.meta.timelineSegments),
+      { sessionIndex: 0, sessionOffsetMs: 10_000, virtualAudioMs: 10_000 },
+    );
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(40_000, loaded2.meta.timelineSegments),
+      { sessionIndex: 1, sessionOffsetMs: 10_000, virtualAudioMs: 40_000 },
+    );
+  } finally {
+    delete globalThis.__audioPlayerHookHarness;
+    delete globalThis.__audioPlayerMemoryStore;
+    delete globalThis.__audioStoreApplySessionDurationUpdate;
+    delete globalThis.__audioStoreMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  }
 });
 

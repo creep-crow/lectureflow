@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import {
+  applySessionDurationUpdate,
   getClassroomAudioStore,
   MAX_AUDIO_STORE_BYTES,
   type LoadedClassroomAudio,
@@ -30,6 +31,56 @@ type PendingSeek = {
   sessionOffsetMs: number;
   autoPlay: boolean;
 };
+
+export async function measureMediaBlobDurationMs(
+  blob: Blob,
+  timeoutMs = 4000,
+): Promise<number> {
+  if (
+    typeof document === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return 0;
+  }
+  const url = URL.createObjectURL(blob);
+  const el = document.createElement("audio");
+  el.preload = "metadata";
+  return new Promise<number>((resolve) => {
+    let settled = false;
+    const finish = (ms: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.removeEventListener("loadedmetadata", onLoaded);
+      el.removeEventListener("error", onError);
+      try {
+        el.removeAttribute("src");
+        el.load();
+      } catch {
+        // Ignore cleanup errors on synthetic elements.
+      }
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors.
+      }
+      resolve(ms);
+    };
+    const onLoaded = () => {
+      const ms =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? Math.round(el.duration * 1000)
+          : 0;
+      finish(ms);
+    };
+    const onError = () => finish(0);
+    const timer = setTimeout(() => finish(0), timeoutMs);
+    el.addEventListener("loadedmetadata", onLoaded);
+    el.addEventListener("error", onError);
+    el.src = url;
+  });
+}
 
 export function useRecordAudioPlayer({
   audioRef,
@@ -355,12 +406,14 @@ export function useRecordAudioPlayer({
       setAttaching(true);
       setWarning(null);
       try {
+        const measuredDurationMs = await measureMediaBlobDurationMs(file);
         const result = await getClassroomAudioStore().saveMediaBlob({
           classroomId,
           blob: file,
           source: "attached",
           fileName: file.name,
           mimeType: file.type,
+          durationMs: measuredDurationMs,
         });
         if (!result.ok) {
           setWarning(result.message);
@@ -403,11 +456,32 @@ export function useRecordAudioPlayer({
     el.playbackRate = playbackRateRef.current;
     if (Number.isFinite(el.duration) && el.duration > 0) {
       const sessionMs = Math.round(el.duration * 1000);
-      const baseMs = sessionBaseAudioMs.get(currentSessionIndexRef.current) ?? 0;
-      setMediaDurationMs((prev) => Math.max(prev, baseMs + sessionMs));
+      const sessionIndex = currentSessionIndexRef.current;
+      const updatedMeta = applySessionDurationUpdate(
+        loaded.meta,
+        sessionIndex,
+        sessionMs,
+      );
+      if (updatedMeta) {
+        const nextLoaded: LoadedClassroomAudio = {
+          ...loaded,
+          meta: updatedMeta,
+        };
+        audioDataRef.current = nextLoaded;
+        setAudioData(nextLoaded);
+        void getClassroomAudioStore().updateSessionDuration?.(
+          classroomId,
+          sessionIndex,
+          sessionMs,
+        );
+        setMediaDurationMs((prev) => Math.max(prev, updatedMeta.durationMs));
+      } else {
+        const baseMs = sessionBaseAudioMs.get(sessionIndex) ?? 0;
+        setMediaDurationMs((prev) => Math.max(prev, baseMs + sessionMs));
+      }
     }
     applyPendingSeek();
-  }, [audioRef, applyPendingSeek, sessionBaseAudioMs]);
+  }, [audioRef, applyPendingSeek, classroomId, sessionBaseAudioMs]);
 
   const handleEnded = useCallback(() => {
     const loaded = audioDataRef.current;
