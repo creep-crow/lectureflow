@@ -125,7 +125,16 @@ const classroomPollingUrl = asModule(
 const semanticTranslationUrl = asModule(
   await compile("../lib/semantic-translation.ts"),
 );
-const { api, ApiError } = await import(
+const { displaySegments } = await import(semanticTranslationUrl);
+const { splitFinalizedUtterance } = await import(
+  asModule(
+    (await compile("../lib/segment-sync.ts")).replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(classroomTypesUrl),
+    ),
+  )
+);
+const { api, ApiError, buildClassroomExport } = await import(
   asModule(
     (await compile("../lib/classroom-client.ts"))
       .replace('from "./classroom-types"', "from " + JSON.stringify(classroomTypesUrl))
@@ -3682,22 +3691,23 @@ test("trimOverlap and formatPreviousTranscript handle punctuation, casing, and 5
   assert.ok(formatted.endsWith("final technical term."));
 });
 
-test("trimOverlap preserves terminal boundary punctuation and normalizes curly apostrophes and standalone dashes", () => {
-  // Preserve terminal sentence punctuation when previous chunk lacked it and trailing tokens remain.
+test("trimOverlap omits finalized boundary punctuation and normalizes curly apostrophes and standalone dashes", () => {
+  // Omit terminal sentence punctuation belonging to the already-finalized previous chunk
+  // so the next utterance never starts with orphaned punctuation.
   assert.equal(
     trimOverlap(
       "This is the first sentence",
       "first sentence. Second sentence.",
     ),
-    ". Second sentence.",
+    "Second sentence.",
   );
   assert.equal(
     trimOverlap("Are you ready", "you ready? Let's begin."),
-    "? Let's begin.",
+    "Let's begin.",
   );
   assert.equal(
     trimOverlap("Watch out now", "out now! Here it comes."),
-    "! Here it comes.",
+    "Here it comes.",
   );
 
   // Do not duplicate terminal punctuation when previous chunk already ended with it.
@@ -3756,6 +3766,102 @@ test("trimOverlap preserves terminal boundary punctuation and normalizes curly a
     trimOverlap("Pause \u2014", "\u2014 continue.", { minOverlapWords: 1 }),
     "\u2014 continue.",
   );
+});
+
+test("GeminiChunks forced split -> splitFinalizedUtterance -> export produces separate clean rows and cues without leading punctuation", async () => {
+  const fake = setup();
+  const segments = [];
+  let calls = 0;
+  let idSeq = 0;
+  const recorder = new GeminiChunks({
+    transcribe: async () => {
+      calls++;
+      return calls === 1 ? "Are you ready" : "you ready? Let's begin.";
+    },
+    onFinal: (text) => {
+      const offsetMs = segments.length * 6000;
+      const parts = splitFinalizedUtterance(
+        text,
+        offsetMs,
+        () => `seg-${++idSeq}`,
+      );
+      segments.push(...parts);
+    },
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError: (e) => {
+      throw new Error(e);
+    },
+  });
+  try {
+    await recorder.start();
+    // Force a 6s split after 60 voiced frames (60 * 3200 = 192,000 bytes), carrying OVERLAP_FRAMES.
+    for (let i = 0; i < 60; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.02 },
+      });
+    }
+    await tick();
+    // Provide 11 more voiced frames for the overlapped follow-up chunk, then stop to flush.
+    for (let i = 0; i < 11; i++) {
+      fake.capture.port.onmessage({
+        data: { buffer: new ArrayBuffer(3200), level: 0.02 },
+      });
+    }
+    await recorder.stop();
+
+    assert.equal(calls, 2);
+    assert.deepEqual(
+      segments.map((s) => s.english),
+      ["Are you ready", "Let's begin."],
+    );
+
+    // Ungrouped rows display without leading punctuation from the prior finalized chunk.
+    const displayed = displaySegments(segments);
+    assert.deepEqual(
+      displayed.map((s) => s.english),
+      ["Are you ready", "Let's begin."],
+    );
+
+    const exportData = {
+      classroom: {
+        id: "cls-overlap",
+        title: "Overlap Test",
+        notes: "",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      segments,
+      analyses: [],
+    };
+    const srt = buildClassroomExport(exportData, {
+      format: "srt",
+      language: "en",
+    });
+    assert.equal(
+      srt.content,
+      [
+        "1\n00:00:00,000 --> 00:00:06,000\nAre you ready",
+        "2\n00:00:06,000 --> 00:00:10,000\nLet's begin.",
+      ].join("\n\n"),
+    );
+
+    const vtt = buildClassroomExport(exportData, {
+      format: "vtt",
+      language: "en",
+    });
+    assert.equal(
+      vtt.content,
+      [
+        "WEBVTT",
+        "1\n00:00:00.000 --> 00:00:06.000\nAre you ready",
+        "2\n00:00:06.000 --> 00:00:10.000\nLet's begin.",
+      ].join("\n\n"),
+    );
+  } finally {
+    await recorder.cleanup();
+    fake.restore();
+  }
 });
 
 test("Slow transcribe responses exceeding 5 pending chunks keep microphone active and coalesce within 800 KB base64 limit", async () => {

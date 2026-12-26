@@ -142,15 +142,7 @@ export function trimOverlap(
       }
     }
     if (match && hasWordToken) {
-      const remainder = currTokens.slice(k).join(" ");
-      if (!remainder) return "";
-      const prevLast = prevTokens[prevTokens.length - 1];
-      const currLastMatched = currTokens[k - 1];
-      const terminalMatch = currLastMatched.match(/([.!?]+)$/);
-      if (terminalMatch && !/[.!?]["'”’)\]]*$/.test(prevLast)) {
-        return `${terminalMatch[1]} ${remainder}`;
-      }
-      return remainder;
+      return currTokens.slice(k).join(" ");
     }
   }
   return current.trim();
