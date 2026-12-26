@@ -1336,7 +1336,6 @@ export default function RecordDetail() {
             }
             defaultLanguage={translation ? "bilingual" : "en"}
             onDownload={downloadClassroom}
-            onError={(message) => setError({ message })}
           />
           <McpSummaryDialog
             open={mcpOpen}

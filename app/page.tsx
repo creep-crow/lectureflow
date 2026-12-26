@@ -331,18 +331,20 @@ export default function Home() {
   });
   const segmentEditGuardMessage =
     "有未保存的转写片段编辑，请先保存或按 Esc 取消后再切换课堂或离开当前页面。";
-  const { unpersistedSegmentIds } = c;
+  const { unpersistedSegmentIds, refiningSegmentIds } = c;
   const canEditLiveSegment = useCallback(
     (segment: Segment) => {
       if (unpersistedSegmentIds.has(segment.id)) return false;
+      if (refiningSegmentIds?.has(segment.id)) return false;
       if (segment.translation_group?.length) {
         for (const memberId of segment.translation_group) {
           if (unpersistedSegmentIds.has(memberId)) return false;
+          if (refiningSegmentIds?.has(memberId)) return false;
         }
       }
       return true;
     },
-    [unpersistedSegmentIds],
+    [unpersistedSegmentIds, refiningSegmentIds],
   );
   const handleLiveEditStart = useCallback(() => {
     if (followRef.current) {
@@ -361,7 +363,6 @@ export default function Home() {
     enabled:
       !c.demo &&
       Boolean(c.current) &&
-      !c.refining &&
       !c.busy &&
       !summary.generating,
     canEditSegment: canEditLiveSegment,
@@ -1875,7 +1876,6 @@ export default function Home() {
             : undefined
         }
         defaultLanguage={translation ? "bilingual" : "en"}
-        onError={c.setError}
         onDownload={(data, options) => {
           downloadClassroom(data, options);
           if (

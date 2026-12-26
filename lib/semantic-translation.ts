@@ -307,15 +307,89 @@ type UnitSpec = {
 };
 
 const UNIT_SPECS: readonly UnitSpec[] = [
-  // Rate / compound units (must precede simple units like m, s, mg, kg)
+  // Rate / compound / exponent units (must precede simple units like m, s, mg, kg)
+  {
+    id: "m/s^2",
+    dimension: "acceleration",
+    siFactor: 1,
+    enPattern:
+      /^(?:m\/s(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|m[·⋅]s(?:\^-2(?!\d|\.\d|\/\d)|⁻²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|met(?:er|re)s?\s+per\s+(?:second\s+squared|square\s+second))(?![a-zA-Z])/i,
+    zhPattern:
+      /^(?:米每(?:二次方|2次方|平方)秒|米(?:每秒|[\/／]秒)(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|的?(?:平方|二次方|2次方))|米[\/／](?:二次方|2次方|平方)秒|(?:m\/s(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|m[·⋅]s(?:\^-2(?!\d|\.\d|\/\d)|⁻²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z]))/i,
+  },
   {
     id: "m/s",
     dimension: "speed",
     siFactor: 1,
     enPattern:
-      /^(?:m\/s|m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹])|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
+      /^(?:m\/s|m[·⋅]s\^-1(?!\d|\.\d|\/\d)|m[·⋅]s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
     zhPattern:
-      /^(?:米每秒|米\/秒|米／秒|(?:m\/s|m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))(?![a-zA-Z]))/i,
+      /^(?:米每秒|米\/秒|米／秒|(?:m\/s|m[·⋅]s\^-1(?!\d|\.\d|\/\d)|m[·⋅]s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/i,
+  },
+  // Area (must precede length units like km, m, cm, mm)
+  {
+    id: "km²",
+    dimension: "area",
+    siFactor: 1e6,
+    enPattern:
+      /^(?:km(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[sS][qQ][uU][aA][rR][eE][dD])|[sS][qQ][uU][aA][rR][eE]\s+[kK][iI][lL][oO][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[kK][iI][lL][oO][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[sS][qQ][uU][aA][rR][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:平方千米|平方公里|(?:千米|公里)(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|km(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  {
+    id: "cm²",
+    dimension: "area",
+    siFactor: 1e-4,
+    enPattern:
+      /^(?:cm(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[sS][qQ][uU][aA][rR][eE][dD])|[sS][qQ][uU][aA][rR][eE]\s+[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[sS][qQ][uU][aA][rR][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:平方厘米|平方公分|(?:厘米|公分)(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|cm(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  {
+    id: "mm²",
+    dimension: "area",
+    siFactor: 1e-6,
+    enPattern:
+      /^(?:mm(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[sS][qQ][uU][aA][rR][eE][dD])|[sS][qQ][uU][aA][rR][eE]\s+[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[sS][qQ][uU][aA][rR][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:平方毫米|毫米(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|mm(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  {
+    id: "m²",
+    dimension: "area",
+    siFactor: 1,
+    enPattern:
+      /^(?:m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[sS][qQ][uU][aA][rR][eE][dD])|[sS][qQ][uU][aA][rR][eE]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[sS][qQ][uU][aA][rR][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:平方米|平米|米(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  // Cubic volume (aligned with volume dimension L = 1, must precede length units m, cm, mm)
+  {
+    id: "cm³",
+    dimension: "volume",
+    siFactor: 1e-3,
+    enPattern:
+      /^(?:cm(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[cC][uU][bB][eE][dD])|[cC][uU][bB][iI][cC]\s+[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[cC][uU][bB][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:立方厘米|立方公分|(?:厘米|公分)(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|cm(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  {
+    id: "mm³",
+    dimension: "volume",
+    siFactor: 1e-6,
+    enPattern:
+      /^(?:mm(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[cC][uU][bB][eE][dD])|[cC][uU][bB][iI][cC]\s+[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[cC][uU][bB][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:立方毫米|毫米(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|mm(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
+  },
+  {
+    id: "m³",
+    dimension: "volume",
+    siFactor: 1e3,
+    enPattern:
+      /^(?:m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[cC][uU][bB][eE][dD])|[cC][uU][bB][iI][cC]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?|[mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[cC][uU][bB][eE][dD])(?![a-zA-Z])/,
+    zhPattern:
+      /^(?:立方米|米(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z]))/,
   },
   {
     id: "km/h",
@@ -625,8 +699,22 @@ type PrefixPerCompoundRule = {
   pattern: RegExp;
 };
 
-const PREFIX_PER_NUMERATOR_BOUNDARY =
-  "(?!\\s*(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]|\\^|平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪]|的\\s*(?:平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪])|[·⋅]\\s*(?:[a-zA-Z]|米|秒|克|升|千克|公斤|小时|毫克|毫升)))";
+const TRAILING_UNIT_EXPONENT_PATTERN =
+  "\\s*(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]|\\^|(?:[sS][qQ][uU][aA][rR][eE][dD]|[cC][uU][bB][eE][dD])(?![a-zA-Z])|平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪]|的\\s*(?:平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪])|[·⋅]\\s*(?:[a-zA-Z]|米|秒|克|升|千克|公斤|小时|毫克|毫升))";
+
+const TRAILING_UNIT_EXPONENT_RE = new RegExp(
+  `^${TRAILING_UNIT_EXPONENT_PATTERN}`,
+);
+
+const STANDALONE_SI_EXPONENT_UNIT_RE =
+  /(?<![a-zA-Z_])(?:m[·⋅]s(?:\^-[12](?!\d|\.\d|\/\d)|⁻[¹²](?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|m\/s(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|(?:km|cm|mm)(?:\^[23](?!\d|\.\d|\/\d)|[²³](?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z])/g;
+
+const STANDALONE_ZH_EXPONENT_UNIT_RE =
+  /(?:米每(?:二次方|2次方)秒|米(?:每秒|[\/／]秒)(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|的?(?:二次方|2次方))|米[\/／](?:二次方|2次方)秒|(?:千米|公里|厘米|公分|毫米|米)(?:\^[23](?!\d|\.\d|\/\d)|[²³](?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))/g;
+
+const UNIT_EXPONENT_DIGIT_RE = /[0-9⁰¹²³⁴⁵⁶⁷⁸⁹二]/;
+
+const PREFIX_PER_NUMERATOR_BOUNDARY = `(?!${TRAILING_UNIT_EXPONENT_PATTERN})`;
 
 const PREFIX_PER_COMPOUND_RULES: readonly PrefixPerCompoundRule[] = (
   [
@@ -1071,6 +1159,8 @@ function matchSourceUnit(
     const unitMatch = spec.enPattern.exec(tail);
     if (!unitMatch) continue;
     const matched = unitMatch[0];
+    const afterMatch = tail.slice(matched.length);
+    if (TRAILING_UNIT_EXPONENT_RE.test(afterMatch)) continue;
     // Avoid misclassifying English decades (e.g. 1990s, the 80s) as seconds.
     if (spec.id === "s" && matched === "s" && !hasWhitespace) {
       const before = normalized.slice(0, index);
@@ -1223,6 +1313,11 @@ function extractSourceNumericExpectations(
     }
   }
 
+  for (const match of normalized.matchAll(STANDALONE_SI_EXPONENT_UNIT_RE)) {
+    const index = match.index ?? 0;
+    consumedSpans.push([index, index + match[0].length]);
+  }
+
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
@@ -1336,6 +1431,11 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
     }
   }
 
+  for (const match of normalized.matchAll(STANDALONE_SI_EXPONENT_UNIT_RE)) {
+    const index = match.index ?? 0;
+    consumedSpans.push([index, index + match[0].length]);
+  }
+
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
@@ -1381,6 +1481,8 @@ function matchZhUnitAtStart(
   for (const spec of UNIT_SPECS) {
     const m = spec.zhPattern.exec(trimmed);
     if (m) {
+      const afterMatch = trimmed.slice(m[0].length);
+      if (TRAILING_UNIT_EXPONENT_RE.test(afterMatch)) continue;
       return { spec, matchedLength: leadingWs + m[0].length };
     }
   }
@@ -1764,13 +1866,100 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   return pairs;
 }
 
+function maskMeasurementExponentUnitSpans(text: string): string {
+  const maskedSpans: [number, number][] = [];
+
+  const recordExponentUnitAt = (unitStart: number): boolean => {
+    const unitMatch = matchZhUnitAtStart(text.slice(unitStart));
+    if (!unitMatch) return false;
+    const unitEnd = unitStart + unitMatch.matchedLength;
+    if (UNIT_EXPONENT_DIGIT_RE.test(text.slice(unitStart, unitEnd))) {
+      maskedSpans.push([unitStart, unitEnd]);
+      return true;
+    }
+    return false;
+  };
+
+  // 1. Scientific notation followed by an exponent-bearing unit (e.g. 3 × 10^2 米², 10^2 m^2)
+  for (const re of [
+    SCIENTIFIC_TEN_POWER_RE,
+    SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE,
+    BARE_TEN_POWER_RE,
+    SPOKEN_CN_BARE_TEN_POWER_RE,
+  ]) {
+    for (const match of text.matchAll(re)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      if (overlapsConsumedSpan(start, end, maskedSpans)) continue;
+      recordExponentUnitAt(end);
+    }
+  }
+
+  // 2. Arabic numbers (+ optional Chinese/English scale word) followed by an exponent-bearing unit
+  for (const match of text.matchAll(ARABIC_NUMBER_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (overlapsConsumedSpan(start, end, maskedSpans)) continue;
+    if (recordExponentUnitAt(end)) continue;
+
+    const tail = text.slice(end);
+    const cnScale = CN_MIXED_SCALE_START_RE.exec(tail);
+    if (cnScale && recordExponentUnitAt(end + cnScale[0].length)) continue;
+
+    const enScale = EN_SCALE_START_RE.exec(tail);
+    if (enScale) {
+      recordExponentUnitAt(end + enScale[0].length);
+    }
+  }
+
+  // 3. Chinese numerals followed by an exponent-bearing unit (e.g. 二十五米², 九点八米每二次方秒, 两千米²)
+  for (const match of text.matchAll(CN_NUMERAL_RE)) {
+    const rawToken = match[0];
+    const start = match.index ?? 0;
+    const end = start + rawToken.length;
+    if (overlapsConsumedSpan(start, end, maskedSpans)) continue;
+
+    const negPrefix = /^(?:负|負|零下)\s*/.exec(rawToken);
+    const token = negPrefix ? rawToken.slice(negPrefix[0].length) : rawToken;
+    const tailFromLastChar = text.slice(end - 1);
+    if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar) && token.length > 1) {
+      if (recordExponentUnitAt(end - 1)) continue;
+    }
+    recordExponentUnitAt(end);
+  }
+
+  // 4. Idiomatic Chinese half expressions followed by an exponent-bearing unit (e.g. 半米², 一个半米²)
+  for (const re of [/(?:一半|半数|半(?:个)?)/g, CN_AMBIGUOUS_PLUS_HALF_RE]) {
+    for (const match of text.matchAll(re)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      if (overlapsConsumedSpan(start, end, maskedSpans)) continue;
+      recordExponentUnitAt(end);
+    }
+  }
+
+  if (maskedSpans.length === 0) return text;
+  const chars = text.split("");
+  for (const [start, end] of maskedSpans) {
+    for (let i = start; i < end && i < chars.length; i++) {
+      chars[i] = " ";
+    }
+  }
+  return chars.join("");
+}
+
 function extractTranslationNumbers(text: string): NumericValue[] {
   const values: NumericValue[] = [];
 
-  // 0. Strip recognized exponent-bearing SI unit tokens (e.g. m·s^-1, m·s⁻¹) so their unit exponent is not counted as a standalone number,
-  // then extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 / 10的n次方 before stripping superscripts
-  let remaining = normalizeFullWidthDigits(text)
-    .replace(/(?:m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))(?![a-zA-Z])/gi, " ")
+  // 0. Consume complete exponent-bearing unit spans attached to measurements and strip unambiguous
+  // standalone SI/Chinese exponent unit tokens so unit exponents are not counted as standalone numbers,
+  // while preserving standalone algebraic exponents (e.g. m^2, m²).
+  // Then extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 / 10的n次方 before stripping superscripts
+  let remaining = maskMeasurementExponentUnitSpans(
+    normalizeFullWidthDigits(text),
+  )
+    .replace(STANDALONE_SI_EXPONENT_UNIT_RE, " ")
+    .replace(STANDALONE_ZH_EXPONENT_UNIT_RE, " ")
     .replace(
       SCIENTIFIC_TEN_POWER_RE,
       (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
