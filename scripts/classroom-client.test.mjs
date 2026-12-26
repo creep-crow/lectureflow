@@ -2573,8 +2573,8 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
   const assertMonotonicNonOverlapping = (bounds) => {
     for (let i = 0; i < bounds.length; i++) {
       assert.ok(
-        bounds[i].startMs <= bounds[i].endMs,
-        `cue ${i + 1} startMs (${bounds[i].startMs}) <= endMs (${bounds[i].endMs})`,
+        bounds[i].startMs < bounds[i].endMs,
+        `cue ${i + 1} startMs (${bounds[i].startMs}) < endMs (${bounds[i].endMs})`,
       );
       if (i > 0) {
         assert.ok(
@@ -2614,6 +2614,7 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
   assertMonotonicNonOverlapping(tiedVttBounds);
 
   // Tight tied run with fewer milliseconds than cues (3 cues at 1000 ms before 1001 ms)
+  // Combines simultaneous cues into a single positive-duration cue preserving all lines
   const tightTiedData = {
     ...sampleData,
     segments: [
@@ -2623,17 +2624,65 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
       { id: "k4", offset_ms: 1001, english: "Four.", chinese: "四。" },
     ],
   };
-  const tightSrtBounds = parseSubtitleBounds(
-    buildClassroomExport(tightTiedData, { format: "srt", language: "en" }).content,
-    ",",
-  );
+  const tightSrt = buildClassroomExport(tightTiedData, {
+    format: "srt",
+    language: "en",
+  });
+  const tightSrtBounds = parseSubtitleBounds(tightSrt.content, ",");
   assert.deepEqual(tightSrtBounds, [
-    { startMs: 1000, endMs: 1000 },
-    { startMs: 1000, endMs: 1000 },
     { startMs: 1000, endMs: 1001 },
     { startMs: 1001, endMs: 1001 + DEFAULT_CUE_DURATION_MS },
   ]);
   assertMonotonicNonOverlapping(tightSrtBounds);
+  assert.equal(
+    tightSrt.content,
+    [
+      "1\n00:00:01,000 --> 00:00:01,001\nOne.\nTwo.\nThree.",
+      "2\n00:00:01,001 --> 00:00:05,001\nFour.",
+    ].join("\n\n"),
+  );
+
+  const tightVtt = buildClassroomExport(tightTiedData, {
+    format: "vtt",
+    language: "en",
+  });
+  const tightVttBounds = parseSubtitleBounds(tightVtt.content, ".");
+  assert.deepEqual(tightVttBounds, tightSrtBounds);
+  assertMonotonicNonOverlapping(tightVttBounds);
+  assert.equal(
+    tightVtt.content,
+    [
+      "WEBVTT",
+      "1\n00:00:01.000 --> 00:00:01.001\nOne.\nTwo.\nThree.",
+      "2\n00:00:01.001 --> 00:00:05.001\nFour.",
+    ].join("\n\n"),
+  );
+
+  // Exact 1 ms per cue boundary (2 cues at 1000 ms before 1002 ms) stays split with positive duration
+  const exactMsPerCueData = {
+    ...sampleData,
+    segments: [
+      { id: "ex1", offset_ms: 1000, english: "First.", chinese: "一。" },
+      { id: "ex2", offset_ms: 1000, english: "Second.", chinese: "二。" },
+      { id: "ex3", offset_ms: 1002, english: "Third.", chinese: "三。" },
+    ],
+  };
+  const exactSrtBounds = parseSubtitleBounds(
+    buildClassroomExport(exactMsPerCueData, { format: "srt", language: "en" }).content,
+    ",",
+  );
+  assert.deepEqual(exactSrtBounds, [
+    { startMs: 1000, endMs: 1001 },
+    { startMs: 1001, endMs: 1002 },
+    { startMs: 1002, endMs: 1002 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(exactSrtBounds);
+  const exactVttBounds = parseSubtitleBounds(
+    buildClassroomExport(exactMsPerCueData, { format: "vtt", language: "en" }).content,
+    ".",
+  );
+  assert.deepEqual(exactVttBounds, exactSrtBounds);
+  assertMonotonicNonOverlapping(exactVttBounds);
 
   // Trailing tied run (two cues at 1000 ms with no following cue)
   const trailingTiedData = {

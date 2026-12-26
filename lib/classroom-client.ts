@@ -891,21 +891,34 @@ function buildSubtitleCues(
         );
     const spanMs = runSpanEndMs - runStartMs;
 
-    for (let k = 0; k < runLength; k++) {
-      const cueStartMs =
-        k === 0
-          ? runStartMs
-          : runStartMs + Math.floor((spanMs * k) / runLength);
-      const cueEndMs =
-        k === runLength - 1
-          ? runSpanEndMs
-          : runStartMs + Math.floor((spanMs * (k + 1)) / runLength);
+    if (spanMs < runLength) {
+      const combinedLines: string[] = [];
+      for (let k = 0; k < runLength; k++) {
+        combinedLines.push(...ordered[runStart + k].lines);
+      }
       cues.push({
         index: cues.length + 1,
-        startMs: cueStartMs,
-        endMs: cueEndMs,
-        lines: ordered[runStart + k].lines,
+        startMs: runStartMs,
+        endMs: runSpanEndMs,
+        lines: combinedLines,
       });
+    } else {
+      for (let k = 0; k < runLength; k++) {
+        const cueStartMs =
+          k === 0
+            ? runStartMs
+            : runStartMs + Math.floor((spanMs * k) / runLength);
+        const cueEndMs =
+          k === runLength - 1
+            ? runSpanEndMs
+            : runStartMs + Math.floor((spanMs * (k + 1)) / runLength);
+        cues.push({
+          index: cues.length + 1,
+          startMs: cueStartMs,
+          endMs: cueEndMs,
+          lines: ordered[runStart + k].lines,
+        });
+      }
     }
 
     runStart = runEndExclusive;
