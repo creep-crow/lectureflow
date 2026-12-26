@@ -71,6 +71,7 @@ import {
   journalKey,
   mergePendingSegments,
   type PendingJournalEntry,
+  type PersistedSegment,
   type QuarantinedSegment,
   type SegmentJournal,
 } from "@/lib/segment-journal";
@@ -172,6 +173,27 @@ function failoverAlertMessage(probeState: FailoverProbeState): string {
       return "Live 连接中断，已自动切换至分段转写，正在后台检测恢复。";
   }
 }
+function persistedSegmentsEqual(
+  a: PersistedSegment,
+  b: PersistedSegment,
+): boolean {
+  if (
+    a.id !== b.id ||
+    a.english !== b.english ||
+    a.chinese !== b.chinese ||
+    a.offset_ms !== b.offset_ms
+  ) {
+    return false;
+  }
+  const ag = a.translation_group ?? [];
+  const bg = b.translation_group ?? [];
+  if (ag.length !== bg.length) return false;
+  for (let i = 0; i < ag.length; i++) {
+    if (ag[i] !== bg[i]) return false;
+  }
+  return true;
+}
+
 export { ApiError } from "@/lib/classroom-client";
 export function useClassroom() {
   const [settings, setSettingsState] = useState(initialSettings),
@@ -424,6 +446,48 @@ export function useClassroom() {
       };
       currentRef.current = merged;
       setCurrent(merged);
+    },
+    [],
+  );
+  const isBatchReflectedInSnapshot = useCallback(
+    (
+      classroomId: string,
+      batchSegments: readonly PersistedSegment[],
+      batchItems?: readonly QueuedSegmentItem[],
+    ) => {
+      if (currentRef.current?.id !== classroomId) return false;
+      const byId = new Map<string, Segment>();
+      for (const row of segmentsRef.current) {
+        byId.set(row.id, row);
+      }
+      for (let i = 0; i < batchSegments.length; i++) {
+        const sent = batchSegments[i];
+        const local = byId.get(sent.id);
+        if (!local) return false;
+        const normalizedLocal = normalizeSegmentForSave(local);
+        if (persistedSegmentsEqual(normalizedLocal, sent)) continue;
+        const item = batchItems?.[i];
+        if (item) {
+          if (
+            persistedSegmentsEqual(
+              normalizedLocal,
+              normalizeSegmentForSave(item.segment),
+            )
+          ) {
+            continue;
+          }
+          const queued = queue.current.get(sent.id);
+          if (
+            queued &&
+            queued.classroomId === classroomId &&
+            queued.version > item.version
+          ) {
+            continue;
+          }
+        }
+        return false;
+      }
+      return true;
     },
     [],
   );
@@ -714,7 +778,7 @@ export function useClassroom() {
         const result = await flushSegmentBatch({
           queue: queue.current,
           pausedClassrooms: pausedClassroomsRef.current,
-          postBatch: async (classroomId, batchSegments) => {
+          postBatch: async (classroomId, batchSegments, batchItems) => {
             const res = await api<SegmentWriteResponse>(
               "/api/classrooms/" + classroomId + "/segments",
               {
@@ -722,7 +786,11 @@ export function useClassroom() {
                 body: JSON.stringify({ segments: batchSegments }),
               },
             );
-            advanceLocalSegmentsRevision(classroomId, res?.segments_revision);
+            if (
+              isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
+            ) {
+              advanceLocalSegmentsRevision(classroomId, res?.segments_revision);
+            }
           },
           onAck: async (item) => {
             await journal.ackPending(
@@ -808,6 +876,7 @@ export function useClassroom() {
   }, [
     advanceLocalSegmentsRevision,
     getJournal,
+    isBatchReflectedInSnapshot,
     pauseClassroom,
     report,
     setError,

@@ -6350,10 +6350,15 @@ test("useClassroom advances segments_revision on contiguous save/refine writes, 
 
     // 2. Export refresh completes with segmentsReloaded: false (zero readFullClassroom calls)
     refreshOutcomes = [];
-    await mounted.current.exportClassroom("txt");
+    const exportedPayloads = [];
+    await mounted.current.exportClassroom((payload) => {
+      exportedPayloads.push(payload);
+    });
     mounted.flushRender();
     assert.equal(refreshOutcomes.length, 1);
     assert.equal(refreshOutcomes[0].segmentsReloaded, false);
+    assert.equal(exportedPayloads.length, 1);
+    assert.equal(exportedPayloads[0].data.segments.length, 2);
     assert.equal(readFullCalls, readFullBeforeChecks);
 
     // 3. Resuming recording via start() completes refreshClassroomIfStale with segmentsReloaded: false
@@ -6409,6 +6414,337 @@ test("useClassroom advances segments_revision on contiguous save/refine writes, 
   } finally {
     delete globalThis.__SEG_REV_TEST_FLUSH__;
     delete globalThis.__SEG_REV_TEST_TRANSLATOR__;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom guards segments_revision advance on restored quarantine writes so polling and export recover the restored rows", async () => {
+  const env = setupBrowserEnv();
+  const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const semanticTranslationUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realSegmentJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(idbHelpersUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(semanticTranslationUrl)}`,
+      ),
+  );
+  const realSegmentJournal = await import(realSegmentJournalUrl);
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+
+  const memoryJournal = realSegmentJournal.createSegmentJournal(null);
+  await memoryJournal.putQuarantined({
+    key: realSegmentJournal.journalKey("cls-q-poll", "seg-q-poll"),
+    classroomId: "cls-q-poll",
+    segment: {
+      id: "seg-q-poll",
+      english: "Recovered row via poll.",
+      chinese: "轮询恢复的片段。",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+    status: 400,
+    reason: "Temporary validation failure",
+    quarantinedAt: 1000,
+  });
+  await memoryJournal.putQuarantined({
+    key: realSegmentJournal.journalKey("cls-q-export", "seg-q-export"),
+    classroomId: "cls-q-export",
+    segment: {
+      id: "seg-q-export",
+      english: "Recovered row via export.",
+      chinese: "导出恢复的片段。",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+    status: 400,
+    reason: "Temporary validation failure",
+    quarantinedAt: 2000,
+  });
+  await memoryJournal.putQuarantined({
+    key: realSegmentJournal.journalKey("cls-q-update", "seg-q-upd"),
+    classroomId: "cls-q-update",
+    segment: {
+      id: "seg-q-upd",
+      english: "Existing row updated by quarantine.",
+      chinese: "隔离恢复更新的译文。",
+      offset_ms: 3000,
+      translation_group: [],
+    },
+    status: 400,
+    reason: "Temporary validation failure",
+    quarantinedAt: 3000,
+  });
+
+  globalThis.__QUARANTINE_REV_TEST_JOURNAL__ = memoryJournal;
+  const wrappedJournalUrl = asModule(`
+    export * from ${JSON.stringify(realSegmentJournalUrl)};
+    export function createSegmentJournal() {
+      return globalThis.__QUARANTINE_REV_TEST_JOURNAL__;
+    }
+  `);
+
+  const serverState = new Map([
+    [
+      "cls-q-poll",
+      {
+        classroom: {
+          id: "cls-q-poll",
+          title: "Quarantine Poll Recovery",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 0,
+          segments_revision: 0,
+        },
+        segments: [],
+      },
+    ],
+    [
+      "cls-q-export",
+      {
+        classroom: {
+          id: "cls-q-export",
+          title: "Quarantine Export Recovery",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 0,
+          segments_revision: 0,
+        },
+        segments: [],
+      },
+    ],
+    [
+      "cls-q-update",
+      {
+        classroom: {
+          id: "cls-q-update",
+          title: "Quarantine Update Recovery",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 0,
+          segments_revision: 0,
+        },
+        segments: [
+          {
+            id: "seg-q-upd",
+            english: "Existing row updated by quarantine.",
+            chinese: "",
+            offset_ms: 3000,
+            translation_group: [],
+          },
+        ],
+      },
+    ],
+  ]);
+
+  let readFullCalls = 0;
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: wrappedJournalUrl,
+    readFullClassroomImpl: async (id) => {
+      readFullCalls++;
+      const state = serverState.get(id);
+      return {
+        classroom: { ...state.classroom },
+        segments: state.segments.map((s) => ({ ...s })),
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      const state = serverState.get(classroom.id);
+      const localRev = classroom.segments_revision ?? 0;
+      if (localRev === state.classroom.segments_revision) {
+        return {
+          changed: false,
+          segmentsReloaded: false,
+          classroom,
+          segments,
+          analyses,
+        };
+      }
+      readFullCalls++;
+      return {
+        changed: true,
+        segmentsReloaded: true,
+        classroom: { ...state.classroom },
+        segments: state.segments.map((s) => ({ ...s })),
+        analyses: [],
+      };
+    },
+    apiImpl: async (path, options) => {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      if (path === "/api/classrooms" && method === "GET") {
+        return {
+          classrooms: [...serverState.values()].map((entry) => ({
+            ...entry.classroom,
+          })),
+        };
+      }
+      const postMatch = path.match(/^\/api\/classrooms\/([^/]+)\/segments$/);
+      if (postMatch && method === "POST") {
+        const state = serverState.get(postMatch[1]);
+        state.classroom.segments_revision += 1;
+        for (const seg of body.segments) {
+          const idx = state.segments.findIndex((s) => s.id === seg.id);
+          if (idx >= 0) state.segments[idx] = { ...seg };
+          else state.segments.push({ ...seg });
+        }
+        return {
+          saved: body.segments.length,
+          segments_revision: state.classroom.segments_revision,
+        };
+      }
+      const pollMatch = path.match(/^\/api\/classrooms\/([^/?]+)(?:\?.*)?$/);
+      if (pollMatch && method === "GET") {
+        const state = serverState.get(pollMatch[1]);
+        const url = new URL("http://local" + path);
+        const knownSegRev = Number(url.searchParams.get("segments_revision"));
+        if (knownSegRev === state.classroom.segments_revision) {
+          return { unchanged: true };
+        }
+        return {
+          classroom: { ...state.classroom },
+          segments: [],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick(10);
+    mounted.flushRender();
+
+    // --- Case 1: Empty classroom at rev 0 + 1 quarantined row -> retryQuarantinedGroup("active") -> poll recovers it ---
+    await mounted.current.loadClassroom("cls-q-poll");
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 0);
+    assert.equal(mounted.current.segments.length, 0);
+    assert.equal(
+      mounted.current.quarantined.filter((q) => q.classroomId === "cls-q-poll")
+        .length,
+      1,
+    );
+
+    const pollRetryOk = await mounted.current.retryQuarantinedGroup("active");
+    mounted.flushRender();
+    assert.equal(pollRetryOk, true);
+    assert.equal(serverState.get("cls-q-poll").segments.length, 1);
+    assert.equal(serverState.get("cls-q-poll").classroom.segments_revision, 1);
+    assert.equal(
+      mounted.current.quarantined.filter((q) => q.classroomId === "cls-q-poll")
+        .length,
+      0,
+    );
+    assert.equal(mounted.current.unsaved, 0);
+    assert.equal(
+      mounted.current.current.segments_revision,
+      0,
+      "Local segments_revision must NOT advance when restored quarantine row is not in current snapshot",
+    );
+
+    const readFullBeforePoll = readFullCalls;
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      readFullBeforePoll + 1,
+      "Next poll must detect revision 1 > local 0 and reload the restored row",
+    );
+    assert.equal(mounted.current.segments.length, 1);
+    assert.equal(mounted.current.segments[0].id, "seg-q-poll");
+    assert.equal(mounted.current.segments[0].chinese, "轮询恢复的片段。");
+    assert.equal(mounted.current.current.segments_revision, 1);
+
+    // Subsequent poll is now unchanged
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(readFullCalls, readFullBeforePoll + 1);
+
+    // --- Case 2: Empty classroom at rev 0 + 1 quarantined row -> retryQuarantinedGroup("active") -> immediate export recovers it ---
+    await mounted.current.loadClassroom("cls-q-export");
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 0);
+    assert.equal(mounted.current.segments.length, 0);
+
+    const exportRetryOk =
+      await mounted.current.retryQuarantinedGroup("active");
+    mounted.flushRender();
+    assert.equal(exportRetryOk, true);
+    assert.equal(serverState.get("cls-q-export").segments.length, 1);
+    assert.equal(
+      serverState.get("cls-q-export").classroom.segments_revision,
+      1,
+    );
+    assert.equal(
+      mounted.current.quarantined.filter(
+        (q) => q.classroomId === "cls-q-export",
+      ).length,
+      0,
+    );
+    assert.equal(mounted.current.current.segments_revision, 0);
+
+    const exportedPayloads = [];
+    const readFullBeforeExport = readFullCalls;
+    await mounted.current.exportClassroom((payload) => {
+      exportedPayloads.push(payload);
+    });
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      readFullBeforeExport + 1,
+      "Export immediately after quarantine recovery must refresh stale revision 0 -> 1",
+    );
+    assert.equal(exportedPayloads.length, 1);
+    assert.equal(exportedPayloads[0].data.segments.length, 1);
+    assert.equal(exportedPayloads[0].data.segments[0].id, "seg-q-export");
+    assert.equal(mounted.current.segments.length, 1);
+    assert.equal(mounted.current.segments[0].id, "seg-q-export");
+    assert.equal(mounted.current.current.segments_revision, 1);
+
+    // Subsequent poll after export is unchanged
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(readFullCalls, readFullBeforeExport + 1);
+
+    // --- Case 3: Existing segment ID in snapshot with stale content + quarantined update -> retryQuarantined -> poll reloads updated content ---
+    await mounted.current.loadClassroom("cls-q-update");
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 0);
+    assert.equal(mounted.current.segments.length, 1);
+    assert.equal(mounted.current.segments[0].chinese, "");
+
+    const updateRetryOk = await mounted.current.retryQuarantined();
+    mounted.flushRender();
+    assert.equal(updateRetryOk, true);
+    assert.equal(mounted.current.quarantined.length, 0);
+    assert.equal(
+      mounted.current.current.segments_revision,
+      0,
+      "Local segments_revision must NOT advance when restored quarantine row differs from snapshot content",
+    );
+
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(mounted.current.segments.length, 1);
+    assert.equal(
+      mounted.current.segments[0].chinese,
+      "隔离恢复更新的译文。",
+    );
+    assert.equal(mounted.current.current.segments_revision, 1);
+  } finally {
+    delete globalThis.__QUARANTINE_REV_TEST_JOURNAL__;
+    memoryJournal.close();
     mounted.unmount();
     env.restore();
   }
