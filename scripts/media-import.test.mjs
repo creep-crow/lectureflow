@@ -4757,6 +4757,240 @@ test("openWebmDemuxer accepts all-ones VINT encodings in EBML lacing (0xff vs 0x
   assert.equal(missingCountSeen.length, 1);
 });
 
+test("openWebmDemuxer cursor compaction preserves packets across multi-block refills, oversized skips, and keeps slice copies <= 2x input", async () => {
+  const { openWebmDemuxer } = await import(demuxerUrl);
+
+  const ebmlHeader = encodeEbmlElement([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array(0));
+  const info = encodeEbmlElement(
+    [0x15, 0x49, 0xa9, 0x66],
+    encodeEbmlElement([0x2a, 0xd7, 0xb1], encodeEbmlUint(1_000_000)),
+  );
+  const tracks = encodeEbmlElement(
+    [0x16, 0x54, 0xae, 0x6b],
+    encodeEbmlElement(
+      [0xae],
+      concatUint8(
+        encodeEbmlElement([0xd7], new Uint8Array([1])),
+        encodeEbmlElement([0x83], new Uint8Array([2])),
+        encodeEbmlElement([0x86], new TextEncoder().encode("A_OPUS")),
+        encodeEbmlElement([0xe1], encodeEbmlElement([0x9f], new Uint8Array([1]))),
+        encodeEbmlElement([0x23, 0xe3, 0x83], encodeEbmlUint(20_000_000)),
+      ),
+    ),
+  );
+
+  // Build > 768 KiB across two Clusters separated by a 300 KiB Void element
+  // (> 256 KiB READ_BLOCK_BYTES) to exercise refill compaction and cross-carry file skips.
+  const expectedPayloads = [];
+  const expectedTimestamps = [];
+  const cluster1Blocks = [];
+  for (let i = 0; i < 2000; i++) {
+    const payload = new Uint8Array(200);
+    payload.fill((i * 7 + 3) & 0xff);
+    payload[0] = (i >> 8) & 0xff;
+    payload[1] = i & 0xff;
+    expectedPayloads.push(payload);
+    const relTcMs = (i * 20) % 30000;
+    expectedTimestamps.push(relTcMs * 1000);
+    cluster1Blocks.push(buildSimpleBlock(relTcMs, 0, payload));
+  }
+  const cluster1 = encodeEbmlElement(
+    [0x1f, 0x43, 0xb6, 0x75],
+    concatUint8(encodeEbmlElement([0xe7], encodeEbmlUint(0)), ...cluster1Blocks),
+  );
+
+  // Oversized non-audio Void (0xEC) element spanning more than one 256 KiB read window
+  const oversizedVoid = encodeEbmlElement([0xec], new Uint8Array(300 * 1024).fill(0xee));
+
+  const cluster2Blocks = [];
+  for (let i = 0; i < 600; i++) {
+    const idx = 2000 + i;
+    const payload = new Uint8Array(180);
+    payload.fill((idx * 11 + 5) & 0xff);
+    payload[0] = (idx >> 8) & 0xff;
+    payload[1] = idx & 0xff;
+    expectedPayloads.push(payload);
+    const relTcMs = i * 20;
+    expectedTimestamps.push((50_000 + relTcMs) * 1000);
+    cluster2Blocks.push(buildSimpleBlock(relTcMs, 0, payload));
+  }
+  // Legal 9-byte terminal SimpleBlock at EOF
+  const terminalPayload = new Uint8Array([0x91, 0x92, 0x93]);
+  expectedPayloads.push(terminalPayload);
+  expectedTimestamps.push((50_000 + 600 * 20) * 1000);
+  cluster2Blocks.push(buildSimpleBlock(600 * 20, 0, terminalPayload));
+
+  const cluster2 = encodeEbmlElement(
+    [0x1f, 0x43, 0xb6, 0x75],
+    concatUint8(encodeEbmlElement([0xe7], encodeEbmlUint(50_000)), ...cluster2Blocks),
+  );
+
+  const webmBytes = concatUint8(
+    ebmlHeader,
+    encodeEbmlElement(
+      [0x18, 0x53, 0x80, 0x67],
+      concatUint8(info, tracks, cluster1, oversizedVoid, cluster2),
+    ),
+  );
+  assert.ok(webmBytes.length > 3 * 256 * 1024, "WebM fixture must span multiple 256 KiB blocks");
+
+  let sliceCopiedBytes = 0;
+  const origSlice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = origSlice.call(this, start, end);
+    sliceCopiedBytes += result.byteLength;
+    return result;
+  };
+
+  const packets = [];
+  try {
+    const demuxer = await openWebmDemuxer(
+      createVirtualSliceFile({
+        name: "multi-block-cursor.webm",
+        type: "audio/webm",
+        size: webmBytes.length,
+        readRange: (s, e) => webmBytes.subarray(s, e),
+      }),
+    );
+    assert.ok(demuxer);
+    for await (const pkt of demuxer.packets()) {
+      packets.push(pkt);
+    }
+  } finally {
+    Uint8Array.prototype.slice = origSlice;
+  }
+
+  assert.equal(packets.length, expectedPayloads.length);
+  for (let i = 0; i < packets.length; i++) {
+    assert.equal(packets[i].timestampUs, expectedTimestamps[i], `timestamp mismatch at packet ${i}`);
+    assert.equal(packets[i].durationUs, 20_000, `duration mismatch at packet ${i}`);
+    assert.deepEqual(packets[i].data, expectedPayloads[i], `payload mismatch at packet ${i}`);
+    assert.equal(
+      packets[i].data.buffer.byteLength,
+      packets[i].data.byteLength,
+      `packet ${i} must not retain an oversized backing buffer`,
+    );
+  }
+  assert.ok(
+    sliceCopiedBytes <= webmBytes.length * 2,
+    `expected WebM slice copies (${sliceCopiedBytes} B) <= 2x input (${webmBytes.length * 2} B)`,
+  );
+});
+
+test("openFlacDemuxer cursor compaction preserves frames across multi-block refills, trims EOF buffer, and keeps slice copies <= 2x input", async () => {
+  const { openFlacDemuxer } = await import(demuxerUrl);
+
+  const flacCrc8 = (buf, start, end) => {
+    let crc = 0;
+    for (let i = start; i < end; i++) {
+      crc ^= buf[i];
+      for (let b = 0; b < 8; b++) {
+        crc = (crc & 0x80) !== 0 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+      }
+    }
+    return crc;
+  };
+  const flacCrc16 = (buf, start, end) => {
+    let crc = 0;
+    for (let i = start; i < end; i++) {
+      crc ^= buf[i] << 8;
+      for (let b = 0; b < 8; b++) {
+        crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x8005) & 0xffff : (crc << 1) & 0xffff;
+      }
+    }
+    return crc;
+  };
+
+  const sampleRate = 48000;
+  const channels = 1;
+  const blockSize = 4096;
+  const frameCount = 260;
+
+  const head = new Uint8Array(42);
+  head.set([0x66, 0x4c, 0x61, 0x43], 0); // "fLaC"
+  head[4] = 0x80; // isLast=1, type=0 (STREAMINFO)
+  head[7] = 34;
+  head[18] = (sampleRate >> 12) & 0xff;
+  head[19] = (sampleRate >> 4) & 0xff;
+  head[20] = ((sampleRate & 0x0f) << 4) | (((channels - 1) & 0x07) << 1);
+  new DataView(head.buffer).setUint32(22, (blockSize * frameCount) >>> 0, false);
+
+  const expectedFrames = [];
+  for (let n = 0; n < frameCount; n++) {
+    // Vary payload lengths and keep final frame short to verify EOF slice trimming.
+    const payloadLen = n === frameCount - 1 ? 17 : 3200 + (n % 13) * 19;
+    const header = new Uint8Array(6);
+    header[0] = 0xff;
+    header[1] = 0xf8;
+    header[2] = 0xca; // 4096 samples, 48 kHz
+    header[3] = 0x08; // 1ch mono, 16-bit
+    header[4] = n & 0x7f;
+    header[5] = flacCrc8(header, 0, 5);
+
+    const frame = new Uint8Array(header.length + payloadLen + 2);
+    frame.set(header, 0);
+    const payload = frame.subarray(header.length, header.length + payloadLen);
+    payload.fill((n * 13 + 7) & 0xff);
+    payload[0] = (n >> 8) & 0xff;
+    payload[1] = n & 0xff;
+    // Inject false sync bytes into payload on every 10th frame to ensure scanner skips them cleanly.
+    if (n % 10 === 0 && payloadLen > 40) {
+      payload.set([0xff, 0xf8, 0xca, 0x08, 0x00, 0x00], 24);
+    }
+    const crc16 = flacCrc16(frame, 0, frame.length - 2);
+    frame[frame.length - 2] = (crc16 >> 8) & 0xff;
+    frame[frame.length - 1] = crc16 & 0xff;
+    expectedFrames.push(frame);
+  }
+
+  const flacBytes = concatUint8(head, ...expectedFrames);
+  assert.ok(flacBytes.length > 3 * 256 * 1024, "FLAC fixture must span multiple 256 KiB blocks");
+
+  let sliceCopiedBytes = 0;
+  const origSlice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = origSlice.call(this, start, end);
+    sliceCopiedBytes += result.byteLength;
+    return result;
+  };
+
+  const packets = [];
+  try {
+    const demuxer = await openFlacDemuxer(
+      createVirtualSliceFile({
+        name: "multi-block-cursor.flac",
+        type: "audio/flac",
+        size: flacBytes.length,
+        readRange: (s, e) => flacBytes.subarray(s, e),
+      }),
+    );
+    assert.ok(demuxer);
+    for await (const pkt of demuxer.packets()) {
+      packets.push(pkt);
+    }
+  } finally {
+    Uint8Array.prototype.slice = origSlice;
+  }
+
+  assert.equal(packets.length, expectedFrames.length);
+  for (let i = 0; i < packets.length; i++) {
+    const expectedTs = Math.round(((i * blockSize) / sampleRate) * 1_000_000);
+    const expectedDur = Math.round((blockSize / sampleRate) * 1_000_000);
+    assert.equal(packets[i].timestampUs, expectedTs, `timestamp mismatch at frame ${i}`);
+    assert.equal(packets[i].durationUs, expectedDur, `duration mismatch at frame ${i}`);
+    assert.deepEqual(packets[i].data, expectedFrames[i], `frame bytes mismatch at frame ${i}`);
+    assert.equal(
+      packets[i].data.buffer.byteLength,
+      packets[i].data.byteLength,
+      `frame ${i} must not retain an oversized backing buffer`,
+    );
+  }
+  assert.ok(
+    sliceCopiedBytes <= flacBytes.length * 2,
+    `expected FLAC slice copies (${sliceCopiedBytes} B) <= 2x input (${flacBytes.length * 2} B)`,
+  );
+});
+
 test("openMp4Demuxer rejects when stco/stsc yields fewer samples than stsz declares", async () => {
   const { openMp4Demuxer } = await import(demuxerUrl);
 
