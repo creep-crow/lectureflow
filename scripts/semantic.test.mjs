@@ -2120,6 +2120,18 @@ test("Fidelity check preserves overflowing and underflowing powers of 10 symboli
 test("Fidelity check propagates units across Chinese percentage and measurement ranges while guarding repeated prefixes and mixed units", () => {
   const validRangeCases = [
     {
+      english: "The share went from 10% to 20%.",
+      chinese: "占比从百分之十到二十",
+    },
+    {
+      english: "The share went from 10% to 20%.",
+      chinese: "占比从百分之十到二十。",
+    },
+    {
+      english: "The share went from 10% to 20%.",
+      chinese: "占比在百分之十到二十之间。",
+    },
+    {
       english: "10% to 20% of students passed.",
       chinese: "百分之十到二十的学生通过了。",
     },
@@ -2169,7 +2181,7 @@ test("Fidelity check propagates units across Chinese percentage and measurement 
     );
   }
 
-  // Non-percent unit, scaled count, or currency on upper bound of 百分之 range must not be treated as %
+  // Non-percent unit, scaled count, currency, temperature/energy suffix, or fraction/time separator on upper bound of 百分之 range must not be treated as %
   const nonPercentUpper = checkTranslationFidelity(
     [{ id: "range-bad-1", text: "Between 10% and 20% of cells responded." }],
     [{ ids: ["range-bad-1"], translation: "百分之十到20毫克的细胞有反应。" }],
@@ -2202,6 +2214,28 @@ test("Fidelity check propagates units across Chinese percentage and measurement 
         `${chinese} must fail missing_numeric_token for 10% to 20%`,
       );
     }
+  }
+
+  for (const [id, chinese] of [
+    ["range-temp-degc", "占比从百分之十到20°C。"],
+    ["range-temp-symbol", "占比从百分之十到20℃。"],
+    ["range-temp-cn", "占比从百分之十到20摄氏度。"],
+    ["range-temp-cn-num", "占比从百分之十到二十摄氏度。"],
+    ["range-energy-kwh", "占比从百分之十到20kWh。"],
+    ["range-energy-cn", "占比从百分之十到20千瓦时。"],
+    ["range-fraction", "占比从百分之十到20/30。"],
+    ["range-fraction-fw", "占比从百分之十到20／30。"],
+    ["range-time-fw", "占比从百分之十到20：30。"],
+    ["range-time-ascii", "占比从百分之十到20:30。"],
+  ]) {
+    const issues = checkTranslationFidelity(
+      [{ id, text: "The share went from 10% to 20%." }],
+      [{ ids: [id], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((i) => i.code === "unit_mismatch"),
+      `${chinese} must fail unit_mismatch for "The share went from 10% to 20%."`,
+    );
   }
 
   // Wrong unit on Chinese measurement range must still fail

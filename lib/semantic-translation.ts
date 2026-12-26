@@ -667,8 +667,8 @@ const ARABIC_START_RE = new RegExp(
 
 const CN_NUMERAL_START_RE = new RegExp(`^(?:${CN_NUMERAL_RE.source})`);
 
-const NON_PERCENT_RANGE_SUFFIX_RE =
-  /^\s*(?:(?:美|欧|歐|港|日|加|澳|新|台|臺|韩|韓)?元|美金|人民币|人民幣|英镑|英鎊|欧元|歐元|日元|港元|韩元|韓元|块|塊|(?:USD|EUR|GBP|JPY|CNY|RMB|HKD)(?![a-zA-Z])|人|名|位|个|個|次|遍|倍|条|條|项|項|篇|所|家|台|臺|辆|輛|件|份|张|張|页|頁|本|支|根|颗|顆|粒|瓶|杯|盒|袋|箱|套|组|組|批|轮|輪|代|级|級|层|層|届|屆|年|月|周|週|天|日|度|岁|歲|斤|两|兩|吨|噸|亩|畝|公顷|公頃|英尺|英寸|码|碼|磅|盎司)/;
+const BARE_PERCENT_RANGE_BOUNDARY_RE =
+  /^\s*(?:$|[。，、；！？,;!?…）】」』》”’"'}\]]|\.(?!\d)|—(?!\s*[\d０-９])|[:：](?!\s*[\d０-９])|的|之间|之間|左右|上下|以内|以內|之内|之內|以上|以下|不等|附近|范围|範圍|区间|區間|水平|了|呢|吗|嗎|吧|啊|呀|而|但是|但|并且|並且|以及|或者|而且|甚至|不过|不過|然而|因此|所以|从而|從而|进而|進而|之后|之後|以后|以後)/;
 
 function normalizeFullWidthDigits(text: string): string {
   return text
@@ -1394,11 +1394,7 @@ function parsePercentRangeUpperBound(afterConn: string): number | null {
   const arabicMatch = ARABIC_START_RE.exec(afterConn);
   if (arabicMatch) {
     const afterUpper = afterConn.slice(arabicMatch[0].length);
-    if (/^\s*分之/.test(afterUpper)) return null;
-    if (matchZhUnitAtStart(afterUpper)) return null;
-    if (CN_MIXED_SCALE_START_RE.test(afterUpper)) return null;
-    if (EN_SCALE_START_RE.test(afterUpper)) return null;
-    if (NON_PERCENT_RANGE_SUFFIX_RE.test(afterUpper)) return null;
+    if (!BARE_PERCENT_RANGE_BOUNDARY_RE.test(afterUpper)) return null;
     return parseSignedArabic(arabicMatch[0]);
   }
   const cnMatch = CN_NUMERAL_START_RE.exec(afterConn);
@@ -1406,10 +1402,8 @@ function parsePercentRangeUpperBound(afterConn: string): number | null {
     const rawUpper = cnMatch[0];
     const afterUpper = afterConn.slice(rawUpper.length);
     const tailFromLastChar = afterConn.slice(rawUpper.length - 1);
-    if (/^\s*分之/.test(afterUpper)) return null;
     if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) return null;
-    if (matchZhUnitAtStart(afterUpper)) return null;
-    if (NON_PERCENT_RANGE_SUFFIX_RE.test(afterUpper)) return null;
+    if (!BARE_PERCENT_RANGE_BOUNDARY_RE.test(afterUpper)) return null;
     return parseSignedArabicOrChinese(rawUpper);
   }
   return null;
