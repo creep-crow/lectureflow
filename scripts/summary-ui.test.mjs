@@ -281,7 +281,12 @@ const translationConfigUrl = asModule(
   await compileModule("lib/translation-config.ts"),
 );
 const connectionPreferencesUrl = asModule(
-  await compileModule("lib/connection-preferences.ts"),
+  await compileModule("lib/connection-preferences.ts", [
+    [
+      'from "./translation-config"',
+      `from ${JSON.stringify(translationConfigUrl)}`,
+    ],
+  ]),
 );
 const summaryMarkdownUrl = asModule(
   await compileModule("lib/summary-markdown.ts"),
