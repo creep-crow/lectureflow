@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { renderToStaticMarkup } from "react-dom/server";
-import React from "react";
+import React, { act } from "react";
 import ts from "typescript";
 
 const reactUrl = import.meta.resolve("react");
@@ -62,11 +62,21 @@ const journalUrl = asModule(
 );
 const saveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
+const classroomLinkUrl = asModule(
+  await compileTs(
+    "../components/classroom-link.tsx",
+    [['"@/lib/navigation-guard"', JSON.stringify(navGuardUrl)]],
+    true,
+  ),
+);
 const syncScopeUrl = asModule(await compileTs("../lib/sync-scope.ts"));
 const drawerUrl = asModule(
   await compileTs(
     "../components/quarantine-recovery-drawer.tsx",
-    [['"@/lib/classroom-types"', JSON.stringify(typesUrl)]],
+    [
+      ['"@/lib/classroom-types"', JSON.stringify(typesUrl)],
+      ['"@/components/classroom-link"', JSON.stringify(classroomLinkUrl)],
+    ],
     true,
   ),
 );
@@ -408,11 +418,15 @@ test("buildGroupedClassroomExport separates deleted classrooms at 00:00 with sou
   assert.ok(betaHeadingIdx < betaTextIdx);
 });
 
-test("QuarantineRecoveryDrawer renders grouped active retryable and 404 sections with batch and per-row controls", () => {
+test("QuarantineRecoveryDrawer renders classroom subgroup headers, plain-language orphaned heading, and Trash link", () => {
   const html = renderToStaticMarkup(
     React.createElement(QuarantineRecoveryDrawer, {
       open: true,
       onClose: () => {},
+      classroomTitles: {
+        "cls-bg-named": "Linear Algebra Week 4",
+        "cls-deleted-named": "Distributed Systems Lab",
+      },
       activeRetryableItems: [
         makeQuarantined({
           classroomId: "cls-active",
@@ -423,10 +437,27 @@ test("QuarantineRecoveryDrawer renders grouped active retryable and 404 sections
           english: "The goal is not to memorize the training data, but to generalize.",
         }),
       ],
-      backgroundRetryableItems: [],
+      backgroundRetryableItems: [
+        makeQuarantined({
+          classroomId: "cls-bg-named",
+          id: "seg-bg-1",
+          offset_ms: 12000,
+          status: 500,
+          reason: "同步服务繁忙",
+          english: "Eigenvalues of a symmetric matrix are always real.",
+        }),
+        makeQuarantined({
+          classroomId: "cls-bg-unnamed-1234",
+          id: "seg-bg-2",
+          offset_ms: 25000,
+          status: 500,
+          reason: "网络连接超时",
+          english: "Orthogonal projections minimize Euclidean distance.",
+        }),
+      ],
       orphaned404Items: [
         makeQuarantined({
-          classroomId: "cls-deleted",
+          classroomId: "cls-deleted-named",
           id: "seg-2",
           offset_ms: 14000,
           status: 404,
@@ -434,7 +465,7 @@ test("QuarantineRecoveryDrawer renders grouped active retryable and 404 sections
           english: "Gradient descent iteratively adjusts parameters.",
         }),
         makeQuarantined({
-          classroomId: "cls-deleted",
+          classroomId: "cls-deleted-anon-99",
           id: "seg-3",
           offset_ms: 31000,
           status: 404,
@@ -455,22 +486,440 @@ test("QuarantineRecoveryDrawer renders grouped active retryable and 404 sections
 
   assert.match(html, /异常分段管理/);
   assert.match(html, /当前课堂 · 1 段可重试/);
+  assert.match(html, /其他课堂 · 2 段可重试/);
+  assert.match(html, /Linear Algebra Week 4/);
+  assert.match(html, /未命名课堂 \(cls-bg-u\)/);
   assert.match(html, /导出备份/);
   assert.match(html, /全部重试/);
   assert.match(html, /00:46/);
   assert.match(html, /网络超时，等待重试/);
   assert.match(html, /The goal is not to memorize the training data/);
 
-  assert.match(html, /已删除或回收站课堂 \(404\) · 2 段/);
+  assert.match(html, /已移入回收站或删除的课堂 · 2 段/);
+  assert.doesNotMatch(html, /404/);
+  assert.match(html, /href="\/records\?view=trash"/);
+  assert.match(html, /前往回收站恢复/);
+  assert.match(html, /Distributed Systems Lab/);
+  assert.match(html, /未命名课堂 \(cls-dele\)/);
   assert.match(html, /导出全部备份/);
   assert.match(html, /全部移除/);
   assert.match(html, /00:14/);
   assert.match(html, /00:31/);
-  assert.match(html, /对应课堂已移入回收站，可在课堂记录中恢复后重试/);
+  assert.match(html, /对应课堂已移入回收站，可在回收站恢复后重试/);
   assert.match(html, /重试同步/);
   assert.match(html, /移除/);
-  // Confirmation bar is NOT visible before clicking 全部移除
+  // Confirmation bars are NOT visible before clicking 移除 or 全部移除
   assert.doesNotMatch(html, /确认全部移除/);
+  assert.doesNotMatch(html, /确认移除/);
+});
+
+function createMinimalDom() {
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.ownerDocument = null;
+      this._listeners = new Map();
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      const ownListeners = this._listeners.get(event.type);
+      if (ownListeners) {
+        for (const fn of ownListeners) fn(event);
+      }
+      let node = this.parentNode;
+      while (node) {
+        const listeners = node._listeners.get(event.type);
+        if (listeners) {
+          for (const fn of listeners) fn(event);
+        }
+        node = node.parentNode;
+      }
+      return true;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "") {
+        this.appendChild(this.ownerDocument.createTextNode(String(v)));
+      }
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(v) {
+      super(3, "#text");
+      this._v = String(v);
+    }
+    get nodeValue() {
+      return this._v;
+    }
+    set nodeValue(v) {
+      this._v = String(v);
+    }
+    get textContent() {
+      return this._v;
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = this.nodeName;
+      this.attributes = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.className = "";
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "class") this.className = val;
+      if (k === "disabled") this.disabled = true;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    focus() {}
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({
+        type: "click",
+        bubbles: true,
+        target: this,
+        currentTarget: this,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+  }
+
+  class FakeIFrameElement extends FakeElement {}
+
+  const fakeDoc = {
+    nodeType: 9,
+    title: "",
+    activeElement: null,
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = fakeDoc;
+      return el;
+    },
+    createTextNode(v) {
+      const t = new FakeText(v);
+      t.ownerDocument = fakeDoc;
+      return t;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+
+  const windowListeners = new Map();
+  const fakeWindow = {
+    document: fakeDoc,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      const listeners = windowListeners.get(event.type);
+      if (listeners) {
+        for (const fn of listeners) fn(event);
+      }
+      return true;
+    },
+  };
+
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+
+  function restore() {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+
+  return { fakeDoc, fakeWindow, findAll, restore };
+}
+
+test("QuarantineRecoveryDrawer requires inline confirmation before dismissing, keeps one prompt open, resets on Escape, and tracks async busy states", async () => {
+  const { fakeDoc, fakeWindow, findAll, restore } = createMinimalDom();
+  const { createRoot } = await import("react-dom/client");
+
+  const dismissCalls = [];
+  const retryCalls = [];
+  let resolveRetryItem;
+  let resolveRetryActive;
+  let resolveDismissItem;
+  let resolveDismissOrphaned;
+  let closedCount = 0;
+
+  const props = {
+    open: true,
+    onClose: () => {
+      closedCount += 1;
+    },
+    classroomTitles: {
+      "cls-bg": "Linear Algebra Week 4",
+      "cls-deleted": "Distributed Systems Lab",
+    },
+    activeRetryableItems: [
+      makeQuarantined({
+        classroomId: "cls-active",
+        id: "seg-active-1",
+        offset_ms: 10000,
+        status: 500,
+      }),
+    ],
+    backgroundRetryableItems: [
+      makeQuarantined({
+        classroomId: "cls-bg",
+        id: "seg-bg-1",
+        offset_ms: 20000,
+        status: 500,
+      }),
+    ],
+    orphaned404Items: [
+      makeQuarantined({
+        classroomId: "cls-deleted",
+        id: "seg-404-1",
+        offset_ms: 30000,
+        status: 404,
+      }),
+    ],
+    onExportActiveClassroom: () => {},
+    onRetryActiveGroup: () =>
+      new Promise((resolve) => {
+        resolveRetryActive = resolve;
+      }),
+    onExportBackgroundRetryable: () => {},
+    onRetryBackgroundGroup: () => {},
+    onExportOrphaned404: () => {},
+    onDismissOrphaned404: () =>
+      new Promise((resolve) => {
+        resolveDismissOrphaned = resolve;
+      }),
+    onRetryItem: (segmentId, classroomId) => {
+      retryCalls.push({ segmentId, classroomId });
+      return new Promise((resolve) => {
+        resolveRetryItem = resolve;
+      });
+    },
+    onDismissItem: (segmentId, classroomId) => {
+      dismissCalls.push({ segmentId, classroomId });
+      return new Promise((resolve) => {
+        resolveDismissItem = resolve;
+      });
+    },
+  };
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  const buttonsByText = (text) =>
+    findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.trim() === text,
+    );
+  const confirmBars = () =>
+    findAll(
+      container,
+      (n) => n.tagName === "DIV" && n.getAttribute("role") === "alertdialog",
+    );
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(QuarantineRecoveryDrawer, props));
+    });
+
+    // 1. Clicking 移除 opens inline confirmation without calling onDismissItem
+    const removeButtons = buttonsByText("移除");
+    assert.equal(removeButtons.length, 3);
+    await act(async () => {
+      removeButtons[0].click();
+    });
+    assert.equal(dismissCalls.length, 0);
+    assert.equal(confirmBars().length, 1);
+
+    // 2. Clicking 移除 on a second card replaces the first confirmation bar (only one open)
+    const remainingRemoveButtons = buttonsByText("移除");
+    assert.equal(remainingRemoveButtons.length, 2);
+    await act(async () => {
+      remainingRemoveButtons[0].click();
+    });
+    assert.equal(dismissCalls.length, 0);
+    assert.equal(confirmBars().length, 1);
+
+    // 3. Pressing Escape resets confirmation state and calls onClose
+    await act(async () => {
+      fakeWindow.dispatchEvent({ type: "keydown", key: "Escape" });
+    });
+    assert.equal(closedCount, 1);
+    assert.equal(confirmBars().length, 0);
+
+    // 4. Confirming removal enters busy state (disabled + aria-busy + 移除中…) and restores on settle
+    await act(async () => {
+      buttonsByText("移除")[2].click();
+    });
+    assert.equal(confirmBars().length, 1);
+    const confirmRemoveBtn = buttonsByText("确认移除")[0];
+    assert.ok(confirmRemoveBtn);
+    await act(async () => {
+      confirmRemoveBtn.click();
+    });
+    assert.deepEqual(dismissCalls, [
+      { segmentId: "seg-404-1", classroomId: "cls-deleted" },
+    ]);
+    const busyRemoveBtns = buttonsByText("移除中…");
+    assert.equal(busyRemoveBtns.length, 1);
+    assert.equal(busyRemoveBtns[0].disabled, true);
+    assert.equal(busyRemoveBtns[0].getAttribute("aria-busy"), "true");
+
+    await act(async () => {
+      resolveDismissItem();
+    });
+    assert.equal(confirmBars().length, 0);
+    assert.equal(buttonsByText("移除中…").length, 0);
+
+    // 5. Clicking 重试同步 enters busy state and restores on settle
+    await act(async () => {
+      buttonsByText("重试同步")[0].click();
+    });
+    assert.deepEqual(retryCalls, [
+      { segmentId: "seg-active-1", classroomId: "cls-active" },
+    ]);
+    const busyRetryBtns = buttonsByText("重试中…");
+    assert.equal(busyRetryBtns.length, 1);
+    assert.equal(busyRetryBtns[0].disabled, true);
+    assert.equal(busyRetryBtns[0].getAttribute("aria-busy"), "true");
+
+    await act(async () => {
+      resolveRetryItem();
+    });
+    assert.equal(buttonsByText("重试中…").length, 0);
+
+    // 6. Clicking 全部重试 enters busy state and restores on settle
+    await act(async () => {
+      buttonsByText("全部重试")[0].click();
+    });
+    const busyGroupRetryBtns = buttonsByText("重试中…");
+    assert.equal(busyGroupRetryBtns.length, 1);
+    assert.equal(busyGroupRetryBtns[0].disabled, true);
+    assert.equal(busyGroupRetryBtns[0].getAttribute("aria-busy"), "true");
+
+    await act(async () => {
+      resolveRetryActive();
+    });
+    assert.equal(buttonsByText("重试中…").length, 0);
+
+    // 7. Batch 全部移除 -> 确认全部移除 enters busy state and restores on settle
+    await act(async () => {
+      buttonsByText("全部移除")[0].click();
+    });
+    assert.equal(confirmBars().length, 1);
+    await act(async () => {
+      buttonsByText("确认全部移除")[0].click();
+    });
+    const busyBatchRemoveBtns = buttonsByText("移除中…");
+    assert.ok(busyBatchRemoveBtns.length >= 1);
+    assert.equal(busyBatchRemoveBtns[0].disabled, true);
+    assert.equal(busyBatchRemoveBtns[0].getAttribute("aria-busy"), "true");
+
+    await act(async () => {
+      resolveDismissOrphaned();
+    });
+    assert.equal(confirmBars().length, 0);
+    assert.equal(buttonsByText("移除中…").length, 0);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
 });
 
 test("app/page.tsx replaces stacked dead-letter-panel and duplicate sync-bar exports with recovery drawer", async () => {

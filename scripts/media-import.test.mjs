@@ -533,6 +533,17 @@ async function loadRecordsMediaImport() {
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
   );
+  const translationRequestUrl = asModule(
+    (await compile("../lib/translation-request.ts"))
+      .replace(
+        'from "./translation-client"',
+        "from " + JSON.stringify(translationClientUrl),
+      )
+      .replace(
+        'from "./translation-config"',
+        "from " + JSON.stringify(translationConfigUrl),
+      ),
+  );
   const recordsImportCode = (await compile("../lib/records-media-import.ts"))
     .replace(
       'from "@/lib/abortable-sleep"',
@@ -562,16 +573,12 @@ async function loadRecordsMediaImport() {
       "from " + JSON.stringify(segmentSyncUrl),
     )
     .replace(
-      'from "@/lib/translation-client"',
-      "from " + JSON.stringify(translationClientUrl),
-    )
-    .replace(
-      'from "@/lib/translation-config"',
-      "from " + JSON.stringify(translationConfigUrl),
-    )
-    .replace(
       'from "@/lib/translation-key-pool"',
       "from " + JSON.stringify(keyPoolUrl),
+    )
+    .replace(
+      'from "@/lib/translation-request"',
+      "from " + JSON.stringify(translationRequestUrl),
     );
   const [recordsMod, journalMod] = await Promise.all([
     import(asModule(recordsImportCode)),

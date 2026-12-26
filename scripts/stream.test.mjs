@@ -16,7 +16,8 @@ async function compile(path) {
   ).outputText;
 }
 const streamUrl = asModule(await compile("../lib/translation-stream.ts"));
-const { readEventStream, readCompletionStream } = await import(streamUrl);
+const { readEventStream, readCompletionStream, readJsonResultStream } =
+  await import(streamUrl);
 const serverUrl = asModule(
   "export class HttpError extends Error {constructor(status,message,meta){super(message);this.status=status;if(typeof meta==='string')this.retryAfter=meta;else if(meta){this.retryAfter=meta.retryAfter;this.upstreamCategory=meta.upstreamCategory;this.upstreamStatus=meta.upstreamStatus}}}",
 );
@@ -893,5 +894,112 @@ test("translationApi streaming preserves caller cancellation as non-retryable wi
   } finally {
     bodyTimeoutPool.dispose();
   }
+});
+
+test("translationApi propagates ApiError.code on HTTP and SSE errors and readJsonResultStream validates progress frames", async (t) => {
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+  });
+
+  // HTTP non-OK error propagates trimmed ApiError.code
+  globalThis.fetch = async () =>
+    Response.json(
+      {
+        error: "session expired",
+        code: " LOCAL_SESSION_EXPIRED ",
+        upstreamCategory: "permanent",
+        upstreamStatus: 401,
+      },
+      { status: 401 },
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 401 &&
+      e.code === "LOCAL_SESSION_EXPIRED" &&
+      e.upstreamCategory === "permanent" &&
+      e.upstreamStatus === 401,
+  );
+
+  // HTTP non-OK error drops blank or non-string code
+  globalThis.fetch = async () =>
+    Response.json({ error: "bad", code: "   " }, { status: 400 });
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) => e instanceof ApiError && e.status === 400 && e.code === undefined,
+  );
+
+  // SSE error event propagates ApiError.code
+  globalThis.fetch = async () =>
+    packets(
+      event({
+        type: "error",
+        status: 401,
+        error: "auth required",
+        code: "SESSION_EXPIRED",
+        retryAfter: "3",
+        upstreamCategory: "permanent",
+        upstreamStatus: 401,
+      }),
+    );
+  await assert.rejects(
+    translationApi("/api/translate", {}, true, () => {}),
+    (e) =>
+      e instanceof ApiError &&
+      e.status === 401 &&
+      e.code === "SESSION_EXPIRED" &&
+      e.retryAfter === "3" &&
+      e.upstreamCategory === "permanent" &&
+      e.upstreamStatus === 401,
+  );
+
+  // readJsonResultStream normalizes valid progress frames and ignores invalid ones
+  const progressEvents = [];
+  const res = await readJsonResultStream(
+    packets(
+      event({ type: "progress", characters: -5, thinking: false }) +
+        event({ type: "progress", characters: "bad", thinking: true }) +
+        event({
+          type: "progress",
+          characters: 12,
+          thinking: 1,
+          stage: "chunk",
+          chunkIndex: 2,
+          chunkTotal: 5,
+        }) +
+        event({
+          type: "progress",
+          characters: 20,
+          thinking: false,
+          stage: "unknown_stage",
+          chunkIndex: "bad",
+        }) +
+        event({ type: "result", data: { done: true } }),
+    ),
+    {
+      onProgress: (ev) => progressEvents.push(ev),
+      onError: (ev) => {
+        throw new Error(String(ev.error));
+      },
+    },
+  );
+  assert.deepEqual(res, { done: true });
+  assert.deepEqual(progressEvents, [
+    {
+      type: "progress",
+      characters: 12,
+      thinking: true,
+      stage: "chunk",
+      chunkIndex: 2,
+      chunkTotal: 5,
+    },
+    {
+      type: "progress",
+      characters: 20,
+      thinking: false,
+    },
+  ]);
 });
 

@@ -943,6 +943,17 @@ async function mountUseClassroom({
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
+  const translationRequestUrl = asModule(
+    (await compileTs("../lib/translation-request.ts"))
+      .replace(
+        'from "./translation-client"',
+        `from ${JSON.stringify(translationClientStubUrl)}`,
+      )
+      .replace(
+        'from "./translation-config"',
+        `from ${JSON.stringify(translationConfigStubUrl)}`,
+      ),
+  );
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
@@ -965,6 +976,10 @@ async function mountUseClassroom({
     [
       'from "@/lib/translation-key-pool"',
       `from ${JSON.stringify(keyPoolStubUrl)}`,
+    ],
+    [
+      'from "@/lib/translation-request"',
+      `from ${JSON.stringify(translationRequestUrl)}`,
     ],
     [
       'from "@/lib/translation-client"',
