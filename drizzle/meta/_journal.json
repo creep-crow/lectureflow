@@ -64,6 +64,13 @@
       "when": 1798013203000,
       "tag": "0008_fts5_cross_class_search",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798100000000,
+      "tag": "0009_fts5_grouped_backfill",
+      "breakpoints": true
     }
   ]
 }

@@ -44,8 +44,10 @@ const pollingUrl = asModule(
     ['"./classroom-types"', JSON.stringify(typesUrl)],
   ]),
 );
+const abortableSleepUrl = asModule(await compileTs("../lib/abortable-sleep.ts"));
 const clientUrl = asModule(
   await compileTs("../lib/classroom-client.ts", [
+    ['"./abortable-sleep"', JSON.stringify(abortableSleepUrl)],
     ['"./classroom-types"', JSON.stringify(typesUrl)],
     ['"./classroom-polling"', JSON.stringify(pollingUrl)],
     ['"./semantic-translation"', JSON.stringify(semanticUrl)],

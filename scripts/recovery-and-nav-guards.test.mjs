@@ -33,11 +33,13 @@ async function compileTs(relativePath, replacements = [], isTsx = false) {
     : compiled;
 }
 
+const abortableSleepUrl = asModule(await compileTs("../lib/abortable-sleep.ts"));
 const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
 const pollingUrl = asModule(await compileTs("../lib/classroom-polling.ts"));
 const semanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
 const clientUrl = asModule(
   await compileTs("../lib/classroom-client.ts", [
+    ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
     ['from "./classroom-types"', `from ${JSON.stringify(typesUrl)}`],
     ['from "./classroom-polling"', `from ${JSON.stringify(pollingUrl)}`],
     ['from "./semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
@@ -719,6 +721,7 @@ async function loadRecordsMediaImportForGuardTest() {
   const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
   const chunksUrl = asModule(
     await compileTs("../lib/gemini-chunks.ts", [
+      ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
     ]),
@@ -778,6 +781,7 @@ async function loadRecordsMediaImportForGuardTest() {
   );
   const mediaImportUrl = asModule(
     await compileTs("../lib/media-import.ts", [
+      ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
       ['from "./media-decode-engine"', `from ${JSON.stringify(decodeEngineUrl)}`],
@@ -795,6 +799,7 @@ async function loadRecordsMediaImportForGuardTest() {
   );
   const recordsImportUrl = asModule(
     await compileTs("../lib/records-media-import.ts", [
+      ['from "@/lib/abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "@/lib/connection-preferences"', `from ${JSON.stringify(prefsUrl)}`],
       ['from "@/lib/fast-translation"', `from ${JSON.stringify(fastTranslationUrl)}`],
@@ -1034,4 +1039,123 @@ test("Records import lifecycle: beforeunload blocks during import, unmount abort
     globalThis.AudioContext = origAudioContext;
     globalThis.OfflineAudioContext = origOfflineAudioContext;
   }
+});
+
+test("ImportMediaDialog renders translation key warning, hides unavailable append toggle on records, and wires mid-run error recovery", async () => {
+  const dialogStubUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function Dialog({ open, children }) {
+      return open ? React.createElement("div", { "data-dialog": "open" }, children) : null;
+    }
+    export function DialogContent({ children, className }) {
+      return React.createElement("div", { className }, children);
+    }
+    export function DialogTitle({ children, className }) {
+      return React.createElement("h2", { className }, children);
+    }
+    export function DialogDescription({ children, className }) {
+      return React.createElement("p", { className }, children);
+    }
+  `);
+  const mediaImportStubUrl = asModule(`
+    export const IMPORT_CHUNK_SECONDS = 30;
+    export const MAX_IMPORT_DURATION_SECONDS = 14400;
+    export const MAX_IMPORT_FILE_BYTES = 200 * 1024 * 1024;
+    export const MEDIA_FILE_ACCEPT = "audio/*,video/*";
+    export function deriveClassroomTitle(name) { return name; }
+    export function formatFileSize(bytes) { return bytes + " B"; }
+    export function formatMediaDuration(sec) { return sec + "s"; }
+    export function isAbortError(err) { return err?.name === "AbortError"; }
+    export function validateMediaFile() { return { ok: true, kind: "audio" }; }
+  `);
+  const importDialogUrl = asModule(
+    await compileTs(
+      "../components/import-media-dialog.tsx",
+      [
+        ['"@/components/ui/dialog"', JSON.stringify(dialogStubUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(typesUrl)],
+        ['"@/lib/classroom-client"', JSON.stringify(clientUrl)],
+        ['"@/lib/media-import"', JSON.stringify(mediaImportStubUrl)],
+      ],
+      true,
+    ),
+  );
+  const { ImportMediaDialog } = await import(importDialogUrl);
+
+  // 1. Records page modal (canAppendCurrent=false, no disabled reason) hides append toggle
+  // and shows missing translation key banner + settings shortcut
+  const recordsHtml = renderToStaticMarkup(
+    React.createElement(ImportMediaDialog, {
+      open: true,
+      onOpenChange: () => {},
+      canAppendCurrent: false,
+      missingConnectionKeys: { gemini: false, translation: true },
+      onOpenSettings: () => {},
+      onRunImport: async () => ({
+        classroomId: "cls-1",
+        phase: "completed",
+        savedSegments: 1,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 1,
+        cancelled: false,
+      }),
+      onCancelImport: () => {},
+    }),
+  );
+  assert.match(recordsHtml, /尚未配置翻译 API Key/);
+  assert.match(recordsHtml, /打开连接设置/);
+  assert.match(recordsHtml, /import-destination-badge/);
+  assert.match(recordsHtml, />新建课堂<\/span>/);
+  assert.doesNotMatch(recordsHtml, /追加到当前课堂/);
+  assert.doesNotMatch(recordsHtml, /import-segment-control/);
+
+  // 2. Home page modal with appendCurrentDisabledReason retains the two-button toggle
+  const homeHtml = renderToStaticMarkup(
+    React.createElement(ImportMediaDialog, {
+      open: true,
+      onOpenChange: () => {},
+      canAppendCurrent: false,
+      appendCurrentDisabledReason: "当前页面没有可追加的活跃课堂",
+      missingConnectionKeys: { gemini: true, translation: true },
+      onOpenSettings: () => {},
+      onRunImport: async () => ({
+        classroomId: "cls-1",
+        phase: "completed",
+        savedSegments: 1,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 1,
+        cancelled: false,
+      }),
+      onCancelImport: () => {},
+    }),
+  );
+  assert.match(homeHtml, /尚未配置 Gemini API Key 和翻译 API Key/);
+  assert.match(homeHtml, /import-segment-control/);
+  assert.match(homeHtml, /追加到当前课堂/);
+
+  // 3. Verify page callers and ImportMediaDialog source wiring for preflight, cancelling, and error reload
+  const [homeSrc, recordsSrc, dialogSrc] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+    readFile(
+      new URL("../components/import-media-dialog.tsx", import.meta.url),
+      "utf8",
+    ),
+  ]);
+  assert.match(homeSrc, /resolveMissingConnectionKeys/);
+  assert.match(homeSrc, /missingConnectionKeys=\{importMissingKeys\}/);
+  assert.doesNotMatch(homeSrc, /missingGeminiKey=/);
+  assert.match(recordsSrc, /resolveMissingConnectionKeys/);
+  assert.match(recordsSrc, /missingConnectionKeys=\{resolveMissingConnectionKeys\(/);
+  assert.doesNotMatch(recordsSrc, /missingGeminiKey=/);
+  assert.match(
+    recordsSrc,
+    /catch \(err\) \{\s*if \(createdClassroomId && mountedRef\.current\) \{\s*reload\(\);\s*\}\s*throw err;\s*\}/,
+  );
+  assert.match(dialogSrc, /const \[isCancelling, setIsCancelling\] = useState\(false\);/);
+  assert.match(dialogSrc, /正在取消并清理…/);
+  assert.match(dialogSrc, /重新导入（新建课堂）/);
+  assert.match(dialogSrc, /查看已保留内容/);
 });

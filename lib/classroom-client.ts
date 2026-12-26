@@ -1,3 +1,4 @@
+import { sleepOrThrowAbort } from "./abortable-sleep";
 import {
   formatTime,
   type Analysis,
@@ -454,35 +455,6 @@ function isRetryableClassroomError(error: unknown, signal?: AbortSignal) {
   }
   return false;
 }
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    if (signal?.aborted) {
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      return Promise.reject(err);
-    }
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      reject(err);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      const err = new Error("请求已取消。");
-      err.name = "AbortError";
-      reject(err);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 export async function readFullClassroom(
   id: string,
   signal?: AbortSignal,
@@ -530,7 +502,7 @@ export async function readFullClassroom(
         }
         const delay = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
         try {
-          await sleepWithAbort(delay, signal);
+          await sleepOrThrowAbort(delay, signal, createAbortError);
         } catch (abortErr) {
           const partial = makePartial();
           if (partial && abortErr instanceof Error) {
@@ -885,36 +857,120 @@ type SubtitleCue = {
   lines: string[];
 };
 
+type PreparedSubtitleCue = {
+  originalIndex: number;
+  startMs: number;
+  maxMemberStartMs: number;
+  lines: string[];
+};
+
+function resolveMaxMemberStartMs(
+  segment: Segment,
+  startMs: number,
+  memberStartMsById: ReadonlyMap<string, number>,
+): number {
+  const ids = segment.translation_group;
+  if (!ids?.length || ids[0] !== segment.id) {
+    return startMs;
+  }
+  let maxStartMs = startMs;
+  for (const id of ids) {
+    const memberStartMs = memberStartMsById.get(id);
+    if (memberStartMs === undefined) {
+      return startMs;
+    }
+    if (memberStartMs > maxStartMs) {
+      maxStartMs = memberStartMs;
+    }
+  }
+  return maxStartMs;
+}
+
 function buildSubtitleCues(
   segments: readonly Segment[],
   language: ClassroomExportLanguage,
 ): SubtitleCue[] {
-  const ordered = displaySegments([...segments])
-    .map((segment, originalIndex) => ({
-      segment,
-      originalIndex,
-      startMs: clampExportMs(segment.offset_ms),
-    }))
-    .sort((a, b) => a.startMs - b.startMs || a.originalIndex - b.originalIndex);
+  const memberStartMsById = new Map<string, number>();
+  for (const segment of segments) {
+    memberStartMsById.set(segment.id, clampExportMs(segment.offset_ms));
+  }
 
-  const cues: SubtitleCue[] = [];
-  for (let i = 0; i < ordered.length; i++) {
-    const current = ordered[i];
-    const lines = normalizeSubtitleLines(
-      segmentTextLines(current.segment, language),
-    );
+  const displayed = displaySegments([...segments]);
+  const ordered: PreparedSubtitleCue[] = [];
+  for (let originalIndex = 0; originalIndex < displayed.length; originalIndex++) {
+    const segment = displayed[originalIndex];
+    const lines = normalizeSubtitleLines(segmentTextLines(segment, language));
     if (lines.length === 0) continue;
-    const next = ordered[i + 1];
-    const endMs =
-      next && next.startMs > current.startMs
-        ? next.startMs
-        : current.startMs + DEFAULT_CUE_DURATION_MS;
-    cues.push({
-      index: cues.length + 1,
-      startMs: current.startMs,
-      endMs,
+    const startMs = clampExportMs(segment.offset_ms);
+    ordered.push({
+      originalIndex,
+      startMs,
+      maxMemberStartMs: resolveMaxMemberStartMs(
+        segment,
+        startMs,
+        memberStartMsById,
+      ),
       lines,
     });
+  }
+  ordered.sort((a, b) => a.startMs - b.startMs || a.originalIndex - b.originalIndex);
+
+  const cues: SubtitleCue[] = [];
+  for (let runStart = 0; runStart < ordered.length; ) {
+    const runStartMs = ordered[runStart].startMs;
+    let runEndExclusive = runStart + 1;
+    let runMaxMemberStartMs = ordered[runStart].maxMemberStartMs;
+    while (
+      runEndExclusive < ordered.length &&
+      ordered[runEndExclusive].startMs === runStartMs
+    ) {
+      if (ordered[runEndExclusive].maxMemberStartMs > runMaxMemberStartMs) {
+        runMaxMemberStartMs = ordered[runEndExclusive].maxMemberStartMs;
+      }
+      runEndExclusive++;
+    }
+
+    const runLength = runEndExclusive - runStart;
+    const nextCue = ordered[runEndExclusive];
+    const runSpanEndMs = nextCue
+      ? nextCue.startMs
+      : Math.max(
+          runMaxMemberStartMs + DEFAULT_CUE_DURATION_MS,
+          runStartMs + runLength * DEFAULT_CUE_DURATION_MS,
+        );
+    const spanMs = runSpanEndMs - runStartMs;
+
+    if (spanMs < runLength) {
+      const combinedLines: string[] = [];
+      for (let k = 0; k < runLength; k++) {
+        combinedLines.push(...ordered[runStart + k].lines);
+      }
+      cues.push({
+        index: cues.length + 1,
+        startMs: runStartMs,
+        endMs: runSpanEndMs,
+        lines: combinedLines,
+      });
+    } else {
+      for (let k = 0; k < runLength; k++) {
+        const cueStartMs =
+          k === 0
+            ? runStartMs
+            : runStartMs + Math.floor((spanMs * k) / runLength);
+        const cueEndMs =
+          k === runLength - 1
+            ? runSpanEndMs
+            : runStartMs + Math.floor((spanMs * (k + 1)) / runLength);
+        cues.push({
+          index: cues.length + 1,
+          startMs: cueStartMs,
+          endMs: cueEndMs,
+          lines: ordered[runStart + k].lines,
+        });
+      }
+    }
+
+    runStart = runEndExclusive;
   }
   return cues;
 }
