@@ -8938,6 +8938,8 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
   });
   let translateCallCount = 0;
 
+  let refreshFetchCount = 0;
+  let staleLiveSnapshotRev = null;
   const h = await mountUseClassroom({
     saveQueueModuleUrl: realSaveQueueUrl,
     segmentJournalModuleUrl: realSegmentJournalUrl,
@@ -8980,25 +8982,45 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
       return {};
     },
     readFullClassroomImpl: async () => {
-      // Snapshot captured BEFORE s3 is emitted and acknowledged!
+      refreshFetchCount += 1;
       const s1 = [...persisted.values()][0];
       const s2 = [...persisted.values()][1];
-      const snapshot = [
-        {
-          ...s1,
-          english: "Sentence one edited in another window.",
-          chinese: "第一句已被其他窗口修改。",
-        },
-        ...(s2 ? [{ ...s2 }] : []),
-      ];
-      resolveRefreshFetch();
-      await refreshFetchGate;
+      if (refreshFetchCount === 1) {
+        // Snapshot captured BEFORE s3 is emitted and acknowledged!
+        const snapshot = [
+          {
+            ...s1,
+            english: "Sentence one edited in another window.",
+            chinese: "第一句已被其他窗口修改。",
+          },
+          ...(s2 ? [{ ...s2 }] : []),
+        ];
+        resolveRefreshFetch();
+        await refreshFetchGate;
+        return {
+          classroom: {
+            ...classroom,
+            segments_revision: serverRev + 1,
+          },
+          segments: snapshot,
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      // Subsequent live refresh receives an older stale snapshot (e.g. v3 < committed v5).
       return {
         classroom: {
           ...classroom,
-          segments_revision: 1, // Intentionally older than local rev to verify monotonicity
+          segments_revision: staleLiveSnapshotRev ?? 3,
         },
-        segments: snapshot,
+        segments: [
+          {
+            ...s1,
+            english: "Obsolete live server text.",
+            chinese: "旧的直播服务端译文。",
+          },
+          ...(s2 ? [{ ...s2 }] : []),
+        ],
         analyses: [],
         nextCursor: null,
       };
@@ -9117,6 +9139,39 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
     // Local segments_revision never decreased.
     assert.ok(h.current.current.segments_revision >= revAfterS3);
 
+    // Commit "Committed Manual" / "Manual" on s1 at committedRev (v5+), then let
+    // live refreshSegmentsForConflict receive an older v3 snapshot: must reject
+    // without rolling back text, manually_edited, or revision.
+    const committedRev = Math.max(5, h.current.current.segments_revision + 1);
+    h.current.commitSegmentEditResult(classroom.id, {
+      segment: {
+        id: s1.id,
+        offset_ms: s1.offset_ms,
+        english: "Committed Manual",
+        chinese: "Manual",
+        manually_edited: true,
+      },
+      cleared_segment_ids: [],
+      segments_revision: committedRev,
+    });
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.rawSegments[0].english, "Committed Manual");
+    assert.equal(h.current.rawSegments[0].chinese, "Manual");
+    assert.equal(h.current.rawSegments[0].manually_edited, true);
+    assert.equal(h.current.current.segments_revision, committedRev);
+
+    staleLiveSnapshotRev = 3;
+    const staleLiveRefresh = await h.current.refreshSegmentsForConflict(s1.id);
+    await tick();
+    h.flushRender();
+    assert.equal(staleLiveRefresh, null);
+    assert.equal(h.current.rawSegments[0].english, "Committed Manual");
+    assert.equal(h.current.rawSegments[0].chinese, "Manual");
+    assert.equal(h.current.rawSegments[0].manually_edited, true);
+    assert.equal(h.current.current.segments_revision, committedRev);
+    assert.equal(h.current.rawSegments.length, 3);
+
     // commitSegmentEditResult with an older segments_revision never decreases local revision.
     h.current.commitSegmentEditResult(classroom.id, {
       segment: {
@@ -9124,13 +9179,15 @@ test("useClassroom refreshSegmentsForConflict during live recording reconciles o
         offset_ms: s1.offset_ms,
         english: "Sentence one edited locally.",
         chinese: "第一句已被其他窗口修改。",
+        manually_edited: true,
       },
       cleared_segment_ids: [],
       segments_revision: 2,
     });
     await tick();
     h.flushRender();
-    assert.ok(h.current.current.segments_revision >= revAfterS3);
+    assert.equal(h.current.current.segments_revision, committedRev);
+    assert.equal(h.current.rawSegments[0].manually_edited, true);
   } finally {
     await h.current.stop();
     h.unmount();
@@ -9275,14 +9332,20 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
       "classroom loaded",
     );
 
-    // Initially loaded at rev 3 (nextReadRev); advance via contiguous commits to 5.
+    // Initially loaded at rev 3 (nextReadRev); advance via contiguous commits to 5
+    // with "Committed Manual" / "Manual" and manually_edited: true.
     h.current.commitSegmentEditResult(classroom.id, {
-      segment: { ...initialSegments[0] },
+      segment: { ...initialSegments[0], manually_edited: true },
       cleared_segment_ids: [],
       segments_revision: 4,
     });
     h.current.commitSegmentEditResult(classroom.id, {
-      segment: { ...initialSegments[0] },
+      segment: {
+        ...initialSegments[0],
+        english: "Committed Manual",
+        chinese: "Manual",
+        manually_edited: true,
+      },
       cleared_segment_ids: [],
       segments_revision: 5,
     });
@@ -9290,6 +9353,9 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
     h.flushRender();
     assert.equal(h.current.current.segments_revision, 5);
     assert.equal(h.current.getExpectedSegmentsRevisionForEdit(), 5);
+    assert.equal(h.current.rawSegments[0].english, "Committed Manual");
+    assert.equal(h.current.rawSegments[0].chinese, "Manual");
+    assert.equal(h.current.rawSegments[0].manually_edited, true);
 
     // Retry quarantined seg-missing (absent from segmentsRef.current) ->
     // isBatchReflectedInSnapshot returns false -> segmentsRevisionKnownRef cleared!
@@ -9304,13 +9370,17 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
       "flush must clear segmentsRevisionKnownRef when isBatchReflectedInSnapshot returns false",
     );
 
-    // Idle refreshSegmentsForConflict with older snapshot (rev 3 < local rev 5) must NOT regress.
+    // Idle refreshSegmentsForConflict with older snapshot (rev 3 < local rev 5) must
+    // reject before mutating rows, pruning pending entries, or returning a stale conflict row.
     nextReadRev = 3;
     const staleRefresh = await h.current.refreshSegmentsForConflict("seg-1");
     await tick();
     h.flushRender();
-    assert.equal(staleRefresh?.segmentsRevision, 5);
+    assert.equal(staleRefresh, null);
     assert.equal(h.current.current.segments_revision, 5);
+    assert.equal(h.current.rawSegments[0].english, "Committed Manual");
+    assert.equal(h.current.rawSegments[0].chinese, "Manual");
+    assert.equal(h.current.rawSegments[0].manually_edited, true);
 
     // Idle refreshSegmentsForConflict with newer snapshot (rev 8 > local rev 5) advances monotonically.
     nextReadRev = 8;
@@ -9320,6 +9390,8 @@ test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapsh
     assert.equal(freshRefresh?.segmentsRevision, 8);
     assert.equal(h.current.current.segments_revision, 8);
     assert.equal(h.current.rawSegments[0].english, "Server updated sentence.");
+    assert.equal(h.current.rawSegments[0].chinese, "服务端更新译文。");
+    assert.equal(h.current.rawSegments[0].manually_edited, undefined);
   } finally {
     h.unmount();
     env.restore();

@@ -252,15 +252,20 @@ export function applyLocalSegmentEdit(
   english: string,
   chinese: string,
   clearedIds?: readonly string[],
+  manuallyEdited?: boolean,
 ): Segment[] {
-  return applyOptimisticSegmentEdit(
+  const { segments } = applyOptimisticSegmentEdit(
     rawSegments,
     "",
     anchorId,
     english,
     chinese,
     clearedIds,
-  ).segments;
+  );
+  if (!manuallyEdited) return segments;
+  return segments.map((row) =>
+    row.id === anchorId ? { ...row, manually_edited: true } : row,
+  );
 }
 
 /**

@@ -3405,6 +3405,7 @@ export function useClassroom() {
           result.segment.english,
           result.segment.chinese,
           result.cleared_segment_ids,
+          result.segment.manually_edited ?? true,
         ),
       );
       if (currentRef.current && currentRef.current.id === classroomId) {
@@ -3437,23 +3438,23 @@ export function useClassroom() {
       if (currentRef.current?.id !== active.id) return null;
       const localRev = currentRef.current.segments_revision ?? 0;
       const fetchedRev = full.classroom.segments_revision ?? 0;
+      if (fetchedRev < localRev) return null;
       if (idleBeforeFetch && isIdleForSegmentSync()) {
         const pending = pendingForClassroom(active.id);
         pruneSupersededPending(active.id, full.segments, pending);
         const mergedSegments = mergePendingSegments(full.segments, pending);
         updateSegments(() => mergedSegments);
-        const nextRev = Math.max(localRev, fetchedRev);
-        segmentsRevisionKnownRef.current = fetchedRev >= localRev;
+        segmentsRevisionKnownRef.current = true;
         const updatedClassroom: Classroom = {
           ...currentRef.current,
           title: full.classroom.title,
-          segments_revision: nextRev,
+          segments_revision: fetchedRev,
         };
         currentRef.current = updatedClassroom;
         setCurrent(updatedClassroom);
         applyAnalyses(full.analyses);
         return {
-          segmentsRevision: nextRev,
+          segmentsRevision: fetchedRev,
           segments: displaySegments(mergedSegments),
         };
       }

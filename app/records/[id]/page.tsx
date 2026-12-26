@@ -564,6 +564,7 @@ export default function RecordDetail() {
             result.segment.english,
             result.segment.chinese,
             result.cleared_segment_ids,
+            result.segment.manually_edited ?? true,
           ),
         };
       });
@@ -572,7 +573,12 @@ export default function RecordDetail() {
   );
   const handleSegmentRefreshOnConflict = useCallback(async () => {
     const refreshed = await readFullClassroom(id);
-    segmentsRevisionRef.current = refreshed.classroom.segments_revision ?? 0;
+    const localRev = segmentsRevisionRef.current ?? 0;
+    const fetchedRev = refreshed.classroom.segments_revision ?? 0;
+    if (fetchedRev < localRev) {
+      return null;
+    }
+    segmentsRevisionRef.current = fetchedRev;
     setData((prev) =>
       prev && prev.classroom.id === refreshed.classroom.id
         ? {
@@ -580,7 +586,7 @@ export default function RecordDetail() {
             classroom: {
               ...prev.classroom,
               title: refreshed.classroom.title,
-              segments_revision: refreshed.classroom.segments_revision ?? 0,
+              segments_revision: fetchedRev,
             },
             segments: refreshed.segments,
             analyses: refreshed.analyses,
@@ -589,7 +595,7 @@ export default function RecordDetail() {
         : refreshed,
     );
     return {
-      segmentsRevision: refreshed.classroom.segments_revision ?? 0,
+      segmentsRevision: fetchedRev,
       segments: displaySegments(refreshed.segments),
     };
   }, [id]);
