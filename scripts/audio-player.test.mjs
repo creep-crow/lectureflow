@@ -466,6 +466,10 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
       true,
     ),
   );
+  const segmentEditStubUrl = asModule(
+    `export function hasActiveTextSelection() { return false; }
+export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }`,
+  );
   const rowUrl = asModule(
     await compileTs(
       "../components/bilingual-transcript-row.tsx",
@@ -474,6 +478,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
         ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
         ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
         ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
+        ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
       ],
       true,
     ),
@@ -1386,6 +1391,10 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
   const mediaImportStubUrl = asModule(
     `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
   );
+  const segmentEditStubUrl = asModule(
+    `export function hasActiveTextSelection() { return false; }
+export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }`,
+  );
   const rowUrl = asModule(
     await compileTs(
       "../components/bilingual-transcript-row.tsx",
@@ -1394,6 +1403,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
         ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
         ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
         ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
+        ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
       ],
       true,
     ),
