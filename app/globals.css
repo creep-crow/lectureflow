@@ -2552,6 +2552,17 @@ details summary {
   resize: vertical;
   white-space: pre-wrap;
 }
+.vocab-input {
+  min-height: 68px;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+.vocab-counter {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 .key-list-input.masked {
   -webkit-text-security: disc;
 }

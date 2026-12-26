@@ -2,6 +2,7 @@ import type { Settings } from "../hooks/use-classroom";
 import { usesDefaultTranslationKey } from "./translation-config";
 
 export const CONNECTION_STORAGE_KEY = "lectureflow.connections.v1";
+export const MAX_CUSTOM_VOCABULARY_LENGTH = 1024;
 type StorageAccess = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 export function translationKeys(
@@ -32,11 +33,19 @@ export function readConnectionSettings(
     const saved = parsed.settings;
     const result = { ...defaults };
     for (const key of Object.keys(defaults) as (keyof Settings)[]) {
+      const maxLength =
+        key === "deepseekKey"
+          ? 16384
+          : key === "customVocabulary"
+            ? MAX_CUSTOM_VOCABULARY_LENGTH
+            : 1000;
+      const allowMultiline =
+        key === "deepseekKey" || key === "customVocabulary";
       if (
         typeof defaults[key] === "string" &&
         typeof saved[key] === "string" &&
-        saved[key].length <= (key === "deepseekKey" ? 16384 : 1000) &&
-        (key === "deepseekKey" || !/[\r\n]/.test(saved[key]))
+        saved[key].length <= maxLength &&
+        (allowMultiline || !/[\r\n]/.test(saved[key]))
       )
         Object.assign(result, { [key]: saved[key] });
     }
