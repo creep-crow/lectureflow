@@ -69,6 +69,7 @@ const bilingualRowUrl = await compileTsToDataUrl(
   [
     ["@/lib/classroom-types", classroomTypesUrl],
     ["@/lib/transcript-search", transcriptSearchUrl],
+    ["@/lib/segment-edit", segmentEditUrl],
   ],
 );
 
@@ -78,6 +79,8 @@ const {
   revertOptimisticSegmentEdit,
   buildRetranslateContext,
   resolveNextEditableTarget,
+  hasActiveTextSelection,
+  computeCaretOffsetFromClick,
 } = await import(segmentEditUrl);
 const { displaySegments } = await import(semanticUrl);
 const { BilingualTranscriptRow } = await import(bilingualRowUrl);
@@ -180,19 +183,73 @@ test("resolveNextEditableTarget navigates between English, Chinese, and adjacent
   assert.equal(resolveNextEditableTarget(segments, "s1", "english", -1, true), null);
 });
 
-test("buildRetranslateContext collects up to 3 preceding segments", () => {
+test("buildRetranslateContext separates translated context from untranslated lookback and enforces 11,000-char shared budget", () => {
   const segments = [
     { id: "s1", offset_ms: 0, english: "First", chinese: "第一" },
     { id: "s2", offset_ms: 1000, english: "Second", chinese: "第二" },
-    { id: "s3", offset_ms: 2000, english: "Third", chinese: "第三" },
+    { id: "s3", offset_ms: 2000, english: "Third", chinese: "" },
     { id: "s4", offset_ms: 3000, english: "Fourth", chinese: "第四" },
     { id: "s5", offset_ms: 4000, english: "Fifth", chinese: "第五" },
   ];
   const ctx = buildRetranslateContext(segments, "s5");
-  assert.deepEqual(ctx.lookback, ["Second", "Third", "Fourth"]);
-  assert.match(ctx.context, /Second => 第二/);
-  assert.match(ctx.context, /Fourth => 第四/);
+  assert.deepEqual(ctx.lookback, ["Third"]);
+  assert.equal(ctx.context, "Second => 第二\nFourth => 第四");
   assert.doesNotMatch(ctx.context, /First/);
+  assert.doesNotMatch(ctx.context, /Third/);
+
+  // Three 4,500-character untranslated preceding segments stay within 11,000 chars.
+  const longUntranslated = [
+    { id: "u1", offset_ms: 0, english: "A".repeat(4500), chinese: "" },
+    { id: "u2", offset_ms: 1000, english: "B".repeat(4500), chinese: "" },
+    { id: "u3", offset_ms: 2000, english: "C".repeat(4500), chinese: "" },
+    { id: "u4", offset_ms: 3000, english: "Target", chinese: "目标" },
+  ];
+  const longUntranslatedCtx = buildRetranslateContext(longUntranslated, "u4");
+  assert.equal(longUntranslatedCtx.context, "");
+  assert.deepEqual(longUntranslatedCtx.lookback, [
+    "B".repeat(4500),
+    "C".repeat(4500),
+  ]);
+  assert.ok(
+    longUntranslatedCtx.context.length +
+      JSON.stringify(longUntranslatedCtx.lookback).length <=
+      11000,
+  );
+
+  // Three 4,500-character translated preceding segments stay within 11,000 chars and never enter lookback.
+  const longTranslated = [
+    { id: "t1", offset_ms: 0, english: "A".repeat(4500), chinese: "甲" },
+    { id: "t2", offset_ms: 1000, english: "B".repeat(4500), chinese: "乙" },
+    { id: "t3", offset_ms: 2000, english: "C".repeat(4500), chinese: "丙" },
+    { id: "t4", offset_ms: 3000, english: "Target", chinese: "目标" },
+  ];
+  const longTranslatedCtx = buildRetranslateContext(longTranslated, "t4");
+  assert.deepEqual(longTranslatedCtx.lookback, []);
+  assert.equal(
+    longTranslatedCtx.context,
+    `${"B".repeat(4500)} => 乙\n${"C".repeat(4500)} => 丙`,
+  );
+  assert.ok(
+    longTranslatedCtx.context.length +
+      JSON.stringify(longTranslatedCtx.lookback).length <=
+      11000,
+  );
+
+  // A single preceding segment exceeding 11,000 chars is skipped without overflowing,
+  // while an earlier smaller segment within the 3-segment window still fits.
+  const oversizedPreceding = [
+    { id: "o1", offset_ms: 0, english: "Earlier short", chinese: "较早短句" },
+    { id: "o2", offset_ms: 1000, english: "X".repeat(11500), chinese: "" },
+    { id: "o3", offset_ms: 2000, english: "Target", chinese: "目标" },
+  ];
+  const oversizedCtx = buildRetranslateContext(oversizedPreceding, "o3");
+  assert.deepEqual(oversizedCtx.lookback, []);
+  assert.equal(oversizedCtx.context, "Earlier short => 较早短句");
+  assert.ok(
+    oversizedCtx.context.length +
+      JSON.stringify(oversizedCtx.lookback).length <=
+      11000,
+  );
 });
 
 test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner, and re-translate action", () => {
@@ -406,6 +463,8 @@ async function createUseSegmentEditorHarness() {
 
   const reactShim = await import(reactShimUrl);
   const clientShim = await import(clientShimUrl);
+  const { requestSegmentRetranslation, SEGMENT_CHINESE_MAX_LENGTH } =
+    await import(wiredSegmentEditUrl);
   const { useSegmentEditor: runSegmentEditor } = await import(
     useSegmentEditorUrl,
   );
@@ -469,6 +528,8 @@ async function createUseSegmentEditorHarness() {
   return {
     render,
     setApiHandler: clientShim.__setApiHandler,
+    requestSegmentRetranslation,
+    SEGMENT_CHINESE_MAX_LENGTH,
   };
 }
 
@@ -925,6 +986,174 @@ test("useSegmentEditor delayed rejection during triggerRetranslate after classro
   assert.equal(editor.retranslatePrompt, null);
 });
 
+test("requestSegmentRetranslation rejects fidelity-failed, empty, and oversized responses while accepting passing drafts", async () => {
+  const { setApiHandler, requestSegmentRetranslation, SEGMENT_CHINESE_MAX_LENGTH } =
+    await createUseSegmentEditorHarness();
+  const baseParams = {
+    classroomId: "cls-1",
+    text: "Do not skip validation.",
+    segments: [
+      { id: "seg-edit-1", offset_ms: 1000, english: "Do not skip validation.", chinese: "不要跳过校验。" },
+    ],
+    segmentId: "seg-edit-1",
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+  };
+
+  // fidelityPassed: false throws with clear Chinese message.
+  setApiHandler(async () => ({
+    translation: "跳过校验。",
+    fidelityPassed: false,
+    fidelityIssues: [
+      { code: "negation_polarity_loss", detail: "Missing negation" },
+    ],
+  }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /忠实度校验/,
+  );
+
+  // Empty / whitespace-only translation throws.
+  setApiHandler(async () => ({ translation: "   " }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /为空或过长/,
+  );
+
+  // Translation exceeding SEGMENT_CHINESE_MAX_LENGTH throws.
+  setApiHandler(async () => ({
+    translation: "译".repeat(SEGMENT_CHINESE_MAX_LENGTH + 1),
+  }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /为空或过长/,
+  );
+
+  // Passing response with omitted fidelityPassed returns the translation.
+  setApiHandler(async () => ({ translation: "不要跳过校验。" }));
+  const okTranslation = await requestSegmentRetranslation(baseParams);
+  assert.equal(okTranslation, "不要跳过校验。");
+});
+
+test("useSegmentEditor triggerRetranslate rejects fidelityPassed: false without optimistic update or PATCH and populates retranslatePrompt.error", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  let patchCalls = 0;
+  let optimisticCalls = 0;
+  setApiHandler(async (path, init) => {
+    if (path === "/api/translate") {
+      return {
+        translation: "跳过校验。",
+        fidelityPassed: false,
+        fidelityIssues: [
+          { code: "negation_polarity_loss", detail: "Missing negation" },
+        ],
+      };
+    }
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      patchCalls += 1;
+      return {
+        segment: {
+          id: "seg-edit-1",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 3,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-edit-1",
+      offset_ms: 1000,
+      english: "Skip validation.",
+      chinese: "旧的正确译文。",
+      translation_group: [],
+    },
+  ];
+
+  const baseOptions = () => ({
+    classroomId: "cls-1",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      optimisticCalls += 1;
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        if (!applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          classroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: (classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("Do not skip validation.");
+  editor = render(baseOptions());
+  const saved = await editor.commitEdit();
+  assert.equal(saved, true);
+
+  editor = render(baseOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-edit-1");
+  const patchCallsAfterEdit = patchCalls;
+  const optimisticCallsAfterEdit = optimisticCalls;
+
+  await editor.triggerRetranslate();
+  editor = render(baseOptions());
+
+  // Fidelity-failed re-translation must not apply optimistically or PATCH D1.
+  assert.equal(optimisticCalls, optimisticCallsAfterEdit);
+  assert.equal(patchCalls, patchCallsAfterEdit);
+  assert.equal(rawSegments[0].chinese, "旧的正确译文。");
+  assert.equal(editor.retranslatePrompt?.running, false);
+  assert.match(editor.retranslatePrompt?.error?.message ?? "", /忠实度校验/);
+});
+
 test("FastTranslator.invalidate suppresses delayed draft resolution, delayed draft error, and allows subsequent re-translation", async () => {
   const retryAfterUrl = await compileTsToDataUrl("../lib/retry-after.ts");
   const fastTranslationUrl = await compileTsToDataUrl(
@@ -1016,5 +1245,195 @@ test("app/page.tsx applies active-edit guard to importing into a new classroom",
   assert.match(
     pageSource,
     /params\.destination === "new" \|\|\s*!c\.current \|\|\s*c\.demo \|\|\s*!canAppendImportToCurrent\)\s*&&\s*hasActiveEdit\(\)/,
+  );
+});
+
+function withGlobals(overrides, fn) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    if (value === undefined) {
+      delete globalThis[key];
+    } else {
+      Object.defineProperty(globalThis, key, {
+        value,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, descriptor] of previous.entries()) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  }
+}
+
+test("hasActiveTextSelection handles missing globals, empty selections, and active selections", () => {
+  withGlobals({ window: undefined }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals({ window: {} }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals({ window: { getSelection: () => null } }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals(
+    { window: { getSelection: () => ({ toString: () => "" }) } },
+    () => {
+      assert.equal(hasActiveTextSelection(), false);
+    },
+  );
+
+  withGlobals(
+    { window: { getSelection: () => ({ toString: () => "selected text" }) } },
+    () => {
+      assert.equal(hasActiveTextSelection(), true);
+    },
+  );
+});
+
+test("computeCaretOffsetFromClick falls back cleanly when container or document is unavailable", () => {
+  withGlobals({ document: undefined }, () => {
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, 42), 42);
+    assert.equal(computeCaretOffsetFromClick({}, 10, 20, 15), 15);
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, -5), 0);
+  });
+
+  withGlobals({ document: {} }, () => {
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, 18), 18);
+  });
+});
+
+test("computeCaretOffsetFromClick resolves offsets via caretPositionFromPoint and TreeWalker", () => {
+  const text1 = { textContent: "Hello " };
+  const text2 = { textContent: "world" };
+  const text3 = { textContent: "!" };
+  const outsideNode = { textContent: "outside" };
+  const nonTextChild = { textContent: "mark" };
+
+  const insideSet = new Set([text1, text2, text3, nonTextChild]);
+  const container = {
+    childNodes: [text1, text2, text3],
+    contains(node) {
+      return node === container || insideSet.has(node);
+    },
+  };
+
+  let lastPoint = null;
+  let nextPos = { offsetNode: text2, offset: 3 };
+  let walkerNodes = [text1, text2, text3];
+
+  withGlobals(
+    {
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        caretPositionFromPoint(x, y) {
+          lastPoint = { x, y };
+          return nextPos;
+        },
+        createTreeWalker(root, whatToShow) {
+          assert.equal(root, container);
+          assert.equal(whatToShow, 4);
+          let idx = 0;
+          return {
+            nextNode() {
+              return idx < walkerNodes.length ? walkerNodes[idx++] : null;
+            },
+          };
+        },
+      },
+    },
+    () => {
+      // "Hello " (6) + 3 inside "world" = 9
+      assert.equal(computeCaretOffsetFromClick(container, 120, 45, 12), 9);
+      assert.deepEqual(lastPoint, { x: 120, y: 45 });
+
+      // Clamping: negative offset clamps to 0, overflow clamps to fallbackLength, float rounds
+      nextPos = { offsetNode: text1, offset: -4 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 0);
+
+      nextPos = { offsetNode: text3, offset: 50 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      nextPos = { offsetNode: text2, offset: 2.6 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 9);
+
+      // Hit node outside container falls back to fallbackLength
+      nextPos = { offsetNode: outsideNode, offset: 2 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      // Null hit position falls back to fallbackLength
+      nextPos = null;
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      // Hit node inside container but not yielded by text TreeWalker falls back
+      nextPos = { offsetNode: nonTextChild, offset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+    },
+  );
+});
+
+test("computeCaretOffsetFromClick supports caretRangeFromPoint and container childNodes offsets", () => {
+  const child0 = { textContent: "Alpha " };
+  const child1 = { textContent: null };
+  const child2 = { textContent: "Beta" };
+  const outsideNode = { textContent: "external" };
+
+  const insideSet = new Set([child0, child1, child2]);
+  const container = {
+    childNodes: [child0, child1, child2],
+    contains(node) {
+      return node === container || insideSet.has(node);
+    },
+  };
+
+  let nextRange = { startContainer: child2, startOffset: 2 };
+
+  withGlobals(
+    {
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        caretRangeFromPoint() {
+          return nextRange;
+        },
+        createTreeWalker() {
+          const nodes = [child0, child1, child2];
+          let idx = 0;
+          return {
+            nextNode() {
+              return idx < nodes.length ? nodes[idx++] : null;
+            },
+          };
+        },
+      },
+    },
+    () => {
+      // TreeWalker via caretRangeFromPoint: "Alpha " (6) + null (0) + 2 = 8
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 8);
+
+      // Hit on container itself sums textContent lengths of childNodes[0..offset)
+      nextRange = { startContainer: container, startOffset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 6);
+
+      // Offset exceeding childNodes.length clamps to childNodes.length and fallbackLength
+      nextRange = { startContainer: container, startOffset: 99 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 10);
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 8), 8);
+
+      // Outside container falls back
+      nextRange = { startContainer: outsideNode, startOffset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 10);
+    },
   );
 });

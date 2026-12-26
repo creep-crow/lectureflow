@@ -78,11 +78,17 @@ const transcriptSearchDataUrl =
 const micLevelMeterDataUrl = await compileTsxToDataUrl(
   "../components/mic-level-meter.tsx",
 );
+const segmentEditStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
+  ).toString("base64");
 const bilingualRowDataUrl = await compileTsxToDataUrl(
   "../components/bilingual-transcript-row.tsx",
   [
     ["@/lib/classroom-types", classroomTypesDataUrl],
     ["@/lib/transcript-search", transcriptSearchDataUrl],
+    ["@/lib/segment-edit", segmentEditStubUrl],
   ],
 );
 
