@@ -40,7 +40,12 @@ import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
-import { applyLocalSegmentEdit } from "@/lib/segment-edit";
+import {
+  applyLocalSegmentEdit,
+  applyOptimisticSegmentEdit,
+  revertOptimisticSegmentEdit,
+  type SegmentEditOptimisticPatch,
+} from "@/lib/segment-edit";
 import {
   clearConnectionSettings,
   readConnectionSettings,
@@ -480,59 +485,75 @@ export default function RecordDetail() {
   );
   const handleApplySegmentOptimistic = useCallback(
     (
+      classroomId: string,
       anchorId: string,
       english: string,
       chinese: string,
       clearedIds?: readonly string[],
     ) => {
-      let previousSegments: ClassroomData["segments"] | null = null;
+      let patch: SegmentEditOptimisticPatch | null = null;
+      let rolledBack = false;
       setData((prev) => {
-        if (!prev) return prev;
-        previousSegments = prev.segments;
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        const applied = applyOptimisticSegmentEdit(
+          prev.segments,
+          classroomId,
+          anchorId,
+          english,
+          chinese,
+          clearedIds,
+        );
+        patch = applied.patch;
         return {
           ...prev,
-          segments: applyLocalSegmentEdit(
-            prev.segments,
-            anchorId,
-            english,
-            chinese,
-            clearedIds,
-          ),
+          segments: applied.segments,
         };
       });
       return () => {
-        if (!previousSegments) return;
-        const snapshot = previousSegments;
-        setData((prev) => (prev ? { ...prev, segments: snapshot } : prev));
+        if (rolledBack) return;
+        rolledBack = true;
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== classroomId || !patch) return prev;
+          const reverted = revertOptimisticSegmentEdit(
+            prev.segments,
+            prev.classroom.id,
+            patch,
+          );
+          return reverted === prev.segments
+            ? prev
+            : { ...prev, segments: reverted };
+        });
       };
     },
     [],
   );
   const handleSegmentCommitSuccess = useCallback(
-    (result: {
-      segment: ClassroomData["segments"][number];
-      cleared_segment_ids: string[];
-      segments_revision: number;
-    }) => {
-      segmentsRevisionRef.current = result.segments_revision;
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              classroom: {
-                ...prev.classroom,
-                segments_revision: result.segments_revision,
-              },
-              segments: applyLocalSegmentEdit(
-                prev.segments,
-                result.segment.id,
-                result.segment.english,
-                result.segment.chinese,
-                result.cleared_segment_ids,
-              ),
-            }
-          : prev,
-      );
+    (
+      classroomId: string,
+      result: {
+        segment: ClassroomData["segments"][number];
+        cleared_segment_ids: string[];
+        segments_revision: number;
+      },
+    ) => {
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        segmentsRevisionRef.current = result.segments_revision;
+        return {
+          ...prev,
+          classroom: {
+            ...prev.classroom,
+            segments_revision: result.segments_revision,
+          },
+          segments: applyLocalSegmentEdit(
+            prev.segments,
+            result.segment.id,
+            result.segment.english,
+            result.segment.chinese,
+            result.cleared_segment_ids,
+          ),
+        };
+      });
     },
     [],
   );

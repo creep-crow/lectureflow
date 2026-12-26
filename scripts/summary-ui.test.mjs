@@ -707,7 +707,11 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ],
         [
           '"@/lib/segment-edit"',
-          JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }")),
+          JSON.stringify(
+            asModule(
+              "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+            ),
+          ),
         ],
         ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
         ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],

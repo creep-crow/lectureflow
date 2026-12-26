@@ -29,15 +29,19 @@ export type UseSegmentEditorOptions = {
    */
   getExpectedSegmentsRevision: () => number | undefined;
   settings: RetranslateSettings;
-  /** Optimistically applies an edit and returns a rollback closure. */
+  /** Optimistically applies an edit scoped to `classroomId` and returns a rollback closure. */
   onApplyOptimistic: (
+    classroomId: string,
     anchorId: string,
     english: string,
     chinese: string,
     clearedIds?: readonly string[],
   ) => () => void;
-  /** Commits the server response (updates segments_revision & cleared IDs). */
-  onCommitSuccess: (result: SegmentEditPatchResult) => void;
+  /** Commits the server response scoped to `classroomId` (updates segments_revision & cleared IDs). */
+  onCommitSuccess: (
+    classroomId: string,
+    result: SegmentEditPatchResult,
+  ) => void;
   /**
    * Refreshes the latest classroom segments and `segments_revision` from the
    * server after a 409 conflict, returning the fresh segments_revision.
@@ -96,6 +100,7 @@ export function useSegmentEditor(
   const activeEditRef = useRef<ActiveSegmentEdit | null>(null);
   const retranslateRef = useRef<SegmentRetranslatePrompt | null>(null);
   const classroomIdRef = useRef<string | null>(classroomId);
+  const operationEpochRef = useRef<number>(0);
   const visibleSegmentsRef = useRef<readonly Segment[]>(visibleSegments);
   const settingsRef = useRef<RetranslateSettings>(settings);
   const enabledRef = useRef<boolean>(enabled);
@@ -134,6 +139,7 @@ export function useSegmentEditor(
   useEffect(() => {
     if (classroomIdRef.current !== classroomId) {
       classroomIdRef.current = classroomId;
+      operationEpochRef.current += 1;
       activeEditRef.current = null;
       retranslateRef.current = null;
       setActiveEdit(null);
@@ -238,6 +244,7 @@ export function useSegmentEditor(
     ): Promise<boolean> => {
       const activeClassroomId = classroomIdRef.current;
       if (!activeClassroomId) return false;
+      const epoch = operationEpochRef.current;
 
       const savingState: ActiveSegmentEdit = {
         ...edit,
@@ -249,6 +256,7 @@ export function useSegmentEditor(
       setActiveEdit(savingState);
 
       const rollback = onApplyOptimistic(
+        activeClassroomId,
         edit.segmentId,
         nextEnglish,
         nextChinese,
@@ -268,8 +276,13 @@ export function useSegmentEditor(
             ? { expected_chinese: options.expectedChinese }
             : {}),
         });
-        if (classroomIdRef.current !== activeClassroomId) return false;
-        onCommitSuccess(result);
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return false;
+        }
+        onCommitSuccess(activeClassroomId, result);
 
         const englishChanged = nextEnglish !== edit.originalEnglish;
         if (englishChanged && showTranslationRef.current) {
@@ -323,8 +336,13 @@ export function useSegmentEditor(
         setActiveEdit(null);
         return true;
       } catch (err) {
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return false;
+        }
         rollback();
-        if (classroomIdRef.current !== activeClassroomId) return false;
         const recoveryError: RecoveryError = toRecoveryError(
           err,
           "保存片段修改失败，请重试。",
@@ -458,6 +476,7 @@ export function useSegmentEditor(
       current.field === "chinese" ? current.draft : current.originalChinese;
 
     if (current.error?.status === 409) {
+      const epoch = operationEpochRef.current;
       const refreshingState: ActiveSegmentEdit = {
         ...current,
         saving: true,
@@ -467,7 +486,12 @@ export function useSegmentEditor(
       setActiveEdit(refreshingState);
       try {
         const refreshed = await onRefreshOnConflict();
-        if (classroomIdRef.current !== activeClassroomId) return false;
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return false;
+        }
         if (!refreshed) {
           throw new Error("刷新课堂数据失败，请重试。");
         }
@@ -494,7 +518,12 @@ export function useSegmentEditor(
           expectedChinese: latestSeg.chinese,
         });
       } catch (err) {
-        if (classroomIdRef.current !== activeClassroomId) return false;
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return false;
+        }
         const failedState: ActiveSegmentEdit = {
           ...current,
           saving: false,
@@ -522,6 +551,7 @@ export function useSegmentEditor(
     const prompt = retranslateRef.current;
     const activeClassroomId = classroomIdRef.current;
     if (!prompt || prompt.running || !activeClassroomId) return;
+    const epoch = operationEpochRef.current;
     const seg = visibleSegmentsRef.current.find(
       (item) => item.id === prompt.segmentId,
     );
@@ -545,8 +575,18 @@ export function useSegmentEditor(
         segmentId: seg.id,
         settings: settingsRef.current,
       });
-      if (classroomIdRef.current !== activeClassroomId) return;
-      const rollback = onApplyOptimistic(seg.id, seg.english, translated);
+      if (
+        classroomIdRef.current !== activeClassroomId ||
+        operationEpochRef.current !== epoch
+      ) {
+        return;
+      }
+      const rollback = onApplyOptimistic(
+        activeClassroomId,
+        seg.id,
+        seg.english,
+        translated,
+      );
       try {
         const result = await patchSegment(activeClassroomId, seg.id, {
           english: seg.english,
@@ -557,16 +597,32 @@ export function useSegmentEditor(
           expected_english: seg.english,
           expected_chinese: seg.chinese,
         });
-        if (classroomIdRef.current !== activeClassroomId) return;
-        onCommitSuccess(result);
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return;
+        }
+        onCommitSuccess(activeClassroomId, result);
         retranslateRef.current = null;
         setRetranslatePrompt(null);
       } catch (saveErr) {
+        if (
+          classroomIdRef.current !== activeClassroomId ||
+          operationEpochRef.current !== epoch
+        ) {
+          return;
+        }
         rollback();
         throw saveErr;
       }
     } catch (err) {
-      if (classroomIdRef.current !== activeClassroomId) return;
+      if (
+        classroomIdRef.current !== activeClassroomId ||
+        operationEpochRef.current !== epoch
+      ) {
+        return;
+      }
       const failedPrompt: SegmentRetranslatePrompt = {
         ...prompt,
         running: false,

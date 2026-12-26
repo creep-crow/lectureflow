@@ -99,6 +99,9 @@ import {
 } from "@/lib/media-import";
 import {
   applyLocalSegmentEdit,
+  applyOptimisticSegmentEdit,
+  revertOptimisticSegmentEdit,
+  type SegmentEditOptimisticPatch,
   type SegmentEditPatchResult,
 } from "@/lib/segment-edit";
 import {
@@ -2719,23 +2722,43 @@ export function useClassroom() {
   }, []);
   const applySegmentEditOptimistic = useCallback(
     (
+      classroomId: string,
       anchorId: string,
       english: string,
       chinese: string,
       clearedIds?: readonly string[],
     ) => {
-      const previous = segmentsRef.current;
-      updateSegments((rows) =>
-        applyLocalSegmentEdit(rows, anchorId, english, chinese, clearedIds),
-      );
+      if (demoRef.current || currentRef.current?.id !== classroomId) {
+        return () => {};
+      }
+      let patch: SegmentEditOptimisticPatch | null = null;
+      updateSegments((rows) => {
+        const applied = applyOptimisticSegmentEdit(
+          rows,
+          classroomId,
+          anchorId,
+          english,
+          chinese,
+          clearedIds,
+        );
+        patch = applied.patch;
+        return applied.segments;
+      });
+      let rolledBack = false;
       return () => {
-        updateSegments(() => previous);
+        if (rolledBack || !patch) return;
+        rolledBack = true;
+        if (demoRef.current || currentRef.current?.id !== classroomId) return;
+        updateSegments((rows) =>
+          revertOptimisticSegmentEdit(rows, currentRef.current?.id, patch),
+        );
       };
     },
     [updateSegments],
   );
   const commitSegmentEditResult = useCallback(
-    (result: SegmentEditPatchResult) => {
+    (classroomId: string, result: SegmentEditPatchResult) => {
+      if (demoRef.current || currentRef.current?.id !== classroomId) return;
       segmentsRevisionKnownRef.current = true;
       updateSegments((rows) =>
         applyLocalSegmentEdit(
@@ -2746,7 +2769,7 @@ export function useClassroom() {
           result.cleared_segment_ids,
         ),
       );
-      if (currentRef.current) {
+      if (currentRef.current && currentRef.current.id === classroomId) {
         const updated: Classroom = {
           ...currentRef.current,
           segments_revision: result.segments_revision,

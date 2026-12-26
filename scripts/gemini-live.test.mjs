@@ -975,7 +975,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/segment-edit"',
-      `from ${JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }"))}`,
+      `from ${JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];

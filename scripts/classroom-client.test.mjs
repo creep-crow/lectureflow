@@ -877,7 +877,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     )
     .replaceAll(
       '"@/lib/segment-edit"',
-      JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }")),
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
     )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
@@ -1564,7 +1568,11 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     )
     .replaceAll(
       '"@/lib/segment-edit"',
-      JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }")),
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
     )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
@@ -1943,7 +1951,11 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     )
     .replaceAll(
       '"@/lib/segment-edit"',
-      JSON.stringify(asModule("export function applyLocalSegmentEdit(rows) { return rows; }")),
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
     )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))

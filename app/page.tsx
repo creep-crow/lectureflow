@@ -634,7 +634,19 @@ export default function Home() {
       });
     }
   }
+  function openNewClassroom() {
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      return;
+    }
+    setNewOpen(true);
+  }
   async function create() {
+    if (hasActiveEdit()) {
+      c.setError(segmentEditGuardMessage);
+      setNewOpen(false);
+      return;
+    }
     if (summary.generating) {
       c.setError(summaryGeneratingGuardMessage);
       setNewOpen(false);
@@ -1075,7 +1087,7 @@ export default function Home() {
             title="新建课堂"
             aria-label="新建课堂"
             disabled={locked}
-            onClick={() => setNewOpen(true)}
+            onClick={openNewClassroom}
           >
             <Plus size={18} aria-hidden="true" />
           </button>
@@ -1658,7 +1670,7 @@ export default function Home() {
                     </p>
                     <button
                       className="text-btn"
-                      onClick={() => setNewOpen(true)}
+                      onClick={openNewClassroom}
                     >
                       新建课堂
                       <Plus size={13} aria-hidden="true" />

@@ -62,6 +62,184 @@ export type RetranslateSettings = {
 export const SEGMENT_ENGLISH_MAX_LENGTH = 12000;
 export const SEGMENT_CHINESE_MAX_LENGTH = 16000;
 
+export type SegmentEditOptimisticPatch = {
+  classroomId: string;
+  anchorId: string;
+  previousEnglish: string;
+  previousChinese: string;
+  previousTranslationError: boolean | undefined;
+  previousRefinementError: boolean | undefined;
+  appliedEnglish: string;
+  appliedChinese: string;
+  clearedErrorFlags: boolean;
+  clearedFollowers: ReadonlyArray<{
+    id: string;
+    previousEnglish: string;
+  }>;
+};
+
+/**
+ * Applies a segment edit optimistically to the raw segment array and returns a
+ * scoped patch descriptor recording only the anchor fields and cleared follower
+ * rows modified by this operation so a later rollback never overwrites newer
+ * segments, intervening translations, or another classroom's state.
+ */
+export function applyOptimisticSegmentEdit(
+  rawSegments: readonly Segment[],
+  classroomId: string,
+  anchorId: string,
+  english: string,
+  chinese: string,
+  clearedIds?: readonly string[],
+): {
+  segments: Segment[];
+  patch: SegmentEditOptimisticPatch | null;
+} {
+  const anchor = rawSegments.find((row) => row.id === anchorId);
+  if (!anchor) {
+    return { segments: rawSegments.slice(), patch: null };
+  }
+
+  const followerSet = new Set<string>(
+    clearedIds && clearedIds.length > 0
+      ? clearedIds
+      : anchor.translation_group &&
+          anchor.translation_group.length > 1 &&
+          anchor.translation_group[0] === anchorId
+        ? anchor.translation_group.slice(1)
+        : [],
+  );
+  followerSet.delete(anchorId);
+
+  const clearedErrorFlags = chinese.trim().length > 0;
+  const clearedFollowers: Array<{ id: string; previousEnglish: string }> = [];
+
+  const next = rawSegments.map((row) => {
+    if (row.id === anchorId) {
+      return {
+        ...row,
+        english,
+        chinese,
+        ...(clearedErrorFlags
+          ? { translationError: false, refinementError: false }
+          : {}),
+      };
+    }
+    if (followerSet.has(row.id) && row.english !== "") {
+      clearedFollowers.push({ id: row.id, previousEnglish: row.english });
+      return {
+        ...row,
+        english: "",
+      };
+    }
+    return row;
+  });
+
+  return {
+    segments: next,
+    patch: {
+      classroomId,
+      anchorId,
+      previousEnglish: anchor.english,
+      previousChinese: anchor.chinese,
+      previousTranslationError: anchor.translationError,
+      previousRefinementError: anchor.refinementError,
+      appliedEnglish: english,
+      appliedChinese: chinese,
+      clearedErrorFlags,
+      clearedFollowers,
+    },
+  };
+}
+
+/**
+ * Reverts only the anchor fields and cleared follower rows still holding the
+ * values written by `patch`, scoped to `patch.classroomId`. Newer rows and any
+ * fields already updated by concurrent arrivals or translations are preserved.
+ */
+export function revertOptimisticSegmentEdit(
+  rawSegments: readonly Segment[],
+  currentClassroomId: string | null | undefined,
+  patch: SegmentEditOptimisticPatch | null,
+): Segment[] {
+  if (!patch || !currentClassroomId || currentClassroomId !== patch.classroomId) {
+    return rawSegments as Segment[];
+  }
+
+  const followerPrevById = new Map<string, string>();
+  for (const follower of patch.clearedFollowers) {
+    followerPrevById.set(follower.id, follower.previousEnglish);
+  }
+
+  let changed = false;
+  const next = rawSegments.map((row) => {
+    if (row.id === patch.anchorId) {
+      let rowChanged = false;
+      const reverted: Segment = { ...row };
+
+      const shouldRevertEnglish =
+        patch.appliedEnglish !== patch.previousEnglish &&
+        row.english === patch.appliedEnglish;
+      if (shouldRevertEnglish) {
+        reverted.english = patch.previousEnglish;
+        rowChanged = true;
+      }
+
+      const shouldRevertChinese =
+        patch.appliedChinese !== patch.previousChinese &&
+        row.chinese === patch.appliedChinese;
+      if (shouldRevertChinese) {
+        reverted.chinese = patch.previousChinese;
+        rowChanged = true;
+      }
+
+      if (patch.clearedErrorFlags && row.chinese === patch.appliedChinese) {
+        if (
+          row.translationError === false &&
+          patch.previousTranslationError !== false
+        ) {
+          if (patch.previousTranslationError === undefined) {
+            delete reverted.translationError;
+          } else {
+            reverted.translationError = patch.previousTranslationError;
+          }
+          rowChanged = true;
+        }
+        if (
+          row.refinementError === false &&
+          patch.previousRefinementError !== false
+        ) {
+          if (patch.previousRefinementError === undefined) {
+            delete reverted.refinementError;
+          } else {
+            reverted.refinementError = patch.previousRefinementError;
+          }
+          rowChanged = true;
+        }
+      }
+
+      if (rowChanged) {
+        changed = true;
+        return reverted;
+      }
+      return row;
+    }
+
+    const previousFollowerEnglish = followerPrevById.get(row.id);
+    if (previousFollowerEnglish !== undefined && row.english === "") {
+      changed = true;
+      return {
+        ...row,
+        english: previousFollowerEnglish,
+      };
+    }
+
+    return row;
+  });
+
+  return changed ? next : (rawSegments as Segment[]);
+}
+
 /**
  * Applies a segment edit optimistically to the raw segment array, writing the
  * edited text onto the anchor row and clearing follower English fragments so
@@ -74,43 +252,14 @@ export function applyLocalSegmentEdit(
   chinese: string,
   clearedIds?: readonly string[],
 ): Segment[] {
-  const anchor = rawSegments.find((row) => row.id === anchorId);
-  const followerSet = new Set<string>(
-    clearedIds && clearedIds.length > 0
-      ? clearedIds
-      : anchor?.translation_group &&
-          anchor.translation_group.length > 1 &&
-          anchor.translation_group[0] === anchorId
-        ? anchor.translation_group.slice(1)
-        : [],
-  );
-  followerSet.delete(anchorId);
-
-  let changed = false;
-  const next = rawSegments.map((row) => {
-    if (row.id === anchorId) {
-      const hasChinese = chinese.trim().length > 0;
-      const nextRow: Segment = {
-        ...row,
-        english,
-        chinese,
-        ...(hasChinese
-          ? { translationError: false, refinementError: false }
-          : {}),
-      };
-      changed = true;
-      return nextRow;
-    }
-    if (followerSet.has(row.id) && row.english !== "") {
-      changed = true;
-      return {
-        ...row,
-        english: "",
-      };
-    }
-    return row;
-  });
-  return changed ? next : rawSegments.slice();
+  return applyOptimisticSegmentEdit(
+    rawSegments,
+    "",
+    anchorId,
+    english,
+    chinese,
+    clearedIds,
+  ).segments;
 }
 
 /**
