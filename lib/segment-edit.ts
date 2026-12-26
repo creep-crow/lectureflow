@@ -57,6 +57,7 @@ export type RetranslateSettings = {
   translationProtocol: TranslationProtocol;
   translationThinking: boolean;
   translationThinkingControl: boolean;
+  customVocabulary?: string;
 };
 
 export const SEGMENT_ENGLISH_MAX_LENGTH = 12000;
@@ -449,6 +450,7 @@ export async function requestSegmentRetranslation({
   );
   const keys = translationKeys(settings);
   const key = keys[0] ?? "";
+  const glossary = settings.customVocabulary?.trim();
   const result = await api<{ translation: string }>("/api/translate", {
     method: "POST",
     timeoutMs: thinking ? 180000 : 55000,
@@ -457,6 +459,7 @@ export async function requestSegmentRetranslation({
       text,
       context,
       ...(lookback.length ? { lookback } : {}),
+      ...(glossary ? { glossary } : {}),
       classroomId,
       model: settings.translationModel,
       baseUrl: settings.translationUrl,

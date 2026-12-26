@@ -14,6 +14,7 @@ import {
   translationContext,
   normalizeTranslationContext,
   TRANSLATE_SYSTEM_PROMPT,
+  buildTranslationSystemPrompt,
   modelId,
   completionOptions,
   translationStageOptions,
@@ -65,6 +66,10 @@ export const POST = (req: Request) =>
       input.thinkingControl,
     );
     const normalizedContext = normalizeTranslationContext(input.context);
+    const systemPrompt = buildTranslationSystemPrompt(
+      TRANSLATE_SYSTEM_PROMPT,
+      glossary,
+    );
     const baseUserPayload = {
       CONTEXT: normalizedContext,
       ...(input.lookback.length ? { LOOKBACK: input.lookback } : {}),
@@ -92,7 +97,7 @@ export const POST = (req: Request) =>
           messages: [
             {
               role: "system",
-              content: TRANSLATE_SYSTEM_PROMPT,
+              content: systemPrompt,
             },
             {
               role: "user",
@@ -126,7 +131,7 @@ export const POST = (req: Request) =>
                 {
                   role: "system",
                   content:
-                    TRANSLATE_SYSTEM_PROMPT +
+                    systemPrompt +
                     " Your previous draft failed fidelity validation. Fix every issue listed in FIDELITY_ISSUES—preserving exact numbers, signs, measurement units, and negation polarity—and return only the corrected Simplified Chinese translation of CURRENT.",
                 },
                 {

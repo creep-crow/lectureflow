@@ -1568,6 +1568,24 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
   globalThis.__capturedGlossaryPayloads = captured;
   globalThis.__mockGlossaryResponses = [];
   try {
+    // 0. Base translation prompts omit GLOSSARY unconditionally for zero overhead when empty
+    for (const basePrompt of [
+      config.TRANSLATE_SYSTEM_PROMPT,
+      config.SEGMENT_EDIT_SYSTEM_PROMPT,
+      config.SEGMENT_TRANSLATE_SYSTEM_PROMPT,
+    ]) {
+      assert.doesNotMatch(basePrompt, /GLOSSARY/);
+      assert.equal(config.buildTranslationSystemPrompt(basePrompt, ""), basePrompt);
+      assert.equal(config.buildTranslationSystemPrompt(basePrompt, "   \n "), basePrompt);
+      const withGlossary = config.buildTranslationSystemPrompt(
+        basePrompt,
+        "CUDA, backpropagation = 反向传播",
+      );
+      assert.ok(withGlossary.startsWith(basePrompt));
+      assert.match(withGlossary, /GLOSSARY/);
+      assert.match(withGlossary, /read-only/i);
+    }
+
     // 1. /api/translate includes GLOSSARY when non-empty and system prompt treats GLOSSARY as read-only
     globalThis.__mockGlossaryResponses.push("反向传播计算梯度。");
     const draftRes = await translateRoute.POST(
@@ -1589,7 +1607,7 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
       "CUDA, backpropagation = 反向传播",
     );
 
-    // 2. /api/translate omits GLOSSARY when empty/whitespace
+    // 2. /api/translate omits GLOSSARY from both system prompt and user payload when empty/whitespace
     globalThis.__mockGlossaryResponses.push("你好。");
     const draftEmptyRes = await translateRoute.POST(
       new Request("https://lectureflow.example/api/translate", {
@@ -1603,6 +1621,8 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
       }),
     );
     assert.equal(draftEmptyRes.status, 200);
+    assert.equal(captured[1].messages[0].content, config.TRANSLATE_SYSTEM_PROMPT);
+    assert.doesNotMatch(captured[1].messages[0].content, /GLOSSARY/);
     assert.equal("GLOSSARY" in JSON.parse(captured[1].messages[1].content), false);
 
     // 3. /api/translate rejects >1024-char glossary via Zod (400)
@@ -1633,7 +1653,7 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
     );
     assert.equal(draftOverBudget.status, 400);
 
-    // 5. /api/translate/segments includes GLOSSARY when non-empty and omits when empty
+    // 5. /api/translate/segments includes GLOSSARY when non-empty and omits from both prompts when empty
     globalThis.__mockGlossaryResponses.push(
       JSON.stringify({ groups: [{ ids: ["s1"], translation: "反向传播。" }] }),
     );
@@ -1671,7 +1691,63 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
       }),
     );
     assert.equal(segEmptyRes.status, 200);
+    assert.equal(
+      captured[3].messages[0].content,
+      config.SEGMENT_TRANSLATE_SYSTEM_PROMPT,
+    );
+    assert.doesNotMatch(captured[3].messages[0].content, /GLOSSARY/);
     assert.equal("GLOSSARY" in JSON.parse(captured[3].messages[1].content), false);
+
+    // 5b. /api/translate/segments with drafts (edit mode) also omits GLOSSARY when empty and appends when non-empty
+    globalThis.__mockGlossaryResponses.push(
+      JSON.stringify({ groups: [{ ids: ["s1"], translation: "你好。" }] }),
+    );
+    const segEditEmptyRes = await segmentsRoute.POST(
+      new Request("https://lectureflow.example/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: "s1", text: "Hello." }],
+          drafts: [{ id: "s1", ids: ["s1"], translation: "你好。" }],
+          context: [],
+          force: true,
+          glossary: "   ",
+        }),
+      }),
+    );
+    assert.equal(segEditEmptyRes.status, 200);
+    assert.equal(
+      captured[4].messages[0].content,
+      config.SEGMENT_EDIT_SYSTEM_PROMPT,
+    );
+    assert.doesNotMatch(captured[4].messages[0].content, /GLOSSARY/);
+    assert.equal("GLOSSARY" in JSON.parse(captured[4].messages[1].content), false);
+
+    globalThis.__mockGlossaryResponses.push(
+      JSON.stringify({ groups: [{ ids: ["s1"], translation: "反向传播。" }] }),
+    );
+    const segEditGlossaryRes = await segmentsRoute.POST(
+      new Request("https://lectureflow.example/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: "s1", text: "Backpropagation." }],
+          drafts: [{ id: "s1", ids: ["s1"], translation: "反向传播。" }],
+          context: [],
+          force: true,
+          glossary: "backpropagation = 反向传播",
+        }),
+      }),
+    );
+    assert.equal(segEditGlossaryRes.status, 200);
+    assert.ok(
+      captured[5].messages[0].content.startsWith(config.SEGMENT_EDIT_SYSTEM_PROMPT),
+    );
+    assert.match(captured[5].messages[0].content, /GLOSSARY/);
+    assert.equal(
+      JSON.parse(captured[5].messages[1].content).GLOSSARY,
+      "backpropagation = 反向传播",
+    );
 
     // 6. /api/translate/segments rejects >1024-char glossary via Zod (400)
     const segTooLong = await segmentsRoute.POST(
@@ -1687,7 +1763,7 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
       }),
     );
     assert.equal(segTooLong.status, 400);
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, 6);
   } finally {
     delete globalThis.__capturedGlossaryPayloads;
     delete globalThis.__mockGlossaryResponses;

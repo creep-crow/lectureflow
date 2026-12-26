@@ -19,6 +19,7 @@ import {
   normalizeTranslationContext,
   SEGMENT_EDIT_SYSTEM_PROMPT,
   SEGMENT_TRANSLATE_SYSTEM_PROMPT,
+  buildTranslationSystemPrompt,
   modelId,
   completionOptions,
 } from "@/lib/translation-config";
@@ -97,6 +98,10 @@ export const POST = (req: Request) =>
     const connection = translationConnection(req, input);
     const normalizedContext = normalizeTranslationContext(input.context);
     const glossary = input.glossary?.trim() || "";
+    const systemPrompt = buildTranslationSystemPrompt(
+      editing ? SEGMENT_EDIT_SYSTEM_PROMPT : SEGMENT_TRANSLATE_SYSTEM_PROMPT,
+      glossary,
+    );
     const run = async (
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
@@ -110,9 +115,7 @@ export const POST = (req: Request) =>
           messages: [
             {
               role: "system",
-              content: editing
-                ? SEGMENT_EDIT_SYSTEM_PROMPT
-                : SEGMENT_TRANSLATE_SYSTEM_PROMPT,
+              content: systemPrompt,
             },
             {
               role: "user",
