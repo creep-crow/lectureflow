@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
+import { ConnectionSettings } from "@/components/connection-settings";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { RecoveryBanner } from "@/components/recovery-banner";
@@ -45,7 +46,11 @@ import {
   type RecordListView,
 } from "@/lib/transcript-search";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
-import { readConnectionSettings } from "@/lib/connection-preferences";
+import {
+  clearConnectionSettings,
+  readConnectionSettings,
+  saveConnectionSettings,
+} from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
 import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
@@ -122,6 +127,7 @@ export default function RecordsPage() {
     [exportData, setExportData] = useState<ClassroomExportData | null>(null),
     [notice, setNotice] = useState(""),
     [importOpen, setImportOpen] = useState(false),
+    [settingsOpen, setSettingsOpen] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [importSettings, setImportSettings] = useState<Settings>(initialSettings);
   useEffect(() => {
@@ -140,6 +146,14 @@ export default function RecordsPage() {
     }
     setExportData(null);
     setImportOpen(true);
+  }
+  function openSettingsDialog() {
+    try {
+      setImportSettings(readConnectionSettings(localStorage, initialSettings));
+    } catch {
+      setImportSettings(initialSettings);
+    }
+    setSettingsOpen(true);
   }
   const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
   function reload() {
@@ -278,6 +292,7 @@ export default function RecordsPage() {
       navigationLocked={importing}
       navigationLockedReason={importing ? importLeaveBlockedReason : undefined}
       onLockedNavigate={() => setError({ message: importLeaveBlockedReason })}
+      onOpenSettings={openSettingsDialog}
     >
       <div className="records-heading">
         <div>
@@ -788,7 +803,7 @@ export default function RecordsPage() {
         canAppendCurrent={false}
         missingGeminiKey={!importSettings.geminiKey.trim() && !configured.gemini}
         defaultRetainLocalAudio={importSettings.retainLocalAudio}
-        onOpenSettings={() => router.push("/")}
+        onOpenSettings={openSettingsDialog}
         onRunImport={async ({
           file,
           title: nextTitle,
@@ -852,6 +867,31 @@ export default function RecordsPage() {
         data={exportData}
         onError={(message) => setError({ message })}
       />
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <DialogContent className="settings-dialog">
+          {settingsOpen && (
+            <ConnectionSettings
+              scope="import"
+              settings={importSettings}
+              configured={configured}
+              missingKeys={null}
+              devices={[]}
+              locked={importing}
+              onClear={() => {
+                clearConnectionSettings(localStorage);
+                const reset = { ...initialSettings, translationKeys: [] };
+                setImportSettings(reset);
+                return reset;
+              }}
+              onApply={(nextSettings) => {
+                saveConnectionSettings(localStorage, nextSettings);
+                setImportSettings(nextSettings);
+                setSettingsOpen(false);
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
     </RecordsShell>
   );
 }

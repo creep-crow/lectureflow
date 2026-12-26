@@ -781,6 +781,15 @@ export default function RecordDetail() {
   const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
+  function openSettingsDialog(forSummary = false) {
+    try {
+      setSettingsState(readConnectionSettings(localStorage, initialSettings));
+    } catch {
+      // Ignore storage read errors when localStorage is unavailable.
+    }
+    setSummarySettingsIntent(forSummary);
+    setSettingsOpen(true);
+  }
   return (
     <RecordsShell
       onBeforeNavigate={beforeNavigate}
@@ -789,6 +798,7 @@ export default function RecordDetail() {
         summary.generating ? summaryLeaveBlockedReason : undefined
       }
       onLockedNavigate={() => setError({ message: summaryLeaveBlockedReason })}
+      onOpenSettings={() => openSettingsDialog(false)}
     >
       <Link href={backHref} className="record-back">
         {hasSearchReturn ? "← 返回课堂记录（保留搜索结果）" : "← 返回课堂记录"}
@@ -1035,10 +1045,7 @@ export default function RecordDetail() {
                   missingKeyPrompt={summary.missingKeyPrompt}
                   onGenerate={() => void summary.start()}
                   onStop={summary.stop}
-                  onOpenSettings={() => {
-                    setSummarySettingsIntent(true);
-                    setSettingsOpen(true);
-                  }}
+                  onOpenSettings={() => openSettingsDialog(true)}
                   onOpenMcp={() => setMcpOpen(true)}
                   layout="record"
                 />
@@ -1185,43 +1192,6 @@ export default function RecordDetail() {
             onRetryNotesSave={notes.saveNow}
             onError={(message) => setError({ message })}
           />
-          <Dialog
-            open={settingsOpen}
-            onOpenChange={(open) => {
-              setSettingsOpen(open);
-              if (!open) setSummarySettingsIntent(false);
-            }}
-          >
-            <DialogContent className="settings-dialog">
-              {settingsOpen && (
-                <ConnectionSettings
-                  settings={settings}
-                  configured={configured}
-                  missingKeys={null}
-                  summaryIntent={summarySettingsIntent}
-                  devices={[]}
-                  locked={false}
-                  providerLockReason={summary.generating ? "summary" : null}
-                  onClear={() => {
-                    clearConnectionSettings(localStorage);
-                    const reset = { ...initialSettings, translationKeys: [] };
-                    setSettingsState(reset);
-                    return reset;
-                  }}
-                  onApply={(nextSettings, shouldStart) => {
-                    saveConnectionSettings(localStorage, nextSettings);
-                    setSettingsState(nextSettings);
-                    setSettingsOpen(false);
-                    const resumeSummary = summarySettingsIntent;
-                    setSummarySettingsIntent(false);
-                    if (shouldStart && resumeSummary) {
-                      void summary.start(nextSettings);
-                    }
-                  }}
-                />
-              )}
-            </DialogContent>
-          </Dialog>
           <audio
             ref={audioRef}
             src={audioPlayer.currentSrc || undefined}
@@ -1253,6 +1223,44 @@ export default function RecordDetail() {
           )}
         </div>
       ) : null}
+      <Dialog
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) setSummarySettingsIntent(false);
+        }}
+      >
+        <DialogContent className="settings-dialog">
+          {settingsOpen && (
+            <ConnectionSettings
+              scope="summary"
+              settings={settings}
+              configured={configured}
+              missingKeys={null}
+              summaryIntent={summarySettingsIntent}
+              devices={[]}
+              locked={false}
+              providerLockReason={summary.generating ? "summary" : null}
+              onClear={() => {
+                clearConnectionSettings(localStorage);
+                const reset = { ...initialSettings, translationKeys: [] };
+                setSettingsState(reset);
+                return reset;
+              }}
+              onApply={(nextSettings, shouldStart) => {
+                saveConnectionSettings(localStorage, nextSettings);
+                setSettingsState(nextSettings);
+                setSettingsOpen(false);
+                const resumeSummary = summarySettingsIntent;
+                setSummarySettingsIntent(false);
+                if (shouldStart && resumeSummary) {
+                  void summary.start(nextSettings);
+                }
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
     </RecordsShell>
   );
 }

@@ -61,6 +61,7 @@ const PRESET_URLS = {
 };
 
 export type ProviderLockReason = "translation" | "summary" | null;
+export type ConnectionSettingsScope = "live" | "summary" | "import";
 
 type FieldErrorKey =
   | "geminiKey"
@@ -91,6 +92,7 @@ export function ConnectionSettings({
   configured,
   missingKeys,
   summaryIntent = false,
+  scope = "live",
   devices,
   locked,
   providerLockReason = null,
@@ -102,6 +104,7 @@ export function ConnectionSettings({
   configured: { gemini: boolean; deepseek: boolean };
   missingKeys?: MissingConnectionKeys | null;
   summaryIntent?: boolean;
+  scope?: ConnectionSettingsScope;
   devices: MediaDeviceInfo[];
   locked: boolean;
   providerLockReason?: ProviderLockReason;
@@ -110,6 +113,18 @@ export function ConnectionSettings({
   onClear: () => Settings;
 }) {
   const recoveryMode = Boolean(geminiKeyRecovery && locked);
+  const showGeminiKeyField = scope !== "summary" || recoveryMode;
+  const showLiveControls = scope === "live";
+  const dialogTitle = scope === "live" ? "连接课堂模型" : "连接设置";
+  const dialogDescription =
+    scope === "summary"
+      ? "配置当前浏览器用于课堂总结的模型服务参数"
+      : scope === "import"
+        ? "Gemini 负责音视频转写，所选模型服务负责中文翻译与课堂总结。"
+        : "Gemini 负责实时转写，所选模型服务同时负责实时翻译与内置课堂总结。";
+  const advancedHint = showLiveControls
+    ? "转写模式、自定义接口、流式、思考与并发"
+    : "自定义接口、流式、思考与并发";
   const geminiKeyDisabled = locked && !recoveryMode;
   const effectiveProviderLockReason: ProviderLockReason = locked
     ? null
@@ -297,10 +312,8 @@ export function ConnectionSettings({
 
   return (
     <>
-      <DialogTitle>连接课堂模型</DialogTitle>
-      <DialogDescription>
-        Gemini 负责实时转写，所选模型服务同时负责实时翻译与内置课堂总结。
-      </DialogDescription>
+      <DialogTitle>{dialogTitle}</DialogTitle>
+      <DialogDescription>{dialogDescription}</DialogDescription>
       {recoveryMode ? (
         <div className="setup-banner recovery-banner" role="status">
           <Info size={16} aria-hidden="true" />
@@ -354,7 +367,7 @@ export function ConnectionSettings({
             }
             return;
           }
-          if (missingKeys && !geminiKey && !configured.gemini) {
+          if (showGeminiKeyField && missingKeys && !geminiKey && !configured.gemini) {
             nextErrors.geminiKey = "请填写 Google AI Studio API Key（Gemini）。";
           }
 
@@ -404,10 +417,24 @@ export function ConnectionSettings({
           setFieldErrors({});
           setError("");
           try {
+            const preservedLiveFields = showLiveControls
+              ? {
+                  deviceId: draft.deviceId,
+                  mode: draft.mode,
+                  liveModel: draft.liveModel,
+                  chunkModel: draft.chunkModel,
+                }
+              : {
+                  deviceId: settings.deviceId,
+                  mode: settings.mode,
+                  liveModel: settings.liveModel,
+                  chunkModel: settings.chunkModel,
+                };
             onApply(
               {
                 ...draft,
-                geminiKey,
+                ...preservedLiveFields,
+                geminiKey: showGeminiKeyField ? geminiKey : settings.geminiKey,
                 translationUrl,
                 translationModel: draft.translationModel.trim(),
                 deepseekKey: keys[0] || "",
@@ -422,58 +449,60 @@ export function ConnectionSettings({
           }
         }}
       >
-        <Field
-          className="field"
-          data-invalid={Boolean(fieldErrors.geminiKey) || undefined}
-        >
-          <FieldLabel htmlFor={geminiKeyId}>
-            Google AI Studio API Key
-          </FieldLabel>
-          <div
-            className={
-              "gemini-key-input-wrap" + (recoveryMode ? " is-recovery" : "")
-            }
+        {showGeminiKeyField && (
+          <Field
+            className="field"
+            data-invalid={Boolean(fieldErrors.geminiKey) || undefined}
           >
-            <input
-              ref={geminiKeyInputRef}
-              id={geminiKeyId}
-              type={showGeminiKey ? "text" : "password"}
-              autoComplete="off"
-              disabled={geminiKeyDisabled}
-              aria-invalid={Boolean(fieldErrors.geminiKey) || undefined}
-              aria-describedby={
-                fieldErrors.geminiKey ? geminiKeyErrorId : undefined
+            <FieldLabel htmlFor={geminiKeyId}>
+              Google AI Studio API Key
+            </FieldLabel>
+            <div
+              className={
+                "gemini-key-input-wrap" + (recoveryMode ? " is-recovery" : "")
               }
-              placeholder={
-                configured.gemini ? "服务端已配置，可留空" : "输入 Gemini API Key"
-              }
-              value={draft.geminiKey}
-              onChange={(e) => {
-                clearFieldError("geminiKey");
-                setDraft({ ...draft, geminiKey: e.target.value });
-              }}
-            />
-            <button
-              type="button"
-              className="key-visibility-btn"
-              disabled={geminiKeyDisabled}
-              aria-label={
-                showGeminiKey ? "隐藏 Gemini API Key" : "显示 Gemini API Key"
-              }
-              aria-pressed={showGeminiKey}
-              onClick={() => setShowGeminiKey((prev) => !prev)}
             >
-              {showGeminiKey ? (
-                <EyeOff size={16} aria-hidden="true" />
-              ) : (
-                <Eye size={16} aria-hidden="true" />
-              )}
-            </button>
-          </div>
-          <FieldError id={geminiKeyErrorId} className="form-error">
-            {fieldErrors.geminiKey}
-          </FieldError>
-        </Field>
+              <input
+                ref={geminiKeyInputRef}
+                id={geminiKeyId}
+                type={showGeminiKey ? "text" : "password"}
+                autoComplete="off"
+                disabled={geminiKeyDisabled}
+                aria-invalid={Boolean(fieldErrors.geminiKey) || undefined}
+                aria-describedby={
+                  fieldErrors.geminiKey ? geminiKeyErrorId : undefined
+                }
+                placeholder={
+                  configured.gemini ? "服务端已配置，可留空" : "输入 Gemini API Key"
+                }
+                value={draft.geminiKey}
+                onChange={(e) => {
+                  clearFieldError("geminiKey");
+                  setDraft({ ...draft, geminiKey: e.target.value });
+                }}
+              />
+              <button
+                type="button"
+                className="key-visibility-btn"
+                disabled={geminiKeyDisabled}
+                aria-label={
+                  showGeminiKey ? "隐藏 Gemini API Key" : "显示 Gemini API Key"
+                }
+                aria-pressed={showGeminiKey}
+                onClick={() => setShowGeminiKey((prev) => !prev)}
+              >
+                {showGeminiKey ? (
+                  <EyeOff size={16} aria-hidden="true" />
+                ) : (
+                  <Eye size={16} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+            <FieldError id={geminiKeyErrorId} className="form-error">
+              {fieldErrors.geminiKey}
+            </FieldError>
+          </Field>
+        )}
         <fieldset
           className="translation-settings"
           disabled={translationDisabled}
@@ -535,7 +564,7 @@ export function ConnectionSettings({
                   onChange={(e) => {
                     const checked = e.target.checked;
                     setShowKeys(checked);
-                    setShowGeminiKey(checked);
+                    if (showGeminiKeyField) setShowGeminiKey(checked);
                   }}
                 />
                 显示密钥
@@ -648,41 +677,45 @@ export function ConnectionSettings({
             </Field>
           )}
         </fieldset>
-        <Field className="field">
-          <FieldLabel htmlFor={deviceId}>麦克风设备</FieldLabel>
-          <select
-            id={deviceId}
-            disabled={locked}
-            value={draft.deviceId}
-            onChange={(e) => setDraft({ ...draft, deviceId: e.target.value })}
-          >
-            <option value="">系统默认麦克风</option>
-            {devices
-              .filter((d) => d.deviceId && d.deviceId !== "default")
-              .map((d, i) => (
-                <option value={d.deviceId} key={d.deviceId}>
-                  {d.label || "麦克风 " + (i + 1)}
-                </option>
-              ))}
-          </select>
-        </Field>
-        <Field className="field">
-          <label className="settings-toggle">
-            <input
-              type="checkbox"
+        {showLiveControls && (
+          <Field className="field">
+            <FieldLabel htmlFor={deviceId}>麦克风设备</FieldLabel>
+            <select
+              id={deviceId}
               disabled={locked}
-              checked={draft.retainLocalAudio}
-              onChange={(e) =>
-                setDraft({ ...draft, retainLocalAudio: e.target.checked })
-              }
-            />
-            在浏览器本地保留录音与导入音频（用于详情页回放）
-          </label>
-          <FieldDescription className="settings-help">
-            默认关闭。开启后，实时听讲录音（Opus 压缩）与导入的原始音视频会保存在当前浏览器
-            IndexedDB（lectureflow-audio-store），不会上传远端；可随时在课堂详情页底部播放器点击“删除本地录音”或清除站点数据来清理。
-          </FieldDescription>
-        </Field>
+              value={draft.deviceId}
+              onChange={(e) => setDraft({ ...draft, deviceId: e.target.value })}
+            >
+              <option value="">系统默认麦克风</option>
+              {devices
+                .filter((d) => d.deviceId && d.deviceId !== "default")
+                .map((d, i) => (
+                  <option value={d.deviceId} key={d.deviceId}>
+                    {d.label || "麦克风 " + (i + 1)}
+                  </option>
+                ))}
+            </select>
+          </Field>
+        )}
+        {scope !== "summary" && (
+          <Field className="field">
+            <label className="settings-toggle">
+              <input
+                type="checkbox"
+                disabled={locked}
+                checked={draft.retainLocalAudio}
+                onChange={(e) =>
+                  setDraft({ ...draft, retainLocalAudio: e.target.checked })
+                }
+              />
+              在浏览器本地保留录音与导入音频（用于详情页回放）
+            </label>
+            <FieldDescription className="settings-help">
+              默认关闭。开启后，实时听讲录音（Opus 压缩）与导入的原始音视频会保存在当前浏览器
+              IndexedDB（lectureflow-audio-store），不会上传远端；可随时在课堂详情页底部播放器点击“删除本地录音”或清除站点数据来清理。
+            </FieldDescription>
+          </Field>
+        )}
         <Collapsible
           open={advancedOpen}
           onOpenChange={setAdvancedOpen}
@@ -695,7 +728,7 @@ export function ConnectionSettings({
                 高级设置
               </span>
               <span className="advanced-trigger-hint">
-                转写模式、自定义接口、流式、思考与并发
+                {advancedHint}
                 <ChevronDown
                   size={15}
                   className={
@@ -707,57 +740,67 @@ export function ConnectionSettings({
             </button>
           </CollapsibleTrigger>
           <CollapsibleContent className="advanced-content">
-            <div className="settings-grid">
-              <Field className="field">
-                <FieldLabel htmlFor={modeId}>转写方式</FieldLabel>
-                <select
-                  id={modeId}
-                  disabled={locked}
-                  aria-describedby={modeHelpId}
-                  value={draft.mode}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      mode: e.target.value as Settings["mode"],
-                    })
-                  }
-                >
-                  <option value="live">Live 实时流式（默认推荐）</option>
-                  <option value="chunks">兼容分段（不推荐）· 最长约 6 秒</option>
-                </select>
-              </Field>
-              <Field className="field">
-                <FieldLabel htmlFor={geminiModelId}>Gemini 转写模型</FieldLabel>
-                <input
-                  id={geminiModelId}
-                  disabled={locked}
-                  value={
-                    draft.mode === "live" ? draft.liveModel : draft.chunkModel
-                  }
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      ...(draft.mode === "live"
-                        ? { liveModel: e.target.value }
-                        : { chunkModel: e.target.value }),
-                    })
-                  }
-                />
-              </Field>
-            </div>
-            {draft.mode === "chunks" ? (
-              <p id={modeHelpId} className="chunk-warning" role="note">
-                <AlertTriangle size={14} aria-hidden="true" />
-                <span>
-                  不推荐使用分段转写模式：gemini-3.5-transcribe 在 Google AI
-                  Studio 免费层级用量较少，建议切回默认的 Live 实时流式模式。
-                </span>
-              </p>
-            ) : (
-              <FieldDescription id={modeHelpId} className="settings-help">
-                默认使用 gemini-3.5-transcribe-live 实时转写（AI Studio
-                免费层级无限额）；不推荐使用分段转写模式。
-              </FieldDescription>
+            {showLiveControls && (
+              <>
+                <div className="settings-grid">
+                  <Field className="field">
+                    <FieldLabel htmlFor={modeId}>转写方式</FieldLabel>
+                    <select
+                      id={modeId}
+                      disabled={locked}
+                      aria-describedby={modeHelpId}
+                      value={draft.mode}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          mode: e.target.value as Settings["mode"],
+                        })
+                      }
+                    >
+                      <option value="live">Live 实时流式（默认推荐）</option>
+                      <option value="chunks">
+                        兼容分段（不推荐）· 最长约 6 秒
+                      </option>
+                    </select>
+                  </Field>
+                  <Field className="field">
+                    <FieldLabel htmlFor={geminiModelId}>
+                      Gemini 转写模型
+                    </FieldLabel>
+                    <input
+                      id={geminiModelId}
+                      disabled={locked}
+                      value={
+                        draft.mode === "live"
+                          ? draft.liveModel
+                          : draft.chunkModel
+                      }
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          ...(draft.mode === "live"
+                            ? { liveModel: e.target.value }
+                            : { chunkModel: e.target.value }),
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                {draft.mode === "chunks" ? (
+                  <p id={modeHelpId} className="chunk-warning" role="note">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>
+                      不推荐使用分段转写模式：gemini-3.5-transcribe 在 Google AI
+                      Studio 免费层级用量较少，建议切回默认的 Live 实时流式模式。
+                    </span>
+                  </p>
+                ) : (
+                  <FieldDescription id={modeHelpId} className="settings-help">
+                    默认使用 gemini-3.5-transcribe-live 实时转写（AI Studio
+                    免费层级无限额）；不推荐使用分段转写模式。
+                  </FieldDescription>
+                )}
+              </>
             )}
             <Field className="field">
               <FieldLabel htmlFor={protocolId}>接口格式</FieldLabel>
@@ -910,7 +953,11 @@ export function ConnectionSettings({
             </span>
           </p>
         ) : locked ? (
-          <p className="settings-help">请先停止听讲后再更改连接设置。</p>
+          <p className="settings-help">
+            {scope === "import"
+              ? "正在导入音视频，请等待完成或取消后再更改连接设置。"
+              : "请先停止听讲后再更改连接设置。"}
+          </p>
         ) : effectiveProviderLockReason === "summary" ? (
           <p className="settings-help">
             正在生成课堂总结；模型服务参数已锁定，请等待总结完成或停止后再修改。

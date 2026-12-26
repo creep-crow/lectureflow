@@ -252,27 +252,75 @@ export function composeFetchSignal(
   };
 }
 
-export async function api<T>(
+export type FetchApiResponseOptions = ApiRequestInit & {
+  defaultTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  networkErrorMessage?: string;
+  httpErrorMessage?: string | ((status: number) => string);
+  createAbortError?: (signal: AbortSignal | null | undefined) => Error;
+  isAbortError?: (error: unknown) => boolean;
+};
+
+export type FetchApiResponseResult = {
+  response: Response;
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+};
+
+export function createStreamApiError(
+  event: {
+    status?: unknown;
+    error?: unknown;
+    code?: unknown;
+    retryAfter?: unknown;
+    upstreamCategory?: unknown;
+    upstreamStatus?: unknown;
+  },
+  fallbackMessage: string,
+): ApiError {
+  return new ApiError(
+    typeof event.status === "number" && event.status ? event.status : 502,
+    typeof event.error === "string" && event.error
+      ? event.error
+      : fallbackMessage,
+    {
+      code: parseErrorCode(event.code),
+      retryAfter:
+        typeof event.retryAfter === "string" ? event.retryAfter : undefined,
+      upstreamCategory: parseUpstreamCategory(event.upstreamCategory),
+      upstreamStatus: parseUpstreamStatus(event.upstreamStatus),
+    },
+  );
+}
+
+export async function fetchApiResponse(
   path: string,
-  options: ApiRequestInit = {},
-): Promise<T> {
-  const { timeoutMs: rawTimeoutMs, ...fetchOptions } = options;
-  const timeoutMs = resolveTimeoutMs(rawTimeoutMs, API_TIMEOUT_MS);
-  type FetchAttempt = {
-    response: Response;
-    didTimeout: () => boolean;
-    cleanup: () => void;
-  };
-  const performFetch = async (): Promise<FetchAttempt> => {
-    if (fetchOptions.signal?.aborted) {
-      throw createCallerAbortError(fetchOptions.signal);
+  options: FetchApiResponseOptions = {},
+): Promise<FetchApiResponseResult> {
+  const {
+    timeoutMs: rawTimeoutMs,
+    defaultTimeoutMs = API_TIMEOUT_MS,
+    fetchImpl = fetch,
+    networkErrorMessage = "网络连接失败，请检查网络后重试。",
+    httpErrorMessage = (status: number) => `请求失败（${status}），请重试。`,
+    createAbortError: makeAbortError = createCallerAbortError,
+    isAbortError: checkAbortError,
+    ...fetchOptions
+  } = options;
+  const timeoutMs = resolveTimeoutMs(rawTimeoutMs, defaultTimeoutMs);
+  const callerSignal = fetchOptions.signal;
+
+  const performFetch = async (): Promise<FetchApiResponseResult> => {
+    if (callerSignal?.aborted) {
+      throw makeAbortError(callerSignal);
     }
     const { signal, didTimeout, cleanup } = composeFetchSignal(
-      fetchOptions.signal,
+      callerSignal,
       timeoutMs,
     );
     try {
-      const response = await fetch(path, {
+      const response = await fetchImpl(path, {
         ...fetchOptions,
         credentials: fetchOptions.credentials ?? "same-origin",
         headers: {
@@ -281,68 +329,97 @@ export async function api<T>(
         },
         signal,
       });
-      return { response, didTimeout, cleanup };
+      return { response, signal, didTimeout, cleanup };
     } catch (e) {
       cleanup();
-      if (fetchOptions.signal?.aborted) {
-        throw createCallerAbortError(fetchOptions.signal);
+      if (callerSignal?.aborted) {
+        throw makeAbortError(callerSignal);
       }
-      throw new ApiError(
-        0,
-        didTimeout() || (e as Error)?.name === "TimeoutError"
-          ? API_TIMEOUT_MESSAGE
-          : "网络连接失败，请检查网络后重试。",
-      );
+      if (didTimeout() || (e as Error)?.name === "TimeoutError") {
+        throw new ApiError(0, API_TIMEOUT_MESSAGE);
+      }
+      if (checkAbortError?.(e)) {
+        throw makeAbortError(callerSignal);
+      }
+      throw new ApiError(0, networkErrorMessage);
     }
   };
+
   let attempt = await performFetch();
   try {
     if (
       attempt.response.status === 401 &&
       isSameOriginPath(path) &&
       isLocalOrigin() &&
-      (await refreshLocalSession())
+      (await refreshLocalSession(fetchImpl))
     ) {
       attempt.cleanup();
       attempt = await performFetch();
     }
-    if (fetchOptions.signal?.aborted) {
-      throw createCallerAbortError(fetchOptions.signal);
+    if (callerSignal?.aborted) {
+      throw makeAbortError(callerSignal);
     }
-    const { response, didTimeout } = attempt;
-    if (didTimeout()) {
+    if (attempt.didTimeout()) {
       throw new ApiError(0, API_TIMEOUT_MESSAGE);
     }
-    let data:
-      | (T & {
-          error?: string;
-          code?: unknown;
-          upstreamCategory?: unknown;
-          upstreamStatus?: unknown;
-        })
-      | undefined;
+    if (!attempt.response.ok) {
+      let body: unknown = null;
+      try {
+        body = await attempt.response.json();
+      } catch (e) {
+        if (callerSignal?.aborted) {
+          throw makeAbortError(callerSignal);
+        }
+        if (attempt.didTimeout() || (e as Error)?.name === "TimeoutError") {
+          throw new ApiError(0, API_TIMEOUT_MESSAGE);
+        }
+        /* Gateways may return non-JSON. */
+      }
+      const record =
+        body && typeof body === "object"
+          ? (body as Record<string, unknown>)
+          : undefined;
+      const fallbackMessage =
+        typeof httpErrorMessage === "function"
+          ? httpErrorMessage(attempt.response.status)
+          : httpErrorMessage;
+      const message =
+        typeof record?.error === "string" && record.error
+          ? record.error
+          : fallbackMessage;
+      throw new ApiError(attempt.response.status, message, {
+        code: parseErrorCode(record?.code),
+        retryAfter: attempt.response.headers.get("retry-after") || undefined,
+        upstreamCategory: parseUpstreamCategory(record?.upstreamCategory),
+        upstreamStatus: parseUpstreamStatus(record?.upstreamStatus),
+      });
+    }
+    return attempt;
+  } catch (error) {
+    attempt.cleanup();
+    throw error;
+  }
+}
+
+export async function api<T>(
+  path: string,
+  options: ApiRequestInit = {},
+): Promise<T> {
+  const attempt = await fetchApiResponse(path, options);
+  try {
+    const { response, didTimeout } = attempt;
+    let data: T | undefined;
     try {
       data = await response.json();
     } catch (e) {
-      if (fetchOptions.signal?.aborted) {
-        throw createCallerAbortError(fetchOptions.signal);
+      if (options.signal?.aborted) {
+        throw createCallerAbortError(options.signal);
       }
       if (didTimeout() || (e as Error)?.name === "TimeoutError") {
         throw new ApiError(0, API_TIMEOUT_MESSAGE);
       }
       /* Gateways may return non-JSON. */
     }
-    if (!response.ok)
-      throw new ApiError(
-        response.status,
-        data?.error || `请求失败（${response.status}），请重试。`,
-        {
-          code: parseErrorCode(data?.code),
-          retryAfter: response.headers.get("retry-after") || undefined,
-          upstreamCategory: parseUpstreamCategory(data?.upstreamCategory),
-          upstreamStatus: parseUpstreamStatus(data?.upstreamStatus),
-        },
-      );
     if (data === undefined)
       throw new ApiError(response.status, "服务返回了无法解析的数据，请重试。");
     return data;

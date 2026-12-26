@@ -1660,16 +1660,73 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   min-width: 0;
 }
 .recovery-group-header.is-orphaned {
-  padding: 8px 10px;
-  border-radius: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 9px;
   background: #fdf4ef;
   border: 1px solid #f6d2be;
+}
+.recovery-group-header.is-orphaned h4 {
+  color: #8f3524;
+}
+.recovery-orphaned-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.recovery-trash-link {
+  font-size: 11px;
+  font-weight: 600;
+  color: #195540;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.recovery-trash-link:hover {
+  text-decoration: underline;
 }
 .recovery-group-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+.recovery-subgroup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.recovery-subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.recovery-subgroup-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: #f1f0ea;
+  color: #4b5563;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  min-width: 0;
+}
+.recovery-subgroup-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.recovery-subgroup-count {
+  flex-shrink: 0;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
 }
 .recovery-confirm-bar {
   padding: 10px 12px;
@@ -1679,6 +1736,9 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.recovery-confirm-bar.is-inline {
+  padding: 9px 10px;
 }
 .recovery-confirm-bar p {
   margin: 0;
@@ -1755,10 +1815,15 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   padding-top: 8px;
   border-top: 1px solid #f3f4f6;
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  align-items: center;
   gap: 6px;
 }
 .recovery-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 4px 9px;
   border-radius: 6px;
   border: 1px solid #d1d5db;
@@ -1769,21 +1834,37 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   white-space: nowrap;
   cursor: pointer;
 }
-.recovery-btn:hover {
+.recovery-btn:hover:not(:disabled) {
   background: #f7f6f1;
+}
+.recovery-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+.recovery-btn-spinner {
+  animation: recovery-spin 1s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes recovery-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 .recovery-btn.is-forest {
   border-color: rgba(31, 106, 80, 0.35);
   color: #195540;
 }
-.recovery-btn.is-forest:hover {
+.recovery-btn.is-forest:hover:not(:disabled) {
   background: #eef6f2;
 }
 .recovery-btn.is-muted {
   border-color: #e5e7eb;
   color: #6b7280;
 }
-.recovery-btn.is-muted:hover {
+.recovery-btn.is-muted:hover:not(:disabled) {
   background: #f9fafb;
   color: #374151;
 }
@@ -1791,7 +1872,7 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   border-color: #c85a3c;
   color: #b34b2f;
 }
-.recovery-btn.is-danger:hover {
+.recovery-btn.is-danger:hover:not(:disabled) {
   background: #fbe7dc;
 }
 .recovery-btn.is-danger-solid {
@@ -1799,7 +1880,7 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   background: #c85a3c;
   color: #ffffff;
 }
-.recovery-btn.is-danger-solid:hover {
+.recovery-btn.is-danger-solid:hover:not(:disabled) {
   background: #b34b2f;
 }
 @media (max-width: 980px) {
@@ -2659,6 +2740,14 @@ details summary {
   line-height: 1.6;
   margin: 0;
 }
+.records-header-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1;
+  gap: 16px;
+  min-width: 0;
+}
 .record-navigation {
   display: flex;
   gap: 22px;
@@ -2668,6 +2757,10 @@ details summary {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+.records-settings-btn {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 .records-workspace {
   max-width: 1200px;
@@ -3625,8 +3718,15 @@ details summary {
   .records-heading h1 {
     font-size: 25px;
   }
+  .records-header-content {
+    gap: 10px;
+  }
   .record-navigation {
     gap: 12px;
+  }
+  .records-settings-btn {
+    padding: 7px 10px;
+    font-size: 13px;
   }
   .record-card {
     padding: 18px;
