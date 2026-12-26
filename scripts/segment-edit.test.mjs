@@ -314,6 +314,38 @@ test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner
   );
   assert.match(retranslateHtml, /重新翻译此段/);
   assert.match(retranslateHtml, /aria-label="关闭重新翻译提示"/);
+
+  // Active edit stays mounted with sync-blocked error + retry/discard actions even when editable=false
+  const syncingBlockedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: false,
+      activeEdit: {
+        segmentId: "seg-1",
+        field: "chinese",
+        draft: "新的译文草稿。",
+        initialCaretOffset: 7,
+        originalEnglish: segment.english,
+        originalChinese: segment.chinese,
+        saving: false,
+        error: {
+          status: 409,
+          message: "该片段正在同步，请稍候重试保存。",
+        },
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {},
+      onRetryEdit: () => {},
+    }),
+  );
+  assert.match(syncingBlockedHtml, /<textarea /);
+  assert.match(syncingBlockedHtml, /该片段正在同步，请稍候重试保存。/);
+  assert.match(syncingBlockedHtml, /刷新并重试/);
+  assert.match(syncingBlockedHtml, /放弃更改/);
 });
 
 test("revertOptimisticSegmentEdit reverts only matching optimistic fields and cleared followers while preserving newer rows and intervening updates", () => {

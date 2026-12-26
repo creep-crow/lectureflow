@@ -38,6 +38,8 @@ export type Segment = {
   /** Raw fragment IDs translated together; only the first fragment stores this. */
   translation_group?: string[];
   manually_edited?: boolean;
+  /** True only for user-initiated translation retries replacing an empty manually edited translation. */
+  explicit_retry?: boolean;
 };
 export type Analysis = {
   id: string;

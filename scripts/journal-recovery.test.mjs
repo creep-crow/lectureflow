@@ -3333,5 +3333,72 @@ test("verifyBug1: findSupersededPendingEntries and mergePendingSegments skip sta
   assert.equal(merged[1].chinese, "Pending Draft Chinese");
 });
 
+test("findSupersededPendingEntries and mergePendingSegments preserve explicit_retry for cleared manual rows while suppressing stale drafts", () => {
+  const serverSegments = [
+    {
+      seq: 1,
+      id: "seg-cleared",
+      offset_ms: 1000,
+      english: "Cleared English",
+      chinese: "",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-filled",
+      offset_ms: 2000,
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-retry", "seg-cleared"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-cleared",
+        offset_ms: 1000,
+        english: "Cleared English",
+        chinese: "新鲜重试译文",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-retry", "seg-filled"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-filled",
+        offset_ms: 2000,
+        english: "Manual English",
+        chinese: "Late Explicit Retry",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 2000,
+    },
+  ];
+
+  const superseded = findSupersededPendingEntries(serverSegments, pendingEntries);
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    ["seg-filled"],
+  );
+
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged[0].id, "seg-cleared");
+  assert.equal(merged[0].chinese, "新鲜重试译文");
+  assert.equal(merged[1].id, "seg-filled");
+  assert.equal(merged[1].chinese, "Manual Chinese");
+});
+
 
 

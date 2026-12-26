@@ -7238,6 +7238,111 @@ test("useClassroom purges pending queue/journal on manual edit and invalidates s
   }
 });
 
+test("useClassroom retryTranslation tags fresh draft saves with explicit_retry while normal drafts omit it", async () => {
+  const env = setupBrowserEnv();
+  const realSemanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const stubSegmentClientUrl = asModule(
+    `export async function api() { throw new Error("unexpected api call"); }`,
+  );
+  const stubSegmentPrefsUrl = asModule(
+    `export function translationKeys() { return []; }`,
+  );
+  const stubSegmentConfigUrl = asModule(
+    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
+      .replaceAll('from "./connection-preferences"', `from ${JSON.stringify(stubSegmentPrefsUrl)}`)
+      .replaceAll('from "./translation-config"', `from ${JSON.stringify(stubSegmentConfigUrl)}`),
+  );
+
+  const postedPayloads = [];
+  const h = await mountUseClassroom({
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    readFullClassroomImpl: async () => ({
+      classroom: {
+        id: "cls-explicit-retry",
+        title: "Explicit Retry Classroom",
+        created_at: "2026-01-01T00:00:00.000Z",
+        notes: "",
+        revision: 1,
+        segments_revision: 2,
+      },
+      segments: [
+        {
+          seq: 1,
+          id: "seg-cleared-1",
+          offset_ms: 1000,
+          english: "Backpropagation updates weights.",
+          chinese: "",
+          translation_group: [],
+          manually_edited: true,
+        },
+      ],
+      analyses: [],
+      nextCursor: null,
+    }),
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        return { translation: "反向传播更新权重。" };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (
+        url === "/api/classrooms/cls-explicit-retry/segments" &&
+        init?.method === "POST"
+      ) {
+        const parsed = JSON.parse(init.body);
+        postedPayloads.push(parsed.segments);
+        return { saved: parsed.segments.length, segments_revision: 3 };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.loadClassroom("cls-explicit-retry");
+    await tick();
+    await tick();
+
+    assert.equal(h.current.segments.length, 1);
+    assert.equal(h.current.segments[0].chinese, "");
+    assert.equal(h.current.segments[0].translationError, true);
+
+    h.current.retryTranslation(h.current.segments[0]);
+    for (let i = 0; i < 15 && postedPayloads.length === 0; i++) {
+      await tick();
+    }
+
+    assert.equal(postedPayloads.length, 1);
+    assert.equal(postedPayloads[0].length, 1);
+    assert.equal(postedPayloads[0][0].id, "seg-cleared-1");
+    assert.equal(postedPayloads[0][0].chinese, "反向传播更新权重。");
+    assert.equal(postedPayloads[0][0].explicit_retry, true);
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom advances segments_revision on contiguous save/refine writes, avoids reloads on poll/resume/export, and reloads on revision gaps or ignores background classroom writes", async () => {
   const env = setupBrowserEnv();
   let serverSegmentsRevision = 0;

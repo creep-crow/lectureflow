@@ -5069,7 +5069,7 @@ test("saveSegments and refineTranslations return authoritative segments_revision
     };
     await store.saveSegments(owner, otherRoom.id, [foreignSeg]);
     const zeroChangeRes = await store.saveSegments(owner, room.id, [foreignSeg]);
-    assert.deepEqual(zeroChangeRes, { saved: 1, segments_revision: 61 });
+    assert.deepEqual(zeroChangeRes, { saved: 0, segments_revision: 61 });
 
     // Grouped save increments segments_revision by 1
     const g1 = crypto.randomUUID();
@@ -5234,6 +5234,7 @@ test("verifyBug1: updateSegment marks manually_edited and both saveSegments conf
         translation_group: [],
       },
     ]);
+    assert.equal(delayedUngroupedRes.saved, 0);
     assert.equal(delayedUngroupedRes.segments_revision, 2);
 
     const readAfterUngrouped = await store.readClassroom(owner, room.id);
@@ -5285,6 +5286,7 @@ test("verifyBug1: updateSegment marks manually_edited and both saveSegments conf
         translation_group: [],
       },
     ]);
+    assert.equal(mixedRes.saved, 2);
     assert.equal(mixedRes.segments_revision, 4);
 
     const readAfterMixed = await store.readClassroom(owner, room.id);
@@ -5295,6 +5297,255 @@ test("verifyBug1: updateSegment marks manually_edited and both saveSegments conf
     assert.equal(seg1AfterMixed?.manually_edited, true);
     assert.equal(g1AfterMixed?.chinese, "合并后的新译文。");
     assert.deepEqual(g1AfterMixed?.translation_group, [segG1, segG2]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("grouped saveSegments replay rejects overwriting a manually edited anchor or follower and keeps FTS and revision consistent", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "grouped-replay-owner";
+    const room = await store.createClassroom(owner, "Grouped Replay Guard");
+
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const initial = await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First part of sentence",
+        chinese: "",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "second part of sentence.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(initial, { saved: 2, segments_revision: 1 });
+
+    // Manually edit A.chinese to "Manual" (segments_revision -> 2, manually_edited = 1).
+    const editedA = await store.updateSegment(owner, room.id, segA, {
+      english: "First part of sentence",
+      chinese: "Manual",
+      expected_segments_revision: 1,
+    });
+    assert.equal(editedA.segments_revision, 2);
+    assert.equal(editedA.segment.manually_edited, true);
+
+    // Replay an older grouped POST with A.chinese="Stale", translation_group=[A, B], plus B.
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segA,
+            offset_ms: 1000,
+            english: "First part of sentence",
+            chinese: "Stale",
+            translation_group: [segA, segB],
+          },
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "second part of sentence.",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    const afterReplay = await store.readClassroom(owner, room.id);
+    assert.equal(afterReplay.classroom.segments_revision, 2);
+    const rowA = afterReplay.segments.find((s) => s.id === segA);
+    const rowB = afterReplay.segments.find((s) => s.id === segB);
+    assert.equal(rowA?.chinese, "Manual");
+    assert.equal(rowA?.manually_edited, true);
+    assert.deepEqual(rowA?.translation_group ?? [], []);
+    assert.equal(rowB?.chinese, "");
+    assert.deepEqual(rowB?.translation_group ?? [], []);
+
+    // Verify FTS stays consistent: "Manual" matches, "Stale" does not.
+    const manualHits = await store.managedClassrooms(
+      owner,
+      false,
+      "Manual",
+      0,
+      "transcript",
+    );
+    assert.equal(manualHits.classrooms.length, 1);
+    const staleHits = await store.managedClassrooms(
+      owner,
+      false,
+      "Stale",
+      0,
+      "transcript",
+    );
+    assert.equal(staleHits.classrooms.length, 0);
+
+    // Also verify when follower D (not anchor C) is manually edited.
+    const segC = crypto.randomUUID();
+    const segD = crypto.randomUUID();
+    const saveCD = await store.saveSegments(owner, room.id, [
+      {
+        id: segC,
+        offset_ms: 3000,
+        english: "Third segment",
+        chinese: "",
+        translation_group: [],
+      },
+      {
+        id: segD,
+        offset_ms: 4000,
+        english: "fourth segment.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(saveCD, { saved: 2, segments_revision: 3 });
+
+    const editedD = await store.updateSegment(owner, room.id, segD, {
+      english: "fourth segment.",
+      chinese: "ManualFollower",
+      expected_segments_revision: 3,
+    });
+    assert.equal(editedD.segments_revision, 4);
+
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segC,
+            offset_ms: 3000,
+            english: "Third segment",
+            chinese: "StaleGroupCD",
+            translation_group: [segC, segD],
+          },
+          {
+            id: segD,
+            offset_ms: 4000,
+            english: "fourth segment.",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    const afterFollowerReplay = await store.readClassroom(owner, room.id);
+    assert.equal(afterFollowerReplay.classroom.segments_revision, 4);
+    assert.equal(
+      afterFollowerReplay.segments.find((s) => s.id === segC)?.chinese,
+      "",
+    );
+    assert.equal(
+      afterFollowerReplay.segments.find((s) => s.id === segD)?.chinese,
+      "ManualFollower",
+    );
+    const staleGroupHits = await store.managedClassrooms(
+      owner,
+      false,
+      "StaleGroupCD",
+      0,
+      "transcript",
+    );
+    assert.equal(staleGroupHits.classrooms.length, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("saveSegments distinguishes explicit_retry after clearing a manual translation from stale background writes", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "explicit-retry-owner";
+    const room = await store.createClassroom(owner, "Explicit Retry After Clear");
+
+    const segId = crypto.randomUUID();
+    const initial = await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Gradient descent minimizes loss.",
+        chinese: "初始译文。",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(initial, { saved: 1, segments_revision: 1 });
+
+    // User clears the Chinese translation manually -> chinese="" and manually_edited=1.
+    const cleared = await store.updateSegment(owner, room.id, segId, {
+      english: "Gradient descent minimizes loss.",
+      chinese: "",
+      expected_segments_revision: 1,
+    });
+    assert.equal(cleared.segments_revision, 2);
+    assert.equal(cleared.segment.chinese, "");
+    assert.equal(cleared.segment.manually_edited, true);
+
+    // 1. Stale background write (explicit_retry omitted) must NOT write and must report saved=0.
+    const staleRes = await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Gradient descent minimizes loss.",
+        chinese: "StaleBackgroundDraft",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(staleRes, { saved: 0, segments_revision: 2 });
+    const afterStale = await store.readClassroom(owner, room.id);
+    assert.equal(afterStale.segments[0]?.chinese, "");
+    const staleSearch = await store.managedClassrooms(
+      owner,
+      false,
+      "StaleBackgroundDraft",
+      0,
+      "transcript",
+    );
+    assert.equal(staleSearch.classrooms.length, 0);
+
+    // 2. Intentional fresh translation (explicit_retry: true) persists and indexes cleanly.
+    const retryRes = await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Gradient descent minimizes loss.",
+        chinese: "FreshRetryTranslation",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    assert.deepEqual(retryRes, { saved: 1, segments_revision: 3 });
+    const afterRetry = await store.readClassroom(owner, room.id);
+    assert.equal(afterRetry.segments[0]?.chinese, "FreshRetryTranslation");
+    const freshSearch = await store.managedClassrooms(
+      owner,
+      false,
+      "FreshRetryTranslation",
+      0,
+      "transcript",
+    );
+    assert.equal(freshSearch.classrooms.length, 1);
+
+    // 3. A subsequent explicit_retry cannot overwrite non-empty text if the row already has text.
+    const lateRetryRes = await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Gradient descent minimizes loss.",
+        chinese: "SecondOverwriteAttempt",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    assert.deepEqual(lateRetryRes, { saved: 0, segments_revision: 3 });
+    const afterLateRetry = await store.readClassroom(owner, room.id);
+    assert.equal(afterLateRetry.segments[0]?.chinese, "FreshRetryTranslation");
   } finally {
     sqlite.close();
   }

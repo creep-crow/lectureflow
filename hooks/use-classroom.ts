@@ -289,6 +289,7 @@ export function useClassroom() {
     segmentsRevisionKnownRef = useRef(true),
     segmentEditRevisionRef = useRef(new Map<string, number>()),
     draftEnqueueRevisionRef = useRef(new Map<string, number>()),
+    explicitRetrySegmentKeysRef = useRef(new Set<string>()),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -759,6 +760,7 @@ export function useClassroom() {
         chinese: segment.chinese,
         offset_ms: segment.offset_ms,
         translation_group: segment.translation_group,
+        explicit_retry: segment.explicit_retry,
       });
       const version = ++nextVersionRef.current;
       const existing = queue.current.get(normalized.id);
@@ -819,6 +821,8 @@ export function useClassroom() {
             );
             if (
               typeof res?.segments_revision === "number" &&
+              (typeof res?.saved !== "number" ||
+                res.saved >= batchSegments.length) &&
               isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
             ) {
               advanceLocalSegmentsRevision(classroomId, res.segments_revision);
@@ -949,6 +953,7 @@ export function useClassroom() {
           key,
           (segmentEditRevisionRef.current.get(key) ?? 0) + 1,
         );
+        explicitRetrySegmentKeysRef.current.delete(key);
       }
       if (semantic.current && semanticId.current === classroomId) {
         const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
@@ -967,12 +972,18 @@ export function useClassroom() {
       translator: FastTranslator,
       classroomId: string,
       fragment: { id: string; text: string },
+      options?: { explicitRetry?: boolean },
     ) => {
       const key = `${classroomId}:${fragment.id}`;
       draftEnqueueRevisionRef.current.set(
         key,
         segmentEditRevisionRef.current.get(key) ?? 0,
       );
+      if (options?.explicitRetry) {
+        explicitRetrySegmentKeysRef.current.add(key);
+      } else {
+        explicitRetrySegmentKeysRef.current.delete(key);
+      }
       translator.append(fragment);
     },
     [],
@@ -1030,7 +1041,12 @@ export function useClassroom() {
             }),
           );
           if (anchor) {
-            enqueue(id, anchor);
+            const explicitRetry =
+              explicitRetrySegmentKeysRef.current.delete(editKey);
+            enqueue(
+              id,
+              explicitRetry ? { ...anchor, explicit_retry: true } : anchor,
+            );
             void flush();
           }
         },
@@ -1141,6 +1157,7 @@ export function useClassroom() {
     semantic.current = null;
     semanticId.current = "";
     draftEnqueueRevisionRef.current.clear();
+    explicitRetrySegmentKeysRef.current.clear();
     keyPool.current?.pool.dispose?.();
     keyPool.current = null;
     pendingRef.current = 0;
@@ -2102,12 +2119,24 @@ export function useClassroom() {
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
             if (s.chinese || s.translation_group?.length) break;
-            appendForTranslation(translator, active.id, {
-              id: s.id,
-              text: s.english,
-            });
+            appendForTranslation(
+              translator,
+              active.id,
+              {
+                id: s.id,
+                text: s.english,
+              },
+              { explicitRetry: true },
+            );
           }
         }
+      } else {
+        const key = `${active.id}:${segment.id}`;
+        draftEnqueueRevisionRef.current.set(
+          key,
+          segmentEditRevisionRef.current.get(key) ?? 0,
+        );
+        explicitRetrySegmentKeysRef.current.add(key);
       }
       updateSegments((rows) =>
         rows.map((s) =>
@@ -2658,10 +2687,22 @@ export function useClassroom() {
         );
         for (const seg of failedDrafts) {
           if (!translator.has(seg.id)) {
-            appendForTranslation(translator, id, {
-              id: seg.id,
-              text: seg.english,
-            });
+            appendForTranslation(
+              translator,
+              id,
+              {
+                id: seg.id,
+                text: seg.english,
+              },
+              { explicitRetry: true },
+            );
+          } else {
+            const key = `${id}:${seg.id}`;
+            draftEnqueueRevisionRef.current.set(
+              key,
+              segmentEditRevisionRef.current.get(key) ?? 0,
+            );
+            explicitRetrySegmentKeysRef.current.add(key);
           }
         }
         void translator.finish();
