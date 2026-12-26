@@ -809,16 +809,18 @@ test("api() auto-recovers from 401 in local mode via /signin-with-chatgpt and re
 });
 
 test("Source wiring connects IndexedDB journal, stop() drainAllSaves, beforeNavigate guard, and draft+refinement retry", async () => {
-  const [hookSource, pageSource] = await Promise.all([
+  const [hookSource, pageSource, translationRequestSource] = await Promise.all([
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/translation-request.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(hookSource, /createSegmentJournal\(/);
   assert.match(hookSource, /flushSegmentBatch\(/);
   assert.match(hookSource, /mergePendingSegments\(/);
   assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
-  assert.match(hookSource, /translationStageOptions\(/);
+  assert.match(hookSource, /createTranslationCallbacks\(/);
+  assert.match(translationRequestSource, /translationStageOptions\(/);
   assert.match(hookSource, /await drainAllSaves\(\);/);
   assert.match(
     hookSource,
