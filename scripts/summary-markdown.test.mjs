@@ -49,11 +49,17 @@ const summaryComponentUrl = await compileModule(
   ],
   true,
 );
+const segmentEditStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
+  ).toString("base64");
 const bilingualRowUrl = await compileModule(
   "../components/bilingual-transcript-row.tsx",
   [
     ["@/lib/classroom-types", classroomTypesUrl],
     ["@/lib/transcript-search", searchLibUrl],
+    ["@/lib/segment-edit", segmentEditStubUrl],
   ],
   true,
 );

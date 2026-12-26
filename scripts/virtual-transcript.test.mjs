@@ -212,11 +212,17 @@ const transcriptSearchDataUrl = await compileToDataUrl(
   "../lib/transcript-search.ts",
   [["@/lib/summary-markdown", summaryMarkdownDataUrl]],
 );
+const segmentEditStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
+  ).toString("base64");
 const bilingualRowDataUrl = await compileToDataUrl(
   "../components/bilingual-transcript-row.tsx",
   [
     ["@/lib/classroom-types", typesDataUrl],
     ["@/lib/transcript-search", transcriptSearchDataUrl],
+    ["@/lib/segment-edit", segmentEditStubUrl],
   ],
   true,
 );
