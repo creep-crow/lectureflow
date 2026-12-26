@@ -712,7 +712,7 @@ export function useClassroom() {
           },
           onQuarantine: async (item, statusCode, reason) => {
             if (queue.current.get(item.segment.id)?.version !== item.version) {
-              return false;
+              return "superseded";
             }
             const entry: QuarantinedSegment = {
               key: journalKey(item.classroomId, item.segment.id),
@@ -724,6 +724,11 @@ export function useClassroom() {
             };
             const moved = await journal.quarantinePending(entry, item.version);
             if (!moved) {
+              if (
+                queue.current.get(item.segment.id)?.version !== item.version
+              ) {
+                return "superseded";
+              }
               return false;
             }
             if (queue.current.get(item.segment.id)?.version === item.version) {

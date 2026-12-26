@@ -413,7 +413,7 @@ export async function runRecordsMediaImport(
               onQuarantine: async (item, statusCode, reason) => {
                 const current = saveQueue.get(item.segment.id);
                 if (current?.version !== item.version) {
-                  return false;
+                  return "superseded";
                 }
                 if (
                   current.persisted !== false &&

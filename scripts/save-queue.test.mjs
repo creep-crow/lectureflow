@@ -185,6 +185,156 @@ test("flushSegmentBatch reports progressed: false and deferredClassrooms when si
   assert.equal(flushCalls, 1);
 });
 
+test("flushSegmentBatch does not defer classroom when single-segment 400/409/413/422 hits a superseded version", async () => {
+  for (const status of [400, 409, 413, 422]) {
+    const queue = new Map([
+      [
+        "s1",
+        {
+          classroomId: "cls-1",
+          segment: {
+            id: "s1",
+            offset_ms: 1000,
+            english: "English v1",
+            chinese: "",
+          },
+          version: 1,
+          seq: 1,
+        },
+      ],
+    ]);
+
+    const result = await flushSegmentBatch({
+      queue,
+      postBatch: async () => {
+        // v2 arrives while v1 POST is in flight
+        queue.set("s1", {
+          classroomId: "cls-1",
+          segment: {
+            id: "s1",
+            offset_ms: 1000,
+            english: "English v1",
+            chinese: "中文 v2",
+          },
+          version: 2,
+          seq: 1,
+        });
+        const err = new Error(`HTTP ${status}`);
+        err.status = status;
+        throw err;
+      },
+      onAck: () => {
+        throw new Error("should not ack v1");
+      },
+      onQuarantine: (item) =>
+        queue.get(item.segment.id)?.version !== item.version
+          ? "superseded"
+          : true,
+    });
+
+    assert.equal(result.ok, true, `status ${status} should return ok: true`);
+    assert.equal(
+      result.progressed,
+      false,
+      `status ${status} superseded quarantine must not report false progress`,
+    );
+    assert.equal(result.quarantinedCount, 0);
+    assert.equal(
+      result.deferredClassrooms,
+      undefined,
+      `status ${status} superseded quarantine must not defer the classroom`,
+    );
+    assert.equal(queue.get("s1")?.version, 2);
+  }
+
+  // Even if a legacy onQuarantine returns false when queue already moved to v2,
+  // flushSegmentBatch must recognize the superseded version and not defer.
+  const queueLegacy = new Map([
+    [
+      "s1",
+      {
+        classroomId: "cls-1",
+        segment: { id: "s1", offset_ms: 1000, english: "v1", chinese: "" },
+        version: 1,
+        seq: 1,
+      },
+    ],
+  ]);
+  const legacyRes = await flushSegmentBatch({
+    queue: queueLegacy,
+    postBatch: async () => {
+      queueLegacy.set("s1", {
+        classroomId: "cls-1",
+        segment: { id: "s1", offset_ms: 1000, english: "v1", chinese: "v2" },
+        version: 2,
+        seq: 1,
+      });
+      throw Object.assign(new Error("HTTP 422"), { status: 422 });
+    },
+    onAck: () => {},
+    onQuarantine: () => false,
+  });
+  assert.equal(legacyRes.ok, true);
+  assert.equal(legacyRes.progressed, false);
+  assert.equal(legacyRes.quarantinedCount, 0);
+  assert.equal(legacyRes.deferredClassrooms, undefined);
+
+  // drainSaves proceeds to send v2 after superseded v1 fails with 422.
+  const drainQueue = new Map([
+    [
+      "s1",
+      {
+        classroomId: "cls-1",
+        segment: { id: "s1", offset_ms: 1000, english: "v1", chinese: "" },
+        version: 1,
+        seq: 1,
+      },
+    ],
+  ]);
+  const sentBatches = [];
+  const drained = await drainSaves(
+    () => drainQueue,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue: drainQueue,
+        postBatch: async (_cid, segs) => {
+          sentBatches.push(segs);
+          if (sentBatches.length === 1) {
+            drainQueue.set("s1", {
+              classroomId: "cls-1",
+              segment: {
+                id: "s1",
+                offset_ms: 1000,
+                english: "v1",
+                chinese: "译文 v2",
+              },
+              version: 2,
+              seq: 1,
+            });
+            throw Object.assign(new Error("HTTP 422"), { status: 422 });
+          }
+        },
+        onAck: (item) => {
+          if (drainQueue.get(item.segment.id)?.version === item.version) {
+            drainQueue.delete(item.segment.id);
+          }
+        },
+        onQuarantine: (item) =>
+          drainQueue.get(item.segment.id)?.version !== item.version
+            ? "superseded"
+            : true,
+      });
+      assert.equal(res.deferredClassrooms, undefined);
+      return res.ok;
+    },
+    () => false,
+  );
+  assert.equal(drained, true);
+  assert.equal(sentBatches.length, 2);
+  assert.equal(sentBatches[1][0].chinese, "译文 v2");
+  assert.equal(drainQueue.size, 0);
+});
+
 test("isSplittableSaveError matches only splittable 4xx statuses", () => {
   for (const status of [400, 409, 413, 422]) {
     assert.equal(
