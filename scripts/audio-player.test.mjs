@@ -1009,14 +1009,19 @@ test("attachLocalFile and handleLoadedMetadata persist durationMs so seeking in 
       { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 45_000 },
     );
 
-    // Case 2: Attached file A saved with durationMs: 0, B appended at 30s, then handleLoadedMetadata
-    // measures A's 30s duration and persists it into timelineSegments (shifting B's audioStartMs to 30s).
-    stateValues.length = 0;
-    refs.length = 0;
-    effects.length = 0;
-    nextProbeDuration = Number.NaN; // simulate unreadable duration during initial attach
-    player = useRenderPlayer("cls-attach-zero");
-    await player.attachLocalFile(fileA);
+    // Case 2: Existing session A saved with durationMs: 0 (e.g. streaming import), B appended at 30s,
+    // then handleLoadedMetadata measures A's 30s duration and persists it into timelineSegments
+    // (shifting B's audioStartMs to 30s).
+    await memoryStore.saveMediaBlob({
+      classroomId: "cls-attach-zero",
+      blob: fileA,
+      source: "import",
+      fileName: "part-a.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 0,
+      timelineStartMs: 0,
+      append: false,
+    });
 
     const metaZero = await memoryStore.getAudioMetadata("cls-attach-zero");
     assert.ok(metaZero);
@@ -1534,4 +1539,673 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     playerHtml,
     /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
+});
+
+test("measureMediaBlobDurationMs and attachLocalFile reject corrupt, timed-out, and zero-duration files before persistence", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+  let saveCalls = 0;
+  const wrappedStore = {
+    ...memoryStore,
+    async saveMediaBlob(input) {
+      saveCalls += 1;
+      return memoryStore.saveMediaBlob(input);
+    },
+  };
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioProbeHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioProbeHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioProbeStore = wrappedStore;
+  globalThis.__audioProbeApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__audioProbeMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioProbeMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioProbeApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioProbeStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
+    asModule(hookCode)
+  );
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let probeMode = "ok";
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:probe-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "audio");
+      const listeners = new Map();
+      const el = {
+        preload: "",
+        duration: probeMode === "ok" ? 12.5 : 0,
+        error: probeMode === "decode_error" ? { code: 3 } : null,
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        removeAttribute() {},
+        load() {},
+        set src(_v) {
+          if (probeMode === "timeout") {
+            return;
+          }
+          queueMicrotask(() => {
+            if (probeMode === "decode_error") {
+              listeners.get("error")?.();
+            } else {
+              listeners.get("loadedmetadata")?.();
+            }
+          });
+        },
+      };
+      return el;
+    },
+  };
+
+  try {
+    // 1. Direct probe results
+    probeMode = "ok";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["valid"], { type: "audio/mpeg" })),
+      { status: "ok", durationMs: 12_500 },
+    );
+
+    probeMode = "decode_error";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["corrupt"], { type: "audio/mpeg" })),
+      { status: "decode_error", mediaErrorCode: 3 },
+    );
+
+    probeMode = "zero_duration";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["zero"], { type: "audio/mpeg" })),
+      { status: "zero_duration", durationMs: 0 },
+    );
+
+    // Empty blob returns zero_duration immediately
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob([], { type: "audio/mpeg" })),
+      { status: "zero_duration", durationMs: 0 },
+    );
+
+    probeMode = "timeout";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["slow"], { type: "audio/mpeg" }), 25),
+      { status: "timeout" },
+    );
+
+    // 2. attachLocalFile blocks saveMediaBlob on decode_error and zero_duration
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: null },
+        classroomId: "cls-probe-reject",
+        segments: [],
+      });
+    };
+
+    probeMode = "decode_error";
+    let player = useRenderPlayer();
+    await player.attachLocalFile(
+      new File(["not-real-audio"], "broken.mp3", { type: "audio/mpeg" }),
+    );
+    player = useRenderPlayer();
+    assert.equal(saveCalls, 0);
+    assert.equal(player.hasAudio, false);
+    assert.match(player.warning ?? "", /无法解析所选音频文件/);
+
+    probeMode = "zero_duration";
+    await player.attachLocalFile(
+      new File(["empty-frames"], "zero.mp3", { type: "audio/mpeg" }),
+    );
+    player = useRenderPlayer();
+    assert.equal(saveCalls, 0);
+    assert.equal(player.hasAudio, false);
+    assert.match(player.warning ?? "", /时长为 0/);
+    assert.equal(await memoryStore.getClassroomAudio("cls-probe-reject"), null);
+  } finally {
+    delete globalThis.__audioProbeHookHarness;
+    delete globalThis.__audioProbeStore;
+    delete globalThis.__audioProbeApplyDuration;
+    delete globalThis.__audioProbeMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  }
+});
+
+test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and maps <audio> onError events", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-err",
+    blob: new Blob(["audio-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "lecture.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 60_000,
+  });
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioErrHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioErrHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioErrStore = memoryStore;
+  globalThis.__audioErrApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__audioErrMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioErrMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioErrApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioErrStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer } = await import(asModule(hookCode));
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => "blob:cls-err-0";
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    let nextPlayError = null;
+    let playCallCount = 0;
+    const audioEl = {
+      currentTime: 0,
+      duration: 60,
+      playbackRate: 1,
+      paused: true,
+      readyState: 2,
+      error: null,
+      play() {
+        playCallCount += 1;
+        if (nextPlayError) {
+          return Promise.reject(nextPlayError);
+        }
+        return Promise.resolve();
+      },
+      pause() {
+        this.paused = true;
+      },
+    };
+
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: audioEl },
+        classroomId: "cls-err",
+        segments: [],
+      });
+    };
+
+    // Initial load effect
+    let player = useRenderPlayer();
+    effects[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    // Sync durationMsRef effect
+    effects[1]?.();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 60_000);
+
+    // 1. AbortError during seek/play is ignored without surfacing a warning
+    const abortErr = new Error("The play() request was interrupted.");
+    abortErr.name = "AbortError";
+    nextPlayError = abortErr;
+    player.seekToAudioMs(10_000, { autoPlay: true });
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.warning, null);
+    assert.equal(player.playbackError, null);
+
+    // 2. NotAllowedError surfaces retryable autoplay block and retryPlay clears it
+    const notAllowed = new Error("Autoplay blocked");
+    notAllowed.name = "NotAllowedError";
+    nextPlayError = notAllowed;
+    player.togglePlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "autoplay_blocked");
+    assert.equal(player.playbackError?.recovery, "retry");
+    assert.equal(player.playbackError?.fatal, false);
+    assert.match(player.warning ?? "", /自动播放/);
+
+    nextPlayError = null;
+    player.retryPlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
+
+    // 3. NotSupportedError surfaces fatal unsupported_source and blocks further togglePlay
+    const notSupported = new Error("Unsupported format");
+    notSupported.name = "NotSupportedError";
+    nextPlayError = notSupported;
+    player.togglePlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "unsupported_source");
+    assert.equal(player.playbackError?.recovery, "replace_or_delete");
+    assert.equal(player.playbackError?.fatal, true);
+    assert.match(player.warning ?? "", /不支持该音频格式/);
+
+    const callsBeforeBlockedToggle = playCallCount;
+    player.togglePlay();
+    assert.equal(playCallCount, callsBeforeBlockedToggle);
+
+    // 4. <audio> onError stops playing state and maps MediaError codes
+    player.audioHandlers.onPlay();
+    player = useRenderPlayer();
+    assert.equal(player.playing, true);
+    audioEl.error = { code: 3 }; // MEDIA_ERR_DECODE
+    player.audioHandlers.onError();
+    player = useRenderPlayer();
+    assert.equal(player.playing, false);
+    assert.equal(player.playbackError?.kind, "decode_error");
+    assert.equal(player.playbackError?.recovery, "replace_or_delete");
+    assert.equal(player.playbackError?.fatal, true);
+    assert.match(player.warning ?? "", /解码失败/);
+
+    audioEl.error = { code: 2 }; // MEDIA_ERR_NETWORK
+    player.audioHandlers.onError();
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "network_error");
+    assert.equal(player.playbackError?.recovery, "retry");
+    assert.equal(player.playbackError?.fatal, false);
+  } finally {
+    delete globalThis.__audioErrHookHarness;
+    delete globalThis.__audioErrStore;
+    delete globalThis.__audioErrApplyDuration;
+    delete globalThis.__audioErrMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
+test("RecordAudioPlayer disables controls on zero duration or fatal error, renders inline recovery actions, and holds deleting state until onDelete settles", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const { RecordAudioPlayer } = await import(playerUrl);
+
+  // 1. Zero duration disables Play, Skip, and progress slider
+  const zeroHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 0,
+      durationMs: 0,
+      playbackRate: 1,
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(zeroHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+  assert.match(zeroHtml, /aria-label="后退 5 秒"[^>]*disabled=""/);
+  assert.match(zeroHtml, /aria-label="前进 5 秒"[^>]*disabled=""/);
+  assert.match(zeroHtml, /class="record-audio-slider"[^>]*disabled=""/);
+
+  // 2. Retryable autoplay error shows inline Retry button and keeps controls enabled
+  const autoplayHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 10_000,
+      durationMs: 60_000,
+      playbackRate: 1,
+      warning: "浏览器阻止了自动播放，请点击“重试播放”继续收听。",
+      playbackError: {
+        kind: "autoplay_blocked",
+        message: "浏览器阻止了自动播放，请点击“重试播放”继续收听。",
+        recovery: "retry",
+        fatal: false,
+      },
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onRetryPlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(autoplayHtml, /重试播放/);
+  assert.doesNotMatch(autoplayHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+
+  // 3. Fatal decode error disables Play/Skip/Slider and shows Replace + Delete inline actions
+  const fatalHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 10_000,
+      durationMs: 60_000,
+      playbackRate: 1,
+      warning: "本地音频解码失败，文件可能已损坏，请更换音频或删除本地录音。",
+      playbackError: {
+        kind: "decode_error",
+        message: "本地音频解码失败，文件可能已损坏，请更换音频或删除本地录音。",
+        recovery: "replace_or_delete",
+        fatal: true,
+      },
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+      onReplaceFile: async () => {},
+    }),
+  );
+  assert.match(fatalHtml, /更换音频/);
+  assert.match(fatalHtml, /删除录音/);
+  assert.match(fatalHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+  assert.match(fatalHtml, /aria-label="后退 5 秒"[^>]*disabled=""/);
+  assert.match(fatalHtml, /aria-label="前进 5 秒"[^>]*disabled=""/);
+
+  // 4. Delete confirmation awaits onDelete() before collapsing confirmDelete, keeping 删除中… visible
+  const stateValues = [];
+  const refs = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+
+  const statefulReactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    const hooks = globalThis.__recordAudioPlayerDeleteHarness;
+    export default React;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+  `);
+
+  globalThis.__recordAudioPlayerDeleteHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+  };
+
+  try {
+    const statefulPlayerUrl = asModule(
+      await compileTs(
+        "../components/record-audio-player.tsx",
+        [
+          ['from "react"', `from ${JSON.stringify(statefulReactUrl)}`],
+          ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+          ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+          ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+        ],
+        true,
+      ),
+    );
+    const { RecordAudioPlayer: StatefulPlayer } = await import(statefulPlayerUrl);
+
+    let resolveDelete;
+    const onDelete = () =>
+      new Promise((resolve) => {
+        resolveDelete = resolve;
+      });
+
+    const renderTree = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      return StatefulPlayer({
+        playing: false,
+        currentTimeMs: 0,
+        durationMs: 30_000,
+        playbackRate: 1,
+        deleting: false,
+        onTogglePlay() {},
+        onSeekMs() {},
+        onSkipSeconds() {},
+        onCycleSpeed() {},
+        onDownload() {},
+        onDelete,
+      });
+    };
+
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== "object") return null;
+      if (pred(node)) return node;
+      const children = node.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findNode(child, pred);
+          if (found) return found;
+        }
+      } else if (children) {
+        return findNode(children, pred);
+      }
+      return null;
+    };
+
+    // Click trash button to open confirmation group
+    let tree = renderTree();
+    const trashBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.["aria-label"] === "删除本地录音",
+    );
+    assert.ok(trashBtn);
+    trashBtn.props.onClick();
+
+    // Confirm group is now open with "确认删除"
+    tree = renderTree();
+    let confirmBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+    );
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn.props.children, "确认删除");
+
+    // Click confirm delete: while onDelete is pending, confirm group stays open and shows "删除中…"
+    confirmBtn.props.onClick();
+    tree = renderTree();
+    confirmBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+    );
+    assert.ok(confirmBtn, "confirm group must stay mounted while onDelete is pending");
+    assert.equal(confirmBtn.props.children, "删除中…");
+    assert.equal(confirmBtn.props.disabled, true);
+
+    // Resolve onDelete: confirm group collapses back to trash button
+    resolveDelete();
+    await new Promise((r) => setTimeout(r, 10));
+    tree = renderTree();
+    assert.equal(
+      findNode(
+        tree,
+        (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+      ),
+      null,
+    );
+    assert.ok(
+      findNode(
+        tree,
+        (n) => n.type === "button" && n.props?.["aria-label"] === "删除本地录音",
+      ),
+    );
+  } finally {
+    delete globalThis.__recordAudioPlayerDeleteHarness;
+  }
+});
+
+test("ConnectionSettings retention helper copy uses plain Chinese without internal storage jargon", async () => {
+  const src = await readFile(
+    new URL("../components/connection-settings.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(src, /Opus/);
+  assert.doesNotMatch(src, /IndexedDB（lectureflow-audio-store）/);
+  assert.doesNotMatch(src, /lectureflow-audio-store/);
+  assert.match(src, /当前浏览器本地存储/);
 });

@@ -3382,6 +3382,42 @@ details summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.record-audio-warning-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.record-audio-warning-action {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid #d7be82;
+  background: #fff9ea;
+  color: #6b4e11;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.record-audio-warning-action:hover:not(:disabled) {
+  background: #f8ecd0;
+  border-color: #c2a052;
+  filter: none;
+}
+.record-audio-warning-action.is-danger {
+  border-color: #e6b8b8;
+  background: #fff5f5;
+  color: var(--destructive);
+}
+.record-audio-warning-action.is-danger:hover:not(:disabled) {
+  background: #fdecec;
+  border-color: var(--destructive);
+}
+.record-audio-warning-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .record-audio-warning-close {
   padding: 2px;
@@ -3412,6 +3448,11 @@ details summary {
   background: #1f6b56;
   filter: none;
 }
+.record-audio-play-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
 .record-audio-play-icon {
   margin-left: 2px;
 }
@@ -3437,6 +3478,10 @@ details summary {
   background: #edf4f0;
   color: var(--primary);
   filter: none;
+}
+.record-audio-skip-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 .record-audio-skip-num {
   position: absolute;
