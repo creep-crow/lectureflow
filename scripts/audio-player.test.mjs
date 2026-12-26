@@ -2209,3 +2209,325 @@ test("ConnectionSettings retention helper copy uses plain Chinese without intern
   assert.doesNotMatch(src, /lectureflow-audio-store/);
   assert.match(src, /当前浏览器本地存储/);
 });
+
+test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration via bounded fallback and attachLocalFile preserves previous recording on empty/corrupt replacement", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioWebmFallbackHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioWebmFallbackHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioWebmFallbackStore = memoryStore;
+  globalThis.__audioWebmFallbackApplyDuration =
+    audioStore.applySessionDurationUpdate;
+  globalThis.__audioWebmFallbackMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioWebmFallbackMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioWebmFallbackApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioWebmFallbackStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
+    asModule(hookCode)
+  );
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origAudioContext = globalThis.AudioContext;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let scenario = "infinity_seek_durationchange";
+  let decodeCalls = 0;
+  let audioCtxClosed = 0;
+  let nextDecodedResult = { duration: 0.8, length: 38400 };
+  let nextDecodeError = null;
+  let urlSeq = 0;
+
+  URL.createObjectURL = () => `blob:webm-fallback-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      if (nextDecodeError) {
+        throw nextDecodeError;
+      }
+      return nextDecodedResult;
+    }
+    async close() {
+      audioCtxClosed += 1;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "audio");
+      const listeners = new Map();
+      let currentTimeValue = 0;
+      const el = {
+        preload: "",
+        duration: Number.POSITIVE_INFINITY,
+        error: null,
+        buffered: { length: 0, end: () => 0 },
+        get currentTime() {
+          return currentTimeValue;
+        },
+        set currentTime(val) {
+          currentTimeValue = val;
+          queueMicrotask(() => {
+            if (scenario === "infinity_seek_durationchange") {
+              el.duration = 0.8;
+              currentTimeValue = 0.8;
+              listeners.get("durationchange")?.();
+            } else if (scenario === "infinity_seek_currenttime") {
+              // Edge-like stream WebM: duration stays Infinity, currentTime clamps to 0.248 s
+              currentTimeValue = 0.248;
+              listeners.get("timeupdate")?.();
+              listeners.get("seeked")?.();
+            } else if (scenario === "infinity_seek_zero") {
+              // Genuinely empty container: seek resolves duration = 0
+              el.duration = 0;
+              currentTimeValue = 0;
+              listeners.get("durationchange")?.();
+            } else if (
+              scenario === "infinity_decode_fallback" ||
+              scenario === "infinity_decode_empty" ||
+              scenario === "infinity_decode_corrupt" ||
+              scenario === "infinity_oversized_unknown"
+            ) {
+              // Seek settles at 0 without resolving finite duration -> triggers bounded decodeAudioData fallback
+              currentTimeValue = 0;
+              listeners.get("seeked")?.();
+            }
+          });
+        },
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        removeAttribute() {},
+        load() {},
+        set src(_v) {
+          queueMicrotask(() => {
+            if (scenario === "corrupt_error") {
+              el.error = { code: 4 };
+              listeners.get("error")?.();
+            } else {
+              listeners.get("loadedmetadata")?.();
+            }
+          });
+        },
+      };
+      return el;
+    },
+  };
+
+  try {
+    const webmBlob = new Blob([new Uint8Array(2945)], {
+      type: "audio/webm;codecs=opus",
+    });
+
+    // 1. Infinity metadata resolved via seek-to-end durationchange
+    scenario = "infinity_seek_durationchange";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 800,
+    });
+    assert.equal(decodeCalls, 0);
+
+    // 2. Infinity metadata where duration remains Infinity on seeked, but currentTime clamps to 0.248 s
+    scenario = "infinity_seek_currenttime";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 248,
+    });
+    assert.equal(decodeCalls, 0);
+
+    // 3. Infinity metadata where seek cannot resolve duration -> bounded decodeAudioData fallback succeeds
+    scenario = "infinity_decode_fallback";
+    nextDecodeError = null;
+    nextDecodedResult = { duration: 0.78, length: 37440 };
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 780,
+    });
+    assert.equal(decodeCalls, 1);
+    assert.equal(audioCtxClosed, 1);
+
+    // 4. Genuinely empty stream-style WebM resolved to finite 0 on seek -> zero_duration
+    scenario = "infinity_seek_zero";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "zero_duration",
+      durationMs: 0,
+    });
+
+    // 5. Genuinely empty stream-style WebM decoded with 0 frames -> zero_duration
+    scenario = "infinity_decode_empty";
+    nextDecodeError = null;
+    nextDecodedResult = { duration: 0, length: 0 };
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "zero_duration",
+      durationMs: 0,
+    });
+
+    // 6. Corrupt stream-style WebM where decodeAudioData fails -> decode_error
+    scenario = "infinity_decode_corrupt";
+    nextDecodeError = new Error("Unable to decode audio data");
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "decode_error",
+    });
+
+    // 7. Oversized (> 16 MB) unresolved Infinity blob skips decodeAudioData and returns unknown_duration (distinct from zero_duration)
+    scenario = "infinity_oversized_unknown";
+    const callsBeforeOversized = decodeCalls;
+    const oversizedPseudoBlob = {
+      size: 17 * 1024 * 1024,
+      type: "audio/webm;codecs=opus",
+      async arrayBuffer() {
+        throw new Error("should not read oversized blob into memory");
+      },
+    };
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(oversizedPseudoBlob, 100),
+      { status: "unknown_duration" },
+    );
+    assert.equal(decodeCalls, callsBeforeOversized);
+
+    // 8. Re-linking a stream-style MediaRecorder WebM via attachLocalFile succeeds,
+    //    and subsequent empty or corrupt replacements preserve the previous recording.
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: null },
+        classroomId: "cls-webm-relink",
+        segments: [],
+      });
+    };
+
+    scenario = "infinity_seek_durationchange";
+    let player = useRenderPlayer();
+    const firstWebm = new File([new Uint8Array(2945)], "lecture-recording.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(firstWebm);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.equal(player.warning, null);
+    const savedBeforeBadReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.ok(savedBeforeBadReplace);
+    assert.equal(savedBeforeBadReplace.meta.fileName, "lecture-recording.webm");
+    assert.equal(savedBeforeBadReplace.meta.durationMs, 800);
+
+    // Attempt replacement with a genuinely empty file -> rejected, previous recording preserved
+    const emptyReplacement = new File([], "empty.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(emptyReplacement);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.match(player.warning ?? "", /时长为 0/);
+    const afterEmptyReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterEmptyReplace?.meta.fileName, "lecture-recording.webm");
+    assert.equal(afterEmptyReplace?.meta.durationMs, 800);
+
+    // Attempt replacement with a corrupt file -> rejected, previous recording preserved
+    scenario = "corrupt_error";
+    const corruptReplacement = new File(["corrupt-bytes"], "corrupt.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(corruptReplacement);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.match(player.warning ?? "", /无法解析所选音频文件/);
+    const afterCorruptReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterCorruptReplace?.meta.fileName, "lecture-recording.webm");
+    assert.equal(afterCorruptReplace?.meta.durationMs, 800);
+
+    // Valid replacement with Edge-like Infinity/currentTime=0.248 WebM succeeds and updates store
+    scenario = "infinity_seek_currenttime";
+    const secondWebm = new File([new Uint8Array(2945)], "edge-export.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(secondWebm);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 248);
+    assert.equal(player.warning, null);
+    const afterValidReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterValidReplace?.meta.fileName, "edge-export.webm");
+    assert.equal(afterValidReplace?.meta.durationMs, 248);
+  } finally {
+    delete globalThis.__audioWebmFallbackHarness;
+    delete globalThis.__audioWebmFallbackStore;
+    delete globalThis.__audioWebmFallbackApplyDuration;
+    delete globalThis.__audioWebmFallbackMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+    globalThis.AudioContext = origAudioContext;
+  }
+});

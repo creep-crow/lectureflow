@@ -1334,6 +1334,7 @@ export default function RecordDetail() {
             preload="metadata"
             onTimeUpdate={audioPlayer.audioHandlers.onTimeUpdate}
             onLoadedMetadata={audioPlayer.audioHandlers.onLoadedMetadata}
+            onDurationChange={audioPlayer.audioHandlers.onDurationChange}
             onCanPlay={audioPlayer.audioHandlers.onCanPlay}
             onPlay={audioPlayer.audioHandlers.onPlay}
             onPause={audioPlayer.audioHandlers.onPause}
