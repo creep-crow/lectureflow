@@ -127,6 +127,53 @@ async function loadSemanticTranslation() {
   );
 }
 
+async function loadFastTranslation() {
+  const semanticSrc = await readFile(
+    path.join(root, "lib/semantic-translation.ts"),
+    "utf8",
+  );
+  const semanticJs = ts.transpileModule(semanticSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  const semanticUrl =
+    "data:text/javascript;base64," + Buffer.from(semanticJs).toString("base64");
+
+  const retrySrc = await readFile(
+    path.join(root, "lib/retry-after.ts"),
+    "utf8",
+  );
+  const retryJs = ts.transpileModule(retrySrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  const retryUrl =
+    "data:text/javascript;base64," + Buffer.from(retryJs).toString("base64");
+
+  const fastSrc = await readFile(
+    path.join(root, "lib/fast-translation.ts"),
+    "utf8",
+  );
+  let fastJs = ts.transpileModule(fastSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  fastJs = fastJs
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
+    .replaceAll('"./retry-after"', JSON.stringify(retryUrl))
+    .replaceAll("'./retry-after'", JSON.stringify(retryUrl));
+  return import(
+    "data:text/javascript;base64," + Buffer.from(fastJs).toString("base64")
+  );
+}
+
 const store = await loadClassroomStore();
 const { joinEnglishFragments } = await loadSemanticTranslation();
 
@@ -5433,6 +5480,156 @@ test("refineTranslations rejects with 409 when English-only updateSegment commit
       1,
     );
   } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+test("pinning, unpinning, and an intervening Classical -> Quantum English edit leave the new text searchable in classroom_search_fts", async () => {
+  const { FastTranslator, applyRefinement } = await loadFastTranslation();
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  const owner = "owner-pin-unpin-fts";
+  const room = await store.createClassroom(owner, "Physics Pin Search");
+  const seg1 = crypto.randomUUID();
+  const seg2 = crypto.randomUUID();
+
+  let rows = [
+    {
+      id: seg1,
+      offset_ms: 1000,
+      english: "Classical mechanics applies here",
+      chinese: "初译：经典力学。",
+      translation_group: [],
+    },
+    {
+      id: seg2,
+      offset_ms: 2000,
+      english: "Second sentence stays stable.",
+      chinese: "初译：第二句。",
+      translation_group: [],
+    },
+  ];
+
+  await store.saveSegments(owner, room.id, rows);
+
+  let interceptNextRefineBatch = false;
+  let interceptedEdit = false;
+  let observed409 = false;
+  const refinedWindows = [];
+  const refineErrors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 1,
+      snapshot: () => rows,
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        refinedWindows.push(window.fragments.map((f) => f.id));
+        return window.fragments.map((f) => ({
+          ids: [f.id],
+          translation:
+            f.id === seg2 ? "精修：第二句稳健。" : "过期精修：经典力学。",
+        }));
+      },
+      onDraft: () => {},
+      onRefined: async (window, groups) => {
+        try {
+          await store.refineTranslations(owner, room.id, window.expected, groups);
+        } catch (err) {
+          if (err?.status === 409) {
+            observed409 = true;
+          }
+          throw err;
+        }
+        rows = applyRefinement(rows, window.expected, groups);
+        return true;
+      },
+      onPending: () => {},
+      onError: (_message, ids, stage) => {
+        refineErrors.push({ ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    // 1. Pin seg1 (manual edit boundary); refining neighbor seg2 must leave seg1 untouched
+    // and both seg1 ("Classical") and seg2's refined Chinese searchable.
+    translator.invalidate([seg1]);
+    assert.equal(translator.isPinned(seg1), true);
+
+    translator.retryRefinement(seg2);
+    await translator.finish();
+
+    assert.deepEqual(refinedWindows, [[seg2]]);
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Classical", 0, "transcript"))
+        .total,
+      1,
+    );
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "第二句稳健", 0, "transcript"))
+        .total,
+      1,
+    );
+
+    // 2. Unpin seg1 (optimistic rollback) and retry refinement on seg1 while an intervening
+    // English edit ("Classical" -> "Quantum") commits between refineTranslations SELECT and write batch.
+    translator.unpin([seg1]);
+    assert.equal(translator.isPinned(seg1), false);
+
+    interceptNextRefineBatch = true;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          interceptNextRefineBatch &&
+          !interceptedEdit &&
+          stmts.some((s) => /\bUPDATE\s+segments\s+SET/i.test(s._sql))
+        ) {
+          interceptedEdit = true;
+          activeDb = baseAdapter;
+          const editRes = await store.updateSegment(owner, room.id, seg1, {
+            english: "Quantum mechanics applies here",
+            chinese: "初译：经典力学。",
+          });
+          assert.equal(
+            editRes.segment.english,
+            "Quantum mechanics applies here",
+          );
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+
+    translator.retryRefinement(seg1);
+    await translator.finish();
+
+    assert.equal(interceptedEdit, true);
+    assert.equal(observed409, true);
+    assert.deepEqual(refinedWindows, [[seg2], [seg1]]);
+    assert.deepEqual(refineErrors, [{ ids: [seg1], stage: "refine" }]);
+
+    const afterRace = await store.readClassroom(owner, room.id);
+    const updatedSeg1 = afterRace.segments.find((s) => s.id === seg1);
+    assert.equal(updatedSeg1.english, "Quantum mechanics applies here");
+    assert.equal(updatedSeg1.chinese, "初译：经典力学。");
+
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Quantum", 0, "transcript"))
+        .total,
+      1,
+      "intervening Quantum English edit must remain searchable in classroom_search_fts after 409",
+    );
+    assert.equal(
+      (await store.managedClassrooms(owner, false, "Classical", 0, "transcript"))
+        .total,
+      0,
+      "pre-edit Classical term must not remain in classroom_search_fts",
+    );
+  } finally {
+    translator.dispose();
     activeDb = baseAdapter;
     sqlite.close();
   }

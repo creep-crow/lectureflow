@@ -3744,3 +3744,137 @@ test("FastTranslator.polish preserves dirty and rejectedDrafts when invalidate f
     translator.dispose();
   }
 });
+
+test("manually_edited segments act as pinned slice boundaries across sessions until explicitly unpinned or retried", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `润色:${frag.id}`,
+        }));
+      },
+    },
+    [
+      {
+        id: "seg-m1",
+        english: "Because the patient has",
+        chinese: "",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "seg-m2",
+        english: "severe renal impairment",
+        chinese: "持久化手动译文：严重肾功能不全。",
+        offset_ms: 1000,
+        translation_group: ["seg-m2", "seg-m3"],
+        manually_edited: true,
+      },
+      {
+        id: "seg-m3",
+        english: "we must reduce the dose.",
+        chinese: "",
+        offset_ms: 2000,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // Even without an in-session invalidate() call, manually_edited rows and their group members are pinned.
+    assert.equal(f.translator.isPinned("seg-m2"), true);
+    assert.equal(f.translator.isPinned("seg-m3"), true);
+
+    f.translator.append({ id: "seg-m1", text: "Because the patient has" });
+    await f.translator.finish();
+
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["seg-m1"],
+    );
+    assert.equal(
+      f.rows().find((r) => r.id === "seg-m2")?.chinese,
+      "持久化手动译文：严重肾功能不全。",
+    );
+
+    // Explicit retryRefinement overrides the manually_edited pin for the group.
+    f.translator.retryRefinement("seg-m2");
+    await f.translator.finish();
+    assert.equal(f.translator.isPinned("seg-m2"), false);
+    assert.equal(f.translator.isPinned("seg-m3"), false);
+    assert.equal(f.refines.length, 2);
+    assert.deepEqual(
+      f.refines[1].fragments.map((frag) => frag.id),
+      ["seg-m2", "seg-m3"],
+    );
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("invalidate with { pin: false } cancels active drafts without permanently pinning unedited segments", async () => {
+  let releaseDraft;
+  const draftGate = new Promise((resolve) => {
+    releaseDraft = resolve;
+  });
+  let draftStarted;
+  const draftStartedPromise = new Promise((resolve) => {
+    draftStarted = resolve;
+  });
+
+  const f = fixture(
+    {
+      translate: async (frag) => {
+        if (frag.id === "seg-p1") {
+          draftStarted();
+          return await draftGate;
+        }
+        return `初译:${frag.id}`;
+      },
+      refine: async (window) => {
+        f.refines.push(window);
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `润色:${frag.id}`,
+        }));
+      },
+    },
+    [
+      {
+        id: "seg-p1",
+        english: "If the signal drops",
+        chinese: "",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "seg-p2",
+        english: "switch to backup.",
+        chinese: "初译:seg-p2",
+        offset_ms: 1000,
+        translation_group: [],
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.translator.append({ id: "seg-p1", text: "If the signal drops" });
+    await draftStartedPromise;
+
+    const cancelled = f.translator.invalidate(["seg-p1"], { pin: false });
+    assert.deepEqual(cancelled, ["seg-p1"]);
+    assert.equal(f.translator.isPinned("seg-p1"), false);
+
+    releaseDraft("过期初译");
+    await f.translator.finish();
+    assert.equal(f.rows().find((r) => r.id === "seg-p1")?.chinese, "");
+    assert.equal(f.translator.isPinned("seg-p1"), false);
+  } finally {
+    releaseDraft?.("过期初译");
+    f.translator.dispose();
+  }
+});

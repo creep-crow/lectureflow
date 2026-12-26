@@ -508,6 +508,7 @@ export class FastTranslator {
   private refiningIds = new Set<string>();
   private invalidatedDuringRefine = new Set<string>();
   private pinnedEdited = new Set<string>();
+  private unpinnedManualEdits = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
   private recoveryAt = 0;
@@ -543,14 +544,44 @@ export class FastTranslator {
   has(id: string) {
     return this.pending.has(id);
   }
+  private effectivePinnedEdited(
+    rows: Segment[] = this.callbacks.snapshot(),
+  ): ReadonlySet<string> {
+    let merged: Set<string> | undefined;
+    for (const row of rows) {
+      if (!row.manually_edited) continue;
+      const memberIds = row.translation_group?.length
+        ? row.translation_group
+        : [row.id];
+      for (const memberId of memberIds) {
+        if (
+          this.unpinnedManualEdits.has(memberId) ||
+          this.pinnedEdited.has(memberId)
+        ) {
+          continue;
+        }
+        merged ??= new Set(this.pinnedEdited);
+        merged.add(memberId);
+      }
+    }
+    return merged ?? this.pinnedEdited;
+  }
   isPinned(id: string) {
-    return this.pinnedEdited.has(id);
+    if (this.pinnedEdited.has(id)) return true;
+    if (this.unpinnedManualEdits.has(id)) return false;
+    return this.effectivePinnedEdited().has(id);
   }
   unpin(ids: readonly string[]) {
     if (this.disposed || !ids.length) return;
+    const pinnedBefore = this.effectivePinnedEdited();
     let changed = false;
     for (const id of ids) {
-      if (this.pinnedEdited.delete(id)) changed = true;
+      const removedSessionPin = this.pinnedEdited.delete(id);
+      const removedManualPin = pinnedBefore.has(id) && !removedSessionPin;
+      if (removedSessionPin || removedManualPin) {
+        this.unpinnedManualEdits.add(id);
+        changed = true;
+      }
     }
     if (!changed) return;
     this.scheduleRefinement();
@@ -562,12 +593,16 @@ export class FastTranslator {
   hasInvalidatedDuringRefine(ids: readonly string[]): boolean {
     return ids.some((id) => this.invalidatedDuringRefine.has(id));
   }
-  invalidate(ids: readonly string[]): string[] {
+  invalidate(ids: readonly string[], options?: { pin?: boolean }): string[] {
     if (this.disposed || !ids.length) return [];
+    const pin = options?.pin ?? true;
     let changed = false;
     const cancelledDraftIds: string[] = [];
     for (const id of ids) {
-      this.pinnedEdited.add(id);
+      if (pin) {
+        this.unpinnedManualEdits.delete(id);
+        this.pinnedEdited.add(id);
+      }
       if (this.refineTask) {
         this.invalidatedDuringRefine.add(id);
       }
@@ -616,6 +651,7 @@ export class FastTranslator {
     this.dirty.delete(fragment.id);
     this.failedRefines.delete(fragment.id);
     this.pinnedEdited.delete(fragment.id);
+    this.unpinnedManualEdits.add(fragment.id);
     this.pending.set(fragment.id, {
       fragment,
       state: "queued",
@@ -630,18 +666,20 @@ export class FastTranslator {
   private markDirty(id: string) {
     this.dirty.set(id, ++this.dirtySeq);
   }
-  private hasActiveDirty() {
+  private hasActiveDirty(
+    pinned: ReadonlySet<string> = this.effectivePinnedEdited(),
+  ) {
     for (const id of this.dirty.keys()) {
-      if (!this.failedRefines.has(id) && !this.pinnedEdited.has(id))
-        return true;
+      if (!this.failedRefines.has(id) && !pinned.has(id)) return true;
     }
     return false;
   }
-  private activeDirtySet() {
+  private activeDirtySet(
+    pinned: ReadonlySet<string> = this.effectivePinnedEdited(),
+  ) {
     const active = new Set<string>();
     for (const id of this.dirty.keys()) {
-      if (!this.failedRefines.has(id) && !this.pinnedEdited.has(id))
-        active.add(id);
+      if (!this.failedRefines.has(id) && !pinned.has(id)) active.add(id);
     }
     return active;
   }
@@ -924,33 +962,28 @@ export class FastTranslator {
           const next = currentUnfinished
             ? nextDisplayUnit(rows, item.fragment.id)
             : undefined;
+          const pinned = this.effectivePinnedEdited(rows);
           let dirtied = false;
           if (prevUnfinished) {
-            if (
-              prev?.chinese &&
-              !prev.ids.some((id) => this.pinnedEdited.has(id))
-            ) {
+            if (prev?.chinese && !prev.ids.some((id) => pinned.has(id))) {
               prev.ids.forEach((id) => this.markDirty(id));
             }
-            if (!this.pinnedEdited.has(item.fragment.id)) {
+            if (!pinned.has(item.fragment.id)) {
               this.markDirty(item.fragment.id);
               dirtied = true;
             }
           } else if (currentUnfinished || !standalone || draftFidelityFailed) {
-            if (!this.pinnedEdited.has(item.fragment.id)) {
+            if (!pinned.has(item.fragment.id)) {
               this.markDirty(item.fragment.id);
               dirtied = true;
             }
           }
-          if (
-            next?.chinese &&
-            !next.ids.some((id) => this.pinnedEdited.has(id))
-          ) {
+          if (next?.chinese && !next.ids.some((id) => pinned.has(id))) {
             next.ids.forEach((id) => this.markDirty(id));
             dirtied = true;
           }
           if (dirtied) {
-            if (this.hasActiveDirty()) {
+            if (this.hasActiveDirty(pinned)) {
               this.dirtySince ||= this.now();
             }
             this.stalledRefines = 0;
@@ -1030,13 +1063,16 @@ export class FastTranslator {
   }
   private polish(): Promise<boolean> {
     if (this.refineTask) return this.refineTask;
-    if (this.disposed || !this.hasActiveDirty()) return Promise.resolve(false);
+    const rows = this.callbacks.snapshot();
+    const pinned = this.effectivePinnedEdited(rows);
+    if (this.disposed || !this.hasActiveDirty(pinned))
+      return Promise.resolve(false);
     const window = refinementWindow(
-      this.callbacks.snapshot(),
-      this.activeDirtySet(),
+      rows,
+      this.activeDirtySet(pinned),
       this.rejectedDrafts,
       this.failedRefines,
-      this.pinnedEdited,
+      pinned,
     );
     if (!window) return Promise.resolve(false); // A failed initial translation separates windows.
     const ids = window.fragments.map((f) => f.id);
@@ -1131,6 +1167,7 @@ export class FastTranslator {
     for (const id of clearFailed) {
       this.failedRefines.delete(id);
       this.pinnedEdited.delete(id);
+      this.unpinnedManualEdits.add(id);
     }
     for (const id of toMarkDirty) {
       this.markDirty(id);
@@ -1268,14 +1305,17 @@ export class FastTranslator {
       if (isCancelled()) return;
       await this.refineTask;
       // Failed initial translations and failed polishing are retried explicitly.
-      while (this.hasActiveDirty() && !isCancelled()) {
+      while (!isCancelled()) {
+        const rows = this.callbacks.snapshot();
+        const pinned = this.effectivePinnedEdited(rows);
+        if (!this.hasActiveDirty(pinned)) break;
         if (
           !refinementWindow(
-            this.callbacks.snapshot(),
-            this.activeDirtySet(),
+            rows,
+            this.activeDirtySet(pinned),
             this.rejectedDrafts,
             this.failedRefines,
-            this.pinnedEdited,
+            pinned,
           )
         )
           break;

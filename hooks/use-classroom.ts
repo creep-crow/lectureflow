@@ -954,7 +954,12 @@ export function useClassroom() {
     [],
   );
   const markSegmentEdited = useCallback(
-    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+    (
+      classroomId: string,
+      anchorId: string,
+      clearedIds?: readonly string[],
+      options?: { pin?: boolean },
+    ) => {
       const affected = collectAffectedEditIds(anchorId, clearedIds);
       for (const segId of affected) {
         const key = `${classroomId}:${segId}`;
@@ -965,7 +970,7 @@ export function useClassroom() {
       }
       if (semantic.current && semanticId.current === classroomId) {
         const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
-        const invalidated = semantic.current.invalidate?.(affected);
+        const invalidated = semantic.current.invalidate?.(affected, options);
         if (Array.isArray(invalidated)) {
           return invalidated.includes(anchorId);
         }
@@ -3250,6 +3255,7 @@ export function useClassroom() {
     refiningSegmentIds,
     unpersistedSegmentIds,
     getExpectedSegmentsRevisionForEdit,
+    markSegmentEdited,
     applySegmentEditOptimistic,
     commitSegmentEditResult,
     refreshSegmentsForConflict,
