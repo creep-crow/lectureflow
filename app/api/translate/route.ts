@@ -14,6 +14,7 @@ import {
   translationContext,
   normalizeTranslationContext,
   TRANSLATE_SYSTEM_PROMPT,
+  buildTranslationSystemPrompt,
   modelId,
   completionOptions,
   translationStageOptions,
@@ -41,11 +42,13 @@ export const POST = (req: Request) =>
           .array(z.string().trim().min(1).max(12000))
           .max(8)
           .default([]),
+        glossary: z.string().max(1024).optional(),
         model: modelId.default(TRANSLATION_MODEL),
         ...translationFields,
       })
       .strict()
       .parse(await body(req));
+    const glossary = input.glossary?.trim() || "";
     const contextSize =
       typeof input.context === "string"
         ? input.context.length
@@ -53,7 +56,8 @@ export const POST = (req: Request) =>
     const lookbackSize = input.lookback.length
       ? JSON.stringify(input.lookback).length
       : 0;
-    if (contextSize + lookbackSize > 12000)
+    const glossarySize = glossary ? JSON.stringify(glossary).length : 0;
+    if (contextSize + lookbackSize + glossarySize > 12000)
       throw new HttpError(400, "翻译上下文过长。");
     const connection = translationConnection(req, input);
     const draftThinking = translationStageOptions(
@@ -62,9 +66,14 @@ export const POST = (req: Request) =>
       input.thinkingControl,
     );
     const normalizedContext = normalizeTranslationContext(input.context);
+    const systemPrompt = buildTranslationSystemPrompt(
+      TRANSLATE_SYSTEM_PROMPT,
+      glossary,
+    );
     const baseUserPayload = {
       CONTEXT: normalizedContext,
       ...(input.lookback.length ? { LOOKBACK: input.lookback } : {}),
+      ...(glossary ? { GLOSSARY: glossary } : {}),
       CURRENT: input.text,
     };
     const requestOptions = completionOptions(
@@ -88,7 +97,7 @@ export const POST = (req: Request) =>
           messages: [
             {
               role: "system",
-              content: TRANSLATE_SYSTEM_PROMPT,
+              content: systemPrompt,
             },
             {
               role: "user",
@@ -122,7 +131,7 @@ export const POST = (req: Request) =>
                 {
                   role: "system",
                   content:
-                    TRANSLATE_SYSTEM_PROMPT +
+                    systemPrompt +
                     " Your previous draft failed fidelity validation. Fix every issue listed in FIDELITY_ISSUES—preserving exact numbers, signs, measurement units, and negation polarity—and return only the corrected Simplified Chinese translation of CURRENT.",
                 },
                 {

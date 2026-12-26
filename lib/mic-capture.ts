@@ -455,6 +455,7 @@ export class MicCapture {
     callbacks: MicCaptureCallbacks,
     allowRetryOnFailure: boolean,
   ): Promise<boolean> {
+    const previousCallbacks = this.callbacks;
     const previous: SessionResources = {
       stream: this.stream,
       node: this.node,
@@ -477,6 +478,9 @@ export class MicCapture {
     this.callbacks = callbacks;
     this.active = true;
     const session = ++this.session;
+    if (previous.stream) {
+      (previousCallbacks ?? callbacks).onStream?.(null);
+    }
     if (
       previous.stream ||
       previous.node ||
@@ -488,6 +492,7 @@ export class MicCapture {
       if (!this.isCurrent(session)) return false;
     }
     let stream: MediaStream | undefined;
+    let streamNotified = false;
     let context: AudioContext | undefined;
     let node: AudioWorkletNode | undefined;
     let watchdog: ReturnType<typeof setInterval> | undefined;
@@ -505,6 +510,7 @@ export class MicCapture {
       }
       this.stream = stream;
       this.activeDeviceId = result.fellBack ? "" : deviceId;
+      streamNotified = true;
       (this.callbacks ?? callbacks).onStream?.(stream);
       const audioTracks = stream.getAudioTracks();
       this.trackMuted = audioTracks.some((t) =>
@@ -671,6 +677,9 @@ export class MicCapture {
       return true;
     } catch (error) {
       const current = this.isCurrent(session);
+      const notifyCallbacks = current
+        ? (this.callbacks ?? callbacks)
+        : undefined;
       if (current) {
         this.active = false;
         this.rebindFailed = allowRetryOnFailure;
@@ -683,6 +692,9 @@ export class MicCapture {
         if (this.watchdog === watchdog) this.watchdog = undefined;
         if (this.detachListeners === detachListeners)
           this.detachListeners = undefined;
+      }
+      if (current && streamNotified) {
+        notifyCallbacks?.onStream?.(null);
       }
       await this.releaseResources({
         stream,
