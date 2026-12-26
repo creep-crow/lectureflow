@@ -1545,3 +1545,592 @@ export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) 
     /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
 });
+
+test("LiveAudioRecorder serializes stop() racing attachStream() and overlapping attachStream() calls without zombies or dual writers", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  let deferredStopResolvers = [];
+  let onStopEntered = null;
+
+  class DeferredStopMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      const finish = () => {
+        if (this.state === "inactive") return;
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob([`chunk-${this.stream.id}`], { type: this.mimeType }),
+        });
+        this.onstop?.();
+      };
+      deferredStopResolvers.push(finish);
+      onStopEntered?.();
+    }
+  }
+
+  function waitForStopEntered() {
+    if (deferredStopResolvers.length > 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      onStopEntered = () => {
+        onStopEntered = null;
+        resolve();
+      };
+    });
+  }
+
+  // Scenario 1: stop() while attachStream(stream2) is awaiting stopActiveRecorder() for stream1
+  const store1 = audioStore.createMemoryAudioStore();
+  let wallMs = 1_000;
+  const live1 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-race-stop",
+    store: store1,
+    recorderCtor: DeferredStopMediaRecorder,
+    now: () => wallMs,
+  });
+
+  await live1.attachStream({ id: "s1" }, 0);
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].state, "recording");
+
+  wallMs = 4_000;
+  const stopEntered1 = waitForStopEntered();
+  const attachP = live1.attachStream({ id: "s2" }, 3_000);
+  // Wait until attachStream(s2) enters stopActiveRecorder() on s1
+  await stopEntered1;
+  const stopP = live1.stop();
+
+  // Finish s1's deferred stop
+  assert.equal(deferredStopResolvers.length, 1);
+  deferredStopResolvers.shift()();
+  await Promise.all([attachP, stopP]);
+
+  assert.equal(
+    instances.length,
+    1,
+    "stop() during attachStream() must never create or start a second MediaRecorder",
+  );
+  assert.equal(
+    instances.filter((r) => r.state === "recording").length,
+    0,
+    "Zero zombie MediaRecorder instances may remain in recording state after stop()",
+  );
+
+  // Scenario 2: overlapping attachStream() calls leave at most one active recorder on the latest stream
+  instances.length = 0;
+  deferredStopResolvers = [];
+  const store2 = audioStore.createMemoryAudioStore();
+  const live2 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-race-overlap",
+    store: store2,
+    recorderCtor: DeferredStopMediaRecorder,
+    now: () => wallMs,
+  });
+
+  const sA = { id: "sA" };
+  const sB = { id: "sB" };
+  const sC = { id: "sC" };
+  await live2.attachStream(sA, 0);
+  assert.equal(instances.length, 1);
+
+  wallMs = 7_000;
+  const stopEntered2 = waitForStopEntered();
+  const pB = live2.attachStream(sB, 3_000);
+  const pC = live2.attachStream(sC, 3_500);
+  await stopEntered2;
+
+  // Complete sA's stop; sB must be skipped because sC superseded it
+  assert.equal(deferredStopResolvers.length, 1);
+  deferredStopResolvers.shift()();
+  await Promise.all([pB, pC]);
+
+  const recording = instances.filter((r) => r.state === "recording");
+  assert.equal(recording.length, 1, "At most one MediaRecorder may be active");
+  assert.equal(
+    recording[0].stream,
+    sC,
+    "Active MediaRecorder must record the latest stream",
+  );
+  assert.equal(
+    instances.length,
+    2,
+    "Superseded attachStream(sB) must not construct an intermediate MediaRecorder",
+  );
+
+  const stopEntered3 = waitForStopEntered();
+  const stop2P = live2.stop();
+  await stopEntered3;
+  while (deferredStopResolvers.length > 0) {
+    deferredStopResolvers.shift()();
+  }
+  await stop2P;
+  assert.equal(instances.filter((r) => r.state === "recording").length, 0);
+});
+
+test("LiveAudioRecorder.stop() awaits attachStream(null) final chunk write so immediate resume allocates sessionIndex = 1", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const baseStore = audioStore.createMemoryAudioStore();
+  let releaseFirstWrite;
+  let appendCalls = 0;
+  const delayedStore = {
+    ...baseStore,
+    async appendLiveChunk(params) {
+      appendCalls += 1;
+      if (appendCalls === 1) {
+        await new Promise((resolve) => {
+          releaseFirstWrite = resolve;
+        });
+      }
+      return baseStore.appendLiveChunk(params);
+    },
+  };
+
+  class SyncStopRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob([`webm-${this.stream.id}`], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  let wallMs = 1_000;
+  const first = new recorder.LiveAudioRecorder({
+    classroomId: "cls-resume-collision",
+    store: delayedStore,
+    recorderCtor: SyncStopRecorder,
+    now: () => wallMs,
+  });
+
+  await first.attachStream({ id: "session-0" }, 0);
+  wallMs = 6_000;
+
+  // Detach stream then immediately call stop() while the final chunk write is still in flight
+  const detachP = first.attachStream(null, 5_000);
+  const stopP = first.stop();
+
+  let stopResolved = false;
+  void stopP.then(() => {
+    stopResolved = true;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    stopResolved,
+    false,
+    "stop() must wait for the in-flight final chunk write from attachStream(null)",
+  );
+
+  // Release the pending IndexedDB write
+  releaseFirstWrite();
+  await Promise.all([detachP, stopP]);
+  assert.equal(stopResolved, true);
+
+  // Immediate resume creates a new LiveAudioRecorder for the same classroom
+  const resumed = new recorder.LiveAudioRecorder({
+    classroomId: "cls-resume-collision",
+    store: delayedStore,
+    recorderCtor: SyncStopRecorder,
+    now: () => wallMs,
+  });
+  wallMs = 10_000;
+  await resumed.attachStream({ id: "session-1" }, 9_000);
+  wallMs = 14_000;
+  await resumed.stop();
+
+  const loaded = await baseStore.getClassroomAudio("cls-resume-collision");
+  assert.ok(loaded);
+  assert.equal(
+    loaded.sessions.length,
+    2,
+    "Resumed recording must produce two separate WebM sessions without colliding on sessionIndex = 0",
+  );
+  assert.deepEqual(
+    loaded.sessions.map((s) => s.sessionIndex),
+    [0, 1],
+  );
+  assert.equal(await loaded.sessions[0].blob.text(), "webm-session-0");
+  assert.equal(await loaded.sessions[1].blob.text(), "webm-session-1");
+});
+
+test("LiveAudioRecorder ignores late ondataavailable events after the 1500ms stop timeout without stamping prior session with newer offsets", async (t) => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  let resolveHungStopCalled;
+  const hungStopCalled = new Promise((resolve) => {
+    resolveHungStopCalled = resolve;
+  });
+  class HangingStopRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      if (this.stream.id === "hung-0") {
+        // Intentionally never fire onstop so stopActiveRecorder hits its 1500ms timeout
+        resolveHungStopCalled();
+        return;
+      }
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob(["session-1-data"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const store = audioStore.createMemoryAudioStore();
+    let wallMs = 1_000;
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-late-chunk",
+      store,
+      recorderCtor: HangingStopRecorder,
+      now: () => wallMs,
+    });
+
+    await live.attachStream({ id: "hung-0" }, 0);
+    wallMs = 5_000;
+    instances[0].ondataavailable({
+      data: new Blob(["session-0-initial"], { type: "audio/webm;codecs=opus" }),
+    });
+
+    // Switch to stream 1 at timeline 20_000; hung-0 times out after 1500ms
+    const switchP = live.attachStream({ id: "healthy-1" }, 20_000);
+    await hungStopCalled;
+    t.mock.timers.tick(1500);
+    await switchP;
+
+    assert.equal(instances.length, 2);
+
+    // Late ondataavailable from closed hung-0 fires AFTER session 1 is active
+    wallMs = 25_000;
+    instances[0].ondataavailable({
+      data: new Blob(["stale-late-chunk"], { type: "audio/webm;codecs=opus" }),
+    });
+
+    wallMs = 28_000;
+    await live.stop();
+
+    const loaded = await store.getClassroomAudio("cls-late-chunk");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 2);
+    assert.equal(
+      await loaded.sessions[0].blob.text(),
+      "session-0-initial",
+      "Late ondataavailable from closed recorder must be ignored",
+    );
+    assert.equal(await loaded.sessions[1].blob.text(), "session-1-data");
+    const seg0 = loaded.meta.timelineSegments.find((s) => s.sessionIndex === 0);
+    const seg1 = loaded.meta.timelineSegments.find((s) => s.sessionIndex === 1);
+    assert.ok(seg0 && seg1);
+    assert.equal(seg0.timelineStartMs, 0);
+    assert.equal(seg0.durationMs, 4_000);
+    assert.equal(seg1.timelineStartMs, 20_000);
+    assert.equal(seg1.audioStartMs, 4_000);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("MicCapture.rebind() emits onStream(null) before stopping old tracks, prevents 8000ms rebind drift, and detaches on post-stream failure", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+  const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
+  const { MicCapture } = await import(micUrl);
+
+  const events = [];
+  let wallMs = 1_000;
+  let gumCall = 0;
+  let shouldFailContext = false;
+
+  function makeStream(id) {
+    const track = {
+      id: `track-${id}`,
+      readyState: "live",
+      muted: false,
+      onended: null,
+      onmute: null,
+      onunmute: null,
+      stop() {
+        this.readyState = "ended";
+        events.push(`track-stop:${id}`);
+      },
+      getSettings() {
+        return { deviceId: id };
+      },
+    };
+    return {
+      id,
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    };
+  }
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.destination = {};
+      this.audioWorklet = {
+        addModule: async () => {
+          if (shouldFailContext) {
+            throw new Error("worklet load failed");
+          }
+        },
+      };
+    }
+    createMediaStreamSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {} };
+    }
+    async resume() {}
+    async close() {
+      this.state = "closed";
+    }
+  }
+  class FakeAudioWorkletNode {
+    constructor() {
+      this.port = { postMessage() {}, onmessage: null };
+    }
+    connect() {}
+    disconnect() {}
+  }
+  class FakeMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob([`audio-${this.stream.id}`], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  const originals = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: FakeAudioWorkletNode,
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          gumCall += 1;
+          if (gumCall === 1) return makeStream("mic-1");
+          if (gumCall === 2) {
+            // Allow onStream(null) detach transition to run before the 8000ms getUserMedia delay elapses
+            await new Promise((r) => setTimeout(r, 0));
+            wallMs += 8_000;
+            return makeStream("mic-2");
+          }
+          return makeStream("mic-3");
+        },
+      },
+    },
+  });
+
+  try {
+    const store = audioStore.createMemoryAudioStore();
+    const liveRecorder = new recorder.LiveAudioRecorder({
+      classroomId: "cls-rebind-drift",
+      store,
+      recorderCtor: FakeMediaRecorder,
+      now: () => wallMs,
+    });
+
+    const mic = new MicCapture(() => {});
+    const onStreamCalls = [];
+    await mic.start("mic-1", {
+      onFrame() {},
+      onEnded() {},
+      onStream(stream) {
+        const label = stream ? stream.id : "null";
+        events.push(`onStream:${label}`);
+        onStreamCalls.push(label);
+        void liveRecorder.attachStream(stream, wallMs - 1_000);
+      },
+    });
+
+    // Allow initial attachStream(mic-1) to start recording, then record 5000ms
+    await new Promise((r) => setTimeout(r, 0));
+    wallMs = 6_000;
+    const rebound = await mic.rebind("mic-2");
+    assert.equal(rebound, true);
+
+    // Allow attachStream(mic-2) to start recording, then record 4000ms
+    await new Promise((r) => setTimeout(r, 0));
+    wallMs = 18_000;
+    await mic.release();
+    await liveRecorder.stop();
+
+    // Verify onStream(null) happened BEFORE track-stop:mic-1
+    const detachIdx = events.indexOf("onStream:null");
+    const stopTrackIdx = events.indexOf("track-stop:mic-1");
+    assert.ok(detachIdx !== -1, "onStream(null) must be emitted on rebind");
+    assert.ok(stopTrackIdx !== -1, "old track must be stopped on rebind");
+    assert.ok(
+      detachIdx < stopTrackIdx,
+      `onStream(null) must fire before stopping old tracks, got: ${events.join(", ")}`,
+    );
+
+    const loaded = await store.getClassroomAudio("cls-rebind-drift");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 2);
+    assert.equal(
+      loaded.meta.timelineSegments[0].durationMs,
+      5_000,
+      "Session 0 durationMs must reflect only active capture time without 8000ms rebind inflation",
+    );
+    assert.equal(
+      loaded.meta.timelineSegments[1].audioStartMs,
+      5_000,
+      "Session 1 audioStartMs must align immediately after session 0 without rebind drift",
+    );
+    assert.equal(loaded.meta.timelineSegments[1].durationMs, 4_000);
+
+    // Verify failed rebind after stream activation also emits onStream(null) before releasing tracks
+    events.length = 0;
+    onStreamCalls.length = 0;
+    const mic2 = new MicCapture(() => {});
+    shouldFailContext = true;
+    await assert.rejects(
+      () =>
+        mic2.start("mic-3", {
+          onFrame() {},
+          onEnded() {},
+          onStream(stream) {
+            const label = stream ? stream.id : "null";
+            events.push(`onStream:${label}`);
+            onStreamCalls.push(label);
+          },
+        }),
+      /worklet load failed/,
+    );
+    assert.deepEqual(onStreamCalls, ["mic-3", "null"]);
+    assert.ok(
+      events.indexOf("onStream:null") < events.indexOf("track-stop:mic-3"),
+      "catch path must emit onStream(null) before releasing stream tracks",
+    );
+  } finally {
+    Object.assign(globalThis, {
+      AudioContext: originals.AudioContext,
+      AudioWorkletNode: originals.AudioWorkletNode,
+    });
+    if (originals.navigator) {
+      Object.defineProperty(globalThis, "navigator", originals.navigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
+test("hooks/use-classroom.ts tracks audio stop drains across stop paths and awaits them in start()", async () => {
+  const source = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(
+    source,
+    /audioStopPromiseRef\s*=\s*useRef<Promise<void>\s*\|\s*null>\(null\)/,
+    "useClassroom must track pending audio stop promises in audioStopPromiseRef",
+  );
+  assert.match(
+    source,
+    /const stopAudioRecorder\s*=\s*useCallback/,
+    "useClassroom must centralize tracked audio recorder stops",
+  );
+
+  // start() must await audioStopPromiseRef before reading retainedAudioEndMs and creating LiveAudioRecorder
+  const waitIdx = source.indexOf("while (audioStopPromiseRef.current)");
+  const metaIdx = source.indexOf("const retainedAudioEndMs =");
+  const ctorIdx = source.indexOf("new LiveAudioRecorder({");
+  assert.ok(waitIdx !== -1, "start() must await audioStopPromiseRef.current");
+  assert.ok(
+    waitIdx < metaIdx && metaIdx < ctorIdx,
+    "start() must await audioStopPromiseRef before reading retainedAudioEndMs and constructing LiveAudioRecorder",
+  );
+
+  // onState("stopped"), cancelConnect(), and stop() (including !active) must route through stopAudioRecorder
+  const onStateMatch = source.match(/onState:\s*\(s\)\s*=>\s*\{[\s\S]*?\n\s{8}\},/);
+  assert.ok(onStateMatch);
+  assert.match(onStateMatch[0], /void stopAudioRecorder\(liveAudioRecorder\);/);
+
+  const cancelMatch = source.match(
+    /async function cancelConnect\(\)\s*\{[\s\S]*?\n\s{2}\}/,
+  );
+  assert.ok(cancelMatch);
+  assert.match(cancelMatch[0], /stopAudioRecorder\(activeAudio\)/);
+
+  const stopMatch = source.match(
+    /async function stop\(\)\s*\{[\s\S]*?\n\s{2}\}/,
+  );
+  assert.ok(stopMatch);
+  assert.match(
+    stopMatch[0],
+    /if \(!active\)\s*\{[\s\S]*?const audioStop = stopAudioRecorder\(activeAudio\);[\s\S]*?await audioStop;/,
+    "stop() !active branch must track and await audio stop drain",
+  );
+});

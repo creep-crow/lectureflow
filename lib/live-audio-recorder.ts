@@ -65,6 +65,22 @@ export type LiveAudioRecorderOptions = {
   onWarning?: (message: string) => void;
 };
 
+type ActiveRecorderSession = {
+  recorder: MediaRecorderLike;
+  stream: MediaStream;
+  sessionIndex: number;
+  mimeType: string;
+  timelineStartMs: number;
+  audioStartMs: number;
+  activeDurationMs: number;
+  startedWallMs: number;
+  paused: boolean;
+  pausedTimelineMs: number | null;
+  pendingPriorSegments: AppendLiveChunkSegmentRange[];
+  stopping: boolean;
+  closed: boolean;
+};
+
 /**
  * Captures compressed live microphone audio into IndexedDB alongside live
  * transcription. Never throws or blocks transcription/translation if
@@ -79,20 +95,16 @@ export class LiveAudioRecorder {
   private readonly now: () => number;
   private readonly onWarning?: (message: string) => void;
 
-  private activeRecorder: MediaRecorderLike | null = null;
+  private activeSession: ActiveRecorderSession | null = null;
   private activeStream: MediaStream | null = null;
   private initialized = false;
   private disabled = false;
+  private stopped = false;
   private warningEmitted = false;
   private sessionIndex = 0;
   private audioBaseMs = 0;
-  private segmentTimelineStartMs = 0;
-  private segmentAudioStartMs = 0;
-  private segmentStartedWallMs = 0;
-  private segmentPaused = false;
-  private segmentActiveDurationMs = 0;
-  private pausedTimelineMs: number | null = null;
-  private pendingPriorSegments: AppendLiveChunkSegmentRange[] = [];
+  private generation = 0;
+  private transitionChain: Promise<void> = Promise.resolve();
   private writeChain: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
 
@@ -144,26 +156,54 @@ export class LiveAudioRecorder {
     return this.initPromise;
   }
 
-  private currentSegmentDurationMs(): number {
-    if (this.segmentPaused || !this.segmentStartedWallMs) {
-      return this.segmentActiveDurationMs;
+  private sessionDurationMs(session: ActiveRecorderSession): number {
+    if (session.paused || !session.startedWallMs) {
+      return session.activeDurationMs;
     }
     return (
-      this.segmentActiveDurationMs +
-      Math.max(0, this.now() - this.segmentStartedWallMs)
+      session.activeDurationMs +
+      Math.max(0, this.now() - session.startedWallMs)
     );
   }
 
-  async attachStream(
+  attachStream(
     stream: MediaStream | null,
     timelineMs: number,
   ): Promise<void> {
-    if (this.disabled) return;
-    if (stream === this.activeStream && this.activeRecorder) return;
+    if (this.disabled || this.stopped) return Promise.resolve();
+    const gen = ++this.generation;
+    const task = this.transitionChain
+      .catch(() => undefined)
+      .then(async () => {
+        await this.applyAttachStream(stream, timelineMs, gen);
+      });
+    this.transitionChain = task;
+    return task;
+  }
+
+  private async applyAttachStream(
+    stream: MediaStream | null,
+    timelineMs: number,
+    gen: number,
+  ): Promise<void> {
+    if (this.disabled || this.stopped || gen !== this.generation) return;
+    if (
+      stream &&
+      this.activeSession &&
+      !this.activeSession.closed &&
+      this.activeSession.stream === stream
+    ) {
+      return;
+    }
 
     await this.stopActiveRecorder();
+    if (this.disabled || this.stopped || gen !== this.generation) {
+      this.activeStream = null;
+      return;
+    }
+
     this.activeStream = stream;
-    if (!stream || this.disabled) return;
+    if (!stream) return;
 
     if (!this.recorderCtor) {
       this.disabled = true;
@@ -171,7 +211,14 @@ export class LiveAudioRecorder {
     }
 
     await this.ensureInitialized();
-    if (this.disabled || this.activeStream !== stream) return;
+    if (
+      this.disabled ||
+      this.stopped ||
+      gen !== this.generation ||
+      this.activeStream !== stream
+    ) {
+      return;
+    }
 
     const mimeType = selectSupportedAudioMimeType(this.recorderCtor);
     const opts: MediaRecorderOptions = {
@@ -191,36 +238,50 @@ export class LiveAudioRecorder {
       }
     }
 
-    const sessionIdx = this.sessionIndex++;
-    const resolvedMime = recorder.mimeType || mimeType || "audio/webm";
-    this.segmentTimelineStartMs = Math.max(0, Math.round(timelineMs));
-    this.segmentAudioStartMs = Math.max(0, Math.round(this.audioBaseMs));
-    this.segmentActiveDurationMs = 0;
-    this.segmentStartedWallMs = this.now();
-    this.segmentPaused = false;
-    this.pausedTimelineMs = null;
-    this.pendingPriorSegments = [];
-    this.activeRecorder = recorder;
+    const session: ActiveRecorderSession = {
+      recorder,
+      stream,
+      sessionIndex: this.sessionIndex++,
+      mimeType: recorder.mimeType || mimeType || "audio/webm",
+      timelineStartMs: Math.max(0, Math.round(timelineMs)),
+      audioStartMs: Math.max(0, Math.round(this.audioBaseMs)),
+      activeDurationMs: 0,
+      startedWallMs: this.now(),
+      paused: false,
+      pausedTimelineMs: null,
+      pendingPriorSegments: [],
+      stopping: false,
+      closed: false,
+    };
+    this.activeSession = session;
 
     recorder.ondataavailable = (event) => {
       const blob = event?.data;
-      if (!blob || blob.size === 0 || this.disabled) return;
-      const durationMs = Math.max(0, Math.round(this.currentSegmentDurationMs()));
-      const timelineStartMs = this.segmentTimelineStartMs;
+      if (
+        !blob ||
+        blob.size === 0 ||
+        this.disabled ||
+        session.closed ||
+        this.activeSession !== session
+      ) {
+        return;
+      }
+      const durationMs = Math.max(0, Math.round(this.sessionDurationMs(session)));
+      const timelineStartMs = session.timelineStartMs;
       const timelineEndMs = timelineStartMs + durationMs;
-      const audioStartMs = this.segmentAudioStartMs;
+      const audioStartMs = session.audioStartMs;
       const priorSegments =
-        this.pendingPriorSegments.length > 0
-          ? this.pendingPriorSegments.splice(0)
+        session.pendingPriorSegments.length > 0
+          ? session.pendingPriorSegments.splice(0)
           : undefined;
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.disabled) return;
           const result = await this.store.appendLiveChunk({
             classroomId: this.classroomId,
-            sessionIndex: sessionIdx,
+            sessionIndex: session.sessionIndex,
             blob,
-            mimeType: resolvedMime,
+            mimeType: session.mimeType,
             timelineStartMs,
             timelineEndMs,
             audioStartMs,
@@ -231,12 +292,17 @@ export class LiveAudioRecorder {
             if (result.reason === "quota" || result.reason === "limit") {
               this.disabled = true;
               this.emitWarningOnce(result.message);
-              try {
-                if (this.activeRecorder && this.activeRecorder.state !== "inactive") {
-                  this.activeRecorder.stop();
+              const current = this.activeSession;
+              if (current) {
+                current.closed = true;
+                this.activeSession = null;
+                try {
+                  if (current.recorder.state !== "inactive") {
+                    current.recorder.stop();
+                  }
+                } catch {
+                  // Ignore stop failures after disabling.
                 }
-              } catch {
-                // Ignore stop failures after disabling.
               }
             }
           }
@@ -251,7 +317,10 @@ export class LiveAudioRecorder {
     try {
       recorder.start(this.timesliceMs);
     } catch {
-      this.activeRecorder = null;
+      session.closed = true;
+      if (this.activeSession === session) {
+        this.activeSession = null;
+      }
       this.disabled = true;
     }
   }
@@ -261,21 +330,31 @@ export class LiveAudioRecorder {
    * drift audio timeline alignment relative to transcript `offset_ms`.
    */
   pause(timelineMs?: number) {
-    if (!this.activeRecorder || this.segmentPaused) return;
-    const elapsed = this.currentSegmentDurationMs();
-    this.segmentActiveDurationMs = elapsed;
-    this.segmentStartedWallMs = 0;
-    this.segmentPaused = true;
-    this.pausedTimelineMs =
+    const session = this.activeSession;
+    if (
+      !session ||
+      session.closed ||
+      session.stopping ||
+      session.paused ||
+      this.stopped ||
+      this.disabled
+    ) {
+      return;
+    }
+    const elapsed = this.sessionDurationMs(session);
+    session.activeDurationMs = elapsed;
+    session.startedWallMs = 0;
+    session.paused = true;
+    session.pausedTimelineMs =
       timelineMs !== undefined && Number.isFinite(timelineMs)
         ? Math.max(0, Math.round(timelineMs))
         : null;
     try {
       if (
-        this.activeRecorder.state === "recording" &&
-        typeof this.activeRecorder.pause === "function"
+        session.recorder.state === "recording" &&
+        typeof session.recorder.pause === "function"
       ) {
-        this.activeRecorder.pause();
+        session.recorder.pause();
       }
     } catch {
       // Ignore pause errors on browsers without MediaRecorder.pause().
@@ -286,47 +365,57 @@ export class LiveAudioRecorder {
    * Called when mic capture recovers from a mid-session stall/pause.
    */
   resume(timelineMs: number) {
-    if (!this.activeRecorder || !this.segmentPaused) return;
-    const recordedSoFar = Math.max(0, Math.round(this.segmentActiveDurationMs));
+    const session = this.activeSession;
+    if (
+      !session ||
+      session.closed ||
+      session.stopping ||
+      !session.paused ||
+      this.stopped ||
+      this.disabled
+    ) {
+      return;
+    }
+    const recordedSoFar = Math.max(0, Math.round(session.activeDurationMs));
     const resumedTimelineMs = Math.max(0, Math.round(timelineMs));
     const continuousBoundaryMs =
-      this.pausedTimelineMs !== null
-        ? this.pausedTimelineMs
-        : this.segmentTimelineStartMs + recordedSoFar;
+      session.pausedTimelineMs !== null
+        ? session.pausedTimelineMs
+        : session.timelineStartMs + recordedSoFar;
 
     if (resumedTimelineMs <= continuousBoundaryMs) {
       // Classroom timeline stayed continuous across the pause: keep the
       // session origin and accumulated pre-pause duration intact so samples
       // captured before the first timeslice remain accurately aligned.
-      this.segmentStartedWallMs = this.now();
-      this.segmentPaused = false;
-      this.pausedTimelineMs = null;
+      session.startedWallMs = this.now();
+      session.paused = false;
+      session.pausedTimelineMs = null;
     } else {
       // Classroom timeline jumped across the pause: preserve the unflushed
       // pre-pause interval before opening the resumed timeline segment.
       if (recordedSoFar > 0) {
-        this.pendingPriorSegments.push({
-          timelineStartMs: this.segmentTimelineStartMs,
-          timelineEndMs: this.segmentTimelineStartMs + recordedSoFar,
-          audioStartMs: this.segmentAudioStartMs,
+        session.pendingPriorSegments.push({
+          timelineStartMs: session.timelineStartMs,
+          timelineEndMs: session.timelineStartMs + recordedSoFar,
+          audioStartMs: session.audioStartMs,
           durationMs: recordedSoFar,
         });
       }
-      this.audioBaseMs = this.segmentAudioStartMs + recordedSoFar;
-      this.segmentAudioStartMs = Math.round(this.audioBaseMs);
-      this.segmentTimelineStartMs = resumedTimelineMs;
-      this.segmentActiveDurationMs = 0;
-      this.segmentStartedWallMs = this.now();
-      this.segmentPaused = false;
-      this.pausedTimelineMs = null;
+      this.audioBaseMs = session.audioStartMs + recordedSoFar;
+      session.audioStartMs = Math.round(this.audioBaseMs);
+      session.timelineStartMs = resumedTimelineMs;
+      session.activeDurationMs = 0;
+      session.startedWallMs = this.now();
+      session.paused = false;
+      session.pausedTimelineMs = null;
     }
 
     try {
       if (
-        this.activeRecorder.state === "paused" &&
-        typeof this.activeRecorder.resume === "function"
+        session.recorder.state === "paused" &&
+        typeof session.recorder.resume === "function"
       ) {
-        this.activeRecorder.resume();
+        session.recorder.resume();
       }
     } catch {
       // Ignore resume errors.
@@ -334,16 +423,20 @@ export class LiveAudioRecorder {
   }
 
   private async stopActiveRecorder(): Promise<void> {
-    const recorder = this.activeRecorder;
-    this.activeRecorder = null;
-    if (!recorder) return;
+    const session = this.activeSession;
+    if (!session) {
+      await this.writeChain;
+      return;
+    }
 
-    const finalDuration = this.currentSegmentDurationMs();
-    this.audioBaseMs = this.segmentAudioStartMs + finalDuration;
-    this.segmentActiveDurationMs = finalDuration;
-    this.segmentStartedWallMs = 0;
-    this.segmentPaused = false;
+    const finalDuration = this.sessionDurationMs(session);
+    this.audioBaseMs = session.audioStartMs + finalDuration;
+    session.activeDurationMs = finalDuration;
+    session.startedWallMs = 0;
+    session.paused = false;
+    session.stopping = true;
 
+    const { recorder } = session;
     if (recorder.state !== "inactive") {
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -351,6 +444,10 @@ export class LiveAudioRecorder {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          session.closed = true;
+          if (this.activeSession === session) {
+            this.activeSession = null;
+          }
           resolve();
         };
         const timer = setTimeout(done, 1500);
@@ -365,12 +462,26 @@ export class LiveAudioRecorder {
           done();
         }
       });
+    } else {
+      session.closed = true;
+      if (this.activeSession === session) {
+        this.activeSession = null;
+      }
     }
     await this.writeChain;
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.stopped = true;
+    this.generation++;
     this.activeStream = null;
-    await this.stopActiveRecorder();
+    const task = this.transitionChain
+      .catch(() => undefined)
+      .then(async () => {
+        await this.stopActiveRecorder();
+        await this.writeChain;
+      });
+    this.transitionChain = task;
+    return task;
   }
 }
