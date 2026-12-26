@@ -23,11 +23,11 @@ export type UseSegmentEditorOptions = {
   /** Return false to disable editing a specific row (e.g. unpersisted live row). */
   canEditSegment?: (segment: Segment) => boolean;
   /**
-   * Returns the authoritative `segments_revision` if known, or `undefined`
-   * when local un-polled saves may have advanced it (so text-based concurrency
-   * checks are used instead).
+   * Optional legacy callback kept for caller compatibility. Single-segment
+   * edits rely on per-segment expected_english / expected_chinese / group
+   * checks rather than classroom-wide segments_revision gating.
    */
-  getExpectedSegmentsRevision: () => number | undefined;
+  getExpectedSegmentsRevision?: () => number | undefined;
   settings: RetranslateSettings;
   /** Optimistically applies an edit scoped to `classroomId` and returns a rollback closure. */
   onApplyOptimistic: (
@@ -43,11 +43,11 @@ export type UseSegmentEditorOptions = {
     result: SegmentEditPatchResult,
   ) => void;
   /**
-   * Refreshes the latest classroom segments and `segments_revision` from the
-   * server after a 409 conflict, returning the fresh segments_revision.
+   * Refreshes the latest classroom segments (or the conflicted segment during
+   * live recording) from the server after a 409 conflict.
    */
-  onRefreshOnConflict: () => Promise<{
-    segmentsRevision: number | undefined;
+  onRefreshOnConflict: (segmentId?: string) => Promise<{
+    segmentsRevision?: number;
     segments: readonly Segment[];
   } | null>;
   /** Called when entering edit mode to cancel in-flight draft translations for the target segment. */
@@ -96,7 +96,6 @@ export function useSegmentEditor(
     showTranslation,
     enabled,
     canEditSegment,
-    getExpectedSegmentsRevision,
     settings,
     onApplyOptimistic,
     onCommitSuccess,
@@ -534,19 +533,12 @@ export function useSegmentEditor(
       }
 
       return persistValues(current, nextEnglish, nextChinese, {
-        expectedSegmentsRevision: getExpectedSegmentsRevision(),
         expectedEnglish: current.originalEnglish,
         expectedChinese: current.originalChinese,
         advance: commitOptions?.advance,
       });
     },
-    [
-      getExpectedSegmentsRevision,
-      onCancelSegmentEdit,
-      onFocusSegment,
-      openEditorFor,
-      persistValues,
-    ],
+    [onCancelSegmentEdit, onFocusSegment, openEditorFor, persistValues],
   );
 
   const retryCommit = useCallback(async (): Promise<boolean> => {
@@ -592,7 +584,7 @@ export function useSegmentEditor(
       activeEditRef.current = refreshingState;
       setActiveEdit(refreshingState);
       try {
-        const refreshed = await onRefreshOnConflict();
+        const refreshed = await onRefreshOnConflict(current.segmentId);
         if (
           classroomIdRef.current !== activeClassroomId ||
           operationEpochRef.current !== epoch
@@ -620,7 +612,6 @@ export function useSegmentEditor(
           error: null,
         };
         return persistValues(updatedEdit, mergedEnglish, mergedChinese, {
-          expectedSegmentsRevision: refreshed.segmentsRevision,
           expectedEnglish: latestSeg.english,
           expectedChinese: latestSeg.chinese,
         });
@@ -698,9 +689,6 @@ export function useSegmentEditor(
         const result = await patchSegment(activeClassroomId, seg.id, {
           english: seg.english,
           chinese: translated,
-          ...(getExpectedSegmentsRevision() !== undefined
-            ? { expected_segments_revision: getExpectedSegmentsRevision() }
-            : {}),
           expected_english: seg.english,
           expected_chinese: seg.chinese,
         });
@@ -738,7 +726,7 @@ export function useSegmentEditor(
       retranslateRef.current = failedPrompt;
       setRetranslatePrompt(failedPrompt);
     }
-  }, [getExpectedSegmentsRevision, onApplyOptimistic, onCommitSuccess]);
+  }, [onApplyOptimistic, onCommitSuccess]);
 
   const dismissRetranslate = useCallback(() => {
     if (retranslateRef.current?.running) return;

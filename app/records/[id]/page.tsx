@@ -70,6 +70,7 @@ import {
   type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
+import { nextLocalSegmentsRevision } from "@/lib/classroom-polling";
 import {
   ClassroomExportController,
   type ExportDeliveryHandler,
@@ -732,12 +733,16 @@ export default function RecordDetail() {
     ) => {
       setData((prev) => {
         if (!prev || prev.classroom.id !== classroomId) return prev;
-        segmentsRevisionRef.current = result.segments_revision;
+        const nextRev = nextLocalSegmentsRevision(
+          prev.classroom.segments_revision,
+          result.segments_revision,
+        );
+        segmentsRevisionRef.current = nextRev;
         return {
           ...prev,
           classroom: {
             ...prev.classroom,
-            segments_revision: result.segments_revision,
+            segments_revision: nextRev,
           },
           segments: applyLocalSegmentEdit(
             prev.segments,
@@ -745,6 +750,7 @@ export default function RecordDetail() {
             result.segment.english,
             result.segment.chinese,
             result.cleared_segment_ids,
+            result.segment.manually_edited ?? true,
           ),
         };
       });
@@ -753,7 +759,12 @@ export default function RecordDetail() {
   );
   const handleSegmentRefreshOnConflict = useCallback(async () => {
     const refreshed = await readFullClassroom(id);
-    segmentsRevisionRef.current = refreshed.classroom.segments_revision ?? 0;
+    const localRev = segmentsRevisionRef.current ?? 0;
+    const fetchedRev = refreshed.classroom.segments_revision ?? 0;
+    if (fetchedRev < localRev) {
+      return null;
+    }
+    segmentsRevisionRef.current = fetchedRev;
     setData((prev) =>
       prev && prev.classroom.id === refreshed.classroom.id
         ? {
@@ -761,7 +772,7 @@ export default function RecordDetail() {
             classroom: {
               ...prev.classroom,
               title: refreshed.classroom.title,
-              segments_revision: refreshed.classroom.segments_revision ?? 0,
+              segments_revision: fetchedRev,
             },
             segments: refreshed.segments,
             analyses: refreshed.analyses,
@@ -770,7 +781,7 @@ export default function RecordDetail() {
         : refreshed,
     );
     return {
-      segmentsRevision: refreshed.classroom.segments_revision ?? 0,
+      segmentsRevision: fetchedRev,
       segments: displaySegments(refreshed.segments),
     };
   }, [id]);
