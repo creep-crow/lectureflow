@@ -16,11 +16,13 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { LiveStatusRegion } from "@/components/live-status-region";
+import { RecoveryBanner } from "@/components/recovery-banner";
 import {
   buildClassroomExport,
   downloadClassroom,
   EXPORT_FORMAT_META,
   printClassroomExport,
+  toRecoveryError,
   type ClassroomExportData,
   type ClassroomExportFormat,
   type ClassroomExportLanguage,
@@ -36,7 +38,6 @@ export type ClassroomExportDialogProps = {
   stale?: boolean;
   defaultFormat?: ClassroomExportFormat;
   defaultLanguage?: ClassroomExportLanguage;
-  onError?: (message: string) => void;
   onDownload?: (
     data: ClassroomExportData,
     options: ClassroomExportOptions,
@@ -45,6 +46,14 @@ export type ClassroomExportDialogProps = {
     data: ClassroomExportData,
     options: ClassroomExportOptions,
   ) => boolean;
+};
+
+type ExportFeedbackAction = "copy" | "download" | "print";
+
+type ExportDialogError = {
+  message: string;
+  source: ExportFeedbackAction;
+  retryFormat?: ClassroomExportFormat;
 };
 
 const FORMAT_ORDER: readonly ClassroomExportFormat[] = [
@@ -67,19 +76,44 @@ const LANGUAGE_OPTIONS: readonly {
 ];
 
 const MAX_PREVIEW_CHARS = 8000;
+const FEEDBACK_DURATION_MS = 2000;
 
-export function ClassroomExportDialog({
-  open,
-  onOpenChange,
+function resolveExportResetKey(data: ClassroomExportData | null): string {
+  if (!data) return "empty";
+  const classroomWithId = data.classroom as ClassroomExportData["classroom"] & {
+    id?: unknown;
+  };
+  if (typeof classroomWithId.id === "string" && classroomWithId.id.length > 0) {
+    return `id:${classroomWithId.id}`;
+  }
+  return `title:${data.classroom.title}`;
+}
+
+type ClassroomExportDialogInnerProps = {
+  data: ClassroomExportData | null;
+  partial?: boolean;
+  stale?: boolean;
+  defaultFormat: ClassroomExportFormat;
+  defaultLanguage: ClassroomExportLanguage;
+  onDownload: (
+    data: ClassroomExportData,
+    options: ClassroomExportOptions,
+  ) => void;
+  onPrint: (
+    data: ClassroomExportData,
+    options: ClassroomExportOptions,
+  ) => boolean;
+};
+
+function ClassroomExportDialogInner({
   data,
   partial,
   stale,
-  defaultFormat = "md",
-  defaultLanguage = "bilingual",
-  onError,
-  onDownload = downloadClassroom,
-  onPrint = printClassroomExport,
-}: ClassroomExportDialogProps) {
+  defaultFormat,
+  defaultLanguage,
+  onDownload,
+  onPrint,
+}: ClassroomExportDialogInnerProps) {
   const [format, setFormat] = useState<ClassroomExportFormat>(defaultFormat);
   const [sections, setSections] = useState<ClassroomExportSections>({
     transcript: true,
@@ -89,15 +123,21 @@ export function ClassroomExportDialog({
   const [language, setLanguage] =
     useState<ClassroomExportLanguage>(defaultLanguage);
   const [includeTimestamps, setIncludeTimestamps] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const [feedback, setFeedback] = useState<ExportFeedbackAction | null>(null);
+  const [dialogError, setDialogError] = useState<ExportDialogError | null>(
+    null,
+  );
   const [announcement, setAnnouncement] = useState("");
 
+  const mountedRef = useRef(true);
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const formatRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const langRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (feedbackTimer.current) {
         clearTimeout(feedbackTimer.current);
         feedbackTimer.current = null;
@@ -162,13 +202,52 @@ export function ClassroomExportDialog({
     }
   }
 
-  function handleOpenChange(nextOpen: boolean) {
-    if (!nextOpen) {
-      clearFeedbackTimer();
-      setCopied(false);
+  function clearTransientFeedback() {
+    clearFeedbackTimer();
+    setFeedback(null);
+    setAnnouncement("");
+  }
+
+  function showTransientFeedback(
+    action: ExportFeedbackAction,
+    message: string,
+  ) {
+    clearFeedbackTimer();
+    setDialogError(null);
+    setFeedback(action);
+    setAnnouncement(message);
+    feedbackTimer.current = setTimeout(() => {
+      if (!mountedRef.current) return;
+      setFeedback(null);
       setAnnouncement("");
-    }
-    onOpenChange(nextOpen);
+      feedbackTimer.current = null;
+    }, FEEDBACK_DURATION_MS);
+  }
+
+  function handleFormatChange(nextFormat: ClassroomExportFormat) {
+    clearTransientFeedback();
+    setFormat(nextFormat);
+  }
+
+  function handleSectionChange(
+    key: keyof ClassroomExportSections,
+    checked: boolean,
+  ) {
+    clearTransientFeedback();
+    setSections((prev) => ({
+      ...prev,
+      [key]: checked,
+    }));
+  }
+
+  function handleLanguageChange(nextLanguage: ClassroomExportLanguage) {
+    clearTransientFeedback();
+    setLanguage(nextLanguage);
+  }
+
+  function handleIncludeTimestampsChange(checked: boolean) {
+    clearTransientFeedback();
+    setIncludeTimestamps(checked);
   }
 
   function handleFormatKeyDown(
@@ -183,7 +262,7 @@ export function ClassroomExportDialog({
     }
     if (nextIndex === null) return;
     event.preventDefault();
-    setFormat(FORMAT_ORDER[nextIndex]);
+    handleFormatChange(FORMAT_ORDER[nextIndex]);
     formatRefs.current[nextIndex]?.focus();
   }
 
@@ -200,7 +279,7 @@ export function ClassroomExportDialog({
     }
     if (nextIndex === null) return;
     event.preventDefault();
-    setLanguage(LANGUAGE_OPTIONS[nextIndex].id);
+    handleLanguageChange(LANGUAGE_OPTIONS[nextIndex].id);
     langRefs.current[nextIndex]?.focus();
   }
 
@@ -208,296 +287,405 @@ export function ClassroomExportDialog({
     if (!built) return;
     try {
       await navigator.clipboard.writeText(built.content);
-      clearFeedbackTimer();
-      setCopied(true);
-      setAnnouncement(`已复制 ${meta.label} 导出内容`);
-      feedbackTimer.current = setTimeout(() => {
-        setCopied(false);
-        setAnnouncement("");
-        feedbackTimer.current = null;
-      }, 2000);
+      if (!mountedRef.current) return;
+      showTransientFeedback("copy", `已复制 ${meta.label} 导出内容`);
     } catch {
-      onError?.("复制未成功，请手动选择预览内容复制。");
+      if (!mountedRef.current) return;
+      clearTransientFeedback();
+      setDialogError({
+        message: "复制未成功，请手动选择预览内容复制。",
+        source: "copy",
+      });
     }
   }
 
-  function handleDownload() {
-    if (!data || !hasAnySection) return;
-    onDownload(data, exportOptions);
-    clearFeedbackTimer();
-    setAnnouncement(`已开始下载 ${built?.filename ?? "导出文件"}`);
-    feedbackTimer.current = setTimeout(() => {
-      setAnnouncement("");
-      feedbackTimer.current = null;
-    }, 2000);
+  function handleDownload(overrideFormat?: ClassroomExportFormat) {
+    const targetFormat = overrideFormat ?? format;
+    const targetMeta = EXPORT_FORMAT_META[targetFormat];
+    const targetSubtitleOnly = targetMeta.subtitleOnly;
+    const targetSections = targetSubtitleOnly
+      ? { transcript: true, notes: false, summaries: false }
+      : sections;
+    const targetHasAnySection =
+      targetSections.transcript ||
+      targetSections.notes ||
+      targetSections.summaries;
+    if (!data || !targetHasAnySection) return;
+
+    const targetOptions: ClassroomExportOptions =
+      overrideFormat && overrideFormat !== format
+        ? {
+            format: targetFormat,
+            sections: targetSections,
+            language,
+            includeTimestamps: targetSubtitleOnly ? true : includeTimestamps,
+            partial: effectivePartial,
+            stale: effectiveStale,
+          }
+        : exportOptions;
+
+    try {
+      onDownload(data, targetOptions);
+      const filename =
+        (overrideFormat && overrideFormat !== format
+          ? buildClassroomExport(data, targetOptions).filename
+          : built?.filename) ?? "导出文件";
+      showTransientFeedback("download", `已开始下载 ${filename}`);
+    } catch (error) {
+      clearTransientFeedback();
+      const recovery = toRecoveryError(
+        error,
+        "下载导出文件失败，请重试或复制预览内容。",
+      );
+      setDialogError({
+        message: recovery.message,
+        source: "download",
+        retryFormat: overrideFormat,
+      });
+    }
   }
 
   function handlePrint() {
     if (!data || !hasAnySection) return;
-    const ok = onPrint(data, exportOptions);
-    if (!ok) {
-      onError?.("未能打开打印窗口，可点击“下载 .html”后使用浏览器打印。");
-      return;
+    try {
+      const ok = onPrint(data, exportOptions);
+      if (!ok) {
+        clearTransientFeedback();
+        setDialogError({
+          message: "未能打开打印窗口，可点击“下载 .html”后使用浏览器打印。",
+          source: "print",
+        });
+        return;
+      }
+      showTransientFeedback("print", "已打开打印 / 导出 PDF 对话框");
+    } catch {
+      clearTransientFeedback();
+      setDialogError({
+        message: "未能打开打印窗口，可点击“下载 .html”后使用浏览器打印。",
+        source: "print",
+      });
     }
-    clearFeedbackTimer();
-    setAnnouncement("已打开打印 / 导出 PDF 对话框");
-    feedbackTimer.current = setTimeout(() => {
-      setAnnouncement("");
-      feedbackTimer.current = null;
-    }, 2000);
   }
 
   const actionsDisabled = !data || !hasAnySection;
+  const errorRetryLabel = dialogError
+    ? dialogError.source === "print"
+      ? "下载 .html"
+      : dialogError.source === "download"
+        ? "重试下载"
+        : "重试复制"
+    : undefined;
+
+  function handleErrorRetry() {
+    if (!dialogError) return;
+    if (dialogError.source === "print") {
+      handleDownload("html");
+    } else if (dialogError.source === "download") {
+      handleDownload(dialogError.retryFormat);
+    } else {
+      void handleCopy();
+    }
+  }
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="export-dialog">
-        <div className="export-dialog-header">
-          <DialogTitle className="export-dialog-title">导出课堂内容</DialogTitle>
-          <DialogDescription className="export-dialog-desc">
-            {data?.classroom.title
-              ? `选择格式与内容范围导出「${data.classroom.title}」`
-              : "选择格式与内容范围导出当前课堂"}
-          </DialogDescription>
-        </div>
+    <>
+      <div className="export-dialog-header">
+        <DialogTitle className="export-dialog-title">导出课堂内容</DialogTitle>
+        <DialogDescription className="export-dialog-desc">
+          {data?.classroom.title
+            ? `选择格式与内容范围导出「${data.classroom.title}」`
+            : "选择格式与内容范围导出当前课堂"}
+        </DialogDescription>
+      </div>
 
-        <div className="export-dialog-body">
-          {effectivePartial && data && (
-            <div className="export-partial-banner" role="status">
-              <AlertTriangle size={15} aria-hidden="true" />
-              <span>
-                课堂转写尚未完整读取，以下仅导出已加载的前 {data.segments.length}{" "}
-                段原文。
-              </span>
-            </div>
-          )}
-          {effectiveStale && data && (
-            <div className="export-partial-banner" role="status">
-              <AlertTriangle size={15} aria-hidden="true" />
-              <span>
-                导出前同步最新课堂数据失败，以下内容为当前本地快照，可能不是最新版本。
-              </span>
-            </div>
-          )}
-
-          <section className="export-field">
-            <span className="export-field-label" id="export-format-label">
-              导出格式
+      <div className="export-dialog-body">
+        <RecoveryBanner
+          error={dialogError ? { message: dialogError.message } : null}
+          className="dialog-error-banner"
+          retryLabel={errorRetryLabel}
+          retryDisabled={actionsDisabled}
+          onRetry={dialogError ? handleErrorRetry : undefined}
+          onDismiss={() => setDialogError(null)}
+        />
+        {effectivePartial && data && (
+          <div className="export-partial-banner" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              课堂转写尚未完整读取，以下仅导出已加载的前 {data.segments.length}{" "}
+              段原文。
             </span>
-            <div
-              className="export-format-chips"
-              role="radiogroup"
-              aria-labelledby="export-format-label"
-            >
-              {FORMAT_ORDER.map((fmt, index) => {
-                const selected = format === fmt;
-                return (
-                  <button
-                    key={fmt}
-                    ref={(el) => {
-                      formatRefs.current[index] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
-                    className={
-                      "export-format-chip" + (selected ? " is-selected" : "")
-                    }
-                    onClick={() => setFormat(fmt)}
-                    onKeyDown={(event) => handleFormatKeyDown(event, index)}
-                  >
-                    {EXPORT_FORMAT_META[fmt].label}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+          </div>
+        )}
+        {effectiveStale && data && (
+          <div className="export-partial-banner" role="status">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              导出前同步最新课堂数据失败，以下内容为当前本地快照，可能不是最新版本。
+            </span>
+          </div>
+        )}
 
-          <section className="export-field">
-            <div className="export-field-label-row">
-              <span className="export-field-label">包含内容</span>
-              {subtitleOnly && (
-                <span className="export-field-hint">字幕格式仅导出课堂原文</span>
-              )}
-            </div>
-            <div className="export-sections">
-              <label className="export-checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={effectiveSections.transcript}
-                  disabled={subtitleOnly}
-                  onChange={(event) =>
-                    setSections((prev) => ({
-                      ...prev,
-                      transcript: event.target.checked,
-                    }))
+        <section className="export-field">
+          <span className="export-field-label" id="export-format-label">
+            导出格式
+          </span>
+          <div
+            className="export-format-chips"
+            role="radiogroup"
+            aria-labelledby="export-format-label"
+          >
+            {FORMAT_ORDER.map((fmt, index) => {
+              const selected = format === fmt;
+              return (
+                <button
+                  key={fmt}
+                  ref={(el) => {
+                    formatRefs.current[index] = el;
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  tabIndex={selected ? 0 : -1}
+                  className={
+                    "export-format-chip" + (selected ? " is-selected" : "")
                   }
-                />
-                <span>课堂原文</span>
-              </label>
-              <label
-                className={
-                  "export-checkbox-label" +
-                  (subtitleOnly ? " is-disabled" : "")
-                }
-              >
-                <input
-                  type="checkbox"
-                  checked={effectiveSections.notes}
-                  disabled={subtitleOnly}
-                  onChange={(event) =>
-                    setSections((prev) => ({
-                      ...prev,
-                      notes: event.target.checked,
-                    }))
-                  }
-                />
-                <span>我的笔记</span>
-              </label>
-              <label
-                className={
-                  "export-checkbox-label" +
-                  (subtitleOnly ? " is-disabled" : "")
-                }
-              >
-                <input
-                  type="checkbox"
-                  checked={effectiveSections.summaries}
-                  disabled={subtitleOnly}
-                  onChange={(event) =>
-                    setSections((prev) => ({
-                      ...prev,
-                      summaries: event.target.checked,
-                    }))
-                  }
-                />
-                <span>AI 总结</span>
-              </label>
-            </div>
-            {!hasAnySection && (
-              <p className="export-validation-hint" role="alert">
-                请至少选择一项要导出的内容。
-              </p>
+                  onClick={() => handleFormatChange(fmt)}
+                  onKeyDown={(event) => handleFormatKeyDown(event, index)}
+                >
+                  {EXPORT_FORMAT_META[fmt].label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="export-field">
+          <div className="export-field-label-row">
+            <span className="export-field-label">包含内容</span>
+            {subtitleOnly && (
+              <span className="export-field-hint">字幕格式仅导出课堂原文</span>
             )}
-          </section>
-
-          <div className="export-controls-row">
-            <div
-              className="export-segmented"
-              role="radiogroup"
-              aria-label="导出语言"
-            >
-              {LANGUAGE_OPTIONS.map((option, index) => {
-                const selected = language === option.id;
-                return (
-                  <button
-                    key={option.id}
-                    ref={(el) => {
-                      langRefs.current[index] = el;
-                    }}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    tabIndex={selected ? 0 : -1}
-                    className={
-                      "export-segmented-btn" + (selected ? " is-selected" : "")
-                    }
-                    onClick={() => setLanguage(option.id)}
-                    onKeyDown={(event) => handleLangKeyDown(event, index)}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-
+          </div>
+          <div className="export-sections">
+            <label className="export-checkbox-label">
+              <input
+                type="checkbox"
+                checked={effectiveSections.transcript}
+                disabled={subtitleOnly}
+                onChange={(event) =>
+                  handleSectionChange("transcript", event.target.checked)
+                }
+              />
+              <span>课堂原文</span>
+            </label>
             <label
               className={
-                "export-timestamp-toggle" +
+                "export-checkbox-label" +
                 (subtitleOnly ? " is-disabled" : "")
               }
             >
-              <span>包含时间戳</span>
-              <Switch
-                checked={subtitleOnly ? true : includeTimestamps}
+              <input
+                type="checkbox"
+                checked={effectiveSections.notes}
                 disabled={subtitleOnly}
-                onCheckedChange={setIncludeTimestamps}
+                onChange={(event) =>
+                  handleSectionChange("notes", event.target.checked)
+                }
               />
+              <span>我的笔记</span>
+            </label>
+            <label
+              className={
+                "export-checkbox-label" +
+                (subtitleOnly ? " is-disabled" : "")
+              }
+            >
+              <input
+                type="checkbox"
+                checked={effectiveSections.summaries}
+                disabled={subtitleOnly}
+                onChange={(event) =>
+                  handleSectionChange("summaries", event.target.checked)
+                }
+              />
+              <span>AI 总结</span>
             </label>
           </div>
+          {!hasAnySection && (
+            <p className="export-validation-hint" role="alert">
+              请至少选择一项要导出的内容。
+            </p>
+          )}
+        </section>
 
-          <section className="export-field">
-            <div className="export-preview-header">
-              <span className="export-field-label">导出预览</span>
-              <span className="export-preview-ext">
-                {format === "html" ? "PDF / .html" : `.${meta.extension}`}
-              </span>
-            </div>
-            <pre
-              className="export-preview-box"
-              tabIndex={0}
-              aria-label="导出内容预览"
-            >
-              {previewText || "暂无可预览内容。"}
-            </pre>
-          </section>
+        <div className="export-controls-row">
+          <div
+            className="export-segmented"
+            role="radiogroup"
+            aria-label="导出语言"
+          >
+            {LANGUAGE_OPTIONS.map((option, index) => {
+              const selected = language === option.id;
+              return (
+                <button
+                  key={option.id}
+                  ref={(el) => {
+                    langRefs.current[index] = el;
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  tabIndex={selected ? 0 : -1}
+                  className={
+                    "export-segmented-btn" + (selected ? " is-selected" : "")
+                  }
+                  onClick={() => handleLanguageChange(option.id)}
+                  onKeyDown={(event) => handleLangKeyDown(event, index)}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <label
+            className={
+              "export-timestamp-toggle" +
+              (subtitleOnly ? " is-disabled" : "")
+            }
+          >
+            <span>包含时间戳</span>
+            <Switch
+              checked={subtitleOnly ? true : includeTimestamps}
+              disabled={subtitleOnly}
+              onCheckedChange={handleIncludeTimestampsChange}
+            />
+          </label>
         </div>
 
-        <div className="export-dialog-footer">
-          <button
-            type="button"
-            className="outline-btn export-copy-btn"
-            disabled={actionsDisabled}
-            onClick={() => void handleCopy()}
+        <section className="export-field">
+          <div className="export-preview-header">
+            <span className="export-field-label">导出预览</span>
+            <span className="export-preview-ext">
+              {format === "html" ? "PDF / .html" : `.${meta.extension}`}
+            </span>
+          </div>
+          <pre
+            className="export-preview-box"
+            tabIndex={0}
+            aria-label="导出内容预览"
           >
-            {copied ? (
-              <Check size={15} aria-hidden="true" />
-            ) : (
-              <Copy size={15} aria-hidden="true" />
-            )}
-            <span>{copied ? "已复制" : "复制内容"}</span>
-          </button>
+            {previewText || "暂无可预览内容。"}
+          </pre>
+        </section>
+      </div>
 
-          <div className="export-footer-primary">
-            {format === "html" ? (
-              <>
-                <button
-                  type="button"
-                  className="outline-btn"
-                  disabled={actionsDisabled}
-                  onClick={handleDownload}
-                >
+      <div className="export-dialog-footer">
+        <button
+          type="button"
+          className="outline-btn export-copy-btn"
+          disabled={actionsDisabled}
+          onClick={() => void handleCopy()}
+        >
+          {feedback === "copy" ? (
+            <Check size={15} aria-hidden="true" />
+          ) : (
+            <Copy size={15} aria-hidden="true" />
+          )}
+          <span>{feedback === "copy" ? "已复制" : "复制内容"}</span>
+        </button>
+
+        <div className="export-footer-primary">
+          {format === "html" ? (
+            <>
+              <button
+                type="button"
+                className="outline-btn"
+                disabled={actionsDisabled}
+                onClick={() => handleDownload()}
+              >
+                {feedback === "download" ? (
+                  <Check size={15} aria-hidden="true" />
+                ) : (
                   <Download size={15} aria-hidden="true" />
-                  <span>下载 .html</span>
-                </button>
-                <button
-                  type="button"
-                  className="primary-btn"
-                  disabled={actionsDisabled}
-                  onClick={handlePrint}
-                >
-                  <Printer size={15} aria-hidden="true" />
-                  <span>打印 / 导出 PDF</span>
-                </button>
-              </>
-            ) : (
+                )}
+                <span>
+                  {feedback === "download" ? "已开始下载" : "下载 .html"}
+                </span>
+              </button>
               <button
                 type="button"
                 className="primary-btn"
                 disabled={actionsDisabled}
-                onClick={handleDownload}
+                onClick={handlePrint}
               >
-                <Download size={15} aria-hidden="true" />
-                <span>下载 .{meta.extension} 文件</span>
+                {feedback === "print" ? (
+                  <Check size={15} aria-hidden="true" />
+                ) : (
+                  <Printer size={15} aria-hidden="true" />
+                )}
+                <span>
+                  {feedback === "print" ? "已打开打印" : "打印 / 导出 PDF"}
+                </span>
               </button>
-            )}
-          </div>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={actionsDisabled}
+              onClick={() => handleDownload()}
+            >
+              {feedback === "download" ? (
+                <Check size={15} aria-hidden="true" />
+              ) : (
+                <Download size={15} aria-hidden="true" />
+              )}
+              <span>
+                {feedback === "download"
+                  ? "已开始下载"
+                  : `下载 .${meta.extension} 文件`}
+              </span>
+            </button>
+          )}
         </div>
+      </div>
 
-        <LiveStatusRegion as="div" className="sr-only">
-          {announcement}
-        </LiveStatusRegion>
+      <LiveStatusRegion as="div" className="sr-only">
+        {announcement}
+      </LiveStatusRegion>
+    </>
+  );
+}
+
+export function ClassroomExportDialog({
+  open,
+  onOpenChange,
+  data,
+  partial,
+  stale,
+  defaultFormat = "md",
+  defaultLanguage = "bilingual",
+  onDownload = downloadClassroom,
+  onPrint = printClassroomExport,
+}: ClassroomExportDialogProps) {
+  const resetKey = resolveExportResetKey(data);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="export-dialog">
+        {open ? (
+          <ClassroomExportDialogInner
+            key={resetKey}
+            data={data}
+            partial={partial}
+            stale={stale}
+            defaultFormat={defaultFormat}
+            defaultLanguage={defaultLanguage}
+            onDownload={onDownload}
+            onPrint={onPrint}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

@@ -880,7 +880,6 @@ export default function RecordsPage() {
           if (!open) setExportData(null);
         }}
         data={exportData}
-        onError={(message) => setError({ message })}
       />
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <DialogContent className="settings-dialog">
