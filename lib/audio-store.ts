@@ -395,11 +395,12 @@ export function createClassroomAudioStore(options?: {
 }): ClassroomAudioStore {
   const explicitFactory =
     options && "indexedDB" in options ? (options.indexedDB ?? null) : undefined;
-  const getFactory = (): IDBFactory | null => {
+  const getFactory = (throwOnError = false): IDBFactory | null => {
     if (explicitFactory !== undefined) return explicitFactory;
     try {
-      return typeof indexedDB !== "undefined" ? indexedDB : null;
-    } catch {
+      return typeof indexedDB !== "undefined" && indexedDB ? indexedDB : null;
+    } catch (err) {
+      if (throwOnError) throw err;
       return null;
     }
   };
@@ -414,12 +415,14 @@ export function createClassroomAudioStore(options?: {
     }
   };
 
-  const getDbEntry = async (): Promise<{
+  const getDbEntry = async (opts?: {
+    throwOnFactoryError?: boolean;
+  }): Promise<{
     db: IDBDatabase;
     promise: Promise<IDBDatabase>;
   } | null> => {
     if (closed) return null;
-    const factory = getFactory();
+    const factory = getFactory(opts?.throwOnFactoryError);
     if (!factory) return null;
     if (!dbPromise) {
       let currentPromise: Promise<IDBDatabase> | null = null;
@@ -440,18 +443,12 @@ export function createClassroomAudioStore(options?: {
   async function withDb<T>(
     operation: (db: IDBDatabase) => Promise<T>,
     onUnavailable: () => T,
-    options?: { ignoreOpenError?: boolean },
+    opts?: { throwOnFactoryError?: boolean },
   ): Promise<T> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      let entry: { db: IDBDatabase; promise: Promise<IDBDatabase> } | null;
-      try {
-        entry = await getDbEntry();
-      } catch (err) {
-        if (options?.ignoreOpenError) {
-          return onUnavailable();
-        }
-        throw err;
-      }
+      const entry = await getDbEntry({
+        throwOnFactoryError: opts?.throwOnFactoryError,
+      });
       if (!entry) return onUnavailable();
       try {
         return await operation(entry.db);
@@ -785,7 +782,7 @@ export function createClassroomAudioStore(options?: {
           await transactionDone(tx);
         },
         () => undefined,
-        { ignoreOpenError: true },
+        { throwOnFactoryError: true },
       );
     },
 
@@ -1049,4 +1046,79 @@ export function getClassroomAudioStore(): ClassroomAudioStore {
     sharedStore = createClassroomAudioStore();
   }
   return sharedStore;
+}
+
+export type LocalAudioCleanupFailure = {
+  classroomId: string;
+  classroomTitle: string;
+  detail?: string;
+};
+
+export type LocalAudioCleanupResult = {
+  audioCleanupFailure: LocalAudioCleanupFailure | null;
+};
+
+function extractAudioCleanupErrorDetail(err: unknown): string | undefined {
+  if (err instanceof Error) {
+    const name = err.name && err.name !== "Error" ? err.name : "";
+    const msg = err.message?.trim() ?? "";
+    if (name && msg && !msg.includes(name)) return `${name}: ${msg}`;
+    return msg || name || undefined;
+  }
+  if (err && typeof err === "object") {
+    const obj = err as { name?: unknown; message?: unknown };
+    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+    const msg = typeof obj.message === "string" ? obj.message.trim() : "";
+    if (name && msg && !msg.includes(name)) return `${name}: ${msg}`;
+    return msg || name || undefined;
+  }
+  return undefined;
+}
+
+export function formatLocalAudioCleanupError(
+  failure: LocalAudioCleanupFailure,
+): string {
+  const reason = failure.detail ? `（${failure.detail}）` : "";
+  return `「${failure.classroomTitle}」已移入回收站，但本地音频未能清除${reason}，录音可能仍占用浏览器存储空间。请恢复存储访问权限后点击重试。`;
+}
+
+export async function retryLocalAudioCleanup(params: {
+  classroomId: string;
+  classroomTitle: string;
+  audioStore: Pick<ClassroomAudioStore, "deleteClassroomAudio">;
+}): Promise<LocalAudioCleanupResult> {
+  try {
+    await params.audioStore.deleteClassroomAudio(params.classroomId);
+    return { audioCleanupFailure: null };
+  } catch (err) {
+    return {
+      audioCleanupFailure: {
+        classroomId: params.classroomId,
+        classroomTitle: params.classroomTitle,
+        detail: extractAudioCleanupErrorDetail(err),
+      },
+    };
+  }
+}
+
+export async function trashClassroomAndClearLocalAudio(params: {
+  classroomId: string;
+  classroomTitle: string;
+  deleteRemote: () => Promise<unknown>;
+  quarantineJournal?: () => Promise<void>;
+  audioStore: Pick<ClassroomAudioStore, "deleteClassroomAudio">;
+}): Promise<LocalAudioCleanupResult> {
+  await params.deleteRemote();
+  if (params.quarantineJournal) {
+    try {
+      await params.quarantineJournal();
+    } catch {
+      // Best-effort local journal cleanup after server soft-delete succeeds.
+    }
+  }
+  return retryLocalAudioCleanup({
+    classroomId: params.classroomId,
+    classroomTitle: params.classroomTitle,
+    audioStore: params.audioStore,
+  });
 }
