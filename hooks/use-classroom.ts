@@ -244,6 +244,9 @@ export function useClassroom() {
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
     [refining, setRefining] = useState(false),
+    [refiningSegmentIds, setRefiningSegmentIds] = useState<ReadonlySet<string>>(
+      () => new Set(),
+    ),
     [streamCharacters, setStreamCharacters] = useState(0),
     [thinkingActive, setThinkingActive] = useState(false),
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
@@ -934,8 +937,8 @@ export function useClassroom() {
       ),
     [flush],
   );
-  const markSegmentEdited = useCallback(
-    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+  const collectAffectedEditIds = useCallback(
+    (anchorId: string, clearedIds?: readonly string[]) => {
       const affected = new Set<string>([anchorId]);
       if (clearedIds) {
         for (const id of clearedIds) affected.add(id);
@@ -946,6 +949,13 @@ export function useClassroom() {
           affected.add(memberId);
         }
       }
+      return [...affected];
+    },
+    [],
+  );
+  const markSegmentEdited = useCallback(
+    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+      const affected = collectAffectedEditIds(anchorId, clearedIds);
       for (const segId of affected) {
         const key = `${classroomId}:${segId}`;
         segmentEditRevisionRef.current.set(
@@ -955,7 +965,7 @@ export function useClassroom() {
       }
       if (semantic.current && semanticId.current === classroomId) {
         const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
-        const invalidated = semantic.current.invalidate?.([...affected]);
+        const invalidated = semantic.current.invalidate?.(affected);
         if (Array.isArray(invalidated)) {
           return invalidated.includes(anchorId);
         }
@@ -963,7 +973,7 @@ export function useClassroom() {
       }
       return false;
     },
-    [],
+    [collectAffectedEditIds],
   );
   const appendForTranslation = useCallback(
     (
@@ -1038,12 +1048,15 @@ export function useClassroom() {
           }
         },
         onRefined: async (window, groups) => {
+          const translator = semantic.current;
+          const windowIds = window.expected.map((r) => r.id);
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
-          const included = new Set(window.expected.map((r) => r.id));
+          const included = new Set(windowIds);
           // Wait for initial translations to be saved; never re-upload stale prior groups.
           if (
             !(await drainSaves(
@@ -1056,6 +1069,7 @@ export function useClassroom() {
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
@@ -1068,6 +1082,7 @@ export function useClassroom() {
           );
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           ) {
             if (currentRef.current?.id === id) {
@@ -1090,6 +1105,17 @@ export function useClassroom() {
           setTranslationPending(pendingRef.current);
           setDraftPending(count);
           setRefining(polishing);
+          const activeRefiningIds =
+            semantic.current?.getRefiningIds?.() ?? new Set<string>();
+          setRefiningSegmentIds((prev) => {
+            if (
+              prev.size === activeRefiningIds.size &&
+              [...activeRefiningIds].every((segId) => prev.has(segId))
+            ) {
+              return prev;
+            }
+            return new Set(activeRefiningIds);
+          });
           if (!pendingRef.current) setThinkingActive(false);
         },
         onError: (message, ids, stage) => {
@@ -1150,6 +1176,7 @@ export function useClassroom() {
     setTranslationPending(0);
     setDraftPending(0);
     setRefining(false);
+    setRefiningSegmentIds((prev) => (prev.size === 0 ? prev : new Set()));
     setStreamCharacters(0);
     setThinkingActive(false);
   }
@@ -3018,7 +3045,14 @@ export function useClassroom() {
       if (demoRef.current || currentRef.current?.id !== classroomId) {
         return () => {};
       }
-      const translatorAtApply = semantic.current;
+      const translatorAtApply =
+        semantic.current && semanticId.current === classroomId
+          ? semantic.current
+          : null;
+      const affectedIds = collectAffectedEditIds(anchorId, clearedIds);
+      const newlyPinnedIds = translatorAtApply
+        ? affectedIds.filter((segId) => !translatorAtApply.isPinned?.(segId))
+        : [];
       const cancelledActiveDraft = markSegmentEdited(
         classroomId,
         anchorId,
@@ -3027,6 +3061,13 @@ export function useClassroom() {
       const editKey = `${classroomId}:${anchorId}`;
       const editRevisionAtApply =
         segmentEditRevisionRef.current.get(editKey) ?? 0;
+      const editRevisionsAtApply = new Map<string, number>();
+      for (const segId of newlyPinnedIds) {
+        editRevisionsAtApply.set(
+          segId,
+          segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ?? 0,
+        );
+      }
       let patch: SegmentEditOptimisticPatch | null = null;
       updateSegments((rows) => {
         const applied = applyOptimisticSegmentEdit(
@@ -3045,6 +3086,21 @@ export function useClassroom() {
         if (rolledBack || !patch) return;
         rolledBack = true;
         if (demoRef.current || currentRef.current?.id !== classroomId) return;
+        if (
+          translatorAtApply &&
+          semantic.current === translatorAtApply &&
+          semanticId.current === classroomId &&
+          newlyPinnedIds.length
+        ) {
+          const toRelease = newlyPinnedIds.filter(
+            (segId) =>
+              (segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ??
+                0) === (editRevisionsAtApply.get(segId) ?? 0),
+          );
+          if (toRelease.length) {
+            translatorAtApply.unpin?.(toRelease);
+          }
+        }
         const appliedPatch = patch;
         updateSegments((rows) => {
           const reverted = revertOptimisticSegmentEdit(
@@ -3079,7 +3135,7 @@ export function useClassroom() {
         });
       };
     },
-    [markSegmentEdited, updateSegments],
+    [collectAffectedEditIds, markSegmentEdited, updateSegments],
   );
   const commitSegmentEditResult = useCallback(
     (classroomId: string, result: SegmentEditPatchResult) => {
@@ -3191,6 +3247,7 @@ export function useClassroom() {
     translationPending,
     draftPending,
     refining,
+    refiningSegmentIds,
     unpersistedSegmentIds,
     getExpectedSegmentsRevisionForEdit,
     applySegmentEditOptimistic,

@@ -15,6 +15,7 @@ import {
 } from "@/lib/audio-store";
 import {
   buildAudioDownloadItems,
+  buildAudioTimelineIndex,
   findActiveSegmentId,
   nextPlaybackSpeed,
   playbackPositionToTimelineMs,
@@ -22,9 +23,18 @@ import {
   timelineMsToPlaybackPosition,
   totalAudioDurationMs,
   virtualAudioMsToSessionPosition,
+  type AudioTimelineIndex,
   type PlaybackSpeed,
 } from "@/lib/audio-timeline";
 import type { Segment } from "@/lib/classroom-types";
+
+export type PlaybackTimeStore = {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+  getServerSnapshot: () => number;
+};
+
+const EMPTY_TIMELINE_INDEX = buildAudioTimelineIndex([]);
 
 type PendingSeek = {
   sessionIndex: number;
@@ -409,8 +419,9 @@ export function useRecordAudioPlayer({
   );
   const [currentSessionIndex, setCurrentSessionIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [currentAudioMs, setCurrentAudioMs] = useState(0);
-  const [activeTimelineMs, setActiveTimelineMs] = useState<number | null>(null);
+  const [activeAudioSegmentId, setActiveAudioSegmentId] = useState<string | null>(
+    null,
+  );
   const [mediaDurationMs, setMediaDurationMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState<PlaybackSpeed>(1);
   const [deleting, setDeleting] = useState(false);
@@ -423,10 +434,52 @@ export function useRecordAudioPlayer({
   const pendingSeekRef = useRef<PendingSeek | null>(null);
   const urlsRef = useRef<Map<number, string>>(new Map());
   const audioDataRef = useRef<LoadedClassroomAudio | null>(null);
+  const timelineIndexRef = useRef<AudioTimelineIndex>(EMPTY_TIMELINE_INDEX);
   const currentSessionIndexRef = useRef(0);
   const currentAudioMsRef = useRef(0);
+  const activeTimelineMsRef = useRef<number | null>(null);
+  const segmentsRef = useRef(segments);
   const playbackRateRef = useRef<PlaybackSpeed>(1);
   const playbackErrorRef = useRef<AudioPlaybackError | null>(null);
+  const playbackTimeListenersRef = useRef<Set<() => void>>(new Set());
+
+  const setPlaybackTimeMs = useCallback((nextMs: number) => {
+    currentAudioMsRef.current = nextMs;
+    for (const listener of playbackTimeListenersRef.current) {
+      listener();
+    }
+  }, []);
+
+  const playbackTimeStore = useMemo<PlaybackTimeStore>(
+    () => ({
+      subscribe(listener) {
+        playbackTimeListenersRef.current.add(listener);
+        return () => {
+          playbackTimeListenersRef.current.delete(listener);
+        };
+      },
+      getSnapshot() {
+        return currentAudioMsRef.current;
+      },
+      getServerSnapshot() {
+        return 0;
+      },
+    }),
+    [],
+  );
+
+  const updateActiveSegmentForTimelineMs = useCallback(
+    (timelineMs: number | null) => {
+      activeTimelineMsRef.current = timelineMs;
+      if (timelineMs === null) {
+        setActiveAudioSegmentId((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const nextId = findActiveSegmentId(segmentsRef.current, timelineMs);
+      setActiveAudioSegmentId((prev) => (prev === nextId ? prev : nextId));
+    },
+    [],
+  );
 
   const revokeAllUrls = useCallback(() => {
     for (const url of urlsRef.current.values()) {
@@ -443,11 +496,13 @@ export function useRecordAudioPlayer({
     (loaded: LoadedClassroomAudio | null) => {
       revokeAllUrls();
       audioDataRef.current = loaded;
+      timelineIndexRef.current = buildAudioTimelineIndex(
+        loaded?.meta.timelineSegments ?? [],
+      );
       setAudioData(loaded);
       setPlaying(false);
-      setCurrentAudioMs(0);
-      currentAudioMsRef.current = 0;
-      setActiveTimelineMs(null);
+      setPlaybackTimeMs(0);
+      updateActiveSegmentForTimelineMs(null);
       pendingSeekRef.current = null;
       playbackErrorRef.current = null;
       setPlaybackError(null);
@@ -475,7 +530,7 @@ export function useRecordAudioPlayer({
         ),
       );
     },
-    [revokeAllUrls],
+    [revokeAllUrls, setPlaybackTimeMs, updateActiveSegmentForTimelineMs],
   );
 
   useEffect(() => {
@@ -512,16 +567,12 @@ export function useRecordAudioPlayer({
     durationMsRef.current = durationMs;
   }, [durationMs]);
 
-  const sessionBaseAudioMs = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const seg of timelineSegments) {
-      const existing = map.get(seg.sessionIndex);
-      if (existing === undefined || seg.audioStartMs < existing) {
-        map.set(seg.sessionIndex, seg.audioStartMs);
-      }
+  useEffect(() => {
+    segmentsRef.current = segments;
+    if (activeTimelineMsRef.current !== null) {
+      updateActiveSegmentForTimelineMs(activeTimelineMsRef.current);
     }
-    return map;
-  }, [timelineSegments]);
+  }, [segments, updateActiveSegmentForTimelineMs]);
 
   const currentSrc = sessionUrls.get(currentSessionIndex) ?? "";
   const hasAudio = Boolean(audioData && audioData.sessions.length > 0 && currentSrc);
@@ -596,9 +647,8 @@ export function useRecordAudioPlayer({
       timelineMs: number,
       autoPlay: boolean,
     ) => {
-      currentAudioMsRef.current = virtualAudioMs;
-      setCurrentAudioMs(virtualAudioMs);
-      setActiveTimelineMs(timelineMs);
+      setPlaybackTimeMs(virtualAudioMs);
+      updateActiveSegmentForTimelineMs(timelineMs);
 
       const el = audioRef.current;
       if (
@@ -627,7 +677,7 @@ export function useRecordAudioPlayer({
         attemptPlay(el);
       }
     },
-    [audioRef, attemptPlay],
+    [audioRef, attemptPlay, setPlaybackTimeMs, updateActiveSegmentForTimelineMs],
   );
 
   const seekToTimelineMs = useCallback(
@@ -660,7 +710,7 @@ export function useRecordAudioPlayer({
       const timelineMs = playbackPositionToTimelineMs(
         pos.sessionIndex,
         pos.sessionOffsetMs,
-        segs,
+        timelineIndexRef.current,
       );
       const shouldAutoPlay =
         options?.autoPlay ?? Boolean(audioRef.current && !audioRef.current.paused);
@@ -810,17 +860,18 @@ export function useRecordAudioPlayer({
     const loaded = audioDataRef.current;
     if (!el || !loaded) return;
     const localMs = Math.max(0, Math.round(el.currentTime * 1000));
-    const baseMs = sessionBaseAudioMs.get(currentSessionIndexRef.current) ?? 0;
+    const sessionIndex = currentSessionIndexRef.current;
+    const index = timelineIndexRef.current;
+    const baseMs = index.sessionBaseAudioMs.get(sessionIndex) ?? 0;
     const virtualMs = baseMs + localMs;
-    currentAudioMsRef.current = virtualMs;
-    setCurrentAudioMs(virtualMs);
+    setPlaybackTimeMs(virtualMs);
     const timelineMs = playbackPositionToTimelineMs(
-      currentSessionIndexRef.current,
+      sessionIndex,
       localMs,
-      loaded.meta.timelineSegments,
+      index,
     );
-    setActiveTimelineMs(timelineMs);
-  }, [audioRef, sessionBaseAudioMs]);
+    updateActiveSegmentForTimelineMs(timelineMs);
+  }, [audioRef, setPlaybackTimeMs, updateActiveSegmentForTimelineMs]);
 
   const syncFiniteElementDuration = useCallback(
     (el: HTMLAudioElement, loaded: LoadedClassroomAudio) => {
@@ -839,6 +890,9 @@ export function useRecordAudioPlayer({
           meta: updatedMeta,
         };
         audioDataRef.current = nextLoaded;
+        timelineIndexRef.current = buildAudioTimelineIndex(
+          updatedMeta.timelineSegments,
+        );
         setAudioData(nextLoaded);
         void getClassroomAudioStore().updateSessionDuration?.(
           classroomId,
@@ -847,11 +901,12 @@ export function useRecordAudioPlayer({
         );
         setMediaDurationMs((prev) => Math.max(prev, updatedMeta.durationMs));
       } else {
-        const baseMs = sessionBaseAudioMs.get(sessionIndex) ?? 0;
+        const baseMs =
+          timelineIndexRef.current.sessionBaseAudioMs.get(sessionIndex) ?? 0;
         setMediaDurationMs((prev) => Math.max(prev, baseMs + sessionMs));
       }
     },
-    [classroomId, sessionBaseAudioMs],
+    [classroomId],
   );
 
   const handleLoadedMetadata = useCallback(() => {
@@ -888,10 +943,21 @@ export function useRecordAudioPlayer({
       };
       currentSessionIndexRef.current = nextSession.sessionIndex;
       setCurrentSessionIndex(nextSession.sessionIndex);
+      const index = timelineIndexRef.current;
+      const nextBaseMs =
+        index.sessionBaseAudioMs.get(nextSession.sessionIndex) ??
+        currentAudioMsRef.current;
+      setPlaybackTimeMs(nextBaseMs);
+      const nextTimelineMs = playbackPositionToTimelineMs(
+        nextSession.sessionIndex,
+        0,
+        index,
+      );
+      updateActiveSegmentForTimelineMs(nextTimelineMs);
       return;
     }
     setPlaying(false);
-  }, []);
+  }, [setPlaybackTimeMs, updateActiveSegmentForTimelineMs]);
 
   const handleAudioError = useCallback(
     (event?: {
@@ -939,12 +1005,31 @@ export function useRecordAudioPlayer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasAudio, togglePlay, skipSeconds]);
 
-  const activeAudioSegmentId = useMemo(
-    () =>
-      hasAudio && activeTimelineMs !== null
-        ? findActiveSegmentId(segments, activeTimelineMs)
-        : null,
-    [hasAudio, segments, activeTimelineMs],
+  const handlePause = useCallback(() => {
+    setPlaying(false);
+  }, []);
+
+  const audioHandlers = useMemo(
+    () => ({
+      onTimeUpdate: handleTimeUpdate,
+      onLoadedMetadata: handleLoadedMetadata,
+      onDurationChange: handleDurationChange,
+      onCanPlay: applyPendingSeek,
+      onPlay: handlePlay,
+      onPause: handlePause,
+      onEnded: handleEnded,
+      onError: handleAudioError,
+    }),
+    [
+      handleTimeUpdate,
+      handleLoadedMetadata,
+      handleDurationChange,
+      applyPendingSeek,
+      handlePlay,
+      handlePause,
+      handleEnded,
+      handleAudioError,
+    ],
   );
 
   return {
@@ -953,10 +1038,10 @@ export function useRecordAudioPlayer({
     sessionCount: audioData?.sessions.length ?? 0,
     currentSrc,
     playing,
-    currentAudioMs,
+    playbackTimeStore,
     durationMs,
     playbackRate,
-    activeAudioSegmentId,
+    activeAudioSegmentId: hasAudio ? activeAudioSegmentId : null,
     deleting,
     attaching,
     warning,
@@ -971,15 +1056,6 @@ export function useRecordAudioPlayer({
     downloadAudio,
     deleteAudio,
     attachLocalFile,
-    audioHandlers: {
-      onTimeUpdate: handleTimeUpdate,
-      onLoadedMetadata: handleLoadedMetadata,
-      onDurationChange: handleDurationChange,
-      onCanPlay: applyPendingSeek,
-      onPlay: handlePlay,
-      onPause: () => setPlaying(false),
-      onEnded: handleEnded,
-      onError: handleAudioError,
-    },
+    audioHandlers,
   };
 }

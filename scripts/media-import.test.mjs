@@ -584,6 +584,10 @@ async function loadRecordsMediaImport() {
       "from " + JSON.stringify(segmentSyncUrl),
     )
     .replace(
+      'from "@/lib/semantic-translation"',
+      "from " + JSON.stringify(semanticUrl),
+    )
+    .replace(
       'from "@/lib/translation-key-pool"',
       "from " + JSON.stringify(keyPoolUrl),
     )
@@ -591,11 +595,12 @@ async function loadRecordsMediaImport() {
       'from "@/lib/translation-request"',
       "from " + JSON.stringify(translationRequestUrl),
     );
-  const [recordsMod, journalMod] = await Promise.all([
+  const [recordsMod, journalMod, semanticMod] = await Promise.all([
     import(asModule(recordsImportCode)),
     import(segmentJournalUrl),
+    import(semanticUrl),
   ]);
-  return { ...recordsMod, ...journalMod };
+  return { ...recordsMod, ...journalMod, ...semanticMod };
 }
 
 function createFakeAudioEnv(durationSeconds = 2) {
@@ -1186,7 +1191,11 @@ test("runRecordsMediaImport honors cancellation during translating and saving wh
     assert.equal(trResult.classroomId, "cls-rec-cancel-tr");
     assert.equal(trResult.savedSegments, 1, "already acknowledged segment must be retained");
     assert.equal(trResult.queuedSegments, 0);
-    assert.equal(trResult.failedTranslations, 0, "abort must not be counted as a translation failure");
+    assert.equal(
+      trResult.failedTranslations,
+      1,
+      "untranslated persisted segment must be reconciled into failedTranslations on cancel",
+    );
     assert.equal(acknowledgedPosts, 1);
     assert.ok(trElapsed < 100, `expected prompt cancellation (<100ms), took ${trElapsed}ms`);
     assert.equal(translateEvents.at(-1)?.phase, "cancelled");
@@ -10025,4 +10034,880 @@ test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count contai
   assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
 });
 
+test("runRecordsMediaImport reconciles uncovered untranslated rows on cancel and excludes translation_group continuations", async () => {
+  const {
+    runRecordsMediaImport,
+    createSegmentJournal,
+    applyReloadTranslationErrors,
+  } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 40s -> 3 chunks (0s, 17s, 34s)
+  const env = createFakeAudioEnv(40);
+  const journal = createSegmentJournal(null);
 
+  try {
+    const controller = new AbortController();
+    const events = [];
+    const savedById = new Map();
+    const savedOrder = [];
+    let transcribeCalls = 0;
+    let refineCommitted = false;
+    let resolveRefineCommitted;
+    const refineCommittedPromise = new Promise((resolve) => {
+      resolveRefineCommitted = resolve;
+    });
+    let chunk3SavedAcked = false;
+    let chunk3TranslateStarted = false;
+    const maybeAbort = () => {
+      if (chunk3SavedAcked && chunk3TranslateStarted && !controller.signal.aborted) {
+        controller.abort();
+      }
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-cancel-reconcile", title: "Cancel Reconcile" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Although the gradient converges," }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (transcribeCalls === 2) {
+          return new Response(
+            JSON.stringify({ text: "we still need a bounded step size." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        // Wait until chunks 1 & 2 are refined into a multi-row translation_group.
+        await refineCommittedPromise;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Response(
+          JSON.stringify({ text: "Chunk three remains untranslated when cancelled." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-reconcile/segments") {
+        const payload = JSON.parse(init.body);
+        for (const seg of payload.segments) {
+          if (!savedById.has(seg.id)) savedOrder.push(seg.id);
+          savedById.set(seg.id, seg);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        if (body.text.includes("Chunk three")) {
+          chunk3TranslateStarted = true;
+          queueMicrotask(maybeAbort);
+          return await new Promise((_resolve, reject) => {
+            const onAbort = () =>
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return new Response(
+          JSON.stringify({ translation: `初译：${body.text}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: [
+              {
+                ids: body.fragments.map((f) => f.id),
+                translation: "虽然梯度收敛，但我们仍需要有界步长。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-reconcile/refine") {
+        const body = JSON.parse(init.body);
+        for (const group of body.groups) {
+          const [leaderId, ...restIds] = group.ids;
+          const leader = savedById.get(leaderId);
+          if (leader) {
+            savedById.set(leaderId, {
+              ...leader,
+              chinese: group.translation,
+              translation_group: group.ids,
+            });
+          }
+          for (const id of restIds) {
+            const row = savedById.get(id);
+            if (row) {
+              savedById.set(id, {
+                ...row,
+                chinese: "",
+                translation_group: [],
+              });
+            }
+          }
+        }
+        refineCommitted = true;
+        resolveRefineCommitted();
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cancel Reconcile",
+      settings: baseImportSettings,
+      signal: controller.signal,
+      onProgress: (ev) => {
+        events.push(ev);
+        if (ev.savedSegments === 3) {
+          chunk3SavedAcked = true;
+          maybeAbort();
+        }
+      },
+      journal,
+      saveRetry: fastSaveRetry,
+    });
+
+    assert.equal(refineCommitted, true, "expected chunks 1 and 2 to refine into a multi-row group");
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.savedSegments, 3);
+
+    const persistedRows = savedOrder.map((id) => savedById.get(id));
+    const reloaded = applyReloadTranslationErrors(persistedRows);
+    const expectedFailed = reloaded.filter((row) => row.translationError).length;
+    assert.equal(
+      expectedFailed,
+      1,
+      "only chunk 3 should be flagged; chunk 2 continuation is covered by chunk 1 leader",
+    );
+    assert.equal(
+      result.failedTranslations,
+      expectedFailed,
+      "cancelled import failedTranslations must match applyReloadTranslationErrors",
+    );
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "cancelled");
+    assert.equal(finalEvent?.failedTranslations, expectedFailed);
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport disposes translator and reconciles untranslated rows before terminal error counts", async () => {
+  const {
+    runRecordsMediaImport,
+    createSegmentJournal,
+    applyReloadTranslationErrors,
+  } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const events = [];
+    const savedById = new Map();
+    const savedOrder = [];
+    let transcribeCalls = 0;
+    let segmentPosts = 0;
+    let releaseLateTranslate;
+    let resolveReadyForChunk2Error;
+    let chunk1Saved = false;
+    let chunk1TranslateStarted = false;
+    const readyForChunk2Error = new Promise((resolve) => {
+      resolveReadyForChunk2Error = resolve;
+    });
+    const maybeUnblockChunk2 = () => {
+      if (chunk1Saved && chunk1TranslateStarted) {
+        resolveReadyForChunk2Error();
+      }
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-err-reconcile", title: "Error Reconcile" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Chunk one stays untranslated when chunk two fails." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        await readyForChunk2Error;
+        return new Response(
+          JSON.stringify({ error: "Invalid audio payload on chunk 2" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-err-reconcile/segments") {
+        segmentPosts++;
+        const payload = JSON.parse(init.body);
+        for (const seg of payload.segments) {
+          if (!savedById.has(seg.id)) savedOrder.push(seg.id);
+          savedById.set(seg.id, seg);
+        }
+        chunk1Saved = true;
+        maybeUnblockChunk2();
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        chunk1TranslateStarted = true;
+        maybeUnblockChunk2();
+        return await new Promise((resolve) => {
+          releaseLateTranslate = () =>
+            resolve(
+              new Response(JSON.stringify({ translation: "迟到的译文" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Error Reconcile",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+          journal,
+          saveRetry: fastSaveRetry,
+        }),
+      /Invalid audio payload on chunk 2/,
+    );
+
+    // Even if the in-flight translation resolves after fatal error, disposeTranslator must ignore it.
+    releaseLateTranslate?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(transcribeCalls, 2);
+    assert.equal(
+      segmentPosts,
+      1,
+      "late translation after disposeTranslator on error must not enqueue another segment save",
+    );
+    const persistedRows = savedOrder.map((id) => savedById.get(id));
+    const expectedFailed = applyReloadTranslationErrors(persistedRows).filter(
+      (row) => row.translationError,
+    ).length;
+    assert.equal(expectedFailed, 1);
+
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "error");
+    assert.equal(finalEvent?.savedSegments, 1);
+    assert.equal(finalEvent?.queuedSegments, 0);
+    assert.equal(finalEvent?.unpersistedSegments, 0);
+    assert.equal(
+      finalEvent?.failedTranslations,
+      expectedFailed,
+      "terminal error event must report failedTranslations matching applyReloadTranslationErrors",
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport excludes unpersistedSegmentIds from failedTranslations to avoid double counting", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    const events = [];
+    let transcribeCalls = 0;
+    let segmentSaveAttempted = false;
+    let resolveSaveAttempted;
+    const saveAttemptedPromise = new Promise((resolve) => {
+      resolveSaveAttempted = resolve;
+    });
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-unpersisted-nodup", title: "Unpersisted No Dup" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Unpersisted segment must not also count as failed translation." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        await saveAttemptedPromise;
+        return new Response(
+          JSON.stringify({ error: "Invalid audio payload on chunk 2" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-unpersisted-nodup/segments") {
+        segmentSaveAttempted = true;
+        resolveSaveAttempted();
+        return new Response(JSON.stringify({ error: "persistent 503" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return await new Promise((_resolve, reject) => {
+          const onAbort = () =>
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Unpersisted No Dup",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+          saveRetry: {
+            maxAttempts: 1,
+            baseDelayMs: 2,
+            maxDelayMs: 2,
+            flushIntervalMs: 60_000,
+          },
+        }),
+      /Invalid audio payload on chunk 2/,
+    );
+
+    assert.equal(segmentSaveAttempted, true);
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "error");
+    assert.equal(finalEvent?.savedSegments, 0);
+    assert.equal(finalEvent?.queuedSegments, 0);
+    assert.equal(finalEvent?.unpersistedSegments, 1);
+    assert.equal(
+      finalEvent?.failedTranslations,
+      0,
+      "unpersisted segments must not be double-counted in failedTranslations",
+    );
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("MP4 channelConfiguration=0/unmapped blocks >64 KiB fallback, allows <=64 KiB fallback, preserves QT v2, and maps AAC configs 11/12/14", async () => {
+  const { probeMediaDuration, openMp4Demuxer, scanContainerDecodedBounds } =
+    await import(demuxerUrl);
+
+  const timescale = 48000;
+  const makeAsc = (channelConfig) =>
+    new Uint8Array([0x11, 0x80 | ((channelConfig & 0x0f) << 3)]);
+
+  const buildMp4 = ({
+    ascBytes,
+    stsdChannels = 2,
+    totalPackets = 10,
+    payloadBytesPerPacket = 4,
+    v2Channels,
+  }) => {
+    const ftyp = makeBox(
+      "ftyp",
+      new TextEncoder().encode("iso5\x00\x00\x02\x00iso5iso6mp41"),
+    );
+
+    const mvhdBody = new Uint8Array(96);
+    const mvhdView = new DataView(mvhdBody.buffer);
+    mvhdView.setUint32(8, 1000, false);
+    mvhdView.setUint32(12, Math.round((totalPackets * 1024 * 1000) / timescale), false);
+    const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+
+    const tkhdBody = new Uint8Array(80);
+    new DataView(tkhdBody.buffer).setUint32(8, 1, false);
+    const tkhd = makeFullBox("tkhd", 0, 3, tkhdBody);
+
+    const mdhdBody = new Uint8Array(20);
+    const mdhdView = new DataView(mdhdBody.buffer);
+    mdhdView.setUint32(8, timescale, false);
+    mdhdView.setUint32(12, totalPackets * 1024, false);
+    const mdhd = makeFullBox("mdhd", 0, 0, mdhdBody);
+
+    const hdlrBody = new Uint8Array(25);
+    hdlrBody.set(new TextEncoder().encode("soun"), 4);
+    const hdlr = makeFullBox("hdlr", 0, 0, hdlrBody);
+
+    const dsi = new Uint8Array([0x05, ascBytes.length, ...ascBytes]);
+    const dcdBody = new Uint8Array(13);
+    dcdBody[0] = 0x40;
+    const dcd = joinBytes(
+      new Uint8Array([0x04, dcdBody.length + dsi.length]),
+      dcdBody,
+      dsi,
+    );
+    const esDesc = joinBytes(
+      new Uint8Array([0x03, 3 + dcd.length, 0x00, 0x01, 0x00]),
+      dcd,
+    );
+    const esds = makeFullBox("esds", 0, 0, esDesc);
+
+    let entryHdr;
+    if (v2Channels !== undefined) {
+      entryHdr = new Uint8Array(64); // 72 - 8 box header = 64 bytes for QT v2 AudioSampleEntry
+      const entryView = new DataView(entryHdr.buffer);
+      entryView.setUint16(6, 1, false);
+      entryView.setUint16(8, 2, false); // version = 2
+      entryView.setUint16(16, 3, false); // always 3 in QT v2
+      entryView.setUint16(18, 16, false);
+      entryView.setUint32(24, 0x00010000, false);
+      entryView.setUint32(28, 72, false); // sizeOfStructOnly = 72
+      entryView.setFloat64(32, timescale, false); // audioSampleRate
+      entryView.setUint32(40, v2Channels, false); // numAudioChannels
+    } else {
+      entryHdr = new Uint8Array(28);
+      const entryView = new DataView(entryHdr.buffer);
+      entryView.setUint16(6, 1, false);
+      entryView.setUint16(16, stsdChannels, false);
+      entryView.setUint16(18, 16, false);
+      entryView.setUint32(24, timescale << 16, false);
+    }
+    const stsd = makeFullBox(
+      "stsd",
+      0,
+      0,
+      new Uint8Array([0, 0, 0, 1]),
+      makeBox("mp4a", entryHdr, esds),
+    );
+
+    const sttsBody = new Uint8Array(12);
+    const sttsView = new DataView(sttsBody.buffer);
+    sttsView.setUint32(0, 1, false);
+    sttsView.setUint32(4, totalPackets, false);
+    sttsView.setUint32(8, 1024, false);
+    const stts = makeFullBox("stts", 0, 0, sttsBody);
+
+    const stscBody = new Uint8Array(16);
+    const stscView = new DataView(stscBody.buffer);
+    stscView.setUint32(0, 1, false);
+    stscView.setUint32(4, 1, false);
+    stscView.setUint32(8, totalPackets, false);
+    stscView.setUint32(12, 1, false);
+    const stsc = makeFullBox("stsc", 0, 0, stscBody);
+
+    const stszBody = new Uint8Array(8);
+    const stszView = new DataView(stszBody.buffer);
+    stszView.setUint32(0, payloadBytesPerPacket, false);
+    stszView.setUint32(4, totalPackets, false);
+    const stsz = makeFullBox("stsz", 0, 0, stszBody);
+
+    const buildMoov = (chunkOffset) => {
+      const stcoBody = new Uint8Array(8);
+      const stcoView = new DataView(stcoBody.buffer);
+      stcoView.setUint32(0, 1, false);
+      stcoView.setUint32(4, chunkOffset, false);
+      const stco = makeFullBox("stco", 0, 0, stcoBody);
+      const stbl = makeBox("stbl", stsd, stts, stsc, stsz, stco);
+      const minf = makeBox("minf", stbl);
+      const mdia = makeBox("mdia", mdhd, hdlr, minf);
+      const trak = makeBox("trak", tkhd, mdia);
+      return makeBox("moov", mvhd, trak);
+    };
+
+    const dummyMoov = buildMoov(0);
+    const mdatOffset = ftyp.length + dummyMoov.length + 8;
+    const moov = buildMoov(mdatOffset);
+    const mdat = makeBox("mdat", new Uint8Array(totalPackets * payloadBytesPerPacket));
+    return joinBytes(ftyp, moov, mdat);
+  };
+
+  const makeMockFile = (name, bytes) => {
+    let arrayBufferCalls = 0;
+    const file = {
+      name,
+      type: "audio/mp4",
+      size: bytes.length,
+      slice(start = 0, end = bytes.length) {
+        const sub = bytes.slice(start, end);
+        return { async arrayBuffer() { return sub.buffer; } };
+      },
+      async arrayBuffer() {
+        arrayBufferCalls++;
+        return bytes.slice().buffer;
+      },
+    };
+    return { file, getArrayBufferCalls: () => arrayBufferCalls };
+  };
+
+  // 1. Large (>64 KiB) 480.02s 48 kHz MP4 with channelConfiguration=0 (in-band PCE)
+  const pceLargeBytes = buildMp4({
+    ascBytes: makeAsc(0),
+    stsdChannels: 2,
+    totalPackets: 22501, // 480.021333s -> 90,004 byte mdat (> 64 KiB)
+    payloadBytesPerPacket: 4,
+  });
+  assert.ok(pceLargeBytes.length > 64 * 1024);
+  const pceLarge = makeMockFile("pce-large.mp4", pceLargeBytes);
+  const pceDemuxer = await openMp4Demuxer(pceLarge.file);
+  assert.ok(pceDemuxer);
+  assert.equal(pceDemuxer.config.channelCountVerified, false);
+
+  const pceBounds = await scanContainerDecodedBounds(pceLarge.file, {
+    maxFloat32Bytes: MAX_FALLBACK_DECODED_PCM_BYTES,
+    outputSampleRate: 48000,
+  });
+  assert.equal(
+    pceBounds,
+    null,
+    "scanContainerDecodedBounds must return null when channelCountVerified is false",
+  );
+
+  let pceDecodeCalls = 0;
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(pceLarge.file, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            pceDecodeCalls++;
+            throw new Error("decodeAudioData() must not be called for >64 KiB PCE MP4");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(pceLarge.getArrayBufferCalls(), 0);
+  assert.equal(pceDecodeCalls, 0);
+
+  // 2. Small (<=64 KiB) channelConfiguration=0 MP4 still decodes on fallback
+  const pceSmallBytes = buildMp4({
+    ascBytes: makeAsc(0),
+    stsdChannels: 2,
+    totalPackets: 10,
+    payloadBytesPerPacket: 4,
+  });
+  assert.ok(pceSmallBytes.length <= 64 * 1024);
+  const pceSmall = makeMockFile("pce-small.mp4", pceSmallBytes);
+  let smallDecodeCalls = 0;
+  const decodedSmall = await decodeAndResampleMedia(pceSmall.file, {
+    disableHtmlAudioFallback: true,
+    AudioContextCtor: class {
+      sampleRate = 48000;
+      async decodeAudioData() {
+        smallDecodeCalls++;
+        return {
+          duration: 0.25,
+          length: 4000,
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          getChannelData: () => new Float32Array(4000),
+        };
+      }
+      async close() {}
+    },
+    OfflineAudioContextCtor: class {
+      constructor(channels, length, sampleRate) {
+        this.channels = channels;
+        this.length = length;
+        this.sampleRate = sampleRate;
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      destination = {};
+      async startRendering() {
+        return {
+          duration: this.length / this.sampleRate,
+          length: this.length,
+          sampleRate: this.sampleRate,
+          numberOfChannels: 1,
+          getChannelData: () => new Float32Array(this.length),
+        };
+      }
+    },
+  });
+  assert.equal(pceSmall.getArrayBufferCalls(), 1);
+  assert.equal(smallDecodeCalls, 1);
+  assert.ok(decodedSmall.pcm.byteLength > 0);
+  assert.ok(decodedSmall.sampleCount > 0);
+
+  // 3. Unmapped channelConfiguration (8, 13) clears verification unless QT v2 v2Channels is present
+  for (const unmappedCfg of [8, 13]) {
+    const unmappedFile = makeMockFile(
+      `unmapped-${unmappedCfg}.mp4`,
+      buildMp4({ ascBytes: makeAsc(unmappedCfg), stsdChannels: 2 }),
+    ).file;
+    const probed = await probeMediaDuration(unmappedFile, { disableHtmlAudioFallback: true });
+    assert.equal(probed.numberOfChannels, undefined);
+    const demuxer = await openMp4Demuxer(unmappedFile);
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.channelCountVerified, false);
+  }
+
+  const qtV2File = makeMockFile(
+    "qtv2-pce.mp4",
+    buildMp4({ ascBytes: makeAsc(0), v2Channels: 6 }),
+  ).file;
+  const qtV2Probed = await probeMediaDuration(qtV2File, { disableHtmlAudioFallback: true });
+  assert.equal(qtV2Probed.numberOfChannels, 6);
+  const qtV2Demuxer = await openMp4Demuxer(qtV2File);
+  assert.ok(qtV2Demuxer);
+  assert.equal(qtV2Demuxer.config.numberOfChannels, 6);
+  assert.equal(qtV2Demuxer.config.channelCountVerified, true);
+
+  // 4. AAC channel configurations 11 (6.1 -> 7ch), 12 (7.1 -> 8ch), and 14 (7.1 top -> 8ch)
+  for (const [cfg, expectedChannels] of [
+    [11, 7],
+    [12, 8],
+    [14, 8],
+  ]) {
+    const file = makeMockFile(
+      `aac-cfg-${cfg}.mp4`,
+      buildMp4({ ascBytes: makeAsc(cfg), stsdChannels: 2 }),
+    ).file;
+    const probed = await probeMediaDuration(file, { disableHtmlAudioFallback: true });
+    assert.equal(
+      probed.numberOfChannels,
+      expectedChannels,
+      `probeMediaDuration should map AAC channelConfiguration=${cfg} to ${expectedChannels} channels`,
+    );
+    const demuxer = await openMp4Demuxer(file);
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.numberOfChannels, expectedChannels);
+    assert.equal(demuxer.config.channelCountVerified, true);
+  }
+});
+
+test("30-minute mono WebM omitting Audio.Channels (0x9F) defaults to 1 channel with and without OpusHead and honors OpusHead[9]", async () => {
+  const { openWebmDemuxer, scanContainerDecodedBounds } = await import(demuxerUrl);
+
+  const ebmlVint = (value) => {
+    if (value < 0x7f) return new Uint8Array([0x80 | value]);
+    if (value < 0x3fff) return new Uint8Array([0x40 | (value >> 8), value & 0xff]);
+    if (value < 0x1fffff) {
+      return new Uint8Array([0x20 | (value >> 16), (value >> 8) & 0xff, value & 0xff]);
+    }
+    return new Uint8Array([
+      0x10 | (value >>> 24),
+      (value >>> 16) & 0xff,
+      (value >>> 8) & 0xff,
+      value & 0xff,
+    ]);
+  };
+  const ebmlElem = (idBytes, payload) =>
+    joinBytes(new Uint8Array(idBytes), ebmlVint(payload.length), payload);
+
+  const makeOpusHead = (channels) => {
+    const buf = new Uint8Array(19);
+    buf.set(new TextEncoder().encode("OpusHead"), 0);
+    buf[8] = 1;
+    buf[9] = channels;
+    new DataView(buf.buffer).setUint32(12, 48000, true);
+    return buf;
+  };
+
+  const buildWebm = ({ codecId = "A_OPUS", codecPrivate, explicitChannels, clusterCount = 180 }) => {
+    const ebmlHeader = ebmlElem(
+      [0x1a, 0x45, 0xdf, 0xa3],
+      ebmlElem([0x42, 0x86], new Uint8Array([1])),
+    );
+    const info = ebmlElem(
+      [0x15, 0x49, 0xa9, 0x66],
+      ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])), // 1 ms ticks
+    );
+    const freqBuf = new Uint8Array(4);
+    new DataView(freqBuf.buffer).setFloat32(0, 48000, false);
+    const audioParts = [ebmlElem([0xb5], freqBuf)];
+    if (explicitChannels !== undefined) {
+      audioParts.push(ebmlElem([0x9f], new Uint8Array([explicitChannels])));
+    }
+    const trackParts = [
+      ebmlElem([0xd7], new Uint8Array([1])),
+      ebmlElem([0x83], new Uint8Array([2])),
+      ebmlElem([0x86], new TextEncoder().encode(codecId)),
+    ];
+    if (codecPrivate !== undefined) {
+      trackParts.push(ebmlElem([0x63, 0xa2], codecPrivate));
+    }
+    trackParts.push(ebmlElem([0xe1], joinBytes(...audioParts)));
+    const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], ebmlElem([0xae], joinBytes(...trackParts)));
+
+    // Each cluster = 500 x 20ms Opus packets = 10s (180 clusters = 1800s = 30 min)
+    const clusters = [];
+    for (let c = 0; c < clusterCount; c++) {
+      const clusterTimeMs = c * 10000;
+      const tcElem = ebmlElem(
+        [0xe7],
+        new Uint8Array([
+          (clusterTimeMs >>> 24) & 0xff,
+          (clusterTimeMs >>> 16) & 0xff,
+          (clusterTimeMs >>> 8) & 0xff,
+          clusterTimeMs & 0xff,
+        ]),
+      );
+      const blockCount = 500;
+      const blockSize = 7;
+      const body = new Uint8Array(tcElem.length + blockCount * blockSize);
+      body.set(tcElem, 0);
+      let pos = tcElem.length;
+      for (let i = 0; i < blockCount; i++) {
+        const relTc = i * 20;
+        body[pos++] = 0xa3;
+        body[pos++] = 0x85;
+        body[pos++] = 0x81;
+        body[pos++] = (relTc >> 8) & 0xff;
+        body[pos++] = relTc & 0xff;
+        body[pos++] = 0x80;
+        body[pos++] = 0xf8; // 20ms 1-frame Opus TOC
+      }
+      clusters.push(ebmlElem([0x1f, 0x43, 0xb6, 0x75], body));
+    }
+    return joinBytes(
+      ebmlHeader,
+      ebmlElem([0x18, 0x53, 0x80, 0x67], joinBytes(info, tracks, ...clusters)),
+    );
+  };
+
+  const toSliceFile = (name, bytes) => ({
+    name,
+    type: "audio/webm",
+    size: bytes.length,
+    slice(start = 0, end = bytes.length) {
+      const sub = bytes.slice(start, end);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+  });
+
+  // 1. 30-minute mono Opus WebM omitting 0x9F WITH OpusHead (ch=1)
+  const monoWithHead = toSliceFile(
+    "mono-30m-opushead.webm",
+    buildWebm({ codecPrivate: makeOpusHead(1), clusterCount: 180 }),
+  );
+  const demuxWithHead = await openWebmDemuxer(monoWithHead);
+  assert.ok(demuxWithHead);
+  assert.equal(demuxWithHead.config.numberOfChannels, 1);
+  const boundsWithHead = await scanContainerDecodedBounds(monoWithHead, {
+    maxFloat32Bytes: MAX_FALLBACK_DECODED_PCM_BYTES,
+    outputSampleRate: 48000,
+  });
+  assert.ok(boundsWithHead);
+  assert.equal(boundsWithHead.exceeded, null);
+  assert.equal(boundsWithHead.durationSeconds, 1800);
+  assert.equal(boundsWithHead.float32Bytes, 1800 * 48000 * 1 * 4);
+
+  // 2. 30-minute mono Opus WebM omitting 0x9F WITHOUT OpusHead (and with truncated/bad CodecPrivate)
+  for (const [label, codecPrivate] of [
+    ["omitted", undefined],
+    ["truncated", new TextEncoder().encode("OpusHead\x01")], // 9 bytes (< 10)
+    ["bad-magic", new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 1, 6])],
+  ]) {
+    const file = toSliceFile(
+      `mono-30m-${label}.webm`,
+      buildWebm({ codecPrivate, clusterCount: 180 }),
+    );
+    const demuxer = await openWebmDemuxer(file);
+    assert.ok(demuxer);
+    assert.equal(
+      demuxer.config.numberOfChannels,
+      1,
+      `WebM omitting 0x9F with ${label} CodecPrivate must default to 1 channel`,
+    );
+    const bounds = await scanContainerDecodedBounds(file, {
+      maxFloat32Bytes: MAX_FALLBACK_DECODED_PCM_BYTES,
+      outputSampleRate: 48000,
+    });
+    assert.ok(bounds);
+    assert.equal(bounds.exceeded, null);
+    assert.equal(bounds.float32Bytes, 1800 * 48000 * 1 * 4);
+  }
+
+  // 3. OpusHead channel count takes precedence even when 0x9F is omitted or disagrees
+  const opus6File = toSliceFile(
+    "opus-6ch-no-0x9f.webm",
+    buildWebm({ codecPrivate: makeOpusHead(6), clusterCount: 1 }),
+  );
+  const demuxOpus6 = await openWebmDemuxer(opus6File);
+  assert.ok(demuxOpus6);
+  assert.equal(demuxOpus6.config.numberOfChannels, 6);
+
+  // 4. Vorbis WebM omitting 0x9F also defaults to 1 channel per RFC 9559
+  const vorbisMonoFile = toSliceFile(
+    "vorbis-mono-default.webm",
+    buildWebm({ codecId: "A_VORBIS", clusterCount: 1 }),
+  );
+  const demuxVorbis = await openWebmDemuxer(vorbisMonoFile);
+  assert.ok(demuxVorbis);
+  assert.equal(demuxVorbis.config.numberOfChannels, 1);
+});
