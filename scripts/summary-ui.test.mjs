@@ -780,6 +780,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
         ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
         ['"@/lib/classroom-client"', JSON.stringify(recordClientShimUrl)],
+        ['"@/lib/classroom-polling"', JSON.stringify(classroomPollingUrl)],
         ['"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl)],
         ['"@/lib/reauth"', JSON.stringify(reauthUrl)],
         ['"@/lib/semantic-translation"', JSON.stringify(semanticTranslationUrl)],
