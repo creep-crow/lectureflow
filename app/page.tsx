@@ -369,6 +369,7 @@ export default function Home() {
     onApplyOptimistic: c.applySegmentEditOptimistic,
     onCommitSuccess: c.commitSegmentEditResult,
     onRefreshOnConflict: c.refreshSegmentsForConflict,
+    markSegmentEdited: c.markSegmentEdited,
     onEditStart: handleLiveEditStart,
     onFocusSegment: handleLiveFocusSegment,
   });

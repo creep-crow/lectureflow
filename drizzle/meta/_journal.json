@@ -71,6 +71,13 @@
       "when": 1798100000000,
       "tag": "0009_fts5_grouped_backfill",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798200000000,
+      "tag": "0010_segments_manually_edited",
+      "breakpoints": true
     }
   ]
 }

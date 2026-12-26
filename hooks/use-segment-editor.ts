@@ -50,6 +50,12 @@ export type UseSegmentEditorOptions = {
     segmentsRevision: number | undefined;
     segments: readonly Segment[];
   } | null>;
+  /** Called when entering edit mode to cancel in-flight draft translations for the target segment. */
+  markSegmentEdited?: (
+    classroomId: string,
+    anchorId: string,
+    clearedIds?: readonly string[],
+  ) => void;
   /** Called when entering edit mode (e.g. to pause live auto-follow). */
   onEditStart?: (segmentId: string) => void;
   /** Called when keyboard navigation targets a row that may need scrolling. */
@@ -89,6 +95,7 @@ export function useSegmentEditor(
     onApplyOptimistic,
     onCommitSuccess,
     onRefreshOnConflict,
+    markSegmentEdited,
     onEditStart,
     onFocusSegment,
   } = options;
@@ -176,9 +183,19 @@ export function useSegmentEditor(
       };
       activeEditRef.current = next;
       setActiveEdit(next);
+      const activeClassroomId = classroomIdRef.current;
+      if (activeClassroomId) {
+        const clearedIds =
+          segment.translation_group &&
+          segment.translation_group.length > 1 &&
+          segment.translation_group[0] === segment.id
+            ? segment.translation_group.slice(1)
+            : undefined;
+        markSegmentEdited?.(activeClassroomId, segment.id, clearedIds);
+      }
       onEditStart?.(segment.id);
     },
-    [onEditStart],
+    [markSegmentEdited, onEditStart],
   );
 
   const startEdit = useCallback(
@@ -445,6 +462,32 @@ export function useSegmentEditor(
         activeEditRef.current = null;
         setActiveEdit(null);
         return true;
+      }
+
+      const targetSegment =
+        visibleSegmentsRef.current.find(
+          (seg) => seg.id === current.segmentId,
+        ) ?? {
+          id: current.segmentId,
+          offset_ms: 0,
+          english: current.originalEnglish,
+          chinese: current.originalChinese,
+        };
+      if (
+        !enabledRef.current ||
+        !classroomIdRef.current ||
+        (canEditSegmentRef.current && !canEditSegmentRef.current(targetSegment))
+      ) {
+        const blockedError: RecoveryError = {
+          message: "该片段正在同步，请稍候重试保存。",
+        };
+        const blockedState: ActiveSegmentEdit = {
+          ...current,
+          error: blockedError,
+        };
+        activeEditRef.current = blockedState;
+        setActiveEdit(blockedState);
+        return false;
       }
 
       return persistValues(current, nextEnglish, nextChinese, {
