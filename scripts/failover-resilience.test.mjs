@@ -4432,5 +4432,173 @@ test("enterFallback does not emit onError when controller is already stopping or
   }
 });
 
+test("GeminiChunks.start preserves [1,2,3,4] frame order when live frames arrive while AudioContext.resume() is pending", async () => {
+  const fake = setupFakeBrowser();
+  const wavPayloads = [];
+  const finals = [];
+  const states = [];
+  let resolveResume;
+  let resumeEntered;
+  const resumeStarted = new Promise((r) => {
+    resumeEntered = r;
+  });
+  globalThis.AudioContext.prototype.resume = function () {
+    resumeEntered();
+    return new Promise((r) => {
+      resolveResume = r;
+    });
+  };
+
+  const makeBufferedFrame = (fillByte, at) => {
+    const bytes = new Uint8Array(3200);
+    bytes.fill(fillByte);
+    return { bytes, rawLevel: 0.02, at };
+  };
+
+  const bufferedPcm = [
+    makeBufferedFrame(1, 1000),
+    makeBufferedFrame(2, 1100),
+  ];
+
+  const chunks = new GeminiChunks({
+    transcribe: async (audio) => {
+      wavPayloads.push(Buffer.from(audio, "base64"));
+      return "Ordered frames";
+    },
+    onFinal: (text) => finals.push(text),
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError() {},
+  });
+
+  try {
+    const startPromise = chunks.start("", bufferedPcm);
+    await resumeStarted;
+
+    // Emit live frame 3 while AudioContext.resume() is still pending
+    fake.sendSpeechFrames(1, 3);
+    assert.deepEqual(states, ["connecting"]);
+    assert.equal(wavPayloads.length, 0);
+
+    resolveResume();
+    await startPromise;
+    assert.deepEqual(states, ["connecting", "live"]);
+
+    // Emit live frame 4 after startup completes, then stop
+    fake.sendSpeechFrames(1, 4);
+    await chunks.stop();
+
+    assert.equal(wavPayloads.length, 1);
+    const pcm = wavPayloads[0].subarray(44);
+    assert.equal(pcm.length, 4 * 3200);
+    const frameBytes = [0, 1, 2, 3].map((i) => pcm[i * 3200]);
+    assert.deepEqual(
+      frameBytes,
+      [1, 2, 3, 4],
+      "WAV PCM must replay older buffered frames [1,2] before startup live frame [3] and post-start frame [4]",
+    );
+    for (let i = 0; i < 4; i++) {
+      assert.ok(
+        pcm.subarray(i * 3200, (i + 1) * 3200).every((b) => b === i + 1),
+        `frame ${i} must consist entirely of byte ${i + 1}`,
+      );
+    }
+    assert.deepEqual(finals, ["Ordered frames"]);
+  } finally {
+    await chunks.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelled AudioContext.resume()", async () => {
+  for (const mode of ["reject", "stop", "cleanup"]) {
+    const fake = setupFakeBrowser();
+    let transcribeCalls = 0;
+    const states = [];
+    let settleResume;
+    let rejectResume;
+    let resumeEntered;
+    const resumeStarted = new Promise((r) => {
+      resumeEntered = r;
+    });
+    globalThis.AudioContext.prototype.resume = function () {
+      resumeEntered();
+      return new Promise((resolve, reject) => {
+        settleResume = resolve;
+        rejectResume = reject;
+      });
+    };
+
+    const bufferedPcm = [1, 2].map((fillByte, idx) => {
+      const bytes = new Uint8Array(3200);
+      bytes.fill(fillByte);
+      return { bytes, rawLevel: 0.02, at: 1000 + idx * 100 };
+    });
+
+    const chunks = new GeminiChunks({
+      transcribe: async () => {
+        transcribeCalls++;
+        return "should not transcribe";
+      },
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError() {},
+    });
+
+    try {
+      const startPromise = chunks.start("", bufferedPcm);
+      await resumeStarted;
+
+      // Emit a live frame while AudioContext.resume() is pending
+      fake.sendSpeechFrames(1, 3);
+
+      if (mode === "reject") {
+        rejectResume(new Error("AudioContext resume blocked"));
+        await assert.rejects(() => startPromise, /AudioContext resume blocked/);
+      } else if (mode === "stop") {
+        const stopPromise = chunks.stop();
+        settleResume();
+        await Promise.all([stopPromise, startPromise]);
+      } else {
+        const cleanupPromise = chunks.cleanup();
+        settleResume();
+        await Promise.all([cleanupPromise, startPromise]);
+      }
+
+      await tick();
+      assert.equal(
+        transcribeCalls,
+        0,
+        `must not transcribe buffered or startup frames on ${mode}`,
+      );
+      assert.ok(
+        !states.includes("live"),
+        `must not emit live state on ${mode}`,
+      );
+      assert.equal(
+        states.at(-1),
+        "stopped",
+        `must end in stopped state on ${mode}`,
+      );
+      assert.equal(
+        chunks.startupFrames,
+        null,
+        `startupFrames must be cleared on ${mode}`,
+      );
+      assert.equal(
+        fake.audio.state,
+        "closed",
+        `AudioContext must be closed on ${mode}`,
+      );
+    } finally {
+      await chunks.cleanup();
+      fake.restore();
+    }
+  }
+});
+
 
 

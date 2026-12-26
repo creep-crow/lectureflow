@@ -66,6 +66,13 @@ type PendingJob = {
   hasOverlap: boolean;
 };
 
+type StartupFrame = {
+  chunk: Uint8Array;
+  level: number;
+  rawLevel: number;
+  now: number;
+};
+
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -226,6 +233,7 @@ export class GeminiChunks {
   private backpressurePaused = false;
   private processing?: Promise<void>;
   private stopPromise?: Promise<void>;
+  private startupFrames: StartupFrame[] | null = null;
 
   private readonly maxAttempts: number;
   private readonly useCustomBackoff: boolean;
@@ -357,7 +365,13 @@ export class GeminiChunks {
         this.callbacks.onCaptureHealth?.(event);
       },
       onFrame: (chunk: Uint8Array, level: number, rawLevel: number) => {
-        this.handleFrame(chunk, level, rawLevel, performance.now());
+        const now = performance.now();
+        if (this.startupFrames) {
+          if (!this.active || this.stopping) return;
+          this.startupFrames.push({ chunk, level, rawLevel, now });
+          return;
+        }
+        this.handleFrame(chunk, level, rawLevel, now);
       },
     };
   }
@@ -407,14 +421,16 @@ export class GeminiChunks {
     this.overlapFrames = 0;
     this.lastTranscript = "";
     this.abortController = new AbortController();
+    const startupFrames: StartupFrame[] = [];
+    this.startupFrames = startupFrames;
     try {
       const started = await this.mic.start(deviceId, this.micCallbacks());
-      if (!started || !this.active) {
+      if (!started || !this.active || this.stopping) {
         if (started) await this.mic.release();
         return;
       }
       for (const frame of bufferedPcm) {
-        if (!this.active) break;
+        if (!this.active || this.stopping) return;
         this.handleFrame(
           frame.bytes,
           Math.min(1, frame.rawLevel * 5),
@@ -422,11 +438,28 @@ export class GeminiChunks {
           frame.at,
         );
       }
-      if (!this.active) return;
+      while (
+        this.active &&
+        !this.stopping &&
+        this.startupFrames === startupFrames &&
+        startupFrames.length > 0
+      ) {
+        const frame = startupFrames.shift()!;
+        this.handleFrame(frame.chunk, frame.level, frame.rawLevel, frame.now);
+      }
+      if (!this.active || this.stopping) return;
+      if (this.startupFrames === startupFrames) {
+        this.startupFrames = null;
+      }
       this.callbacks.onState("live");
     } catch (e) {
       await this.cleanup();
       throw mapMicError(e);
+    } finally {
+      if (this.startupFrames === startupFrames) {
+        this.startupFrames = null;
+      }
+      startupFrames.length = 0;
     }
   }
 
@@ -438,6 +471,7 @@ export class GeminiChunks {
     this.detached = false;
     this.aborted = false;
     this.backpressurePaused = false;
+    this.startupFrames = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
     this.abortController = new AbortController();
@@ -456,6 +490,7 @@ export class GeminiChunks {
   detachMicForHandoff(): { mic: MicCapture; drain: Promise<void> } {
     this.detached = true;
     this.active = false;
+    this.startupFrames = null;
     this.backpressurePaused = false;
     this.flush({ keepOverlap: false });
     return {
@@ -705,12 +740,14 @@ export class GeminiChunks {
         if (this.active) {
           await this.mic.flush();
           this.active = false;
+          this.startupFrames = null;
           await this.mic.release();
           this.backpressurePaused = false;
           this.flush({ keepOverlap: false });
         }
       } else {
         this.active = false;
+        this.startupFrames = null;
         this.backpressurePaused = false;
         this.flush({ keepOverlap: false });
       }
@@ -727,6 +764,7 @@ export class GeminiChunks {
     this.active = false;
     this.stopping = true;
     this.aborted = true;
+    this.startupFrames = null;
     this.backpressurePaused = false;
     this.abortController.abort();
     this.jobs = [];
