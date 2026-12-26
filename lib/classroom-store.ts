@@ -26,6 +26,12 @@ function isMissingFtsTableError(error: unknown): boolean {
   );
 }
 
+function isMissingRetiredSegmentsTableError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message : String(error ?? "");
+  return /no such table:\s*(?:main\.)?retired_segments\b/i.test(message);
+}
+
 function isMissingManuallyEditedColumnError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message : String(error ?? "");
@@ -40,6 +46,34 @@ async function runWithManuallyEditedFallback<T>(
   } catch (error) {
     if (!isMissingManuallyEditedColumnError(error)) throw error;
     return run(false);
+  }
+}
+
+async function runWithSchemaFallbacks<T>(
+  run: (opts: {
+    includeManuallyEdited: boolean;
+    includeRetiredSegments: boolean;
+  }) => Promise<T>,
+): Promise<T> {
+  let includeManuallyEdited = true;
+  let includeRetiredSegments = true;
+  for (;;) {
+    try {
+      return await run({ includeManuallyEdited, includeRetiredSegments });
+    } catch (error) {
+      if (includeManuallyEdited && isMissingManuallyEditedColumnError(error)) {
+        includeManuallyEdited = false;
+        continue;
+      }
+      if (
+        includeRetiredSegments &&
+        isMissingRetiredSegmentsTableError(error)
+      ) {
+        includeRetiredSegments = false;
+        continue;
+      }
+      throw error;
+    }
   }
 }
 
@@ -480,7 +514,6 @@ function buildSingleSegmentEditFtsStmts(
   english: string,
   chinese: string,
 ): PreparedStatement[] {
-  const allIdsJson = JSON.stringify([anchorId, ...followerIds]);
   const followerIdsJson = JSON.stringify(followerIds);
   return [
     d1
@@ -494,20 +527,15 @@ function buildSingleSegmentEditFtsStmts(
           FROM segments AS s
           JOIN classroom_search_fts_keys AS k
             ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-          WHERE s.id IN (SELECT value FROM json_each(?))
+          WHERE s.id=?
             AND +s.owner=? AND +s.classroom_id=?
             AND length(trim(s.chinese))=0
           UNION ALL
           SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND (
-              length(trim(s.english))=0
-              OR (s.translation_anchor_id IS NOT NULL AND s.translation_anchor_id<>s.id)
-            )
+          FROM classroom_search_fts_keys AS k
+          WHERE k.source_id IN (SELECT value FROM json_each(?))
+            AND k.owner=? AND k.classroom_id=?
+            AND k.source_type IN ('english','chinese')
         )`,
       )
       .bind(
@@ -516,7 +544,7 @@ function buildSingleSegmentEditFtsStmts(
         classroomId,
         english,
         chinese,
-        allIdsJson,
+        anchorId,
         owner,
         classroomId,
         followerIdsJson,
@@ -1304,12 +1332,18 @@ export async function readClassroom(
 
   let c: Classroom | undefined;
   let analyses: Analysis[] | undefined;
+  let retiredSegmentIds: string[] = [];
   const segments: Segment[] = [];
   let more = false;
 
   if (effectiveLimit === 0) {
     if (includeMeta) {
-      const classroomStmt = d1
+      const classroomStmtWithRetired = d1
+        .prepare(
+          "SELECT id,title,created_at,notes,revision,segments_revision,(SELECT json_group_array(id) FROM retired_segments WHERE owner=classrooms.owner AND classroom_id=classrooms.id) AS retired_segment_ids FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
+      const classroomStmtLegacy = d1
         .prepare(
           "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
         )
@@ -1319,10 +1353,26 @@ export async function readClassroom(
           "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         )
         .bind(id, owner, ANALYSES_LIMIT);
-      const batch = await d1.batch([classroomStmt, analysesStmt]);
-      c = batch[0].results[0] as Classroom | undefined;
-      if (!c) throw new HttpError(404, "未找到课堂。");
-      analyses = batch[1].results as Analysis[];
+      try {
+        const batch = await d1.batch([classroomStmtWithRetired, analysesStmt]);
+        const rawClassroom = batch[0].results[0] as
+          | (Classroom & { retired_segment_ids?: string | null })
+          | undefined;
+        if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+        const { retired_segment_ids: retiredJson, ...classroomRow } =
+          rawClassroom;
+        c = classroomRow;
+        analyses = batch[1].results as Analysis[];
+        retiredSegmentIds = retiredJson
+          ? (JSON.parse(retiredJson) as string[])
+          : [];
+      } catch (error) {
+        if (!isMissingRetiredSegmentsTableError(error)) throw error;
+        const batch = await d1.batch([classroomStmtLegacy, analysesStmt]);
+        c = batch[0].results[0] as Classroom | undefined;
+        if (!c) throw new HttpError(404, "未找到课堂。");
+        analyses = batch[1].results as Analysis[];
+      }
     } else {
       const existsStmt = d1
         .prepare(
@@ -1351,7 +1401,12 @@ export async function readClassroom(
       let segRows: RawSegment[];
 
       if (firstChunk && includeMeta) {
-        const classroomStmt = d1
+        const classroomStmtWithRetired = d1
+          .prepare(
+            "SELECT id,title,created_at,notes,revision,segments_revision,(SELECT json_group_array(id) FROM retired_segments WHERE owner=classrooms.owner AND classroom_id=classrooms.id) AS retired_segment_ids FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+          )
+          .bind(id, owner);
+        const classroomStmtLegacy = d1
           .prepare(
             "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
           )
@@ -1361,17 +1416,28 @@ export async function readClassroom(
             "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
           )
           .bind(id, owner, ANALYSES_LIMIT);
-        const batch = await runWithManuallyEditedFallback((includeManuallyEdited) =>
-          d1.batch([
-            classroomStmt,
-            buildSegmentsStmt(includeManuallyEdited),
-            analysesStmt,
-          ]),
+        const batch = await runWithSchemaFallbacks(
+          ({ includeManuallyEdited, includeRetiredSegments }) =>
+            d1.batch([
+              includeRetiredSegments
+                ? classroomStmtWithRetired
+                : classroomStmtLegacy,
+              buildSegmentsStmt(includeManuallyEdited),
+              analysesStmt,
+            ]),
         );
-        c = batch[0].results[0] as Classroom | undefined;
-        if (!c) throw new HttpError(404, "未找到课堂。");
+        const rawClassroom = batch[0].results[0] as
+          | (Classroom & { retired_segment_ids?: string | null })
+          | undefined;
+        if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+        const { retired_segment_ids: retiredJson, ...classroomRow } =
+          rawClassroom;
+        c = classroomRow;
         segRows = batch[1].results as RawSegment[];
         analyses = batch[2].results as Analysis[];
+        retiredSegmentIds = retiredJson
+          ? (JSON.parse(retiredJson) as string[])
+          : [];
       } else {
         const existsStmt = d1
           .prepare(
@@ -1446,6 +1512,9 @@ export async function readClassroom(
       segments,
       analyses: analyses!,
       nextCursor,
+      ...(retiredSegmentIds.length > 0
+        ? { retired_segment_ids: retiredSegmentIds }
+        : {}),
     };
   }
   return {
@@ -1557,8 +1626,14 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     : null;
   const grouped = rows.filter((row) => row.translation_group?.length);
   if (!grouped.length) {
-    const buildInsertStmt = (includeManuallyEdited: boolean) => {
-      const useExplicitRetry = includeManuallyEdited && explicitRetryJson !== null;
+    const rowIds = rows.map((r) => r.id);
+    const rowIdsJson = JSON.stringify(rowIds);
+    const buildUngroupedInsertStmt = (
+      includeManuallyEdited: boolean,
+      guardRetired: boolean,
+    ) => {
+      const useExplicitRetry =
+        includeManuallyEdited && explicitRetryJson !== null;
       const caseGuard = !includeManuallyEdited
         ? ""
         : useExplicitRetry
@@ -1569,6 +1644,49 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         : useExplicitRetry
           ? " AND (segments.manually_edited=0 OR (trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND trim(segments.chinese)='' AND segments.english IS excluded.english AND EXISTS (SELECT 1 FROM json_each(?) AS er WHERE er.value=segments.id)))"
           : " AND segments.manually_edited=0";
+      if (guardRetired) {
+        const params: (string | number)[] = [
+          incomingJson,
+          id,
+          owner,
+          id,
+          owner,
+        ];
+        if (useExplicitRetry) {
+          params.push(explicitRetryJson, explicitRetryJson);
+        }
+        return d1
+          .prepare(
+            `WITH incoming AS (
+                SELECT
+                  json_extract(value,'$.id') AS id,
+                  json_extract(value,'$.offset_ms') AS offset_ms,
+                  json_extract(value,'$.english') AS english,
+                  json_extract(value,'$.chinese') AS chinese
+                FROM json_each(?)
+              ),
+              permitted AS MATERIALIZED (
+                SELECT 1 FROM classrooms
+                WHERE id=? AND owner=? AND deleted_at IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM incoming AS inc
+                    JOIN retired_segments AS r ON r.id=inc.id
+                  )
+              )
+              INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
+              SELECT inc.id, ?, ?, inc.offset_ms, inc.english, inc.chinese
+              FROM incoming AS inc
+              WHERE EXISTS (SELECT 1 FROM permitted)
+              ON CONFLICT(id) DO UPDATE SET
+                chinese=CASE
+                  WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND segments.english=excluded.english${caseGuard}
+                  THEN excluded.chinese
+                  ELSE segments.chinese
+                END
+              WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id${whereGuard}`,
+          )
+          .bind(...params);
+      }
       const params: (string | number)[] = [id, owner, incomingJson, id, owner];
       if (useExplicitRetry) {
         params.push(explicitRetryJson, explicitRetryJson);
@@ -1576,22 +1694,22 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       return d1
         .prepare(
           `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
-        SELECT
-          json_extract(value,'$.id'),
-          ?,
-          ?,
-          json_extract(value,'$.offset_ms'),
-          json_extract(value,'$.english'),
-          json_extract(value,'$.chinese')
-        FROM json_each(?)
-        WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
-        ON CONFLICT(id) DO UPDATE SET
-          chinese=CASE
-            WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL${caseGuard}
-            THEN excluded.chinese
-            ELSE segments.chinese
-          END
-        WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id${whereGuard}`,
+              SELECT
+                json_extract(value,'$.id'),
+                ?,
+                ?,
+                json_extract(value,'$.offset_ms'),
+                json_extract(value,'$.english'),
+                json_extract(value,'$.chinese')
+              FROM json_each(?)
+              WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
+              ON CONFLICT(id) DO UPDATE SET
+                chinese=CASE
+                  WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND segments.english=excluded.english${caseGuard}
+                  THEN excluded.chinese
+                  ELSE segments.chinese
+                END
+              WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id${whereGuard}`,
         )
         .bind(...params);
     };
@@ -1605,25 +1723,44 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
       )
       .bind(id, owner);
-    const [insertResult, , revResult] = await runWithManuallyEditedFallback(
-      (includeManuallyEdited) =>
-        batchWithFtsFallback(
-          d1,
-          [buildInsertStmt(includeManuallyEdited), bumpRevStmt, readRevStmt],
-          {
-            after: buildSegmentUpsertFtsStmts(
-              d1,
-              owner,
-              id,
-              rows.map((r) => r.id),
-            ),
-          },
-        ),
+    const retiredCheckStmt = d1
+      .prepare(
+        "SELECT id FROM retired_segments WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1",
+      )
+      .bind(rowIdsJson);
+    const ftsAfter = buildSegmentUpsertFtsStmts(d1, owner, id, rowIds);
+    const { insertResult, revRow, hasRetired } = await runWithSchemaFallbacks(
+      async ({ includeManuallyEdited, includeRetiredSegments }) => {
+        const stmts = includeRetiredSegments
+          ? [
+              buildUngroupedInsertStmt(includeManuallyEdited, true),
+              bumpRevStmt,
+              readRevStmt,
+              retiredCheckStmt,
+            ]
+          : [
+              buildUngroupedInsertStmt(includeManuallyEdited, false),
+              bumpRevStmt,
+              readRevStmt,
+            ];
+        const results = await batchWithFtsFallback(d1, stmts, {
+          after: ftsAfter,
+        });
+        return {
+          insertResult: results[0],
+          revRow: results[2].results[0] as
+            | { segments_revision: number }
+            | undefined,
+          hasRetired: includeRetiredSegments
+            ? results[3].results.length > 0
+            : false,
+        };
+      },
     );
-    const revRow = revResult.results[0] as
-      | { segments_revision: number }
-      | undefined;
     if (!revRow) throw new HttpError(404, "未找到课堂。");
+    if (hasRetired) {
+      throw new HttpError(409, "原文片段已合并并解散，请刷新课堂后重试。");
+    }
     return {
       saved: insertResult.meta.changes,
       segments_revision: revRow.segments_revision,
@@ -1642,15 +1779,45 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     ids.forEach((source) => claimed.add(source));
   }
   const lookupIds = [...new Set([...rows.map((row) => row.id), ...claimed])];
-  const existingRows = await runWithManuallyEditedFallback(
-    (includeManuallyEdited) =>
-      d1
+  const lookupIdsJson = JSON.stringify(lookupIds);
+  const existingResults = await runWithSchemaFallbacks(
+    async ({ includeManuallyEdited, includeRetiredSegments }) => {
+      if (includeRetiredSegments) {
+        const combined = await d1
+          .prepare(
+            `SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id${includeManuallyEdited ? ",manually_edited" : ""},0 AS is_retired
+            FROM segments
+            WHERE id IN (SELECT value FROM json_each(?))
+            UNION ALL
+            SELECT id,classroom_id,owner,0 AS seq,'' AS english,'[]' AS translation_group,NULL AS translation_anchor_id${includeManuallyEdited ? ",0 AS manually_edited" : ""},1 AS is_retired
+            FROM retired_segments
+            WHERE id IN (SELECT value FROM json_each(?))
+            ORDER BY seq`,
+          )
+          .bind(lookupIdsJson, lookupIdsJson)
+          .all<{
+            id: string;
+            classroom_id: string;
+            owner: string;
+            seq: number;
+            english: string;
+            translation_group: string;
+            translation_anchor_id: string | null;
+            manually_edited?: number | null;
+            is_retired: number;
+          }>();
+        if (combined.results.some((r) => r.is_retired === 1)) {
+          throw new HttpError(409, "原文片段已合并并解散，请重新加载课堂。");
+        }
+        return combined.results;
+      }
+      const legacyRows = await d1
         .prepare(
           includeManuallyEdited
             ? "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id,manually_edited FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq"
             : "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
         )
-        .bind(JSON.stringify(lookupIds))
+        .bind(lookupIdsJson)
         .all<{
           id: string;
           classroom_id: string;
@@ -1660,11 +1827,13 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           translation_group: string;
           translation_anchor_id: string | null;
           manually_edited?: number | null;
-        }>(),
+        }>();
+      return legacyRows.results;
+    },
   );
-  const allExistingIds = new Set(existingRows.results.map((r) => r.id));
+  const allExistingIds = new Set(existingResults.map((r) => r.id));
   const existingById = new Map(
-    existingRows.results
+    existingResults
       .filter((r) => r.classroom_id === id && r.owner === owner)
       .map((r) => [r.id, r]),
   );
@@ -1820,8 +1989,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     insertParams.push(id, owner, Math.min(...mustBeLastSeqs));
   }
   insertParams.push(id, owner);
-  const buildGroupedInsertStmt = (includeManuallyEdited: boolean) => {
-    const useExplicitRetry = includeManuallyEdited && explicitRetryJson !== null;
+  const buildGroupedInsertStmt = (
+    includeManuallyEdited: boolean,
+    guardRetired: boolean,
+  ) => {
+    const useExplicitRetry =
+      includeManuallyEdited && explicitRetryJson !== null;
     const caseGuard = !includeManuallyEdited
       ? ""
       : useExplicitRetry
@@ -1889,6 +2062,18 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
             AND s.translation_group<>'[]'
           )${includeManuallyEdited ? "\n          OR (s.id IS NOT NULL AND s.manually_edited<>0)" : ""}
         )
+        ${
+          guardRetired
+            ? `AND NOT EXISTS (
+          SELECT 1 FROM incoming AS inc
+          JOIN retired_segments AS r ON r.id=inc.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM updates AS u
+          JOIN retired_segments AS r ON r.id=u.id
+        )`
+            : ""
+        }
         ${insertTailGuardSql}
       )
       INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
@@ -1897,7 +2082,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       WHERE EXISTS (SELECT 1 FROM permitted)
       ON CONFLICT(id) DO UPDATE SET
         chinese=CASE
-          WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL${caseGuard}
+          WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL AND segments.english=excluded.english${caseGuard}
           THEN excluded.chinese
           ELSE segments.chinese
         END
@@ -1966,34 +2151,37 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
     )
     .bind(id, owner);
+  const groupedFtsAfter = buildSegmentUpsertFtsStmts(
+    d1,
+    owner,
+    id,
+    [
+      ...new Set([
+        ...rows.map((r) => r.id),
+        ...memberUpdates.map((u) => u.id),
+      ]),
+    ],
+    {
+      overrides: englishOverrides,
+      removedIds: removedEnglishIds,
+    },
+  );
   const [insertResult, updateResult, , revResult] =
-    await runWithManuallyEditedFallback((includeManuallyEdited) =>
-      batchWithFtsFallback(
-        d1,
-        [
-          buildGroupedInsertStmt(includeManuallyEdited),
-          buildGroupedUpdateStmt(includeManuallyEdited),
-          bumpRevStmt,
-          readRevStmt,
-        ],
-        {
-          after: buildSegmentUpsertFtsStmts(
-            d1,
-            owner,
-            id,
-            [
-              ...new Set([
-                ...rows.map((r) => r.id),
-                ...memberUpdates.map((u) => u.id),
-              ]),
-            ],
-            {
-              overrides: englishOverrides,
-              removedIds: removedEnglishIds,
-            },
-          ),
-        },
-      ),
+    await runWithSchemaFallbacks(
+      ({ includeManuallyEdited, includeRetiredSegments }) =>
+        batchWithFtsFallback(
+          d1,
+          [
+            buildGroupedInsertStmt(
+              includeManuallyEdited,
+              includeRetiredSegments,
+            ),
+            buildGroupedUpdateStmt(includeManuallyEdited),
+            bumpRevStmt,
+            readRevStmt,
+          ],
+          { after: groupedFtsAfter },
+        ),
     );
   if (updateResult.meta.changes !== memberUpdates.length)
     throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
@@ -2336,7 +2524,7 @@ export async function updateSegment(
   input: UpdateSegmentInput,
 ): Promise<UpdateSegmentResult> {
   const nextEnglish = input.english.trim();
-  const nextChinese = input.chinese;
+  const nextChinese = input.chinese.trim().length === 0 ? "" : input.chinese;
   if (nextEnglish.length < 1 || nextEnglish.length > 12000) {
     throw new HttpError(400, "英文原文长度须在 1 到 12000 字符之间。");
   }
@@ -2454,20 +2642,34 @@ export async function updateSegment(
 
   const normalizedFollowers =
     expectedMemberEnglish.length > 1 ? followerIds : [];
-  const desired = [
-    {
-      id: target.id,
-      english: nextEnglish,
-      chinese: nextChinese,
-      update_chinese: 1,
-    },
-    ...normalizedFollowers.map((fid) => ({
-      id: fid,
-      english: "",
-      chinese: "",
-      update_chinese: 0,
-    })),
-  ];
+  const hasGroup =
+    (parsedTarget.translation_group?.length ?? 0) > 0 ||
+    target.translation_anchor_id !== null;
+  const dissolveGroup = nextChinese.trim().length === 0 && hasGroup;
+
+  const desired = dissolveGroup
+    ? [
+        {
+          id: target.id,
+          english: nextEnglish,
+          chinese: nextChinese,
+          update_chinese: 1,
+        },
+      ]
+    : [
+        {
+          id: target.id,
+          english: nextEnglish,
+          chinese: nextChinese,
+          update_chinese: 1,
+        },
+        ...normalizedFollowers.map((fid) => ({
+          id: fid,
+          english: "",
+          chinese: "",
+          update_chinese: 0,
+        })),
+      ];
 
   const expectedRevParam =
     input.expected_segments_revision !== undefined
@@ -2522,7 +2724,13 @@ export async function updateSegment(
       UPDATE segments
       SET
         english=d.english,
-        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${includeManuallyEdited ? ",\n        manually_edited=1" : ""}
+        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${
+          dissolveGroup
+            ? `,
+        translation_group='[]',
+        translation_anchor_id=NULL`
+            : ""
+        }${includeManuallyEdited ? ",\n        manually_edited=1" : ""}
       FROM desired AS d
       WHERE segments.id=d.id
         AND +segments.classroom_id=?
@@ -2544,31 +2752,105 @@ export async function updateSegment(
         id,
         owner,
       );
+
+  const shouldDeleteFollowers = dissolveGroup && normalizedFollowers.length > 0;
+  const deleteFollowersStmt = shouldDeleteFollowers
+    ? d1
+        .prepare(
+          `DELETE FROM segments
+          WHERE id IN (SELECT value FROM json_each(?))
+            AND +classroom_id=?
+            AND +owner=?
+            AND changes()=1`,
+        )
+        .bind(JSON.stringify(normalizedFollowers), id, owner)
+    : null;
+  const retireFollowersStmt = shouldDeleteFollowers
+    ? d1
+        .prepare(
+          `INSERT INTO retired_segments(id,classroom_id,owner,anchor_id)
+          SELECT value, ?, ?, ?
+          FROM json_each(?)
+          WHERE changes()=?
+          ON CONFLICT(id) DO UPDATE SET
+            classroom_id=excluded.classroom_id,
+            owner=excluded.owner,
+            anchor_id=excluded.anchor_id,
+            retired_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+        )
+        .bind(
+          id,
+          owner,
+          target.id,
+          JSON.stringify(normalizedFollowers),
+          normalizedFollowers.length,
+        )
+    : null;
+
+  const expectedLastChanges = shouldDeleteFollowers
+    ? normalizedFollowers.length
+    : desired.length;
   const bumpRevStmt = d1
     .prepare(
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
-    .bind(id, owner, desired.length);
+    .bind(id, owner, expectedLastChanges);
 
-  const [updateResult] = await runWithManuallyEditedFallback(
-    (includeManuallyEdited) =>
-      batchWithFtsFallback(
-        d1,
-        [buildUpdateStmt(includeManuallyEdited), bumpRevStmt],
-        {
-          after: buildSingleSegmentEditFtsStmts(
-            d1,
-            owner,
-            id,
-            target.id,
-            normalizedFollowers,
-            nextEnglish,
-            nextChinese,
-          ),
-        },
-      ),
+  const editFtsAfter = buildSingleSegmentEditFtsStmts(
+    d1,
+    owner,
+    id,
+    target.id,
+    normalizedFollowers,
+    nextEnglish,
+    nextChinese,
   );
-  if (updateResult.meta.changes !== desired.length) {
+  let updateResult;
+  let deleteResult = null;
+  let retireResult = null;
+  if (deleteFollowersStmt && retireFollowersStmt) {
+    try {
+      const batchResults = await runWithManuallyEditedFallback(
+        (includeManuallyEdited) =>
+          batchWithFtsFallback(
+            d1,
+            [
+              buildUpdateStmt(includeManuallyEdited),
+              deleteFollowersStmt,
+              retireFollowersStmt,
+              bumpRevStmt,
+            ],
+            { after: editFtsAfter },
+          ),
+      );
+      updateResult = batchResults[0];
+      deleteResult = batchResults[1];
+      retireResult = batchResults[2];
+    } catch (error) {
+      if (isMissingRetiredSegmentsTableError(error)) {
+        throw new HttpError(
+          503,
+          "数据库尚未完成迁移，暂无法清空合并译文。请完成数据库升级后重试。",
+        );
+      }
+      throw error;
+    }
+  } else {
+    const batchResults = await runWithManuallyEditedFallback(
+      (includeManuallyEdited) =>
+        batchWithFtsFallback(
+          d1,
+          [buildUpdateStmt(includeManuallyEdited), bumpRevStmt],
+          { after: editFtsAfter },
+        ),
+    );
+    updateResult = batchResults[0];
+  }
+  if (
+    updateResult.meta.changes !== desired.length ||
+    (deleteResult && deleteResult.meta.changes !== normalizedFollowers.length) ||
+    (retireResult && retireResult.meta.changes !== normalizedFollowers.length)
+  ) {
     throw new HttpError(
       409,
       "课堂转写已在其他窗口更新，请刷新后重试保存。",
@@ -2583,7 +2865,7 @@ export async function updateSegment(
       offset_ms: parsedTarget.offset_ms,
       english: nextEnglish,
       chinese: nextChinese,
-      translation_group: parsedTarget.translation_group,
+      translation_group: dissolveGroup ? [] : parsedTarget.translation_group,
       manually_edited: true,
     },
     cleared_segment_ids: normalizedFollowers,

@@ -5186,6 +5186,215 @@ test("saveSegments and refineTranslations return authoritative segments_revision
   }
 });
 
+test("updateSegment dissolves multi-member and single-member groups on empty or whitespace-only Chinese edits, deletes followers, cleans FTS5, and allows saveSegments draft recovery", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-dissolve-group";
+    const created = await store.createClassroom(owner, "Electromagnetism");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const segC = crypto.randomUUID();
+
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Maxwell equations unify",
+        chinese: "麦克斯韦方程组统一了",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 3000,
+        english: "elektromagnetic phenomena.",
+        chinese: "电磁现象。",
+        translation_group: [],
+      },
+      {
+        id: segC,
+        offset_ms: 6000,
+        english: "Gauss law relates flux to charge.",
+        chinese: "高斯定律将通量与电荷联系起来。",
+        translation_group: [],
+      },
+    ]);
+
+    await store.refineTranslations(
+      owner,
+      created.id,
+      [
+        {
+          id: segA,
+          english: "Maxwell equations unify",
+          chinese: "麦克斯韦方程组统一了",
+          translation_group: [],
+        },
+        {
+          id: segB,
+          english: "elektromagnetic phenomena.",
+          chinese: "电磁现象。",
+          translation_group: [],
+        },
+        {
+          id: segC,
+          english: "Gauss law relates flux to charge.",
+          chinese: "高斯定律将通量与电荷联系起来。",
+          translation_group: [],
+        },
+      ],
+      [
+        {
+          ids: [segA, segB],
+          translation: "麦克斯韦方程组统一了电磁现象。",
+        },
+        {
+          ids: [segC],
+          translation: "高斯定律描述电通量与电荷的关系。",
+        },
+      ],
+    );
+
+    const before = await store.readClassroom(owner, created.id);
+    const revBefore = before.classroom.segments_revision;
+
+    // Stale revision on empty-Chinese edit must reject with 409 without deleting follower or dissolving anchor
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segA, {
+          english: "Maxwell equations unify electromagnetic phenomena.",
+          chinese: "",
+          expected_segments_revision: revBefore - 1,
+        }),
+      (err) => err?.status === 409,
+    );
+    const stillPresentB = sqlite
+      .prepare("SELECT id, translation_anchor_id FROM segments WHERE id=?")
+      .get(segB);
+    assert.equal(stillPresentB?.id, segB);
+    assert.equal(stillPresentB?.translation_anchor_id, segA);
+
+    // 1. Empty Chinese edit on multi-member group dissolves metadata, deletes follower, and cleans FTS5
+    const dissolvedMulti = await store.updateSegment(owner, created.id, segA, {
+      english: "Maxwell equations unify electromagnetic phenomena.",
+      chinese: "",
+      expected_segments_revision: revBefore,
+      expected_english: "Maxwell equations unify elektromagnetic phenomena.",
+      expected_chinese: "麦克斯韦方程组统一了电磁现象。",
+    });
+    assert.deepEqual(dissolvedMulti.segment.translation_group, []);
+    assert.deepEqual(dissolvedMulti.cleared_segment_ids, [segB]);
+    assert.equal(dissolvedMulti.segments_revision, revBefore + 1);
+
+    const dbRowA = sqlite
+      .prepare(
+        "SELECT english, chinese, translation_group, translation_anchor_id FROM segments WHERE id=?",
+      )
+      .get(segA);
+    assert.equal(
+      dbRowA.english,
+      "Maxwell equations unify electromagnetic phenomena.",
+    );
+    assert.equal(dbRowA.chinese, "");
+    assert.equal(dbRowA.translation_group, "[]");
+    assert.equal(dbRowA.translation_anchor_id, null);
+
+    const dbRowB = sqlite
+      .prepare("SELECT id FROM segments WHERE id=?")
+      .get(segB);
+    assert.equal(dbRowB, undefined);
+
+    // Old follower typo and cleared Chinese are absent from FTS5, while updated anchor English is searchable
+    const staleFollowerTypo = await store.managedClassrooms(
+      owner,
+      false,
+      "elektromagnetic",
+      0,
+      "transcript",
+    );
+    assert.equal(staleFollowerTypo.total, 0);
+    const staleMultiZh = await store.managedClassrooms(
+      owner,
+      false,
+      "麦克斯韦方程组统一了电磁现象",
+      0,
+      "transcript",
+    );
+    assert.equal(staleMultiZh.total, 0);
+    const updatedMultiEn = await store.managedClassrooms(
+      owner,
+      false,
+      "electromagnetic phenomena",
+      0,
+      "transcript",
+    );
+    assert.equal(updatedMultiEn.total, 1);
+
+    // saveSegments now accepts explicit_retry draft Chinese recovery on the dissolved anchor
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Maxwell equations unify electromagnetic phenomena.",
+        chinese: "重译后的麦克斯韦方程组。",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    const recoveredA = (await store.readClassroom(owner, created.id)).segments.find(
+      (s) => s.id === segA,
+    );
+    assert.equal(recoveredA.chinese, "重译后的麦克斯韦方程组。");
+    assert.deepEqual(recoveredA.translation_group, []);
+
+    // 2. Whitespace-only Chinese edit on single-member refined group dissolves metadata without failing changes() check
+    const revBeforeC = (await store.readClassroom(owner, created.id)).classroom
+      .segments_revision;
+    const dissolvedSingle = await store.updateSegment(owner, created.id, segC, {
+      english: "Gauss law relates electric flux to charge.",
+      chinese: "   ",
+      expected_segments_revision: revBeforeC,
+    });
+    assert.deepEqual(dissolvedSingle.segment.translation_group, []);
+    assert.deepEqual(dissolvedSingle.cleared_segment_ids, []);
+    assert.equal(dissolvedSingle.segments_revision, revBeforeC + 1);
+
+    const dbRowC = sqlite
+      .prepare(
+        "SELECT english, chinese, translation_group, translation_anchor_id FROM segments WHERE id=?",
+      )
+      .get(segC);
+    assert.equal(dbRowC.translation_group, "[]");
+    assert.equal(dbRowC.translation_anchor_id, null);
+
+    const staleSingleZh = await store.managedClassrooms(
+      owner,
+      false,
+      "电通量与电荷的关系",
+      0,
+      "transcript",
+    );
+    assert.equal(staleSingleZh.total, 0);
+
+    // saveSegments accepts explicit_retry draft Chinese recovery on the dissolved single-member anchor
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segC,
+        offset_ms: 6000,
+        english: "Gauss law relates electric flux to charge.",
+        chinese: "高斯定律重译。",
+        translation_group: [],
+        explicit_retry: true,
+      },
+    ]);
+    const recoveredC = (await store.readClassroom(owner, created.id)).segments.find(
+      (s) => s.id === segC,
+    );
+    assert.equal(recoveredC.chinese, "高斯定律重译。");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("updateSegment without expected_segments_revision succeeds after unrelated live saveSegments while still rejecting same-segment and group conflicts with 409", async () => {
   const sqlite = await createMigratedDb();
   try {
@@ -6142,6 +6351,412 @@ test("refineTranslations rejects with 409 when English-only updateSegment commit
     );
   } finally {
     activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+test("dissolving a merged group retires follower IDs and rejects delayed replays without duplicating transcript or FTS5 results", async () => {
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  try {
+    const owner = "owner-dissolve-replay";
+    const room = await store.createClassroom(owner, "Dissolve Replay Guard");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const segC = crypto.randomUUID();
+
+    // Group "Alpha" (A) and "Bravo" (B)
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法布拉沃",
+        translation_group: [segA, segB],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+
+    // Clear translation on A -> A gets "Alpha Bravo", B is deleted and retired
+    const dissolved = await store.updateSegment(owner, room.id, segA, {
+      english: "Alpha Bravo",
+      chinese: "   ",
+    });
+    assert.equal(dissolved.segment.english, "Alpha Bravo");
+    assert.equal(dissolved.segment.chinese, "");
+    assert.deepEqual(dissolved.segment.translation_group, []);
+    assert.deepEqual(dissolved.cleared_segment_ids, [segB]);
+
+    const retiredRow = sqlite
+      .prepare(
+        "SELECT id, classroom_id, owner, anchor_id FROM retired_segments WHERE id=?",
+      )
+      .get(segB);
+    assert.deepEqual({ ...retiredRow }, {
+      id: segB,
+      classroom_id: room.id,
+      owner,
+      anchor_id: segA,
+    });
+
+    const afterDissolve = await store.readClassroom(owner, room.id);
+    assert.deepEqual(
+      afterDissolve.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+        translation_group: s.translation_group,
+      })),
+      [{ id: segA, english: "Alpha Bravo", chinese: "", translation_group: [] }],
+    );
+    assert.deepEqual(afterDissolve.retired_segment_ids, [segB]);
+    const revAfterDissolve = afterDissolve.classroom.segments_revision;
+
+    // 1. Stale ungrouped POST of original B from another client is rejected with 409
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // 2. Mixed batch [B, C] is rejected atomically (neither B nor C inserted, revision unchanged)
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "布拉沃",
+            translation_group: [],
+          },
+          {
+            id: segC,
+            offset_ms: 3000,
+            english: "Charlie",
+            chinese: "查理",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // 3. Stale grouped POST of [A (group [A, B]), B] is rejected with 409
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segA,
+            offset_ms: 1000,
+            english: "Alpha",
+            chinese: "过期合并译文",
+            translation_group: [segA, segB],
+          },
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // Verify transcript, revision, and FTS5 are completely untouched
+    const afterReplays = await store.readClassroom(owner, room.id);
+    assert.equal(afterReplays.classroom.segments_revision, revAfterDissolve);
+    assert.deepEqual(
+      afterReplays.segments.map((s) => s.id),
+      [segA],
+    );
+    const ftsBravo = sqlite
+      .prepare(
+        "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english' AND classroom_search_fts MATCH ?",
+      )
+      .all(owner, room.id, '"Bravo"');
+    assert.deepEqual(
+      ftsBravo.map((r) => ({ ...r })),
+      [{ source_id: segA, content: "Alpha Bravo" }],
+    );
+
+    // 4. Stale ungrouped replay of original A (pre-dissolution English "Alpha") does NOT overwrite A's Chinese
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "过期甲译文",
+        translation_group: [],
+      },
+    ]);
+    const afterStaleA = (await store.readClassroom(owner, room.id)).segments[0];
+    assert.equal(afterStaleA.english, "Alpha Bravo");
+    assert.equal(afterStaleA.chinese, "");
+
+    // 5. Valid explicit_retry draft recovery for dissolved A ("Alpha Bravo") and new segment C both succeed
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha Bravo",
+        chinese: "重译阿尔法布拉沃",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      {
+        id: segC,
+        offset_ms: 3000,
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+    ]);
+    const finalRead = await store.readClassroom(owner, room.id);
+    assert.deepEqual(
+      finalRead.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+      })),
+      [
+        { id: segA, english: "Alpha Bravo", chinese: "重译阿尔法布拉沃" },
+        { id: segC, english: "Charlie", chinese: "查理" },
+      ],
+    );
+    const searchBravo = await store.managedClassrooms(
+      owner,
+      false,
+      "Bravo",
+      0,
+      "transcript",
+    );
+    assert.equal(searchBravo.total, 1);
+    assert.equal(searchBravo.classrooms[0].match_count, 1);
+
+    // 6. Atomic race: updateSegment dissolves [D, E] between grouped saveSegments pre-check and write batch
+    const segD = crypto.randomUUID();
+    const segE = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segD,
+        offset_ms: 4000,
+        english: "Delta",
+        chinese: "德尔塔伊普西隆",
+        translation_group: [segD, segE],
+      },
+      {
+        id: segE,
+        offset_ms: 5000,
+        english: "Echo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    let raceTriggered = false;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !raceTriggered &&
+          stmts.some((s) => /\bINSERT\s+INTO\s+segments\b/i.test(s._sql))
+        ) {
+          raceTriggered = true;
+          activeDb = baseAdapter;
+          await store.updateSegment(owner, room.id, segD, {
+            english: "Delta Echo",
+            chinese: "",
+          });
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segD,
+            offset_ms: 4000,
+            english: "Delta",
+            chinese: "德尔塔伊普西隆",
+            translation_group: [segD, segE],
+          },
+          {
+            id: segE,
+            offset_ms: 5000,
+            english: "Echo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+    assert.equal(raceTriggered, true);
+    const segIdsAfterRace = (await store.readClassroom(owner, room.id)).segments.map(
+      (s) => s.id,
+    );
+    assert.equal(segIdsAfterRace.includes(segE), false);
+    assert.equal(segIdsAfterRace.includes(segD), true);
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+test("0009 legacy DB without retired_segments keeps ordinary reads/writes working but rejects multi-member group dissolution without modifying rows, revision, or FTS", async () => {
+  const files = await migrationFiles();
+  const upTo0009 = files.filter((f) => f.name < "0010_");
+  assert.ok(
+    upTo0009.some((f) => f.name.startsWith("0009_")),
+    "Expected 0009 migration file",
+  );
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0009) await execMigration(sqlite, file.fullPath);
+  const prevDb = activeDb;
+  activeDb = createD1Adapter(sqlite);
+  try {
+    const retiredTable = sqlite
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'",
+      )
+      .get();
+    assert.equal(retiredTable, undefined);
+
+    const owner = "owner-legacy-0009";
+    const room = await store.createClassroom(owner, "Legacy 0009 Classroom");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+
+    // Ordinary legacy ungrouped write works
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "布拉沃",
+        translation_group: [],
+      },
+    ]);
+
+    // Ordinary legacy grouped write works
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法布拉沃",
+        translation_group: [segA, segB],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+
+    // Ordinary legacy non-dissolving edit on merged group works
+    const edited = await store.updateSegment(owner, room.id, segA, {
+      english: "Alpha Bravo",
+      chinese: "阿尔法与布拉沃",
+    });
+    assert.deepEqual(edited.segment.translation_group, [segA, segB]);
+
+    // Ordinary legacy readClassroom works
+    const before = await store.readClassroom(owner, room.id);
+    assert.deepEqual(before.retired_segment_ids ?? [], []);
+    assert.equal(before.segments.length, 2);
+    const revBefore = before.classroom.segments_revision;
+    const rowsBefore = sqlite
+      .prepare(
+        "SELECT id, seq, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id=? ORDER BY seq",
+      )
+      .all(room.id);
+    const ftsBefore = sqlite
+      .prepare(
+        "SELECT k.source_type, k.source_id, f.content FROM classroom_search_fts_keys k JOIN classroom_search_fts f ON f.rowid=k.doc_id WHERE k.classroom_id=? ORDER BY k.doc_id",
+      )
+      .all(room.id);
+
+    // Clearing translation (empty or whitespace-only) on multi-member group must be rejected
+    // without modifying segments, segments_revision, or FTS when retired_segments is missing.
+    for (const emptyChinese of ["", "   "]) {
+      await assert.rejects(
+        () =>
+          store.updateSegment(owner, room.id, segA, {
+            english: "Alpha Bravo",
+            chinese: emptyChinese,
+            expected_segments_revision: revBefore,
+          }),
+        (err) => err?.status === 503,
+      );
+    }
+
+    const revAfter = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+    assert.equal(revAfter, revBefore);
+
+    const rowsAfter = sqlite
+      .prepare(
+        "SELECT id, seq, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id=? ORDER BY seq",
+      )
+      .all(room.id);
+    assert.deepEqual(rowsAfter, rowsBefore);
+
+    const ftsAfter = sqlite
+      .prepare(
+        "SELECT k.source_type, k.source_id, f.content FROM classroom_search_fts_keys k JOIN classroom_search_fts f ON f.rowid=k.doc_id WHERE k.classroom_id=? ORDER BY k.doc_id",
+      )
+      .all(room.id);
+    assert.deepEqual(ftsAfter, ftsBefore);
+
+    // Stale replay of B after rejected dissolution must not duplicate Bravo in transcript or FTS
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "布拉沃",
+        translation_group: [],
+      },
+    ]);
+    const afterReplay = await store.readClassroom(owner, room.id);
+    assert.equal(afterReplay.segments.length, 2);
+    const searchBravo = await store.managedClassrooms(
+      owner,
+      false,
+      "Bravo",
+      0,
+      "transcript",
+    );
+    assert.equal(searchBravo.total, 1);
+    assert.equal(searchBravo.classrooms[0].match_count, 1);
+  } finally {
+    activeDb = prevDb;
     sqlite.close();
   }
 });

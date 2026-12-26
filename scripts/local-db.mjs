@@ -152,7 +152,7 @@ export async function prepareDatabase({
   const backendDir = path.join(runtimeDir, 'backend');
   await mkdir(backendDir, { recursive: true });
   const config = JSON.parse(await readFile(path.join(distServerDir, 'wrangler.json'), 'utf8'));
-  config.main = path.resolve(distServerDir, config.main);
+  if (config.main) config.main = path.resolve(distServerDir, config.main);
   if (config.assets?.directory) config.assets.directory = path.resolve(distServerDir, config.assets.directory);
   config.d1_databases = config.d1_databases.map(binding => ({ ...binding, migrations_dir: path.join(root, 'drizzle') }));
   const dbBinding = config.d1_databases.find(binding => binding.binding === 'DB');
@@ -190,7 +190,7 @@ export async function prepareDatabase({
     if (!backupInfo.isFile() || backupInfo.size === 0) {
       throw new Error('本地数据库备份文件为空，已停止升级。');
     }
-    log('升级前已备份本地数据库：' + path.relative(root, backupPath));
+    log('升级前已备份本地数据库：' + (path.relative(root, backupPath) || backupPath));
   }
   for (const name of legacy.filter(name => !applied.includes(name))) execute(`INSERT OR IGNORE INTO d1_migrations(name) VALUES ('${name}')`);
   log('检查并应用尚未完成的本地数据库迁移。');

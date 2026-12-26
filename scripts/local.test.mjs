@@ -1060,8 +1060,8 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
     const backupStat = await stat(prepared.backupPath);
     assert.ok(backupStat.isFile() && backupStat.size > 0, 'expected non-empty SQLite backup file');
 
-    // Verify upgraded DB in persistDir has 0010 applied and preserves all data + FTS5.
-    const [upgradedMigrations, upgradedTableInfo, upgradedSegments, upgradedFts] = queryWranglerD1Batch(
+    // Verify upgraded DB in persistDir has 0010 and 0012 applied and preserves all data + FTS5.
+    const [upgradedMigrations, upgradedTableInfo, upgradedRetiredTables, upgradedSegments, upgradedFts] = queryWranglerD1Batch(
       prepared.wranglerArgs,
       prepared.configPath,
       persistDir,
@@ -1069,12 +1069,15 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
       [
         'SELECT name FROM d1_migrations ORDER BY name',
         'PRAGMA table_info(segments)',
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'",
         'SELECT id, english, chinese, manually_edited FROM segments ORDER BY id',
         "SELECT source_type, source_id FROM classroom_search_fts WHERE classroom_search_fts MATCH 'eigenstates' ORDER BY source_type, source_id",
       ],
     );
     assert.ok(upgradedMigrations.some(row => row.name === '0010_segments_manually_edited.sql'));
+    assert.ok(upgradedMigrations.some(row => row.name === '0012_retired_segments.sql'));
     assert.ok(upgradedTableInfo.map(row => row.name).includes('manually_edited'));
+    assert.deepEqual(upgradedRetiredTables, [{ name: 'retired_segments' }]);
     assert.deepEqual(upgradedSegments, [
       { id: 'seg-1', english: 'Schrodinger equation governs state evolution.', chinese: '薛定谔方程决定状态演化。', manually_edited: 0 },
       { id: 'seg-2a', english: 'Superposition combines', chinese: '叠加态组合多个本征态。', manually_edited: 0 },
@@ -1093,6 +1096,7 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
     const [
       restoredMigrations,
       restoredTableInfo,
+      restoredRetiredTables,
       restoredClassrooms,
       restoredSegments,
       restoredAnalyses,
@@ -1105,6 +1109,7 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
       [
         'SELECT name FROM d1_migrations ORDER BY name',
         'PRAGMA table_info(segments)',
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'",
         'SELECT id, title, notes, revision, segments_revision FROM classrooms',
         'SELECT id, english, chinese, translation_group, translation_anchor_id FROM segments ORDER BY id',
         'SELECT id, title, content FROM analyses',
@@ -1113,7 +1118,9 @@ test('prepareDatabase upgrades a populated 0009 database with a restorable backu
     );
     assert.equal(restoredMigrations.length, 10);
     assert.equal(restoredMigrations.some(row => row.name === '0010_segments_manually_edited.sql'), false);
+    assert.equal(restoredMigrations.some(row => row.name === '0012_retired_segments.sql'), false);
     assert.equal(restoredTableInfo.map(row => row.name).includes('manually_edited'), false);
+    assert.deepEqual(restoredRetiredTables, []);
     assert.deepEqual(restoredClassrooms, [
       { id: 'cls-0009', title: 'Quantum Mechanics', notes: 'Wavefunction notes', revision: 2, segments_revision: 3 },
     ]);
@@ -1148,14 +1155,17 @@ test('prepareDatabase aborts migration when backup fails and backupLocalDatabase
       /simulated backup failure/,
     );
 
-    // Confirm 0010 migration was NOT applied and original 0009 data remains untouched.
+    // Confirm pending migrations (0010 and 0012) were NOT applied and original 0009 data remains untouched.
     const db = new DatabaseSync(sqlitePath, { readOnly: true });
     try {
       const migrations = db.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(row => row.name);
       assert.equal(migrations.length, 10);
       assert.equal(migrations.includes('0010_segments_manually_edited.sql'), false);
+      assert.equal(migrations.includes('0012_retired_segments.sql'), false);
       const segmentColumns = db.prepare('PRAGMA table_info(segments)').all().map(row => row.name);
       assert.equal(segmentColumns.includes('manually_edited'), false);
+      const retiredTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'").get();
+      assert.equal(retiredTable, undefined);
       const classroom = db.prepare('SELECT id, title FROM classrooms WHERE id = ?').get('cls-0009');
       assert.equal(classroom?.title, 'Quantum Mechanics');
     } finally {

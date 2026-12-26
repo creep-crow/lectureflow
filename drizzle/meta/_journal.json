@@ -78,6 +78,13 @@
       "when": 1798200000000,
       "tag": "0010_segments_manually_edited",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798400000000,
+      "tag": "0012_retired_segments",
+      "breakpoints": true
     }
   ]
 }
