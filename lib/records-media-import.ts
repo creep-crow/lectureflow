@@ -1,5 +1,9 @@
 import type { Settings } from "@/hooks/use-classroom";
 import { sleepWithAbort } from "@/lib/abortable-sleep";
+import {
+  getClassroomAudioStore,
+  type ClassroomAudioStore,
+} from "@/lib/audio-store";
 import { api } from "@/lib/classroom-client";
 import type {
   Classroom,
@@ -57,6 +61,9 @@ export type RecordsImportParams = {
   onProgress: (event: ImportProgressEvent) => void;
   journal?: SegmentJournal;
   saveRetry?: RecordsImportSaveRetryOptions;
+  audioStore?: ClassroomAudioStore;
+  retainLocalAudio?: boolean;
+  onAudioWarning?: (message: string) => void;
 };
 
 type QueuedRecordsSegment = QueuedSegmentItem & {
@@ -103,6 +110,35 @@ export async function runRecordsMediaImport(
       });
 
       const classroomId = classroom.id;
+      const shouldRetainAudio =
+        params.retainLocalAudio ?? Boolean(settings.retainLocalAudio);
+      const audioStore = shouldRetainAudio
+        ? (params.audioStore ?? getClassroomAudioStore())
+        : null;
+      const initialAudioDurationMs = Math.max(
+        0,
+        Math.round((getDurationSeconds() ?? 0) * 1000),
+      );
+      let retainedSessionIndex: number | null = null;
+      const audioRetentionOp: Promise<void> = audioStore
+        ? audioStore
+            .saveMediaBlob({
+              classroomId,
+              blob: file,
+              source: "import",
+              fileName: file.name,
+              mimeType: file.type,
+              durationMs: initialAudioDurationMs,
+            })
+            .then((res) => {
+              if (res.ok) {
+                retainedSessionIndex = res.sessionIndex ?? 0;
+              } else if (res.reason === "quota" || res.reason === "limit") {
+                params.onAudioWarning?.(res.message);
+              }
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
       const activeJournal = params.journal ?? createSegmentJournal();
       const ownsJournal = !params.journal;
       const journalOps = new Set<Promise<unknown>>();
@@ -700,7 +736,22 @@ export async function runRecordsMediaImport(
           signal.removeEventListener("abort", onAbort);
           translator.dispose();
           pool.dispose?.();
-          await waitForLocalAcks();
+          await Promise.allSettled([waitForLocalAcks(), audioRetentionOp]);
+          if (audioStore && retainedSessionIndex !== null) {
+            const finalDurationMs = Math.max(
+              0,
+              Math.round((getDurationSeconds() ?? 0) * 1000),
+            );
+            if (finalDurationMs > initialAudioDurationMs) {
+              await audioStore
+                .updateSessionDuration?.(
+                  classroomId,
+                  retainedSessionIndex,
+                  finalDurationMs,
+                )
+                ?.catch(() => undefined);
+            }
+          }
           if (ownsJournal) {
             journalClosed = true;
             activeJournal.close();

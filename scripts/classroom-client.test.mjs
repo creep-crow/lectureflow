@@ -846,6 +846,44 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     export function saveConnectionSettings() {}
     export function clearConnectionSettings() {}
   `);
+  const recordAudioPlayerHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        dismissWarning() {},
+        togglePlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+        },
+      };
+    }
+  `);
+  const recordAudioPlayerShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
 
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
@@ -857,6 +895,8 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/record-audio-player"', JSON.stringify(recordAudioPlayerShimUrl))
+    .replaceAll('"@/hooks/use-record-audio-player"', JSON.stringify(recordAudioPlayerHookShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
     .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))
@@ -1538,6 +1578,44 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
   const copyTranscriptShimUrl = asModule(`
     export function CopyTranscriptButton() { return null; }
   `);
+  const recordAudioPlayerHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        dismissWarning() {},
+        togglePlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+        },
+      };
+    }
+  `);
+  const recordAudioPlayerShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
     "utf8",
@@ -1548,6 +1626,8 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/record-audio-player"', JSON.stringify(recordAudioPlayerShimUrl))
+    .replaceAll('"@/hooks/use-record-audio-player"', JSON.stringify(recordAudioPlayerHookShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
     .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))
@@ -1921,6 +2001,44 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
   const copyTranscriptShimUrl = asModule(`
     export function CopyTranscriptButton() { return null; }
   `);
+  const recordAudioPlayerHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        dismissWarning() {},
+        togglePlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+        },
+      };
+    }
+  `);
+  const recordAudioPlayerShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
   let pageSource = await readFile(
     new URL("../app/records/[id]/page.tsx", import.meta.url),
     "utf8",
@@ -1931,6 +2049,8 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replaceAll('"next/navigation"', JSON.stringify(nextNavShimUrl))
     .replaceAll('"@/components/classroom-link"', JSON.stringify(linkShimUrl))
+    .replaceAll('"@/components/record-audio-player"', JSON.stringify(recordAudioPlayerShimUrl))
+    .replaceAll('"@/hooks/use-record-audio-player"', JSON.stringify(recordAudioPlayerHookShimUrl))
     .replaceAll('"@/components/ui/switch"', JSON.stringify(switchShimUrl))
     .replaceAll('"@/components/ui/dialog"', JSON.stringify(dialogShimUrl))
     .replaceAll('"@/components/classroom-export-dialog"', JSON.stringify(exportDialogShimUrl))

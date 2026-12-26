@@ -44,6 +44,7 @@ export type GeminiFailoverCallbacks = {
   onError: (s: string) => void;
   onModeChange?: (state: FailoverModeState) => void;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
+  onStream?: (stream: MediaStream | null) => void;
   onUsage?: (event: LiveUsageReport) => void | Promise<void>;
 };
 
@@ -415,6 +416,16 @@ export class GeminiFailoverController {
           }
           this.callbacks.onCaptureHealth?.(event);
         },
+        onStream: (stream) => {
+          if (
+            this.state === "disposed" ||
+            this.state === "stopped" ||
+            this.activeLive !== live
+          ) {
+            return;
+          }
+          this.callbacks.onStream?.(stream);
+        },
         onFallback: (handoff) => {
           if (this.state !== "live" || this.activeLive !== live) {
             return this.rejectFallbackHandoff(handoff);
@@ -512,6 +523,16 @@ export class GeminiFailoverController {
             return;
           }
           this.callbacks.onCaptureHealth?.(event);
+        },
+        onStream: (stream) => {
+          if (
+            this.state === "disposed" ||
+            this.state === "stopped" ||
+            this.activeChunks !== chunks
+          ) {
+            return;
+          }
+          this.callbacks.onStream?.(stream);
         },
       },
       this.chunkOptions,

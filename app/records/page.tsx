@@ -806,8 +806,14 @@ export default function RecordsPage() {
           importSettings,
           configured,
         )}
+        defaultRetainLocalAudio={importSettings.retainLocalAudio}
         onOpenSettings={openSettingsDialog}
-        onRunImport={async ({ file, title: nextTitle, onProgress }) => {
+        onRunImport={async ({
+          file,
+          title: nextTitle,
+          retainLocalAudio,
+          onProgress,
+        }) => {
           const abort = new AbortController();
           importAbortRef.current = abort;
           lastImportSignalRef.current = abort.signal;
@@ -819,6 +825,7 @@ export default function RecordsPage() {
               file,
               title: nextTitle,
               settings: importSettings,
+              retainLocalAudio,
               signal: abort.signal,
               onProgress: (event) => {
                 if (event.classroomId) {

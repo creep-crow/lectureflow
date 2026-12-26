@@ -47,6 +47,9 @@ import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
 } from "@/lib/mic-capture";
+import { getClassroomAudioStore } from "@/lib/audio-store";
+import { retainedAudioTimelineEndMs } from "@/lib/audio-timeline";
+import { LiveAudioRecorder } from "@/lib/live-audio-recorder";
 import {
   clearConnectionSettings,
   readConnectionSettings,
@@ -139,6 +142,7 @@ export type Settings = {
   deviceId: string;
   mode: "chunks" | "live";
   chunkModel: string;
+  retainLocalAudio: boolean;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -155,6 +159,7 @@ export const initialSettings: Settings = {
   deviceId: "",
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
+  retainLocalAudio: false,
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -244,6 +249,7 @@ export function useClassroom() {
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
     [capturePaused, setCapturePaused] = useState(false),
     [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
+    [audioStorageWarning, setAudioStorageWarning] = useState(""),
     [importing, setImporting] = useState(false);
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
@@ -253,6 +259,7 @@ export function useClassroom() {
       "idle" | "connecting" | "live" | "reconnecting" | "stopping"
     >("idle"),
     recorder = useRef<GeminiFailoverController | null>(null),
+    audioRecorderRef = useRef<LiveAudioRecorder | null>(null),
     started = useRef(0),
     offset = useRef(0),
     elapsedRef = useRef(0),
@@ -375,10 +382,20 @@ export function useClassroom() {
     setElapsedBase(total);
     setRecordingStartedAt(0);
   }, []);
+  const getCurrentElapsedMs = useCallback(() => {
+    if (!started.current) return elapsedRef.current;
+    return Math.max(
+      elapsedRef.current,
+      Math.round(
+        offset.current + Math.max(0, performance.now() - started.current),
+      ),
+    );
+  }, []);
   const pauseCaptureTimer = useCallback(() => {
     if (capturePausedRef.current) return;
     capturePausedRef.current = true;
     finalizeElapsed();
+    audioRecorderRef.current?.pause(elapsedRef.current);
     setCapturePaused(true);
   }, [finalizeElapsed]);
   const resumeCaptureTimer = useCallback(() => {
@@ -387,6 +404,7 @@ export function useClassroom() {
     const resumedAt = performance.now();
     started.current = resumedAt;
     setRecordingStartedAt(resumedAt);
+    audioRecorderRef.current?.resume(elapsedRef.current);
     setCapturePaused(false);
   }, []);
   const clearCaptureHealth = useCallback(() => {
@@ -1215,6 +1233,8 @@ export function useClassroom() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
+      void audioRecorderRef.current?.stop();
+      audioRecorderRef.current = null;
       semantic.current?.dispose();
       keyPool.current?.pool.dispose?.();
       keyPool.current = null;
@@ -1583,6 +1603,7 @@ export function useClassroom() {
     let previousElapsed = elapsedRef.current;
     previousElapsedRef.current = previousElapsed;
     let live: GeminiFailoverController | null = null;
+    let liveAudioRecorder: LiveAudioRecorder | null = null;
     let reportedError = false;
     try {
       let c = currentRef.current;
@@ -1658,13 +1679,21 @@ export function useClassroom() {
           }
         }
       }
+      const retainedAudioEndMs = !fresh
+        ? await getClassroomAudioStore()
+            .getAudioMetadata(id)
+            .then((meta) =>
+              meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
+            )
+            .catch(() => 0)
+        : 0;
+      if (startRunRef.current !== runId) return;
       const translator = semanticFor(id);
       // `elapsedRef.current` holds the previous session's end time for this classroom
       // (or the last segment offset right after loadClassroom / resume refresh).
-      const resumeBase = computeResumeBase(
-        segmentsRef.current,
-        elapsedRef.current,
-        fresh,
+      const resumeBase = Math.max(
+        computeResumeBase(segmentsRef.current, elapsedRef.current, fresh),
+        retainedAudioEndMs,
       );
       const startTime = performance.now();
       offset.current = resumeBase;
@@ -1675,6 +1704,17 @@ export function useClassroom() {
       const connectAbort = new AbortController();
       connectAbortRef.current = connectAbort;
       let instanceStopped = false;
+      liveAudioRecorder = settingsRef.current.retainLocalAudio
+        ? new LiveAudioRecorder({
+            classroomId: id,
+            onWarning: (message) => {
+              if (startRunRef.current !== runId) return;
+              setAudioStorageWarning(message);
+            },
+          })
+        : null;
+      audioRecorderRef.current = liveAudioRecorder;
+      setAudioStorageWarning("");
       const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
         onFinal: (text: string, at?: number) => {
           if (startRunRef.current !== runId) return;
@@ -1765,6 +1805,16 @@ export function useClassroom() {
             return;
           handleCaptureHealth(event);
         },
+        onStream: (stream: MediaStream | null) => {
+          if (
+            startRunRef.current !== runId ||
+            cancellingConnectRef.current ||
+            instanceStopped ||
+            (live !== null && recorder.current !== live)
+          )
+            return;
+          void liveAudioRecorder?.attachStream(stream, getCurrentElapsedMs());
+        },
         onState: (s) => {
           if (
             startRunRef.current !== runId ||
@@ -1788,6 +1838,10 @@ export function useClassroom() {
             publishLevel(0);
             clearCaptureHealth();
             if (recorder.current === live) recorder.current = null;
+            if (audioRecorderRef.current === liveAudioRecorder) {
+              audioRecorderRef.current = null;
+            }
+            void liveAudioRecorder?.stop();
             void translator.finish();
           }
         },
@@ -1856,6 +1910,10 @@ export function useClassroom() {
         connectAbortRef.current = null;
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
         await live.cleanup();
+        await liveAudioRecorder?.stop();
+        if (audioRecorderRef.current === liveAudioRecorder) {
+          audioRecorderRef.current = null;
+        }
         if (startRunRef.current === runId) {
           setInterim("");
           setElapsedBoundary(previousElapsed);
@@ -1875,6 +1933,10 @@ export function useClassroom() {
     } catch (e) {
       if (startRunRef.current !== runId) return;
       if (cancellingConnectRef.current) {
+        await liveAudioRecorder?.stop();
+        if (audioRecorderRef.current === liveAudioRecorder) {
+          audioRecorderRef.current = null;
+        }
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -1885,6 +1947,10 @@ export function useClassroom() {
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
+        await liveAudioRecorder?.stop();
+        if (audioRecorderRef.current === liveAudioRecorder) {
+          audioRecorderRef.current = null;
+        }
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -1911,6 +1977,8 @@ export function useClassroom() {
     connectAbortRef.current = null;
     const active = recorder.current;
     recorder.current = null;
+    const activeAudio = audioRecorderRef.current;
+    audioRecorderRef.current = null;
     setBusy(true);
     setError("");
     setInterim("");
@@ -1920,7 +1988,10 @@ export function useClassroom() {
     setFailoverProbeState("idle");
     clearCaptureHealth();
     try {
-      await active?.cleanup();
+      await Promise.allSettled([
+        active?.cleanup() ?? Promise.resolve(),
+        activeAudio?.stop() ?? Promise.resolve(),
+      ]);
     } finally {
       cancellingConnectRef.current = false;
       updateStatus("idle");
@@ -1930,7 +2001,10 @@ export function useClassroom() {
   async function stop() {
     if (stopPromiseRef.current) return stopPromiseRef.current;
     const active = recorder.current;
+    const activeAudio = audioRecorderRef.current;
+    audioRecorderRef.current = null;
     if (!active) {
+      void activeAudio?.stop();
       setInterim("");
       setFallbackActive(false);
       setFailoverProbeState("idle");
@@ -1941,7 +2015,10 @@ export function useClassroom() {
     updateStatus("stopping");
     const run = (async () => {
       try {
-        await active.stop();
+        await Promise.allSettled([
+          active.stop(),
+          activeAudio?.stop() ?? Promise.resolve(),
+        ]);
       } finally {
         if (recorder.current === active) recorder.current = null;
         finalizeElapsed();
@@ -1994,6 +2071,9 @@ export function useClassroom() {
   }
   const dismissCaptureAlert = useCallback(() => {
     setCaptureAlert(null);
+  }, []);
+  const dismissAudioStorageWarning = useCallback(() => {
+    setAudioStorageWarning("");
   }, []);
   const retryLiveNow = useCallback(async (): Promise<boolean> => {
     const active = recorder.current;
@@ -2602,6 +2682,7 @@ export function useClassroom() {
     file: File;
     title: string;
     destination: ImportDestination;
+    retainLocalAudio?: boolean;
     onProgress: (event: ImportProgressEvent) => void;
   }): Promise<ImportRunResult> {
     if (
@@ -2683,9 +2764,10 @@ export function useClassroom() {
         file: params.file,
         signal: abortController.signal,
         onProgress: params.onProgress,
-        setup: async ({ emitChunkProgress }) => {
+        setup: async ({ getDurationSeconds, emitChunkProgress }) => {
           let targetClassroom = currentRef.current;
           let baseOffsetMs = 0;
+          let isAppendingToCurrent = false;
           if (
             params.destination === "new" ||
             !targetClassroom ||
@@ -2738,14 +2820,49 @@ export function useClassroom() {
                 "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。",
               );
             }
-            baseOffsetMs = computeResumeBase(
-              segmentsRef.current,
-              elapsedRef.current,
-              false,
+            const retainedAudioEndMs = await getClassroomAudioStore()
+              .getAudioMetadata(targetClassroom.id)
+              .then((meta) =>
+                meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
+              )
+              .catch(() => 0);
+            baseOffsetMs = Math.max(
+              computeResumeBase(segmentsRef.current, elapsedRef.current, false),
+              retainedAudioEndMs,
             );
+            isAppendingToCurrent = true;
           }
 
           const classroomId = targetClassroom.id;
+          const shouldRetainAudio =
+            params.retainLocalAudio ?? settingsRef.current.retainLocalAudio;
+          const audioStore = shouldRetainAudio ? getClassroomAudioStore() : null;
+          const initialAudioDurationMs = Math.max(
+            0,
+            Math.round((getDurationSeconds() ?? 0) * 1000),
+          );
+          let retainedSessionIndex: number | null = null;
+          const audioRetentionOp: Promise<void> = audioStore
+            ? audioStore
+                .saveMediaBlob({
+                  classroomId,
+                  blob: params.file,
+                  source: "import",
+                  fileName: params.file.name,
+                  mimeType: params.file.type,
+                  durationMs: initialAudioDurationMs,
+                  timelineStartMs: baseOffsetMs,
+                  append: isAppendingToCurrent,
+                })
+                .then((res) => {
+                  if (res.ok) {
+                    retainedSessionIndex = res.sessionIndex ?? 0;
+                  } else if (res.reason === "quota" || res.reason === "limit") {
+                    setAudioStorageWarning(res.message);
+                  }
+                })
+                .catch(() => undefined)
+            : Promise.resolve();
           const translator = semanticFor(classroomId);
 
           return {
@@ -2832,6 +2949,24 @@ export function useClassroom() {
                 ...counts,
                 preview,
               });
+            },
+            cleanup: async () => {
+              await audioRetentionOp;
+              if (audioStore && retainedSessionIndex !== null) {
+                const finalDurationMs = Math.max(
+                  0,
+                  Math.round((getDurationSeconds() ?? 0) * 1000),
+                );
+                if (finalDurationMs > initialAudioDurationMs) {
+                  await audioStore
+                    .updateSessionDuration?.(
+                      classroomId,
+                      retainedSessionIndex,
+                      finalDurationMs,
+                    )
+                    ?.catch(() => undefined);
+                }
+              }
             },
           };
         },
@@ -3066,6 +3201,8 @@ export function useClassroom() {
     devices,
     capturePaused,
     captureAlert,
+    audioStorageWarning,
+    dismissAudioStorageWarning,
     loadClassroom,
     newClassroom,
     prepareRename,

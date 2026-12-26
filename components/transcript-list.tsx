@@ -31,6 +31,10 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryTranslation,
   highlighted = false,
   searchQuery,
+  onTimestampClick,
+  isAudioActive = false,
+  isAudioPlaying = false,
+  hasAudio = false,
   editable = false,
   activeEdit = null,
   retranslatePrompt = null,
@@ -48,6 +52,10 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryTranslation?: (segment: Segment) => void;
   highlighted?: boolean;
   searchQuery?: string;
+  onTimestampClick?: (segment: Segment) => void;
+  isAudioActive?: boolean;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
   editable?: boolean;
   activeEdit?: ActiveSegmentEdit | null;
   retranslatePrompt?: SegmentRetranslatePrompt | null;
@@ -71,6 +79,10 @@ export const TranscriptRow = memo(function TranscriptRow({
       onRetryTranslation={onRetryTranslation}
       highlighted={highlighted}
       searchQuery={searchQuery}
+      onTimestampClick={onTimestampClick}
+      isAudioActive={isAudioActive}
+      isAudioPlaying={isAudioPlaying}
+      hasAudio={hasAudio}
       editable={editable}
       activeEdit={activeEdit}
       retranslatePrompt={retranslatePrompt}
@@ -93,6 +105,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryTranslation,
   highlighted,
   searchQuery,
+  onTimestampClick,
+  isAudioActive,
+  isAudioPlaying,
+  hasAudio,
   registerNode,
   editable,
   activeEdit,
@@ -112,6 +128,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryTranslation?: (segment: Segment) => void;
   highlighted?: boolean;
   searchQuery?: string;
+  onTimestampClick?: (segment: Segment) => void;
+  isAudioActive?: boolean;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
   registerNode: (node: HTMLDivElement | null, key: string) => void;
   editable?: boolean;
   activeEdit?: ActiveSegmentEdit | null;
@@ -143,6 +163,10 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         onRetryTranslation={onRetryTranslation}
         highlighted={highlighted}
         searchQuery={searchQuery}
+        onTimestampClick={onTimestampClick}
+        isAudioActive={isAudioActive}
+        isAudioPlaying={isAudioPlaying}
+        hasAudio={hasAudio}
         editable={editable}
         activeEdit={activeEdit}
         retranslatePrompt={retranslatePrompt}
@@ -173,6 +197,10 @@ export const TranscriptList = memo(function TranscriptList({
   overscan = DEFAULT_OVERSCAN,
   fallbackCount = DEFAULT_FALLBACK_COUNT,
   highlightedSegmentId = null,
+  activeAudioSegmentId = null,
+  isAudioPlaying = false,
+  hasAudio = false,
+  onTimestampClick,
   searchQuery,
   scrollTarget = null,
   segmentEditor,
@@ -186,6 +214,10 @@ export const TranscriptList = memo(function TranscriptList({
   overscan?: number;
   fallbackCount?: number;
   highlightedSegmentId?: string | null;
+  activeAudioSegmentId?: string | null;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
+  onTimestampClick?: (segment: Segment) => void;
   searchQuery?: string;
   scrollTarget?: TranscriptScrollTarget | null;
   segmentEditor?: SegmentEditorController;
@@ -419,6 +451,10 @@ export const TranscriptList = memo(function TranscriptList({
         variant={variant}
         onRetryTranslation={onRetryTranslation}
         highlighted={highlightedSegmentId === segment.id}
+        isAudioActive={activeAudioSegmentId === segment.id}
+        isAudioPlaying={isAudioPlaying}
+        hasAudio={hasAudio}
+        onTimestampClick={onTimestampClick}
         searchQuery={searchQuery}
         registerNode={registerNode}
         editable={segmentEditor ? segmentEditor.isSegmentEditable(segment) : false}

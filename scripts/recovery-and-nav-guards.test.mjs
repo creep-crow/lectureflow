@@ -791,6 +791,14 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
     ]),
   );
+  const audioStoreStubUrl = asModule(`
+    export function getClassroomAudioStore() {
+      return {
+        async saveMediaBlob() { return { ok: true, totalBytes: 0 }; },
+        async updateSessionDuration() {},
+      };
+    }
+  `);
   const translationRequestUrl = asModule(
     await compileTs("../lib/translation-request.ts", [
       ['from "./translation-client"', `from ${JSON.stringify(translationClientUrl)}`],
@@ -799,6 +807,7 @@ async function loadRecordsMediaImportForGuardTest() {
   );
   const recordsImportUrl = asModule(
     await compileTs("../lib/records-media-import.ts", [
+      ['from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreStubUrl)}`],
       ['from "@/lib/abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "@/lib/connection-preferences"', `from ${JSON.stringify(prefsUrl)}`],

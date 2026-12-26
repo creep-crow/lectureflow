@@ -44,12 +44,14 @@ export type ImportMediaDialogProps = {
   canCreateNew?: boolean;
   createNewDisabledReason?: string;
   missingConnectionKeys?: MissingConnectionKeys | null;
+  defaultRetainLocalAudio?: boolean;
   onOpenSettings?: () => void;
   resolvePreviewChinese?: (segmentId: string) => string | undefined;
   onRunImport: (params: {
     file: File;
     title: string;
     destination: ImportDestination;
+    retainLocalAudio: boolean;
     onProgress: (event: ImportProgressEvent) => void;
   }) => Promise<ImportRunResult>;
   onCancelImport: () => void;
@@ -324,6 +326,7 @@ export function ImportMediaDialog({
   canCreateNew = true,
   createNewDisabledReason,
   missingConnectionKeys = null,
+  defaultRetainLocalAudio = false,
   onOpenSettings,
   resolvePreviewChinese,
   onRunImport,
@@ -337,10 +340,12 @@ export function ImportMediaDialog({
   const [mediaKind, setMediaKind] = useState<"audio" | "video">("audio");
   const [title, setTitle] = useState("");
   const [destination, setDestination] = useState<ImportDestination>("new");
+  const [retainOverride, setRetainOverride] = useState<boolean | null>(null);
   const [dragging, setDragging] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [progress, setProgress] = useState<ImportProgressState>(INITIAL_PROGRESS);
   const [lastResult, setLastResult] = useState<ImportRunResult | null>(null);
+  const retainLocalAudio = retainOverride ?? defaultRetainLocalAudio;
   const [isCancelling, setIsCancelling] = useState(false);
 
   useEffect(() => {
@@ -380,6 +385,7 @@ export function ImportMediaDialog({
     setMediaKind("audio");
     setTitle("");
     setDestination("new");
+    setRetainOverride(null);
     setDragging(false);
     setErrorMessage("");
     setProgress(INITIAL_PROGRESS);
@@ -452,6 +458,7 @@ export function ImportMediaDialog({
         file: selectedFile,
         title: title.trim(),
         destination: effectiveDestination,
+        retainLocalAudio,
         onProgress: (event) => {
           if (!mountedRef.current) return;
           setProgress((prev) => ({
@@ -732,6 +739,18 @@ export function ImportMediaDialog({
                 <span className="import-destination-badge">新建课堂</span>
               )}
             </div>
+
+            <label className="import-retain-toggle">
+              <input
+                type="checkbox"
+                checked={retainLocalAudio}
+                disabled={isRunning}
+                onChange={(e) => setRetainOverride(e.target.checked)}
+              />
+              <span>
+                在浏览器本地保留原音频文件（用于详情页回放，不上传远端；可随时在详情页删除）
+              </span>
+            </label>
           </div>
 
           {/* Classroom Transition Guard Notice */}

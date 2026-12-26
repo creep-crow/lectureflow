@@ -963,6 +963,18 @@ export default function Home() {
             }
           }}
         />
+        {c.audioStorageWarning && !c.demo && (
+          <div className="storage-warning-banner" role="status">
+            <span>{c.audioStorageWarning}</span>
+            <button
+              type="button"
+              className="outline-btn"
+              onClick={c.dismissAudioStorageWarning}
+            >
+              知道了
+            </button>
+          </div>
+        )}
         {c.journalStorageState === "unavailable" && !c.demo && (
           <div className="storage-warning-banner" role="alert">
             <span>
@@ -1456,6 +1468,29 @@ export default function Home() {
                   startedAt={c.recordingStartedAt}
                 />
                 {!recording && (
+                  <label
+                    className="record-retain-toggle"
+                    title="开启后将实时录音压缩保存在当前浏览器 IndexedDB，供详情页按时间戳回放，不会上传远端"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={c.settings.retainLocalAudio}
+                      disabled={locked || c.importing || c.busy}
+                      onChange={(e) => {
+                        try {
+                          c.setSettings({
+                            ...c.settings,
+                            retainLocalAudio: e.target.checked,
+                          });
+                        } catch {
+                          // Ignore localStorage persistence failure when storage is restricted.
+                        }
+                      }}
+                    />
+                    <span>本地保留录音</span>
+                  </label>
+                )}
+                {!recording && (
                   <button
                     type="button"
                     className="outline-btn import-trigger-btn"
@@ -1763,6 +1798,7 @@ export default function Home() {
         canCreateNew={!locked && !activeSegmentEdit}
         createNewDisabledReason={importTransitionDisabledReason}
         missingConnectionKeys={importMissingKeys}
+        defaultRetainLocalAudio={c.settings.retainLocalAudio}
         onOpenSettings={openConnectionSettings}
         onOpenClassroom={(classroomId) => {
           if (c.current?.id !== classroomId || c.demo) {

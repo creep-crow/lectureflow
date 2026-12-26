@@ -129,6 +129,7 @@ export type MicCaptureCallbacks = {
   onFrame: (frame: Uint8Array, level: number, rawLevel: number) => void;
   onEnded: () => void;
   onHealth?: (event: CaptureHealthEvent) => void;
+  onStream?: (stream: MediaStream | null) => void;
 };
 
 export type MicCaptureOptions = {
@@ -412,6 +413,10 @@ export class MicCapture {
     return fromTrack || this.activeDeviceId || "";
   }
 
+  getStream(): MediaStream | undefined {
+    return this.stream;
+  }
+
   async resume(): Promise<boolean> {
     if (!this.active || !this.context || !this.callbacks) return false;
     const tracks = this.stream?.getAudioTracks?.() ?? [];
@@ -500,6 +505,7 @@ export class MicCapture {
       }
       this.stream = stream;
       this.activeDeviceId = result.fellBack ? "" : deviceId;
+      (this.callbacks ?? callbacks).onStream?.(stream);
       const audioTracks = stream.getAudioTracks();
       this.trackMuted = audioTracks.some((t) =>
         Boolean((t as { muted?: boolean }).muted),
@@ -696,15 +702,18 @@ export class MicCapture {
   }
 
   stopTracks() {
+    this.callbacks?.onStream?.(null);
     this.stopStreamTracks(this.stream);
     this.stream = undefined;
   }
 
   async release() {
+    const prevCallbacks = this.callbacks;
     this.active = false;
     this.rebindFailed = false;
     this.callbacks = undefined;
     this.session++;
+    prevCallbacks?.onStream?.(null);
     const resources: SessionResources = {
       stream: this.stream,
       node: this.node,

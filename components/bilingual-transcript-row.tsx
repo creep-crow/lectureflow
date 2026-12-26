@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Languages, Loader2, RefreshCw, X } from "lucide-react";
+import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
 import { formatTime, type Segment } from "@/lib/classroom-types";
 import { splitTextByQuery } from "@/lib/transcript-search";
 import type {
@@ -24,6 +24,10 @@ export type BilingualTranscriptRowProps = {
   onRetryTranslation?: (segment: Segment) => void;
   highlighted?: boolean;
   searchQuery?: string;
+  onTimestampClick?: (segment: Segment) => void;
+  isAudioActive?: boolean;
+  isAudioPlaying?: boolean;
+  hasAudio?: boolean;
   editable?: boolean;
   activeEdit?: ActiveSegmentEdit | null;
   retranslatePrompt?: SegmentRetranslatePrompt | null;
@@ -248,6 +252,10 @@ export function BilingualTranscriptRow({
   onRetryTranslation,
   highlighted = false,
   searchQuery,
+  onTimestampClick,
+  isAudioActive = false,
+  isAudioPlaying = false,
+  hasAudio = false,
   editable = false,
   activeEdit = null,
   retranslatePrompt = null,
@@ -362,17 +370,66 @@ export function BilingualTranscriptRow({
   ) : null;
 
   if (variant === "archive") {
+    const timeLabel = formatTime(segment.offset_ms);
     const articleClass = [
       "record-transcript",
       highlighted ? "is-highlighted" : "",
+      isAudioActive ? "is-audio-active" : "",
       isEditingHere ? "is-editing" : "",
     ]
       .filter(Boolean)
       .join(" ");
-
     return (
       <article className={articleClass}>
-        <span>{formatTime(segment.offset_ms)}</span>
+        <button
+          type="button"
+          className={
+            isAudioActive
+              ? "record-timestamp-btn is-active"
+              : hasAudio
+                ? "record-timestamp-btn has-audio"
+                : "record-timestamp-btn"
+          }
+          aria-label={
+            hasAudio
+              ? isAudioActive && isAudioPlaying
+                ? `正在播放 ${timeLabel}，点击从此处重播`
+                : `从 ${timeLabel} 播放音频`
+              : `时间戳 ${timeLabel}`
+          }
+          aria-pressed={isAudioActive ? true : undefined}
+          title={hasAudio ? `从 ${timeLabel} 播放` : timeLabel}
+          data-segment-edit-control="true"
+          onMouseDown={(e) => {
+            if (e.button === 0) e.preventDefault();
+          }}
+          onClick={
+            onTimestampClick ? () => onTimestampClick(segment) : undefined
+          }
+        >
+          {isAudioActive ? (
+            isAudioPlaying ? (
+              <Pause
+                size={11}
+                aria-hidden="true"
+                className="record-timestamp-icon"
+              />
+            ) : (
+              <Play
+                size={11}
+                aria-hidden="true"
+                className="record-timestamp-icon"
+              />
+            )
+          ) : hasAudio ? (
+            <Play
+              size={11}
+              aria-hidden="true"
+              className="record-timestamp-icon is-hover-only"
+            />
+          ) : null}
+          <span>{timeLabel}</span>
+        </button>
         <div>
           {isEditingEnglish && onDraftChange && onCommitEdit && onCancelEdit ? (
             <InlineSegmentTextarea

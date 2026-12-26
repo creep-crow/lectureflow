@@ -66,8 +66,10 @@ export function readConnectionSettings(
       "translationStream",
       "translationThinking",
       "translationThinkingControl",
+      "retainLocalAudio",
     ] as const) {
-      if (typeof saved[key] === "boolean") result[key] = saved[key];
+      if (key in defaults && typeof saved[key] === "boolean")
+        result[key] = saved[key];
     }
     return result;
   } catch {

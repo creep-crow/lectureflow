@@ -20,6 +20,7 @@ type Callbacks = {
   onLevel: (n: number) => void;
   onError: (s: string) => void;
   onCaptureHealth?: (event: CaptureHealthEvent) => void;
+  onStream?: (stream: MediaStream | null) => void;
 };
 
 export type GeminiChunksOptions = {
@@ -360,6 +361,10 @@ export class GeminiChunks {
       onHealth: (event: CaptureHealthEvent) => {
         if (!this.active) return;
         this.callbacks.onCaptureHealth?.(event);
+      },
+      onStream: (stream: MediaStream | null) => {
+        if (!this.active && stream !== null) return;
+        this.callbacks.onStream?.(stream);
       },
       onFrame: (chunk: Uint8Array, level: number, rawLevel: number) => {
         const now = performance.now();
