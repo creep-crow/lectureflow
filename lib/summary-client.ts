@@ -1,10 +1,9 @@
 import {
+  API_TIMEOUT_MESSAGE,
   ApiError,
-  isLocalOrigin,
-  isSameOriginPath,
-  parseUpstreamCategory,
-  parseUpstreamStatus,
-  refreshLocalSession,
+  createStreamApiError,
+  fetchApiResponse,
+  isTimeoutAbortSignal,
 } from "./classroom-client";
 import type { Analysis } from "./classroom-types";
 import { translationKeys } from "./connection-preferences";
@@ -13,9 +12,11 @@ import {
   type TranslationProtocol,
 } from "./translation-config";
 import {
-  readEventStream,
+  readJsonResultStream,
   type TranslationProgress,
 } from "./translation-stream";
+
+const SUMMARY_TIMEOUT_MS = 600000;
 
 export type SummarySettingsInput = {
   deepseekKey: string;
@@ -52,6 +53,14 @@ function createAbortError(): Error {
   return err;
 }
 
+function createSummaryAbortError(
+  signal: AbortSignal | null | undefined,
+): Error {
+  return isTimeoutAbortSignal(signal)
+    ? new ApiError(0, API_TIMEOUT_MESSAGE)
+    : createAbortError();
+}
+
 export function isAbortError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -64,6 +73,7 @@ export interface SummarizeClassroomOptions {
   settings: SummarySettingsInput;
   requestId?: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
   onProgress?: (event: TranslationProgress) => void;
   fetchImpl?: typeof fetch;
 }
@@ -73,10 +83,11 @@ export async function summarizeClassroom({
   settings,
   requestId,
   signal,
+  timeoutMs,
   onProgress,
   fetchImpl = fetch,
 }: SummarizeClassroomOptions): Promise<Analysis> {
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createSummaryAbortError(signal);
 
   const path = `/api/classrooms/${encodeURIComponent(classroomId)}/summarize`;
   const key = translationKeys(settings)[0];
@@ -94,128 +105,78 @@ export async function summarizeClassroom({
     thinkingControl: settings.translationThinkingControl,
   });
 
-  const performFetch = async (): Promise<Response> => {
-    if (signal?.aborted) throw createAbortError();
+  const attempt = await fetchApiResponse(path, {
+    method: "POST",
+    headers,
+    body: payload,
+    signal,
+    timeoutMs,
+    defaultTimeoutMs: SUMMARY_TIMEOUT_MS,
+    fetchImpl,
+    networkErrorMessage: "总结连接失败，请检查网络后重试。",
+    httpErrorMessage: (status) => `生成课堂总结失败（${status}），请重试。`,
+    createAbortError: createSummaryAbortError,
+    isAbortError,
+  });
+
+  try {
+    const { response, signal: composedSignal, didTimeout } = attempt;
+
+    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+      let data: { analysis?: Analysis } | null = null;
+      try {
+        data = (await response.json()) as { analysis?: Analysis } | null;
+      } catch (error) {
+        if (signal?.aborted) {
+          throw createSummaryAbortError(signal);
+        }
+        if (didTimeout() || (error as Error)?.name === "TimeoutError") {
+          throw new ApiError(0, API_TIMEOUT_MESSAGE);
+        }
+        if (isAbortError(error)) {
+          throw createAbortError();
+        }
+      }
+      if (data?.analysis) return data.analysis;
+      throw new ApiError(502, "总结接口未返回有效内容，请重试。");
+    }
+
+    let analysis: Analysis | undefined;
     try {
-      return await fetchImpl(path, {
-        method: "POST",
-        credentials: "same-origin",
-        headers,
-        body: payload,
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(600000)])
-          : AbortSignal.timeout(600000),
-      });
+      const result = await readJsonResultStream<{ analysis?: Analysis }>(
+        response,
+        {
+          signal: composedSignal,
+          onProgress,
+          onError: (event) => {
+            throw createStreamApiError(event, "生成课堂总结失败，请重试。");
+          },
+        },
+      );
+      analysis = result?.analysis;
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) {
+      if (signal?.aborted) {
+        throw createSummaryAbortError(signal);
+      }
+      if (error instanceof ApiError) {
+        throw error;
+      }
+      if (didTimeout() || (error as Error)?.name === "TimeoutError") {
+        throw new ApiError(0, API_TIMEOUT_MESSAGE);
+      }
+      if (isAbortError(error)) {
         throw createAbortError();
       }
-      throw new ApiError(0, "总结连接失败，请检查网络后重试。");
+      throw new ApiError(502, "生成课堂总结中断，请重试。");
     }
-  };
 
-  let response = await performFetch();
-  if (
-    response.status === 401 &&
-    isSameOriginPath(path) &&
-    isLocalOrigin() &&
-    (await refreshLocalSession(fetchImpl))
-  ) {
-    response = await performFetch();
-  }
-
-  if (!response.ok) {
-    const data: unknown = await response.json().catch(() => null);
-    const record =
-      data && typeof data === "object"
-        ? (data as Record<string, unknown>)
-        : undefined;
-    const message =
-      typeof record?.error === "string"
-        ? record.error
-        : `生成课堂总结失败（${response.status}），请重试。`;
-    throw new ApiError(response.status, message, {
-      retryAfter: response.headers.get("retry-after") || undefined,
-      upstreamCategory: parseUpstreamCategory(record?.upstreamCategory),
-      upstreamStatus: parseUpstreamStatus(record?.upstreamStatus),
-    });
-  }
-
-  if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-    const data = (await response.json().catch(() => null)) as {
-      analysis?: Analysis;
-    } | null;
-    if (data?.analysis) return data.analysis;
-    throw new ApiError(502, "总结接口未返回有效内容，请重试。");
-  }
-
-  let analysis: Analysis | undefined;
-  try {
-    await readEventStream(response, (raw) => {
-      if (signal?.aborted) throw createAbortError();
-      const event = JSON.parse(raw) as {
-        type?: string;
-        status?: number;
-        error?: string;
-        retryAfter?: unknown;
-        upstreamCategory?: unknown;
-        upstreamStatus?: unknown;
-        data?: { analysis?: Analysis };
-        characters?: number;
-        thinking?: boolean;
-        stage?: "single" | "chunk" | "synthesize";
-        chunkIndex?: number;
-        chunkTotal?: number;
-      };
-      if (event.type === "error") {
-        throw new ApiError(
-          event.status || 502,
-          event.error || "生成课堂总结失败，请重试。",
-          {
-            retryAfter:
-              typeof event.retryAfter === "string"
-                ? event.retryAfter
-                : undefined,
-            upstreamCategory: parseUpstreamCategory(event.upstreamCategory),
-            upstreamStatus: parseUpstreamStatus(event.upstreamStatus),
-          },
-        );
-      }
-      if (event.type === "result" && event.data?.analysis) {
-        analysis = event.data.analysis;
-      }
-      if (
-        event.type === "progress" &&
-        typeof event.characters === "number" &&
-        Number.isFinite(event.characters) &&
-        event.characters >= 0
-      ) {
-        onProgress?.({
-          type: "progress",
-          characters: event.characters,
-          thinking: Boolean(event.thinking),
-          ...(event.stage ? { stage: event.stage } : {}),
-          ...(typeof event.chunkIndex === "number"
-            ? { chunkIndex: event.chunkIndex }
-            : {}),
-          ...(typeof event.chunkTotal === "number"
-            ? { chunkTotal: event.chunkTotal }
-            : {}),
-        });
-      }
-    });
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) {
-      throw createAbortError();
+    if (signal?.aborted) throw createSummaryAbortError(signal);
+    if (didTimeout()) throw new ApiError(0, API_TIMEOUT_MESSAGE);
+    if (!analysis) {
+      throw new ApiError(502, "生成课堂总结提前结束，请重试。");
     }
-    throw error instanceof ApiError
-      ? error
-      : new ApiError(502, "生成课堂总结中断，请重试。");
+    return analysis;
+  } finally {
+    attempt.cleanup();
   }
-
-  if (signal?.aborted) throw createAbortError();
-  if (!analysis) {
-    throw new ApiError(502, "生成课堂总结提前结束，请重试。");
-  }
-  return analysis;
 }
