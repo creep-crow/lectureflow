@@ -401,6 +401,25 @@ async function decodeAndRenderWithWebAudio(
       if (bounds?.exceeded === "memory") {
         throw createFallbackMemoryLimitError();
       }
+    } else {
+      // Unknown-duration non-MP3 containers (e.g. MediaRecorder WebM or fragmented MP4)
+      // on the non-streaming Web Audio fallback path: enforce a conservative compressed-size
+      // ceiling before reading the full file into memory or calling decodeAudioData().
+      // At 48 kHz stereo Float32 (384 KB/s) vs ~48 kbps compressed (6 KB/s), worst-case
+      // expansion is 64x, scaled proportionally if AudioContext runs above 48 kHz.
+      const sourceSampleRate = probed.sampleRate ?? 48000;
+      const effectiveSampleRate =
+        contextSampleRate !== undefined
+          ? Math.max(sourceSampleRate, contextSampleRate)
+          : sourceSampleRate;
+      const rateScale = Math.max(1, effectiveSampleRate / 48000);
+      const worstCaseExpansionRatio = 64 * rateScale;
+      const maxSafeUnknownDurationBytes = Math.floor(
+        maxFallbackPcmBytes / worstCaseExpansionRatio,
+      );
+      if (file.size > maxSafeUnknownDurationBytes) {
+        throw createFallbackMemoryLimitError();
+      }
     }
 
     rawBuffer = await file.arrayBuffer();
