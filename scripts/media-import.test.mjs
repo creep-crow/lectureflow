@@ -10505,16 +10505,21 @@ test("failed append import leaves 60s classroom audio unchanged, classroom delet
     "hooks/use-classroom.ts cleanup must skip awaiting audio write and updateSessionDuration when not triggered",
   );
 
-  // app/records/page.tsx calls deleteClassroomAudio(removedId) in a best-effort try/catch after DELETE
+  // app/records/page.tsx uses trashClassroomAndClearLocalAudio after DELETE and surfaces retryable cleanup failure
   assert.match(
     recordsPageSrc,
-    /import \{ getClassroomAudioStore \} from "@\/lib\/audio-store";/,
-    "app/records/page.tsx must import getClassroomAudioStore",
+    /trashClassroomAndClearLocalAudio[\s\S]*?from "@\/lib\/audio-store";/,
+    "app/records/page.tsx must import trashClassroomAndClearLocalAudio from @/lib/audio-store",
   );
   assert.match(
     recordsPageSrc,
-    /DELETE[\s\S]*?deleteClassroomAudio\(\s*removedId,?\s*\)/,
-    "app/records/page.tsx must call deleteClassroomAudio(removedId) after DELETE succeeds",
+    /trashClassroomAndClearLocalAudio\([\s\S]*?DELETE[\s\S]*?audioStore:\s*getClassroomAudioStore\(\)/,
+    "app/records/page.tsx must invoke trashClassroomAndClearLocalAudio with DELETE and getClassroomAudioStore()",
+  );
+  assert.match(
+    recordsPageSrc,
+    /retryLocalAudioCleanup\([\s\S]*?重试清理本地音频/,
+    "app/records/page.tsx must expose a retry action for failed local audio cleanup",
   );
   assert.match(
     recordsPageSrc,

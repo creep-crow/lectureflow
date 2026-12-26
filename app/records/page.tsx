@@ -53,7 +53,13 @@ import {
   saveConnectionSettings,
 } from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
-import { getClassroomAudioStore } from "@/lib/audio-store";
+import {
+  formatLocalAudioCleanupError,
+  getClassroomAudioStore,
+  retryLocalAudioCleanup,
+  trashClassroomAndClearLocalAudio,
+  type LocalAudioCleanupFailure,
+} from "@/lib/audio-store";
 import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
   classrooms: ClassroomRecord[];
@@ -128,6 +134,9 @@ export default function RecordsPage() {
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
     [exportData, setExportData] = useState<ClassroomExportData | null>(null),
     [notice, setNotice] = useState(""),
+    [audioCleanupFailure, setAudioCleanupFailure] =
+      useState<LocalAudioCleanupFailure | null>(null),
+    [retryingAudioCleanup, setRetryingAudioCleanup] = useState(false),
     [importOpen, setImportOpen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
@@ -257,6 +266,70 @@ export default function RecordsPage() {
       }
     } finally {
       setAction(false);
+    }
+  }
+  async function handleTrashClassroom(target: ClassroomRecord) {
+    setAction(true);
+    setDialogError(null);
+    try {
+      const cleanupResult = await trashClassroomAndClearLocalAudio({
+        classroomId: target.id,
+        classroomTitle: target.title,
+        deleteRemote: () =>
+          api(`/api/classrooms/${target.id}`, {
+            method: "DELETE",
+            body: JSON.stringify({ revision: target.revision }),
+          }),
+        quarantineJournal: async () => {
+          const journal = createSegmentJournal();
+          try {
+            await journal.quarantinePendingForClassroom(
+              target.id,
+              404,
+              "课堂已移入回收站。",
+            );
+          } finally {
+            journal.close();
+          }
+        },
+        audioStore: getClassroomAudioStore(),
+      });
+      setRemove(null);
+      setDialogError(null);
+      if (cleanupResult.audioCleanupFailure) {
+        setNotice("");
+        setAudioCleanupFailure(cleanupResult.audioCleanupFailure);
+      } else {
+        setAudioCleanupFailure((prev) =>
+          prev?.classroomId === target.id ? null : prev,
+        );
+        setNotice("课堂已移入回收站，可随时恢复。");
+      }
+      reload();
+    } catch (e) {
+      setDialogError(toRecoveryError(e));
+    } finally {
+      setAction(false);
+    }
+  }
+  async function handleRetryAudioCleanup() {
+    if (!audioCleanupFailure || retryingAudioCleanup) return;
+    const target = audioCleanupFailure;
+    setRetryingAudioCleanup(true);
+    try {
+      const retryResult = await retryLocalAudioCleanup({
+        classroomId: target.classroomId,
+        classroomTitle: target.classroomTitle,
+        audioStore: getClassroomAudioStore(),
+      });
+      if (retryResult.audioCleanupFailure) {
+        setAudioCleanupFailure(retryResult.audioCleanupFailure);
+      } else {
+        setAudioCleanupFailure(null);
+        setNotice(`「${target.classroomTitle}」的本地音频已清除。`);
+      }
+    } finally {
+      setRetryingAudioCleanup(false);
     }
   }
   const importLeaveBlockedReason =
@@ -431,6 +504,17 @@ export default function RecordsPage() {
         error={error}
         reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
         onDismiss={() => setError(null)}
+      />
+      <RecoveryBanner
+        error={
+          audioCleanupFailure
+            ? { message: formatLocalAudioCleanupError(audioCleanupFailure) }
+            : null
+        }
+        retryLabel={retryingAudioCleanup ? "正在清理…" : "重试清理本地音频"}
+        retryDisabled={retryingAudioCleanup}
+        onRetry={() => void handleRetryAudioCleanup()}
+        onDismiss={() => setAudioCleanupFailure(null)}
       />
       {notice && (
         <p className="record-notice" role="status">
@@ -767,37 +851,7 @@ export default function RecordsPage() {
               disabled={action}
               onClick={() => {
                 if (remove) {
-                  const removedId = remove.id;
-                  const removedRevision = remove.revision;
-                  void mutate(
-                    async () => {
-                      await api(`/api/classrooms/${removedId}`, {
-                        method: "DELETE",
-                        body: JSON.stringify({ revision: removedRevision }),
-                      });
-                      const journal = createSegmentJournal();
-                      try {
-                        await journal.quarantinePendingForClassroom(
-                          removedId,
-                          404,
-                          "课堂已移入回收站。",
-                        );
-                      } catch {
-                        // Best-effort local journal cleanup after server soft-delete succeeds.
-                      } finally {
-                        journal.close();
-                      }
-                      try {
-                        await getClassroomAudioStore().deleteClassroomAudio(
-                          removedId,
-                        );
-                      } catch {
-                        // Best-effort local audio cleanup after server soft-delete succeeds.
-                      }
-                    },
-                    "课堂已移入回收站，可随时恢复。",
-                    { inDialog: true },
-                  );
+                  void handleTrashClassroom(remove);
                 }
               }}
             >

@@ -1545,3 +1545,363 @@ export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) 
     /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
 });
+
+function createPersistentFakeIndexedDB() {
+  const databases = new Map();
+  let openMode = { kind: "ok", error: null };
+  const activeConnections = [];
+
+  const keyToString = (key) =>
+    Array.isArray(key) ? JSON.stringify(key) : String(key);
+
+  const extractKey = (record, keyPath) => {
+    if (Array.isArray(keyPath)) {
+      return keyPath.map((part) => record[part]);
+    }
+    return record[keyPath];
+  };
+
+  const factory = {
+    open(name, version = 1) {
+      if (openMode.kind === "sync-throw") {
+        throw openMode.error;
+      }
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        if (openMode.kind === "async-error") {
+          req.error = openMode.error;
+          req.onerror?.({ target: req });
+          return;
+        }
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        let isClosed = false;
+        const db = {
+          onclose: null,
+          onversionchange: null,
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction() {
+            if (isClosed) {
+              const err = new Error("The database connection is closing.");
+              err.name = "InvalidStateError";
+              throw err;
+            }
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+            const makeReq = (run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                try {
+                  if (settled) return;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } catch (err) {
+                  r.error = err;
+                  r.onerror?.({ target: r });
+                  settled = true;
+                  tx.error = err;
+                  tx.onerror?.({ target: tx });
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              });
+              scheduleFinishCheck();
+              return r;
+            };
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                settled = true;
+              },
+              objectStore(storeName) {
+                const s = state.stores.get(storeName);
+                return {
+                  put(value) {
+                    return makeReq(() => {
+                      const rawKey = extractKey(value, s.keyPath);
+                      s.rows.set(keyToString(rawKey), { rawKey, value });
+                      return rawKey;
+                    });
+                  },
+                  get(key) {
+                    return makeReq(() => s.rows.get(keyToString(key))?.value);
+                  },
+                  delete(key) {
+                    return makeReq(() => {
+                      s.rows.delete(keyToString(key));
+                      return undefined;
+                    });
+                  },
+                  index(indexName) {
+                    const indexKeyPath = s.indexes.get(indexName);
+                    return {
+                      getAllKeys(query) {
+                        return makeReq(() => {
+                          const keys = [];
+                          for (const entry of s.rows.values()) {
+                            if (entry.value[indexKeyPath] === query) {
+                              keys.push(entry.rawKey);
+                            }
+                          }
+                          return keys;
+                        });
+                      },
+                      getAll(query) {
+                        return makeReq(() => {
+                          const values = [];
+                          for (const entry of s.rows.values()) {
+                            if (entry.value[indexKeyPath] === query) {
+                              values.push(entry.value);
+                            }
+                          }
+                          return values;
+                        });
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+          close(opts) {
+            isClosed = true;
+            if (!opts?.silent) {
+              db.onclose?.();
+            }
+          },
+        };
+        activeConnections.push(db);
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+
+  return {
+    factory,
+    setOpenOk() {
+      openMode = { kind: "ok", error: null };
+    },
+    setOpenSyncError(error) {
+      openMode = { kind: "sync-throw", error };
+    },
+    setOpenAsyncError(error) {
+      openMode = { kind: "async-error", error };
+    },
+    closeLatestSilently() {
+      const latest = activeConnections[activeConnections.length - 1];
+      if (latest) latest.close({ silent: true });
+    },
+  };
+}
+
+test("deleteClassroomAudio propagates SecurityError on IndexedDB reopen, surfaces distinct cleanup failure, and deletes 5-byte recording on retry", async () => {
+  const { audioStore } = await loadAudioModules();
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const store = audioStore.createClassroomAudioStore({
+    indexedDB: fakeIdb.factory,
+    dbName: "lectureflow-reopen-test",
+  });
+
+  const classroomId = "cls-5byte";
+  const payload = new Uint8Array([11, 22, 33, 44, 55]);
+  const writeRes = await store.appendLiveChunk({
+    classroomId,
+    sessionIndex: 0,
+    blob: new Blob([payload], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 1_000,
+    audioStartMs: 0,
+    durationMs: 1_000,
+  });
+  assert.equal(writeRes.ok, true);
+  assert.equal(writeRes.totalBytes, 5);
+
+  // 1. Close the connection, then make reopen throw SecurityError synchronously.
+  store.close();
+  const syncSecErr = new Error("The operation is insecure.");
+  syncSecErr.name = "SecurityError";
+  fakeIdb.setOpenSyncError(syncSecErr);
+
+  await assert.rejects(
+    () => store.deleteClassroomAudio(classroomId),
+    (err) => err?.name === "SecurityError",
+  );
+
+  // 2. Server trash succeeds while local IndexedDB reopen fails -> distinct cleanup failure is surfaced.
+  let remoteDeletes = 0;
+  let journalQuarantines = 0;
+  const trashRes = await audioStore.trashClassroomAndClearLocalAudio({
+    classroomId,
+    classroomTitle: "Week 4 Lecture",
+    deleteRemote: async () => {
+      remoteDeletes++;
+    },
+    quarantineJournal: async () => {
+      journalQuarantines++;
+    },
+    audioStore: store,
+  });
+  assert.equal(remoteDeletes, 1);
+  assert.equal(journalQuarantines, 1);
+  assert.ok(
+    trashRes.audioCleanupFailure,
+    "must surface distinct audioCleanupFailure when IndexedDB reopen fails",
+  );
+  assert.equal(trashRes.audioCleanupFailure.classroomId, classroomId);
+  assert.equal(trashRes.audioCleanupFailure.classroomTitle, "Week 4 Lecture");
+  assert.match(trashRes.audioCleanupFailure.detail ?? "", /SecurityError/);
+
+  const bannerMessage = audioStore.formatLocalAudioCleanupError(
+    trashRes.audioCleanupFailure,
+  );
+  assert.match(bannerMessage, /已移入回收站/);
+  assert.match(bannerMessage, /本地音频未能清除/);
+  assert.match(bannerMessage, /SecurityError/);
+
+  // 3. Also verify async request.onerror SecurityError is propagated on retry.
+  const asyncSecErr = new Error("IndexedDB access denied.");
+  asyncSecErr.name = "SecurityError";
+  fakeIdb.setOpenAsyncError(asyncSecErr);
+  const failedRetry = await audioStore.retryLocalAudioCleanup({
+    classroomId,
+    classroomTitle: "Week 4 Lecture",
+    audioStore: store,
+  });
+  assert.ok(failedRetry.audioCleanupFailure);
+  assert.match(failedRetry.audioCleanupFailure.detail ?? "", /SecurityError/);
+
+  // 4. Restore IndexedDB access and confirm all 5 bytes are still persisted before retry.
+  fakeIdb.setOpenOk();
+  const stillPresent = await store.getClassroomAudio(classroomId);
+  assert.ok(stillPresent, "all 5 bytes must remain readable before retry");
+  assert.equal(stillPresent.meta.totalBytes, 5);
+  assert.deepEqual(
+    new Uint8Array(await stillPresent.sessions[0].blob.arrayBuffer()),
+    payload,
+  );
+
+  // 5. Retry local deletion after restoring access -> clears persisted audio cleanly.
+  const retryRes = await audioStore.retryLocalAudioCleanup({
+    classroomId,
+    classroomTitle: "Week 4 Lecture",
+    audioStore: store,
+  });
+  assert.equal(retryRes.audioCleanupFailure, null);
+  assert.equal(await store.getAudioMetadata(classroomId), null);
+  assert.equal(await store.getClassroomAudio(classroomId), null);
+
+  // 6. Verify silent/external DB close (without onclose firing) also reopens and propagates SecurityError.
+  const secondId = "cls-5byte-silent-close";
+  const secondWrite = await store.appendLiveChunk({
+    classroomId: secondId,
+    sessionIndex: 0,
+    blob: new Blob([payload], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 1_000,
+    audioStartMs: 0,
+    durationMs: 1_000,
+  });
+  assert.equal(secondWrite.ok, true);
+  fakeIdb.closeLatestSilently();
+  fakeIdb.setOpenSyncError(syncSecErr);
+  await assert.rejects(
+    () => store.deleteClassroomAudio(secondId),
+    (err) => err?.name === "SecurityError",
+  );
+  fakeIdb.setOpenOk();
+  const stillThereAfterSilentClose = await store.getClassroomAudio(secondId);
+  assert.ok(stillThereAfterSilentClose);
+  assert.equal(stillThereAfterSilentClose.meta.totalBytes, 5);
+  await store.deleteClassroomAudio(secondId);
+  assert.equal(await store.getClassroomAudio(secondId), null);
+
+  // 7. Verify server trash failure aborts before touching local audio.
+  const thirdId = "cls-remote-fail";
+  await store.appendLiveChunk({
+    classroomId: thirdId,
+    sessionIndex: 0,
+    blob: new Blob([payload], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 1_000,
+    audioStartMs: 0,
+    durationMs: 1_000,
+  });
+  await assert.rejects(
+    () =>
+      audioStore.trashClassroomAndClearLocalAudio({
+        classroomId: thirdId,
+        classroomTitle: "Remote Fail",
+        deleteRemote: async () => {
+          throw new Error("Server 500");
+        },
+        audioStore: store,
+      }),
+    /Server 500/,
+  );
+  assert.ok(
+    await store.getClassroomAudio(thirdId),
+    "local audio must not be deleted when server DELETE fails",
+  );
+});
