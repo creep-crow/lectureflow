@@ -760,8 +760,15 @@ async function mountUseClassroom({
     export const TRANSLATION_MODEL = "deepseek-chat";
   `);
 
+  const abortableSleepUrl = asModule(
+    await compileTs("../lib/abortable-sleep.ts"),
+  );
   const failoverStubUrl = asModule(
     (await compileTs("../lib/gemini-failover.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        `from ${JSON.stringify(abortableSleepUrl)}`,
+      )
       .replace('from "./gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`)
       .replace(
         'from "./gemini-live"',
@@ -866,6 +873,10 @@ async function mountUseClassroom({
   const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
   const realGeminiChunksUrl = asModule(
     (await compileTs("../lib/gemini-chunks.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        `from ${JSON.stringify(abortableSleepUrl)}`,
+      )
       .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`)
       .replace('from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`),
   );
@@ -886,6 +897,10 @@ async function mountUseClassroom({
   );
   const realMediaImportUrl = asModule(
     (await compileTs("../lib/media-import.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        `from ${JSON.stringify(abortableSleepUrl)}`,
+      )
       .replace('from "./classroom-client"', `from ${JSON.stringify(clientStubUrl)}`)
       .replace('from "./gemini-chunks"', `from ${JSON.stringify(realGeminiChunksUrl)}`)
       .replace(
@@ -1463,12 +1478,17 @@ test("useClassroom unmount while newClassroom() is pending never invokes live.st
 
 test("useClassroom reauthenticate preserves structured auth state after popup-blocked failure and retries inline while keeping draft", async () => {
   const clientSource = await compileTs("../lib/classroom-client.ts");
+  const abortableSleepSource = await compileTs("../lib/abortable-sleep.ts");
   const typesSource = await compileTs("../lib/classroom-types.ts");
   const pollingSource = await compileTs("../lib/classroom-polling.ts");
   const semanticSource = await compileTs("../lib/semantic-translation.ts");
   const realClientMod = await import(
     asModule(
       clientSource
+        .replaceAll(
+          'from "./abortable-sleep"',
+          `from ${JSON.stringify(asModule(abortableSleepSource))}`,
+        )
         .replaceAll('from "./classroom-types"', `from ${JSON.stringify(asModule(typesSource))}`)
         .replaceAll('from "./classroom-polling"', `from ${JSON.stringify(asModule(pollingSource))}`)
         .replaceAll('from "./semantic-translation"', `from ${JSON.stringify(asModule(semanticSource))}`),

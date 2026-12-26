@@ -1,4 +1,5 @@
 import type { Settings } from "@/hooks/use-classroom";
+import { sleepWithAbort } from "@/lib/abortable-sleep";
 import {
   getClassroomAudioStore,
   type ClassroomAudioStore,
@@ -85,21 +86,6 @@ function isRetryableSaveError(error: unknown): boolean {
     return status === 0 || status === 408 || status === 429 || status >= 500;
   }
   return true;
-}
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(!signal.aborted);
-    }, Math.max(0, ms));
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 export async function runRecordsMediaImport(

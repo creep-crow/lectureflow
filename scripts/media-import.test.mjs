@@ -19,12 +19,17 @@ async function compile(path) {
 }
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const topTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
 const topPollingUrl = asModule(await compile("../lib/classroom-polling.ts"));
 const topSemanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
 const topClientUrl = asModule(
   (await compile("../lib/classroom-client.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./classroom-types"', "from " + JSON.stringify(topTypesUrl))
     .replace('from "./classroom-polling"', "from " + JSON.stringify(topPollingUrl))
     .replace(
@@ -34,6 +39,10 @@ const topClientUrl = asModule(
 );
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
     .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
@@ -55,6 +64,10 @@ const decodeEngineUrl = asModule(
 );
 const compiledMediaImportUrl = asModule(
   (await compile("../lib/media-import.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./classroom-client"', "from " + JSON.stringify(topClientUrl))
     .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
     .replace(
@@ -442,6 +455,10 @@ async function loadRecordsMediaImport() {
   const semanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
   const clientUrl = asModule(
     (await compile("../lib/classroom-client.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        "from " + JSON.stringify(abortableSleepUrl),
+      )
       .replace('from "./classroom-types"', "from " + JSON.stringify(typesUrl))
       .replace('from "./classroom-polling"', "from " + JSON.stringify(pollingUrl))
       .replace(
@@ -498,6 +515,10 @@ async function loadRecordsMediaImport() {
   );
   const mediaImportUrl = asModule(
     (await compile("../lib/media-import.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        "from " + JSON.stringify(abortableSleepUrl),
+      )
       .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
       .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
       .replace(
@@ -533,6 +554,10 @@ async function loadRecordsMediaImport() {
   );
   const recordsImportCode = (await compile("../lib/records-media-import.ts"))
     .replace('from "@/lib/audio-store"', "from " + JSON.stringify(audioStoreStubUrl))
+    .replace(
+      'from "@/lib/abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "@/lib/classroom-client"', "from " + JSON.stringify(clientUrl))
     .replace(
       'from "@/lib/connection-preferences"',
