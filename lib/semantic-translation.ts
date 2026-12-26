@@ -31,6 +31,8 @@ const NO_SPACE_BEFORE =
   /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 const LEADING_DECIMAL = /^\.\d/;
 const TRAILING_DIGIT = /\d$/;
+const TRAILING_WORD_APOSTROPHE = /\w['’]$/;
+const LEADING_CONTRACTION_SUFFIX = /^(?:t|s|re|ve|ll|d|m)\b/i;
 
 /** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {
@@ -45,12 +47,16 @@ export function joinEnglishFragments(parts: string[]): string {
       const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
       const isSplitDecimal =
         TRAILING_DIGIT.test(out) && LEADING_DECIMAL.test(part);
+      const isSplitPostApostropheContraction =
+        TRAILING_WORD_APOSTROPHE.test(out) &&
+        LEADING_CONTRACTION_SUFFIX.test(part);
       if (
         NO_SPACE_AFTER.test(out) ||
         NO_SPACE_BEFORE.test(part) ||
         noSpaceAfterQuote ||
         noSpaceBeforeQuote ||
-        isSplitDecimal
+        isSplitDecimal ||
+        isSplitPostApostropheContraction
       ) {
         out += part;
       } else {
@@ -240,6 +246,11 @@ const MIXED_SCALE_RE = new RegExp(
 const SCIENTIFIC_TEN_POWER_RE =
   /(?<![a-zA-Z0-9_.])((?:负|負|零下)?\s*(?:(?<![a-zA-Z0-9_.)\]])[+-])?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX*]\s*10(?:\^([+-]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))/g;
 
+const SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE = new RegExp(
+  `((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.])(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?))\\s*(?:乘以|乘上|乘|[×xX*])\\s*(?:10|十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
+  "g",
+);
+
 const ARABIC_NUMBER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)`,
   "g",
@@ -262,7 +273,7 @@ const CN_AMBIGUOUS_NIAN_SA_RE = /[廿卅]/g;
 const SPOKEN_NEGATIVE_PREFIX_RE = /^(?:minus|negative)\s+/i;
 
 const SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX =
-  "(?<![a-zA-Z0-9_.-])(?:(?<![\\d⁰¹²³⁴⁵⁶⁷⁸⁹]\\s+)minus|negative)\\s+";
+  "(?<![a-zA-Z0-9_.-])(?:(?<!(?:[\\d⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉)\\]]|(?<![a-zA-Z'’])[a-zA-Z])\\s+)minus|negative)\\s+";
 
 const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
@@ -288,8 +299,8 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "m/s",
     dimension: "speed",
     siFactor: 1,
-    enPattern: /^(?:m\/s|m·s\^-1|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
-    zhPattern: /^(?:米每秒|米\/秒|米／秒|m\/s(?![a-zA-Z]))/i,
+    enPattern: /^(?:m\/s|m·s\^-1|m·s⁻¹|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
+    zhPattern: /^(?:米每秒|米\/秒|米／秒|(?:m\/s|m·s\^-1|m·s⁻¹)(?![a-zA-Z]))/i,
   },
   {
     id: "km/h",
@@ -581,6 +592,42 @@ const UNIT_SPECS: readonly UnitSpec[] = [
 
 const PERCENT_UNIT_SPEC = UNIT_SPECS[UNIT_SPECS.length - 1];
 
+const UNIT_SPEC_BY_ID = new Map<string, UnitSpec>(
+  UNIT_SPECS.map((spec) => [spec.id, spec]),
+);
+
+const PREFIX_PER_VALUE_PATTERN = [
+  "(?:(?:负|負|零下)\\s*)?[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)\\s*[×xX*]\\s*10(?:\\^[+-]?\\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+  `(?:(?:负|負|零下)\\s*)?(?:[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?)\\s*(?:乘以|乘上|乘|[×xX*])\\s*(?:10|十)\\s*的\\s*(?:负|負|正|[+-])?\\s*(?:\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
+  "(?:(?:负|負|零下)\\s*)?[+-]?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?(?:\\s*(?:万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億]))?",
+  `(?:(?:负|負|零下)\\s*)?(?:[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)?|[点點][${CN_DIGIT_CLASS}]+[万萬亿億]?)`,
+].join("|");
+
+type PrefixPerCompoundRule = {
+  spec: UnitSpec;
+  pattern: RegExp;
+};
+
+const PREFIX_PER_COMPOUND_RULES: readonly PrefixPerCompoundRule[] = (
+  [
+    ["m/s", "秒钟?", "米|m(?![a-zA-Z/])"],
+    ["km/h", "(?:个)?小时", "千米|公里|km(?![a-zA-Z/])"],
+    ["mph", "(?:个)?小时", "英里"],
+    ["mg/mL", "毫升|m[lL](?![a-zA-Z])", "毫克|mg(?![a-zA-Z])"],
+    ["mg/kg", "千克|公斤|kg(?![a-zA-Z])", "毫克|mg(?![a-zA-Z])"],
+    ["Gbps", "秒钟?", "吉比特|千兆比特|Gb(?![a-zA-Z])"],
+    ["Mbps", "秒钟?", "兆比特|Mb(?![a-zA-Z])"],
+    ["MB/s", "秒钟?", "兆字节|MB(?![a-zA-Z])"],
+    ["KB/s", "秒钟?", "千字节|[kK]B(?![a-zA-Z])"],
+  ] as const
+).map(([id, denom, numer]) => ({
+  spec: UNIT_SPEC_BY_ID.get(id)!,
+  pattern: new RegExp(
+    `每\\s*(?:${denom})\\s*(${PREFIX_PER_VALUE_PATTERN})\\s*(?:${numer})`,
+    "g",
+  ),
+}));
+
 const CN_PERCENT_PREFIX_RE = new RegExp(
   `((?:负|負|(?<![a-zA-Z0-9_.)\\]])-)?)\\s*百分之\\s*([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
   "g",
@@ -782,6 +829,63 @@ function parseSignedArabic(raw: string): number | null {
   const value = Number(rest.replace(/,/g, ""));
   if (!Number.isFinite(value)) return null;
   return negPrefix ? -Math.abs(value) : value;
+}
+
+function parseSignedArabicOrChinese(raw: string): number | null {
+  const trimmed = raw.trim();
+  const negPrefix = /^(?:负|負|零下)\s*/.exec(trimmed);
+  const rest = negPrefix ? trimmed.slice(negPrefix[0].length) : trimmed;
+  const value = parseArabicOrChineseToken(rest);
+  if (value === null) return null;
+  return negPrefix ? -Math.abs(value) : value;
+}
+
+function parseSpokenCnScientificTenPower(
+  mantissaRaw: string,
+  expSignRaw?: string,
+  expRaw?: string,
+): number | null {
+  if (!expRaw) return null;
+  const mantissa = parseSignedArabicOrChinese(mantissaRaw);
+  const expBase = parseArabicOrChineseToken(expRaw.trim());
+  if (mantissa === null || expBase === null) return null;
+  const isNegExp =
+    expSignRaw === "负" || expSignRaw === "負" || expSignRaw === "-";
+  const exp = isNegExp ? -Math.abs(expBase) : expBase;
+  const val = mantissa * Math.pow(10, exp);
+  return Number.isFinite(val) ? val : null;
+}
+
+function parsePrefixPerValue(raw: string): number | null {
+  const trimmed = raw.trim();
+  const sciMatch = new RegExp(`^${SCIENTIFIC_TEN_POWER_RE.source}$`).exec(
+    trimmed,
+  );
+  if (sciMatch) {
+    return parseScientificTenPower(sciMatch[1], sciMatch[2], sciMatch[3]);
+  }
+  const spokenSciMatch = new RegExp(
+    `^${SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE.source}$`,
+  ).exec(trimmed);
+  if (spokenSciMatch) {
+    return parseSpokenCnScientificTenPower(
+      spokenSciMatch[1],
+      spokenSciMatch[2],
+      spokenSciMatch[3],
+    );
+  }
+  const mixedScaleMatch = new RegExp(
+    `^((?:负|負|零下)?\\s*${SIGNED_ARABIC_BODY})\\s*(万亿|萬億|百万|百萬|千万|千萬|[百佰千仟万萬亿億])$`,
+  ).exec(trimmed);
+  if (mixedScaleMatch) {
+    const base = parseSignedArabic(mixedScaleMatch[1]);
+    const mult = MIXED_CN_SCALES[mixedScaleMatch[2]];
+    if (base !== null && mult) {
+      const val = base * mult;
+      return Number.isFinite(val) ? val : null;
+    }
+  }
+  return parseSignedArabicOrChinese(trimmed);
 }
 
 type SourceNumericExpectation = {
@@ -1024,7 +1128,19 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   const pairs: TranslationUnitPair[] = [];
   let remaining = normalizeFullWidthDigits(stripCodeAndLatex(text));
 
-  // 1. Scientific notation with × 10^n or × 10ⁿ followed by a unit
+  // 0. Prefix-per Chinese compound units (e.g. 每公斤5毫克 -> 5 mg/kg, 每秒300米 -> 300 m/s)
+  for (const rule of PREFIX_PER_COMPOUND_RULES) {
+    remaining = remaining.replace(rule.pattern, (full, valueRaw: string) => {
+      const val = parsePrefixPerValue(valueRaw);
+      if (val !== null) {
+        pairs.push({ value: val, unit: rule.spec });
+        return " ".repeat(full.length);
+      }
+      return full;
+    });
+  }
+
+  // 1. Scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 followed by a unit
   remaining = remaining.replace(
     SCIENTIFIC_TEN_POWER_RE,
     (full, mantissaRaw: string, expAscii?: string, expSup?: string, offset?: number) => {
@@ -1042,6 +1158,30 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
         const tail = remaining.slice((offset ?? 0) + full.length);
         const unitMatch = matchZhUnitAtStart(tail);
         if (Number.isFinite(val) && unitMatch) {
+          pairs.push({ value: val, unit: unitMatch.spec });
+        }
+      }
+      return " ".repeat(full.length);
+    },
+  );
+  remaining = remaining.replace(
+    SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE,
+    (
+      full,
+      mantissaRaw: string,
+      expSignRaw?: string,
+      expRaw?: string,
+      offset?: number,
+    ) => {
+      const val = parseSpokenCnScientificTenPower(
+        mantissaRaw,
+        expSignRaw,
+        expRaw,
+      );
+      if (val !== null) {
+        const tail = remaining.slice((offset ?? 0) + full.length);
+        const unitMatch = matchZhUnitAtStart(tail);
+        if (unitMatch) {
           pairs.push({ value: val, unit: unitMatch.spec });
         }
       }
@@ -1225,26 +1365,39 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
 function extractTranslationNumbers(text: string): number[] {
   const values: number[] = [];
 
-  // 0. Extract explicit scientific notation with × 10^n or × 10ⁿ before stripping superscripts
-  let remaining = normalizeFullWidthDigits(text).replace(
-    SCIENTIFIC_TEN_POWER_RE,
-    (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
-      const mantissa = parseSignedArabic(mantissaRaw);
-      const expStr =
-        expAscii ??
-        (expSup
-          ? [...expSup]
-              .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
-              .join("")
-          : "");
-      const exp = Number(expStr);
-      if (mantissa !== null && Number.isFinite(exp)) {
-        const val = mantissa * Math.pow(10, exp);
-        if (Number.isFinite(val)) values.push(val);
-      }
-      return " ";
-    },
-  );
+  // 0. Extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 before stripping superscripts
+  let remaining = normalizeFullWidthDigits(text)
+    .replace(
+      SCIENTIFIC_TEN_POWER_RE,
+      (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
+        const mantissa = parseSignedArabic(mantissaRaw);
+        const expStr =
+          expAscii ??
+          (expSup
+            ? [...expSup]
+                .map((ch) => SUPERSCRIPT_SUBSCRIPT_MAP[ch] ?? ch)
+                .join("")
+            : "");
+        const exp = Number(expStr);
+        if (mantissa !== null && Number.isFinite(exp)) {
+          const val = mantissa * Math.pow(10, exp);
+          if (Number.isFinite(val)) values.push(val);
+        }
+        return " ";
+      },
+    )
+    .replace(
+      SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE,
+      (_full, mantissaRaw: string, expSignRaw?: string, expRaw?: string) => {
+        const val = parseSpokenCnScientificTenPower(
+          mantissaRaw,
+          expSignRaw,
+          expRaw,
+        );
+        if (val !== null) values.push(val);
+        return " ";
+      },
+    );
 
   // 1. Extract Unicode superscript and subscript digit runs as standalone numbers (e.g. x² -> 2, a₁₂ -> 12)
   remaining = remaining
