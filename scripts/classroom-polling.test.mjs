@@ -18,6 +18,7 @@ const {
   buildClassroomPollPath,
   hasNewerRevision,
   isClassroomPollUnchanged,
+  nextLocalSegmentsRevision,
   startClassroomPolling,
 } = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
@@ -874,4 +875,30 @@ test("Export/reload merge preserves unacknowledged local segment versions over s
       ["s4", true],
     ],
   );
+});
+
+test("nextLocalSegmentsRevision advances only on contiguous writes (local or local + 1) and preserves stale revision on gaps", () => {
+  // Contiguous single-tab write (+1) advances local revision
+  assert.equal(nextLocalSegmentsRevision(0, 1), 1);
+  assert.equal(nextLocalSegmentsRevision(undefined, 1), 1);
+  assert.equal(nextLocalSegmentsRevision(80, 81), 81);
+
+  // Idempotent retry (+0) preserves local revision without error
+  assert.equal(nextLocalSegmentsRevision(0, 0), 0);
+  assert.equal(nextLocalSegmentsRevision(42, 42), 42);
+
+  // Revision gap (> local + 1) from another tab does NOT advance local revision
+  assert.equal(nextLocalSegmentsRevision(0, 2), 0);
+  assert.equal(nextLocalSegmentsRevision(10, 12), 10);
+  assert.equal(nextLocalSegmentsRevision(10, 15), 10);
+
+  // Out-of-order / stale response (< local) never regresses local revision
+  assert.equal(nextLocalSegmentsRevision(5, 4), 5);
+  assert.equal(nextLocalSegmentsRevision(5, 0), 5);
+
+  // Missing or invalid returned revision leaves local revision unchanged
+  assert.equal(nextLocalSegmentsRevision(7, undefined), 7);
+  assert.equal(nextLocalSegmentsRevision(7, Number.NaN), 7);
+  assert.equal(nextLocalSegmentsRevision(7, -1), 7);
+  assert.equal(nextLocalSegmentsRevision(7, 8.5), 7);
 });

@@ -435,8 +435,8 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   await store.saveSegments(owner, c.id, rows);
   const saveQueries = [...executed];
   assert.ok(
-    saveQueries.length <= 8,
-    `Expected <= 8 SQL statements for 50-segment 25-group saveSegments (including 3 bounded FTS5 sync statements), got ${saveQueries.length}`,
+    saveQueries.length <= 9,
+    `Expected <= 9 SQL statements for 50-segment 25-group saveSegments (including in-batch segments_revision read and 3 bounded FTS5 sync statements), got ${saveQueries.length}`,
   );
 
   // Verify EXPLAIN QUERY PLAN for every query executed by saveSegments
@@ -525,8 +525,8 @@ test("saveSegments and refineTranslations use zero json_each scans over segments
   await store.refineTranslations(owner, c.id, expected, groups);
   const refineQueries = [...executed];
   assert.ok(
-    refineQueries.length <= 7,
-    `Expected <= 7 SQL statements for refineTranslations (including 3 bounded FTS5 sync statements in one atomic batch), got ${refineQueries.length}`,
+    refineQueries.length <= 8,
+    `Expected <= 8 SQL statements for refineTranslations (including in-batch segments_revision read and 3 bounded FTS5 sync statements in one atomic batch), got ${refineQueries.length}`,
   );
   let refineUpdateStatements = 0;
   for (const sql of refineQueries) {
@@ -3178,7 +3178,7 @@ test("concurrent conflicting refineTranslations and grouped saveSegments do not 
   ]);
 
   assert.equal(refineThree.status, "fulfilled");
-  assert.deepEqual(refineThree.value, { saved: 3 });
+  assert.deepEqual(refineThree.value, { saved: 3, segments_revision: 2 });
   assert.equal(refineTwo.status, "rejected");
   assert.equal(refineTwo.reason?.status, 409);
 
@@ -3231,7 +3231,7 @@ test("concurrent conflicting refineTranslations and grouped saveSegments do not 
   ]);
 
   assert.equal(saveThree.status, "fulfilled");
-  assert.deepEqual(saveThree.value, { saved: 1 });
+  assert.deepEqual(saveThree.value, { saved: 1, segments_revision: 2 });
   assert.equal(saveTwo.status, "rejected");
   assert.equal(saveTwo.reason?.status, 409);
 
@@ -4232,6 +4232,171 @@ test("searchClassroomsLike executes a single WITH hits AS MATERIALIZED statement
       fallbackHitsStmts[0].sql,
       /\bWITH\s+hits\s+AS\s+MATERIALIZED\b/i,
     );
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("saveSegments and refineTranslations return authoritative segments_revision across ungrouped, grouped, idempotent retries, 3,000-segment single-tab sessions, and concurrent writer gaps", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-seg-rev-return";
+    const room = await store.createClassroom(owner, "3-Hour Lecture");
+    assert.equal(room.segments_revision, 0);
+
+    // Empty save returns current segments_revision without bumping
+    assert.deepEqual(await store.saveSegments(owner, room.id, []), {
+      saved: 0,
+      segments_revision: 0,
+    });
+
+    // Save 3,000 segments in 50-segment ungrouped batches (60 writes -> rev 60)
+    let clientSegRev = room.segments_revision;
+    const allSegments = [];
+    for (let batchIdx = 0; batchIdx < 60; batchIdx++) {
+      const batch = [];
+      for (let j = 0; j < 50; j++) {
+        const index = batchIdx * 50 + j;
+        const seg = {
+          id: crypto.randomUUID(),
+          offset_ms: index * 3000,
+          english: `Lecture sentence ${index}.`,
+          chinese: `课堂译文 ${index}。`,
+          translation_group: [],
+        };
+        batch.push(seg);
+        allSegments.push(seg);
+      }
+      const res = await store.saveSegments(owner, room.id, batch);
+      assert.equal(res.saved, 50);
+      assert.equal(res.segments_revision, clientSegRev + 1);
+      clientSegRev = res.segments_revision;
+    }
+    assert.equal(clientSegRev, 60);
+
+    // Ungrouped retry with existing segment returns authoritative segments_revision
+    const retryUngrouped = await store.saveSegments(owner, room.id, [
+      allSegments[0],
+    ]);
+    assert.deepEqual(retryUngrouped, { saved: 1, segments_revision: 61 });
+    clientSegRev = retryUngrouped.segments_revision;
+
+    // Zero-change ungrouped batch (changes() === 0, e.g. conflicting foreign segment id)
+    // still returns authoritative segments_revision without incrementing
+    const otherRoom = await store.createClassroom(owner, "Other Room");
+    const foreignSeg = {
+      id: crypto.randomUUID(),
+      offset_ms: 1000,
+      english: "Foreign segment.",
+      chinese: "其他课堂片段。",
+      translation_group: [],
+    };
+    await store.saveSegments(owner, otherRoom.id, [foreignSeg]);
+    const zeroChangeRes = await store.saveSegments(owner, room.id, [foreignSeg]);
+    assert.deepEqual(zeroChangeRes, { saved: 1, segments_revision: 61 });
+
+    // Grouped save increments segments_revision by 1
+    const g1 = crypto.randomUUID();
+    const g2 = crypto.randomUUID();
+    const groupedRes = await store.saveSegments(owner, room.id, [
+      {
+        id: g1,
+        offset_ms: 9_001_000,
+        english: "Grouped A.",
+        chinese: "分组译文 AB。",
+        translation_group: [g1, g2],
+      },
+      {
+        id: g2,
+        offset_ms: 9_002_000,
+        english: "Grouped B.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.deepEqual(groupedRes, { saved: 2, segments_revision: 62 });
+    clientSegRev = groupedRes.segments_revision;
+
+    // Refinement pass increments segments_revision by 1 and returns authoritative revision
+    const windowRows = allSegments.slice(0, 4);
+    const expected = windowRows.map((r) => ({
+      id: r.id,
+      chinese: r.chinese,
+      translation_group: [],
+    }));
+    const groups = [
+      {
+        ids: [windowRows[0].id, windowRows[1].id],
+        translation: "润色合并译文 0-1。",
+      },
+      {
+        ids: [windowRows[2].id, windowRows[3].id],
+        translation: "润色合并译文 2-3。",
+      },
+    ];
+    const refineRes = await store.refineTranslations(
+      owner,
+      room.id,
+      expected,
+      groups,
+    );
+    assert.deepEqual(refineRes, { saved: 4, segments_revision: 63 });
+    clientSegRev = refineRes.segments_revision;
+
+    // Idempotent refinement retry returns the same segments_revision without incrementing
+    const retryRefine = await store.refineTranslations(
+      owner,
+      room.id,
+      expected,
+      groups,
+    );
+    assert.deepEqual(retryRefine, { saved: 4, segments_revision: 63 });
+
+    // Single-tab post-stop poll with tracked segments_revision returns { unchanged: true }
+    const pollAfterSingleTab = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: clientSegRev,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(pollAfterSingleTab, { unchanged: true });
+
+    // Second tab writes a segment (rev -> 64), then first tab writes (rev -> 65)
+    const tabBRes = await store.saveSegments(owner, room.id, [
+      {
+        id: crypto.randomUUID(),
+        offset_ms: 9_005_000,
+        english: "Tab B segment.",
+        chinese: "标签页 B 译文。",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(tabBRes.segments_revision, 64);
+
+    const tabAAfterGap = await store.saveSegments(owner, room.id, [
+      {
+        id: crypto.randomUUID(),
+        offset_ms: 9_006_000,
+        english: "Tab A segment after gap.",
+        chinese: "标签页 A 后续译文。",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(tabAAfterGap.segments_revision, 65);
+    assert.ok(
+      tabAAfterGap.segments_revision > clientSegRev + 1,
+      "Expected revision gap when a second writer advances segments_revision between writes",
+    );
+
+    // Keeping clientSegRev at 63 causes readClassroomPoll to detect the stale revision
+    const pollAfterGap = await store.readClassroomPoll(owner, room.id, {
+      revision: 0,
+      segmentsRevision: clientSegRev,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.equal("unchanged" in pollAfterGap, false);
+    assert.equal(pollAfterGap.classroom.segments_revision, 65);
   } finally {
     sqlite.close();
   }

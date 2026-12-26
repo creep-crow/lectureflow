@@ -608,6 +608,20 @@ async function mountUseClassroom({
       if (!controlled) return true;
       return Boolean(data?.unchanged);
     }
+    export function nextLocalSegmentsRevision(currentRevision, returnedRevision) {
+      const local = currentRevision ?? 0;
+      if (
+        typeof returnedRevision !== "number" ||
+        !Number.isInteger(returnedRevision) ||
+        returnedRevision < 0
+      ) {
+        return local;
+      }
+      if (returnedRevision === local || returnedRevision === local + 1) {
+        return returnedRevision;
+      }
+      return local;
+    }
     export function startClassroomPolling({ poll }) {
       activePoll = poll;
       return () => {
@@ -6064,5 +6078,338 @@ test("useClassroom importMedia rejects clearly before POST /api/classrooms when 
     );
   } finally {
     h.unmount();
+  }
+});
+
+test("useClassroom advances segments_revision on contiguous save/refine writes, avoids reloads on poll/resume/export, and reloads on revision gaps or ignores background classroom writes", async () => {
+  const env = setupBrowserEnv();
+  let serverSegmentsRevision = 0;
+  const serverClassroomBase = {
+    id: "cls-seg-rev",
+    title: "Long Lecture",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 0,
+  };
+  let serverSegments = [];
+  let readFullCalls = 0;
+  let refreshOutcomes = [];
+  let capturedFlushCallbacks = null;
+  let capturedFastTranslatorOpts = null;
+
+  const customSaveQueueUrl = asModule(`
+    export const MAX_SEGMENT_OFFSET_MS = 86_400_000;
+    export const MAX_SAVE_BATCH_SIZE = 50;
+    export function clampSegmentOffset(ms) { return Math.max(0, Math.round(Number(ms) || 0)); }
+    export function normalizeSegmentForSave(seg) { return seg; }
+    export async function flushSegmentBatch(opts) {
+      globalThis.__SEG_REV_TEST_FLUSH__ = opts;
+      const items = [...opts.queue.values()];
+      if (!items.length) {
+        return { ok: true, progressed: false, quarantinedCount: 0, pauseSync: false };
+      }
+      const classroomId = items[0].classroomId;
+      const batch = items.filter((it) => it.classroomId === classroomId);
+      await opts.postBatch(
+        classroomId,
+        batch.map((it) => it.segment),
+        batch,
+      );
+      for (const it of batch) {
+        await opts.onAck(it);
+      }
+      return { ok: true, progressed: true, quarantinedCount: 0, pauseSync: false, classroomId };
+    }
+    export async function drainSaves(getQueue, flush) {
+      while (getQueue().size > 0) {
+        const ok = await flush();
+        if (!ok) return false;
+      }
+      return true;
+    }
+  `);
+
+  const customFastTranslationUrl = asModule(`
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        globalThis.__SEG_REV_TEST_TRANSLATOR__ = opts;
+      }
+      append() {}
+      enqueue() {}
+      resume() {}
+      pause() {}
+      flush() { return Promise.resolve(); }
+      finish() { return Promise.resolve(); }
+      retranslate() {}
+      retranslateUnfinished() {}
+      refineAll() {}
+      dispose() {}
+    }
+    export function applyRefinement(rows, expected, groups) {
+      const anchors = new Map(groups.map((g) => [g.ids[0], g]));
+      const covered = new Set(groups.flatMap((g) => g.ids));
+      return rows.map((row) => {
+        if (!covered.has(row.id)) return row;
+        const g = anchors.get(row.id);
+        return g
+          ? { ...row, chinese: g.translation, translation_group: [...g.ids] }
+          : { ...row, chinese: "", translation_group: [] };
+      });
+    }
+    export function snapshotMatches() { return true; }
+  `);
+
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text) {
+      latestCallbacks?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    geminiLiveModuleUrl: liveStubUrl,
+    saveQueueModuleUrl: customSaveQueueUrl,
+    fastTranslationModuleUrl: customFastTranslationUrl,
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      return {
+        classroom: {
+          ...serverClassroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [...serverSegments],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshImpl: async ({ classroom, segments, analyses }) => {
+      const localRev = classroom.segments_revision ?? 0;
+      if (localRev === serverSegmentsRevision) {
+        const out = {
+          changed: false,
+          segmentsReloaded: false,
+          classroom,
+          segments,
+          analyses,
+        };
+        refreshOutcomes.push(out);
+        return out;
+      }
+      readFullCalls++;
+      const out = {
+        changed: true,
+        segmentsReloaded: true,
+        classroom: {
+          ...serverClassroomBase,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [...serverSegments],
+        analyses: [],
+      };
+      refreshOutcomes.push(out);
+      return out;
+    },
+    apiImpl: async (path, options) => {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      if (path === "/api/gemini/token") {
+        return { token: "tok-seg-rev", model: "gemini-live-test" };
+      }
+      if (path === "/api/classrooms" && method === "GET") {
+        return {
+          classrooms: [
+            {
+              ...serverClassroomBase,
+              segments_revision: serverSegmentsRevision,
+            },
+          ],
+        };
+      }
+      if (path === "/api/classrooms/cls-seg-rev/segments" && method === "POST") {
+        serverSegmentsRevision += 1;
+        for (const seg of body.segments) {
+          const idx = serverSegments.findIndex((s) => s.id === seg.id);
+          if (idx >= 0) serverSegments[idx] = seg;
+          else serverSegments.push(seg);
+        }
+        return {
+          saved: body.segments.length,
+          segments_revision: serverSegmentsRevision,
+        };
+      }
+      if (path === "/api/classrooms/other-room/segments" && method === "POST") {
+        return {
+          saved: body.segments.length,
+          segments_revision: serverSegmentsRevision + 1,
+        };
+      }
+      if (path === "/api/classrooms/cls-seg-rev/refine" && method === "POST") {
+        serverSegmentsRevision += 1;
+        return {
+          saved: body.expected.length,
+          segments_revision: serverSegmentsRevision,
+        };
+      }
+      if (path === "/api/classrooms/cls-seg-rev" && method === "GET") {
+        if ((mounted.current.current?.segments_revision ?? 0) === serverSegmentsRevision) {
+          return { unchanged: true };
+        }
+        return {
+          classroom: {
+            ...serverClassroomBase,
+            segments_revision: serverSegmentsRevision,
+          },
+          segments: [],
+          analyses: [],
+          nextCursor: null,
+        };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    await mounted.current.loadClassroom("cls-seg-rev");
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 0);
+    assert.equal(readFullCalls, 1);
+
+    // Configure settings and start live capture to initialize semanticFor + flush callbacks
+    mounted.current.setSettings({
+      ...mounted.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    mounted.flushRender();
+    await mounted.current.start();
+    await tick();
+    mounted.flushRender();
+    assert.equal(mounted.current.error, "");
+    assert.equal(mounted.current.status, "live");
+
+    // Emit 2 finalized segments (each triggers flush -> POST /segments -> rev 1, 2)
+    liveStub.__emitFinal("First sentence.", 1000);
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 1);
+
+    liveStub.__emitFinal("Second sentence.", 2000);
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 2);
+
+    // Run refinement pass via FastTranslator.onRefined -> POST /refine -> rev 3
+    capturedFastTranslatorOpts = globalThis.__SEG_REV_TEST_TRANSLATOR__;
+    assert.ok(capturedFastTranslatorOpts);
+    const segs = mounted.current.segments;
+    assert.equal(segs.length, 2);
+    const refinedOk = await capturedFastTranslatorOpts.onRefined(
+      {
+        expected: segs.map((s) => ({
+          id: s.id,
+          chinese: s.chinese,
+          translation_group: [],
+        })),
+      },
+      [{ ids: segs.map((s) => s.id), translation: "合并润色译文。" }],
+    );
+    assert.equal(refinedOk, true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 3);
+
+    // Stop recording
+    await mounted.current.stop();
+    mounted.flushRender();
+    const readFullBeforeChecks = readFullCalls;
+
+    // 1. Post-stop poll sees unchanged (zero readFullClassroom calls)
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(readFullCalls, readFullBeforeChecks);
+
+    // 2. Export refresh completes with segmentsReloaded: false (zero readFullClassroom calls)
+    refreshOutcomes = [];
+    await mounted.current.exportClassroom("txt");
+    mounted.flushRender();
+    assert.equal(refreshOutcomes.length, 1);
+    assert.equal(refreshOutcomes[0].segmentsReloaded, false);
+    assert.equal(readFullCalls, readFullBeforeChecks);
+
+    // 3. Resuming recording via start() completes refreshClassroomIfStale with segmentsReloaded: false
+    refreshOutcomes = [];
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(refreshOutcomes.length, 1);
+    assert.equal(refreshOutcomes[0].segmentsReloaded, false);
+    assert.equal(readFullCalls, readFullBeforeChecks);
+
+    // 4. Write for a different classroom must NOT advance active classroom's segments_revision
+    capturedFlushCallbacks = globalThis.__SEG_REV_TEST_FLUSH__;
+    assert.ok(capturedFlushCallbacks);
+    await capturedFlushCallbacks.postBatch(
+      "other-room",
+      [{ id: "bg-1", offset_ms: 0, english: "Background", chinese: "" }],
+      [],
+    );
+    mounted.flushRender();
+    assert.equal(mounted.current.current.segments_revision, 3);
+
+    // 5. Simulate a second tab writing (server rev 3 -> 4), then this tab writes (server rev 4 -> 5).
+    // Returned rev 5 > local 3 + 1, so local revision MUST stay at 3!
+    serverSegmentsRevision = 4;
+    serverSegments.push({
+      id: "tab-b-seg",
+      offset_ms: 9000,
+      english: "From second tab.",
+      chinese: "来自第二个标签页。",
+      translation_group: [],
+    });
+    liveStub.__emitFinal("Third sentence after gap.");
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.current.segments_revision,
+      3,
+      "Local segments_revision must stay unchanged when write response jumps by more than 1",
+    );
+
+    await mounted.current.stop();
+    mounted.flushRender();
+
+    // Next poll detects stale revision (3 < 5) and triggers full reload
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(readFullCalls, readFullBeforeChecks + 1);
+    assert.equal(mounted.current.current.segments_revision, 5);
+    assert.ok(
+      mounted.current.segments.some((s) => s.id === "tab-b-seg"),
+      "Full reload after revision gap must bring in second tab's segment",
+    );
+  } finally {
+    delete globalThis.__SEG_REV_TEST_FLUSH__;
+    delete globalThis.__SEG_REV_TEST_TRANSLATOR__;
+    mounted.unmount();
+    env.restore();
   }
 });

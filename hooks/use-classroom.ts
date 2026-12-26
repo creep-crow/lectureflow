@@ -34,6 +34,7 @@ import {
   buildClassroomPollPath,
   hasNewerRevision,
   isClassroomPollUnchanged,
+  nextLocalSegmentsRevision,
   startClassroomPolling,
   type ClassroomPollResponse,
 } from "@/lib/classroom-polling";
@@ -103,6 +104,7 @@ import {
   type Classroom,
   type ClassroomData,
   type Segment,
+  type SegmentWriteResponse,
   type Analysis,
 } from "@/lib/classroom-types";
 export function maxSegmentOffset(
@@ -409,6 +411,22 @@ export function useClassroom() {
     analysesRef.current = next;
     setAnalyses(next);
   }, []);
+  const advanceLocalSegmentsRevision = useCallback(
+    (classroomId: string, returnedRevision: number | undefined) => {
+      const active = currentRef.current;
+      if (!active || active.id !== classroomId) return;
+      const local = active.segments_revision ?? 0;
+      const next = nextLocalSegmentsRevision(local, returnedRevision);
+      if (next === local) return;
+      const merged: Classroom = {
+        ...active,
+        segments_revision: next,
+      };
+      currentRef.current = merged;
+      setCurrent(merged);
+    },
+    [],
+  );
   const notesAutosave = useNotesAutosave({
     onSaved: (saved) => {
       if (currentRef.current?.id === saved.id) {
@@ -697,10 +715,14 @@ export function useClassroom() {
           queue: queue.current,
           pausedClassrooms: pausedClassroomsRef.current,
           postBatch: async (classroomId, batchSegments) => {
-            await api("/api/classrooms/" + classroomId + "/segments", {
-              method: "POST",
-              body: JSON.stringify({ segments: batchSegments }),
-            });
+            const res = await api<SegmentWriteResponse>(
+              "/api/classrooms/" + classroomId + "/segments",
+              {
+                method: "POST",
+                body: JSON.stringify({ segments: batchSegments }),
+              },
+            );
+            advanceLocalSegmentsRevision(classroomId, res?.segments_revision);
           },
           onAck: async (item) => {
             await journal.ackPending(
@@ -783,7 +805,15 @@ export function useClassroom() {
     })();
     flushing.current = task;
     return task;
-  }, [getJournal, pauseClassroom, report, setError, syncQuarantinedState, syncQueueState]);
+  }, [
+    advanceLocalSegmentsRevision,
+    getJournal,
+    pauseClassroom,
+    report,
+    setError,
+    syncQuarantinedState,
+    syncQueueState,
+  ]);
   const drainAllSaves = useCallback(
     () =>
       drainSaves(
@@ -925,10 +955,13 @@ export function useClassroom() {
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
-          await api("/api/classrooms/" + id + "/refine", {
-            method: "POST",
-            body: JSON.stringify({ expected: window.expected, groups }),
-          });
+          const res = await api<SegmentWriteResponse>(
+            "/api/classrooms/" + id + "/refine",
+            {
+              method: "POST",
+              body: JSON.stringify({ expected: window.expected, groups }),
+            },
+          );
           if (
             currentRef.current?.id !== id ||
             !snapshotMatches(segmentsRef.current, window.expected)
@@ -937,6 +970,7 @@ export function useClassroom() {
           updateSegments((rows) =>
             applyRefinement(rows, window.expected, groups),
           );
+          advanceLocalSegmentsRevision(id, res?.segments_revision);
           return true;
         },
         onPending: (count, polishing) => {
@@ -973,7 +1007,14 @@ export function useClassroom() {
       });
       return semantic.current;
     },
-    [enqueue, flush, poolFor, setError, updateSegments],
+    [
+      advanceLocalSegmentsRevision,
+      enqueue,
+      flush,
+      poolFor,
+      setError,
+      updateSegments,
+    ],
   );
   function resetSemantic() {
     semantic.current?.dispose();

@@ -1307,8 +1307,10 @@ export async function saveNotes(
   return classroom(owner, id);
 }
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
-  await classroom(owner, id);
-  if (!rows.length) return { saved: 0 };
+  const existing = await classroom(owner, id);
+  if (!rows.length) {
+    return { saved: 0, segments_revision: existing.segments_revision ?? 0 };
+  }
   if (new Set(rows.map((row) => row.id)).size !== rows.length)
     throw new HttpError(400, "重复的原文片段标识。");
   const d1 = db();
@@ -1349,15 +1351,28 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>0",
       )
       .bind(id, owner);
-    await batchWithFtsFallback(d1, [insertStmt, bumpRevStmt], {
-      after: buildSegmentUpsertFtsStmts(
-        d1,
-        owner,
-        id,
-        rows.map((r) => r.id),
-      ),
-    });
-    return { saved: rows.length };
+    const readRevStmt = d1
+      .prepare(
+        "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner);
+    const [, , revResult] = await batchWithFtsFallback(
+      d1,
+      [insertStmt, bumpRevStmt, readRevStmt],
+      {
+        after: buildSegmentUpsertFtsStmts(
+          d1,
+          owner,
+          id,
+          rows.map((r) => r.id),
+        ),
+      },
+    );
+    const revRow = revResult.results[0] as
+      | { segments_revision: number }
+      | undefined;
+    if (!revRow) throw new HttpError(404, "未找到课堂。");
+    return { saved: rows.length, segments_revision: revRow.segments_revision };
   }
   const claimed = new Set<string>();
   for (const s of grouped) {
@@ -1665,9 +1680,14 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
     .bind(id, owner, memberUpdates.length);
-  const [, updateResult] = await batchWithFtsFallback(
+  const readRevStmt = d1
+    .prepare(
+      "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+    )
+    .bind(id, owner);
+  const [, updateResult, , revResult] = await batchWithFtsFallback(
     d1,
-    [insertStmt, updateStmt, bumpRevStmt],
+    [insertStmt, updateStmt, bumpRevStmt, readRevStmt],
     {
       after: buildSegmentUpsertFtsStmts(
         d1,
@@ -1688,7 +1708,11 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   );
   if (updateResult.meta.changes !== memberUpdates.length)
     throw new HttpError(409, "原文已属于其他翻译分组，请重新加载课堂。");
-  return { saved: rows.length };
+  const revRow = revResult.results[0] as
+    | { segments_revision: number }
+    | undefined;
+  if (!revRow) throw new HttpError(404, "未找到课堂。");
+  return { saved: rows.length, segments_revision: revRow.segments_revision };
 }
 /** Atomically replace a whole translated window only if its previous contents still match. */
 export async function refineTranslations(
@@ -1720,6 +1744,7 @@ export async function refineTranslations(
     .prepare(
       `SELECT
         c.id AS classroom_id,
+        c.segments_revision AS segments_revision,
         s.id,
         s.seq,
         s.english,
@@ -1737,6 +1762,7 @@ export async function refineTranslations(
     .bind(...ids, id, owner)
     .all<{
       classroom_id: string;
+      segments_revision: number;
       id: string | null;
       seq: number | null;
       english: string | null;
@@ -1750,6 +1776,7 @@ export async function refineTranslations(
       r,
     ): r is {
       classroom_id: string;
+      segments_revision: number;
       id: string;
       seq: number;
       english: string;
@@ -1790,7 +1817,10 @@ export async function refineTranslations(
         r.translation_anchor_id === desired[i].translation_anchor_id,
     )
   )
-    return { saved: ids.length }; // A successful save whose response was lost may be retried.
+    return {
+      saved: ids.length,
+      segments_revision: joined.results[0].segments_revision,
+    }; // A successful save whose response was lost may be retried.
   const expectedIdSet = new Set(ids);
   if (
     sources.some(
@@ -1866,6 +1896,11 @@ export async function refineTranslations(
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
     .bind(id, owner, ids.length);
+  const readRevStmt = d1
+    .prepare(
+      "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+    )
+    .bind(id, owner);
   const englishById = new Map(sources.map((r) => [r.id, r.english]));
   const englishOverrides: {
     id: string;
@@ -1885,18 +1920,26 @@ export async function refineTranslations(
       removedEnglishIds.push(memberId);
     }
   }
-  const [result] = await batchWithFtsFallback(d1, [updateStmt, bumpRevStmt], {
-    after: buildRefineChineseFtsStmts(d1, owner, id, ids, {
-      overrides: englishOverrides,
-      removedIds: removedEnglishIds,
-    }),
-  });
+  const [result, , revResult] = await batchWithFtsFallback(
+    d1,
+    [updateStmt, bumpRevStmt, readRevStmt],
+    {
+      after: buildRefineChineseFtsStmts(d1, owner, id, ids, {
+        overrides: englishOverrides,
+        removedIds: removedEnglishIds,
+      }),
+    },
+  );
   if (result.meta.changes !== ids.length)
     throw new HttpError(
       409,
       "译文已在其他窗口更新，保留当前译文，请重新载入课堂后整理。",
     );
-  return { saved: ids.length };
+  const revRow = revResult.results[0] as
+    | { segments_revision: number }
+    | undefined;
+  if (!revRow) throw new HttpError(404, "未找到课堂。");
+  return { saved: ids.length, segments_revision: revRow.segments_revision };
 }
 export async function readClassroomTranscriptForSummary(
   owner: string,

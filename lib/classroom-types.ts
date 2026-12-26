@@ -57,6 +57,10 @@ export type ClassroomPage = {
   analyses?: Analysis[];
   nextCursor: number | null;
 };
+export type SegmentWriteResponse = {
+  saved: number;
+  segments_revision?: number;
+};
 export const LIVE_MODEL = "gemini-3.5-transcribe-live";
 export const TRANSLATION_MODEL = "deepseek-flash";
 export const formatTime = (ms: number) => {
