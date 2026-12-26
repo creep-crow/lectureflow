@@ -69,6 +69,7 @@ import {
   type ClassroomExportData,
   type RecoveryError,
 } from "@/lib/classroom-client";
+import { nextLocalSegmentsRevision } from "@/lib/classroom-polling";
 import {
   ClassroomExportController,
   type ExportDeliveryHandler,
@@ -547,12 +548,16 @@ export default function RecordDetail() {
     ) => {
       setData((prev) => {
         if (!prev || prev.classroom.id !== classroomId) return prev;
-        segmentsRevisionRef.current = result.segments_revision;
+        const nextRev = nextLocalSegmentsRevision(
+          prev.classroom.segments_revision,
+          result.segments_revision,
+        );
+        segmentsRevisionRef.current = nextRev;
         return {
           ...prev,
           classroom: {
             ...prev.classroom,
-            segments_revision: result.segments_revision,
+            segments_revision: nextRev,
           },
           segments: applyLocalSegmentEdit(
             prev.segments,
