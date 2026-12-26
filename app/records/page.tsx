@@ -787,8 +787,14 @@ export default function RecordsPage() {
         onOpenChange={setImportOpen}
         canAppendCurrent={false}
         missingGeminiKey={!importSettings.geminiKey.trim() && !configured.gemini}
+        defaultRetainLocalAudio={importSettings.retainLocalAudio}
         onOpenSettings={() => router.push("/")}
-        onRunImport={async ({ file, title: nextTitle, onProgress }) => {
+        onRunImport={async ({
+          file,
+          title: nextTitle,
+          retainLocalAudio,
+          onProgress,
+        }) => {
           const abort = new AbortController();
           importAbortRef.current = abort;
           lastImportSignalRef.current = abort.signal;
@@ -799,6 +805,7 @@ export default function RecordsPage() {
               file,
               title: nextTitle,
               settings: importSettings,
+              retainLocalAudio,
               signal: abort.signal,
               onProgress,
             });

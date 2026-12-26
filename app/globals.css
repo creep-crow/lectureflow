@@ -692,6 +692,29 @@ h1 > span {
   font-size: 11px;
   color: var(--text-muted);
 }
+.record-retain-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid #d5e2db;
+  background: #f6faf8;
+}
+.record-retain-toggle input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+.record-retain-toggle:has(input:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .timer {
   font-size: 12px;
   color: var(--text-muted);
@@ -4144,6 +4167,28 @@ details summary {
   background: #ffffff;
   color: #162621;
   box-shadow: 0 1px 2px rgba(18, 30, 26, 0.08);
+}
+
+.import-retain-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #d5e2db;
+  background: #f6faf8;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.import-retain-toggle input {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
 }
 
 .import-alert {

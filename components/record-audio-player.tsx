@@ -20,6 +20,7 @@ export type RecordAudioPlayerProps = {
   currentTimeMs: number;
   durationMs: number;
   playbackRate: number;
+  sessionCount?: number;
   deleting?: boolean;
   warning?: string | null;
   onDismissWarning?: () => void;
@@ -36,6 +37,7 @@ export function RecordAudioPlayer({
   currentTimeMs,
   durationMs,
   playbackRate,
+  sessionCount = 1,
   deleting = false,
   warning,
   onDismissWarning,
@@ -171,8 +173,16 @@ export function RecordAudioPlayer({
         <button
           type="button"
           className="record-audio-icon-btn"
-          aria-label="下载音频"
-          title="下载音频"
+          aria-label={
+            sessionCount > 1
+              ? `分段下载音频（共 ${sessionCount} 段）`
+              : "下载音频"
+          }
+          title={
+            sessionCount > 1
+              ? `分段下载音频（共 ${sessionCount} 段，每段为独立完整文件）`
+              : "下载音频"
+          }
           onClick={onDownload}
         >
           <Download size={18} aria-hidden="true" />

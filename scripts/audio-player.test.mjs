@@ -544,4 +544,277 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
   assert.match(rowHtml, /00:42/);
   assert.match(rowHtml, /Hello world/);
   assert.match(rowHtml, /你好世界/);
+
+  const multiSessionPlayerHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 0,
+      durationMs: 120_000,
+      playbackRate: 1,
+      sessionCount: 2,
+      deleting: false,
+      warning: null,
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(multiSessionPlayerHtml, /aria-label="分段下载音频（共 2 段）"/);
 });
+
+test("audio-store and LiveAudioRecorder degrade gracefully when indexedDB getter throws SecurityError", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    get() {
+      const err = new Error("The operation is insecure.");
+      err.name = "SecurityError";
+      throw err;
+    },
+  });
+
+  try {
+    const store = audioStore.createClassroomAudioStore();
+    const warnings = [];
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-denied-idb",
+      store,
+      recorderCtor: null,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    await live.attachStream({ id: "mic-1" }, 0);
+    await live.stop();
+
+    const chunkRes = await store.appendLiveChunk({
+      classroomId: "cls-denied-idb",
+      sessionIndex: 0,
+      blob: new Blob(["audio-bytes"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 5_000,
+      audioStartMs: 0,
+      durationMs: 5_000,
+    });
+    assert.equal(chunkRes.ok, false);
+    assert.equal(chunkRes.reason, "unsupported");
+
+    const mediaRes = await store.saveMediaBlob({
+      classroomId: "cls-denied-idb",
+      blob: new Blob(["mp3-bytes"], { type: "audio/mpeg" }),
+      source: "import",
+      fileName: "lecture.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 30_000,
+    });
+    assert.equal(mediaRes.ok, false);
+    assert.equal(mediaRes.reason, "unsupported");
+
+    assert.equal(await store.getAudioMetadata("cls-denied-idb"), null);
+    assert.equal(await store.getClassroomAudio("cls-denied-idb"), null);
+    await store.deleteClassroomAudio("cls-denied-idb");
+    assert.equal(warnings.length, 0);
+  } finally {
+    if (originalDesc) {
+      Object.defineProperty(globalThis, "indexedDB", originalDesc);
+    } else {
+      delete globalThis.indexedDB;
+    }
+  }
+});
+
+test("appended imports persist measured durationMs and seek accurately in both session A and session B", async () => {
+  const { audioStore, timeline } = await loadAudioModules();
+  const store = audioStore.createMemoryAudioStore();
+
+  // Import A with measured duration (60s)
+  const resA = await store.saveMediaBlob({
+    classroomId: "cls-ab",
+    blob: new Blob(["audio-A"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-a.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 60_000,
+    timelineStartMs: 0,
+    append: false,
+  });
+  assert.equal(resA.ok, true);
+  assert.equal(resA.sessionIndex, 0);
+
+  // Append B with measured duration (45s) starting at 60s
+  const resB = await store.saveMediaBlob({
+    classroomId: "cls-ab",
+    blob: new Blob(["audio-B"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-b.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 45_000,
+    timelineStartMs: 60_000,
+    append: true,
+  });
+  assert.equal(resB.ok, true);
+  assert.equal(resB.sessionIndex, 1);
+
+  const loaded = await store.getClassroomAudio("cls-ab");
+  assert.ok(loaded);
+  assert.equal(loaded.sessions.length, 2);
+  assert.equal(loaded.meta.durationMs, 105_000);
+  assert.equal(loaded.meta.timelineSegments[0].audioStartMs, 0);
+  assert.equal(loaded.meta.timelineSegments[0].durationMs, 60_000);
+  assert.equal(loaded.meta.timelineSegments[1].audioStartMs, 60_000);
+  assert.equal(loaded.meta.timelineSegments[1].durationMs, 45_000);
+
+  // Seeking into A selects session 0 (both by transcript timeline and scrubber virtual offset)
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(15_000, loaded.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 15_000, virtualAudioMs: 15_000 },
+  );
+  assert.deepEqual(
+    timeline.virtualAudioMsToSessionPosition(15_000, loaded.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 15_000, virtualAudioMs: 15_000 },
+  );
+
+  // Seeking into B selects session 1 with local offset 15s
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(75_000, loaded.meta.timelineSegments),
+    { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 75_000 },
+  );
+  assert.deepEqual(
+    timeline.virtualAudioMsToSessionPosition(75_000, loaded.meta.timelineSegments),
+    { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 75_000 },
+  );
+
+  // Streaming duration update path: A initially saved with 0ms, finalized to 50s before B is appended
+  const resStreamA = await store.saveMediaBlob({
+    classroomId: "cls-stream",
+    blob: new Blob(["stream-A"], { type: "audio/webm" }),
+    source: "import",
+    fileName: "stream-a.webm",
+    mimeType: "audio/webm",
+    durationMs: 0,
+    timelineStartMs: 0,
+    append: false,
+  });
+  assert.equal(resStreamA.ok, true);
+  await store.updateSessionDuration("cls-stream", resStreamA.sessionIndex, 50_000);
+
+  const resStreamB = await store.saveMediaBlob({
+    classroomId: "cls-stream",
+    blob: new Blob(["stream-B"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "stream-b.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 50_000,
+    append: true,
+  });
+  assert.equal(resStreamB.ok, true);
+
+  const streamLoaded = await store.getClassroomAudio("cls-stream");
+  assert.ok(streamLoaded);
+  assert.equal(streamLoaded.meta.timelineSegments[0].durationMs, 50_000);
+  assert.equal(streamLoaded.meta.timelineSegments[1].audioStartMs, 50_000);
+  assert.deepEqual(
+    timeline.virtualAudioMsToSessionPosition(20_000, streamLoaded.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 20_000, virtualAudioMs: 20_000 },
+  );
+  assert.deepEqual(
+    timeline.virtualAudioMsToSessionPosition(65_000, streamLoaded.meta.timelineSegments),
+    { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 65_000 },
+  );
+});
+
+test("buildAudioDownloadItems exports mixed-container sessions separately without concatenating bytes", async () => {
+  const { audioStore, timeline } = await loadAudioModules();
+  const store = audioStore.createMemoryAudioStore();
+
+  // Session 0: live WebM recording
+  await store.appendLiveChunk({
+    classroomId: "cls-mixed",
+    sessionIndex: 0,
+    blob: new Blob(["WEBM-HEADER-AND-FRAMES"], { type: "audio/webm;codecs=opus" }),
+    mimeType: "audio/webm;codecs=opus",
+    timelineStartMs: 0,
+    timelineEndMs: 20_000,
+    audioStartMs: 0,
+    durationMs: 20_000,
+  });
+  // Session 1: appended MP3 import
+  await store.saveMediaBlob({
+    classroomId: "cls-mixed",
+    blob: new Blob(["ID3-MP3-AUDIO-FRAMES"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "guest-segment.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 20_000,
+    append: true,
+  });
+
+  const loaded = await store.getClassroomAudio("cls-mixed");
+  assert.ok(loaded);
+  const items = timeline.buildAudioDownloadItems(loaded, "CS229: Linear Models");
+  assert.equal(items.length, 2);
+  assert.equal(items[0].filename, "CS229- Linear Models-part-1.webm");
+  assert.equal(items[0].mimeType, "audio/webm;codecs=opus");
+  assert.equal(await items[0].blob.text(), "WEBM-HEADER-AND-FRAMES");
+  assert.equal(items[1].filename, "CS229- Linear Models-part-2.mp3");
+  assert.equal(items[1].mimeType, "audio/mpeg");
+  assert.equal(await items[1].blob.text(), "ID3-MP3-AUDIO-FRAMES");
+
+  // Single-session classroom exports one file without -part-1 suffix
+  await store.saveMediaBlob({
+    classroomId: "cls-single",
+    blob: new Blob(["SINGLE-M4A"], { type: "audio/mp4" }),
+    source: "import",
+    fileName: "talk.m4a",
+    mimeType: "audio/mp4",
+    durationMs: 10_000,
+  });
+  const singleLoaded = await store.getClassroomAudio("cls-single");
+  assert.ok(singleLoaded);
+  const singleItems = timeline.buildAudioDownloadItems(singleLoaded, "Lecture 1");
+  assert.equal(singleItems.length, 1);
+  assert.equal(singleItems[0].filename, "Lecture 1.m4a");
+  assert.equal(await singleItems[0].blob.text(), "SINGLE-M4A");
+});
+
+test("connection preferences default retainLocalAudio to false and persist explicit opt-in", async () => {
+  const prefsUrl = asModule(await compileTs("../lib/connection-preferences.ts"));
+  const { readConnectionSettings, saveConnectionSettings } = await import(prefsUrl);
+
+  const defaults = {
+    geminiKey: "",
+    deepseekKey: "",
+    translationKeys: [],
+    translationConcurrency: 2,
+    translationStream: false,
+    translationThinking: false,
+    translationThinkingControl: false,
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    liveModel: "live",
+    translationModel: "text",
+    deviceId: "",
+    mode: "live",
+    chunkModel: "chunks",
+    retainLocalAudio: false,
+  };
+  const map = new Map();
+  const storage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  };
+
+  assert.equal(readConnectionSettings(storage, defaults).retainLocalAudio, false);
+  saveConnectionSettings(storage, { ...defaults, retainLocalAudio: true });
+  assert.equal(readConnectionSettings(storage, defaults).retainLocalAudio, true);
+});
+

@@ -16,6 +16,8 @@ export type AudioTimelineSegment = {
   sessionIndex: number;
   /** MIME type of this session's audio stream. */
   mimeType: string;
+  /** Optional original file name for imported/attached media sessions. */
+  fileName?: string;
   /** Inclusive start chunk index in the IndexedDB chunks store. */
   startChunkIndex: number;
   /** Inclusive end chunk index in the IndexedDB chunks store. */
@@ -303,4 +305,62 @@ export function audioFileExtension(mimeType: string, fileName?: string): string 
   if (lower.includes("ogg")) return ".ogg";
   if (lower.includes("flac")) return ".flac";
   return ".webm";
+}
+
+export type AudioDownloadItem = {
+  filename: string;
+  blob: Blob;
+  mimeType: string;
+  sessionIndex: number;
+};
+
+/**
+ * Builds one valid downloadable file per recorded/imported session.
+ * Never concatenates independently encoded session blobs across containers.
+ */
+export function buildAudioDownloadItems(
+  loaded: {
+    meta: { mimeType: string; fileName?: string };
+    sessions: readonly {
+      sessionIndex: number;
+      mimeType: string;
+      fileName?: string;
+      blob: Blob;
+    }[];
+  },
+  classroomTitle?: string,
+): AudioDownloadItem[] {
+  if (!loaded.sessions.length) return [];
+  const safeTitle =
+    (classroomTitle || "lecture-audio")
+      .replace(/[\\/:*?"<>|]+/g, "-")
+      .trim() || "lecture-audio";
+
+  if (loaded.sessions.length === 1) {
+    const session = loaded.sessions[0];
+    const mimeType = session.mimeType || loaded.meta.mimeType || "audio/webm";
+    const ext = audioFileExtension(
+      mimeType,
+      session.fileName ?? loaded.meta.fileName,
+    );
+    return [
+      {
+        filename: `${safeTitle}${ext}`,
+        blob: session.blob,
+        mimeType,
+        sessionIndex: session.sessionIndex,
+      },
+    ];
+  }
+
+  return loaded.sessions.map((session, idx) => {
+    const mimeType = session.mimeType || loaded.meta.mimeType || "audio/webm";
+    const ext = audioFileExtension(mimeType, session.fileName);
+    return {
+      filename: `${safeTitle}-part-${idx + 1}${ext}`,
+      blob: session.blob,
+      mimeType,
+      sessionIndex: session.sessionIndex,
+    };
+  });
 }

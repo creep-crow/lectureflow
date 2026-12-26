@@ -1397,6 +1397,29 @@ export default function Home() {
                   startedAt={c.recordingStartedAt}
                 />
                 {!recording && (
+                  <label
+                    className="record-retain-toggle"
+                    title="开启后将实时录音压缩保存在当前浏览器 IndexedDB，供详情页按时间戳回放，不会上传远端"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={c.settings.retainLocalAudio}
+                      disabled={locked || c.importing || c.busy}
+                      onChange={(e) => {
+                        try {
+                          c.setSettings({
+                            ...c.settings,
+                            retainLocalAudio: e.target.checked,
+                          });
+                        } catch {
+                          // Ignore localStorage persistence failure when storage is restricted.
+                        }
+                      }}
+                    />
+                    <span>本地保留录音</span>
+                  </label>
+                )}
+                {!recording && (
                   <button
                     type="button"
                     className="outline-btn import-trigger-btn"
@@ -1703,6 +1726,7 @@ export default function Home() {
         canCreateNew={!locked}
         createNewDisabledReason={importTransitionDisabledReason}
         missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
+        defaultRetainLocalAudio={c.settings.retainLocalAudio}
         onOpenSettings={openConnectionSettings}
         resolvePreviewChinese={(segmentId) =>
           c.rawSegments.find((s) => s.id === segmentId)?.chinese

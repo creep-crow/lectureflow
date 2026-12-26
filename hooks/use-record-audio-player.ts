@@ -13,7 +13,7 @@ import {
   type LoadedClassroomAudio,
 } from "@/lib/audio-store";
 import {
-  audioFileExtension,
+  buildAudioDownloadItems,
   findActiveSegmentId,
   nextPlaybackSpeed,
   playbackPositionToTimelineMs,
@@ -304,31 +304,30 @@ export function useRecordAudioPlayer({
   const downloadAudio = useCallback(() => {
     const loaded = audioDataRef.current;
     if (!loaded || !loaded.sessions.length) return;
-    const blob =
-      loaded.sessions.length === 1
-        ? loaded.sessions[0].blob
-        : new Blob(
-            loaded.sessions.map((s) => s.blob),
-            { type: loaded.meta.mimeType || "audio/webm" },
-          );
-    const ext = audioFileExtension(loaded.meta.mimeType, loaded.meta.fileName);
-    const safeTitle = (classroomTitle || "lecture-audio")
-      .replace(/[\\/:*?"<>|]+/g, "-")
-      .trim();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${safeTitle || "lecture-audio"}${ext}`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {
-        // Ignore revoke errors.
+    const items = buildAudioDownloadItems(loaded, classroomTitle);
+    const triggerDownload = (item: (typeof items)[number]) => {
+      const url = URL.createObjectURL(item.blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = item.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors.
+        }
+      }, 1500);
+    };
+    items.forEach((item, index) => {
+      if (index === 0) {
+        triggerDownload(item);
+      } else {
+        setTimeout(() => triggerDownload(item), index * 150);
       }
-    }, 1000);
+    });
   }, [classroomTitle]);
 
   const deleteAudio = useCallback(async () => {
@@ -463,6 +462,7 @@ export function useRecordAudioPlayer({
   return {
     audioLoaded,
     hasAudio,
+    sessionCount: audioData?.sessions.length ?? 0,
     currentSrc,
     playing,
     currentAudioMs,

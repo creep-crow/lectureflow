@@ -134,6 +134,7 @@ export type Settings = {
   deviceId: string;
   mode: "chunks" | "live";
   chunkModel: string;
+  retainLocalAudio: boolean;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -150,6 +151,7 @@ export const initialSettings: Settings = {
   deviceId: "",
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
+  retainLocalAudio: false,
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -1546,13 +1548,15 @@ export function useClassroom() {
       const connectAbort = new AbortController();
       connectAbortRef.current = connectAbort;
       let instanceStopped = false;
-      liveAudioRecorder = new LiveAudioRecorder({
-        classroomId: id,
-        onWarning: (message) => {
-          if (startRunRef.current !== runId) return;
-          setAudioStorageWarning(message);
-        },
-      });
+      liveAudioRecorder = settingsRef.current.retainLocalAudio
+        ? new LiveAudioRecorder({
+            classroomId: id,
+            onWarning: (message) => {
+              if (startRunRef.current !== runId) return;
+              setAudioStorageWarning(message);
+            },
+          })
+        : null;
       audioRecorderRef.current = liveAudioRecorder;
       setAudioStorageWarning("");
       const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
@@ -2513,6 +2517,7 @@ export function useClassroom() {
     file: File;
     title: string;
     destination: ImportDestination;
+    retainLocalAudio?: boolean;
     onProgress: (event: ImportProgressEvent) => void;
   }): Promise<ImportRunResult> {
     if (
@@ -2594,9 +2599,10 @@ export function useClassroom() {
         file: params.file,
         signal: abortController.signal,
         onProgress: params.onProgress,
-        setup: async ({ emitChunkProgress }) => {
+        setup: async ({ getDurationSeconds, emitChunkProgress }) => {
           let targetClassroom = currentRef.current;
           let baseOffsetMs = 0;
+          let isAppendingToCurrent = false;
           if (
             params.destination === "new" ||
             !targetClassroom ||
@@ -2654,25 +2660,39 @@ export function useClassroom() {
               elapsedRef.current,
               false,
             );
+            isAppendingToCurrent = true;
           }
 
           const classroomId = targetClassroom.id;
-          void getClassroomAudioStore()
-            .saveMediaBlob({
-              classroomId,
-              blob: params.file,
-              source: "import",
-              fileName: params.file.name,
-              mimeType: params.file.type,
-              timelineStartMs: baseOffsetMs,
-              append: baseOffsetMs > 0,
-            })
-            .then((res) => {
-              if (!res.ok && (res.reason === "quota" || res.reason === "limit")) {
-                setAudioStorageWarning(res.message);
-              }
-            })
-            .catch(() => undefined);
+          const shouldRetainAudio =
+            params.retainLocalAudio ?? settingsRef.current.retainLocalAudio;
+          const audioStore = shouldRetainAudio ? getClassroomAudioStore() : null;
+          const initialAudioDurationMs = Math.max(
+            0,
+            Math.round((getDurationSeconds() ?? 0) * 1000),
+          );
+          let retainedSessionIndex: number | null = null;
+          const audioRetentionOp: Promise<void> = audioStore
+            ? audioStore
+                .saveMediaBlob({
+                  classroomId,
+                  blob: params.file,
+                  source: "import",
+                  fileName: params.file.name,
+                  mimeType: params.file.type,
+                  durationMs: initialAudioDurationMs,
+                  timelineStartMs: baseOffsetMs,
+                  append: isAppendingToCurrent,
+                })
+                .then((res) => {
+                  if (res.ok) {
+                    retainedSessionIndex = res.sessionIndex ?? 0;
+                  } else if (res.reason === "quota" || res.reason === "limit") {
+                    setAudioStorageWarning(res.message);
+                  }
+                })
+                .catch(() => undefined)
+            : Promise.resolve();
           const translator = semanticFor(classroomId);
 
           return {
@@ -2743,6 +2763,24 @@ export function useClassroom() {
                 ...counts,
                 preview,
               });
+            },
+            cleanup: async () => {
+              await audioRetentionOp;
+              if (audioStore && retainedSessionIndex !== null) {
+                const finalDurationMs = Math.max(
+                  0,
+                  Math.round((getDurationSeconds() ?? 0) * 1000),
+                );
+                if (finalDurationMs > initialAudioDurationMs) {
+                  await audioStore
+                    .updateSessionDuration?.(
+                      classroomId,
+                      retainedSessionIndex,
+                      finalDurationMs,
+                    )
+                    ?.catch(() => undefined);
+                }
+              }
             },
           };
         },

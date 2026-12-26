@@ -1239,6 +1239,7 @@ export default function RecordDetail() {
               currentTimeMs={audioPlayer.currentAudioMs}
               durationMs={audioPlayer.durationMs}
               playbackRate={audioPlayer.playbackRate}
+              sessionCount={audioPlayer.sessionCount}
               deleting={audioPlayer.deleting}
               warning={audioPlayer.warning}
               onDismissWarning={audioPlayer.dismissWarning}

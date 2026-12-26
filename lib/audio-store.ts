@@ -37,6 +37,7 @@ export type AudioChunkRecord = {
 export type LoadedAudioSession = {
   sessionIndex: number;
   mimeType: string;
+  fileName?: string;
   blob: Blob;
   byteLength: number;
 };
@@ -47,7 +48,7 @@ export type LoadedClassroomAudio = {
 };
 
 export type AudioWriteResult =
-  | { ok: true; totalBytes: number; chunkIndex: number }
+  | { ok: true; totalBytes: number; chunkIndex: number; sessionIndex?: number }
   | {
       ok: false;
       reason: "quota" | "limit" | "unsupported" | "error";
@@ -80,6 +81,11 @@ export type SaveMediaBlobInput = {
 export interface ClassroomAudioStore {
   appendLiveChunk(input: AppendLiveChunkInput): Promise<AudioWriteResult>;
   saveMediaBlob(input: SaveMediaBlobInput): Promise<AudioWriteResult>;
+  updateSessionDuration?(
+    classroomId: string,
+    sessionIndex: number,
+    durationMs: number,
+  ): Promise<void>;
   getAudioMetadata(classroomId: string): Promise<ClassroomAudioMeta | null>;
   getClassroomAudio(classroomId: string): Promise<LoadedClassroomAudio | null>;
   deleteClassroomAudio(classroomId: string): Promise<void>;
@@ -170,8 +176,10 @@ function assembleSessions(
     }
   }
   const mimeBySession = new Map<number, string>();
+  const fileNameBySession = new Map<number, string>();
   for (const seg of meta.timelineSegments) {
     if (seg.mimeType) mimeBySession.set(seg.sessionIndex, seg.mimeType);
+    if (seg.fileName) fileNameBySession.set(seg.sessionIndex, seg.fileName);
   }
   const sessionIndices = [...bySession.keys()].sort((a, b) => a - b);
   return sessionIndices.map((sessionIndex) => {
@@ -181,6 +189,9 @@ function assembleSessions(
       list[0]?.blob.type ||
       meta.mimeType ||
       "audio/webm";
+    const fileName =
+      fileNameBySession.get(sessionIndex) ??
+      (sessionIndices.length === 1 ? meta.fileName : undefined);
     const blob =
       list.length === 1
         ? list[0].blob
@@ -189,7 +200,13 @@ function assembleSessions(
             { type: mimeType },
           );
     const byteLength = list.reduce((sum, c) => sum + c.byteLength, 0);
-    return { sessionIndex, mimeType, blob, byteLength };
+    return {
+      sessionIndex,
+      mimeType,
+      ...(fileName ? { fileName } : {}),
+      blob,
+      byteLength,
+    };
   });
 }
 
@@ -235,21 +252,27 @@ export function createClassroomAudioStore(options?: {
   dbName?: string;
   maxBytes?: number;
 }): ClassroomAudioStore {
-  const idbFactory =
-    options && "indexedDB" in options
-      ? options.indexedDB
-      : typeof indexedDB !== "undefined"
-        ? indexedDB
-        : null;
+  const explicitFactory =
+    options && "indexedDB" in options ? (options.indexedDB ?? null) : undefined;
+  const getFactory = (): IDBFactory | null => {
+    if (explicitFactory !== undefined) return explicitFactory;
+    try {
+      return typeof indexedDB !== "undefined" ? indexedDB : null;
+    } catch {
+      return null;
+    }
+  };
   const dbName = options?.dbName ?? AUDIO_STORE_DB_NAME;
   const maxBytes = options?.maxBytes ?? MAX_AUDIO_STORE_BYTES;
   let dbPromise: Promise<IDBDatabase> | null = null;
   let closed = false;
 
   const getDb = async (): Promise<IDBDatabase | null> => {
-    if (closed || !idbFactory) return null;
+    if (closed) return null;
+    const factory = getFactory();
+    if (!factory) return null;
     if (!dbPromise) {
-      dbPromise = openAudioDb(idbFactory, dbName).catch((err) => {
+      dbPromise = openAudioDb(factory, dbName).catch((err) => {
         dbPromise = null;
         throw err;
       });
@@ -413,6 +436,7 @@ export function createClassroomAudioStore(options?: {
             durationMs,
             sessionIndex: nextSessionIndex,
             mimeType,
+            ...(input.fileName ? { fileName: input.fileName } : {}),
             startChunkIndex: chunkIndex,
             endChunkIndex: chunkIndex,
           };
@@ -434,7 +458,12 @@ export function createClassroomAudioStore(options?: {
             updatedAt: now,
           } satisfies ClassroomAudioMeta);
           await transactionDone(tx);
-          return { ok: true, totalBytes: nextBytes, chunkIndex };
+          return {
+            ok: true,
+            totalBytes: nextBytes,
+            chunkIndex,
+            sessionIndex: nextSessionIndex,
+          };
         }
 
         if (existing) {
@@ -449,6 +478,7 @@ export function createClassroomAudioStore(options?: {
           durationMs,
           sessionIndex: 0,
           mimeType,
+          ...(input.fileName ? { fileName: input.fileName } : {}),
           startChunkIndex: 0,
           endChunkIndex: 0,
         };
@@ -473,9 +503,59 @@ export function createClassroomAudioStore(options?: {
           updatedAt: now,
         } satisfies ClassroomAudioMeta);
         await transactionDone(tx);
-        return { ok: true, totalBytes: input.blob.size, chunkIndex: 0 };
+        return {
+          ok: true,
+          totalBytes: input.blob.size,
+          chunkIndex: 0,
+          sessionIndex: 0,
+        };
       } catch (err) {
         return toWriteFailure(err);
+      }
+    },
+
+    async updateSessionDuration(classroomId, sessionIndex, durationMs) {
+      const normalizedMs = Math.max(0, Math.round(durationMs));
+      if (normalizedMs <= 0) return;
+      let db: IDBDatabase | null;
+      try {
+        db = await getDb();
+      } catch {
+        return;
+      }
+      if (!db) return;
+      try {
+        const tx = db.transaction(META_STORE, "readwrite");
+        const metaStore = tx.objectStore(META_STORE);
+        const existing = (await requestToPromise(
+          metaStore.get(classroomId),
+        )) as ClassroomAudioMeta | undefined;
+        if (!existing) {
+          await transactionDone(tx);
+          return;
+        }
+        let changed = false;
+        const timelineSegments = existing.timelineSegments.map((seg) => {
+          if (seg.sessionIndex !== sessionIndex) return seg;
+          if (normalizedMs <= seg.durationMs) return seg;
+          changed = true;
+          return {
+            ...seg,
+            durationMs: normalizedMs,
+            timelineEndMs: seg.timelineStartMs + normalizedMs,
+          };
+        });
+        if (changed) {
+          metaStore.put({
+            ...existing,
+            durationMs: computeMetaDurationMs(timelineSegments),
+            timelineSegments,
+            updatedAt: Date.now(),
+          } satisfies ClassroomAudioMeta);
+        }
+        await transactionDone(tx);
+      } catch {
+        // Non-blocking metadata update.
       }
     },
 
@@ -692,6 +772,7 @@ export function createMemoryAudioStore(options?: {
           durationMs,
           sessionIndex: nextSessionIndex,
           mimeType,
+          ...(input.fileName ? { fileName: input.fileName } : {}),
           startChunkIndex: chunkIndex,
           endChunkIndex: chunkIndex,
         };
@@ -714,7 +795,12 @@ export function createMemoryAudioStore(options?: {
           timelineSegments,
           updatedAt: now,
         });
-        return { ok: true, totalBytes: nextBytes, chunkIndex };
+        return {
+          ok: true,
+          totalBytes: nextBytes,
+          chunkIndex,
+          sessionIndex: nextSessionIndex,
+        };
       }
 
       const timelineStartMs = Math.max(0, Math.round(input.timelineStartMs ?? 0));
@@ -725,6 +811,7 @@ export function createMemoryAudioStore(options?: {
         durationMs,
         sessionIndex: 0,
         mimeType,
+        ...(input.fileName ? { fileName: input.fileName } : {}),
         startChunkIndex: 0,
         endChunkIndex: 0,
       };
@@ -750,7 +837,38 @@ export function createMemoryAudioStore(options?: {
         createdAt: now,
         updatedAt: now,
       });
-      return { ok: true, totalBytes: input.blob.size, chunkIndex: 0 };
+      return {
+        ok: true,
+        totalBytes: input.blob.size,
+        chunkIndex: 0,
+        sessionIndex: 0,
+      };
+    },
+
+    async updateSessionDuration(classroomId, sessionIndex, durationMs) {
+      const normalizedMs = Math.max(0, Math.round(durationMs));
+      if (normalizedMs <= 0) return;
+      const existing = metas.get(classroomId);
+      if (!existing) return;
+      let changed = false;
+      const timelineSegments = existing.timelineSegments.map((seg) => {
+        if (seg.sessionIndex !== sessionIndex) return seg;
+        if (normalizedMs <= seg.durationMs) return seg;
+        changed = true;
+        return {
+          ...seg,
+          durationMs: normalizedMs,
+          timelineEndMs: seg.timelineStartMs + normalizedMs,
+        };
+      });
+      if (changed) {
+        metas.set(classroomId, {
+          ...existing,
+          durationMs: computeMetaDurationMs(timelineSegments),
+          timelineSegments,
+          updatedAt: Date.now(),
+        });
+      }
     },
 
     async getAudioMetadata(classroomId) {

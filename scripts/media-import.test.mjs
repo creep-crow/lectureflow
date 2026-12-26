@@ -5705,3 +5705,107 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
     env.restore();
   }
 });
+
+test("runRecordsMediaImport honors explicit retainLocalAudio opt-in and persists measured durationMs only when enabled", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(4);
+  const journal = createSegmentJournal(null);
+  const savedBlobs = [];
+  const updatedDurations = [];
+  const mockAudioStore = {
+    async appendLiveChunk() {
+      return { ok: true, totalBytes: 0, chunkIndex: 0 };
+    },
+    async saveMediaBlob(input) {
+      savedBlobs.push(input);
+      return {
+        ok: true,
+        totalBytes: input.blob.size,
+        chunkIndex: 0,
+        sessionIndex: 0,
+      };
+    },
+    async updateSessionDuration(classroomId, sessionIndex, durationMs) {
+      updatedDurations.push({ classroomId, sessionIndex, durationMs });
+    },
+    async getAudioMetadata() {
+      return null;
+    },
+    async getClassroomAudio() {
+      return null;
+    },
+    async deleteClassroomAudio() {},
+    close() {},
+  };
+
+  try {
+    let classroomSeq = 0;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        classroomSeq++;
+        return new Response(
+          JSON.stringify({ id: `cls-retain-${classroomSeq}`, title: "Retain Test" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Retention check segment." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(
+          JSON.stringify({ translation: "保留策略校验片段。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    // 1. Default / opt-out (retainLocalAudio: false) must not write to audioStore
+    const optOutResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Opt-Out Import",
+      settings: { ...baseImportSettings, retainLocalAudio: false },
+      retainLocalAudio: false,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      audioStore: mockAudioStore,
+    });
+    assert.equal(optOutResult.phase, "completed");
+    assert.equal(savedBlobs.length, 0);
+
+    // 2. Explicit opt-in (retainLocalAudio: true) persists blob with measured durationMs
+    const optInResult = await runRecordsMediaImport({
+      file: env.file,
+      title: "Opt-In Import",
+      settings: { ...baseImportSettings, retainLocalAudio: false },
+      retainLocalAudio: true,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      audioStore: mockAudioStore,
+    });
+    assert.equal(optInResult.phase, "completed");
+    assert.equal(savedBlobs.length, 1);
+    assert.equal(savedBlobs[0].classroomId, "cls-retain-2");
+    assert.ok(
+      savedBlobs[0].durationMs > 0 ||
+        updatedDurations.some((u) => u.classroomId === "cls-retain-2" && u.durationMs > 0),
+      "expected measured durationMs to be persisted for retained import",
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
