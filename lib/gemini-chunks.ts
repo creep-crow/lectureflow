@@ -91,7 +91,11 @@ function tailPcmBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
 }
 
 function normalizeWord(token: string): string {
-  return token.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+  if (/^[-\u2013\u2014]+$/.test(token)) return "-";
+  return token
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 }
 
 export function trimOverlap(
@@ -111,6 +115,7 @@ export function trimOverlap(
   if (maxLen < minLen) return current.trim();
   for (let k = maxLen; k >= minLen; k--) {
     let match = true;
+    let hasWordToken = false;
     for (let i = 0; i < k; i++) {
       const a = normalizeWord(prevTokens[prevTokens.length - k + i]);
       const b = normalizeWord(currTokens[i]);
@@ -118,8 +123,13 @@ export function trimOverlap(
         match = false;
         break;
       }
+      if (/[\p{L}\p{N}]/u.test(a)) {
+        hasWordToken = true;
+      }
     }
-    if (match) return currTokens.slice(k).join(" ");
+    if (match && hasWordToken) {
+      return currTokens.slice(k).join(" ");
+    }
   }
   return current.trim();
 }
