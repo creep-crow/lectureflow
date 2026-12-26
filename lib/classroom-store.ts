@@ -697,7 +697,7 @@ async function searchClassroomsLike(
       `SELECT s.classroom_id AS classroom_id, 'chinese' AS source_type, s.offset_ms AS offset_ms, s.chinese AS content, 1.0 AS weight, 2 AS source_order
       FROM segments AS s
       JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
-      WHERE s.owner=? AND ${deletedCond} AND length(trim(s.chinese))>0 AND s.chinese LIKE ? ESCAPE '\\'`,
+      WHERE s.owner=? AND ${deletedCond} AND (s.translation_anchor_id IS NULL OR s.translation_anchor_id = s.id) AND length(trim(s.chinese))>0 AND s.chinese LIKE ? ESCAPE '\\'`,
     );
     branchParams.push(owner, pattern);
   }
