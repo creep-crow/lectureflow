@@ -7,6 +7,22 @@ export type TranslationProgress = {
   chunkTotal?: number;
 };
 
+export type StreamErrorEvent = {
+  type: "error";
+  status?: unknown;
+  error?: unknown;
+  code?: unknown;
+  retryAfter?: unknown;
+  upstreamCategory?: unknown;
+  upstreamStatus?: unknown;
+};
+
+export type ReadJsonResultStreamOptions = {
+  signal?: AbortSignal;
+  onProgress?: (event: TranslationProgress) => void;
+  onError: (event: StreamErrorEvent) => never;
+};
+
 /** Parse SSE incrementally, including UTF-8 and CRLF split across network packets. */
 export async function readEventStream(
   response: Response,
@@ -66,6 +82,55 @@ export async function readEventStream(
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+export async function readJsonResultStream<T>(
+  response: Response,
+  options: ReadJsonResultStreamOptions,
+): Promise<T | undefined> {
+  let result: T | undefined;
+  await readEventStream(
+    response,
+    (raw) => {
+      const event = JSON.parse(raw) as Record<string, unknown> | null;
+      if (!event || typeof event !== "object") return;
+      if (event.type === "error") {
+        options.onError(event as StreamErrorEvent);
+      }
+      if (event.type === "result") {
+        result = event.data as T;
+      }
+      if (
+        event.type === "progress" &&
+        typeof event.characters === "number" &&
+        Number.isFinite(event.characters) &&
+        event.characters >= 0
+      ) {
+        const stage =
+          event.stage === "single" ||
+          event.stage === "chunk" ||
+          event.stage === "synthesize"
+            ? event.stage
+            : undefined;
+        options.onProgress?.({
+          type: "progress",
+          characters: event.characters,
+          thinking: Boolean(event.thinking),
+          ...(stage ? { stage } : {}),
+          ...(typeof event.chunkIndex === "number" &&
+          Number.isFinite(event.chunkIndex)
+            ? { chunkIndex: event.chunkIndex }
+            : {}),
+          ...(typeof event.chunkTotal === "number" &&
+          Number.isFinite(event.chunkTotal)
+            ? { chunkTotal: event.chunkTotal }
+            : {}),
+        });
+      }
+    },
+    options.signal,
+  );
+  return result;
 }
 export async function readCompletionStream(
   response: Response,
