@@ -28,6 +28,9 @@ const micUrl = asModule(await compileTsModule("../lib/mic-capture.ts"));
 const providerUsageUrl = asModule(
   await compileTsModule("../lib/provider-usage.ts"),
 );
+const abortableSleepUrl = asModule(
+  await compileTsModule("../lib/abortable-sleep.ts"),
+);
 const retryAfterUrl = asModule(await compileTsModule("../lib/retry-after.ts"));
 const micImport = {
   'from "./mic-capture"': "from " + JSON.stringify(micUrl),
@@ -38,6 +41,7 @@ const liveImports = {
 };
 const chunksImports = {
   ...micImport,
+  'from "./abortable-sleep"': "from " + JSON.stringify(abortableSleepUrl),
   'from "./retry-after"': "from " + JSON.stringify(retryAfterUrl),
 };
 

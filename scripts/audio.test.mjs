@@ -56,6 +56,7 @@ async function compile(path) {
   ).outputText;
 }
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const { MicCapture, mapMicError, subscribeAudioDeviceChanges } =
@@ -81,6 +82,10 @@ const {
   asModule(
     (await compile("../lib/gemini-chunks.ts"))
       .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
+      .replace(
+        'from "./abortable-sleep"',
+        "from " + JSON.stringify(abortableSleepUrl),
+      )
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
   )
 );
@@ -128,6 +133,10 @@ const semanticTranslationUrl = asModule(
 const { api, ApiError } = await import(
   asModule(
     (await compile("../lib/classroom-client.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        "from " + JSON.stringify(abortableSleepUrl),
+      )
       .replace('from "./classroom-types"', "from " + JSON.stringify(classroomTypesUrl))
       .replace(
         'from "./classroom-polling"',

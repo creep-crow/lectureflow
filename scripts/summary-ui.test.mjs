@@ -254,6 +254,9 @@ function createFakeDom() {
   return { fakeDoc, findAll, restore };
 }
 
+const abortableSleepUrl = asModule(
+  await compileModule("lib/abortable-sleep.ts"),
+);
 const classroomTypesUrl = asModule(await compileModule("lib/classroom-types.ts"));
 const classroomPollingUrl = asModule(
   await compileModule("lib/classroom-polling.ts"),
@@ -265,6 +268,7 @@ const semanticTranslationUrl = asModule(
 );
 const classroomClientUrl = asModule(
   await compileModule("lib/classroom-client.ts", [
+    ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
     ['from "./classroom-types"', `from ${JSON.stringify(classroomTypesUrl)}`],
     ['from "./classroom-polling"', `from ${JSON.stringify(classroomPollingUrl)}`],
     [

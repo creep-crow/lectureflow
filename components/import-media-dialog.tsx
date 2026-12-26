@@ -73,6 +73,9 @@ export type ImportProgressState = {
   preview?: ImportPreview;
 };
 
+const MISSING_GEMINI_KEY_ERROR =
+  "请先在连接设置中配置 Gemini API Key，再导入音视频文件。";
+
 const INITIAL_PROGRESS: ImportProgressState = {
   phase: "idle",
   completedChunks: 0,
@@ -310,7 +313,7 @@ export function ImportMediaDialog({
   async function handleStartImport() {
     if (!selectedFile || isRunning) return;
     if (missingGeminiKey) {
-      setErrorMessage("请先在连接设置中配置 Gemini API Key，再导入音视频文件。");
+      setErrorMessage(MISSING_GEMINI_KEY_ERROR);
       return;
     }
     if (createNewBlocked) {
@@ -395,6 +398,10 @@ export function ImportMediaDialog({
     }
   }
 
+  const effectiveErrorMessage =
+    !missingGeminiKey && errorMessage === MISSING_GEMINI_KEY_ERROR
+      ? ""
+      : errorMessage;
   const percent = computeProgressPercent(progress);
   const statusText = progressStatusCopy(progress);
   const warningNotice = progressWarningNotice(progress);
@@ -596,7 +603,7 @@ export function ImportMediaDialog({
           {/* Classroom Transition Guard Notice */}
           {(createNewBlocked || appendCurrentBlocked) &&
             !isRunning &&
-            !errorMessage && (
+            !effectiveErrorMessage && (
               <div className="import-alert is-warning" role="status">
                 <AlertCircle size={16} aria-hidden="true" />
                 <div className="import-alert-copy">
@@ -612,7 +619,7 @@ export function ImportMediaDialog({
             )}
 
           {/* Missing Gemini Key Notice */}
-          {missingGeminiKey && !errorMessage && (
+          {missingGeminiKey && !effectiveErrorMessage && (
             <div className="import-alert is-warning" role="status">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
@@ -622,7 +629,6 @@ export function ImportMediaDialog({
                     type="button"
                     className="import-alert-action"
                     onClick={() => {
-                      handleOpenChange(false);
                       onOpenSettings();
                     }}
                   >
@@ -635,17 +641,16 @@ export function ImportMediaDialog({
           )}
 
           {/* Actionable Error Message */}
-          {errorMessage && (
+          {effectiveErrorMessage && (
             <div className="import-alert is-error" role="alert">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
-                <span>{errorMessage}</span>
+                <span>{effectiveErrorMessage}</span>
                 {missingGeminiKey && onOpenSettings && (
                   <button
                     type="button"
                     className="import-alert-action"
                     onClick={() => {
-                      handleOpenChange(false);
                       onOpenSettings();
                     }}
                   >

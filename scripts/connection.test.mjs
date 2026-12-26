@@ -851,12 +851,16 @@ test("parseRetryAfterMs parses retryAfterMs, numeric retryAfter, Headers, plain-
 });
 
 test("TranslationKeyPool fails over to backup key when api() hits caller timeout or timeoutMs, but aborts fast on user cancel", async () => {
+  const abortableSleepUrl = asModule(
+    await compileAt("../lib/abortable-sleep.ts"),
+  );
   const typesUrl = asModule(await compileAt("../lib/classroom-types.ts"));
   const pollingUrl = asModule(await compileAt("../lib/classroom-polling.ts"));
   const semanticUrl = asModule(
     await compileAt("../lib/semantic-translation.ts"),
   );
   const { api, ApiError } = await moduleAt("../lib/classroom-client.ts", {
+    'from "./abortable-sleep"': "from " + JSON.stringify(abortableSleepUrl),
     'from "./classroom-types"': "from " + JSON.stringify(typesUrl),
     'from "./classroom-polling"': "from " + JSON.stringify(pollingUrl),
     'from "./semantic-translation"': "from " + JSON.stringify(semanticUrl),

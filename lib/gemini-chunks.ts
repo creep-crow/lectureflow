@@ -8,6 +8,7 @@ import {
   type BufferedPcmFrame,
   type CaptureHealthEvent,
 } from "./mic-capture";
+import { sleepUntilAbort } from "./abortable-sleep";
 import { parseRetryAfterMs } from "./retry-after";
 
 type Callbacks = {
@@ -72,21 +73,6 @@ type StartupFrame = {
   rawLevel: number;
   now: number;
 };
-
-function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 function tailPcmBytes(chunks: Uint8Array[], maxBytes: number): Uint8Array {
   const alignedMax = maxBytes - (maxBytes % 2);
@@ -318,7 +304,7 @@ export class GeminiChunks {
       this.overlapBytes = rawOverlapBytes - (rawOverlapBytes % 2);
     }
     this.coalesce = options.coalesce ?? true;
-    this.sleepFn = options.sleep ?? defaultSleep;
+    this.sleepFn = options.sleep ?? sleepUntilAbort;
     this.randomFn = options.random ?? (() => Math.random());
     this.nowFn = options.now ?? (() => Date.now());
   }

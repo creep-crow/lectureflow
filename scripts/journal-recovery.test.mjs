@@ -63,8 +63,13 @@ const pollingUrl = asModule(
   ]),
 );
 
+const abortableSleepUrl = asModule(await compileTs("../lib/abortable-sleep.ts"));
 const clientUrl = asModule(
   await compileTs("../lib/classroom-client.ts", [
+    [
+      /from\s+"\.\/abortable-sleep"/g,
+      `from ${JSON.stringify(abortableSleepUrl)}`,
+    ],
     [/from\s+"\.\/classroom-types"/g, `from ${JSON.stringify(typesUrl)}`],
     [/from\s+"\.\/classroom-polling"/g, `from ${JSON.stringify(pollingUrl)}`],
     [
@@ -809,16 +814,18 @@ test("api() auto-recovers from 401 in local mode via /signin-with-chatgpt and re
 });
 
 test("Source wiring connects IndexedDB journal, stop() drainAllSaves, beforeNavigate guard, and draft+refinement retry", async () => {
-  const [hookSource, pageSource] = await Promise.all([
+  const [hookSource, pageSource, translationRequestSource] = await Promise.all([
     readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/translation-request.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(hookSource, /createSegmentJournal\(/);
   assert.match(hookSource, /flushSegmentBatch\(/);
   assert.match(hookSource, /mergePendingSegments\(/);
   assert.match(hookSource, /applyReloadTranslationErrors\(data\.segments\)/);
-  assert.match(hookSource, /translationStageOptions\(/);
+  assert.match(hookSource, /createTranslationCallbacks\(/);
+  assert.match(translationRequestSource, /translationStageOptions\(/);
   assert.match(hookSource, /await drainAllSaves\(\);/);
   assert.match(
     hookSource,
@@ -2275,7 +2282,8 @@ test("Source wiring scopes sync pause per classroom, isolates classroom exports,
     pageSource,
     /dismissQuarantinedSegment\(segmentId, classroomId\)/,
   );
-  assert.match(drawerSource, /已删除或回收站课堂 \(404\)/);
+  assert.match(drawerSource, /已移入回收站或删除的课堂/);
+  assert.doesNotMatch(drawerSource, /已删除或回收站课堂 \(404\)/);
   assert.match(drawerSource, /onRetryItem\(item\.segment\.id, item\.classroomId\)/);
   assert.match(
     drawerSource,
