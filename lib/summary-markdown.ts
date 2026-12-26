@@ -500,4 +500,65 @@ export function collectSummaryMarkdownTextRuns(
   return runs;
 }
 
+function collectInlineTimestampOffsets(
+  nodes: readonly InlineNode[],
+  offsets: Set<number>,
+): void {
+  for (const node of nodes) {
+    switch (node.type) {
+      case "timestamp":
+        offsets.add(node.offsetMs);
+        break;
+      case "strong":
+      case "em":
+        collectInlineTimestampOffsets(node.children, offsets);
+        break;
+      case "text":
+      case "code":
+      case "break":
+        break;
+    }
+  }
+}
+
+function collectBlockTimestampOffsets(
+  blocks: readonly MarkdownBlock[],
+  offsets: Set<number>,
+): void {
+  for (const block of blocks) {
+    switch (block.type) {
+      case "heading":
+      case "paragraph":
+        collectInlineTimestampOffsets(block.children, offsets);
+        break;
+      case "unordered-list":
+      case "ordered-list":
+        for (const item of block.items) {
+          collectInlineTimestampOffsets(item, offsets);
+        }
+        break;
+      case "blockquote":
+        collectBlockTimestampOffsets(block.blocks, offsets);
+        break;
+      case "code-block":
+      case "hr":
+        break;
+    }
+  }
+}
+
+/**
+ * Collects all parsed timestamp offsets (`offsetMs`) referenced by a summary
+ * so parent views can scope `activeTimestampMs` per card.
+ */
+export function collectSummaryMarkdownTimestampOffsets(
+  input: string | readonly MarkdownBlock[],
+): Set<number> {
+  const blocks =
+    typeof input === "string" ? parseSummaryMarkdown(input) : input;
+  const offsets = new Set<number>();
+  collectBlockTimestampOffsets(blocks, offsets);
+  return offsets;
+}
+
 export { TIMESTAMP_PATTERN };
