@@ -468,6 +468,7 @@ async function mountUseClassroom({
   saveQueueModuleUrl,
   segmentJournalModuleUrl,
   mediaImportModuleUrl,
+  audioStoreModuleUrl,
   semanticTranslationModuleUrl,
   fastTranslationModuleUrl,
 }) {
@@ -944,6 +945,9 @@ async function mountUseClassroom({
       `from ${JSON.stringify(clientStubUrl)}`,
     ),
   );
+  const audioTimelineUrl = asModule(
+    await compileTs("../lib/audio-timeline.ts"),
+  );
   const audioStoreStubUrl = asModule(`
     export function getClassroomAudioStore() {
       return {
@@ -951,6 +955,7 @@ async function mountUseClassroom({
         async appendChunk() { return { ok: true, totalBytes: 0 }; },
         async updateSessionDuration() {},
         async updateTimelineSegments() {},
+        async getAudioMetadata() { return null; },
         async getClassroomAudio() { return null; },
         async deleteClassroomAudio() {},
       };
@@ -978,7 +983,11 @@ async function mountUseClassroom({
   let hookCode = await compileTs("../hooks/use-classroom.ts");
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
-    ['from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreStubUrl)}`],
+    [
+      'from "@/lib/audio-store"',
+      `from ${JSON.stringify(audioStoreModuleUrl ?? audioStoreStubUrl)}`,
+    ],
+    ['from "@/lib/audio-timeline"', `from ${JSON.stringify(audioTimelineUrl)}`],
     ['from "@/lib/live-audio-recorder"', `from ${JSON.stringify(liveAudioRecorderStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
     ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
@@ -6427,6 +6436,173 @@ test("useClassroom importMedia rejects clearly before POST /api/classrooms when 
       "useClassroom.importMedia must not POST /api/classrooms when primed.hasChunks is false",
     );
   } finally {
+    h.unmount();
+  }
+});
+
+test("useClassroom importMedia append flow uses retained session end as lower bound so clicking B's first row selects session 1 at offset 0", async () => {
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const audioStoreUrl = asModule(
+    (await compileTs("../lib/audio-store.ts"))
+      .replace('from "./idb-helpers"', `from ${JSON.stringify(idbHelpersUrl)}`)
+      .replace('from "./audio-timeline"', `from ${JSON.stringify(timelineUrl)}`),
+  );
+  const [timeline, audioStoreMod] = await Promise.all([
+    import(timelineUrl),
+    import(audioStoreUrl),
+  ]);
+  const memoryStore = audioStoreMod.createMemoryAudioStore();
+  globalThis.__testAppendAudioStore = memoryStore;
+  const testAudioStoreModuleUrl = asModule(`
+    export function getClassroomAudioStore() {
+      return globalThis.__testAppendAudioStore;
+    }
+  `);
+
+  // File A is 30s with transcript chunks at 0s and 17s; File B is 20s with a chunk at 0s.
+  const customMediaImportUrl = asModule(`
+    export async function decodeAndResampleMedia(file) {
+      const isFileA = file.name === "file-a.mp3";
+      const durationSeconds = isFileA ? 30 : 20;
+      return {
+        pcm: new Uint8Array(isFileA ? 32 : 16),
+        sampleRate: 16000,
+        durationSeconds,
+        sampleCount: durationSeconds * 16000,
+      };
+    }
+    export function slicePcmIntoChunks(pcm) {
+      if (pcm.length === 32) {
+        return [
+          { index: 0, offsetMs: 0, pcm: new Uint8Array(16) },
+          { index: 1, offsetMs: 17_000, pcm: new Uint8Array(16) },
+        ];
+      }
+      return [{ index: 0, offsetMs: 0, pcm: new Uint8Array(16) }];
+    }
+    export async function transcribeMediaChunks({ chunks, onChunkTranscript }) {
+      const list = [];
+      for await (const chunk of chunks) {
+        list.push(chunk);
+      }
+      for (let i = 0; i < list.length; i++) {
+        const chunk = list[i];
+        const text =
+          list.length === 2
+            ? i === 0
+              ? "First chunk of lecture A."
+              : "Second chunk of lecture A at seventeen seconds."
+            : "First chunk of appended lecture B.";
+        onChunkTranscript({
+          text,
+          offsetMs: chunk.offsetMs,
+          chunkIndex: i + 1,
+          totalChunks: list.length,
+        });
+      }
+      return {
+        completedChunks: list.length,
+        totalChunks: list.length,
+        cancelled: false,
+      };
+    }
+  `);
+
+  const h = await mountUseClassroom({
+    mediaImportModuleUrl: customMediaImportUrl,
+    audioStoreModuleUrl: testAudioStoreModuleUrl,
+    flushSegmentBatchImpl: async ({ queue, onAck }) => {
+      const items = [...queue.values()];
+      for (const item of items) {
+        await onAck(item);
+      }
+      return { ok: true, progressed: items.length > 0 };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-append-boundary",
+          title: "Append Boundary Lecture",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url.startsWith("/api/classrooms")) {
+        return { classrooms: [] };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await tick();
+    const fileA = new File(["audio-A-30s"], "file-a.mp3", {
+      type: "audio/mpeg",
+    });
+    const resA = await h.current.importMedia({
+      file: fileA,
+      title: "Append Boundary Lecture",
+      destination: "new",
+      retainLocalAudio: true,
+      onProgress: () => {},
+    });
+    assert.equal(resA.phase, "completed");
+
+    const fileB = new File(["audio-B-20s"], "file-b.mp3", {
+      type: "audio/mpeg",
+    });
+    const resB = await h.current.importMedia({
+      file: fileB,
+      title: "Append Boundary Lecture",
+      destination: "current",
+      retainLocalAudio: true,
+      onProgress: () => {},
+    });
+    assert.equal(resB.phase, "completed");
+
+    const rows = h.current.segments;
+    const rowA1 = rows.find((r) => r.english.includes("First chunk of lecture A"));
+    const rowA2 = rows.find((r) => r.english.includes("Second chunk of lecture A"));
+    const rowB1 = rows.find((r) => r.english.includes("First chunk of appended lecture B"));
+    assert.ok(rowA1 && rowA2 && rowB1, "expected all three imported transcript rows");
+    assert.equal(rowA1.offset_ms, 0);
+    assert.equal(rowA2.offset_ms, 17_000);
+    assert.equal(
+      rowB1.offset_ms,
+      30_000,
+      "B's first row must start at A's retained session end (30s), not computeResumeBase's 18s",
+    );
+
+    const loaded = await memoryStore.getClassroomAudio("cls-append-boundary");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 2);
+    assert.equal(loaded.meta.timelineSegments[0].timelineStartMs, 0);
+    assert.equal(loaded.meta.timelineSegments[0].timelineEndMs, 30_000);
+    assert.equal(loaded.meta.timelineSegments[1].timelineStartMs, 30_000);
+    assert.equal(loaded.meta.timelineSegments[1].timelineEndMs, 50_000);
+    assert.equal(loaded.meta.timelineSegments[1].audioStartMs, 30_000);
+
+    // Clicking A's second row (17s) plays session 0 at 17s.
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(
+        rowA2.offset_ms,
+        loaded.meta.timelineSegments,
+      ),
+      { sessionIndex: 0, sessionOffsetMs: 17_000, virtualAudioMs: 17_000 },
+    );
+    // Clicking B's first row (30s) at the shared boundary plays session 1 at 0s (NOT session 0).
+    assert.deepEqual(
+      timeline.timelineMsToPlaybackPosition(
+        rowB1.offset_ms,
+        loaded.meta.timelineSegments,
+      ),
+      { sessionIndex: 1, sessionOffsetMs: 0, virtualAudioMs: 30_000 },
+    );
+  } finally {
+    delete globalThis.__testAppendAudioStore;
     h.unmount();
   }
 });

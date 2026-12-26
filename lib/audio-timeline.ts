@@ -53,6 +53,27 @@ export function totalAudioDurationMs(
 }
 
 /**
+ * Returns the latest classroom-timeline end offset covered by retained audio
+ * segments (in ms). Used as a lower bound when appending a subsequent session
+ * so new transcript rows and audio do not overlap an earlier session's tail.
+ */
+export function retainedAudioTimelineEndMs(
+  segments: readonly AudioTimelineSegment[],
+): number {
+  let maxEnd = 0;
+  for (const seg of segments) {
+    const end = Math.max(
+      seg.timelineEndMs,
+      seg.timelineStartMs + Math.max(0, seg.durationMs),
+    );
+    if (Number.isFinite(end) && end > maxEnd) {
+      maxEnd = end;
+    }
+  }
+  return maxEnd;
+}
+
+/**
  * Maps a classroom transcript timestamp (`segment.offset_ms`) to a playable
  * session index, local offset within that session, and virtual scrubber offset.
  */
@@ -97,7 +118,15 @@ export function timelineMsToPlaybackPosition(
       seg.timelineEndMs,
       seg.timelineStartMs + Math.max(0, seg.durationMs),
     );
-    if (clampedTimeline <= effectiveEnd || i === segments.length - 1) {
+    const nextSeg = segments[i + 1];
+    const touchesNext =
+      nextSeg !== undefined && nextSeg.timelineStartMs <= effectiveEnd;
+    const inSegment =
+      i === segments.length - 1 ||
+      (touchesNext
+        ? clampedTimeline < effectiveEnd
+        : clampedTimeline <= effectiveEnd);
+    if (inSegment) {
       const delta = Math.max(0, clampedTimeline - seg.timelineStartMs);
       const clampedDelta =
         seg.durationMs > 0 ? Math.min(delta, seg.durationMs) : delta;
@@ -148,7 +177,15 @@ export function playbackPositionToTimelineMs(
     if (virtualAudioMs <= seg.audioStartMs) {
       return Math.max(0, seg.timelineStartMs);
     }
-    if (virtualAudioMs <= segEndAudioMs || i === sessionSegs.length - 1) {
+    const nextSeg = sessionSegs[i + 1];
+    const touchesNext =
+      nextSeg !== undefined && nextSeg.audioStartMs <= segEndAudioMs;
+    const inSegment =
+      i === sessionSegs.length - 1 ||
+      (touchesNext
+        ? virtualAudioMs < segEndAudioMs
+        : virtualAudioMs <= segEndAudioMs);
+    if (inSegment) {
       const delta = Math.max(0, virtualAudioMs - seg.audioStartMs);
       return Math.max(0, Math.round(seg.timelineStartMs + delta));
     }
@@ -186,7 +223,13 @@ export function virtualAudioMsToSessionPosition(
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const segEnd = seg.audioStartMs + Math.max(0, seg.durationMs);
-    if (clamped <= segEnd || i === segments.length - 1) {
+    const nextSeg = segments[i + 1];
+    const touchesNext =
+      nextSeg !== undefined && nextSeg.audioStartMs <= segEnd;
+    const inSegment =
+      i === segments.length - 1 ||
+      (touchesNext ? clamped < segEnd : clamped <= segEnd);
+    if (inSegment) {
       const base = sessionStartAudioMs.get(seg.sessionIndex) ?? seg.audioStartMs;
       const localOffset = Math.max(0, clamped - base);
       return {

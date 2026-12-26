@@ -47,6 +47,7 @@ import {
   type CaptureHealthEvent,
 } from "@/lib/mic-capture";
 import { getClassroomAudioStore } from "@/lib/audio-store";
+import { retainedAudioTimelineEndMs } from "@/lib/audio-timeline";
 import { LiveAudioRecorder } from "@/lib/live-audio-recorder";
 import {
   clearConnectionSettings,
@@ -1468,13 +1469,21 @@ export function useClassroom() {
           }
         }
       }
+      const retainedAudioEndMs = !fresh
+        ? await getClassroomAudioStore()
+            .getAudioMetadata(id)
+            .then((meta) =>
+              meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
+            )
+            .catch(() => 0)
+        : 0;
+      if (startRunRef.current !== runId) return;
       const translator = semanticFor(id);
       // `elapsedRef.current` holds the previous session's end time for this classroom
       // (or the last segment offset right after loadClassroom / resume refresh).
-      const resumeBase = computeResumeBase(
-        segmentsRef.current,
-        elapsedRef.current,
-        fresh,
+      const resumeBase = Math.max(
+        computeResumeBase(segmentsRef.current, elapsedRef.current, fresh),
+        retainedAudioEndMs,
       );
       const startTime = performance.now();
       offset.current = resumeBase;
@@ -2592,10 +2601,15 @@ export function useClassroom() {
                 "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。",
               );
             }
-            baseOffsetMs = computeResumeBase(
-              segmentsRef.current,
-              elapsedRef.current,
-              false,
+            const retainedAudioEndMs = await getClassroomAudioStore()
+              .getAudioMetadata(targetClassroom.id)
+              .then((meta) =>
+                meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
+              )
+              .catch(() => 0);
+            baseOffsetMs = Math.max(
+              computeResumeBase(segmentsRef.current, elapsedRef.current, false),
+              retainedAudioEndMs,
             );
             isAppendingToCurrent = true;
           }

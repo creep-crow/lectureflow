@@ -1061,3 +1061,105 @@ test("attachLocalFile and handleLoadedMetadata persist durationMs so seeking in 
   }
 });
 
+test("audio-timeline uses half-open intervals at touching boundaries and audio-store clamps appended timelineStartMs to retained session end", async () => {
+  const { audioStore, timeline } = await loadAudioModules();
+
+  const touchingSegments = [
+    {
+      sessionIndex: 0,
+      timelineStartMs: 0,
+      timelineEndMs: 30_000,
+      audioStartMs: 0,
+      durationMs: 30_000,
+      mimeType: "audio/mpeg",
+      startChunkIndex: 0,
+      endChunkIndex: 0,
+    },
+    {
+      sessionIndex: 1,
+      timelineStartMs: 30_000,
+      timelineEndMs: 50_000,
+      audioStartMs: 30_000,
+      durationMs: 20_000,
+      mimeType: "audio/mpeg",
+      startChunkIndex: 1,
+      endChunkIndex: 1,
+    },
+  ];
+
+  assert.equal(timeline.retainedAudioTimelineEndMs(touchingSegments), 50_000);
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(29_999, touchingSegments),
+    { sessionIndex: 0, sessionOffsetMs: 29_999, virtualAudioMs: 29_999 },
+  );
+  // Shared boundary 30_000 selects session 1 at offset 0 (half-open [0, 30_000))
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(30_000, touchingSegments),
+    { sessionIndex: 1, sessionOffsetMs: 0, virtualAudioMs: 30_000 },
+  );
+  // Final segment remains closed at its end
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(50_000, touchingSegments),
+    { sessionIndex: 1, sessionOffsetMs: 20_000, virtualAudioMs: 50_000 },
+  );
+  // Virtual scrubber at 30_000 also selects session 1 at offset 0
+  assert.deepEqual(
+    timeline.virtualAudioMsToSessionPosition(30_000, touchingSegments),
+    { sessionIndex: 1, sessionOffsetMs: 0, virtualAudioMs: 30_000 },
+  );
+
+  // Within a single session with a pause gap, audio boundary 30_000 maps to the resumed segment's timelineStartMs
+  const pausedSameSession = [
+    {
+      sessionIndex: 0,
+      timelineStartMs: 0,
+      timelineEndMs: 30_000,
+      audioStartMs: 0,
+      durationMs: 30_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 0,
+      endChunkIndex: 5,
+    },
+    {
+      sessionIndex: 0,
+      timelineStartMs: 50_000,
+      timelineEndMs: 70_000,
+      audioStartMs: 30_000,
+      durationMs: 20_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 6,
+      endChunkIndex: 9,
+    },
+  ];
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(0, 30_000, pausedSameSession),
+    50_000,
+  );
+
+  // saveMediaBlob({ append: true }) enforces retained session end as lower bound for timelineStartMs
+  const store = audioStore.createMemoryAudioStore();
+  await store.saveMediaBlob({
+    classroomId: "cls-clamp",
+    blob: new Blob(["A"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "a.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 0,
+  });
+  await store.saveMediaBlob({
+    classroomId: "cls-clamp",
+    blob: new Blob(["B"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "b.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 20_000,
+    timelineStartMs: 18_000,
+    append: true,
+  });
+  const loaded = await store.getClassroomAudio("cls-clamp");
+  assert.ok(loaded);
+  assert.equal(loaded.meta.timelineSegments[1].timelineStartMs, 30_000);
+  assert.equal(loaded.meta.timelineSegments[1].timelineEndMs, 50_000);
+});
+

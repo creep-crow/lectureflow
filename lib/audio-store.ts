@@ -1,5 +1,8 @@
 import { requestToPromise, transactionDone } from "./idb-helpers";
-import type { AudioTimelineSegment } from "./audio-timeline";
+import {
+  retainedAudioTimelineEndMs,
+  type AudioTimelineSegment,
+} from "./audio-timeline";
 
 export const AUDIO_STORE_DB_NAME = "lectureflow-audio-store";
 export const AUDIO_STORE_DB_VERSION = 1;
@@ -466,8 +469,11 @@ export function createClassroomAudioStore(options?: {
             existing.timelineSegments,
             existing.durationMs,
           );
+          const existingTimelineEndMs = retainedAudioTimelineEndMs(
+            existing.timelineSegments,
+          );
           const timelineStartMs = Math.max(
-            0,
+            existingTimelineEndMs,
             Math.round(input.timelineStartMs ?? audioStartMs),
           );
           const seg: AudioTimelineSegment = {
@@ -791,8 +797,11 @@ export function createMemoryAudioStore(options?: {
           existing.timelineSegments,
           existing.durationMs,
         );
+        const existingTimelineEndMs = retainedAudioTimelineEndMs(
+          existing.timelineSegments,
+        );
         const timelineStartMs = Math.max(
-          0,
+          existingTimelineEndMs,
           Math.round(input.timelineStartMs ?? audioStartMs),
         );
         const seg: AudioTimelineSegment = {
