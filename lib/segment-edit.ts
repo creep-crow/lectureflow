@@ -263,6 +263,104 @@ export function applyLocalSegmentEdit(
 }
 
 /**
+ * Reconciles only the conflicted segment and its translation_group members
+ * (across both local and server snapshots) without touching other active live
+ * segments, running reload translation error flagging, or discarding live
+ * segments absent from the fetched server snapshot.
+ */
+export function reconcileConflictSegment(
+  currentSegments: readonly Segment[],
+  serverSegments: readonly Segment[],
+  conflictSegmentId?: string,
+): Segment[] {
+  if (!conflictSegmentId) {
+    return currentSegments.slice();
+  }
+
+  const affectedIds = new Set<string>([conflictSegmentId]);
+  const expandGroup = (rows: readonly Segment[]) => {
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const row of rows) {
+        const group = row.translation_group;
+        if (!group?.length) continue;
+        if (
+          affectedIds.has(row.id) ||
+          group.some((memberId) => affectedIds.has(memberId))
+        ) {
+          if (!affectedIds.has(row.id)) {
+            affectedIds.add(row.id);
+            grew = true;
+          }
+          for (const memberId of group) {
+            if (!affectedIds.has(memberId)) {
+              affectedIds.add(memberId);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+  };
+  expandGroup(currentSegments);
+  expandGroup(serverSegments);
+  expandGroup(currentSegments);
+
+  const serverById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    if (affectedIds.has(row.id)) {
+      serverById.set(row.id, row);
+    }
+  }
+
+  const seen = new Set<string>();
+  const next: Segment[] = [];
+  for (const row of currentSegments) {
+    if (!affectedIds.has(row.id)) {
+      next.push(row);
+      continue;
+    }
+    seen.add(row.id);
+    const serverRow = serverById.get(row.id);
+    if (serverRow) {
+      next.push({ ...serverRow });
+    }
+  }
+
+  const missingServerMembers: Segment[] = [];
+  for (const row of serverSegments) {
+    if (affectedIds.has(row.id) && !seen.has(row.id)) {
+      seen.add(row.id);
+      missingServerMembers.push({ ...row });
+    }
+  }
+
+  if (!missingServerMembers.length) {
+    return next;
+  }
+
+  missingServerMembers.sort((a, b) => a.offset_ms - b.offset_ms);
+  const combined: Segment[] = [];
+  let nIdx = 0;
+  let mIdx = 0;
+  while (nIdx < next.length && mIdx < missingServerMembers.length) {
+    if (next[nIdx].offset_ms <= missingServerMembers[mIdx].offset_ms) {
+      combined.push(next[nIdx++]);
+    } else {
+      combined.push(missingServerMembers[mIdx++]);
+    }
+  }
+  while (nIdx < next.length) {
+    combined.push(next[nIdx++]);
+  }
+  while (mIdx < missingServerMembers.length) {
+    combined.push(missingServerMembers[mIdx++]);
+  }
+  return combined;
+}
+
+/**
  * Resolves the next or previous editable field/row target for Tab, Shift+Tab,
  * or Enter keyboard navigation across visible transcript segments.
  */

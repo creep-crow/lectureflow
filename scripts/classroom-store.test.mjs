@@ -5178,5 +5178,126 @@ test("saveSegments and refineTranslations return authoritative segments_revision
   }
 });
 
+test("updateSegment without expected_segments_revision succeeds after unrelated live saveSegments while still rejecting same-segment and group conflicts with 409", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-per-seg-conflict";
+    const room = await store.createClassroom(owner, "Live Lecture");
+    const s1 = crypto.randomUUID();
+    const s2 = crypto.randomUUID();
+    const s3 = crypto.randomUUID();
+
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "Gradient decent.",
+        chinese: "梯度下降。",
+        translation_group: [],
+      },
+    ]);
+
+    // Unrelated live speech s2 persists and bumps classroom-wide segments_revision.
+    const liveSave = await store.saveSegments(owner, room.id, [
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "Live speech continues.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    assert.equal(liveSave.segments_revision, 2);
+
+    // Editing untouched earlier segment s1 without expected_segments_revision succeeds (HTTP 200).
+    const edited = await store.updateSegment(owner, room.id, s1, {
+      english: "Gradient descent.",
+      chinese: "梯度下降。",
+      expected_english: "Gradient decent.",
+      expected_chinese: "梯度下降。",
+    });
+    assert.equal(edited.segment.english, "Gradient descent.");
+    assert.equal(edited.segments_revision, 3);
+
+    // Concurrent edit to s1 with stale expected_english still fails with 409.
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, room.id, s1, {
+          english: "Window B stale edit.",
+          chinese: "梯度下降。",
+          expected_english: "Gradient decent.",
+          expected_chinese: "梯度下降。",
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // Concurrent edit to s1 with stale expected_chinese still fails with 409.
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, room.id, s1, {
+          english: "Gradient descent.",
+          chinese: "窗口 B 覆盖译文。",
+          expected_english: "Gradient descent.",
+          expected_chinese: "旧译文。",
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // Merging s3 into s2 via refineTranslations rejects editing follower s3 with 409.
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "Live speech continues.",
+        chinese: "实时语音继续。",
+        translation_group: [],
+      },
+      {
+        id: s3,
+        offset_ms: 3000,
+        english: "More live speech.",
+        chinese: "更多实时语音。",
+        translation_group: [],
+      },
+    ]);
+    await store.refineTranslations(
+      owner,
+      room.id,
+      [
+        {
+          id: s2,
+          english: "Live speech continues.",
+          chinese: "实时语音继续。",
+        },
+        {
+          id: s3,
+          english: "More live speech.",
+          chinese: "更多实时语音。",
+        },
+      ],
+      [
+        {
+          ids: [s2, s3],
+          translation: "实时语音继续，还有更多实时语音。",
+        },
+      ],
+    );
+
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, room.id, s3, {
+          english: "More live speech edited.",
+          chinese: "更多实时语音。",
+          expected_english: "More live speech.",
+          expected_chinese: "更多实时语音。",
+        }),
+      (err) => err?.status === 409,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
+
 
 
