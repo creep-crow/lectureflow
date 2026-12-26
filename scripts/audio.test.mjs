@@ -3682,6 +3682,82 @@ test("trimOverlap and formatPreviousTranscript handle punctuation, casing, and 5
   assert.ok(formatted.endsWith("final technical term."));
 });
 
+test("trimOverlap preserves terminal boundary punctuation and normalizes curly apostrophes and standalone dashes", () => {
+  // Preserve terminal sentence punctuation when previous chunk lacked it and trailing tokens remain.
+  assert.equal(
+    trimOverlap(
+      "This is the first sentence",
+      "first sentence. Second sentence.",
+    ),
+    ". Second sentence.",
+  );
+  assert.equal(
+    trimOverlap("Are you ready", "you ready? Let's begin."),
+    "? Let's begin.",
+  );
+  assert.equal(
+    trimOverlap("Watch out now", "out now! Here it comes."),
+    "! Here it comes.",
+  );
+
+  // Do not duplicate terminal punctuation when previous chunk already ended with it.
+  assert.equal(
+    trimOverlap(
+      "This is the first sentence.",
+      "first sentence. Second sentence.",
+    ),
+    "Second sentence.",
+  );
+
+  // Return empty string rather than bare punctuation when the entire current chunk overlaps.
+  assert.equal(
+    trimOverlap("This is the first sentence", "first sentence."),
+    "",
+  );
+
+  // Normalize curly apostrophes (U+2018 / U+2019) against ASCII apostrophes.
+  assert.equal(
+    trimOverlap("We don\u2019t know", "don't know why."),
+    "why.",
+  );
+  assert.equal(
+    trimOverlap("It's working fine", "It\u2019s working fine today."),
+    "today.",
+  );
+  assert.equal(
+    trimOverlap("Students\u2018 notes are", "students' notes are ready."),
+    "ready.",
+  );
+
+  // Normalize standalone dash tokens (-, U+2013, U+2014, repeated hyphens) when paired with a word token.
+  assert.equal(
+    trimOverlap("The system \u2014", "system \u2014 works well."),
+    "works well.",
+  );
+  assert.equal(
+    trimOverlap("The system \u2014 works", "\u2014 works well."),
+    "well.",
+  );
+  assert.equal(
+    trimOverlap("Step one --", "one \u2013 next step."),
+    "next step.",
+  );
+
+  // Pure punctuation-only boundaries never match as an overlap.
+  assert.equal(
+    trimOverlap("Pause \u2014 \u2014", "\u2014 \u2014 continue."),
+    "\u2014 \u2014 continue.",
+  );
+  assert.equal(
+    trimOverlap("Pause - -", "- - continue."),
+    "- - continue.",
+  );
+  assert.equal(
+    trimOverlap("Pause \u2014", "\u2014 continue.", { minOverlapWords: 1 }),
+    "\u2014 continue.",
+  );
+});
+
 test("Slow transcribe responses exceeding 5 pending chunks keep microphone active and coalesce within 800 KB base64 limit", async () => {
   const fake = setup();
   const resolvers = [];

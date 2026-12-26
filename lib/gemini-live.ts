@@ -459,6 +459,7 @@ function isPermanentClientError(error: unknown): boolean {
 type BufferedAudioFrame = {
   packet: string;
   pcm?: BufferedPcmFrame;
+  isSpeech?: boolean;
 };
 
 export class AudioRingBuffer<T = string> {
@@ -750,7 +751,7 @@ export class GeminiLive {
           this.activeSpeechSince = this.now();
         }
         if (this.handoffInProgress && this.options.handoffOverlapFrames > 0) {
-          this.handoffOverlap.push({ packet });
+          this.handoffOverlap.push({ packet, isSpeech });
           if (this.handoffOverlap.length > this.options.handoffOverlapFrames) {
             this.handoffOverlap.shift();
           }
@@ -759,13 +760,13 @@ export class GeminiLive {
         if (isSpeech && this.pendingSpeechAt === null) {
           this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
         }
-        this.bufferUnsentFrame(packet, bytes, rawLevel);
+        this.bufferUnsentFrame(packet, bytes, rawLevel, isSpeech);
       }
     } else {
       if (isSpeech && this.pendingSpeechAt === null) {
         this.pendingSpeechAt = Math.max(0, this.now() - frameMs);
       }
-      this.bufferUnsentFrame(packet, bytes, rawLevel);
+      this.bufferUnsentFrame(packet, bytes, rawLevel, isSpeech);
     }
   }
 
@@ -773,6 +774,7 @@ export class GeminiLive {
     packet: string,
     bytes: Uint8Array,
     rawLevel: number,
+    isSpeech = false,
   ): void {
     const pcm: BufferedPcmFrame = {
       bytes: new Uint8Array(bytes),
@@ -793,7 +795,7 @@ export class GeminiLive {
         return;
       }
     }
-    this.ringBuffer.push({ packet, pcm });
+    this.ringBuffer.push({ packet, pcm, isSpeech });
   }
 
   private micCallbacks() {
@@ -1077,6 +1079,9 @@ export class GeminiLive {
           this.ringBuffer.push(packets[j]);
         }
         return;
+      }
+      if (packets[i].isSpeech) {
+        this.getSocketState(ws).audioFrameSeq++;
       }
     }
   }

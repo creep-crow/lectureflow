@@ -3765,6 +3765,117 @@ test("abortStandby() clears handoffInProgress and starts reconnect() if active a
   }
 });
 
+test("GeminiLive advances audioFrameSeq on replayed buffered speech frames and suppresses duplicate finals after reconnect", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  let tokenCall = 0;
+  let releaseReconnectToken;
+  const live = new GeminiLive(
+    {
+      token: () => {
+        tokenCall++;
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        return new Promise((resolve) => {
+          releaseReconnectToken = () =>
+            resolve({
+              token: `tok-${tokenCall}`,
+              model: "gemini-3.5-transcribe-live",
+              config: {},
+            });
+        });
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError(err) {
+        throw new Error(err);
+      },
+    },
+    { reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 10 },
+  );
+
+  try {
+    await live.start();
+    const ws1 = env.sockets[0];
+
+    // First utterance on initial socket.
+    ws1.emitMessage({
+      serverContent: {
+        inputTranscription: { text: "First utterance.", finished: true },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, ["First utterance."]);
+
+    // Disconnect socket 1 to trigger reconnect while buffering audio.
+    ws1.readyState = 3;
+    ws1.onclose?.({ code: 1006 });
+
+    // Wait for reconnect() to enter token fetch.
+    const waitTokenDeadline = performance.now() + 1000;
+    while (!releaseReconnectToken && performance.now() < waitTokenDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(releaseReconnectToken, "expected reconnect token fetch to start");
+
+    // Buffer 1 speech frame + 1 trailing silence frame while disconnected.
+    env.captures[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    env.captures[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0 },
+    });
+
+    // Complete reconnect so flushPackets replays the buffered frames onto ws2.
+    releaseReconnectToken();
+    const waitSocketDeadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < waitSocketDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await tick();
+    await tick();
+
+    const ws2 = env.sockets[1];
+    assert.ok(ws2, "expected reconnected socket ws2");
+    // Only the 1 speech frame should advance audioFrameSeq (not the trailing silence frame).
+    assert.equal(live.socketState.get(ws2)?.audioFrameSeq, 1);
+
+    // Emit two identical finals after reconnect flush (first clears dedupeUntil; second must be suppressed by audioFrameSeq guard).
+    ws2.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "Reconnected speech segment.",
+          finished: true,
+        },
+      },
+    });
+    ws2.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "Reconnected speech segment.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "First utterance.",
+      "Reconnected speech segment.",
+    ]);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
 test("useClassroom cancels stale exports on classroom switch and unmount, and binds explicit fallback snapshots to the original classroom", async () => {
   const classroomA = {
     id: "cls-a",
