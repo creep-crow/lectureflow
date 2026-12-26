@@ -1372,12 +1372,14 @@ export type TranscribeGeminiChunkParams = {
   classroomId: string;
   geminiKey?: string;
   previousTranscript?: string;
+  customVocabulary?: string;
   signal?: AbortSignal;
 };
 
 export async function transcribeGeminiChunk(
   params: TranscribeGeminiChunkParams,
 ): Promise<string> {
+  const customVocabulary = params.customVocabulary?.trim();
   const result = await api<{ text: string }>("/api/gemini/transcribe", {
     method: "POST",
     signal: params.signal,
@@ -1389,6 +1391,7 @@ export async function transcribeGeminiChunk(
       ...(params.previousTranscript
         ? { previousTranscript: params.previousTranscript }
         : {}),
+      ...(customVocabulary ? { customVocabulary } : {}),
     }),
   });
   return result.text;
@@ -1406,6 +1409,7 @@ export type ImportCounts = {
 export type ImportTranscribeConfig = {
   geminiKey?: string;
   chunkModel: string;
+  customVocabulary?: string;
 };
 
 export type ChunkedMediaImportSession = {
@@ -1619,6 +1623,7 @@ export async function runChunkedMediaImport(
           classroomId: activeSession.classroomId,
           geminiKey: cfg.geminiKey,
           previousTranscript,
+          customVocabulary: cfg.customVocabulary,
           signal: reqSignal,
         });
       },

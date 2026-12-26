@@ -1450,7 +1450,247 @@ test("createTranslationCallbacks builds draft/refine payloads, timeouts, key hea
     assert.equal(calls[3].options.signal, undefined);
     assert.equal(calls[3].options.timeoutMs, 55000);
     assert.equal(typeof calls[3].progress, "function");
+    assert.equal("glossary" in calls[0].body, false);
+    assert.equal("glossary" in calls[2].body, false);
+
+    // 5. Non-empty customVocabulary is forwarded as glossary on both draft and refine; whitespace-only is omitted
+    activeConfig = {
+      ...activeConfig,
+      customVocabulary: "  CUDA, backpropagation = 反向传播  ",
+    };
+    nextResponse = { translation: "反向传播" };
+    await translate({ id: "s4", text: "backpropagation" }, [], []);
+    assert.equal(calls[4].body.glossary, "CUDA, backpropagation = 反向传播");
+
+    nextResponse = { groups: [{ ids: ["s4"], translation: "反向传播" }] };
+    await refine({
+      fragments: [{ id: "s4", text: "backpropagation" }],
+      expected: [],
+      drafts: [{ id: "s4", ids: ["s4"], translation: "反向传播" }],
+      context: [],
+    });
+    assert.equal(calls[5].body.glossary, "CUDA, backpropagation = 反向传播");
+
+    activeConfig = {
+      ...activeConfig,
+      customVocabulary: "   \n  ",
+    };
+    nextResponse = { translation: "空白术语" };
+    await translate({ id: "s5", text: "blank" }, [], []);
+    assert.equal("glossary" in calls[6].body, false);
   } finally {
     delete globalThis.__testTranslationRequestApi;
   }
 });
+
+test("/api/translate and /api/translate/segments validate glossary (<=1024 chars), enforce 12000-char context budget, and omit GLOSSARY when empty", async () => {
+  const captured = [];
+  const routeServerUrl = asModule(`
+    export class HttpError extends Error {
+      constructor(status, message) { super(message); this.status = status; }
+    }
+    export const identifier = (await import(${JSON.stringify(import.meta.resolve("zod"))})).z.string().min(1).max(64);
+    export function sameOrigin() {}
+    export function user() { return "test-user"; }
+    export async function body(req) { return req.json(); }
+    export function json(data, status = 200) { return Response.json(data, { status }); }
+    export async function handle(fn) {
+      try { return await fn(); }
+      catch (err) {
+        if (err instanceof HttpError) return Response.json({ error: err.message }, { status: err.status });
+        return Response.json({ error: String(err) }, { status: 400 });
+      }
+    }
+  `);
+  const routeTypesUrl = asModule(`export const TRANSLATION_MODEL = "deepseek-chat";`);
+  const routeProviderUrl = asModule(`
+    export function translationConnection() {
+      return { baseUrl: "https://api.deepseek.com/v1" };
+    }
+    export async function translationFetch(_conn, _path, payload) {
+      globalThis.__capturedGlossaryPayloads.push(payload);
+      const next = globalThis.__mockGlossaryResponses.shift();
+      return { choices: [{ message: { content: next } }] };
+    }
+    export function completionResult(data) {
+      return { text: data.choices[0].message.content, usage: null };
+    }
+    export function parseJsonObject(raw) { return JSON.parse(raw); }
+  `);
+  const routeStreamUrl = asModule(`export function translationStreamResponse() { return new Response(); }`);
+  const routeSemanticUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/semantic-translation.ts", import.meta.url),
+        "utf8",
+      ),
+    ),
+  );
+  const routeUsageUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/provider-usage.ts", import.meta.url),
+        "utf8",
+      ),
+    ),
+  );
+  const routeUsageStoreUrl = asModule(`export function scheduleProviderUsage() {}`);
+
+  const replaceImports = (source) =>
+    compile(source)
+      .replace('from "@/lib/server"', "from " + JSON.stringify(routeServerUrl))
+      .replace('from "@/lib/classroom-types"', "from " + JSON.stringify(routeTypesUrl))
+      .replace('from "@/lib/translation-config"', "from " + JSON.stringify(configUrl))
+      .replace('from "@/lib/translation-provider"', "from " + JSON.stringify(routeProviderUrl))
+      .replace('from "@/lib/translation-stream-response"', "from " + JSON.stringify(routeStreamUrl))
+      .replace('from "@/lib/semantic-translation"', "from " + JSON.stringify(routeSemanticUrl))
+      .replace('from "@/lib/provider-usage"', "from " + JSON.stringify(routeUsageUrl))
+      .replace('from "@/lib/usage-store"', "from " + JSON.stringify(routeUsageStoreUrl));
+
+  const translateRoute = await import(
+    asModule(
+      replaceImports(
+        await readFile(new URL("../app/api/translate/route.ts", import.meta.url), "utf8"),
+      ),
+    ),
+  );
+  const segmentsRoute = await import(
+    asModule(
+      replaceImports(
+        await readFile(
+          new URL("../app/api/translate/segments/route.ts", import.meta.url),
+          "utf8",
+        ),
+      ),
+    ),
+  );
+
+  globalThis.__capturedGlossaryPayloads = captured;
+  globalThis.__mockGlossaryResponses = [];
+  try {
+    // 1. /api/translate includes GLOSSARY when non-empty and system prompt treats GLOSSARY as read-only
+    globalThis.__mockGlossaryResponses.push("反向传播计算梯度。");
+    const draftRes = await translateRoute.POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Backpropagation computes gradients.",
+          context: [],
+          glossary: "CUDA, backpropagation = 反向传播",
+        }),
+      }),
+    );
+    assert.equal(draftRes.status, 200);
+    assert.match(captured[0].messages[0].content, /GLOSSARY/);
+    assert.match(captured[0].messages[0].content, /read-only/i);
+    assert.equal(
+      JSON.parse(captured[0].messages[1].content).GLOSSARY,
+      "CUDA, backpropagation = 反向传播",
+    );
+
+    // 2. /api/translate omits GLOSSARY when empty/whitespace
+    globalThis.__mockGlossaryResponses.push("你好。");
+    const draftEmptyRes = await translateRoute.POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Hello.",
+          context: [],
+          glossary: "   ",
+        }),
+      }),
+    );
+    assert.equal(draftEmptyRes.status, 200);
+    assert.equal("GLOSSARY" in JSON.parse(captured[1].messages[1].content), false);
+
+    // 3. /api/translate rejects >1024-char glossary via Zod (400)
+    const draftTooLong = await translateRoute.POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Hello.",
+          context: [],
+          glossary: "g".repeat(1025),
+        }),
+      }),
+    );
+    assert.equal(draftTooLong.status, 400);
+
+    // 4. /api/translate accounts for glossary length within the 12000-char context budget
+    const draftOverBudget = await translateRoute.POST(
+      new Request("https://lectureflow.example/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "Hello.",
+          context: "c".repeat(11500),
+          glossary: "g".repeat(600),
+        }),
+      }),
+    );
+    assert.equal(draftOverBudget.status, 400);
+
+    // 5. /api/translate/segments includes GLOSSARY when non-empty and omits when empty
+    globalThis.__mockGlossaryResponses.push(
+      JSON.stringify({ groups: [{ ids: ["s1"], translation: "反向传播。" }] }),
+    );
+    const segRes = await segmentsRoute.POST(
+      new Request("https://lectureflow.example/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: "s1", text: "Backpropagation." }],
+          context: [],
+          force: true,
+          glossary: "backpropagation = 反向传播",
+        }),
+      }),
+    );
+    assert.equal(segRes.status, 200);
+    assert.match(captured[2].messages[0].content, /GLOSSARY/);
+    assert.equal(
+      JSON.parse(captured[2].messages[1].content).GLOSSARY,
+      "backpropagation = 反向传播",
+    );
+
+    globalThis.__mockGlossaryResponses.push(
+      JSON.stringify({ groups: [{ ids: ["s1"], translation: "你好。" }] }),
+    );
+    const segEmptyRes = await segmentsRoute.POST(
+      new Request("https://lectureflow.example/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: "s1", text: "Hello." }],
+          context: [],
+          force: true,
+        }),
+      }),
+    );
+    assert.equal(segEmptyRes.status, 200);
+    assert.equal("GLOSSARY" in JSON.parse(captured[3].messages[1].content), false);
+
+    // 6. /api/translate/segments rejects >1024-char glossary via Zod (400)
+    const segTooLong = await segmentsRoute.POST(
+      new Request("https://lectureflow.example/api/translate/segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fragments: [{ id: "s1", text: "Hello." }],
+          context: [],
+          force: true,
+          glossary: "g".repeat(1025),
+        }),
+      }),
+    );
+    assert.equal(segTooLong.status, 400);
+    assert.equal(captured.length, 4);
+  } finally {
+    delete globalThis.__capturedGlossaryPayloads;
+    delete globalThis.__mockGlossaryResponses;
+  }
+});
+

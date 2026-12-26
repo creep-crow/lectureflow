@@ -64,6 +64,7 @@ export const POST = (req: Request) =>
           )
           .max(20)
           .default([]),
+        glossary: z.string().max(1024).optional(),
         model: modelId.default(TRANSLATION_MODEL),
         ...translationFields,
       })
@@ -95,6 +96,7 @@ export const POST = (req: Request) =>
     }
     const connection = translationConnection(req, input);
     const normalizedContext = normalizeTranslationContext(input.context);
+    const glossary = input.glossary?.trim() || "";
     const run = async (
       progress?: (event: TranslationProgress) => void,
       signal?: AbortSignal,
@@ -116,6 +118,7 @@ export const POST = (req: Request) =>
               role: "user",
               content: JSON.stringify({
                 CONTEXT: normalizedContext,
+                ...(glossary ? { GLOSSARY: glossary } : {}),
                 FRAGMENTS: input.fragments,
                 FORCE: input.force,
                 ...(editing ? { DRAFTS: input.drafts } : {}),

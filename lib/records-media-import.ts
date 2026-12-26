@@ -676,6 +676,7 @@ export async function runRecordsMediaImport(
         transcribeConfig: {
           geminiKey: settings.geminiKey,
           chunkModel: settings.chunkModel,
+          customVocabulary: settings.customVocabulary,
         },
         onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
           const nextOffset = clampSegmentOffset(Math.max(lastOffset, offsetMs));

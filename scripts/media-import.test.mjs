@@ -3212,6 +3212,29 @@ test("transcribeGeminiChunk posts expected payload and optional x-gemini-key hea
       model: "gemini-2.5-flash",
       classroomId: "cls-2",
     });
+
+    const text3 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO_3",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-3",
+      customVocabulary: "  CUDA, backpropagation = 反向传播  ",
+    });
+    assert.equal(text3, "Hello world.");
+    assert.deepEqual(JSON.parse(calls[2].init.body), {
+      audio: "BASE64_AUDIO_3",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-3",
+      customVocabulary: "CUDA, backpropagation = 反向传播",
+    });
+
+    const text4 = await transcribeGeminiChunk({
+      audio: "BASE64_AUDIO_4",
+      model: "gemini-2.5-flash",
+      classroomId: "cls-4",
+      customVocabulary: "   \n  ",
+    });
+    assert.equal(text4, "Hello world.");
+    assert.equal("customVocabulary" in JSON.parse(calls[3].init.body), false);
   } finally {
     globalThis.fetch = origFetch;
   }
