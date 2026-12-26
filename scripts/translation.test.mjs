@@ -1502,7 +1502,14 @@ test("/api/translate and /api/translate/segments validate glossary (<=1024 chars
       }
     }
   `);
-  const routeTypesUrl = asModule(`export const TRANSLATION_MODEL = "deepseek-chat";`);
+  const routeTypesUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/classroom-types.ts", import.meta.url),
+        "utf8",
+      ),
+    ),
+  );
   const routeProviderUrl = asModule(`
     export function translationConnection() {
       return { baseUrl: "https://api.deepseek.com/v1" };

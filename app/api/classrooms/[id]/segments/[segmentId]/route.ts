@@ -2,15 +2,28 @@ import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
 import { updateSegment } from "@/lib/classroom-store";
 
+import { SPEAKER_ID_RE } from "@/lib/classroom-types";
+
 const patchSegmentSchema = z
   .object({
-    english: z.string().trim().min(1).max(12000),
-    chinese: z.string().max(16000),
+    english: z.string().trim().min(1).max(12000).optional(),
+    chinese: z.string().max(16000).optional(),
+    speaker: z.string().regex(SPEAKER_ID_RE).nullable().optional(),
     expected_segments_revision: z.number().int().nonnegative().optional(),
     expected_english: z.string().max(12000).optional(),
     expected_chinese: z.string().max(16000).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) =>
+      (data.english !== undefined && data.chinese !== undefined) ||
+      (data.english === undefined &&
+        data.chinese === undefined &&
+        data.speaker !== undefined),
+    {
+      message: "请提供完整的英文和中文内容，或提供要更新的发言人标识。",
+    },
+  );
 
 export const PATCH = (
   req: Request,

@@ -114,6 +114,7 @@ import {
   type ClassroomData,
   type Segment,
   type SegmentWriteResponse,
+  type SpeakerLabels,
   type Analysis,
 } from "@/lib/classroom-types";
 export function maxSegmentOffset(
@@ -193,7 +194,8 @@ function persistedSegmentsEqual(
     a.id !== b.id ||
     a.english !== b.english ||
     a.chinese !== b.chinese ||
-    a.offset_ms !== b.offset_ms
+    a.offset_ms !== b.offset_ms ||
+    (a.speaker ?? null) !== (b.speaker ?? null)
   ) {
     return false;
   }
@@ -256,7 +258,8 @@ export function useClassroom() {
     [capturePaused, setCapturePaused] = useState(false),
     [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
     [audioStorageWarning, setAudioStorageWarning] = useState(""),
-    [importing, setImporting] = useState(false);
+    [importing, setImporting] = useState(false),
+    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>({});
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -303,6 +306,26 @@ export function useClassroom() {
     pendingEditPinsRef = useRef(
       new Map<string, { translator: FastTranslator; revision: number }>(),
     ),
+    speakerAssignSeqRef = useRef(0),
+    speakerAssignTokenBySegRef = useRef(new Map<string, number>()),
+    confirmedSpeakerBySegRef = useRef(new Map<string, string | null>()),
+    inFlightSpeakerTargetsRef = useRef(new Set<string>()),
+    pendingSpeakerAssignmentsRef = useRef(
+      new Map<
+        string,
+        {
+          classroomId: string;
+          anchorId: string;
+          targetIds: string[];
+          speaker: string | null;
+          token: number;
+        }
+      >(),
+    ),
+    speakerPatchInFlightRef = useRef(new Set<Promise<void>>()),
+    flushPendingSpeakerAssignmentsRef = useRef<
+      (classroomId?: string) => Promise<void>
+    >(async () => {}),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -805,6 +828,7 @@ export function useClassroom() {
         chinese: segment.chinese,
         offset_ms: segment.offset_ms,
         translation_group: segment.translation_group,
+        ...(segment.speaker ? { speaker: segment.speaker } : {}),
         explicit_retry: segment.explicit_retry,
       });
       const version = ++nextVersionRef.current;
@@ -919,6 +943,9 @@ export function useClassroom() {
             return true;
           },
         });
+        if (pendingSpeakerAssignmentsRef.current.size > 0) {
+          void flushPendingSpeakerAssignmentsRef.current();
+        }
         if (result.deferredClassrooms?.length) {
           for (const deferredId of result.deferredClassrooms) {
             pauseClassroom(deferredId);
@@ -971,15 +998,15 @@ export function useClassroom() {
     syncQuarantinedState,
     syncQueueState,
   ]);
-  const drainAllSaves = useCallback(
-    () =>
-      drainSaves(
-        () => queue.current,
-        flush,
-        () => !!flushing.current,
-      ),
-    [flush],
-  );
+  const drainAllSaves = useCallback(async () => {
+    const ok = await drainSaves(
+      () => queue.current,
+      flush,
+      () => !!flushing.current,
+    );
+    await flushPendingSpeakerAssignmentsRef.current();
+    return ok;
+  }, [flush]);
   const collectAffectedEditIds = useCallback(
     (anchorId: string, clearedIds?: readonly string[]) => {
       const affected = new Set<string>([anchorId]);
@@ -1074,7 +1101,7 @@ export function useClassroom() {
     (
       translator: FastTranslator,
       classroomId: string,
-      fragment: { id: string; text: string },
+      fragment: { id: string; text: string; speaker?: string | null },
       options?: { explicitRetry?: boolean },
     ) => {
       const key = `${classroomId}:${fragment.id}`;
@@ -1397,6 +1424,8 @@ export function useClassroom() {
       !importingRef.current &&
       queue.current.size === 0 &&
       !flushing.current &&
+      pendingSpeakerAssignmentsRef.current.size === 0 &&
+      speakerPatchInFlightRef.current.size === 0 &&
       pendingRef.current === 0 &&
       !quarantinedRef.current.some(
         (q) => q.classroomId === currentRef.current?.id,
@@ -1868,7 +1897,7 @@ export function useClassroom() {
       audioRecorderRef.current = liveAudioRecorder;
       setAudioStorageWarning("");
       const callbacks: Omit<GeminiFailoverCallbacks, "token" | "transcribe"> = {
-        onFinal: (text: string, at?: number) => {
+        onFinal: (text: string, at?: number, speaker?: string) => {
           if (startRunRef.current !== runId) return;
           if (!text.trim()) return;
           const lastOffset = maxSegmentOffset(segmentsRef.current);
@@ -1882,7 +1911,13 @@ export function useClassroom() {
               Math.round(offset.current + deltaMs),
             ),
           );
-          const parts = splitFinalizedUtterance(text, nextOffset);
+          const parts = splitFinalizedUtterance(
+            text,
+            nextOffset,
+            undefined,
+            undefined,
+            speaker,
+          );
           if (!parts.length) return;
           elapsedRef.current = parts[parts.length - 1].offset_ms;
           updateSegments((rows) => [...rows, ...parts]);
@@ -1891,6 +1926,7 @@ export function useClassroom() {
             appendForTranslation(translator, id, {
               id: segment.id,
               text: segment.english,
+              ...(segment.speaker ? { speaker: segment.speaker } : {}),
             });
           }
           void flush();
@@ -2031,24 +2067,26 @@ export function useClassroom() {
               body: JSON.stringify({ model: s.liveModel }),
             });
           },
-          transcribe: async (audio, previousTranscript) => {
+          transcribe: async (audio, previousTranscript, previousSpeakers) => {
             const s = settingsRef.current;
             const customVocabulary = s.customVocabulary.trim();
-            const result = await api<{ text: string }>(
-              "/api/gemini/transcribe",
-              {
-                method: "POST",
-                headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
-                body: JSON.stringify({
-                  audio,
-                  model: s.chunkModel,
-                  classroomId: id,
-                  ...(previousTranscript ? { previousTranscript } : {}),
-                  ...(customVocabulary ? { customVocabulary } : {}),
-                }),
-              },
-            );
-            return result.text;
+            const result = await api<{
+              text: string;
+              turns?: { speaker?: string; text: string }[];
+            }>("/api/gemini/transcribe", {
+              method: "POST",
+              headers: s.geminiKey ? { "x-gemini-key": s.geminiKey } : {},
+              body: JSON.stringify({
+                audio,
+                model: s.chunkModel,
+                classroomId: id,
+                diarize: true,
+                ...(previousTranscript ? { previousTranscript } : {}),
+                ...(previousSpeakers?.length ? { previousSpeakers } : {}),
+                ...(customVocabulary ? { customVocabulary } : {}),
+              }),
+            });
+            return result;
           },
         },
         (() => {
@@ -2395,6 +2433,7 @@ export function useClassroom() {
           chinese: item.segment.chinese,
           offset_ms: item.segment.offset_ms,
           translation_group: item.segment.translation_group,
+          ...(item.segment.speaker ? { speaker: item.segment.speaker } : {}),
         });
         const version = ++nextVersionRef.current;
         const seq = ++nextSeqRef.current;
@@ -2473,6 +2512,7 @@ export function useClassroom() {
           classroom: {
             title: demoRef.current ? "示例课堂" : "课堂",
             notes: draftNotes,
+            speaker_labels: active?.speaker_labels ?? {},
           },
           segments: [...segmentsRef.current],
           analyses: [...analysesRef.current],
@@ -2504,6 +2544,7 @@ export function useClassroom() {
         classroom: {
           title: active.title || "课堂",
           notes: draftNotes,
+          speaker_labels: active.speaker_labels ?? {},
         },
         segments: fallbackSegments,
         analyses: capturedAnalyses,
@@ -2600,6 +2641,10 @@ export function useClassroom() {
               classroom: {
                 title: refreshed.classroom.title || active.title || "课堂",
                 notes: draftNotes,
+                speaker_labels:
+                  refreshed.classroom.speaker_labels ??
+                  active.speaker_labels ??
+                  {},
               },
               segments: exportSegments,
               analyses: refreshed.analyses,
@@ -3057,18 +3102,44 @@ export function useClassroom() {
             transcribeConfig: () => ({
               geminiKey: settingsRef.current.geminiKey,
               chunkModel: settingsRef.current.chunkModel,
+              diarize: true,
               customVocabulary: settingsRef.current.customVocabulary,
             }),
-            onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
+            onChunkTranscript: ({
+              text,
+              turns,
+              offsetMs,
+              chunkIndex,
+              totalChunks,
+            }) => {
               const lastOffset = maxSegmentOffset(segmentsRef.current);
-              const nextOffset = clampSegmentOffset(
+              let nextOffset = clampSegmentOffset(
                 Math.max(
                   elapsedRef.current,
                   lastOffset,
                   baseOffsetMs + offsetMs,
                 ),
               );
-              const parts = splitFinalizedUtterance(text, nextOffset);
+              const parts: Segment[] = [];
+              if (turns && turns.length > 0) {
+                for (const turn of turns) {
+                  const turnParts = splitFinalizedUtterance(
+                    turn.text,
+                    nextOffset,
+                    undefined,
+                    undefined,
+                    turn.speaker,
+                  );
+                  if (turnParts.length > 0) {
+                    parts.push(...turnParts);
+                    nextOffset = clampSegmentOffset(
+                      turnParts[turnParts.length - 1].offset_ms + 1,
+                    );
+                  }
+                }
+              } else {
+                parts.push(...splitFinalizedUtterance(text, nextOffset));
+              }
               if (!parts.length) return;
               startAudioRetention();
               const finalOffset = parts[parts.length - 1].offset_ms;
@@ -3089,6 +3160,7 @@ export function useClassroom() {
                 appendForTranslation(translator, classroomId, {
                   id: segment.id,
                   text: segment.english,
+                  ...(segment.speaker ? { speaker: segment.speaker } : {}),
                 });
               }
               void flush();
@@ -3540,6 +3612,464 @@ export function useClassroom() {
       updateSegments,
     ],
   );
+  const speakerLabels: SpeakerLabels = useMemo(
+    () => (demo && !current ? demoSpeakerLabels : (current?.speaker_labels ?? {})),
+    [demo, current, demoSpeakerLabels],
+  );
+
+  const availableSpeakers = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const seg of segments) {
+      const id = seg.speaker?.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    for (const id of Object.keys(speakerLabels)) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  }, [segments, speakerLabels]);
+
+  const hasPendingSpeakerForSeg = useCallback(
+    (classroomId: string, segId: string) => {
+      for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
+        if (entry.classroomId === classroomId && entry.targetIds.includes(segId)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
+
+  const applySpeakerPatch = useCallback(
+    async (params: {
+      classroomId: string;
+      anchorId: string;
+      targetIds: string[];
+      speaker: string | null;
+      token: number;
+      retryOnConflict?: boolean;
+    }) => {
+      const {
+        classroomId,
+        anchorId,
+        targetIds,
+        speaker,
+        token,
+        retryOnConflict = false,
+      } = params;
+      const targetIdSet = new Set(targetIds);
+      const isRowCurrent = (rowId: string) =>
+        speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
+        token;
+      const patchRowSpeaker = (
+        row: Segment,
+        nextSpeaker: string | null | undefined,
+      ): Segment => {
+        const cleaned = nextSpeaker?.trim() || null;
+        if (cleaned) {
+          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
+        }
+        if (row.speaker === undefined) return row;
+        const rest = { ...row };
+        delete rest.speaker;
+        return rest;
+      };
+      const sendRequest = (expectedRev: number | undefined) =>
+        api<SegmentEditPatchResult>(
+          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              speaker,
+              ...(expectedRev !== undefined
+                ? { expected_segments_revision: expectedRev }
+                : {}),
+            }),
+          },
+        );
+      try {
+        const expectedRev =
+          currentRef.current?.id === classroomId
+            ? getExpectedSegmentsRevisionForEdit()
+            : undefined;
+        let res: SegmentEditPatchResult;
+        try {
+          res = await sendRequest(expectedRev);
+        } catch (firstErr) {
+          const firstStatus = (
+            firstErr as { status?: number } | null | undefined
+          )?.status;
+          if (
+            retryOnConflict &&
+            firstStatus === 409 &&
+            expectedRev !== undefined &&
+            targetIds.some((id) => isRowCurrent(id))
+          ) {
+            res = await sendRequest(undefined);
+          } else {
+            throw firstErr;
+          }
+        }
+        if (typeof res.segments_revision === "number") {
+          advanceLocalSegmentsRevision(classroomId, res.segments_revision);
+        }
+        const savedSpeaker = res.segment.speaker?.trim() || null;
+        for (const id of targetIds) {
+          confirmedSpeakerBySegRef.current.set(`${classroomId}:${id}`, savedSpeaker);
+        }
+        if (currentRef.current?.id !== classroomId) return;
+        updateSegments((rows) => {
+          let changed = false;
+          const next = rows.map((row) => {
+            if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
+            const updated = patchRowSpeaker(row, savedSpeaker);
+            if (updated !== row) changed = true;
+            return updated;
+          });
+          return changed ? next : rows;
+        });
+      } catch (e) {
+        if (currentRef.current?.id === classroomId) {
+          updateSegments((rows) => {
+            let changed = false;
+            const next = rows.map((row) => {
+              const segKey = `${classroomId}:${row.id}`;
+              if (
+                !targetIdSet.has(row.id) ||
+                !isRowCurrent(row.id) ||
+                !confirmedSpeakerBySegRef.current.has(segKey)
+              ) {
+                return row;
+              }
+              const reverted = patchRowSpeaker(
+                row,
+                confirmedSpeakerBySegRef.current.get(segKey),
+              );
+              if (reverted !== row) changed = true;
+              return reverted;
+            });
+            return changed ? next : rows;
+          });
+        }
+        const status = (e as { status?: number } | null | undefined)?.status;
+        if (status === 409) {
+          void refreshSegmentsForConflict(anchorId).catch(() => {});
+        }
+        report(e);
+      }
+    },
+    [
+      advanceLocalSegmentsRevision,
+      getExpectedSegmentsRevisionForEdit,
+      refreshSegmentsForConflict,
+      report,
+      updateSegments,
+    ],
+  );
+
+  const launchSpeakerPatch = useCallback(
+    (params: {
+      classroomId: string;
+      anchorId: string;
+      targetIds: string[];
+      speaker: string | null;
+      token: number;
+      retryOnConflict?: boolean;
+    }) => {
+      for (const id of params.targetIds) {
+        inFlightSpeakerTargetsRef.current.add(`${params.classroomId}:${id}`);
+      }
+      const task = (async () => {
+        try {
+          await applySpeakerPatch(params);
+        } finally {
+          for (const id of params.targetIds) {
+            inFlightSpeakerTargetsRef.current.delete(`${params.classroomId}:${id}`);
+          }
+          for (const id of params.targetIds) {
+            const segKey = `${params.classroomId}:${id}`;
+            if (
+              !inFlightSpeakerTargetsRef.current.has(segKey) &&
+              !hasPendingSpeakerForSeg(params.classroomId, id)
+            ) {
+              confirmedSpeakerBySegRef.current.delete(segKey);
+            }
+          }
+          if (pendingSpeakerAssignmentsRef.current.size > 0) {
+            void flushPendingSpeakerAssignmentsRef.current(params.classroomId);
+          }
+        }
+      })().finally(() => {
+        speakerPatchInFlightRef.current.delete(task);
+      });
+      speakerPatchInFlightRef.current.add(task);
+      return task;
+    },
+    [applySpeakerPatch, hasPendingSpeakerForSeg],
+  );
+
+  const flushPendingSpeakerAssignments = useCallback(
+    async (classroomId?: string) => {
+      while (true) {
+        const launched: Promise<void>[] = [];
+        for (const [key, entry] of [...pendingSpeakerAssignmentsRef.current]) {
+          if (classroomId && entry.classroomId !== classroomId) continue;
+          const stillUnpersisted = entry.targetIds.some(
+            (id) =>
+              queue.current.get(id)?.classroomId === entry.classroomId ||
+              quarantinedRef.current.some(
+                (q) => q.classroomId === entry.classroomId && q.segment.id === id,
+              ),
+          );
+          if (stillUnpersisted) continue;
+          const hasInFlightTarget = entry.targetIds.some((id) =>
+            inFlightSpeakerTargetsRef.current.has(`${entry.classroomId}:${id}`),
+          );
+          if (hasInFlightTarget) continue;
+          pendingSpeakerAssignmentsRef.current.delete(key);
+          const stillCurrent = entry.targetIds.some(
+            (id) =>
+              speakerAssignTokenBySegRef.current.get(
+                `${entry.classroomId}:${id}`,
+              ) === entry.token,
+          );
+          if (!stillCurrent) {
+            for (const id of entry.targetIds) {
+              const segKey = `${entry.classroomId}:${id}`;
+              if (
+                !inFlightSpeakerTargetsRef.current.has(segKey) &&
+                !hasPendingSpeakerForSeg(entry.classroomId, id)
+              ) {
+                confirmedSpeakerBySegRef.current.delete(segKey);
+              }
+            }
+            continue;
+          }
+          launched.push(
+            launchSpeakerPatch({
+              ...entry,
+              retryOnConflict: true,
+            }),
+          );
+        }
+        const inFlight = [...speakerPatchInFlightRef.current];
+        if (!launched.length && !inFlight.length) break;
+        await Promise.allSettled([...new Set([...launched, ...inFlight])]);
+        const hasRunnablePending = [
+          ...pendingSpeakerAssignmentsRef.current.values(),
+        ].some(
+          (entry) =>
+            (!classroomId || entry.classroomId === classroomId) &&
+            !entry.targetIds.some(
+              (id) =>
+                queue.current.get(id)?.classroomId === entry.classroomId ||
+                quarantinedRef.current.some(
+                  (q) =>
+                    q.classroomId === entry.classroomId && q.segment.id === id,
+                ) ||
+                inFlightSpeakerTargetsRef.current.has(
+                  `${entry.classroomId}:${id}`,
+                ),
+            ),
+        );
+        if (!hasRunnablePending && speakerPatchInFlightRef.current.size === 0) {
+          break;
+        }
+      }
+    },
+    [hasPendingSpeakerForSeg, launchSpeakerPatch],
+  );
+  useEffect(() => {
+    flushPendingSpeakerAssignmentsRef.current = flushPendingSpeakerAssignments;
+  }, [flushPendingSpeakerAssignments]);
+
+  const assignSegmentSpeaker = useCallback(
+    async (segment: Segment, speaker: string | null) => {
+      const normalized = speaker?.trim() || null;
+      const currentAnchor = segmentsRef.current.find(
+        (row) => row.id === segment.id,
+      );
+      const targetIds = [
+        ...new Set<string>([
+          segment.id,
+          ...(segment.translation_group ?? []),
+          ...(currentAnchor?.translation_group ?? []),
+        ]),
+      ];
+      const targetIdSet = new Set(targetIds);
+      const active = currentRef.current;
+      const scopeKey = active?.id ?? "__demo__";
+      const token = ++speakerAssignSeqRef.current;
+      for (const id of targetIds) {
+        speakerAssignTokenBySegRef.current.set(`${scopeKey}:${id}`, token);
+      }
+      if (active && !demo) {
+        for (const row of segmentsRef.current) {
+          if (!targetIdSet.has(row.id)) continue;
+          const segKey = `${active.id}:${row.id}`;
+          if (!confirmedSpeakerBySegRef.current.has(segKey)) {
+            confirmedSpeakerBySegRef.current.set(
+              segKey,
+              row.speaker?.trim() || null,
+            );
+          }
+        }
+      }
+      updateSegments((rows) =>
+        rows.map((row) => {
+          if (!targetIdSet.has(row.id)) return row;
+          if (normalized) {
+            return row.speaker === normalized
+              ? row
+              : { ...row, speaker: normalized };
+          }
+          if (row.speaker === undefined) return row;
+          const rest = { ...row };
+          delete rest.speaker;
+          return rest;
+        }),
+      );
+
+      if (!active || demo) return;
+
+      for (const [key, existing] of [...pendingSpeakerAssignmentsRef.current]) {
+        if (existing.classroomId !== active.id) continue;
+        if (
+          existing.targetIds.some((id) => targetIdSet.has(id)) &&
+          !existing.targetIds.some(
+            (id) =>
+              speakerAssignTokenBySegRef.current.get(`${active.id}:${id}`) ===
+              existing.token,
+          )
+        ) {
+          pendingSpeakerAssignmentsRef.current.delete(key);
+        }
+      }
+
+      const hasUnpersisted = targetIds.some(
+        (id) =>
+          queue.current.get(id)?.classroomId === active.id ||
+          quarantinedRef.current.some(
+            (q) => q.classroomId === active.id && q.segment.id === id,
+          ),
+      );
+      const hasInFlightTarget = targetIds.some((id) =>
+        inFlightSpeakerTargetsRef.current.has(`${active.id}:${id}`),
+      );
+      const pendingKey = `${active.id}:${segment.id}`;
+      if (hasUnpersisted || hasInFlightTarget) {
+        pendingSpeakerAssignmentsRef.current.set(pendingKey, {
+          classroomId: active.id,
+          anchorId: segment.id,
+          targetIds,
+          speaker: normalized,
+          token,
+        });
+        if (hasUnpersisted) {
+          void flush();
+        }
+        return;
+      }
+
+      pendingSpeakerAssignmentsRef.current.delete(pendingKey);
+      const task = launchSpeakerPatch({
+        classroomId: active.id,
+        anchorId: segment.id,
+        targetIds,
+        speaker: normalized,
+        token,
+      });
+      await task;
+    },
+    [demo, flush, launchSpeakerPatch, updateSegments],
+  );
+
+  const renameSpeakerLabel = useCallback(
+    async (speakerId: string, displayName: string) => {
+      const active = currentRef.current;
+      const previousClassroom = active;
+      const cleaned = displayName.trim();
+      if (!active && demo) {
+        setDemoSpeakerLabels((prev) => {
+          const next = { ...prev };
+          if (cleaned) {
+            next[speakerId] = cleaned;
+          } else {
+            delete next[speakerId];
+          }
+          return next;
+        });
+        return;
+      }
+      const nextLabels: SpeakerLabels = {
+        ...(active?.speaker_labels ?? {}),
+      };
+      if (cleaned) {
+        nextLabels[speakerId] = cleaned;
+      } else {
+        delete nextLabels[speakerId];
+      }
+
+      if (active) {
+        const optimistic: Classroom = {
+          ...active,
+          speaker_labels: nextLabels,
+        };
+        currentRef.current = optimistic;
+        setCurrent(optimistic);
+        setClassrooms((rows) =>
+          rows.map((row) => (row.id === active.id ? optimistic : row)),
+        );
+      }
+
+      if (!active || demo) return;
+
+      try {
+        const saved = await api<Classroom>(
+          `/api/classrooms/${encodeURIComponent(active.id)}/speakers`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              speaker_labels: nextLabels,
+              revision: active.revision,
+            }),
+          },
+        );
+        if (currentRef.current?.id !== active.id) return;
+        const mergedClassroom: Classroom = {
+          ...saved,
+          segments_revision:
+            currentRef.current?.segments_revision ?? saved.segments_revision ?? 0,
+        };
+        currentRef.current = mergedClassroom;
+        setCurrent(mergedClassroom);
+        setClassrooms((rows) =>
+          rows.map((row) => (row.id === active.id ? mergedClassroom : row)),
+        );
+        syncNotesFromServer(mergedClassroom);
+      } catch (e) {
+        if (previousClassroom && currentRef.current?.id === active.id) {
+          currentRef.current = previousClassroom;
+          setCurrent(previousClassroom);
+          setClassrooms((rows) =>
+            rows.map((row) =>
+              row.id === active.id ? previousClassroom : row,
+            ),
+          );
+        }
+        report(e);
+      }
+    },
+    [demo, report, syncNotesFromServer],
+  );
   return {
     settings,
     setSettings,
@@ -3547,6 +4077,10 @@ export function useClassroom() {
     clearSettings,
     classrooms,
     current,
+    speakerLabels,
+    availableSpeakers,
+    assignSegmentSpeaker,
+    renameSpeakerLabel,
     segments: visibleSegments,
     rawSegments: segments,
     analyses,

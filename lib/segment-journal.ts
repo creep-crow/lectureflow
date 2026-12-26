@@ -9,6 +9,7 @@ export type PersistedSegment = Pick<
   | "chinese"
   | "offset_ms"
   | "translation_group"
+  | "speaker"
   | "explicit_retry"
 >;
 
@@ -42,6 +43,7 @@ function segmentsEqual(a: PersistedSegment, b: PersistedSegment): boolean {
     a.english !== b.english ||
     a.chinese !== b.chinese ||
     a.offset_ms !== b.offset_ms ||
+    (a.speaker ?? null) !== (b.speaker ?? null) ||
     Boolean(a.explicit_retry) !== Boolean(b.explicit_retry)
   ) {
     return false;

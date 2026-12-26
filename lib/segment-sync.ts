@@ -72,6 +72,7 @@ export function splitFinalizedUtterance(
   offsetMs: number,
   createId: () => string = () => crypto.randomUUID(),
   maxLength = MAX_SEGMENT_ENGLISH_LENGTH,
+  speaker?: string | null,
 ): Segment[] {
   const chunks = splitUtteranceText(text, maxLength);
   const baseOffset = Math.min(
@@ -83,5 +84,6 @@ export function splitFinalizedUtterance(
     offset_ms: Math.min(MAX_SEGMENT_OFFSET_MS, baseOffset + index),
     english: chunk,
     chinese: "",
+    ...(speaker ? { speaker } : {}),
   }));
 }

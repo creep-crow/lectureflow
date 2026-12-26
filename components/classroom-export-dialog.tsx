@@ -123,6 +123,7 @@ function ClassroomExportDialogInner({
   const [language, setLanguage] =
     useState<ClassroomExportLanguage>(defaultLanguage);
   const [includeTimestamps, setIncludeTimestamps] = useState(true);
+  const [includeSpeakers, setIncludeSpeakers] = useState(true);
   const [feedback, setFeedback] = useState<ExportFeedbackAction | null>(null);
   const [dialogError, setDialogError] = useState<ExportDialogError | null>(
     null,
@@ -167,6 +168,7 @@ function ClassroomExportDialogInner({
       sections: effectiveSections,
       language,
       includeTimestamps: subtitleOnly ? true : includeTimestamps,
+      includeSpeakers,
       partial: effectivePartial,
       stale: effectiveStale,
     }),
@@ -176,6 +178,7 @@ function ClassroomExportDialogInner({
       language,
       subtitleOnly,
       includeTimestamps,
+      includeSpeakers,
       effectivePartial,
       effectiveStale,
     ],
@@ -250,6 +253,11 @@ function ClassroomExportDialogInner({
     setIncludeTimestamps(checked);
   }
 
+  function handleIncludeSpeakersChange(checked: boolean) {
+    clearTransientFeedback();
+    setIncludeSpeakers(checked);
+  }
+
   function handleFormatKeyDown(
     event: React.KeyboardEvent<HTMLButtonElement>,
     index: number,
@@ -319,6 +327,7 @@ function ClassroomExportDialogInner({
             sections: targetSections,
             language,
             includeTimestamps: targetSubtitleOnly ? true : includeTimestamps,
+            includeSpeakers,
             partial: effectivePartial,
             stale: effectiveStale,
           }
@@ -548,19 +557,29 @@ function ClassroomExportDialogInner({
             })}
           </div>
 
-          <label
-            className={
-              "export-timestamp-toggle" +
-              (subtitleOnly ? " is-disabled" : "")
-            }
-          >
-            <span>包含时间戳</span>
-            <Switch
-              checked={subtitleOnly ? true : includeTimestamps}
-              disabled={subtitleOnly}
-              onCheckedChange={handleIncludeTimestampsChange}
-            />
-          </label>
+          <div className="export-toggles-group">
+            <label
+              className={
+                "export-timestamp-toggle" +
+                (subtitleOnly ? " is-disabled" : "")
+              }
+            >
+              <span>包含时间戳</span>
+              <Switch
+                checked={subtitleOnly ? true : includeTimestamps}
+                disabled={subtitleOnly}
+                onCheckedChange={handleIncludeTimestampsChange}
+              />
+            </label>
+
+            <label className="export-timestamp-toggle">
+              <span>包含发言人</span>
+              <Switch
+                checked={includeSpeakers}
+                onCheckedChange={handleIncludeSpeakersChange}
+              />
+            </label>
+          </div>
         </div>
 
         <section className="export-field">

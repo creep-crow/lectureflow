@@ -10882,7 +10882,7 @@ test("failed append import leaves 60s classroom audio unchanged, classroom delet
   );
   assert.match(
     useClassroomSrc,
-    /const parts = splitFinalizedUtterance\(text, nextOffset\);\s*if \(!parts\.length\) return;\s*startAudioRetention\(\);/,
+    /splitFinalizedUtterance\(text, nextOffset\)[\s\S]*?if \(!parts\.length\) return;\s*startAudioRetention\(\);/,
     "hooks/use-classroom.ts must trigger startAudioRetention lazily on first non-empty transcript",
   );
   assert.match(
