@@ -298,8 +298,95 @@ export function createSegmentJournal(
 ): SegmentJournal {
   const memoryPending = new Map<string, PendingJournalEntry>();
   const memoryQuarantine = new Map<string, QuarantinedSegment>();
+  const keyChains = new Map<
+    string,
+    { classroomId: string; tail: Promise<void> }
+  >();
+  const classroomBarriers = new Map<string, Promise<void>>();
   let dbPromise: Promise<IDBDatabase | null> | null = null;
   let disabled = false;
+
+  const runSerializedForKey = <T>(
+    key: string,
+    classroomId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const prevKey = keyChains.get(key)?.tail;
+    const prevBarrier = classroomBarriers.get(classroomId);
+    const waitPrev =
+      prevKey && prevBarrier
+        ? Promise.all([prevKey, prevBarrier]).then(() => undefined)
+        : (prevKey ?? prevBarrier ?? Promise.resolve());
+    const result = waitPrev.then(fn);
+    const tail: Promise<void> = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    keyChains.set(key, { classroomId, tail });
+    void tail.finally(() => {
+      if (keyChains.get(key)?.tail === tail) {
+        keyChains.delete(key);
+      }
+    });
+    return result;
+  };
+
+  const runSerializedForClassroom = <T>(
+    classroomId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const prevBarrier = classroomBarriers.get(classroomId);
+    const inFlight: Promise<void>[] = [];
+    if (prevBarrier) {
+      inFlight.push(prevBarrier);
+    }
+    for (const entry of keyChains.values()) {
+      if (entry.classroomId === classroomId) {
+        inFlight.push(entry.tail);
+      }
+    }
+    const waitPrev =
+      inFlight.length > 0
+        ? Promise.all(inFlight).then(() => undefined)
+        : Promise.resolve();
+    const result = waitPrev.then(fn);
+    const tail: Promise<void> = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    classroomBarriers.set(classroomId, tail);
+    void tail.finally(() => {
+      if (classroomBarriers.get(classroomId) === tail) {
+        classroomBarriers.delete(classroomId);
+      }
+    });
+    return result;
+  };
+
+  const waitForInFlight = async (classroomId?: string): Promise<void> => {
+    const pending: Promise<void>[] = [];
+    if (classroomId === undefined) {
+      for (const barrier of classroomBarriers.values()) {
+        pending.push(barrier);
+      }
+      for (const entry of keyChains.values()) {
+        pending.push(entry.tail);
+      }
+    } else {
+      const barrier = classroomBarriers.get(classroomId);
+      if (barrier) {
+        pending.push(barrier);
+      }
+      for (const entry of keyChains.values()) {
+        if (entry.classroomId === classroomId) {
+          pending.push(entry.tail);
+        }
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+  };
 
   const getFactory = (): IDBFactory | null => {
     if (idbFactory !== undefined) return idbFactory;
@@ -369,276 +456,287 @@ export function createSegmentJournal(
   };
 
   return {
-    async putPending(entry) {
-      const db = await openDb();
-      if (!db) {
-        const existingMem = memoryPending.get(entry.key);
-        if (existingMem && entry.version < existingMem.version) {
-          return;
-        }
-        const nextEntry: PendingJournalEntry = existingMem
-          ? { ...entry, seq: existingMem.seq }
-          : entry;
-        memoryPending.set(entry.key, nextEntry);
-        return;
-      }
-      let written: PendingJournalEntry | null = null;
-      await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
-        const store = tx.objectStore(PENDING_STORE);
-        const getReq = store.get(entry.key);
-        getReq.onsuccess = guard(() => {
-          const existing = getReq.result as PendingJournalEntry | undefined;
-          if (existing && entry.version < existing.version) {
+    putPending(entry) {
+      return runSerializedForKey(entry.key, entry.classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          const existingMem = memoryPending.get(entry.key);
+          if (existingMem && entry.version < existingMem.version) {
             return;
           }
-          const nextEntry: PendingJournalEntry = existing
-            ? { ...entry, seq: existing.seq }
+          const nextEntry: PendingJournalEntry = existingMem
+            ? { ...entry, seq: existingMem.seq }
             : entry;
-          store.put(nextEntry);
-          written = nextEntry;
-        });
-      });
-      if (written !== null) {
-        const committed: PendingJournalEntry = written;
-        const existingMem = memoryPending.get(entry.key);
-        if (!existingMem || committed.version >= existingMem.version) {
-          memoryPending.set(entry.key, committed);
+          memoryPending.set(entry.key, nextEntry);
+          return;
         }
-      }
+        let written: PendingJournalEntry | null = null;
+        await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+          const store = tx.objectStore(PENDING_STORE);
+          const getReq = store.get(entry.key);
+          getReq.onsuccess = guard(() => {
+            const existing = getReq.result as PendingJournalEntry | undefined;
+            if (existing && entry.version < existing.version) {
+              return;
+            }
+            const nextEntry: PendingJournalEntry = existing
+              ? { ...entry, seq: existing.seq }
+              : entry;
+            store.put(nextEntry);
+            written = nextEntry;
+          });
+        });
+        if (written !== null) {
+          const committed: PendingJournalEntry = written;
+          const existingMem = memoryPending.get(entry.key);
+          if (!existingMem || committed.version >= existingMem.version) {
+            memoryPending.set(entry.key, committed);
+          }
+        }
+      });
     },
 
-    async ackPending(classroomId, segmentId, version) {
+    ackPending(classroomId, segmentId, version) {
       const key = journalKey(classroomId, segmentId);
-      const db = await openDb();
-      if (!db) {
+      return runSerializedForKey(key, classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          const existingMem = memoryPending.get(key);
+          if (existingMem && existingMem.version === version) {
+            memoryPending.delete(key);
+          }
+          return;
+        }
+        await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+          const store = tx.objectStore(PENDING_STORE);
+          const getReq = store.get(key);
+          getReq.onsuccess = guard(() => {
+            const stored = getReq.result as PendingJournalEntry | undefined;
+            if (stored && stored.version === version) {
+              store.delete(key);
+            }
+          });
+        });
         const existingMem = memoryPending.get(key);
         if (existingMem && existingMem.version === version) {
           memoryPending.delete(key);
         }
-        return;
-      }
-      await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
-        const store = tx.objectStore(PENDING_STORE);
-        const getReq = store.get(key);
-        getReq.onsuccess = guard(() => {
-          const stored = getReq.result as PendingJournalEntry | undefined;
-          if (stored && stored.version === version) {
-            store.delete(key);
-          }
-        });
       });
-      const existingMem = memoryPending.get(key);
-      if (existingMem && existingMem.version === version) {
-        memoryPending.delete(key);
-      }
     },
 
-    async quarantinePending(entry, expectedVersion) {
-      const nextEntry: QuarantinedSegment = {
-        ...entry,
-        sourceVersion: expectedVersion,
-      };
-      const db = await openDb();
-      if (!db) {
-        const existing = memoryPending.get(entry.key);
-        if (existing) {
-          if (existing.version !== expectedVersion) {
-            return false;
+    quarantinePending(entry, expectedVersion) {
+      return runSerializedForKey(entry.key, entry.classroomId, async () => {
+        const nextEntry: QuarantinedSegment = {
+          ...entry,
+          sourceVersion: expectedVersion,
+        };
+        const db = await openDb();
+        if (!db) {
+          const existing = memoryPending.get(entry.key);
+          if (existing) {
+            if (existing.version !== expectedVersion) {
+              return false;
+            }
+            memoryPending.delete(entry.key);
+            memoryQuarantine.set(entry.key, nextEntry);
+            return true;
           }
-          memoryPending.delete(entry.key);
-          memoryQuarantine.set(entry.key, nextEntry);
-          return true;
+          const existingQuarantine = memoryQuarantine.get(entry.key);
+          if (
+            existingQuarantine &&
+            isExactQuarantinedMatch(existingQuarantine, entry, expectedVersion)
+          ) {
+            return true;
+          }
+          return false;
         }
-        const existingQuarantine = memoryQuarantine.get(entry.key);
-        if (
-          existingQuarantine &&
-          isExactQuarantinedMatch(existingQuarantine, entry, expectedVersion)
-        ) {
-          return true;
-        }
-        return false;
-      }
-      let moved = false;
-      let reconciledEntry: QuarantinedSegment | null = null;
+        let moved = false;
+        let reconciledEntry: QuarantinedSegment | null = null;
 
-      await runReadWriteTransaction(
-        db,
-        [PENDING_STORE, QUARANTINE_STORE],
-        (tx, guard) => {
-          const pendingStore = tx.objectStore(PENDING_STORE);
-          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-          const getReq = pendingStore.get(entry.key);
-          getReq.onsuccess = guard(() => {
-            const stored = getReq.result as PendingJournalEntry | undefined;
-            if (stored) {
-              if (stored.version !== expectedVersion) {
+        await runReadWriteTransaction(
+          db,
+          [PENDING_STORE, QUARANTINE_STORE],
+          (tx, guard) => {
+            const pendingStore = tx.objectStore(PENDING_STORE);
+            const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+            const getReq = pendingStore.get(entry.key);
+            getReq.onsuccess = guard(() => {
+              const stored = getReq.result as PendingJournalEntry | undefined;
+              if (stored) {
+                if (stored.version !== expectedVersion) {
+                  return;
+                }
+                pendingStore.delete(entry.key);
+                quarantineStore.put(nextEntry);
+                moved = true;
                 return;
               }
-              pendingStore.delete(entry.key);
-              quarantineStore.put(nextEntry);
-              moved = true;
-              return;
-            }
+              const getQReq = quarantineStore.get(entry.key);
+              getQReq.onsuccess = guard(() => {
+                const existingQuarantine = getQReq.result as
+                  | QuarantinedSegment
+                  | undefined;
+                if (
+                  existingQuarantine &&
+                  isExactQuarantinedMatch(
+                    existingQuarantine,
+                    entry,
+                    expectedVersion,
+                  )
+                ) {
+                  reconciledEntry = existingQuarantine;
+                  moved = true;
+                }
+              });
+            });
+          },
+        );
+
+        if (moved) {
+          const existingMem = memoryPending.get(entry.key);
+          if (existingMem && existingMem.version === expectedVersion) {
+            memoryPending.delete(entry.key);
+          }
+          memoryQuarantine.set(entry.key, reconciledEntry ?? nextEntry);
+        }
+        return moved;
+      });
+    },
+
+    quarantinePendingForClassroom(classroomId, status, reason) {
+      return runSerializedForClassroom(classroomId, async () => {
+        const now = Date.now();
+        const db = await openDb();
+        if (!db) {
+          const entries = [...memoryPending.values()]
+            .filter((item) => item.classroomId === classroomId)
+            .sort((a, b) => a.seq - b.seq);
+          const moved: QuarantinedSegment[] = [];
+          for (const item of entries) {
+            const entry: QuarantinedSegment = {
+              key: item.key,
+              classroomId: item.classroomId,
+              segment: item.segment,
+              status,
+              reason,
+              quarantinedAt: now,
+              sourceVersion: item.version,
+            };
+            memoryPending.delete(item.key);
+            memoryQuarantine.set(item.key, entry);
+            moved.push(entry);
+          }
+          return moved;
+        }
+
+        let moved: QuarantinedSegment[] = [];
+
+        await runReadWriteTransaction(
+          db,
+          [PENDING_STORE, QUARANTINE_STORE],
+          (tx, guard) => {
+            const pendingStore = tx.objectStore(PENDING_STORE);
+            const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+            const getAllReq = pendingStore
+              .index(CLASSROOM_INDEX)
+              .getAll(classroomId);
+            getAllReq.onsuccess = guard(() => {
+              const rows = (
+                (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
+              ).sort((a, b) => a.seq - b.seq);
+              const nextMoved: QuarantinedSegment[] = [];
+              for (const row of rows) {
+                const entry: QuarantinedSegment = {
+                  key: row.key,
+                  classroomId: row.classroomId,
+                  segment: row.segment,
+                  status,
+                  reason,
+                  quarantinedAt: now,
+                  sourceVersion: row.version,
+                };
+                pendingStore.delete(row.key);
+                quarantineStore.put(entry);
+                nextMoved.push(entry);
+              }
+              moved = nextMoved;
+            });
+          },
+        );
+
+        for (const entry of moved) {
+          memoryPending.delete(entry.key);
+          memoryQuarantine.set(entry.key, entry);
+        }
+        return moved;
+      });
+    },
+
+    restoreQuarantined(entry) {
+      return runSerializedForKey(entry.key, entry.classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          const existingQuarantine = memoryQuarantine.get(entry.key);
+          if (!existingQuarantine) {
+            return { restored: false, pending: memoryPending.get(entry.key) };
+          }
+          const existingPending = memoryPending.get(entry.key);
+          memoryQuarantine.delete(entry.key);
+          if (existingPending) {
+            return { restored: false, pending: existingPending };
+          }
+          memoryPending.set(entry.key, entry);
+          return { restored: true, pending: entry };
+        }
+        let quarantineExisted = false;
+        let outcome: RestoreQuarantinedResult = { restored: false };
+
+        await runReadWriteTransaction(
+          db,
+          [QUARANTINE_STORE, PENDING_STORE],
+          (tx, guard) => {
+            const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+            const pendingStore = tx.objectStore(PENDING_STORE);
             const getQReq = quarantineStore.get(entry.key);
             getQReq.onsuccess = guard(() => {
               const existingQuarantine = getQReq.result as
                 | QuarantinedSegment
                 | undefined;
-              if (
-                existingQuarantine &&
-                isExactQuarantinedMatch(
-                  existingQuarantine,
-                  entry,
-                  expectedVersion,
-                )
-              ) {
-                reconciledEntry = existingQuarantine;
-                moved = true;
-              }
-            });
-          });
-        },
-      );
-
-      if (moved) {
-        const existingMem = memoryPending.get(entry.key);
-        if (existingMem && existingMem.version === expectedVersion) {
-          memoryPending.delete(entry.key);
-        }
-        memoryQuarantine.set(entry.key, reconciledEntry ?? nextEntry);
-      }
-      return moved;
-    },
-
-    async quarantinePendingForClassroom(classroomId, status, reason) {
-      const now = Date.now();
-      const db = await openDb();
-      if (!db) {
-        const entries = [...memoryPending.values()]
-          .filter((item) => item.classroomId === classroomId)
-          .sort((a, b) => a.seq - b.seq);
-        const moved: QuarantinedSegment[] = [];
-        for (const item of entries) {
-          const entry: QuarantinedSegment = {
-            key: item.key,
-            classroomId: item.classroomId,
-            segment: item.segment,
-            status,
-            reason,
-            quarantinedAt: now,
-            sourceVersion: item.version,
-          };
-          memoryPending.delete(item.key);
-          memoryQuarantine.set(item.key, entry);
-          moved.push(entry);
-        }
-        return moved;
-      }
-
-      let moved: QuarantinedSegment[] = [];
-
-      await runReadWriteTransaction(
-        db,
-        [PENDING_STORE, QUARANTINE_STORE],
-        (tx, guard) => {
-          const pendingStore = tx.objectStore(PENDING_STORE);
-          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-          const getAllReq = pendingStore
-            .index(CLASSROOM_INDEX)
-            .getAll(classroomId);
-          getAllReq.onsuccess = guard(() => {
-            const rows = (
-              (getAllReq.result as PendingJournalEntry[] | undefined) ?? []
-            ).sort((a, b) => a.seq - b.seq);
-            const nextMoved: QuarantinedSegment[] = [];
-            for (const row of rows) {
-              const entry: QuarantinedSegment = {
-                key: row.key,
-                classroomId: row.classroomId,
-                segment: row.segment,
-                status,
-                reason,
-                quarantinedAt: now,
-                sourceVersion: row.version,
-              };
-              pendingStore.delete(row.key);
-              quarantineStore.put(entry);
-              nextMoved.push(entry);
-            }
-            moved = nextMoved;
-          });
-        },
-      );
-
-      for (const entry of moved) {
-        memoryPending.delete(entry.key);
-        memoryQuarantine.set(entry.key, entry);
-      }
-      return moved;
-    },
-
-    async restoreQuarantined(entry) {
-      const db = await openDb();
-      if (!db) {
-        const existingQuarantine = memoryQuarantine.get(entry.key);
-        if (!existingQuarantine) {
-          return { restored: false, pending: memoryPending.get(entry.key) };
-        }
-        const existingPending = memoryPending.get(entry.key);
-        memoryQuarantine.delete(entry.key);
-        if (existingPending) {
-          return { restored: false, pending: existingPending };
-        }
-        memoryPending.set(entry.key, entry);
-        return { restored: true, pending: entry };
-      }
-      let quarantineExisted = false;
-      let outcome: RestoreQuarantinedResult = { restored: false };
-
-      await runReadWriteTransaction(
-        db,
-        [QUARANTINE_STORE, PENDING_STORE],
-        (tx, guard) => {
-          const quarantineStore = tx.objectStore(QUARANTINE_STORE);
-          const pendingStore = tx.objectStore(PENDING_STORE);
-          const getQReq = quarantineStore.get(entry.key);
-          getQReq.onsuccess = guard(() => {
-            const existingQuarantine = getQReq.result as
-              | QuarantinedSegment
-              | undefined;
-            const getPReq = pendingStore.get(entry.key);
-            getPReq.onsuccess = guard(() => {
-              const existingPending = getPReq.result as
-                | PendingJournalEntry
-                | undefined;
-              if (!existingQuarantine) {
-                outcome = { restored: false, pending: existingPending };
-                return;
-              }
-              quarantineExisted = true;
-              if (existingPending) {
+              const getPReq = pendingStore.get(entry.key);
+              getPReq.onsuccess = guard(() => {
+                const existingPending = getPReq.result as
+                  | PendingJournalEntry
+                  | undefined;
+                if (!existingQuarantine) {
+                  outcome = { restored: false, pending: existingPending };
+                  return;
+                }
+                quarantineExisted = true;
+                if (existingPending) {
+                  quarantineStore.delete(entry.key);
+                  outcome = { restored: false, pending: existingPending };
+                  return;
+                }
+                pendingStore.put(entry);
                 quarantineStore.delete(entry.key);
-                outcome = { restored: false, pending: existingPending };
-                return;
-              }
-              pendingStore.put(entry);
-              quarantineStore.delete(entry.key);
-              outcome = { restored: true, pending: entry };
+                outcome = { restored: true, pending: entry };
+              });
             });
-          });
-        },
-      );
+          },
+        );
 
-      if (quarantineExisted) {
-        memoryQuarantine.delete(entry.key);
-      }
-      if (outcome.restored) {
-        memoryPending.set(entry.key, entry);
-      }
-      return outcome;
+        if (quarantineExisted) {
+          memoryQuarantine.delete(entry.key);
+        }
+        if (outcome.restored) {
+          memoryPending.set(entry.key, entry);
+        }
+        return outcome;
+      });
     },
 
     async listAllPending() {
+      await waitForInFlight();
       return withDb(
         async (db) => {
           const tx = db.transaction(PENDING_STORE, "readonly");
@@ -653,6 +751,7 @@ export function createSegmentJournal(
     },
 
     async listPendingForClassroom(classroomId) {
+      await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
           const tx = db.transaction(PENDING_STORE, "readonly");
@@ -669,34 +768,39 @@ export function createSegmentJournal(
       );
     },
 
-    async putQuarantined(entry) {
-      const db = await openDb();
-      if (!db) {
+    putQuarantined(entry) {
+      return runSerializedForKey(entry.key, entry.classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          memoryQuarantine.set(entry.key, entry);
+          return;
+        }
+        const tx = db.transaction(QUARANTINE_STORE, "readwrite");
+        const done = transactionDone(tx);
+        tx.objectStore(QUARANTINE_STORE).put(entry);
+        await done;
         memoryQuarantine.set(entry.key, entry);
-        return;
-      }
-      const tx = db.transaction(QUARANTINE_STORE, "readwrite");
-      const done = transactionDone(tx);
-      tx.objectStore(QUARANTINE_STORE).put(entry);
-      await done;
-      memoryQuarantine.set(entry.key, entry);
+      });
     },
 
-    async deleteQuarantined(classroomId, segmentId) {
+    deleteQuarantined(classroomId, segmentId) {
       const key = journalKey(classroomId, segmentId);
-      const db = await openDb();
-      if (!db) {
+      return runSerializedForKey(key, classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          memoryQuarantine.delete(key);
+          return;
+        }
+        const tx = db.transaction(QUARANTINE_STORE, "readwrite");
+        const done = transactionDone(tx);
+        tx.objectStore(QUARANTINE_STORE).delete(key);
+        await done;
         memoryQuarantine.delete(key);
-        return;
-      }
-      const tx = db.transaction(QUARANTINE_STORE, "readwrite");
-      const done = transactionDone(tx);
-      tx.objectStore(QUARANTINE_STORE).delete(key);
-      await done;
-      memoryQuarantine.delete(key);
+      });
     },
 
     async listAllQuarantined() {
+      await waitForInFlight();
       return withDb(
         async (db) => {
           const tx = db.transaction(QUARANTINE_STORE, "readonly");
@@ -714,6 +818,7 @@ export function createSegmentJournal(
     },
 
     async listQuarantinedForClassroom(classroomId) {
+      await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
           const tx = db.transaction(QUARANTINE_STORE, "readonly");

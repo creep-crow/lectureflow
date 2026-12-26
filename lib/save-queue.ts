@@ -250,6 +250,28 @@ export async function flushSegmentBatch(options: {
         singleProbes++;
         const item = slice[0];
 
+        const quarantineSingle = async (
+          target: QueuedSegmentItem,
+          quarantineStatus: number,
+          err: unknown,
+        ): Promise<SliceOutcome> => {
+          const quarantined = await onQuarantine(
+            target,
+            quarantineStatus,
+            errorMessage(err),
+          );
+          const moved = quarantined !== false;
+          if (moved) {
+            quarantinedCount++;
+          }
+          return {
+            ok: true,
+            progressed: moved,
+            pauseSync: false,
+            deferred: !moved,
+          };
+        };
+
         if (status === 409) {
           if (item.segment.translation_group?.length) {
             const stripped: PersistedSegment = {
@@ -273,15 +295,7 @@ export async function flushSegmentBatch(options: {
                 retryStatus !== undefined &&
                 SPLITTABLE_STATUSES.has(retryStatus)
               ) {
-                const quarantined = await onQuarantine(
-                  item,
-                  retryStatus,
-                  errorMessage(retryError),
-                );
-                if (quarantined !== false) {
-                  quarantinedCount++;
-                }
-                return { ok: true, progressed: true, pauseSync: false };
+                return quarantineSingle(item, retryStatus, retryError);
               }
               return {
                 ok: false,
@@ -291,27 +305,11 @@ export async function flushSegmentBatch(options: {
               };
             }
           }
-          const quarantined = await onQuarantine(
-            item,
-            status,
-            errorMessage(error),
-          );
-          if (quarantined !== false) {
-            quarantinedCount++;
-          }
-          return { ok: true, progressed: true, pauseSync: false };
+          return quarantineSingle(item, status, error);
         }
 
         if (QUARANTINE_STATUSES.has(status)) {
-          const quarantined = await onQuarantine(
-            item,
-            status,
-            errorMessage(error),
-          );
-          if (quarantined !== false) {
-            quarantinedCount++;
-          }
-          return { ok: true, progressed: true, pauseSync: false };
+          return quarantineSingle(item, status, error);
         }
 
         return { ok: false, progressed: false, pauseSync: false, error };

@@ -6,7 +6,7 @@ const compiled = ts.transpileModule(
   await readFile(new URL("../lib/save-queue.ts", import.meta.url), "utf8"),
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } },
 ).outputText;
-const { drainSaves } = await import(
+const { drainSaves, flushSegmentBatch } = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
 );
 
@@ -73,3 +73,115 @@ test("A fresh request without queue progress stops safely; unrelated pending sav
   assert.equal(await drainSaves(() => queue, flush, () => false), false);
   assert.equal(calls, 1);
 });
+
+test("flushSegmentBatch reports progressed: false and deferredClassrooms when single-segment onQuarantine returns false on 400/409/413/422", async () => {
+  for (const status of [400, 409, 413, 422]) {
+    const queue = new Map([
+      [
+        "s1",
+        {
+          classroomId: "cls-1",
+          segment: {
+            id: "s1",
+            offset_ms: 1000,
+            english: "Bad segment",
+            chinese: "",
+          },
+          version: 1,
+          seq: 1,
+        },
+      ],
+    ]);
+
+    const result = await flushSegmentBatch({
+      queue,
+      postBatch: async () => {
+        const err = new Error(`HTTP ${status}`);
+        err.status = status;
+        throw err;
+      },
+      onAck: () => {
+        throw new Error("should not ack");
+      },
+      onQuarantine: () => false,
+    });
+
+    assert.equal(result.ok, true, `status ${status} should return ok: true`);
+    assert.equal(
+      result.progressed,
+      false,
+      `status ${status} must report progressed: false when onQuarantine returns false`,
+    );
+    assert.equal(
+      result.quarantinedCount,
+      0,
+      `status ${status} must report quarantinedCount: 0 when onQuarantine returns false`,
+    );
+    assert.deepEqual(result.deferredClassrooms, ["cls-1"]);
+    assert.equal(queue.size, 1);
+  }
+
+  // Also cover 409 with translation_group whose stripped retry fails with a splittable status
+  const groupedQueue = new Map([
+    [
+      "s2",
+      {
+        classroomId: "cls-1",
+        segment: {
+          id: "s2",
+          offset_ms: 2000,
+          english: "Grouped bad segment",
+          chinese: "分组",
+          translation_group: ["s2", "s3"],
+        },
+        version: 1,
+        seq: 1,
+      },
+    ],
+  ]);
+
+  let attempts = 0;
+  const groupedResult = await flushSegmentBatch({
+    queue: groupedQueue,
+    postBatch: async () => {
+      attempts++;
+      const err = new Error(attempts === 1 ? "HTTP 409" : "HTTP 422");
+      err.status = attempts === 1 ? 409 : 422;
+      throw err;
+    },
+    onAck: () => {
+      throw new Error("should not ack");
+    },
+    onQuarantine: () => false,
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(groupedResult.ok, true);
+  assert.equal(groupedResult.progressed, false);
+  assert.equal(groupedResult.quarantinedCount, 0);
+  assert.deepEqual(groupedResult.deferredClassrooms, ["cls-1"]);
+
+  // drainSaves must terminate without spinning when onQuarantine returns false
+  let flushCalls = 0;
+  const drained = await drainSaves(
+    () => groupedQueue,
+    async () => {
+      flushCalls++;
+      const res = await flushSegmentBatch({
+        queue: groupedQueue,
+        postBatch: async () => {
+          const err = new Error("HTTP 422");
+          err.status = 422;
+          throw err;
+        },
+        onAck: () => {},
+        onQuarantine: () => false,
+      });
+      return res.ok && res.progressed;
+    },
+    () => false,
+  );
+  assert.equal(drained, false);
+  assert.equal(flushCalls, 1);
+});
+
