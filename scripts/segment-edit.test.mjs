@@ -1,0 +1,1020 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { renderToStaticMarkup } from "react-dom/server";
+import React from "react";
+import ts from "typescript";
+
+const reactUrl = import.meta.resolve("react");
+const lucideUrl = import.meta.resolve("lucide-react");
+
+async function compileTsToDataUrl(relativePath, extraReplacements = []) {
+  let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  source = source.replace(/^"use client";\s*/m, "");
+  source = source.replaceAll('"react"', JSON.stringify(reactUrl));
+  source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  for (const [pattern, replacement] of extraReplacements) {
+    source = source.replaceAll(pattern, replacement);
+  }
+  const isTsx = relativePath.endsWith(".tsx");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+    },
+  }).outputText;
+  const wrapped = isTsx
+    ? `import React from ${JSON.stringify(reactUrl)};\n${compiled}`
+    : compiled;
+  return (
+    "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64")
+  );
+}
+
+const classroomTypesUrl = await compileTsToDataUrl("../lib/classroom-types.ts");
+const semanticUrl = await compileTsToDataUrl("../lib/semantic-translation.ts");
+const summaryMarkdownUrl = await compileTsToDataUrl(
+  "../lib/summary-markdown.ts",
+);
+const transcriptSearchUrl = await compileTsToDataUrl(
+  "../lib/transcript-search.ts",
+  [["@/lib/summary-markdown", summaryMarkdownUrl]],
+);
+
+const stubClientUrl =
+  "data:text/javascript;base64," +
+  Buffer.from("export async function api() { throw new Error('stub'); }").toString(
+    "base64",
+  );
+const stubPrefsUrl =
+  "data:text/javascript;base64," +
+  Buffer.from("export function translationKeys() { return []; }").toString(
+    "base64",
+  );
+const stubConfigUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }",
+  ).toString("base64");
+
+const segmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
+  ['"./classroom-client"', JSON.stringify(stubClientUrl)],
+  ['"./connection-preferences"', JSON.stringify(stubPrefsUrl)],
+  ['"./translation-config"', JSON.stringify(stubConfigUrl)],
+]);
+
+const bilingualRowUrl = await compileTsToDataUrl(
+  "../components/bilingual-transcript-row.tsx",
+  [
+    ["@/lib/classroom-types", classroomTypesUrl],
+    ["@/lib/transcript-search", transcriptSearchUrl],
+  ],
+);
+
+const {
+  applyLocalSegmentEdit,
+  applyOptimisticSegmentEdit,
+  revertOptimisticSegmentEdit,
+  buildRetranslateContext,
+  resolveNextEditableTarget,
+} = await import(segmentEditUrl);
+const { displaySegments } = await import(semanticUrl);
+const { BilingualTranscriptRow } = await import(bilingualRowUrl);
+
+test("applyLocalSegmentEdit normalizes grouped rows so displaySegments reproduces edited sentence without duplication", () => {
+  const raw = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Gradient decent",
+      chinese: "梯度下降",
+      translation_group: ["seg-a", "seg-b"],
+      refinementError: true,
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "minimizes the loss.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-c",
+      offset_ms: 3000,
+      english: "Next sentence.",
+      chinese: "下一句。",
+      translation_group: [],
+    },
+  ];
+
+  const editedRaw = applyLocalSegmentEdit(
+    raw,
+    "seg-a",
+    "Gradient descent minimizes the loss.",
+    "梯度下降最小化损失函数。",
+  );
+  assert.equal(editedRaw[0].english, "Gradient descent minimizes the loss.");
+  assert.equal(editedRaw[0].chinese, "梯度下降最小化损失函数。");
+  assert.equal(editedRaw[0].refinementError, false);
+  assert.equal(editedRaw[1].english, "");
+  assert.equal(editedRaw[2].english, "Next sentence.");
+
+  const displayed = displaySegments(editedRaw);
+  assert.equal(displayed.length, 2);
+  assert.equal(displayed[0].english, "Gradient descent minimizes the loss.");
+  assert.equal(displayed[0].chinese, "梯度下降最小化损失函数。");
+  assert.equal(displayed[1].english, "Next sentence.");
+});
+
+test("resolveNextEditableTarget navigates between English, Chinese, and adjacent editable rows", () => {
+  const segments = [
+    { id: "s1", offset_ms: 0, english: "One", chinese: "一" },
+    { id: "s2", offset_ms: 1000, english: "Two", chinese: "二" },
+    { id: "s3", offset_ms: 2000, english: "Three", chinese: "三" },
+  ];
+
+  // Forward with translation enabled
+  assert.deepEqual(resolveNextEditableTarget(segments, "s1", "english", 1, true), {
+    segmentId: "s1",
+    field: "chinese",
+  });
+  assert.deepEqual(resolveNextEditableTarget(segments, "s1", "chinese", 1, true), {
+    segmentId: "s2",
+    field: "english",
+  });
+  // Skipping non-editable row (e.g. unpersisted s2)
+  assert.deepEqual(
+    resolveNextEditableTarget(
+      segments,
+      "s1",
+      "chinese",
+      1,
+      true,
+      (seg) => seg.id !== "s2",
+    ),
+    { segmentId: "s3", field: "english" },
+  );
+  // Boundary forward
+  assert.equal(resolveNextEditableTarget(segments, "s3", "chinese", 1, true), null);
+
+  // Backward with translation enabled
+  assert.deepEqual(resolveNextEditableTarget(segments, "s2", "chinese", -1, true), {
+    segmentId: "s2",
+    field: "english",
+  });
+  assert.deepEqual(resolveNextEditableTarget(segments, "s2", "english", -1, true), {
+    segmentId: "s1",
+    field: "chinese",
+  });
+  // English-only mode
+  assert.deepEqual(resolveNextEditableTarget(segments, "s1", "english", 1, false), {
+    segmentId: "s2",
+    field: "english",
+  });
+  assert.deepEqual(resolveNextEditableTarget(segments, "s2", "english", -1, false), {
+    segmentId: "s1",
+    field: "english",
+  });
+  // Boundary backward
+  assert.equal(resolveNextEditableTarget(segments, "s1", "english", -1, true), null);
+});
+
+test("buildRetranslateContext collects up to 3 preceding segments", () => {
+  const segments = [
+    { id: "s1", offset_ms: 0, english: "First", chinese: "第一" },
+    { id: "s2", offset_ms: 1000, english: "Second", chinese: "第二" },
+    { id: "s3", offset_ms: 2000, english: "Third", chinese: "第三" },
+    { id: "s4", offset_ms: 3000, english: "Fourth", chinese: "第四" },
+    { id: "s5", offset_ms: 4000, english: "Fifth", chinese: "第五" },
+  ];
+  const ctx = buildRetranslateContext(segments, "s5");
+  assert.deepEqual(ctx.lookback, ["Second", "Third", "Fourth"]);
+  assert.match(ctx.context, /Second => 第二/);
+  assert.match(ctx.context, /Fourth => 第四/);
+  assert.doesNotMatch(ctx.context, /First/);
+});
+
+test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner, and re-translate action", () => {
+  const segment = {
+    id: "seg-1",
+    offset_ms: 15000,
+    english: "Backpropagation computes gradients.",
+    chinese: "反向传播计算梯度。",
+  };
+
+  // Active English edit with 409 conflict
+  const editingHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "archive",
+      editable: true,
+      activeEdit: {
+        segmentId: "seg-1",
+        field: "english",
+        draft: "Backpropagation computes exact gradients.",
+        initialCaretOffset: 10,
+        originalEnglish: segment.english,
+        originalChinese: segment.chinese,
+        saving: false,
+        error: {
+          status: 409,
+          message: "课堂转写已在其他窗口更新，请刷新后重试保存。",
+        },
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {},
+      onRetryEdit: () => {},
+    }),
+  );
+  assert.match(editingHtml, /<textarea /);
+  assert.match(editingHtml, /aria-label="编辑英文原文"/);
+  assert.match(editingHtml, /lang="en"/);
+  assert.match(editingHtml, /Backpropagation computes exact gradients\./);
+  assert.match(editingHtml, /role="alert"/);
+  assert.match(editingHtml, /刷新并重试/);
+  assert.match(editingHtml, /放弃更改/);
+
+  // Post-edit re-translate prompt
+  const retranslateHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      retranslatePrompt: {
+        segmentId: "seg-1",
+        english: segment.english,
+        running: false,
+        error: null,
+      },
+      onRetranslate: () => {},
+      onDismissRetranslate: () => {},
+    }),
+  );
+  assert.match(retranslateHtml, /重新翻译此段/);
+  assert.match(retranslateHtml, /aria-label="关闭重新翻译提示"/);
+});
+
+test("revertOptimisticSegmentEdit reverts only matching optimistic fields and cleared followers while preserving newer rows and intervening updates", () => {
+  const initial = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Gradient decent",
+      chinese: "梯度下降",
+      translation_group: ["seg-a", "seg-b"],
+      refinementError: true,
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "minimizes the loss.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-other",
+      offset_ms: 3000,
+      english: "Other sentence.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const { segments: optimistic, patch } = applyOptimisticSegmentEdit(
+    initial,
+    "cls-1",
+    "seg-a",
+    "Gradient descent minimizes the loss.",
+    "梯度下降",
+  );
+  assert.ok(patch);
+  assert.equal(optimistic[0].english, "Gradient descent minimizes the loss.");
+  assert.equal(optimistic[1].english, "");
+
+  // Simulate concurrent arrival of segment B via onFinal/polling AND an
+  // intervening translation arriving on both seg-other and seg-a's Chinese.
+  const withConcurrentUpdates = [
+    { ...optimistic[0], chinese: "梯度下降（并发更新译文）" },
+    optimistic[1],
+    { ...optimistic[2], chinese: "另一句的新译文。" },
+    {
+      id: "seg-new",
+      offset_ms: 4000,
+      english: "Newly arrived segment B.",
+      chinese: "新到达的片段 B。",
+      translation_group: [],
+    },
+  ];
+
+  // Cross-classroom rollback must be a no-op.
+  const wrongClassroom = revertOptimisticSegmentEdit(
+    withConcurrentUpdates,
+    "cls-2",
+    patch,
+  );
+  assert.equal(wrongClassroom, withConcurrentUpdates);
+
+  // Same-classroom rollback reverts seg-a.english and cleared follower seg-b.english,
+  // while preserving seg-a's intervening chinese update, seg-other's translation,
+  // and the newly arrived seg-new.
+  const reverted = revertOptimisticSegmentEdit(
+    withConcurrentUpdates,
+    "cls-1",
+    patch,
+  );
+  assert.equal(reverted.length, 4);
+  assert.equal(reverted[0].english, "Gradient decent");
+  assert.equal(reverted[0].chinese, "梯度下降（并发更新译文）");
+  assert.equal(reverted[1].english, "minimizes the loss.");
+  assert.equal(reverted[2].chinese, "另一句的新译文。");
+  assert.equal(reverted[3].id, "seg-new");
+  assert.equal(reverted[3].english, "Newly arrived segment B.");
+
+  // If another update already overwrote the optimistically edited field,
+  // rollback must not clobber the newer value.
+  const withOverwrittenAnchor = withConcurrentUpdates.map((row) =>
+    row.id === "seg-a" ? { ...row, english: "Authoritative polled English." } : row,
+  );
+  const revertedAfterOverwrite = revertOptimisticSegmentEdit(
+    withOverwrittenAnchor,
+    "cls-1",
+    patch,
+  );
+  assert.equal(revertedAfterOverwrite[0].english, "Authoritative polled English.");
+  assert.equal(revertedAfterOverwrite[1].english, "minimizes the loss.");
+});
+
+async function createUseSegmentEditorHarness() {
+  const hookStates = [];
+  const hookRefs = [];
+  const effectDeps = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let effectIdx = 0;
+  let pendingEffects = [];
+
+  const reactShimSource = `
+    let _hooks;
+    export function __setHooks(h) { _hooks = h; }
+    export function useState(init) { return _hooks.useState(init); }
+    export function useRef(init) { return _hooks.useRef(init); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn, deps) { _hooks.useEffect(fn, deps); }
+  `;
+  const reactShimUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(reactShimSource).toString("base64");
+
+  const clientShimSource = `
+    let _handler = async () => { throw new Error("unexpected api call"); };
+    export function __setApiHandler(fn) { _handler = fn; }
+    export function api(path, init) { return _handler(path, init); }
+    export function toRecoveryError(err, fallback = "error") {
+      if (err && typeof err === "object" && "message" in err) {
+        return {
+          message: String(err.message),
+          ...(typeof err.status === "number" ? { status: err.status } : {}),
+        };
+      }
+      return { message: fallback };
+    }
+  `;
+  const clientShimUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(clientShimSource).toString("base64");
+
+  const wiredSegmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
+    ['"./classroom-client"', JSON.stringify(clientShimUrl)],
+    ['"./connection-preferences"', JSON.stringify(stubPrefsUrl)],
+    ['"./translation-config"', JSON.stringify(stubConfigUrl)],
+  ]);
+
+  const useSegmentEditorUrl = await compileTsToDataUrl(
+    "../hooks/use-segment-editor.ts",
+    [
+      [JSON.stringify(reactUrl), JSON.stringify(reactShimUrl)],
+      ["@/lib/classroom-client", clientShimUrl],
+      ["@/lib/classroom-types", classroomTypesUrl],
+      ["@/lib/segment-edit", wiredSegmentEditUrl],
+    ],
+  );
+
+  const reactShim = await import(reactShimUrl);
+  const clientShim = await import(clientShimUrl);
+  const { useSegmentEditor: runSegmentEditor } = await import(
+    useSegmentEditorUrl,
+  );
+
+  let stateDirty = false;
+  reactShim.__setHooks({
+    useState(init) {
+      const i = stateIdx++;
+      if (!(i in hookStates)) {
+        hookStates[i] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const value =
+          typeof next === "function" ? next(hookStates[i]) : next;
+        if (!Object.is(hookStates[i], value)) {
+          hookStates[i] = value;
+          stateDirty = true;
+        }
+      };
+      return [hookStates[i], setState];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (!(i in hookRefs)) {
+        hookRefs[i] = { current: init };
+      }
+      return hookRefs[i];
+    },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effectDeps[i];
+      const changed =
+        !prev ||
+        !deps ||
+        deps.length !== prev.length ||
+        deps.some((d, idx) => !Object.is(d, prev[idx]));
+      if (changed) {
+        effectDeps[i] = deps;
+        pendingEffects.push(fn);
+      }
+    },
+  });
+
+  function render(options) {
+    let controller;
+    for (let pass = 0; pass < 4; pass++) {
+      stateIdx = 0;
+      refIdx = 0;
+      effectIdx = 0;
+      pendingEffects = [];
+      stateDirty = false;
+      controller = runSegmentEditor(options);
+      for (const fn of pendingEffects) {
+        fn();
+      }
+      if (!stateDirty) break;
+    }
+    return controller;
+  }
+
+  return {
+    render,
+    setApiHandler: clientShim.__setApiHandler,
+  };
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("useSegmentEditor delayed 409 rejection reverts only optimistic fields/followers and preserves concurrent segment B and translations", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchDeferred = createDeferred();
+  setApiHandler(async (path, init) => {
+    assert.match(path, /\/api\/classrooms\/cls-1\/segments\/seg-a$/);
+    assert.equal(init.method, "PATCH");
+    return patchDeferred.promise;
+  });
+
+  let activeClassroomId = "cls-1";
+  let rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Gradient decent",
+      chinese: "梯度下降",
+      translation_group: ["seg-a", "seg-b"],
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "minimizes the loss.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-other",
+      offset_ms: 3000,
+      english: "Other line.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const baseOptions = () => ({
+    classroomId: activeClassroomId,
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 5,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      let patch = null;
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      patch = applied.patch;
+      rawSegments = applied.segments;
+      return () => {
+        if (activeClassroomId !== classroomId || !patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          activeClassroomId,
+          patch,
+        );
+      };
+    },
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  const visibleA = displaySegments(rawSegments)[0];
+  editor.startEdit(visibleA, "english", visibleA.english.length);
+  editor = render(baseOptions());
+  editor.updateDraft("Gradient descent minimizes the loss.");
+  editor = render(baseOptions());
+  assert.equal(editor.hasActiveEdit(), true);
+
+  // Hold the PATCH in flight.
+  const commitPromise = editor.commitEdit();
+
+  // Optimistic edit applied: anchor updated, follower cleared.
+  assert.equal(rawSegments[0].english, "Gradient descent minimizes the loss.");
+  assert.equal(rawSegments[1].english, "");
+
+  // While PATCH is pending, segment B arrives via onFinal/polling and
+  // seg-other receives an intervening translation.
+  rawSegments = [
+    ...rawSegments.map((row) =>
+      row.id === "seg-other" ? { ...row, chinese: "另一行的译文。" } : row,
+    ),
+    {
+      id: "seg-new-b",
+      offset_ms: 4000,
+      english: "Segment B arrived concurrently.",
+      chinese: "并发到达的片段 B。",
+      translation_group: [],
+    },
+  ];
+
+  // Now reject the held PATCH with 409.
+  patchDeferred.reject({
+    status: 409,
+    message: "课堂转写已在其他窗口更新，请刷新后重试保存。",
+  });
+  const ok = await commitPromise;
+  assert.equal(ok, false);
+
+  editor = render(baseOptions());
+  // Anchor & cleared follower reverted cleanly.
+  assert.equal(rawSegments[0].english, "Gradient decent");
+  assert.equal(rawSegments[1].english, "minimizes the loss.");
+  // Concurrent segment B and intervening translation preserved!
+  assert.equal(rawSegments.length, 4);
+  assert.equal(rawSegments[2].chinese, "另一行的译文。");
+  assert.equal(rawSegments[3].id, "seg-new-b");
+  assert.equal(rawSegments[3].english, "Segment B arrived concurrently.");
+  assert.equal(rawSegments[3].chinese, "并发到达的片段 B。");
+  // User's draft and 409 conflict banner preserved for retry.
+  assert.equal(editor.activeEdit?.error?.status, 409);
+  assert.equal(
+    editor.activeEdit?.draft,
+    "Gradient descent minimizes the loss.",
+  );
+  assert.equal(editor.hasActiveEdit(), true);
+});
+
+test("useSegmentEditor delayed rejection after classroom switch skips rollback and never restores previous classroom data", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchDeferred = createDeferred();
+  setApiHandler(async () => patchDeferred.promise);
+
+  const classroom1Segments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Classroom 1 original.",
+      chinese: "课堂1原文。",
+      translation_group: [],
+    },
+  ];
+  const classroom2Segments = [
+    {
+      id: "seg-2",
+      offset_ms: 500,
+      english: "Classroom 2 data.",
+      chinese: "课堂2数据。",
+      translation_group: [],
+    },
+  ];
+
+  let activeClassroomId = "cls-1";
+  let rawSegments = classroom1Segments.slice();
+  let rollbackCalls = 0;
+
+  const baseOptions = () => ({
+    classroomId: activeClassroomId,
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        rollbackCalls += 1;
+        if (activeClassroomId !== classroomId || !applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          activeClassroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("Classroom 1 edited.");
+  editor = render(baseOptions());
+
+  const commitPromise = editor.commitEdit();
+  assert.equal(rawSegments[0].english, "Classroom 1 edited.");
+
+  // Switch to classroom 2 before the PATCH settles.
+  activeClassroomId = "cls-2";
+  rawSegments = classroom2Segments.slice();
+  editor = render(baseOptions());
+  assert.equal(editor.activeEdit, null);
+
+  // Late 409 rejection arrives for classroom 1.
+  patchDeferred.reject({ status: 409, message: "stale conflict" });
+  const ok = await commitPromise;
+  assert.equal(ok, false);
+
+  editor = render(baseOptions());
+  // useSegmentEditor checked classroomId BEFORE calling rollback().
+  assert.equal(rollbackCalls, 0);
+  // Classroom 2 segments are completely intact and no stale error leaked.
+  assert.deepEqual(rawSegments, classroom2Segments);
+  assert.equal(editor.activeEdit, null);
+});
+
+test("useSegmentEditor delayed rejection after round-trip switch (cls-1 -> cls-2 -> cls-1) skips stale rollback", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchDeferred = createDeferred();
+  setApiHandler(async () => patchDeferred.promise);
+
+  let activeClassroomId = "cls-1";
+  let rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Initial text.",
+      chinese: "初始译文。",
+      translation_group: [],
+    },
+  ];
+  let rollbackCalls = 0;
+
+  const baseOptions = () => ({
+    classroomId: activeClassroomId,
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        rollbackCalls += 1;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          activeClassroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("Edited in first visit.");
+  editor = render(baseOptions());
+
+  const commitPromise = editor.commitEdit();
+
+  // Navigate away to cls-2, then return to cls-1 with freshly loaded state.
+  activeClassroomId = "cls-2";
+  rawSegments = [];
+  render(baseOptions());
+
+  activeClassroomId = "cls-1";
+  rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Edited in first visit.",
+      chinese: "重新加载后的译文。",
+      translation_group: [],
+    },
+  ];
+  editor = render(baseOptions());
+
+  patchDeferred.reject({ status: 409, message: "late conflict" });
+  const ok = await commitPromise;
+  assert.equal(ok, false);
+
+  editor = render(baseOptions());
+  assert.equal(rollbackCalls, 0);
+  assert.equal(rawSegments[0].english, "Edited in first visit.");
+  assert.equal(editor.activeEdit, null);
+});
+
+test("useSegmentEditor delayed rejection during triggerRetranslate after classroom switch skips rollback", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const retranslatePatchDeferred = createDeferred();
+  setApiHandler(async (path, init) => {
+    if (path === "/api/translate") {
+      return { translation: "新翻译结果。" };
+    }
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      if (body.chinese === "新翻译结果。") {
+        return retranslatePatchDeferred.promise;
+      }
+      return {
+        segment: {
+          id: "seg-a",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 3,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  const classroom2Segments = [
+    {
+      id: "seg-2",
+      offset_ms: 500,
+      english: "Classroom 2 untouched.",
+      chinese: "课堂2不受影响。",
+      translation_group: [],
+    },
+  ];
+
+  let activeClassroomId = "cls-1";
+  let rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Old English.",
+      chinese: "旧中文。",
+      translation_group: [],
+    },
+  ];
+  let rollbackCalls = 0;
+
+  const baseOptions = () => ({
+    classroomId: activeClassroomId,
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        rollbackCalls += 1;
+        if (activeClassroomId !== classroomId || !applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          activeClassroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: (classroomId, result) => {
+      if (activeClassroomId !== classroomId) return;
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("New English.");
+  editor = render(baseOptions());
+  const saved = await editor.commitEdit();
+  assert.equal(saved, true);
+
+  editor = render(baseOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-a");
+
+  const retranslatePromise = editor.triggerRetranslate();
+  // Let /api/translate resolve and reach the held PATCH.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(rawSegments[0].chinese, "新翻译结果。");
+
+  // Switch classroom before the re-translate PATCH settles.
+  activeClassroomId = "cls-2";
+  rawSegments = classroom2Segments.slice();
+  editor = render(baseOptions());
+  assert.equal(editor.retranslatePrompt, null);
+
+  retranslatePatchDeferred.reject({ status: 409, message: "stale conflict" });
+  await retranslatePromise;
+
+  editor = render(baseOptions());
+  assert.equal(rollbackCalls, 0);
+  assert.deepEqual(rawSegments, classroom2Segments);
+  assert.equal(editor.retranslatePrompt, null);
+});
+
+test("FastTranslator.invalidate suppresses delayed draft resolution, delayed draft error, and allows subsequent re-translation", async () => {
+  const retryAfterUrl = await compileTsToDataUrl("../lib/retry-after.ts");
+  const fastTranslationUrl = await compileTsToDataUrl(
+    "../lib/fast-translation.ts",
+    [
+      ['"./retry-after"', JSON.stringify(retryAfterUrl)],
+      ['"./semantic-translation"', JSON.stringify(semanticUrl)],
+    ],
+  );
+  const { FastTranslator } = await import(fastTranslationUrl);
+
+  const d1 = createDeferred();
+  const d2 = createDeferred();
+  const d3 = createDeferred();
+  const queues = new Map([
+    ["s1", [d1, d3]],
+    ["s2", [d2]],
+  ]);
+  const drafts = [];
+  const errors = [];
+  let latestPending = { drafts: 0, polishing: false };
+  const rows = [
+    { id: "s1", offset_ms: 0, english: "First sentence.", chinese: "" },
+    { id: "s2", offset_ms: 1000, english: "Second sentence.", chinese: "" },
+  ];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (fragment) => {
+        const next = queues.get(fragment.id)?.shift();
+        assert.ok(next, `unexpected translate call for ${fragment.id}`);
+        return next.promise;
+      },
+      refine: async () => [],
+      onDraft: (fragment, translation) => {
+        drafts.push({ id: fragment.id, translation });
+      },
+      onRefined: async () => true,
+      onPending: (count, polishing) => {
+        latestPending = { drafts: count, polishing };
+      },
+      onError: (message, ids, stage) => {
+        errors.push({ message, ids, stage });
+      },
+    },
+    { debounce: 50, maxWait: 200 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "First sentence." });
+    translator.append({ id: "s2", text: "Second sentence." });
+    assert.equal(latestPending.drafts, 2);
+
+    // Invalidate both segments while their translations are in flight.
+    const cancelled = translator.invalidate(["s1", "s2", "non-existent"]);
+    assert.deepEqual(cancelled, ["s1", "s2"]);
+    assert.equal(latestPending.drafts, 0);
+    assert.equal(translator.has("s1"), false);
+    assert.equal(translator.has("s2"), false);
+    assert.deepEqual(translator.invalidate(["s1"]), []);
+
+    // Delayed draft resolution for s1 and delayed error for s2 must both be ignored.
+    d1.resolve("旧翻译");
+    d2.reject(new Error("network failed"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(drafts, []);
+    assert.deepEqual(errors, []);
+
+    // A later explicit append for s1 (e.g. user clicked retry translation) still works.
+    translator.append({ id: "s1", text: "First sentence." });
+    d3.resolve("新的重译");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(drafts, [{ id: "s1", translation: "新的重译" }]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("app/page.tsx applies active-edit guard to importing into a new classroom", async () => {
+  const pageSource = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(pageSource, /const activeSegmentEdit = Boolean\(segmentEditor\.activeEdit\);/);
+  assert.match(pageSource, /activeSegmentEdit\s*\?\s*segmentEditGuardMessage/);
+  assert.match(pageSource, /canCreateNew=\{!locked && !activeSegmentEdit\}/);
+  assert.match(
+    pageSource,
+    /params\.destination === "new" \|\|\s*!c\.current \|\|\s*c\.demo \|\|\s*!canAppendImportToCurrent\)\s*&&\s*hasActiveEdit\(\)/,
+  );
+});
