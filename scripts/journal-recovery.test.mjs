@@ -3780,3 +3780,324 @@ test("findSupersededPendingEntries and mergePendingSegments preserve explicit_re
   assert.equal(mergedMismatch[0].chinese, "");
 });
 
+test("findSupersededPendingEntries and mergePendingSegments reject stale grouped entries intersecting manually edited anchor (differing or matching English) while retaining independent pending rows", () => {
+  // Variant A: verifyBug1 fixture with pending A.translation_group = [A, B] and differing English
+  const bug1Server = [
+    {
+      seq: 1,
+      id: "seg-edited",
+      offset_ms: 1000,
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-follower",
+      offset_ms: 2000,
+      english: "Follower English",
+      chinese: "从属译文",
+      translation_group: [],
+    },
+  ];
+  const bug1Pending = [
+    {
+      key: journalKey("cls-bug1-grp", "seg-edited"),
+      classroomId: "cls-bug1-grp",
+      segment: {
+        id: "seg-edited",
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "Auto Draft Chinese",
+        translation_group: ["seg-edited", "seg-follower"],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-bug1-grp", "seg-new"),
+      classroomId: "cls-bug1-grp",
+      segment: {
+        id: "seg-new",
+        offset_ms: 3000,
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 2000,
+    },
+  ];
+
+  assert.deepEqual(
+    findSupersededPendingEntries(bug1Server, bug1Pending).map(
+      (e) => e.segment.id,
+    ),
+    ["seg-edited"],
+  );
+  const mergedBug1 = mergePendingSegments(bug1Server, bug1Pending);
+  assert.deepEqual(
+    mergedBug1.map((s) => ({
+      id: s.id,
+      english: s.english,
+      chinese: s.chinese,
+      translation_group: s.translation_group ?? [],
+    })),
+    [
+      {
+        id: "seg-edited",
+        english: "Manual English",
+        chinese: "Manual Chinese",
+        translation_group: [],
+      },
+      {
+        id: "seg-follower",
+        english: "Follower English",
+        chinese: "从属译文",
+        translation_group: [],
+      },
+      {
+        id: "seg-new",
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+    ],
+  );
+
+  // Variant B: matching English on manually edited server A, ordinary B (not retired),
+  // stale grouped pending A=[A, B], plus independent pending C.
+  const sameEnglishServer = [
+    {
+      seq: 1,
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Alpha",
+      chinese: "Manual A",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "Bravo",
+      chinese: "自动B",
+      translation_group: [],
+    },
+  ];
+  const sameEnglishPending = [
+    {
+      key: journalKey("cls-grp-same", "seg-a"),
+      classroomId: "cls-grp-same",
+      segment: {
+        id: "seg-a",
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "Stale A",
+        translation_group: ["seg-a", "seg-b"],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-grp-same", "seg-b"),
+      classroomId: "cls-grp-same",
+      segment: {
+        id: "seg-b",
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: ["seg-a", "seg-b"],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 1001,
+    },
+    {
+      key: journalKey("cls-grp-same", "seg-c"),
+      classroomId: "cls-grp-same",
+      segment: {
+        id: "seg-c",
+        offset_ms: 3000,
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+      version: 4,
+      seq: 3,
+      updatedAt: 2000,
+    },
+  ];
+
+  assert.deepEqual(
+    findSupersededPendingEntries(sameEnglishServer, sameEnglishPending).map(
+      (e) => e.segment.id,
+    ),
+    ["seg-a", "seg-b"],
+  );
+  const mergedSameEnglish = mergePendingSegments(
+    sameEnglishServer,
+    sameEnglishPending,
+  );
+  assert.deepEqual(
+    mergedSameEnglish.map((s) => ({
+      id: s.id,
+      english: s.english,
+      chinese: s.chinese,
+      translation_group: s.translation_group ?? [],
+    })),
+    [
+      {
+        id: "seg-a",
+        english: "Alpha",
+        chinese: "Manual A",
+        translation_group: [],
+      },
+      {
+        id: "seg-b",
+        english: "Bravo",
+        chinese: "自动B",
+        translation_group: [],
+      },
+      {
+        id: "seg-c",
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+    ],
+  );
+});
+
+test("findSupersededPendingEntries and mergePendingSegments reject stale grouped entries when only follower B is manually edited while preserving single-row explicit_retry and independent C", () => {
+  const serverSegments = [
+    {
+      seq: 1,
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Alpha",
+      chinese: "自动A",
+      translation_group: [],
+    },
+    {
+      seq: 2,
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "Bravo",
+      chinese: "Manual B",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 3,
+      id: "seg-cleared",
+      offset_ms: 2500,
+      english: "Delta",
+      chinese: "",
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-follower-manual", "seg-a"),
+      classroomId: "cls-follower-manual",
+      segment: {
+        id: "seg-a",
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "Stale Merged AB",
+        translation_group: ["seg-a", "seg-b"],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-follower-manual", "seg-b"),
+      classroomId: "cls-follower-manual",
+      segment: {
+        id: "seg-b",
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: ["seg-a", "seg-b"],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 1001,
+    },
+    {
+      key: journalKey("cls-follower-manual", "seg-cleared"),
+      classroomId: "cls-follower-manual",
+      segment: {
+        id: "seg-cleared",
+        offset_ms: 2500,
+        english: "Delta",
+        chinese: "重试德尔塔",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 4,
+      seq: 3,
+      updatedAt: 1500,
+    },
+    {
+      key: journalKey("cls-follower-manual", "seg-c"),
+      classroomId: "cls-follower-manual",
+      segment: {
+        id: "seg-c",
+        offset_ms: 3000,
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+      version: 5,
+      seq: 4,
+      updatedAt: 2000,
+    },
+  ];
+
+  assert.deepEqual(
+    findSupersededPendingEntries(serverSegments, pendingEntries).map(
+      (e) => e.segment.id,
+    ),
+    ["seg-a", "seg-b"],
+  );
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.deepEqual(
+    merged.map((s) => ({
+      id: s.id,
+      english: s.english,
+      chinese: s.chinese,
+      translation_group: s.translation_group ?? [],
+    })),
+    [
+      { id: "seg-a", english: "Alpha", chinese: "自动A", translation_group: [] },
+      {
+        id: "seg-b",
+        english: "Bravo",
+        chinese: "Manual B",
+        translation_group: [],
+      },
+      {
+        id: "seg-cleared",
+        english: "Delta",
+        chinese: "重试德尔塔",
+        translation_group: [],
+      },
+      {
+        id: "seg-c",
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+    ],
+  );
+});
+

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
@@ -10,7 +10,7 @@ import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { spawn } from 'node:child_process';
-import { inferLegacyMigrations } from './local-db.mjs';
+import { inferLegacyMigrations, localD1SqlitePath, prepareDatabase } from './local-db.mjs';
 import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn, startLocalServer } from './local-server.mjs';
 import { acquireSetupLock, root, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
 import { trackLocalProcess } from './local-process.mjs';
@@ -958,6 +958,182 @@ test('startLocalServer preserves session cookies across restarts when using secr
     assert.deepEqual(await res.json(), { ok: true });
   } finally {
     await owned?.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+async function seedPopulated0009LocalDb(persistDir, databaseId) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const sqlitePath = localD1SqlitePath(persistDir, databaseId);
+  await mkdir(path.dirname(sqlitePath), { recursive: true });
+  const db = new DatabaseSync(sqlitePath);
+  try {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);');
+    const journal = JSON.parse(await readFile(path.join(root, 'drizzle/meta/_journal.json'), 'utf8'));
+    const upto0007 = journal.entries.filter(entry => entry.idx <= 7);
+    for (const entry of upto0007) {
+      const sql = await readFile(path.join(root, 'drizzle', entry.tag + '.sql'), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)) {
+        db.exec(stmt);
+      }
+      db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(entry.tag + '.sql');
+    }
+    db.prepare(
+      "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, segments_revision) VALUES ('cls-0009', 'local', 'Linear Algebra 0009', 1700000000000, 'Eigenvalues notes', 2, 1)",
+    ).run();
+    db.prepare(
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES ('seg-0009-1', 'cls-0009', 'local', 1000, 'Determinant preserves orientation.', '行列式保持定向。', '[]')",
+    ).run();
+    const ftsMigrations = journal.entries.filter(entry => entry.idx === 8 || entry.idx === 9);
+    for (const entry of ftsMigrations) {
+      const sql = await readFile(path.join(root, 'drizzle', entry.tag + '.sql'), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)) {
+        db.exec(stmt);
+      }
+      db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(entry.tag + '.sql');
+    }
+  } finally {
+    db.close();
+  }
+  return sqlitePath;
+}
+
+test('prepareDatabase backs up a populated 0009 local DB before applying pending migrations and produces a restorable snapshot', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-db-upgrade-'));
+  const databaseId = '00000000-0000-4000-8000-000000000000';
+  try {
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDir = path.join(tempDir, 'wrangler-state');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
+    await writeFile(
+      sourceConfigPath,
+      JSON.stringify({
+        name: 'lectureflow',
+        compatibility_date: '2026-05-15',
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
+      }),
+    );
+
+    const liveSqlitePath = await seedPopulated0009LocalDb(persistDir, databaseId);
+    const result = await prepareDatabase({ runtimeDir, persistDir, sourceConfigPath });
+
+    assert.ok(result.backupPath, 'expected prepareDatabase to create a pre-migration backup');
+    assert.ok(result.backupPath.startsWith(path.join(runtimeDir, 'backups')));
+    const backupInfo = await stat(result.backupPath);
+    assert.ok(backupInfo.size > 0);
+
+    // 1. Live DB was upgraded through 0010 and 0012 while preserving existing data and FTS5.
+    const { DatabaseSync } = await import('node:sqlite');
+    const liveDb = new DatabaseSync(liveSqlitePath, { readOnly: true });
+    try {
+      const migrations = liveDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(migrations.includes('0012_retired_segments.sql'));
+      const segCols = liveDb.prepare('PRAGMA table_info(segments)').all().map(r => r.name);
+      assert.ok(segCols.includes('manually_edited'));
+      const retiredTable = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'").get();
+      assert.equal(retiredTable?.name, 'retired_segments');
+      const classroom = liveDb.prepare("SELECT title, notes FROM classrooms WHERE id = 'cls-0009'").get();
+      assert.deepEqual({ ...classroom }, { title: 'Linear Algebra 0009', notes: 'Eigenvalues notes' });
+      const ftsHits = liveDb.prepare("SELECT content FROM classroom_search_fts WHERE classroom_search_fts MATCH 'Determinant'").all();
+      assert.equal(ftsHits.length, 1);
+    } finally {
+      liveDb.close();
+    }
+
+    // 2. Restoring the backup snapshot into a fresh state directory recovers the exact pre-upgrade 0009 DB.
+    const restoredPersistDir = path.join(tempDir, 'restored-state');
+    const restoredSqlitePath = localD1SqlitePath(restoredPersistDir, databaseId);
+    await mkdir(path.dirname(restoredSqlitePath), { recursive: true });
+    await copyFile(result.backupPath, restoredSqlitePath);
+
+    const mf = new Miniflare({
+      modules: true,
+      script: `
+        export default {
+          async fetch(req, env) {
+            const url = new URL(req.url);
+            if (url.pathname === '/check') {
+              const classrooms = (await env.DB.prepare('SELECT id, title, notes FROM classrooms').all()).results;
+              const segments = (await env.DB.prepare('SELECT id, english, chinese FROM segments').all()).results;
+              const fts = (await env.DB.prepare("SELECT content FROM classroom_search_fts WHERE classroom_search_fts MATCH 'Determinant'").all()).results;
+              const migrations = (await env.DB.prepare('SELECT name FROM d1_migrations ORDER BY name').all()).results.map(r => r.name);
+              return Response.json({ classrooms, segments, fts, migrations });
+            }
+            return new Response('not found', { status: 404 });
+          }
+        };
+      `,
+      cf: false,
+      d1Persist: path.join(restoredPersistDir, 'v3', 'd1'),
+      d1Databases: { DB: databaseId },
+      log: new Log(LogLevel.ERROR),
+      telemetry: { enabled: false },
+    });
+    try {
+      await mf.ready;
+      const restored = await (await mf.dispatchFetch('http://127.0.0.1/check')).json();
+      assert.deepEqual(restored.classrooms, [{ id: 'cls-0009', title: 'Linear Algebra 0009', notes: 'Eigenvalues notes' }]);
+      assert.deepEqual(restored.segments, [{ id: 'seg-0009-1', english: 'Determinant preserves orientation.', chinese: '行列式保持定向。' }]);
+      assert.equal(restored.fts.length, 1);
+      assert.ok(restored.migrations.includes('0009_fts5_grouped_backfill.sql'));
+      assert.ok(!restored.migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(!restored.migrations.includes('0012_retired_segments.sql'));
+    } finally {
+      await mf.dispose();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareDatabase aborts without applying migrations when pre-migration backup fails', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-db-backup-fail-'));
+  const databaseId = '00000000-0000-4000-8000-000000000000';
+  try {
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDir = path.join(tempDir, 'wrangler-state');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
+    await writeFile(
+      sourceConfigPath,
+      JSON.stringify({
+        name: 'lectureflow',
+        compatibility_date: '2026-05-15',
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
+      }),
+    );
+
+    const liveSqlitePath = await seedPopulated0009LocalDb(persistDir, databaseId);
+    await assert.rejects(
+      () => prepareDatabase({
+        runtimeDir,
+        persistDir,
+        sourceConfigPath,
+        backupDb: async () => {
+          throw new Error('simulated backup failure: disk full');
+        },
+      }),
+      /simulated backup failure: disk full/,
+    );
+
+    // Pending migrations must NOT have been applied.
+    const { DatabaseSync } = await import('node:sqlite');
+    const liveDb = new DatabaseSync(liveSqlitePath, { readOnly: true });
+    try {
+      const migrations = liveDb.prepare('SELECT name FROM d1_migrations ORDER BY name').all().map(r => r.name);
+      assert.ok(!migrations.includes('0010_segments_manually_edited.sql'));
+      assert.ok(!migrations.includes('0012_retired_segments.sql'));
+      const segCols = liveDb.prepare('PRAGMA table_info(segments)').all().map(r => r.name);
+      assert.ok(!segCols.includes('manually_edited'));
+      const retiredTable = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'").get();
+      assert.equal(retiredTable, undefined);
+      const classroom = liveDb.prepare("SELECT title FROM classrooms WHERE id = 'cls-0009'").get();
+      assert.equal(classroom?.title, 'Linear Algebra 0009');
+    } finally {
+      liveDb.close();
+    }
+  } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
 });

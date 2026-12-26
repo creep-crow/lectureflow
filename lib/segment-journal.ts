@@ -156,13 +156,27 @@ function isAllowedExplicitRetryForManualRow(
   );
 }
 
+function referencesManuallyEditedGroupMember(
+  segment: Pick<PersistedSegment, "id" | "translation_group">,
+  serverById: ReadonlyMap<string, Segment>,
+): boolean {
+  const group = segment.translation_group;
+  if (!group?.length) return false;
+  if (serverById.get(segment.id)?.manually_edited) return true;
+  return group.some((memberId) =>
+    Boolean(serverById.get(memberId)?.manually_edited),
+  );
+}
+
 function isSupersededPendingEntry(
   serverRow: Segment | undefined,
   pending: PersistedSegment,
+  serverById: ReadonlyMap<string, Segment>,
   refinedServerIds: ReadonlySet<string>,
   retiredIds: ReadonlySet<string> | null,
 ): boolean {
   if (referencesRetiredSegment(pending, retiredIds)) return true;
+  if (referencesManuallyEditedGroupMember(pending, serverById)) return true;
   if (!serverRow) return false;
   if (serverRow.english !== pending.english) return true;
   if (!pending.translation_group?.length) {
@@ -196,6 +210,7 @@ export function findSupersededPendingEntries(
     isSupersededPendingEntry(
       serverById.get(entry.segment.id),
       entry.segment,
+      serverById,
       refinedServerIds,
       retiredIds,
     ),
@@ -212,6 +227,10 @@ export function mergePendingSegments(
   }
   const orderedPending = [...pendingEntries].sort((a, b) => a.seq - b.seq);
   const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
+  const serverById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    serverById.set(row.id, row);
+  }
   const byId = new Map<string, PendingJournalEntry>();
   for (const entry of orderedPending) {
     byId.set(entry.segment.id, entry);
@@ -226,6 +245,7 @@ export function mergePendingSegments(
       isSupersededPendingEntry(
         row,
         pending.segment,
+        serverById,
         refinedServerIds,
         retiredIds,
       )
@@ -250,7 +270,17 @@ export function mergePendingSegments(
   for (const entry of orderedPending) {
     if (seen.has(entry.segment.id)) continue;
     seen.add(entry.segment.id);
-    if (referencesRetiredSegment(entry.segment, retiredIds)) continue;
+    if (
+      isSupersededPendingEntry(
+        undefined,
+        entry.segment,
+        serverById,
+        refinedServerIds,
+        retiredIds,
+      )
+    ) {
+      continue;
+    }
     unmatched.push(entry);
   }
   if (!unmatched.length) {
