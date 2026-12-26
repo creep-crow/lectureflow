@@ -19,6 +19,7 @@ async function compile(path) {
 }
 
 const micUrl = asModule(await compile("../lib/mic-capture.ts"));
+const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
 const liveUrl = asModule(
@@ -31,11 +32,19 @@ const liveUrl = asModule(
 );
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
     .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
 const failoverUrl = asModule(
   (await compile("../lib/gemini-failover.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
     .replace('from "./gemini-live"', "from " + JSON.stringify(liveUrl))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl)),
