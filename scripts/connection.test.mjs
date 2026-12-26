@@ -1054,4 +1054,45 @@ test("TranslationKeyPool fails over to backup key when api() hits caller timeout
   }
 });
 
+test("readConnectionSettings persists multiline customVocabulary up to 1024 chars and rejects oversized values", () => {
+  const local = storage();
+  const defaultsWithVocab = { ...defaults, customVocabulary: "" };
+  const multiline = "CUDA, backpropagation = 反向传播\neigenvalue = 特征值";
+  saveConnectionSettings(local, {
+    ...defaultsWithVocab,
+    customVocabulary: multiline,
+  });
+  const loaded = readConnectionSettings(local, defaultsWithVocab);
+  assert.equal(loaded.customVocabulary, multiline);
+
+  // Exact 1024-character boundary is accepted
+  const exactLimit = "a".repeat(1024);
+  saveConnectionSettings(local, {
+    ...defaultsWithVocab,
+    customVocabulary: exactLimit,
+  });
+  assert.equal(
+    readConnectionSettings(local, defaultsWithVocab).customVocabulary,
+    exactLimit,
+  );
+
+  // 1025-character value is rejected back to default empty string
+  saveConnectionSettings(local, {
+    ...defaultsWithVocab,
+    customVocabulary: "a".repeat(1025),
+  });
+  assert.equal(
+    readConnectionSettings(local, defaultsWithVocab).customVocabulary,
+    "",
+  );
+
+  // Clearing settings resets customVocabulary
+  clearConnectionSettings(local);
+  assert.equal(
+    readConnectionSettings(local, defaultsWithVocab).customVocabulary,
+    "",
+  );
+});
+
+
 

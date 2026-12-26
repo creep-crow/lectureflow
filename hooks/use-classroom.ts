@@ -143,6 +143,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
   retainLocalAudio: boolean;
+  customVocabulary: string;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -160,6 +161,7 @@ export const initialSettings: Settings = {
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
   retainLocalAudio: false,
+  customVocabulary: "",
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -1911,6 +1913,7 @@ export function useClassroom() {
           },
           transcribe: async (audio, previousTranscript) => {
             const s = settingsRef.current;
+            const customVocabulary = s.customVocabulary.trim();
             const result = await api<{ text: string }>(
               "/api/gemini/transcribe",
               {
@@ -1921,13 +1924,20 @@ export function useClassroom() {
                   model: s.chunkModel,
                   classroomId: id,
                   ...(previousTranscript ? { previousTranscript } : {}),
+                  ...(customVocabulary ? { customVocabulary } : {}),
                 }),
               },
             );
             return result.text;
           },
         },
-        { preferredMode: settingsRef.current.mode },
+        (() => {
+          const customVocabulary = settingsRef.current.customVocabulary.trim();
+          return {
+            preferredMode: settingsRef.current.mode,
+            ...(customVocabulary ? { liveOptions: { customVocabulary } } : {}),
+          };
+        })(),
       );
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
@@ -2897,6 +2907,7 @@ export function useClassroom() {
             transcribeConfig: () => ({
               geminiKey: settingsRef.current.geminiKey,
               chunkModel: settingsRef.current.chunkModel,
+              customVocabulary: settingsRef.current.customVocabulary,
             }),
             onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
               const lastOffset = maxSegmentOffset(segmentsRef.current);
