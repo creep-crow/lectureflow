@@ -4,7 +4,7 @@ import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export type PersistedSegment = Pick<
   Segment,
-  "id" | "english" | "chinese" | "offset_ms" | "translation_group"
+  "id" | "english" | "chinese" | "offset_ms" | "translation_group" | "speaker"
 >;
 
 export type PendingJournalEntry = {
@@ -36,7 +36,8 @@ function segmentsEqual(a: PersistedSegment, b: PersistedSegment): boolean {
     a.id !== b.id ||
     a.english !== b.english ||
     a.chinese !== b.chinese ||
-    a.offset_ms !== b.offset_ms
+    a.offset_ms !== b.offset_ms ||
+    (a.speaker ?? null) !== (b.speaker ?? null)
   ) {
     return false;
   }

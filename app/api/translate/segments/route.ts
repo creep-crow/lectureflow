@@ -8,7 +8,7 @@ import {
   HttpError,
   identifier,
 } from "@/lib/server";
-import { TRANSLATION_MODEL } from "@/lib/classroom-types";
+import { SPEAKER_ID_RE, TRANSLATION_MODEL } from "@/lib/classroom-types";
 import {
   validateGroups,
   validateTranslationFidelity,
@@ -44,6 +44,12 @@ export const POST = (req: Request) =>
               .object({
                 id: identifier,
                 text: z.string().trim().min(1).max(12000),
+                speaker: z
+                  .string()
+                  .trim()
+                  .regex(SPEAKER_ID_RE)
+                  .nullable()
+                  .optional(),
               })
               .strict(),
           )

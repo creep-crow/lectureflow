@@ -4,6 +4,9 @@ import {
   formatPreviousTranscript,
   trimOverlap,
   wavBase64,
+  type ChunkTranscriptTurn,
+  type PreviousSpeakerTurn,
+  type TranscribeChunkResponse,
 } from "./gemini-chunks";
 import {
   WebCodecsUnsupportedError,
@@ -1096,6 +1099,7 @@ export type ImportRunResult = {
 
 export type ChunkTranscriptResult = {
   text: string;
+  turns?: ChunkTranscriptTurn[];
   offsetMs: number;
   chunkIndex: number;
   totalChunks: number;
@@ -1113,7 +1117,8 @@ export type TranscribeMediaChunksOptions = {
     audioBase64: string,
     previousTranscript: string | undefined,
     signal?: AbortSignal,
-  ) => Promise<string>;
+    previousSpeakers?: PreviousSpeakerTurn[],
+  ) => Promise<TranscribeChunkResponse>;
   onProgress?: (info: {
     completedChunks: number;
     currentChunk: number;
@@ -1162,6 +1167,7 @@ export async function transcribeMediaChunks(
 
   let lastTranscript = "";
   let overlapAnchor = "";
+  let recentSpeakers: PreviousSpeakerTurn[] = [];
   let completedChunks = 0;
   let emittedCount = 0;
   const knownArrayLength = Array.isArray(chunks) ? chunks.length : undefined;
@@ -1199,8 +1205,10 @@ export async function transcribeMediaChunks(
       const previousTranscript = lastTranscript
         ? formatPreviousTranscript(lastTranscript)
         : undefined;
+      const previousSpeakers =
+        recentSpeakers.length > 0 ? recentSpeakers.slice(-6) : undefined;
 
-      let rawResult: string | undefined;
+      let rawResult: TranscribeChunkResponse | undefined;
       let lastError: unknown;
 
       for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
@@ -1213,7 +1221,12 @@ export async function transcribeMediaChunks(
           };
         }
         try {
-          rawResult = await transcribe(audioBase64, previousTranscript, signal);
+          rawResult = await transcribe(
+            audioBase64,
+            previousTranscript,
+            signal,
+            previousSpeakers,
+          );
           lastError = undefined;
           break;
         } catch (err) {
@@ -1272,18 +1285,75 @@ export async function transcribeMediaChunks(
       }
 
       completedChunks++;
-      const raw = (rawResult ?? "").trim();
-      if (!raw) {
+      const rawText = (
+        typeof rawResult === "string" ? rawResult : (rawResult?.text ?? "")
+      ).trim();
+      const rawTurns =
+        typeof rawResult === "string" || !Array.isArray(rawResult?.turns)
+          ? undefined
+          : rawResult.turns
+              .map((turn) => ({
+                ...(typeof turn.speaker === "string" && turn.speaker.trim()
+                  ? { speaker: turn.speaker.trim() }
+                  : {}),
+                text: typeof turn.text === "string" ? turn.text.trim() : "",
+              }))
+              .filter((turn) => turn.text.length > 0);
+      if (rawTurns && rawTurns.length > 0) {
+        const dedupedTurns: ChunkTranscriptTurn[] = [];
+        for (let idx = 0; idx < rawTurns.length; idx++) {
+          const turn = rawTurns[idx];
+          const text =
+            idx === 0 && chunk.hasOverlap && overlapAnchor
+              ? trimOverlap(overlapAnchor, turn.text)
+              : turn.text;
+          if (text) {
+            dedupedTurns.push({
+              ...(turn.speaker ? { speaker: turn.speaker } : {}),
+              text,
+            });
+          }
+        }
+        const deduped = dedupedTurns.map((t) => t.text).join(" ");
+        if (deduped) {
+          const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
+          lastTranscript = fullRaw;
+          overlapAnchor = fullRaw;
+          for (const turn of dedupedTurns) {
+            if (turn.speaker) {
+              recentSpeakers.push({
+                speaker: turn.speaker,
+                text: turn.text.slice(0, 180),
+              });
+            }
+          }
+          if (recentSpeakers.length > 6) {
+            recentSpeakers = recentSpeakers.slice(-6);
+          }
+          emittedCount++;
+          inOnChunkTranscript = true;
+          await onChunkTranscript?.({
+            text: deduped,
+            turns: dedupedTurns,
+            offsetMs: chunk.offsetMs,
+            chunkIndex: currentChunkNumber,
+            totalChunks,
+          });
+          inOnChunkTranscript = false;
+        } else {
+          overlapAnchor = "";
+        }
+      } else if (!rawText) {
         // Silence invalidates boundary overlap with subsequent speech windows.
         overlapAnchor = "";
       } else {
         const deduped =
           chunk.hasOverlap && overlapAnchor
-            ? trimOverlap(overlapAnchor, raw)
-            : raw;
+            ? trimOverlap(overlapAnchor, rawText)
+            : rawText;
         if (deduped) {
-          lastTranscript = raw;
-          overlapAnchor = raw;
+          lastTranscript = rawText;
+          overlapAnchor = rawText;
           emittedCount++;
           inOnChunkTranscript = true;
           await onChunkTranscript?.({
@@ -1372,6 +1442,8 @@ export type TranscribeGeminiChunkParams = {
   classroomId: string;
   geminiKey?: string;
   previousTranscript?: string;
+  previousSpeakers?: PreviousSpeakerTurn[];
+  diarize?: boolean;
   signal?: AbortSignal;
 };
 
@@ -1394,6 +1466,35 @@ export async function transcribeGeminiChunk(
   return result.text;
 }
 
+export async function transcribeGeminiChunkDiarized(
+  params: TranscribeGeminiChunkParams,
+): Promise<TranscribeChunkResponse> {
+  const result = await api<{ text: string; turns?: ChunkTranscriptTurn[] }>(
+    "/api/gemini/transcribe",
+    {
+      method: "POST",
+      signal: params.signal,
+      headers: params.geminiKey ? { "x-gemini-key": params.geminiKey } : {},
+      body: JSON.stringify({
+        audio: params.audio,
+        model: params.model,
+        classroomId: params.classroomId,
+        diarize: true,
+        ...(params.previousTranscript
+          ? { previousTranscript: params.previousTranscript }
+          : {}),
+        ...(params.previousSpeakers?.length
+          ? { previousSpeakers: params.previousSpeakers }
+          : {}),
+      }),
+    },
+  );
+  if (Array.isArray(result.turns) && result.turns.length > 0) {
+    return result;
+  }
+  return result.text;
+}
+
 export type ImportCounts = {
   savedSegments: number;
   queuedSegments: number;
@@ -1406,6 +1507,7 @@ export type ImportCounts = {
 export type ImportTranscribeConfig = {
   geminiKey?: string;
   chunkModel: string;
+  diarize?: boolean;
 };
 
 export type ChunkedMediaImportSession = {
@@ -1457,7 +1559,9 @@ export type RunChunkedMediaImportOptions = {
   openStream?: typeof openMediaChunkStream;
   primeStream?: typeof primeMediaChunkStream;
   transcribeChunks?: typeof transcribeMediaChunks;
-  transcribeChunk?: typeof transcribeGeminiChunk;
+  transcribeChunk?: (
+    params: TranscribeGeminiChunkParams,
+  ) => Promise<TranscribeChunkResponse>;
 };
 
 const EMPTY_IMPORT_COUNTS: ImportCounts = {
@@ -1608,17 +1712,30 @@ export async function runChunkedMediaImport(
       estimatedTotalChunks: totalChunks,
       sampleRate,
       signal,
-      transcribe: (audio, previousTranscript, reqSignal) => {
+      transcribe: (audio, previousTranscript, reqSignal, previousSpeakers) => {
         const cfg =
           typeof activeSession.transcribeConfig === "function"
             ? activeSession.transcribeConfig()
             : activeSession.transcribeConfig;
+        if (cfg.diarize && !options.transcribeChunk) {
+          return transcribeGeminiChunkDiarized({
+            audio,
+            model: cfg.chunkModel,
+            classroomId: activeSession.classroomId,
+            geminiKey: cfg.geminiKey,
+            previousTranscript,
+            previousSpeakers,
+            diarize: true,
+            signal: reqSignal,
+          });
+        }
         return transcribeChunk({
           audio,
           model: cfg.chunkModel,
           classroomId: activeSession.classroomId,
           geminiKey: cfg.geminiKey,
           previousTranscript,
+          ...(cfg.diarize ? { diarize: true, previousSpeakers } : {}),
           signal: reqSignal,
         });
       },

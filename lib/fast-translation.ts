@@ -168,12 +168,14 @@ function collectRefinementSlice(
   let englishSize = 0;
   let chineseSize = 0;
   let hasDirty = false;
+  const sliceSpeaker = rows[startAnchorIndex]?.speaker ?? "";
   for (let pos = startAnchorIndex; pos < rows.length; ) {
     const unit = rows[pos];
     if (covered.has(unit.id)) {
       pos++;
       continue;
     }
+    if (selected.length > 0 && (unit.speaker ?? "") !== sliceSpeaker) break;
     if (failedRefines?.has(unit.id)) break;
     const unitChinese = unit.chinese || rejectedDrafts?.get(unit.id) || "";
     if (!unitChinese) break;
@@ -368,7 +370,11 @@ export function refinementWindow(
     );
     if (!selected.length || !hasDirty) continue;
     return {
-      fragments: selected.map((r) => ({ id: r.id, text: r.english })),
+      fragments: selected.map((r) => ({
+        id: r.id,
+        text: r.english,
+        ...(r.speaker ? { speaker: r.speaker } : {}),
+      })),
       expected: selected.map((r) => ({
         id: r.id,
         chinese: r.chinese,

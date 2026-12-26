@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
-import type { Segment } from "@/lib/classroom-types";
+import type { Segment, SpeakerLabels } from "@/lib/classroom-types";
 import type {
   ActiveSegmentEdit,
   EditableSegmentField,
@@ -45,6 +45,11 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryEdit,
   onRetranslate,
   onDismissRetranslate,
+  speakerLabels,
+  availableSpeakers,
+  speakerEditable = false,
+  onAssignSpeaker,
+  onRenameSpeaker,
 }: {
   segment: Segment;
   showTranslation: boolean;
@@ -70,6 +75,17 @@ export const TranscriptRow = memo(function TranscriptRow({
   onRetryEdit?: () => void;
   onRetranslate?: () => void;
   onDismissRetranslate?: () => void;
+  speakerLabels?: SpeakerLabels;
+  availableSpeakers?: readonly string[];
+  speakerEditable?: boolean;
+  onAssignSpeaker?: (
+    segment: Segment,
+    speaker: string | null,
+  ) => void | Promise<void>;
+  onRenameSpeaker?: (
+    speakerId: string,
+    label: string,
+  ) => void | Promise<void>;
 }) {
   return (
     <BilingualTranscriptRow
@@ -93,6 +109,11 @@ export const TranscriptRow = memo(function TranscriptRow({
       onRetryEdit={onRetryEdit}
       onRetranslate={onRetranslate}
       onDismissRetranslate={onDismissRetranslate}
+      speakerLabels={speakerLabels}
+      availableSpeakers={availableSpeakers}
+      speakerEditable={speakerEditable}
+      onAssignSpeaker={onAssignSpeaker}
+      onRenameSpeaker={onRenameSpeaker}
     />
   );
 });
@@ -120,6 +141,11 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryEdit,
   onRetranslate,
   onDismissRetranslate,
+  speakerLabels,
+  availableSpeakers,
+  speakerEditable,
+  onAssignSpeaker,
+  onRenameSpeaker,
 }: {
   segment: Segment;
   measureKey: string;
@@ -147,6 +173,17 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   onRetryEdit?: () => void;
   onRetranslate?: () => void;
   onDismissRetranslate?: () => void;
+  speakerLabels?: SpeakerLabels;
+  availableSpeakers?: readonly string[];
+  speakerEditable?: boolean;
+  onAssignSpeaker?: (
+    segment: Segment,
+    speaker: string | null,
+  ) => void | Promise<void>;
+  onRenameSpeaker?: (
+    speakerId: string,
+    label: string,
+  ) => void | Promise<void>;
 }) {
   const refCallback = useCallback(
     (node: HTMLDivElement | null) => {
@@ -177,6 +214,11 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         onRetryEdit={onRetryEdit}
         onRetranslate={onRetranslate}
         onDismissRetranslate={onDismissRetranslate}
+        speakerLabels={speakerLabels}
+        availableSpeakers={availableSpeakers}
+        speakerEditable={speakerEditable}
+        onAssignSpeaker={onAssignSpeaker}
+        onRenameSpeaker={onRenameSpeaker}
       />
     </div>
   );
@@ -204,6 +246,11 @@ export const TranscriptList = memo(function TranscriptList({
   searchQuery,
   scrollTarget = null,
   segmentEditor,
+  speakerLabels,
+  availableSpeakers,
+  speakerEditable = false,
+  onAssignSpeaker,
+  onRenameSpeaker,
 }: {
   segments: Segment[];
   showTranslation: boolean;
@@ -221,6 +268,17 @@ export const TranscriptList = memo(function TranscriptList({
   searchQuery?: string;
   scrollTarget?: TranscriptScrollTarget | null;
   segmentEditor?: SegmentEditorController;
+  speakerLabels?: SpeakerLabels;
+  availableSpeakers?: readonly string[];
+  speakerEditable?: boolean;
+  onAssignSpeaker?: (
+    segment: Segment,
+    speaker: string | null,
+  ) => void | Promise<void>;
+  onRenameSpeaker?: (
+    speakerId: string,
+    label: string,
+  ) => void | Promise<void>;
 }) {
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   const [measuredHeights, setMeasuredHeights] = useState<
@@ -469,6 +527,11 @@ export const TranscriptList = memo(function TranscriptList({
         onRetryEdit={segmentEditor?.retryCommit}
         onRetranslate={segmentEditor?.triggerRetranslate}
         onDismissRetranslate={segmentEditor?.dismissRetranslate}
+        speakerLabels={speakerLabels}
+        availableSpeakers={availableSpeakers}
+        speakerEditable={speakerEditable}
+        onAssignSpeaker={onAssignSpeaker}
+        onRenameSpeaker={onRenameSpeaker}
       />,
     );
   }

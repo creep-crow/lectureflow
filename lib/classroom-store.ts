@@ -17,6 +17,111 @@ import type { TranslationSnapshot } from "./fast-translation";
 
 const MAX_SNIPPETS_PER_CLASSROOM = 3;
 const MAX_SNIPPET_LENGTH = 140;
+const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const MAX_SPEAKER_LABEL_LENGTH = 60;
+const MAX_SPEAKER_LABELS_COUNT = 50;
+
+function sanitizeSpeakerDisplayName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_SPEAKER_LABEL_LENGTH);
+}
+
+function parseSpeakerLabelsJson(raw: unknown): Record<string, string> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const out: Record<string, string> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (count >= MAX_SPEAKER_LABELS_COUNT) break;
+      if (!SPEAKER_ID_RE.test(k)) continue;
+      const clean = sanitizeSpeakerDisplayName(v);
+      if (!clean) continue;
+      out[k] = clean;
+      count++;
+    }
+    return out;
+  }
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    return parseSpeakerLabelsJson(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+type RawClassroom = Omit<Classroom, "speaker_labels"> & {
+  speaker_labels?: string | Record<string, string> | null;
+};
+
+const legacyNoSpeakerColumns = new WeakSet<object>();
+
+function isMissingSpeakerColumnError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
+    msg,
+  );
+}
+
+async function withSpeakerColumnsFallback<T>(
+  d1: D1Database,
+  fn: (withSpeakers: boolean) => Promise<T>,
+): Promise<T> {
+  if (legacyNoSpeakerColumns.has(d1 as unknown as object)) {
+    return fn(false);
+  }
+  try {
+    return await fn(true);
+  } catch (error) {
+    if (isMissingSpeakerColumnError(error)) {
+      legacyNoSpeakerColumns.add(d1 as unknown as object);
+      return fn(false);
+    }
+    throw error;
+  }
+}
+
+function classroomSelectColumns(withSpeakers: boolean): string {
+  return withSpeakers
+    ? "id,title,created_at,notes,speaker_labels,revision,segments_revision"
+    : "id,title,created_at,notes,revision,segments_revision";
+}
+
+function segmentSelectColumns(withSpeakers: boolean): string {
+  return withSpeakers
+    ? "seq,id,offset_ms,english,chinese,translation_group,speaker"
+    : "seq,id,offset_ms,english,chinese,translation_group";
+}
+
+function parseClassroomRow(row: RawClassroom): Classroom {
+  return {
+    id: row.id,
+    title: row.title,
+    created_at: row.created_at,
+    notes: row.notes,
+    speaker_labels: parseSpeakerLabelsJson(row.speaker_labels),
+    revision: row.revision,
+    ...(row.segments_revision !== undefined
+      ? { segments_revision: row.segments_revision }
+      : {}),
+    ...(row.deleted_at !== undefined ? { deleted_at: row.deleted_at } : {}),
+  };
+}
+
+function normalizeSpeakerInput(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "发言人标识无效。");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!SPEAKER_ID_RE.test(trimmed)) {
+    throw new HttpError(400, "发言人标识无效。");
+  }
+  return trimmed;
+}
 
 function isMissingFtsTableError(error: unknown): boolean {
   const message =
@@ -1090,21 +1195,25 @@ export async function listClassrooms(owner: string) {
   ).results;
 }
 export async function classroom(owner: string, id: string) {
-  const row = await db()
-    .prepare(
-      "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
-    )
-    .bind(id, owner)
-    .first<Classroom>();
+  const d1 = db();
+  const row = await withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    d1
+      .prepare(
+        `SELECT ${classroomSelectColumns(withSpeakers)} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+      )
+      .bind(id, owner)
+      .first<RawClassroom>(),
+  );
   if (!row) throw new HttpError(404, "未找到课堂。");
-  return row;
+  return parseClassroomRow(row);
 }
 export async function createClassroom(owner: string, title: string) {
-  const row = {
+  const row: Classroom = {
     id: crypto.randomUUID(),
     title,
     created_at: new Date().toISOString(),
     notes: "",
+    speaker_labels: {},
     revision: 0,
     segments_revision: 0,
   };
@@ -1121,8 +1230,9 @@ export async function createClassroom(owner: string, title: string) {
   );
   return row;
 }
-type RawSegment = Omit<Segment, "translation_group"> & {
+type RawSegment = Omit<Segment, "translation_group" | "speaker"> & {
   translation_group: string | string[];
+  speaker?: string | null;
 };
 const ANALYSES_LIMIT = 100;
 const MAX_TRANSLATION_GROUP_SIZE = 20;
@@ -1163,12 +1273,14 @@ function estimateSegmentRowBytes(row: RawSegment): number {
 }
 
 function parseSegmentRow(s: RawSegment): Segment {
+  const { speaker, ...rest } = s;
   return {
-    ...s,
+    ...rest,
     translation_group:
       typeof s.translation_group === "string"
         ? (JSON.parse(s.translation_group) as string[])
         : s.translation_group,
+    ...(typeof speaker === "string" && speaker.length > 0 ? { speaker } : {}),
   };
 }
 
@@ -1204,6 +1316,9 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  const classroomCols = classroomSelectColumns(withSpeakers);
+  const segmentCols = segmentSelectColumns(withSpeakers);
   const effectiveLimit =
     Number.isFinite(limit) && limit > 0
       ? Math.min(Math.max(1, Math.trunc(limit)), MAX_CLASSROOM_PAGE_LIMIT)
@@ -1218,7 +1333,7 @@ export async function readClassroom(
     if (includeMeta) {
       const classroomStmt = d1
         .prepare(
-          "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+          `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
         )
         .bind(id, owner);
       const analysesStmt = d1
@@ -1227,8 +1342,9 @@ export async function readClassroom(
         )
         .bind(id, owner, ANALYSES_LIMIT);
       const batch = await d1.batch([classroomStmt, analysesStmt]);
-      c = batch[0].results[0] as Classroom | undefined;
-      if (!c) throw new HttpError(404, "未找到课堂。");
+      const rawClassroom = batch[0].results[0] as RawClassroom | undefined;
+      if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+      c = parseClassroomRow(rawClassroom);
       analyses = batch[1].results as Analysis[];
     } else {
       const existsStmt = d1
@@ -1249,7 +1365,7 @@ export async function readClassroom(
       const chunkLimit = Math.min(remaining, SAFE_SEGMENT_QUERY_LIMIT);
       const segmentsStmt = d1
         .prepare(
-          "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+          `SELECT ${segmentCols} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
         )
         .bind(owner, id, currentCursor, chunkLimit + 1);
       let segRows: RawSegment[];
@@ -1257,7 +1373,7 @@ export async function readClassroom(
       if (firstChunk && includeMeta) {
         const classroomStmt = d1
           .prepare(
-            "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+            `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
           )
           .bind(id, owner);
         const analysesStmt = d1
@@ -1270,8 +1386,9 @@ export async function readClassroom(
           segmentsStmt,
           analysesStmt,
         ]);
-        c = batch[0].results[0] as Classroom | undefined;
-        if (!c) throw new HttpError(404, "未找到课堂。");
+        const rawClassroom = batch[0].results[0] as RawClassroom | undefined;
+        if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+        c = parseClassroomRow(rawClassroom);
         segRows = batch[1].results as RawSegment[];
         analyses = batch[2].results as Analysis[];
       } else {
@@ -1315,7 +1432,7 @@ export async function readClassroom(
         .bind(id, owner);
       const extraStmt = d1
         .prepare(
-          "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+          `SELECT ${segmentCols} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
         )
         .bind(owner, id, lastSeq, remainder.length + 1);
       const [existsRes, extraRes] = await d1.batch([existsStmt, extraStmt]);
@@ -1346,6 +1463,7 @@ export async function readClassroom(
     segments,
     nextCursor,
   };
+  });
 }
 export async function readClassroomPoll(
   owner: string,
@@ -1421,6 +1539,37 @@ export async function saveNotes(
     );
   return classroom(owner, id);
 }
+export async function saveSpeakerLabels(
+  owner: string,
+  id: string,
+  speakerLabels: Record<string, string>,
+  revision: number,
+) {
+  await classroom(owner, id);
+  const entries = Object.entries(speakerLabels);
+  if (entries.length > MAX_SPEAKER_LABELS_COUNT) {
+    throw new HttpError(400, "发言人标签数量超出上限。");
+  }
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (!SPEAKER_ID_RE.test(key)) {
+      throw new HttpError(400, "发言人标识无效。");
+    }
+    const clean = sanitizeSpeakerDisplayName(value);
+    if (!clean) continue;
+    sanitized[key] = clean;
+  }
+  const result = await db()
+    .prepare(
+      "UPDATE classrooms SET speaker_labels=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
+    )
+    .bind(JSON.stringify(sanitized), id, owner, revision)
+    .run();
+  if (!result.meta.changes) {
+    throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  }
+  return classroom(owner, id);
+}
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   const existing = await classroom(owner, id);
   if (!rows.length) {
@@ -1436,13 +1585,35 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       english: s.english,
       chinese:
         s.translation_group?.length || !s.chinese.trim() ? "" : s.chinese,
+      speaker: normalizeSpeakerInput(s.speaker),
     })),
   );
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
   const grouped = rows.filter((row) => row.translation_group?.length);
   if (!grouped.length) {
     const insertStmt = d1
       .prepare(
-        `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
+        withSpeakers
+          ? `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,speaker)
+        SELECT
+          json_extract(value,'$.id'),
+          ?,
+          ?,
+          json_extract(value,'$.offset_ms'),
+          json_extract(value,'$.english'),
+          json_extract(value,'$.chinese'),
+          json_extract(value,'$.speaker')
+        FROM json_each(?)
+        WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
+        ON CONFLICT(id) DO UPDATE SET
+          chinese=CASE
+            WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+            THEN excluded.chinese
+            ELSE segments.chinese
+          END,
+          speaker=COALESCE(segments.speaker, excluded.speaker)
+        WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`
+          : `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
         SELECT
           json_extract(value,'$.id'),
           ?,
@@ -1504,7 +1675,9 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   const lookupIds = [...new Set([...rows.map((row) => row.id), ...claimed])];
   const existingRows = await d1
     .prepare(
-      "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
+      withSpeakers
+        ? "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id,speaker FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq"
+        : "SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq",
     )
     .bind(JSON.stringify(lookupIds))
     .all<{
@@ -1515,6 +1688,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       english: string;
       translation_group: string;
       translation_anchor_id: string | null;
+      speaker?: string | null;
     }>();
   const allExistingIds = new Set(existingRows.results.map((r) => r.id));
   const existingById = new Map(
@@ -1580,6 +1754,19 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         if (newIndexes[0] !== 0)
           throw new HttpError(400, "翻译只能合并相邻原文片段。");
         mustBeLastSeqs.push(existingSeqs.at(-1)!);
+      }
+    }
+    const anchorSpeaker =
+      existingById.get(ids[0])?.speaker ??
+      normalizeSpeakerInput(incomingById.get(ids[0])?.speaker) ??
+      "";
+    for (const memberId of ids.slice(1)) {
+      const memberSpeaker =
+        existingById.get(memberId)?.speaker ??
+        normalizeSpeakerInput(incomingById.get(memberId)?.speaker) ??
+        "";
+      if (memberSpeaker !== anchorSpeaker) {
+        throw new HttpError(400, "翻译分组不能跨发言人合并。");
       }
     }
     const groupJson = JSON.stringify(ids);
@@ -1678,7 +1865,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           json_extract(value,'$.id') AS id,
           json_extract(value,'$.offset_ms') AS offset_ms,
           json_extract(value,'$.english') AS english,
-          json_extract(value,'$.chinese') AS chinese
+          json_extract(value,'$.chinese') AS chinese,
+          json_extract(value,'$.speaker') AS speaker
         FROM json_each(?)
       ),
       updates AS (
@@ -1727,7 +1915,21 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         )
         ${insertTailGuardSql}
       )
-      INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
+      ${
+        withSpeakers
+          ? `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,speaker)
+      SELECT inc.id, ?, ?, inc.offset_ms, inc.english, inc.chinese, inc.speaker
+      FROM incoming AS inc
+      WHERE EXISTS (SELECT 1 FROM permitted)
+      ON CONFLICT(id) DO UPDATE SET
+        chinese=CASE
+          WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
+          THEN excluded.chinese
+          ELSE segments.chinese
+        END,
+        speaker=COALESCE(segments.speaker, excluded.speaker)
+      WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`
+          : `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
       SELECT inc.id, ?, ?, inc.offset_ms, inc.english, inc.chinese
       FROM incoming AS inc
       WHERE EXISTS (SELECT 1 FROM permitted)
@@ -1737,7 +1939,8 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           THEN excluded.chinese
           ELSE segments.chinese
         END
-      WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`,
+      WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`
+      }`,
     )
     .bind(...insertParams);
   const updateStmt = d1
@@ -1828,6 +2031,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
     | undefined;
   if (!revRow) throw new HttpError(404, "未找到课堂。");
   return { saved: rows.length, segments_revision: revRow.segments_revision };
+  });
 }
 /** Atomically replace a whole translated window only if its previous contents still match. */
 export async function refineTranslations(
@@ -1855,9 +2059,10 @@ export async function refineTranslations(
   }
   const d1 = db();
   const placeholders = ids.map(() => "?").join(",");
-  const joined = await d1
-    .prepare(
-      `SELECT
+  const joined = await withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    d1
+      .prepare(
+        `SELECT
         c.id AS classroom_id,
         c.segments_revision AS segments_revision,
         s.id,
@@ -1865,7 +2070,7 @@ export async function refineTranslations(
         s.english,
         s.chinese,
         s.translation_group,
-        s.translation_anchor_id
+        s.translation_anchor_id${withSpeakers ? ",\n        s.speaker" : ""}
       FROM classrooms AS c
       LEFT JOIN segments AS s
         ON +s.classroom_id=c.id
@@ -1873,18 +2078,20 @@ export async function refineTranslations(
         AND s.id IN (${placeholders})
       WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
       ORDER BY s.seq`,
-    )
-    .bind(...ids, id, owner)
-    .all<{
-      classroom_id: string;
-      segments_revision: number;
-      id: string | null;
-      seq: number | null;
-      english: string | null;
-      chinese: string | null;
-      translation_group: string | null;
-      translation_anchor_id: string | null;
-    }>();
+      )
+      .bind(...ids, id, owner)
+      .all<{
+        classroom_id: string;
+        segments_revision: number;
+        id: string | null;
+        seq: number | null;
+        english: string | null;
+        chinese: string | null;
+        translation_group: string | null;
+        translation_anchor_id: string | null;
+        speaker?: string | null;
+      }>(),
+  );
   if (!joined.results.length) throw new HttpError(404, "未找到课堂。");
   const sources = joined.results.filter(
     (
@@ -1898,6 +2105,7 @@ export async function refineTranslations(
       chinese: string;
       translation_group: string;
       translation_anchor_id: string | null;
+      speaker: string | null;
     } => r.id !== null && r.seq !== null,
   );
   if (
@@ -1905,6 +2113,15 @@ export async function refineTranslations(
     sources.some((r, i) => r.id !== ids[i])
   )
     throw new HttpError(409, "原文尚未同步或已更新，请重试整理。");
+  const speakerById = new Map(sources.map((r) => [r.id, r.speaker ?? ""]));
+  for (const g of groups) {
+    const firstSpeaker = speakerById.get(g.ids[0]) ?? "";
+    for (const memberId of g.ids.slice(1)) {
+      if ((speakerById.get(memberId) ?? "") !== firstSpeaker) {
+        throw new HttpError(400, "翻译分组不能跨发言人合并。");
+      }
+    }
+  }
   const between = await d1
     .prepare(
       "SELECT COUNT(*) AS n FROM segments WHERE classroom_id=? AND owner=? AND seq BETWEEN ? AND ?",
@@ -2061,19 +2278,23 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  const classroomCols = classroomSelectColumns(withSpeakers);
+  const segmentCols = segmentSelectColumns(withSpeakers);
   const classroomStmt = d1
     .prepare(
-      "SELECT id,title,created_at,notes,revision,segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
     )
     .bind(id, owner);
   const firstSegmentsStmt = d1
     .prepare(
-      "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+      `SELECT ${segmentCols} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
     )
     .bind(owner, id, 0, SAFE_SEGMENT_QUERY_LIMIT + 1);
   const firstBatch = await d1.batch([classroomStmt, firstSegmentsStmt]);
-  const c = firstBatch[0].results[0] as Classroom | undefined;
-  if (!c) throw new HttpError(404, "未找到课堂。");
+  const rawClassroom = firstBatch[0].results[0] as RawClassroom | undefined;
+  if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+  const c = parseClassroomRow(rawClassroom);
 
   const segments: Segment[] = [];
   let rawRows = firstBatch[1].results as RawSegment[];
@@ -2097,7 +2318,7 @@ export async function readClassroomTranscriptForSummary(
       .bind(id, owner);
     const nextSegmentsStmt = d1
       .prepare(
-        "SELECT seq,id,offset_ms,english,chinese,translation_group FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?",
+        `SELECT ${segmentCols} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
       )
       .bind(owner, id, cursor, SAFE_SEGMENT_QUERY_LIMIT + 1);
     const nextBatch = await d1.batch([existsStmt, nextSegmentsStmt]);
@@ -2108,10 +2329,12 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
+  });
 }
 export type UpdateSegmentInput = {
-  english: string;
-  chinese: string;
+  english?: string;
+  chinese?: string;
+  speaker?: string | null;
   expected_segments_revision?: number;
   expected_english?: string;
   expected_chinese?: string;
@@ -2129,20 +2352,29 @@ export async function updateSegment(
   segmentId: string,
   input: UpdateSegmentInput,
 ): Promise<UpdateSegmentResult> {
-  const nextEnglish = input.english.trim();
-  const nextChinese = input.chinese;
-  if (nextEnglish.length < 1 || nextEnglish.length > 12000) {
-    throw new HttpError(400, "英文原文长度须在 1 到 12000 字符之间。");
+  const updatingText =
+    input.english !== undefined || input.chinese !== undefined;
+  const updatingSpeaker = input.speaker !== undefined;
+  if (!updatingText && !updatingSpeaker) {
+    throw new HttpError(400, "缺少要更新的字段。");
   }
-  if (nextChinese.length > 16000) {
-    throw new HttpError(400, "中文译文长度不能超过 16000 字符。");
+  if (updatingText && (input.english === undefined || input.chinese === undefined)) {
+    throw new HttpError(400, "更新转写文本时必须同时提供英文原文和中文译文。");
   }
+  const nextSpeaker = updatingSpeaker
+    ? normalizeSpeakerInput(input.speaker)
+    : undefined;
 
   const c = await classroom(owner, id);
   const d1 = db();
+  const withSpeakers = !legacyNoSpeakerColumns.has(d1 as unknown as object);
   const target = await d1
     .prepare(
-      `SELECT seq,id,offset_ms,english,chinese,translation_group,translation_anchor_id
+      withSpeakers
+        ? `SELECT seq,id,offset_ms,english,chinese,translation_group,translation_anchor_id,speaker
+      FROM segments
+      WHERE id=? AND classroom_id=? AND owner=?`
+        : `SELECT seq,id,offset_ms,english,chinese,translation_group,translation_anchor_id
       FROM segments
       WHERE id=? AND classroom_id=? AND owner=?`,
     )
@@ -2184,6 +2416,84 @@ export async function updateSegment(
       ? parsedTarget.translation_group
       : [];
   const followerIds = groupIds.length > 1 ? groupIds.slice(1) : [];
+
+  // Speaker-only update: update speaker on anchor and all followers without altering text or FTS.
+  if (!updatingText && updatingSpeaker) {
+    const targetIds = [target.id, ...followerIds];
+    const expectedRevParam =
+      input.expected_segments_revision !== undefined
+        ? input.expected_segments_revision
+        : null;
+    const currentGroupJson =
+      typeof target.translation_group === "string"
+        ? target.translation_group
+        : JSON.stringify(target.translation_group ?? []);
+    const speakerStmt = d1
+      .prepare(
+        `WITH permitted AS MATERIALIZED (
+          SELECT 1
+          FROM classrooms AS c
+          JOIN segments AS a
+            ON a.id=? AND a.classroom_id=c.id AND a.owner=c.owner
+          WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
+            AND (? IS NULL OR c.segments_revision=?)
+            AND (a.translation_anchor_id IS NULL OR a.translation_anchor_id=a.id)
+            AND a.translation_group=?
+        )
+        UPDATE segments
+        SET speaker=?
+        WHERE id IN (SELECT value FROM json_each(?))
+          AND +classroom_id=? AND +owner=?
+          AND EXISTS (SELECT 1 FROM permitted)`,
+      )
+      .bind(
+        target.id,
+        id,
+        owner,
+        expectedRevParam,
+        expectedRevParam,
+        currentGroupJson,
+        nextSpeaker ?? null,
+        JSON.stringify(targetIds),
+        id,
+        owner,
+      );
+    const bumpRevStmt = d1
+      .prepare(
+        "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>=1",
+      )
+      .bind(id, owner);
+    const [updateResult] = await d1.batch([speakerStmt, bumpRevStmt]);
+    if (updateResult.meta.changes < 1) {
+      throw new HttpError(
+        409,
+        "课堂转写已在其他窗口更新，请刷新后重试保存。",
+      );
+    }
+    const updatedClassroom = await classroom(owner, id);
+    return {
+      segment: {
+        seq: parsedTarget.seq,
+        id: parsedTarget.id,
+        offset_ms: parsedTarget.offset_ms,
+        english: parsedTarget.english,
+        chinese: parsedTarget.chinese,
+        translation_group: parsedTarget.translation_group,
+        ...(nextSpeaker ? { speaker: nextSpeaker } : {}),
+      },
+      cleared_segment_ids: [],
+      segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,
+    };
+  }
+
+  const nextEnglish = input.english!.trim();
+  const nextChinese = input.chinese!;
+  if (nextEnglish.length < 1 || nextEnglish.length > 12000) {
+    throw new HttpError(400, "英文原文长度须在 1 到 12000 字符之间。");
+  }
+  if (nextChinese.length > 16000) {
+    throw new HttpError(400, "中文译文长度不能超过 16000 字符。");
+  }
 
   let currentDisplayedEnglish = target.english;
   const expectedMemberEnglish: { id: string; english: string }[] = [
@@ -2242,18 +2552,26 @@ export async function updateSegment(
 
   const normalizedFollowers =
     expectedMemberEnglish.length > 1 ? followerIds : [];
+  const updateSpeakerFlag = updatingSpeaker ? 1 : 0;
+  const resolvedSpeaker = updatingSpeaker
+    ? (nextSpeaker ?? null)
+    : (target.speaker ?? null);
   const desired = [
     {
       id: target.id,
       english: nextEnglish,
       chinese: nextChinese,
       update_chinese: 1,
+      update_speaker: updateSpeakerFlag,
+      speaker: resolvedSpeaker,
     },
     ...normalizedFollowers.map((fid) => ({
       id: fid,
       english: "",
       chinese: "",
       update_chinese: 0,
+      update_speaker: updateSpeakerFlag,
+      speaker: resolvedSpeaker,
     })),
   ];
 
@@ -2276,7 +2594,9 @@ export async function updateSegment(
           json_extract(value,'$.id') AS id,
           json_extract(value,'$.english') AS english,
           json_extract(value,'$.chinese') AS chinese,
-          json_extract(value,'$.update_chinese') AS update_chinese
+          json_extract(value,'$.update_chinese') AS update_chinese,
+          json_extract(value,'$.update_speaker') AS update_speaker,
+          json_extract(value,'$.speaker') AS speaker
         FROM json_each(?)
       ),
       expected_members AS (
@@ -2309,7 +2629,11 @@ export async function updateSegment(
       UPDATE segments
       SET
         english=d.english,
-        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END
+        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${
+          withSpeakers
+            ? ",\n        speaker=CASE WHEN d.update_speaker=1 THEN d.speaker ELSE segments.speaker END"
+            : ""
+        }
       FROM desired AS d
       WHERE segments.id=d.id
         AND +segments.classroom_id=?
@@ -2368,6 +2692,7 @@ export async function updateSegment(
       english: nextEnglish,
       chinese: nextChinese,
       translation_group: parsedTarget.translation_group,
+      ...(resolvedSpeaker ? { speaker: resolvedSpeaker } : {}),
     },
     cleared_segment_ids: normalizedFollowers,
     segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,

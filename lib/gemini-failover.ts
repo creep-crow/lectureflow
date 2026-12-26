@@ -1,5 +1,10 @@
 import { sleepUntilAbort } from "./abortable-sleep";
-import { GeminiChunks, type GeminiChunksOptions } from "./gemini-chunks";
+import {
+  GeminiChunks,
+  type GeminiChunksOptions,
+  type PreviousSpeakerTurn,
+  type TranscribeChunkResponse,
+} from "./gemini-chunks";
 import {
   GeminiLive,
   type GeminiLiveOptions,
@@ -36,8 +41,12 @@ export type GeminiFailoverCallbacks = {
   token: (
     signal?: AbortSignal,
   ) => Promise<{ token: string; model: string; config: unknown }>;
-  transcribe: (audio: string, previousTranscript?: string) => Promise<string>;
-  onFinal: (text: string, at?: number) => void;
+  transcribe: (
+    audio: string,
+    previousTranscript?: string,
+    previousSpeakers?: PreviousSpeakerTurn[],
+  ) => Promise<TranscribeChunkResponse>;
+  onFinal: (text: string, at?: number, speaker?: string) => void;
   onInterim: (text: string) => void;
   onState: (s: "connecting" | "live" | "reconnecting" | "stopped") => void;
   onLevel: (n: number) => void;
@@ -60,7 +69,7 @@ export type GeminiFailoverOptions = {
 const DEFAULT_PROBE_INTERVALS_MS = [15000, 30000, 60000, 120000, 240000];
 const DEFAULT_MAX_PROBES = 5;
 
-type BufferedFinal = { text: string; at?: number };
+type BufferedFinal = { text: string; at?: number; speaker?: string };
 
 type DrainBarrier = {
   kind: "chunks";
@@ -223,9 +232,14 @@ export class GeminiFailoverController {
     this.flushOutputQueue();
   }
 
-  private enqueueChunksFinal(chunks: GeminiChunks, text: string, at?: number) {
+  private enqueueChunksFinal(
+    chunks: GeminiChunks,
+    text: string,
+    at?: number,
+    speaker?: string,
+  ) {
     if (this.outputQueue.length === 0) {
-      this.callbacks.onFinal(text, at);
+      this.callbacks.onFinal(text, at, speaker);
       return;
     }
     const stage = this.outputQueue.find(
@@ -233,7 +247,7 @@ export class GeminiFailoverController {
         entry.kind === "chunks" && entry.instance === chunks,
     );
     if (!stage) return;
-    stage.finals.push({ text, at });
+    stage.finals.push({ text, at, speaker });
     this.flushOutputQueue();
   }
 
@@ -329,7 +343,7 @@ export class GeminiFailoverController {
         const finals = head.finals;
         head.finals = [];
         for (const item of finals) {
-          this.callbacks.onFinal(item.text, item.at);
+          this.callbacks.onFinal(item.text, item.at, item.speaker);
           if (this.isDisposed()) {
             this.outputQueue = [];
             return;
@@ -443,7 +457,7 @@ export class GeminiFailoverController {
     const chunks = new GeminiChunks(
       {
         transcribe: this.callbacks.transcribe,
-        onFinal: (text, at) => {
+        onFinal: (text, at, speaker) => {
           if (
             this.state === "disposed" ||
             (this.activeChunks !== chunks &&
@@ -452,7 +466,7 @@ export class GeminiFailoverController {
           ) {
             return;
           }
-          this.enqueueChunksFinal(chunks, text, at);
+          this.enqueueChunksFinal(chunks, text, at, speaker);
         },
         onInterim: (text) => {
           if (

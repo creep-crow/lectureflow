@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
 import { saveSegments } from "@/lib/classroom-store";
+import { SPEAKER_ID_RE } from "@/lib/classroom-types";
+const speakerId = z.string().regex(SPEAKER_ID_RE);
 const schema = z
   .object({
     segments: z
@@ -13,6 +15,7 @@ const schema = z
             chinese: z.string().max(16000),
             // Empty means an initial translation has not been grouped yet.
             translation_group: z.array(identifier).max(20).optional(),
+            speaker: speakerId.nullable().optional(),
           })
           .strict(),
       )

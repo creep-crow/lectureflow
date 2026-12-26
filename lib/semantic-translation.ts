@@ -1,4 +1,4 @@
-export type Fragment = { id: string; text: string };
+export type Fragment = { id: string; text: string; speaker?: string | null };
 export type TranslationGroup = { ids: string[]; translation: string };
 
 /** Validate exact, ordered coverage of a prefix. The model never rewrites English. */
@@ -15,9 +15,18 @@ export function validateGroups(
       group.translation.length > 16000
     )
       throw new Error("无效的语义翻译结果。");
-    for (const id of group.ids) {
-      if (fragments[consumed]?.id !== id)
+    let groupSpeaker: string | null = null;
+    for (let i = 0; i < group.ids.length; i++) {
+      const id = group.ids[i];
+      const fragment = fragments[consumed];
+      if (fragment?.id !== id)
         throw new Error("断句结果遗漏或重复了原文，请重试。");
+      const fragSpeaker = fragment.speaker ?? "";
+      if (i === 0) {
+        groupSpeaker = fragSpeaker;
+      } else if (fragSpeaker !== groupSpeaker) {
+        throw new Error("翻译分组不能跨发言人合并。");
+      }
       consumed++;
     }
   }
@@ -2184,6 +2193,7 @@ export function validateTranslationFidelity(
 type GroupedCacheEntry = {
   members: object[];
   englishParts: string[];
+  speaker: string;
   result: object;
 };
 
@@ -2196,6 +2206,7 @@ export function displaySegments<
     english: string;
     chinese: string;
     translation_group?: string[];
+    speaker?: string | null;
   },
 >(rows: T[]): T[] {
   const byId = new Map<string, T>();
@@ -2203,18 +2214,22 @@ export function displaySegments<
     byId.set(rows[i].id, rows[i]);
   }
   const covered = new Set<string>();
+  const validAnchorIds = new Set<string>();
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const ids = row.translation_group;
     if (!ids?.length || ids[0] !== row.id) continue;
-    let allPresent = true;
+    const anchorSpeaker = row.speaker ?? "";
+    let allPresentAndSameSpeaker = true;
     for (let k = 0; k < ids.length; k++) {
-      if (!byId.has(ids[k])) {
-        allPresent = false;
+      const member = byId.get(ids[k]);
+      if (!member || (member.speaker ?? "") !== anchorSpeaker) {
+        allPresentAndSameSpeaker = false;
         break;
       }
     }
-    if (allPresent) {
+    if (allPresentAndSameSpeaker) {
+      validAnchorIds.add(row.id);
       for (let k = 1; k < ids.length; k++) covered.add(ids[k]);
     }
   }
@@ -2223,7 +2238,7 @@ export function displaySegments<
     const row = rows[i];
     if (covered.has(row.id)) continue;
     const ids = row.translation_group;
-    if (!ids?.length || ids[0] !== row.id) {
+    if (!ids?.length || ids[0] !== row.id || !validAnchorIds.has(row.id)) {
       result.push(row);
       continue;
     }
@@ -2232,10 +2247,11 @@ export function displaySegments<
       continue;
     }
     const members: T[] = [];
+    const anchorSpeaker = row.speaker ?? "";
     let allPresent = true;
     for (let k = 0; k < ids.length; k++) {
       const member = byId.get(ids[k]);
-      if (!member) {
+      if (!member || (member.speaker ?? "") !== anchorSpeaker) {
         allPresent = false;
         break;
       }
@@ -2246,7 +2262,11 @@ export function displaySegments<
       continue;
     }
     const cached = groupedRowCache.get(row);
-    if (cached && cached.members.length === members.length) {
+    if (
+      cached &&
+      cached.members.length === members.length &&
+      cached.speaker === anchorSpeaker
+    ) {
       let unchanged = true;
       for (let k = 0; k < members.length; k++) {
         if (
@@ -2267,7 +2287,12 @@ export function displaySegments<
       ...row,
       english: joinEnglishFragments(englishParts),
     };
-    groupedRowCache.set(row, { members, englishParts, result: grouped });
+    groupedRowCache.set(row, {
+      members,
+      englishParts,
+      speaker: anchorSpeaker,
+      result: grouped,
+    });
     result.push(grouped);
   }
   return result;

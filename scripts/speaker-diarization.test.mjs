@@ -1,0 +1,671 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function transpileToDataUrl(source, replacements = {}) {
+  let js = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  for (const [specifier, url] of Object.entries(replacements)) {
+    js = js
+      .replaceAll(`"${specifier}"`, JSON.stringify(url))
+      .replaceAll(`'${specifier}'`, JSON.stringify(url));
+  }
+  return "data:text/javascript;base64," + Buffer.from(js).toString("base64");
+}
+
+function createD1Adapter(sqlite) {
+  function prepare(sql) {
+    return {
+      _sql: sql,
+      _params: [],
+      bind(...params) {
+        this._params = params;
+        return this;
+      },
+      async first() {
+        const row = sqlite.prepare(this._sql).get(...this._params);
+        return row ?? null;
+      },
+      async all() {
+        const results = sqlite.prepare(this._sql).all(...this._params);
+        return { results };
+      },
+      async run() {
+        const info = sqlite.prepare(this._sql).run(...this._params);
+        return { meta: { changes: Number(info.changes) } };
+      },
+    };
+  }
+  return {
+    prepare,
+    async batch(stmts) {
+      const results = [];
+      sqlite.exec("BEGIN");
+      try {
+        for (const s of stmts) {
+          const isWrite = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(
+            s._sql,
+          );
+          if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+            results.push({ results: sqlite.prepare(s._sql).all(...s._params) });
+          } else {
+            const info = sqlite.prepare(s._sql).run(...s._params);
+            results.push({ meta: { changes: Number(info.changes) } });
+          }
+        }
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+      return results;
+    },
+  };
+}
+
+async function applyMigrations(sqlite, upToPrefix) {
+  const dir = path.join(root, "drizzle");
+  const files = (await readdir(dir))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    if (upToPrefix && file > upToPrefix) break;
+    const sql = await readFile(path.join(dir, file), "utf8");
+    const statements = sql
+      .split("--> statement-breakpoint")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const stmt of statements) {
+      sqlite.exec(stmt);
+    }
+  }
+}
+
+let activeDb;
+
+async function loadModules() {
+  const typesSrc = await readFile(path.join(root, "lib/classroom-types.ts"), "utf8");
+  const typesUrl = transpileToDataUrl(typesSrc);
+
+  const semanticSrc = await readFile(path.join(root, "lib/semantic-translation.ts"), "utf8");
+  const semanticUrl = transpileToDataUrl(semanticSrc);
+
+  const resilienceSrc = await readFile(path.join(root, "lib/gemini-resilience.ts"), "utf8");
+  const resilienceUrl = transpileToDataUrl(resilienceSrc);
+
+  const abortSrc = await readFile(path.join(root, "lib/abortable-sleep.ts"), "utf8");
+  const abortUrl = transpileToDataUrl(abortSrc);
+
+  const retryAfterSrc = await readFile(path.join(root, "lib/retry-after.ts"), "utf8");
+  const retryAfterUrl = transpileToDataUrl(retryAfterSrc);
+
+  const noopStubUrl = transpileToDataUrl(`
+    export class WebCodecsUnsupportedError extends Error {}
+    export function runStreamingDecode() {}
+    export function probeMediaDuration() {}
+    export function scanContainerDecodedBounds() {}
+    export function scanMp3DecodedBounds() {}
+    export class BoundedPcmChunker {}
+    export class StreamingResampler {}
+    export class MicCapture {}
+    export function bytesToBase64(bytes) { return Buffer.from(bytes).toString("base64"); }
+    export function estimateChunkCount() { return 0; }
+    export function float32ToInt16PcmBytes() { return new Uint8Array(0); }
+    export function resolveChunkWindow() { return { chunkSamples: 16000, overlapSamples: 0 }; }
+    export function computeBackoffDelay() { return 10; }
+    export function isAuthFailure() { return false; }
+    export function isRetryableGeminiError() { return false; }
+    export function mapMicError(e) { return e; }
+  `);
+
+  const chunksSrc = await readFile(path.join(root, "lib/gemini-chunks.ts"), "utf8");
+  const chunksUrl = transpileToDataUrl(chunksSrc, {
+    "./abortable-sleep": abortUrl,
+    "./gemini-resilience": resilienceUrl,
+    "./mic-capture": noopStubUrl,
+    "./retry-after": retryAfterUrl,
+  });
+
+  const fastSrc = await readFile(path.join(root, "lib/fast-translation.ts"), "utf8");
+  const fastUrl = transpileToDataUrl(fastSrc, {
+    "./semantic-translation": semanticUrl,
+    "./retry-after": retryAfterUrl,
+  });
+
+  const pollingSrc = await readFile(path.join(root, "lib/classroom-polling.ts"), "utf8");
+  const pollingUrl = transpileToDataUrl(pollingSrc);
+
+  const clientSrc = await readFile(path.join(root, "lib/classroom-client.ts"), "utf8");
+  const clientUrl = transpileToDataUrl(clientSrc, {
+    "./abortable-sleep": abortUrl,
+    "./classroom-types": typesUrl,
+    "./classroom-polling": pollingUrl,
+    "./semantic-translation": semanticUrl,
+  });
+
+  const mediaSrc = await readFile(path.join(root, "lib/media-import.ts"), "utf8");
+  const mediaUrl = transpileToDataUrl(mediaSrc, {
+    "./abortable-sleep": abortUrl,
+    "./classroom-client": clientUrl,
+    "./gemini-chunks": chunksUrl,
+    "./gemini-resilience": resilienceUrl,
+    "./media-decode-engine": noopStubUrl,
+    "./media-demuxer": noopStubUrl,
+    "./media-stream-processor": noopStubUrl,
+    "./mic-capture": noopStubUrl,
+    "./retry-after": retryAfterUrl,
+  });
+
+  globalThis.__TEST_SPEAKER_DB__ = () => activeDb;
+  const serverUrl = transpileToDataUrl(`
+    export class HttpError extends Error {
+      constructor(status, message) { super(message); this.status = status; }
+    }
+    export function db() { return globalThis.__TEST_SPEAKER_DB__(); }
+  `);
+  const storeSrc = await readFile(path.join(root, "lib/classroom-store.ts"), "utf8");
+  const storeUrl = transpileToDataUrl(storeSrc, {
+    "./server": serverUrl,
+    "./semantic-translation": semanticUrl,
+  });
+
+  const [types, semantic, resilience, fast, client, media, store] =
+    await Promise.all([
+      import(typesUrl),
+      import(semanticUrl),
+      import(resilienceUrl),
+      import(fastUrl),
+      import(clientUrl),
+      import(mediaUrl),
+      import(storeUrl),
+    ]);
+
+  return { types, semantic, resilience, fast, client, media, store };
+}
+
+test("migration 0010 upgrades a 0009 DB cleanly and preserves legacy classrooms without speaker metadata", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite, "0009_fts_grouped_segments.sql");
+  activeDb = createD1Adapter(sqlite);
+
+  const created = await store.createClassroom("u1", "Legacy Lecture");
+  await store.saveSegments("u1", created.id, [
+    {
+      id: "seg-legacy-1",
+      offset_ms: 1000,
+      english: "Welcome to week one.",
+      chinese: "欢迎来到第一周。",
+      translation_group: [],
+    },
+  ]);
+
+  // Apply 0010 migration on top of populated 0009 database
+  const sql0010 = await readFile(
+    path.join(root, "drizzle/0010_speaker_diarization.sql"),
+    "utf8",
+  );
+  for (const stmt of sql0010
+    .split("--> statement-breakpoint")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    sqlite.exec(stmt);
+  }
+
+  // Fresh D1 wrapper so weakset cache treats post-0010 DB as migrated
+  activeDb = createD1Adapter(sqlite);
+  const loaded = await store.readClassroom("u1", created.id);
+  assert.deepEqual(loaded.classroom.speaker_labels, {});
+  assert.equal(loaded.segments.length, 1);
+  assert.equal(loaded.segments[0].speaker, undefined);
+  assert.equal("speaker" in loaded.segments[0], false);
+});
+
+test("classroom-store persists speaker IDs, enforces cross-speaker merge rejection, supports speaker reassignment and global speaker_labels with 409", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  const c = await store.createClassroom("u1", "Seminar");
+
+  // Save segments with speakers
+  const saved = await store.saveSegments("u1", c.id, [
+    {
+      id: "s1",
+      offset_ms: 0,
+      english: "Let us begin.",
+      chinese: "我们开始吧。",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "s2",
+      offset_ms: 5000,
+      english: "I have a question.",
+      chinese: "我有一个问题。",
+      translation_group: [],
+      speaker: "speaker_2",
+    },
+  ]);
+  assert.equal(saved.saved, 2);
+
+  // Reject invalid speaker ID
+  await assert.rejects(
+    () =>
+      store.saveSegments("u1", c.id, [
+        {
+          id: "s-bad",
+          offset_ms: 8000,
+          english: "Bad speaker.",
+          chinese: "",
+          translation_group: [],
+          speaker: "speaker with spaces!",
+        },
+      ]),
+    (err) => err.status === 400,
+  );
+
+  // Reject cross-speaker merge in saveSegments
+  await assert.rejects(
+    () =>
+      store.saveSegments("u1", c.id, [
+        {
+          id: "s1",
+          offset_ms: 0,
+          english: "Let us begin.",
+          chinese: "合并翻译",
+          translation_group: ["s1", "s2"],
+          speaker: "speaker_1",
+        },
+        {
+          id: "s2",
+          offset_ms: 5000,
+          english: "I have a question.",
+          chinese: "",
+          translation_group: ["s1", "s2"],
+          speaker: "speaker_2",
+        },
+      ]),
+    (err) => err.status === 400,
+  );
+
+  // Reject cross-speaker merge in refineTranslations
+  await assert.rejects(
+    () =>
+      store.refineTranslations(
+        "u1",
+        c.id,
+        [
+          { id: "s1", english: "Let us begin.", chinese: "我们开始吧。", translation_group: [] },
+          { id: "s2", english: "I have a question.", chinese: "我有一个问题。", translation_group: [] },
+        ],
+        [{ ids: ["s1", "s2"], translation: "跨发言人合并" }],
+      ),
+    (err) => err.status === 400,
+  );
+
+  // Speaker-only updateSegment reassignment
+  const reassigned = await store.updateSegment("u1", c.id, "s2", {
+    speaker: "speaker_1",
+    expected_segments_revision: saved.segments_revision,
+  });
+  assert.equal(reassigned.segment.speaker, "speaker_1");
+  assert.equal(reassigned.segment.english, "I have a question.");
+  assert.equal(reassigned.segment.chinese, "我有一个问题。");
+
+  // Clear speaker to null
+  const cleared = await store.updateSegment("u1", c.id, "s2", {
+    speaker: null,
+    expected_segments_revision: reassigned.segments_revision,
+  });
+  assert.equal(cleared.segment.speaker, undefined);
+
+  // Stale revision returns 409
+  await assert.rejects(
+    () =>
+      store.updateSegment("u1", c.id, "s1", {
+        speaker: "speaker_2",
+        expected_segments_revision: 0,
+      }),
+    (err) => err.status === 409,
+  );
+
+  // Save classroom speaker_labels with sanitization and optimistic concurrency
+  const updatedClassroom = await store.saveSpeakerLabels(
+    "u1",
+    c.id,
+    { speaker_1: "  Prof.\nLin  ", speaker_2: "Alex" },
+    c.revision,
+  );
+  assert.deepEqual(updatedClassroom.speaker_labels, {
+    speaker_1: "Prof. Lin",
+    speaker_2: "Alex",
+  });
+  assert.equal(updatedClassroom.revision, c.revision + 1);
+
+  await assert.rejects(
+    () =>
+      store.saveSpeakerLabels(
+        "u1",
+        c.id,
+        { speaker_1: "Stale" },
+        c.revision,
+      ),
+    (err) => err.status === 409,
+  );
+});
+
+test("parseDiarizedTranscribeText parses JSON, fenced JSON, Speaker N lines, and falls back to plain text", async () => {
+  const { resilience } = await loadModules();
+
+  const jsonParsed = resilience.parseDiarizedTranscribeText(
+    JSON.stringify({
+      turns: [
+        { speaker: "Speaker 1", text: "Hello everyone." },
+        { speaker: "speaker_2", text: "Thanks professor." },
+      ],
+    }),
+  );
+  assert.deepEqual(jsonParsed.turns, [
+    { speaker: "speaker_1", text: "Hello everyone." },
+    { speaker: "speaker_2", text: "Thanks professor." },
+  ]);
+  assert.equal(jsonParsed.text, "Hello everyone. Thanks professor.");
+
+  const fenced = resilience.parseDiarizedTranscribeText(
+    "```json\n{\"turns\":[{\"speaker\":\"speaker_1\",\"text\":\"Line one.\"}]}\n```",
+  );
+  assert.deepEqual(fenced.turns, [{ speaker: "speaker_1", text: "Line one." }]);
+
+  const colonLines = resilience.parseDiarizedTranscribeText(
+    "Speaker 1: First point.\nSpeaker 2: Follow-up question.",
+  );
+  assert.deepEqual(colonLines.turns, [
+    { speaker: "speaker_1", text: "First point." },
+    { speaker: "speaker_2", text: "Follow-up question." },
+  ]);
+
+  const plain = resilience.parseDiarizedTranscribeText(
+    "Unattributed fallback sentence without tags.",
+  );
+  assert.equal(plain.text, "Unattributed fallback sentence without tags.");
+  assert.deepEqual(plain.turns, [
+    { text: "Unattributed fallback sentence without tags." },
+  ]);
+
+  const empty = resilience.parseDiarizedTranscribeText("   ");
+  assert.equal(empty.text, "");
+  assert.deepEqual(empty.turns, []);
+});
+
+test("transcribeMediaChunks passes previousSpeakers across chunks, trims overlap on first turn, and falls back cleanly", async () => {
+  const { media } = await loadModules();
+  const seenPrevSpeakers = [];
+  const emitted = [];
+  const pcm = new Uint8Array(3200);
+  const chunks = [
+    { index: 0, total: 2, startSample: 0, endSample: 1600, offsetMs: 0, hasOverlap: false, pcm },
+    { index: 1, total: 2, startSample: 1600, endSample: 3200, offsetMs: 17000, hasOverlap: true, pcm },
+  ];
+
+  let call = 0;
+  await media.transcribeMediaChunks({
+    chunks,
+    transcribe: async (_b64, _prevText, _signal, prevSpeakers) => {
+      seenPrevSpeakers.push(prevSpeakers ? [...prevSpeakers] : undefined);
+      call++;
+      if (call === 1) {
+        return {
+          text: "Welcome to lecture one. Any questions so far?",
+          turns: [
+            { speaker: "speaker_1", text: "Welcome to lecture one. Any questions so far?" },
+          ],
+        };
+      }
+      return {
+        text: "questions so far? Yes, about the midterm.",
+        turns: [
+          { speaker: "speaker_1", text: "questions so far?" },
+          { speaker: "speaker_2", text: "Yes, about the midterm." },
+        ],
+      };
+    },
+    onChunkTranscript: (result) => {
+      emitted.push(result);
+    },
+  });
+
+  assert.equal(seenPrevSpeakers[0], undefined);
+  assert.equal(seenPrevSpeakers[1]?.length, 1);
+  assert.equal(seenPrevSpeakers[1]?.[0].speaker, "speaker_1");
+  assert.deepEqual(emitted[1].turns, [
+    { speaker: "speaker_2", text: "Yes, about the midterm." },
+  ]);
+  assert.equal(emitted[1].text, "Yes, about the midterm.");
+});
+
+test("semantic-translation and fast-translation enforce speaker boundaries", async () => {
+  const { semantic, fast } = await loadModules();
+
+  const fragments = [
+    { id: "a", text: "First clause", speaker: "speaker_1" },
+    { id: "b", text: "second clause", speaker: "speaker_1" },
+    { id: "c", text: "interrupting question", speaker: "speaker_2" },
+  ];
+
+  // Same speaker merge is valid
+  assert.doesNotThrow(() =>
+    semantic.validateGroups(fragments, [
+      { ids: ["a", "b"], translation: "第一二句" },
+      { ids: ["c"], translation: "打断问题" },
+    ]),
+  );
+
+  // Cross-speaker merge is rejected
+  assert.throws(() =>
+    semantic.validateGroups(fragments, [
+      { ids: ["a", "b", "c"], translation: "跨发言人" },
+    ]),
+  );
+
+  // displaySegments splits accidental cross-speaker group
+  const displayed = semantic.displaySegments([
+    {
+      id: "a",
+      offset_ms: 0,
+      english: "First clause",
+      chinese: "合并译文",
+      translation_group: ["a", "c"],
+      speaker: "speaker_1",
+    },
+    {
+      id: "c",
+      offset_ms: 3000,
+      english: "Interrupting question",
+      chinese: "",
+      translation_group: ["a", "c"],
+      speaker: "speaker_2",
+    },
+  ]);
+  assert.equal(displayed.length, 2);
+  assert.equal(displayed[0].speaker, "speaker_1");
+  assert.equal(displayed[1].speaker, "speaker_2");
+
+  // refinementWindow stops at speaker boundaries
+  const win = fast.refinementWindow(
+    [
+      {
+        id: "a",
+        offset_ms: 0,
+        english: "One incomplete",
+        chinese: "一",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: "b",
+        offset_ms: 2000,
+        english: "two incomplete",
+        chinese: "二",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: "c",
+        offset_ms: 4000,
+        english: "three different speaker",
+        chinese: "三",
+        translation_group: [],
+        speaker: "speaker_2",
+      },
+    ],
+    new Set(["a", "b", "c"]),
+  );
+  assert.ok(win);
+  assert.deepEqual(
+    win.fragments.map((item) => item.id),
+    ["a", "b"],
+  );
+});
+
+test("clipboard copy and all 7 export formats include resolved speakers, honor includeSpeakers=false, and keep legacy classrooms clean", async () => {
+  const { client } = await loadModules();
+  const speakerData = {
+    classroom: {
+      id: "cls-1",
+      title: "AI Seminar",
+      created_at: "2026-05-01T10:00:00Z",
+      notes: "",
+      speaker_labels: { speaker_1: "Prof. Lin", speaker_2: "Alex" },
+      revision: 1,
+    },
+    segments: [
+      {
+        id: "s1",
+        offset_ms: 0,
+        english: "Today we cover transformers.",
+        chinese: "今天我们讲 Transformer。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: "s2",
+        offset_ms: 5000,
+        english: "Could you explain self-attention?",
+        chinese: "您能解释一下自注意力吗？",
+        translation_group: [],
+        speaker: "speaker_2",
+      },
+    ],
+    analyses: [],
+  };
+
+  // Clipboard copy with and without speakers
+  const copiedWith = client.formatTranscriptForCopy(speakerData.segments, {
+    speakerLabels: speakerData.classroom.speaker_labels,
+    includeSpeakers: true,
+  });
+  assert.match(copiedWith, /\[00:00\] Prof\. Lin: Today we cover transformers\./);
+  assert.match(copiedWith, /\[00:05\] Alex: Could you explain self-attention\?/);
+
+  const copiedWithout = client.formatTranscriptForCopy(speakerData.segments, {
+    speakerLabels: speakerData.classroom.speaker_labels,
+    includeSpeakers: false,
+  });
+  assert.doesNotMatch(copiedWithout, /Prof\. Lin|Alex/);
+
+  // All 7 export formats with speakers
+  const formats = ["md", "txt", "srt", "vtt", "csv", "json", "html"];
+  for (const format of formats) {
+    const withSpk = client.buildClassroomExport(speakerData, {
+      format,
+      includeSpeakers: true,
+    }).content;
+    assert.ok(
+      withSpk.includes("Prof. Lin") && withSpk.includes("Alex"),
+      `format ${format} should include resolved speaker names`,
+    );
+
+    const withoutSpk = client.buildClassroomExport(speakerData, {
+      format,
+      includeSpeakers: false,
+    }).content;
+    assert.ok(
+      !withoutSpk.includes("Prof. Lin") && !withoutSpk.includes("Alex"),
+      `format ${format} should omit speakers when includeSpeakers=false`,
+    );
+  }
+
+  // Verify JSON structure specifically
+  const jsonWith = JSON.parse(
+    client.buildClassroomExport(speakerData, { format: "json", includeSpeakers: true }).content,
+  );
+  assert.deepEqual(jsonWith.speaker_labels, {
+    speaker_1: "Prof. Lin",
+    speaker_2: "Alex",
+  });
+  assert.equal(jsonWith.transcript[0].speaker, "speaker_1");
+  assert.equal(jsonWith.transcript[0].speaker_name, "Prof. Lin");
+
+  const jsonWithout = JSON.parse(
+    client.buildClassroomExport(speakerData, { format: "json", includeSpeakers: false }).content,
+  );
+  assert.equal("speaker" in jsonWithout.transcript[0], false);
+  assert.equal("speaker_name" in jsonWithout.transcript[0], false);
+
+  // Verify VTT speaker prefix
+  const vttWith = client.buildClassroomExport(speakerData, {
+    format: "vtt",
+    includeSpeakers: true,
+  }).content;
+  assert.match(vttWith, /Prof\. Lin: Today we cover transformers\./);
+
+  // Legacy classroom without speakers has no empty speaker prefixes/columns
+  const legacyData = {
+    classroom: {
+      id: "cls-legacy",
+      title: "Legacy Class",
+      created_at: "2026-01-01T00:00:00Z",
+      notes: "",
+      revision: 0,
+    },
+    segments: [
+      {
+        id: "l1",
+        offset_ms: 0,
+        english: "Plain legacy line.",
+        chinese: "旧课堂文本。",
+        translation_group: [],
+      },
+    ],
+    analyses: [],
+  };
+  const speakerCsv = client.buildClassroomExport(speakerData, {
+    format: "csv",
+    includeSpeakers: true,
+  }).content;
+  assert.equal(
+    speakerCsv.split("\n")[0],
+    "section,timestamp,offset_ms,speaker,english,chinese,title,content",
+  );
+  const legacyCsv = client.buildClassroomExport(legacyData, { format: "csv" }).content;
+  assert.equal(
+    legacyCsv.split("\n")[0],
+    "section,timestamp,offset_ms,english,chinese,title,content",
+  );
+  const legacyTxt = client.buildClassroomExport(legacyData, { format: "txt" }).content;
+  assert.doesNotMatch(legacyTxt, /\[\]/);
+  const legacyHtml = client.buildClassroomExport(legacyData, { format: "html" }).content;
+  assert.doesNotMatch(legacyHtml, /class="speaker"/);
+});

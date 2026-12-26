@@ -1151,6 +1151,7 @@ export default function Home() {
                 <CopyTranscriptButton
                   segments={c.segments}
                   showTranslation={translation}
+                  speakerLabels={c.speakerLabels}
                   onError={c.setError}
                 />
                 <label className="toggle-label">
@@ -1258,6 +1259,11 @@ export default function Home() {
                       searchQuery={trimmedSearch}
                       scrollTarget={scrollTarget}
                       segmentEditor={segmentEditor}
+                      speakerLabels={c.speakerLabels}
+                      availableSpeakers={c.availableSpeakers}
+                      speakerEditable={Boolean(c.current) || c.demo}
+                      onAssignSpeaker={c.assignSegmentSpeaker}
+                      onRenameSpeaker={c.renameSpeakerLabel}
                     />
                   ) : (
                     <div className="empty-class">

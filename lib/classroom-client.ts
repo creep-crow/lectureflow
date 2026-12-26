@@ -1,11 +1,13 @@
 import { sleepOrThrowAbort } from "./abortable-sleep";
 import {
+  formatSpeakerDisplayName,
   formatTime,
   type Analysis,
   type Classroom,
   type ClassroomData,
   type ClassroomPage,
   type Segment,
+  type SpeakerLabels,
 } from "./classroom-types";
 import {
   buildClassroomPollPath,
@@ -622,7 +624,8 @@ export async function refreshClassroomIfStale({
   };
 }
 export type ClassroomExportData = {
-  classroom: Pick<Classroom, "title" | "notes">;
+  classroom: Pick<Classroom, "title" | "notes"> &
+    Partial<Pick<Classroom, "speaker_labels">>;
   segments: ClassroomData["segments"];
   analyses: ClassroomData["analyses"];
   nextCursor?: number | null;
@@ -651,6 +654,7 @@ export type ClassroomExportOptions = {
   sections?: Partial<ClassroomExportSections>;
   language?: ClassroomExportLanguage;
   includeTimestamps?: boolean;
+  includeSpeakers?: boolean;
   partial?: boolean;
   stale?: boolean;
 };
@@ -886,9 +890,20 @@ function resolveMaxMemberStartMs(
   return maxStartMs;
 }
 
+function resolveExportSpeakerName(
+  segment: Pick<Segment, "speaker">,
+  speakerLabels: SpeakerLabels | undefined,
+  includeSpeakers: boolean,
+): string {
+  if (!includeSpeakers || !segment.speaker) return "";
+  return formatSpeakerDisplayName(segment.speaker, speakerLabels);
+}
+
 function buildSubtitleCues(
   segments: readonly Segment[],
   language: ClassroomExportLanguage,
+  speakerLabels?: SpeakerLabels,
+  includeSpeakers = true,
 ): SubtitleCue[] {
   const memberStartMsById = new Map<string, number>();
   for (const segment of segments) {
@@ -901,6 +916,14 @@ function buildSubtitleCues(
     const segment = displayed[originalIndex];
     const lines = normalizeSubtitleLines(segmentTextLines(segment, language));
     if (lines.length === 0) continue;
+    const speakerName = resolveExportSpeakerName(
+      segment,
+      speakerLabels,
+      includeSpeakers,
+    );
+    if (speakerName) {
+      lines[0] = `${speakerName}: ${lines[0]}`;
+    }
     const startMs = clampExportMs(segment.offset_ms);
     ordered.push({
       originalIndex,
@@ -980,6 +1003,7 @@ function serializeMarkdown(
   sections: ClassroomExportSections,
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
@@ -993,9 +1017,16 @@ function serializeMarkdown(
     const displayed = displaySegments(data.segments);
     const segmentBlocks: string[] = [];
     for (const s of displayed) {
-      const prefix = includeTimestamps
+      const tsPrefix = includeTimestamps
         ? `[${formatTime(clampExportMs(s.offset_ms))}] `
         : "";
+      const speakerName = resolveExportSpeakerName(
+        s,
+        data.classroom.speaker_labels,
+        includeSpeakers,
+      );
+      const speakerPrefix = speakerName ? `**${speakerName}**: ` : "";
+      const prefix = `${tsPrefix}${speakerPrefix}`;
       if (language === "bilingual") {
         segmentBlocks.push(`${prefix}${s.english}\n\n${s.chinese}`);
       } else if (language === "en") {
@@ -1031,6 +1062,7 @@ function serializePlainText(
   sections: ClassroomExportSections,
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
@@ -1044,6 +1076,8 @@ function serializePlainText(
     const transcriptText = formatTranscriptForCopy(data.segments, {
       language,
       includeTimestamps,
+      includeSpeakers,
+      speakerLabels: data.classroom.speaker_labels,
     });
     if (transcriptText) {
       parts.push(transcriptText);
@@ -1068,8 +1102,14 @@ function serializePlainText(
 function serializeSrt(
   data: ClassroomExportData,
   language: ClassroomExportLanguage,
+  includeSpeakers: boolean,
 ): string {
-  const cues = buildSubtitleCues(data.segments, language);
+  const cues = buildSubtitleCues(
+    data.segments,
+    language,
+    data.classroom.speaker_labels,
+    includeSpeakers,
+  );
   return cues
     .map(
       (cue) =>
@@ -1081,6 +1121,7 @@ function serializeSrt(
 function serializeVtt(
   data: ClassroomExportData,
   language: ClassroomExportLanguage,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
@@ -1093,7 +1134,12 @@ function serializeVtt(
       blocks.push(`NOTE ${safeLines.join("\n")}`);
     }
   }
-  const cues = buildSubtitleCues(data.segments, language);
+  const cues = buildSubtitleCues(
+    data.segments,
+    language,
+    data.classroom.speaker_labels,
+    includeSpeakers,
+  );
   for (const cue of cues) {
     const escapedLines = cue.lines.map(escapeVttCueText);
     blocks.push(
@@ -1108,10 +1154,14 @@ function serializeCsv(
   sections: ClassroomExportSections,
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
   const notices = exportNoticeTexts(data.segments.length, partial, stale);
+  const displayed = sections.transcript ? displaySegments(data.segments) : [];
+  const includeSpeakerColumn =
+    includeSpeakers && displayed.some((s) => Boolean(s.speaker));
   const includeEnglish = sections.transcript && language !== "zh";
   const includeChinese = sections.transcript && language !== "en";
   const includeTitle = sections.notes || sections.summaries;
@@ -1122,6 +1172,7 @@ function serializeCsv(
   if (includeTimestamps) {
     headers.push("timestamp", "offset_ms");
   }
+  if (includeSpeakerColumn) headers.push("speaker");
   if (includeEnglish) headers.push("english");
   if (includeChinese) headers.push("chinese");
   if (includeTitle) headers.push("title");
@@ -1143,7 +1194,7 @@ function serializeCsv(
   }
 
   if (sections.transcript) {
-    for (const s of displaySegments(data.segments)) {
+    for (const s of displayed) {
       const lines = segmentTextLines(s, language);
       if (lines.length === 0) continue;
       const ms = clampExportMs(s.offset_ms);
@@ -1151,6 +1202,11 @@ function serializeCsv(
         section: "transcript",
         timestamp: formatTime(ms),
         offset_ms: ms,
+        speaker: resolveExportSpeakerName(
+          s,
+          data.classroom.speaker_labels,
+          includeSpeakers,
+        ),
         english: s.english,
         chinese: s.chinese,
       });
@@ -1183,6 +1239,7 @@ function serializeJson(
   sections: ClassroomExportSections,
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
@@ -1196,6 +1253,13 @@ function serializeJson(
     includeTimestamps,
     sections,
   };
+  if (
+    includeSpeakers &&
+    data.classroom.speaker_labels &&
+    Object.keys(data.classroom.speaker_labels).length > 0
+  ) {
+    payload.speaker_labels = data.classroom.speaker_labels;
+  }
 
   if (sections.transcript) {
     payload.transcript = displaySegments(data.segments)
@@ -1206,6 +1270,13 @@ function serializeJson(
         if (includeTimestamps) {
           item.offset_ms = ms;
           item.timestamp = formatTime(ms);
+        }
+        if (includeSpeakers && s.speaker) {
+          item.speaker = s.speaker;
+          item.speaker_name = formatSpeakerDisplayName(
+            s.speaker,
+            data.classroom.speaker_labels,
+          );
         }
         if (language !== "zh") {
           item.english = s.english;
@@ -1238,6 +1309,7 @@ function serializePrintableHtml(
   sections: ClassroomExportSections,
   language: ClassroomExportLanguage,
   includeTimestamps: boolean,
+  includeSpeakers: boolean,
   partial: boolean,
   stale: boolean,
 ): string {
@@ -1258,6 +1330,14 @@ function serializePrintableHtml(
         const tsHtml = includeTimestamps
           ? `<div class="ts">${escapeHtml(formatTime(clampExportMs(s.offset_ms)))}</div>`
           : "";
+        const speakerName = resolveExportSpeakerName(
+          s,
+          data.classroom.speaker_labels,
+          includeSpeakers,
+        );
+        const speakerHtml = speakerName
+          ? `<div class="speaker">${escapeHtml(speakerName)}</div>`
+          : "";
         const enHtml =
           language !== "zh" && s.english.trim()
             ? `<p class="en">${escapeHtml(s.english)}</p>`
@@ -1266,7 +1346,7 @@ function serializePrintableHtml(
           language !== "en" && s.chinese.trim()
             ? `<p class="zh">${escapeHtml(s.chinese)}</p>`
             : "";
-        return `<article class="segment">${tsHtml}<div class="segment-text">${enHtml}${zhHtml}</div></article>`;
+        return `<article class="segment">${tsHtml}<div class="segment-text">${speakerHtml}${enHtml}${zhHtml}</div></article>`;
       })
       .filter(Boolean)
       .join("\n");
@@ -1373,6 +1453,16 @@ function serializePrintableHtml(
     flex: 1;
     min-width: 0;
   }
+  .speaker {
+    display: inline-block;
+    margin-bottom: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #eef5f2;
+    color: #1e4d3b;
+    font-size: 11px;
+    font-weight: 600;
+  }
   .en {
     margin: 0;
     color: #1f2e2b;
@@ -1419,17 +1509,27 @@ export function formatTranscriptForCopy(
   options: {
     language?: ClassroomExportLanguage;
     includeTimestamps?: boolean;
+    includeSpeakers?: boolean;
+    speakerLabels?: SpeakerLabels;
   } = {},
 ): string {
   const language = options.language ?? "bilingual";
   const includeTimestamps = options.includeTimestamps ?? true;
+  const includeSpeakers = options.includeSpeakers ?? true;
   const blocks: string[] = [];
   for (const s of displaySegments([...segments])) {
     const lines = segmentTextLines(s, language);
     if (lines.length === 0) continue;
-    const prefix = includeTimestamps
+    const tsPrefix = includeTimestamps
       ? `[${formatTime(clampExportMs(s.offset_ms))}] `
       : "";
+    const speakerName = resolveExportSpeakerName(
+      s,
+      options.speakerLabels,
+      includeSpeakers,
+    );
+    const speakerPrefix = speakerName ? `${speakerName}: ` : "";
+    const prefix = `${tsPrefix}${speakerPrefix}`;
     if (lines.length === 1) {
       blocks.push(`${prefix}${lines[0]}`);
     } else {
@@ -1451,6 +1551,7 @@ export function buildClassroomExport(
   const includeTimestamps = meta.subtitleOnly
     ? true
     : (options.includeTimestamps ?? true);
+  const includeSpeakers = options.includeSpeakers ?? true;
   const sections = meta.subtitleOnly
     ? { transcript: true, notes: false, summaries: false }
     : normalizeExportSections(options.sections);
@@ -1463,6 +1564,7 @@ export function buildClassroomExport(
         sections,
         language,
         includeTimestamps,
+        includeSpeakers,
         partial,
         stale,
       );
@@ -1473,15 +1575,16 @@ export function buildClassroomExport(
         sections,
         language,
         includeTimestamps,
+        includeSpeakers,
         partial,
         stale,
       );
       break;
     case "srt":
-      content = serializeSrt(data, language);
+      content = serializeSrt(data, language, includeSpeakers);
       break;
     case "vtt":
-      content = serializeVtt(data, language, partial, stale);
+      content = serializeVtt(data, language, includeSpeakers, partial, stale);
       break;
     case "csv":
       content = serializeCsv(
@@ -1489,6 +1592,7 @@ export function buildClassroomExport(
         sections,
         language,
         includeTimestamps,
+        includeSpeakers,
         partial,
         stale,
       );
@@ -1499,6 +1603,7 @@ export function buildClassroomExport(
         sections,
         language,
         includeTimestamps,
+        includeSpeakers,
         partial,
         stale,
       );
@@ -1509,6 +1614,7 @@ export function buildClassroomExport(
         sections,
         language,
         includeTimestamps,
+        includeSpeakers,
         partial,
         stale,
       );

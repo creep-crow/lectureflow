@@ -7,11 +7,13 @@ import {
   formatTranscriptForCopy,
   type ClassroomExportLanguage,
 } from "@/lib/classroom-client";
-import type { Segment } from "@/lib/classroom-types";
+import type { Segment, SpeakerLabels } from "@/lib/classroom-types";
 
 export type CopyTranscriptButtonProps = {
   segments: readonly Segment[];
   showTranslation: boolean;
+  speakerLabels?: SpeakerLabels;
+  includeSpeakers?: boolean;
   disabled?: boolean;
   resolveSegments?: () => Promise<readonly Segment[] | null>;
   onError?: (message: string) => void;
@@ -20,6 +22,8 @@ export type CopyTranscriptButtonProps = {
 export function CopyTranscriptButton({
   segments,
   showTranslation,
+  speakerLabels,
+  includeSpeakers = true,
   disabled = false,
   resolveSegments,
   onError,
@@ -52,6 +56,8 @@ export function CopyTranscriptButton({
       const text = formatTranscriptForCopy(resolved, {
         language,
         includeTimestamps: true,
+        includeSpeakers,
+        speakerLabels,
       });
       if (!text.trim()) {
         onError?.("当前没有可复制的转写内容。");

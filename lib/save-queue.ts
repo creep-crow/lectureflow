@@ -37,6 +37,7 @@ export function normalizeSegmentForSave(
     chinese: segment.chinese,
     offset_ms: clampSegmentOffset(segment.offset_ms),
     translation_group: segment.translation_group,
+    ...(segment.speaker ? { speaker: segment.speaker } : {}),
   };
 }
 

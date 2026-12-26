@@ -4,7 +4,7 @@ import {
   translationStageOptions,
   type TranslationProtocol,
 } from "./translation-config";
-import type { Segment } from "./classroom-types";
+import type { Classroom, Segment, SpeakerLabels } from "./classroom-types";
 
 export type EditableSegmentField = "english" | "chinese";
 
@@ -394,6 +394,43 @@ export function patchSegment(
     {
       method: "PATCH",
       body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function patchSegmentSpeaker(
+  classroomId: string,
+  segmentId: string,
+  speaker: string | null,
+  expectedSegmentsRevision?: number,
+): Promise<SegmentEditPatchResult> {
+  return api<SegmentEditPatchResult>(
+    `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(segmentId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        speaker,
+        ...(expectedSegmentsRevision !== undefined
+          ? { expected_segments_revision: expectedSegmentsRevision }
+          : {}),
+      }),
+    },
+  );
+}
+
+export function saveClassroomSpeakerLabels(
+  classroomId: string,
+  speakerLabels: SpeakerLabels,
+  revision: number,
+): Promise<Classroom> {
+  return api<Classroom>(
+    `/api/classrooms/${encodeURIComponent(classroomId)}/speakers`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        speaker_labels: speakerLabels,
+        revision,
+      }),
     },
   );
 }

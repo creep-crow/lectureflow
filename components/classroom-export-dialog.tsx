@@ -89,6 +89,7 @@ export function ClassroomExportDialog({
   const [language, setLanguage] =
     useState<ClassroomExportLanguage>(defaultLanguage);
   const [includeTimestamps, setIncludeTimestamps] = useState(true);
+  const [includeSpeakers, setIncludeSpeakers] = useState(true);
   const [copied, setCopied] = useState(false);
   const [announcement, setAnnouncement] = useState("");
 
@@ -127,6 +128,7 @@ export function ClassroomExportDialog({
       sections: effectiveSections,
       language,
       includeTimestamps: subtitleOnly ? true : includeTimestamps,
+      includeSpeakers,
       partial: effectivePartial,
       stale: effectiveStale,
     }),
@@ -136,6 +138,7 @@ export function ClassroomExportDialog({
       language,
       subtitleOnly,
       includeTimestamps,
+      includeSpeakers,
       effectivePartial,
       effectiveStale,
     ],
@@ -412,19 +415,29 @@ export function ClassroomExportDialog({
               })}
             </div>
 
-            <label
-              className={
-                "export-timestamp-toggle" +
-                (subtitleOnly ? " is-disabled" : "")
-              }
-            >
-              <span>包含时间戳</span>
-              <Switch
-                checked={subtitleOnly ? true : includeTimestamps}
-                disabled={subtitleOnly}
-                onCheckedChange={setIncludeTimestamps}
-              />
-            </label>
+            <div className="export-toggles-group">
+              <label
+                className={
+                  "export-timestamp-toggle" +
+                  (subtitleOnly ? " is-disabled" : "")
+                }
+              >
+                <span>包含时间戳</span>
+                <Switch
+                  checked={subtitleOnly ? true : includeTimestamps}
+                  disabled={subtitleOnly}
+                  onCheckedChange={setIncludeTimestamps}
+                />
+              </label>
+
+              <label className="export-timestamp-toggle">
+                <span>包含发言人</span>
+                <Switch
+                  checked={includeSpeakers}
+                  onCheckedChange={setIncludeSpeakers}
+                />
+              </label>
+            </div>
           </div>
 
           <section className="export-field">

@@ -676,10 +676,36 @@ export async function runRecordsMediaImport(
         transcribeConfig: {
           geminiKey: settings.geminiKey,
           chunkModel: settings.chunkModel,
+          diarize: true,
         },
-        onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
-          const nextOffset = clampSegmentOffset(Math.max(lastOffset, offsetMs));
-          const parts = splitFinalizedUtterance(text, nextOffset);
+        onChunkTranscript: ({
+          text,
+          turns,
+          offsetMs,
+          chunkIndex,
+          totalChunks,
+        }) => {
+          let nextOffset = clampSegmentOffset(Math.max(lastOffset, offsetMs));
+          const parts: Segment[] = [];
+          if (turns && turns.length > 0) {
+            for (const turn of turns) {
+              const turnParts = splitFinalizedUtterance(
+                turn.text,
+                nextOffset,
+                undefined,
+                undefined,
+                turn.speaker,
+              );
+              if (turnParts.length > 0) {
+                parts.push(...turnParts);
+                nextOffset = clampSegmentOffset(
+                  turnParts[turnParts.length - 1].offset_ms + 1,
+                );
+              }
+            }
+          } else {
+            parts.push(...splitFinalizedUtterance(text, nextOffset));
+          }
           if (!parts.length) return;
           lastOffset = parts[parts.length - 1].offset_ms;
           segments = [...segments, ...parts];
@@ -692,7 +718,11 @@ export async function runRecordsMediaImport(
           };
           enqueue(parts);
           for (const seg of parts) {
-            translator.append({ id: seg.id, text: seg.english });
+            translator.append({
+              id: seg.id,
+              text: seg.english,
+              ...(seg.speaker ? { speaker: seg.speaker } : {}),
+            });
           }
           void flushOnce();
           emitChunkProgress(chunkIndex, totalChunks);

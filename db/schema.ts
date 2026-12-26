@@ -8,6 +8,7 @@ export const classrooms = sqliteTable(
     title: text("title").notNull(),
     createdAt: text("created_at").notNull(),
     notes: text("notes").notNull().default(""),
+    speakerLabels: text("speaker_labels").notNull().default("{}"),
     revision: integer("revision").notNull().default(0),
     segmentsRevision: integer("segments_revision").notNull().default(0),
     deletedAt: text("deleted_at"),
@@ -36,6 +37,7 @@ export const segments = sqliteTable(
     chinese: text("chinese").notNull().default(""),
     translationGroup: text("translation_group").notNull().default("[]"),
     translationAnchorId: text("translation_anchor_id"),
+    speaker: text("speaker"),
   },
   (t) => [
     index("idx_segments_classroom_seq").on(t.classroomId, t.seq),

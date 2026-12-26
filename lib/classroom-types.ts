@@ -1,8 +1,14 @@
+export type SpeakerLabels = Record<string, string>;
+export type TranscriptTurn = {
+  text: string;
+  speaker?: string;
+};
 export type Classroom = {
   id: string;
   title: string;
   created_at: string;
   notes: string;
+  speaker_labels?: SpeakerLabels;
   revision: number;
   segments_revision?: number;
   deleted_at?: string | null;
@@ -37,6 +43,8 @@ export type Segment = {
   refinementError?: boolean;
   /** Raw fragment IDs translated together; only the first fragment stores this. */
   translation_group?: string[];
+  /** Optional bounded speaker identifier (e.g. "speaker_1"). */
+  speaker?: string | null;
 };
 export type Analysis = {
   id: string;
@@ -70,3 +78,132 @@ export const formatTime = (ms: number) => {
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 };
+
+export const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+export const MAX_SPEAKER_LABEL_LENGTH = 60;
+export const MAX_SPEAKER_LABELS_COUNT = 50;
+
+export function normalizeSpeakerId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const numbered = /^(?:speaker[\s_-]*|s)(\d{1,3})$/i.exec(trimmed);
+  if (numbered) {
+    const num = Number.parseInt(numbered[1], 10);
+    if (Number.isFinite(num) && num >= 1 && num <= 99) {
+      return `speaker_${num}`;
+    }
+  }
+  const bareNum = /^(\d{1,2})$/.exec(trimmed);
+  if (bareNum) {
+    const num = Number.parseInt(bareNum[1], 10);
+    if (Number.isFinite(num) && num >= 1 && num <= 99) {
+      return `speaker_${num}`;
+    }
+  }
+  if (SPEAKER_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+export function sanitizeSpeakerDisplayName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_SPEAKER_LABEL_LENGTH);
+}
+
+export function sanitizeSpeakerLabels(raw: unknown): SpeakerLabels {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: SpeakerLabels = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_SPEAKER_LABELS_COUNT) break;
+    if (!SPEAKER_ID_RE.test(key)) continue;
+    const label = sanitizeSpeakerDisplayName(value);
+    if (!label) continue;
+    result[key] = label;
+    count++;
+  }
+  return result;
+}
+
+export function parseSpeakerLabelsJson(raw: unknown): SpeakerLabels {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return sanitizeSpeakerLabels(raw);
+  }
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    return sanitizeSpeakerLabels(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function formatSpeakerDisplayName(
+  speakerId: string | null | undefined,
+  speakerLabels?: SpeakerLabels | null,
+): string {
+  if (!speakerId) return "";
+  const custom = speakerLabels?.[speakerId];
+  if (custom) {
+    const clean = sanitizeSpeakerDisplayName(custom);
+    if (clean) return clean;
+  }
+  const match = /^speaker_(\d+)$/i.exec(speakerId);
+  if (match) {
+    return `Speaker ${Number.parseInt(match[1], 10)}`;
+  }
+  return speakerId;
+}
+
+export function getSpeakerColorIndex(speakerId: string | null | undefined): number {
+  if (!speakerId) return 0;
+  const match = /^speaker_(\d+)$/i.exec(speakerId);
+  if (match) {
+    const num = Number.parseInt(match[1], 10);
+    if (Number.isFinite(num) && num >= 1) {
+      return (num - 1) % 6;
+    }
+  }
+  let hash = 0;
+  for (let i = 0; i < speakerId.length; i++) {
+    hash = (hash * 31 + speakerId.charCodeAt(i)) >>> 0;
+  }
+  return hash % 6;
+}
+
+export function collectClassroomSpeakers(
+  segments: readonly Pick<Segment, "speaker">[],
+  speakerLabels?: SpeakerLabels | null,
+): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const seg of segments) {
+    if (seg.speaker && SPEAKER_ID_RE.test(seg.speaker) && !seen.has(seg.speaker)) {
+      seen.add(seg.speaker);
+      ordered.push(seg.speaker);
+    }
+  }
+  if (speakerLabels) {
+    for (const id of Object.keys(speakerLabels)) {
+      if (SPEAKER_ID_RE.test(id) && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+  }
+  return ordered;
+}
+
+export function nextDefaultSpeakerId(existingIds: readonly string[]): string {
+  const used = new Set(existingIds);
+  for (let i = 1; i <= 99; i++) {
+    const candidate = `speaker_${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `speaker_${Date.now().toString(36)}`;
+}
