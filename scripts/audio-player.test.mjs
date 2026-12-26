@@ -415,7 +415,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     import { createRequire } from "node:module";
     const React = createRequire(${JSON.stringify(import.meta.url)})("react");
     export default React;
-    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
   `);
   const lucideUrl = asModule(`
     import { createRequire } from "node:module";
@@ -1348,7 +1348,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     import { createRequire } from "node:module";
     const React = createRequire(${JSON.stringify(import.meta.url)})("react");
     export default React;
-    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
   `);
   const lucideUrl = asModule(`
     import { createRequire } from "node:module";
@@ -1534,4 +1534,595 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     playerHtml,
     /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
+});
+
+test("findActiveSegmentId binary search matches linear scan across sorted, duplicate, tolerance, and unsorted inputs", async () => {
+  const { timeline } = await loadAudioModules();
+
+  function referenceLinearScan(segments, timelineMs) {
+    if (timelineMs === null || !Number.isFinite(timelineMs) || !segments.length) {
+      return null;
+    }
+    const target = Math.max(0, timelineMs) + 250;
+    let activeId = null;
+    let activeOffset = -1;
+    for (const seg of segments) {
+      if (seg.offset_ms <= target && seg.offset_ms >= activeOffset) {
+        activeOffset = seg.offset_ms;
+        activeId = seg.id;
+      }
+    }
+    return activeId ?? segments[0]?.id ?? null;
+  }
+
+  // 1. Sorted with duplicates and non-zero start offset
+  const sortedWithDuplicates = [
+    { id: "s0", offset_ms: 1_000 },
+    { id: "s1", offset_ms: 5_000 },
+    { id: "s2", offset_ms: 5_000 },
+    { id: "s3", offset_ms: 12_000 },
+    { id: "s4", offset_ms: 12_000 },
+    { id: "s5", offset_ms: 30_000 },
+  ];
+  const probeTimes = [
+    null,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    -500,
+    0,
+    749,
+    750,
+    999,
+    1_000,
+    4_749,
+    4_750,
+    5_000,
+    11_749,
+    11_750,
+    12_000,
+    29_749,
+    29_750,
+    30_000,
+    99_999,
+  ];
+  for (const t of probeTimes) {
+    assert.equal(
+      timeline.findActiveSegmentId(sortedWithDuplicates, t),
+      referenceLinearScan(sortedWithDuplicates, t),
+      `mismatch for sortedWithDuplicates at t=${String(t)}`,
+    );
+  }
+
+  // 2. Unsorted fallback must match linear scan exactly
+  const unsorted = [
+    { id: "u0", offset_ms: 15_000 },
+    { id: "u1", offset_ms: 3_000 },
+    { id: "u2", offset_ms: 25_000 },
+    { id: "u3", offset_ms: 3_000 },
+    { id: "u4", offset_ms: 10_000 },
+  ];
+  for (const t of [0, 2_750, 3_000, 9_800, 14_900, 20_000, 30_000]) {
+    assert.equal(
+      timeline.findActiveSegmentId(unsorted, t),
+      referenceLinearScan(unsorted, t),
+      `mismatch for unsorted at t=${String(t)}`,
+    );
+  }
+
+  // 3. Large 3,000-segment sorted array parity
+  const largeSorted = Array.from({ length: 3_000 }, (_, i) => ({
+    id: `seg-${i}`,
+    offset_ms: i * 5_000,
+  }));
+  for (let tick = 0; tick < 240; tick++) {
+    const t = tick * 250;
+    assert.equal(
+      timeline.findActiveSegmentId(largeSorted, t),
+      referenceLinearScan(largeSorted, t),
+    );
+  }
+  assert.equal(timeline.findActiveSegmentId(largeSorted, 14_995_000), "seg-2999");
+});
+
+test("buildAudioTimelineIndex and playbackPositionToTimelineMs match across multi-session and pause-gap timelines", async () => {
+  const { timeline } = await loadAudioModules();
+
+  const segments = [
+    {
+      sessionIndex: 0,
+      timelineStartMs: 0,
+      timelineEndMs: 20_000,
+      audioStartMs: 0,
+      durationMs: 20_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 0,
+      endChunkIndex: 3,
+    },
+    {
+      sessionIndex: 0,
+      timelineStartMs: 35_000,
+      timelineEndMs: 55_000,
+      audioStartMs: 20_000,
+      durationMs: 20_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 4,
+      endChunkIndex: 7,
+    },
+    {
+      sessionIndex: 1,
+      timelineStartMs: 70_000,
+      timelineEndMs: 100_000,
+      audioStartMs: 40_000,
+      durationMs: 30_000,
+      mimeType: "audio/mpeg",
+      startChunkIndex: 8,
+      endChunkIndex: 10,
+    },
+  ];
+
+  const index = timeline.buildAudioTimelineIndex(segments);
+  assert.equal(index.sessionBaseAudioMs.get(0), 0);
+  assert.equal(index.sessionBaseAudioMs.get(1), 40_000);
+
+  const probes = [
+    [0, -100, 0],
+    [0, 0, 0],
+    [0, 12_500, 12_500],
+    [0, 20_000, 35_000],
+    [0, 25_000, 40_000],
+    [0, 40_000, 55_000],
+    [1, 0, 70_000],
+    [1, 15_000, 85_000],
+    [1, 30_000, 100_000],
+    [99, 4_200, 4_200],
+  ];
+
+  for (const [sessionIndex, offsetMs, expected] of probes) {
+    assert.equal(
+      timeline.playbackPositionToTimelineMs(sessionIndex, offsetMs, segments),
+      expected,
+    );
+    assert.equal(
+      timeline.playbackPositionToTimelineMs(sessionIndex, offsetMs, index),
+      expected,
+    );
+  }
+  assert.equal(timeline.playbackPositionToTimelineMs(0, 1_234, []), 1_234);
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(0, 1_234, timeline.buildAudioTimelineIndex([])),
+    1_234,
+  );
+});
+
+test("useRecordAudioPlayer isolates 4 Hz playback ticks in playbackTimeStore and keeps handlers stable", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-iso",
+    blob: new Blob(["session-0-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-1.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 0,
+    append: false,
+  });
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-iso",
+    blob: new Blob(["session-1-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-2.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 30_000,
+    append: true,
+  });
+
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+  let effectCursor = 0;
+  let stateChangeCount = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__isoAudioHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect(fn, deps) { hooks.useEffect(fn, deps); }
+  `);
+
+  globalThis.__isoAudioHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const nextVal =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+        if (!Object.is(stateValues[idx], nextVal)) {
+          stateValues[idx] = nextVal;
+          stateChangeCount += 1;
+        }
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      effects[idx] = { fn, deps };
+    },
+  };
+
+  globalThis.__isoAudioMemoryStore = memoryStore;
+  globalThis.__isoAudioApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__isoAudioMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__isoAudioMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__isoAudioApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__isoAudioMemoryStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer } = await import(asModule(hookCode));
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:iso-audio-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const audioEl = {
+      currentTime: 0,
+      duration: 30,
+      playbackRate: 1,
+      paused: false,
+      readyState: 2,
+      play: async () => {},
+      pause: () => {},
+    };
+    const audioRef = { current: audioEl };
+    const segments = Array.from({ length: 12 }, (_, i) => ({
+      id: `seg-${i}`,
+      classroom_id: "cls-iso",
+      seq: i,
+      offset_ms: i * 5_000,
+      english: `Segment ${i}`,
+      chinese: `片段 ${i}`,
+      created_at: i,
+    }));
+
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef,
+        classroomId: "cls-iso",
+        classroomTitle: "Isolation Test",
+        segments,
+      });
+    };
+
+    let player = useRenderPlayer();
+    // Run load effect
+    for (const eff of effects) {
+      eff.fn();
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.playbackTimeStore.getServerSnapshot(), 0);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 0);
+
+    let notifications = 0;
+    const unsubscribe = player.playbackTimeStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    const initialHandlers = player.audioHandlers;
+    const initialDismissWarning = player.dismissWarning;
+    const initialStore = player.playbackTimeStore;
+    const initialSeekToTimelineMs = player.seekToTimelineMs;
+
+    // First tick at 0.25s activates seg-0
+    stateChangeCount = 0;
+    audioEl.currentTime = 0.25;
+    player.audioHandlers.onTimeUpdate();
+    assert.equal(stateChangeCount, 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 250);
+    assert.equal(notifications, 1);
+
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-0");
+    assert.equal(player.audioHandlers, initialHandlers);
+    assert.equal(player.dismissWarning, initialDismissWarning);
+    assert.equal(player.playbackTimeStore, initialStore);
+    assert.equal(player.seekToTimelineMs, initialSeekToTimelineMs);
+
+    // 17 more 4 Hz ticks within seg-0 (0.50s .. 4.50s) must trigger ZERO React state updates
+    stateChangeCount = 0;
+    for (let ms = 500; ms <= 4_500; ms += 250) {
+      audioEl.currentTime = ms / 1000;
+      player.audioHandlers.onTimeUpdate();
+    }
+    assert.equal(stateChangeCount, 0);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 4_500);
+    assert.equal(notifications, 18);
+
+    // Crossing into seg-1 at 5.0s triggers exactly 1 state update
+    audioEl.currentTime = 5.0;
+    player.audioHandlers.onTimeUpdate();
+    assert.equal(stateChangeCount, 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 5_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-1");
+    assert.equal(player.audioHandlers, initialHandlers);
+    assert.equal(player.dismissWarning, initialDismissWarning);
+
+    // Seeking notifies subscribers and updates activeAudioSegmentId
+    const prevNotifications = notifications;
+    player.seekToTimelineMs(15_000, { autoPlay: false });
+    assert.equal(notifications, prevNotifications + 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 15_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    // Ending session 0 advances to session 1 at 30_000ms and notifies subscribers
+    const preEndedNotifications = notifications;
+    player.audioHandlers.onEnded();
+    assert.equal(notifications, preEndedNotifications + 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 30_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-6");
+
+    // Deleting audio resets snapshot to 0 and notifies subscribers
+    const preDeleteNotifications = notifications;
+    await player.deleteAudio();
+    assert.ok(notifications > preDeleteNotifications);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 0);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, false);
+    assert.equal(player.activeAudioSegmentId, null);
+
+    unsubscribe();
+  } finally {
+    delete globalThis.__isoAudioHookHarness;
+    delete globalThis.__isoAudioMemoryStore;
+    delete globalThis.__isoAudioApplyDuration;
+    delete globalThis.__isoAudioMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
+test("RecordAudioPlayer subscribes via playbackTimeStore with SSR-safe server snapshot", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const { RecordAudioPlayer } = await import(playerUrl);
+
+  let serverSnapshotCalls = 0;
+  const store = {
+    subscribe: () => () => {},
+    getSnapshot: () => 42_000,
+    getServerSnapshot: () => {
+      serverSnapshotCalls += 1;
+      return 0;
+    },
+  };
+
+  const ssrHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: true,
+      playbackTimeStore: store,
+      durationMs: 125_000,
+      playbackRate: 1,
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete() {},
+    }),
+  );
+  assert.ok(serverSnapshotCalls >= 1);
+  assert.match(ssrHtml, /aria-label="当前播放时间">00:00</);
+  assert.match(ssrHtml, /aria-label="音频总时长">02:05</);
+});
+
+test("useSegmentEditor returns a stable controller object reference when edit state is unchanged", async () => {
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__segEditorStableHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect() {}
+  `);
+
+  globalThis.__segEditorStableHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+  };
+
+  const clientStubUrl = asModule(`
+    export function toRecoveryError(err, fallback = "error") {
+      return { message: err?.message ?? fallback };
+    }
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const segmentEditStubUrl = asModule(`
+    export const SEGMENT_CHINESE_MAX_LENGTH = 4000;
+    export const SEGMENT_ENGLISH_MAX_LENGTH = 4000;
+    export async function patchSegment() { throw new Error("unused"); }
+    export async function requestSegmentRetranslation() { throw new Error("unused"); }
+    export function resolveNextEditableTarget() { return null; }
+  `);
+  const editorUrl = asModule(
+    await compileTs("../hooks/use-segment-editor.ts", [
+      ['from "react"', `from ${JSON.stringify(reactHarnessUrl)}`],
+      ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
+      ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+      ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
+    ]),
+  );
+  const { useSegmentEditor } = await import(editorUrl);
+
+  try {
+    const stableOptions = {
+      classroomId: "cls-1",
+      visibleSegments: [],
+      showTranslation: true,
+      enabled: true,
+      getExpectedSegmentsRevision: () => 1,
+      settings: {
+        deepseekKey: "",
+        translationKeys: [],
+        translationUrl: "",
+        translationProtocol: "deepseek",
+        translationModel: "text",
+        translationThinking: false,
+        translationThinkingControl: false,
+      },
+      onApplyOptimistic: () => () => {},
+      onCommitSuccess: () => {},
+      onRefreshOnConflict: async () => null,
+    };
+
+    const useRenderEditor = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      return useSegmentEditor(stableOptions);
+    };
+
+    const first = useRenderEditor();
+    const second = useRenderEditor();
+    assert.equal(second, first);
+  } finally {
+    delete globalThis.__segEditorStableHarness;
+  }
 });
