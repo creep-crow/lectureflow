@@ -1401,6 +1401,26 @@ test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / 
       chinese: "速度是 10 m·s⁻¹。",
     },
     {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每秒10米。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为10米每秒。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为10 m/s。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每小时36公里。",
+    },
+    {
+      english: "The speed is 3 × 10^8 m·s^-1.",
+      chinese: "速度为每秒3乘以10的8次方米。",
+    },
+    {
       english: "Bandwidth is 10 Gbps and 500 KB/s.",
       chinese: "带宽为每秒10吉比特和每秒500千字节。",
     },
@@ -1453,6 +1473,10 @@ test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / 
       english: "Throughput reaches 100 MB/s.",
       chinese: "吞吐量达到每秒100兆比特。",
     },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每小时10公里。",
+    },
   ];
   for (let i = 0; i < wrongCompoundCases.length; i++) {
     const { english, chinese } = wrongCompoundCases[i];
@@ -1465,6 +1489,16 @@ test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / 
       `expected unit_mismatch for "${english}" -> "${chinese}"`,
     );
   }
+
+  // A unit exponent in the translation (m·s^-1) must not mask a missing standalone -1
+  const maskedOffsetIssues = checkTranslationFidelity(
+    [{ id: "cmp-mask", text: "The speed is 10 m/s and the offset is -1." }],
+    [{ ids: ["cmp-mask"], translation: "速度是 10 m·s^-1。" }],
+  );
+  assert.ok(
+    maskedOffsetIssues.some((issue) => issue.code === "missing_numeric_token"),
+    "unit exponent in translation must not satisfy a dropped standalone -1",
+  );
 });
 
 test("Fidelity check handles algebraic subtraction and spoken Chinese powers of 10 while guarding unary negatives and wrong exponents", () => {
@@ -1480,6 +1514,26 @@ test("Fidelity check handles algebraic subtraction and spoken Chinese powers of 
     {
       english: "The degree is k minus 1.",
       chinese: "次数是 k 减 1。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x 减 5。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x-5。",
+    },
+    {
+      english: "We have a minus 5 percent return.",
+      chinese: "回报率为负5%。",
+    },
+    {
+      english: "We have a minus 5 percent return.",
+      chinese: "回报率为-5%。",
+    },
+    {
+      english: "A minus 5 percent return is expected.",
+      chinese: "预期回报率为负5%。",
     },
     {
       english: "Evaluate (a + b) minus 1.",
@@ -1518,7 +1572,20 @@ test("Fidelity check handles algebraic subtraction and spoken Chinese powers of 
     );
   }
 
-  // Negative guards: unary minus 5 -> 5 and wrong exponents in spoken Chinese scientific notation must fail
+  // Negative guards: unary minus 5 -> 5 (including after article "a") and wrong exponents must fail
+  const articleMinusWrongSign = checkTranslationFidelity(
+    [{ id: "math-art-bad", text: "We have a minus 5 percent return." }],
+    [{ ids: ["math-art-bad"], translation: "回报率为5%。" }],
+  );
+  assert.ok(
+    articleMinusWrongSign.some((issue) => issue.code === "missing_numeric_token"),
+    'expected missing_numeric_token for "We have a minus 5 percent return." -> "回报率为5%。"',
+  );
+  assert.ok(
+    articleMinusWrongSign.some((issue) => issue.code === "unit_mismatch"),
+    'expected unit_mismatch for "We have a minus 5 percent return." -> "回报率为5%。"',
+  );
+
   const invalidMathCases = [
     {
       english: "The temperature is minus 5 degrees.",
@@ -1531,6 +1598,10 @@ test("Fidelity check handles algebraic subtraction and spoken Chinese powers of 
     {
       english: "The offset is negative 0.25.",
       chinese: "偏移量是0.25。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x 减 -5。",
     },
     {
       english: "Avogadro number is 6.02 × 10^23.",

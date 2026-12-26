@@ -273,7 +273,7 @@ const CN_AMBIGUOUS_NIAN_SA_RE = /[廿卅]/g;
 const SPOKEN_NEGATIVE_PREFIX_RE = /^(?:minus|negative)\s+/i;
 
 const SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX =
-  "(?<![a-zA-Z0-9_.-])(?:(?<!(?:[\\d⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉)\\]]|(?<![a-zA-Z'’])[a-zA-Z])\\s+)minus|negative)\\s+";
+  "(?<![a-zA-Z0-9_.-])(?:(?<!(?:[\\d⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉)\\]]|(?<![a-zA-Z'’])[b-zB-Z])\\s+)minus|negative)\\s+";
 
 const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
@@ -899,10 +899,11 @@ function matchSourceUnit(
   index: number,
   full: string,
   numStr: string,
-): { spec: UnitSpec; rawUnit: string } | undefined {
+): { spec: UnitSpec; rawUnit: string; matchedLength: number } | undefined {
   const rawAfter = normalized.slice(index + full.length);
-  const hasWhitespace = /^\s+/.test(rawAfter);
-  const tail = rawAfter.replace(/^\s+/, "");
+  const leadingWs = /^\s*/.exec(rawAfter)?.[0].length ?? 0;
+  const hasWhitespace = leadingWs > 0;
+  const tail = rawAfter.slice(leadingWs);
   if (!tail) return undefined;
   for (const spec of UNIT_SPECS) {
     const unitMatch = spec.enPattern.exec(tail);
@@ -925,7 +926,7 @@ function matchSourceUnit(
         return undefined;
       }
     }
-    return { spec, rawUnit: matched };
+    return { spec, rawUnit: matched, matchedLength: leadingWs + matched.length };
   }
   return undefined;
 }
@@ -999,20 +1000,26 @@ function extractSourceNumericExpectations(
   for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
-    consumedSpans.push([index, index + full.length]);
     const value = parseScientificTenPower(match[1], match[2], match[3]);
     if (value !== null) {
-      const unit = matchSourceUnit(
+      const matchedUnit = matchSourceUnit(
         normalized,
         index,
         full,
         String(value),
-      )?.spec;
+      );
+      consumedSpans.push([
+        index,
+        index + full.length + (matchedUnit?.matchedLength ?? 0),
+      ]);
+      const unit = matchedUnit?.spec;
       const key = `${value}|${unit?.id ?? ""}`;
       if (!seen.has(key)) {
         seen.add(key);
         results.push({ raw: full, acceptedValues: [value], unit });
       }
+    } else {
+      consumedSpans.push([index, index + full.length]);
     }
   }
 
@@ -1027,7 +1034,14 @@ function extractSourceNumericExpectations(
     if (!parsed) continue;
 
     const acceptedValues = [parsed.value];
-    const unit = matchSourceUnit(normalized, index, full, parsed.numStr)?.spec;
+    const matchedUnit = matchSourceUnit(normalized, index, full, parsed.numStr);
+    if (matchedUnit) {
+      consumedSpans.push([
+        index,
+        index + full.length + matchedUnit.matchedLength,
+      ]);
+    }
+    const unit = matchedUnit?.spec;
 
     const key = `${acceptedValues.join("|")}|${unit?.id ?? ""}`;
     if (!seen.has(key)) {
@@ -1054,7 +1068,6 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
-    consumedSpans.push([index, index + full.length]);
     const value = parseScientificTenPower(match[1], match[2], match[3]);
     if (value !== null) {
       const matchedUnit = matchSourceUnit(
@@ -1063,6 +1076,10 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
         full,
         String(value),
       );
+      consumedSpans.push([
+        index,
+        index + full.length + (matchedUnit?.matchedLength ?? 0),
+      ]);
       if (matchedUnit) {
         const key = `${matchedUnit.spec.id}|${value}`;
         if (!seen.has(key)) {
@@ -1074,6 +1091,8 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
           });
         }
       }
+    } else {
+      consumedSpans.push([index, index + full.length]);
     }
   }
 
@@ -1089,6 +1108,10 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
 
     const matchedUnit = matchSourceUnit(normalized, index, full, parsed.numStr);
     if (matchedUnit) {
+      consumedSpans.push([
+        index,
+        index + full.length + matchedUnit.matchedLength,
+      ]);
       const key = `${matchedUnit.spec.id}|${parsed.value}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -1365,8 +1388,10 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
 function extractTranslationNumbers(text: string): number[] {
   const values: number[] = [];
 
-  // 0. Extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 before stripping superscripts
+  // 0. Strip recognized exponent-bearing SI unit tokens (e.g. m·s^-1, m·s⁻¹) so their unit exponent is not counted as a standalone number,
+  // then extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 before stripping superscripts
   let remaining = normalizeFullWidthDigits(text)
+    .replace(/(?:m·s\^-1|m·s⁻¹)(?![a-zA-Z])/gi, " ")
     .replace(
       SCIENTIFIC_TEN_POWER_RE,
       (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
