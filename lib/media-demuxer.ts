@@ -1285,6 +1285,8 @@ function findMp4AudioTrackTiming(moov: Uint8Array): {
   trackId?: number;
   timescale: number;
   initialPts: number;
+  sampleRate?: number;
+  numberOfChannels?: number;
 } | null {
   const traks = listChildBoxes(moov, 0, moov.length, "trak");
   for (const trak of traks) {
@@ -1348,7 +1350,21 @@ function findMp4AudioTrackTiming(moov: Uint8Array): {
       }
     }
 
-    return { trackId, timescale, initialPts };
+    const audioEntry = stbl
+      ? parseMp4AudioSampleEntry(moov, stbl.start + stbl.headerSize, stbl.end, timescale)
+      : null;
+
+    return {
+      trackId,
+      timescale,
+      initialPts,
+      ...(audioEntry?.verifiedSampleRate !== undefined
+        ? { sampleRate: audioEntry.verifiedSampleRate }
+        : {}),
+      ...(audioEntry?.verifiedNumberOfChannels !== undefined
+        ? { numberOfChannels: audioEntry.verifiedNumberOfChannels }
+        : {}),
+    };
   }
   return null;
 }
@@ -1372,19 +1388,29 @@ async function probeMp4(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
     }
   }
 
+  const audioTiming = findMp4AudioTrackTiming(moov);
+  const audioMeta: Pick<ProbedMediaInfo, "sampleRate" | "numberOfChannels"> = {
+    ...(audioTiming?.sampleRate !== undefined
+      ? { sampleRate: audioTiming.sampleRate }
+      : {}),
+    ...(audioTiming?.numberOfChannels !== undefined
+      ? { numberOfChannels: audioTiming.numberOfChannels }
+      : {}),
+  };
+
   const { hasMvex, mehdDuration, trexByTrackId } = parseMp4Mvex(moov);
   const hasMoof = await hasMp4MoofBox(file);
 
   if (!hasMvex && !hasMoof) {
     return {
       container: "mp4",
+      ...audioMeta,
       durationSeconds:
         timescale > 0 && duration > 0 ? duration / timescale : undefined,
     };
   }
 
   if (hasMoof) {
-    const audioTiming = findMp4AudioTrackTiming(moov);
     if (audioTiming && audioTiming.timescale > 0) {
       const audioTrackId = audioTiming.trackId;
       const trexDefaults =
@@ -1528,6 +1554,7 @@ async function probeMp4(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
       if (scanComplete && !sawUnknownFragmentDuration && maxEndPts > 0) {
         return {
           container: "mp4",
+          ...audioMeta,
           durationSeconds: maxEndPts / audioTiming.timescale,
         };
       }
@@ -1536,20 +1563,23 @@ async function probeMp4(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
     if (mehdDuration !== undefined && timescale > 0) {
       return {
         container: "mp4",
+        ...audioMeta,
         durationSeconds: mehdDuration / timescale,
       };
     }
-    return { container: "mp4", durationSeconds: undefined };
+    return { container: "mp4", ...audioMeta, durationSeconds: undefined };
   }
 
   if (mehdDuration !== undefined && timescale > 0) {
     return {
       container: "mp4",
+      ...audioMeta,
       durationSeconds: mehdDuration / timescale,
     };
   }
   return {
     container: "mp4",
+    ...audioMeta,
     durationSeconds:
       timescale > 0 && duration > 0 ? duration / timescale : undefined,
   };
@@ -1619,11 +1649,80 @@ async function hasMp4MoofBox(file: SliceableMediaFile): Promise<boolean> {
   return false;
 }
 
+const AAC_SAMPLE_RATES = [
+  96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+  16000, 12000, 11025, 8000, 7350,
+];
+const AAC_CHANNEL_COUNTS = [0, 1, 2, 3, 4, 5, 6, 8];
+
+function parseAacAudioSpecificConfig(asc: Uint8Array): {
+  audioObjectType?: number;
+  sampleRate?: number;
+  numberOfChannels?: number;
+  channelConfiguration?: number;
+} {
+  if (asc.length < 2) return {};
+  let bitPos = 0;
+  const totalBits = asc.length * 8;
+  const readBits = (count: number): number | undefined => {
+    if (bitPos + count > totalBits) return undefined;
+    let value = 0;
+    for (let i = 0; i < count; i++) {
+      const byteIdx = bitPos >> 3;
+      const bitShift = 7 - (bitPos & 7);
+      value = (value << 1) | ((asc[byteIdx] >>> bitShift) & 1);
+      bitPos++;
+    }
+    return value;
+  };
+
+  let audioObjectType = readBits(5);
+  if (audioObjectType === undefined) return {};
+  if (audioObjectType === 31) {
+    const ext = readBits(6);
+    if (ext === undefined) return {};
+    audioObjectType = 32 + ext;
+  }
+
+  const sfIndex = readBits(4);
+  if (sfIndex === undefined) return { audioObjectType };
+  let sampleRate: number | undefined;
+  if (sfIndex === 15) {
+    const explicitRate = readBits(24);
+    if (explicitRate !== undefined && explicitRate > 0) {
+      sampleRate = explicitRate;
+    }
+  } else if (sfIndex < AAC_SAMPLE_RATES.length) {
+    sampleRate = AAC_SAMPLE_RATES[sfIndex];
+  }
+
+  const channelConfiguration = readBits(4);
+  const numberOfChannels =
+    channelConfiguration !== undefined &&
+    channelConfiguration >= 1 &&
+    channelConfiguration < AAC_CHANNEL_COUNTS.length
+      ? AAC_CHANNEL_COUNTS[channelConfiguration]
+      : undefined;
+
+  return {
+    audioObjectType,
+    sampleRate,
+    numberOfChannels,
+    channelConfiguration,
+  };
+}
+
 function parseEsdsAudioSpecificConfig(
   buf: Uint8Array,
   start: number,
   end: number,
-): { codec: string; description?: Uint8Array } {
+): {
+  codec: string;
+  description?: Uint8Array;
+  sampleRate?: number;
+  numberOfChannels?: number;
+  channelConfiguration?: number;
+} {
   // Skip 4-byte FullBox version/flags
   let pos = start + 4;
   let objectTypeIndication = 0x40;
@@ -1673,14 +1772,194 @@ function parseEsdsAudioSpecificConfig(
   }
 
   let codec = "mp4a.40.2";
+  let sampleRate: number | undefined;
+  let numberOfChannels: number | undefined;
+  let channelConfiguration: number | undefined;
+
   if (objectTypeIndication === 0x6b || objectTypeIndication === 0x69) {
     codec = "mp3";
   } else if (audioSpecificConfig && audioSpecificConfig.length >= 1) {
-    const audioObjectType = (audioSpecificConfig[0] >> 3) & 0x1f;
+    const asc = parseAacAudioSpecificConfig(audioSpecificConfig);
+    const audioObjectType =
+      asc.audioObjectType ?? ((audioSpecificConfig[0] >> 3) & 0x1f);
     codec = `mp4a.40.${audioObjectType || 2}`;
+    sampleRate = asc.sampleRate;
+    numberOfChannels = asc.numberOfChannels;
+    channelConfiguration = asc.channelConfiguration;
   }
 
-  return { codec, description: audioSpecificConfig };
+  return {
+    codec,
+    description: audioSpecificConfig,
+    sampleRate,
+    numberOfChannels,
+    channelConfiguration,
+  };
+}
+
+function parseMp4AudioSampleEntry(
+  moov: Uint8Array,
+  stblStart: number,
+  stblEnd: number,
+  timescale: number,
+): {
+  codec: string;
+  description?: Uint8Array;
+  sampleRate: number;
+  numberOfChannels: number;
+  verifiedSampleRate?: number;
+  verifiedNumberOfChannels?: number;
+} | null {
+  const stsd = findChildBox(moov, stblStart, stblEnd, "stsd");
+  if (!stsd) return null;
+  const stsdBody = stsd.start + stsd.headerSize;
+  if (stsdBody + 16 > stsd.end) return null;
+  const entryStart = stsdBody + 8;
+  const entrySize = u32be(moov, entryStart);
+  const entryType = ascii(moov, entryStart + 4, 4);
+  const entryEnd = Math.min(stsd.end, entryStart + entrySize);
+  if (entryStart + 36 > entryEnd) return null;
+
+  const entryVersion = u16be(moov, entryStart + 16);
+  const rawChannels = u16be(moov, entryStart + 24);
+  const rawSampleRate = u32be(moov, entryStart + 32) >>> 16;
+  let verifiedChannels: number | undefined =
+    rawChannels > 0 ? rawChannels : undefined;
+  let verifiedSampleRate: number | undefined =
+    rawSampleRate > 0 ? rawSampleRate : timescale > 0 ? timescale : undefined;
+  let numberOfChannels = verifiedChannels ?? 2;
+  let sampleRate = verifiedSampleRate ?? 48000;
+  let childBoxesStart = entryStart + 36;
+  let hasV2SampleRate = false;
+  let hasV2Channels = false;
+
+  if (entryVersion === 1) {
+    if (entryStart + 52 > entryEnd) return null;
+    childBoxesStart = entryStart + 52;
+  } else if (entryVersion === 2) {
+    if (entryStart + 72 > entryEnd) return null;
+    const structSize = u32be(moov, entryStart + 36);
+    const view = new DataView(moov.buffer, moov.byteOffset, moov.byteLength);
+    const v2SampleRate = view.getFloat64(entryStart + 40, false);
+    if (Number.isFinite(v2SampleRate) && v2SampleRate > 0) {
+      sampleRate = Math.round(v2SampleRate);
+      verifiedSampleRate = sampleRate;
+      hasV2SampleRate = true;
+    }
+    const v2Channels = u32be(moov, entryStart + 48);
+    if (v2Channels > 0) {
+      numberOfChannels = v2Channels;
+      verifiedChannels = v2Channels;
+      hasV2Channels = true;
+    }
+    childBoxesStart =
+      structSize >= 72 && entryStart + structSize <= entryEnd
+        ? entryStart + structSize
+        : entryStart + 72;
+  }
+
+  let codec = "mp4a.40.2";
+  let description: Uint8Array | undefined;
+
+  if (entryType === "mp4a") {
+    let esds = findChildBox(moov, childBoxesStart, entryEnd, "esds");
+    if (!esds) {
+      const wave = findChildBox(moov, childBoxesStart, entryEnd, "wave");
+      if (wave) {
+        esds = findChildBox(moov, wave.start + wave.headerSize, wave.end, "esds");
+      }
+    }
+    if (esds) {
+      const parsed = parseEsdsAudioSpecificConfig(
+        moov,
+        esds.start + esds.headerSize,
+        esds.end,
+      );
+      codec = parsed.codec;
+      description = parsed.description;
+      if (!hasV2SampleRate && parsed.sampleRate !== undefined && parsed.sampleRate > 0) {
+        sampleRate = parsed.sampleRate;
+        verifiedSampleRate = parsed.sampleRate;
+      }
+      if (!hasV2Channels && parsed.numberOfChannels !== undefined && parsed.numberOfChannels > 0) {
+        numberOfChannels = parsed.numberOfChannels;
+        verifiedChannels = parsed.numberOfChannels;
+      } else if (parsed.channelConfiguration === 0 && !hasV2Channels) {
+        // Channel layout is defined in an in-band PCE, so stsd channelcount (often 2)
+        // cannot be trusted as an upper bound for multi-channel AAC.
+        verifiedChannels = undefined;
+      }
+    }
+  } else if (entryType === "Opus") {
+    codec = "opus";
+    sampleRate = 48000;
+    verifiedSampleRate = 48000;
+    const dOps = findChildBox(moov, childBoxesStart, entryEnd, "dOps");
+    if (dOps) {
+      const dOpsPayload = moov.subarray(dOps.start + dOps.headerSize, dOps.end);
+      const opusHead = buildOpusHeadFromDops(dOpsPayload);
+      if (opusHead) {
+        description = opusHead;
+        if (dOpsPayload[1] > 0) {
+          numberOfChannels = dOpsPayload[1];
+          verifiedChannels = dOpsPayload[1];
+        }
+      }
+    }
+  } else if (entryType === "fLaC") {
+    codec = "flac";
+    const dfLa = findChildBox(moov, childBoxesStart, entryEnd, "dfLa");
+    if (dfLa) {
+      const dfLaBody = dfLa.start + dfLa.headerSize + 4;
+      if (dfLaBody < dfLa.end) {
+        const rawBlocks = moov.subarray(dfLaBody, dfLa.end);
+        let streamInfoOffset = -1;
+        if (rawBlocks.length >= 4 && ascii(rawBlocks, 0, 4) === "fLaC") {
+          description = rawBlocks.slice();
+          streamInfoOffset = 4;
+        } else {
+          const desc = new Uint8Array(4 + rawBlocks.length);
+          desc[0] = 0x66; // 'f'
+          desc[1] = 0x4c; // 'L'
+          desc[2] = 0x61; // 'a'
+          desc[3] = 0x43; // 'C'
+          desc.set(rawBlocks, 4);
+          description = desc;
+          streamInfoOffset = 0;
+        }
+        if (
+          streamInfoOffset >= 0 &&
+          streamInfoOffset + 4 + 34 <= rawBlocks.length &&
+          (rawBlocks[streamInfoOffset] & 0x7f) === 0
+        ) {
+          const si = rawBlocks.subarray(streamInfoOffset + 4, streamInfoOffset + 38);
+          const flacRate = (si[10] << 12) | (si[11] << 4) | (si[12] >>> 4);
+          const flacChannels = ((si[12] >>> 1) & 0x07) + 1;
+          if (flacRate > 0) {
+            sampleRate = flacRate;
+            verifiedSampleRate = flacRate;
+          }
+          if (flacChannels > 0) {
+            numberOfChannels = flacChannels;
+            verifiedChannels = flacChannels;
+          }
+        }
+      }
+    }
+  } else if (entryType === ".mp3") {
+    codec = "mp3";
+  } else {
+    return null;
+  }
+
+  return {
+    codec,
+    description,
+    sampleRate,
+    numberOfChannels,
+    verifiedSampleRate,
+    verifiedNumberOfChannels: verifiedChannels,
+  };
 }
 
 export async function openMp4Demuxer(
@@ -1738,102 +2017,10 @@ export async function openMp4Demuxer(
     const stblStart = stbl.start + stbl.headerSize;
 
     // Parse stsd (supports ISO BMFF / QuickTime AudioSampleEntry v0, v1, and v2)
-    const stsd = findChildBox(moov, stblStart, stbl.end, "stsd");
-    if (!stsd) continue;
-    const stsdBody = stsd.start + stsd.headerSize;
-    if (stsdBody + 16 > stsd.end) continue;
-    const entryStart = stsdBody + 8;
-    const entrySize = u32be(moov, entryStart);
-    const entryType = ascii(moov, entryStart + 4, 4);
-    const entryEnd = Math.min(stsd.end, entryStart + entrySize);
-    if (entryStart + 36 > entryEnd) continue;
+    const audioEntry = parseMp4AudioSampleEntry(moov, stblStart, stbl.end, timescale);
+    if (!audioEntry) continue;
 
-    const entryVersion = u16be(moov, entryStart + 16);
-    let numberOfChannels = u16be(moov, entryStart + 24) || 2;
-    let sampleRate = (u32be(moov, entryStart + 32) >>> 16) || timescale || 48000;
-    let childBoxesStart = entryStart + 36;
-
-    if (entryVersion === 1) {
-      if (entryStart + 52 > entryEnd) continue;
-      childBoxesStart = entryStart + 52;
-    } else if (entryVersion === 2) {
-      if (entryStart + 72 > entryEnd) continue;
-      const structSize = u32be(moov, entryStart + 36);
-      const view = new DataView(moov.buffer, moov.byteOffset, moov.byteLength);
-      const v2SampleRate = view.getFloat64(entryStart + 40, false);
-      if (Number.isFinite(v2SampleRate) && v2SampleRate > 0) {
-        sampleRate = Math.round(v2SampleRate);
-      }
-      const v2Channels = u32be(moov, entryStart + 48);
-      if (v2Channels > 0) {
-        numberOfChannels = v2Channels;
-      }
-      childBoxesStart =
-        structSize >= 72 && entryStart + structSize <= entryEnd
-          ? entryStart + structSize
-          : entryStart + 72;
-    }
-
-    let codec = "mp4a.40.2";
-    let description: Uint8Array | undefined;
-
-    if (entryType === "mp4a") {
-      let esds = findChildBox(moov, childBoxesStart, entryEnd, "esds");
-      if (!esds) {
-        const wave = findChildBox(moov, childBoxesStart, entryEnd, "wave");
-        if (wave) {
-          esds = findChildBox(moov, wave.start + wave.headerSize, wave.end, "esds");
-        }
-      }
-      if (esds) {
-        const parsed = parseEsdsAudioSpecificConfig(
-          moov,
-          esds.start + esds.headerSize,
-          esds.end,
-        );
-        codec = parsed.codec;
-        description = parsed.description;
-      }
-    } else if (entryType === "Opus") {
-      codec = "opus";
-      sampleRate = 48000;
-      const dOps = findChildBox(moov, childBoxesStart, entryEnd, "dOps");
-      if (dOps) {
-        const dOpsPayload = moov.subarray(dOps.start + dOps.headerSize, dOps.end);
-        const opusHead = buildOpusHeadFromDops(dOpsPayload);
-        if (opusHead) {
-          description = opusHead;
-          if (dOpsPayload[1] > 0) {
-            numberOfChannels = dOpsPayload[1];
-          }
-        }
-      }
-    } else if (entryType === "fLaC") {
-      codec = "flac";
-      const dfLa = findChildBox(moov, childBoxesStart, entryEnd, "dfLa");
-      if (dfLa) {
-        const dfLaBody = dfLa.start + dfLa.headerSize + 4;
-        if (dfLaBody < dfLa.end) {
-          const rawBlocks = moov.subarray(dfLaBody, dfLa.end);
-          if (rawBlocks.length >= 4 && ascii(rawBlocks, 0, 4) === "fLaC") {
-            description = rawBlocks.slice();
-          } else {
-            const desc = new Uint8Array(4 + rawBlocks.length);
-            desc[0] = 0x66; // 'f'
-            desc[1] = 0x4c; // 'L'
-            desc[2] = 0x61; // 'a'
-            desc[3] = 0x43; // 'C'
-            desc.set(rawBlocks, 4);
-            description = desc;
-          }
-        }
-      }
-    } else if (entryType === ".mp3") {
-      codec = "mp3";
-    } else {
-      continue;
-    }
-
+    const { codec, description, sampleRate, numberOfChannels } = audioEntry;
     const effectiveTimescale = timescale > 0 ? timescale : sampleRate || 48000;
     const config: DemuxedAudioConfig = {
       codec,

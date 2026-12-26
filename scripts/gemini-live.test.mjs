@@ -470,6 +470,7 @@ async function mountUseClassroom({
   mediaImportModuleUrl,
   semanticTranslationModuleUrl,
   fastTranslationModuleUrl,
+  segmentEditModuleUrl,
 }) {
   const stateSlots = [];
   const refSlots = [];
@@ -759,6 +760,7 @@ async function mountUseClassroom({
   const fastTranslationStubUrl = asModule(`
     export class FastTranslator {
       append() {}
+      invalidate() {}
       resume() {}
       async finish() {}
       dispose() {}
@@ -1017,6 +1019,10 @@ async function mountUseClassroom({
     [
       'from "@/lib/fast-translation"',
       `from ${JSON.stringify(fastTranslationModuleUrl ?? fastTranslationStubUrl)}`,
+    ],
+    [
+      'from "@/lib/segment-edit"',
+      `from ${JSON.stringify(segmentEditModuleUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -6534,6 +6540,447 @@ test("useClassroom importMedia rejects clearly before POST /api/classrooms when 
   }
 });
 
+test("useClassroom delayed initial translation draft does not overwrite a confirmed manual edit or send a second /segments POST", async () => {
+  const env = setupBrowserEnv();
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const stubSegmentClientUrl = asModule(
+    `export async function api() { throw new Error("unexpected api"); }`,
+  );
+  const stubSegmentPrefsUrl = asModule(
+    `export function translationKeys() { return []; }`,
+  );
+  const stubSegmentConfigUrl = asModule(
+    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(stubSegmentPrefsUrl)}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(stubSegmentConfigUrl)}`,
+      ),
+  );
+
+  const controllableLiveUrl = asModule(`
+    let latestCb = null;
+    export function __emitFinal(text) {
+      latestCb?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(cb) {
+        this.cb = cb;
+        latestCb = cb;
+      }
+      async start() {
+        this.cb.onState?.("live");
+      }
+      async startWithMic() {
+        this.cb.onState?.("live");
+      }
+      async stop() {
+        this.cb.onState?.("stopped");
+      }
+      async cleanup() {}
+      isCaptureActive() { return true; }
+      getActiveDeviceId() { return "default"; }
+      async resumeCapture() { return true; }
+      async rebindMic() { return true; }
+    }
+  `);
+  const controllableLiveMod = await import(controllableLiveUrl);
+
+  const persistedSegments = new Map();
+  const postSegmentsCalls = [];
+  let resolveInitialDraft;
+  const initialDraftPromise = new Promise((resolve) => {
+    resolveInitialDraft = resolve;
+  });
+  let translateCalls = 0;
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: controllableLiveUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        translateCalls += 1;
+        const translation = await initialDraftPromise;
+        return { translation };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-edit-race",
+          title: "Race Test Classroom",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (url === "/api/classrooms/cls-edit-race/segments" && init?.method === "POST") {
+        const body = JSON.parse(init.body);
+        postSegmentsCalls.push(body);
+        for (const seg of body.segments) {
+          persistedSegments.set(seg.id, { ...seg });
+        }
+        return { ok: true };
+      }
+      if (url === "/api/gemini/token") {
+        return { token: "tok" };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.start();
+    await tick();
+    assert.equal(h.current.current?.id, "cls-edit-race");
+
+    // Emit finalized English segment; English save completes while translation is held in flight.
+    controllableLiveMod.__emitFinal("Gradient descent minimizes the loss.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(postSegmentsCalls.length, 1);
+    assert.equal(translateCalls, 1);
+    assert.equal(h.current.segments.length, 1);
+    const seg = h.current.segments[0];
+    assert.equal(seg.chinese, "");
+    assert.equal(persistedSegments.get(seg.id)?.chinese, "");
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(h.current.translationPending, 1);
+
+    // Manually edit the blank Chinese field and confirm PATCH with "手动译文".
+    h.current.applySegmentEditOptimistic(
+      "cls-edit-race",
+      seg.id,
+      seg.english,
+      "手动译文",
+    );
+    persistedSegments.set(seg.id, {
+      ...persistedSegments.get(seg.id),
+      chinese: "手动译文",
+    });
+    h.current.commitSegmentEditResult("cls-edit-race", {
+      segment: {
+        id: seg.id,
+        offset_ms: seg.offset_ms,
+        english: seg.english,
+        chinese: "手动译文",
+      },
+      cleared_segment_ids: [],
+      segments_revision: 2,
+    });
+    await tick();
+    assert.equal(h.current.segments[0].chinese, "手动译文");
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+
+    // Resolve the delayed initial draft translation as "翻译".
+    resolveInitialDraft("翻译");
+    await tick();
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Both UI and persisted text must remain "手动译文", and no second /segments POST is sent.
+    assert.equal(h.current.segments[0].chinese, "手动译文");
+    assert.equal(h.current.rawSegments[0].chinese, "手动译文");
+    assert.equal(persistedSegments.get(seg.id)?.chinese, "手动译文");
+    assert.equal(
+      postSegmentsCalls.length,
+      1,
+      "Delayed draft after manual edit must not send a second /segments POST",
+    );
+    assert.equal(h.current.error, "");
+  } finally {
+    await h.current.stop();
+    h.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom failed manual edit rollback after invalidating an in-flight draft marks unchanged row retryable without reviving stale draft", async () => {
+  const env = setupBrowserEnv();
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const stubSegmentClientUrl = asModule(
+    `export async function api() { throw new Error("unexpected api"); }`,
+  );
+  const stubSegmentPrefsUrl = asModule(
+    `export function translationKeys() { return []; }`,
+  );
+  const stubSegmentConfigUrl = asModule(
+    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(stubSegmentPrefsUrl)}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(stubSegmentConfigUrl)}`,
+      ),
+  );
+
+  const controllableLiveUrl = asModule(`
+    let latestCb = null;
+    export function __emitFinal(text) {
+      latestCb?.onFinal?.(text);
+    }
+    export class GeminiLive {
+      constructor(cb) {
+        this.cb = cb;
+        latestCb = cb;
+      }
+      async start() {
+        this.cb.onState?.("live");
+      }
+      async startWithMic() {
+        this.cb.onState?.("live");
+      }
+      async stop() {
+        this.cb.onState?.("stopped");
+      }
+      async cleanup() {}
+      isCaptureActive() { return true; }
+      getActiveDeviceId() { return "default"; }
+      async resumeCapture() { return true; }
+      async rebindMic() { return true; }
+    }
+  `);
+  const controllableLiveMod = await import(controllableLiveUrl);
+
+  const persistedSegments = new Map();
+  const postSegmentsCalls = [];
+  const translateDeferreds = [];
+  let translateCalls = 0;
+
+  const h = await mountUseClassroom({
+    geminiLiveModuleUrl: controllableLiveUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    translationApiImpl: async (url) => {
+      if (url === "/api/translate") {
+        translateCalls += 1;
+        let resolve;
+        const promise = new Promise((res) => {
+          resolve = res;
+        });
+        translateDeferreds.push({ resolve });
+        const translation = await promise;
+        return { translation };
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (url, init) => {
+      if (url === "/api/classrooms" && init?.method === "POST") {
+        return {
+          id: "cls-rollback-draft",
+          title: "Rollback Draft Classroom",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "",
+          revision: 1,
+          segments_revision: 0,
+        };
+      }
+      if (url === "/api/classrooms") {
+        return { classrooms: [] };
+      }
+      if (
+        url === "/api/classrooms/cls-rollback-draft/segments" &&
+        init?.method === "POST"
+      ) {
+        const body = JSON.parse(init.body);
+        postSegmentsCalls.push(body);
+        for (const seg of body.segments) {
+          persistedSegments.set(seg.id, { ...seg });
+        }
+        return { ok: true, segments_revision: postSegmentsCalls.length };
+      }
+      if (url === "/api/gemini/token") {
+        return { token: "tok" };
+      }
+      return {};
+    },
+  });
+
+  try {
+    await h.current.start();
+    await tick();
+    assert.equal(h.current.current?.id, "cls-rollback-draft");
+
+    // 1. Emit finalized English segment; English POST finishes while initial Chinese draft stays in flight.
+    controllableLiveMod.__emitFinal("Backpropagation computes exact gradients.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(postSegmentsCalls.length, 1);
+    assert.equal(translateCalls, 1);
+    assert.equal(h.current.segments.length, 1);
+    const seg = h.current.segments[0];
+    assert.equal(seg.chinese, "");
+    assert.equal(Boolean(seg.translationError), false);
+    assert.equal(h.current.draftPending, 1);
+    assert.equal(h.current.translationPending, 1);
+
+    // 2. Manually enter a translation, then simulate PATCH failure -> rollback, and discard the edit.
+    const rollback = h.current.applySegmentEditOptimistic(
+      "cls-rollback-draft",
+      seg.id,
+      seg.english,
+      "手动译文",
+    );
+    await tick();
+    assert.equal(h.current.segments[0].chinese, "手动译文");
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+
+    rollback();
+    await tick();
+
+    // 3. Release the original in-flight translation after rollback/discard.
+    translateDeferreds[0].resolve("迟到的旧译文");
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Row must remain empty Chinese, stale draft must NOT overwrite or POST, and row must be retryable (not stuck on "正在翻译").
+    assert.equal(h.current.segments[0].chinese, "");
+    assert.equal(h.current.rawSegments[0].chinese, "");
+    assert.equal(h.current.segments[0].translationError, true);
+    assert.equal(h.current.hasTranslationErrors, true);
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+    assert.equal(postSegmentsCalls.length, 1);
+    assert.equal(persistedSegments.get(seg.id)?.chinese, "");
+
+    // 4. Retrying translation on that row succeeds cleanly and persists the new translation.
+    h.current.retryTranslation(h.current.segments[0]);
+    await tick();
+    assert.equal(translateCalls, 2);
+    assert.equal(Boolean(h.current.segments[0].translationError), false);
+    assert.equal(h.current.draftPending, 1);
+
+    translateDeferreds[1].resolve("反向传播计算精确梯度。");
+    await tick();
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(h.current.segments[0].chinese, "反向传播计算精确梯度。");
+    assert.equal(Boolean(h.current.segments[0].translationError), false);
+    assert.equal(h.current.draftPending, 0);
+    assert.equal(h.current.translationPending, 0);
+    assert.equal(postSegmentsCalls.length, 2);
+    assert.equal(
+      persistedSegments.get(seg.id)?.chinese,
+      "反向传播计算精确梯度。",
+    );
+
+    // 5. Second segment: rollback marks retryable, then retrying PATCH succeeds and late original draft is still ignored.
+    controllableLiveMod.__emitFinal("Regularization prevents overfitting.");
+    await tick();
+    await tick();
+    await tick();
+
+    assert.equal(translateCalls, 3);
+    const seg2 = h.current.segments[1];
+    assert.equal(seg2.chinese, "");
+    assert.equal(h.current.draftPending, 1);
+
+    const rollback2 = h.current.applySegmentEditOptimistic(
+      "cls-rollback-draft",
+      seg2.id,
+      seg2.english,
+      "手动二号",
+    );
+    await tick();
+    rollback2();
+    await tick();
+    assert.equal(h.current.segments[1].chinese, "");
+    assert.equal(h.current.segments[1].translationError, true);
+
+    // Retry PATCH and succeed.
+    h.current.applySegmentEditOptimistic(
+      "cls-rollback-draft",
+      seg2.id,
+      seg2.english,
+      "手动二号",
+    );
+    h.current.commitSegmentEditResult("cls-rollback-draft", {
+      segment: {
+        id: seg2.id,
+        offset_ms: seg2.offset_ms,
+        english: seg2.english,
+        chinese: "手动二号",
+      },
+      cleared_segment_ids: [],
+      segments_revision: 4,
+    });
+    await tick();
+    assert.equal(h.current.segments[1].chinese, "手动二号");
+    assert.equal(Boolean(h.current.segments[1].translationError), false);
+
+    // Release original in-flight translation for seg2: must NOT revive stale result.
+    translateDeferreds[2].resolve("迟到的二号译文");
+    await tick();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(h.current.segments[1].chinese, "手动二号");
+    assert.equal(Boolean(h.current.segments[1].translationError), false);
+    assert.equal(postSegmentsCalls.length, 3);
+  } finally {
+    await h.current.stop();
+    h.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom advances segments_revision on contiguous save/refine writes, avoids reloads on poll/resume/export, and reloads on revision gaps or ignores background classroom writes", async () => {
   const env = setupBrowserEnv();
   let serverSegmentsRevision = 0;
@@ -7199,6 +7646,333 @@ test("useClassroom guards segments_revision advance on restored quarantine write
     delete globalThis.__QUARANTINE_REV_TEST_JOURNAL__;
     memoryJournal.close();
     mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom does not pause classroom when hanging v1 POST rejects with 422 after translated v2 is enqueued, and subsequent speech saves proceed", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const controlledFastTranslationUrl = asModule(`
+    let latestInstance = null;
+    export function __emitDraft(fragment, translation) {
+      latestInstance?.opts?.onDraft?.(fragment, translation);
+    }
+    export function __getAppended() {
+      return latestInstance ? [...latestInstance.items] : [];
+    }
+    export class FastTranslator {
+      constructor(opts) {
+        this.opts = opts;
+        this.items = [];
+        latestInstance = this;
+      }
+      append(item) {
+        this.items.push(item);
+      }
+      resume() {}
+      has(id) {
+        return this.items.some((i) => i.id === id);
+      }
+      async finish() {}
+      dispose() {
+        this.items = [];
+      }
+      retryRefinement() {}
+    }
+    export function applyRefinement(s) { return s; }
+    export function snapshotMatches() { return true; }
+  `);
+  const fastTranslationStub = await import(controlledFastTranslationUrl);
+
+  const classroom = {
+    id: "cls-live-v1-v2",
+    title: "Live Superseded 422 Test",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  const postedBatches = [];
+  let rejectFirstPost = null;
+  let firstPostStarted = null;
+  const firstPostReady = new Promise((resolve) => {
+    firstPostStarted = resolve;
+  });
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    fastTranslationModuleUrl: controlledFastTranslationUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-live-v1-v2", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        const body = JSON.parse(options.body);
+        postedBatches.push(body.segments);
+        if (postedBatches.length === 1) {
+          firstPostStarted?.();
+          return new Promise((_resolve, reject) => {
+            rejectFirstPost = reject;
+          });
+        }
+        return { saved: body.segments.length };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Superseded 422 Test");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    // 1. Emit English v1 -> triggers POST #1 which hangs
+    liveStub.__emitFinal("First live sentence.", 1000);
+    await firstPostReady;
+    await tick();
+    h.flushRender();
+    assert.equal(postedBatches.length, 1);
+    assert.equal(postedBatches[0].length, 1);
+    assert.equal(postedBatches[0][0].chinese, "");
+
+    // 2. While POST #1 is hanging, enqueue translated v2 of the same segment
+    const appended = fastTranslationStub.__getAppended();
+    assert.equal(appended.length, 1);
+    fastTranslationStub.__emitDraft(appended[0], "第一句译文。");
+    await tick();
+    h.flushRender();
+
+    // 3. Reject hanging v1 POST with 422 -> superseded version must NOT pause classroom
+    rejectFirstPost?.(Object.assign(new Error("Validation failed"), { status: 422 }));
+    await tick(60);
+    h.flushRender();
+
+    assert.equal(
+      h.current.syncPaused,
+      false,
+      "superseded v1 422 must not pause sync",
+    );
+    assert.equal(h.current.activeSyncPaused, false);
+    assert.equal(h.current.pausedClassroomCount, 0);
+    assert.deepEqual(
+      h.current.quarantined,
+      [],
+      "superseded v1 422 must not quarantine the superseded revision",
+    );
+
+    // 4. Emit next normal speech segment -> subsequent POST #2 must proceed and flush both v2 and seg2
+    liveStub.__emitFinal("Second live sentence.", 2000);
+    await tick(80);
+    h.flushRender();
+
+    assert.equal(
+      postedBatches.length,
+      2,
+      "subsequent normal speech segment must trigger POST #2",
+    );
+    assert.equal(postedBatches[1].length, 2);
+    assert.equal(postedBatches[1][0].chinese, "第一句译文。");
+    assert.equal(postedBatches[1][1].english, "Second live sentence.");
+    assert.equal(h.current.unsaved, 0);
+    assert.equal(h.current.syncPaused, false);
+    assert.equal(h.current.activeSyncPaused, false);
+    assert.equal(h.current.pausedClassroomCount, 0);
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom pauses classroom when a current non-superseded segment fails 422 and cannot be isolated", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const nonIsolatingJournalUrl = asModule(`
+    export function journalKey(classroomId, segmentId) {
+      return classroomId + ":" + segmentId;
+    }
+    export function collectRefinedSegmentIds() { return new Set(); }
+    export function findSupersededPendingEntries() { return []; }
+    export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function filterQuarantinedForClassroom(q, id) {
+      return q.filter((item) => item.classroomId === id);
+    }
+    export function groupOrphanedQuarantined() { return []; }
+    export function createSegmentJournal() {
+      return {
+        async putPending() {},
+        async ackPending() {},
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return []; },
+        async listPendingForClassroom() { return []; },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+
+  const classroom = {
+    id: "cls-live-unisolatable",
+    title: "Live Unisolatable 422 Test",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 0,
+  };
+
+  let postCount = 0;
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    segmentJournalModuleUrl: nonIsolatingJournalUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-live-unisolatable", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        postCount++;
+        throw Object.assign(new Error("Validation failed"), { status: 422 });
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Unisolatable 422 Test");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+    h.flushRender();
+
+    liveStub.__emitFinal("Bad current segment.", 1000);
+    await tick(60);
+    h.flushRender();
+
+    assert.equal(postCount, 1);
+    assert.equal(h.current.unsaved, 1);
+    assert.equal(h.current.syncPaused, true);
+    assert.equal(h.current.activeSyncPaused, true);
+    assert.equal(h.current.pausedClassroomCount, 1);
+  } finally {
+    h.unmount();
     env.restore();
   }
 });

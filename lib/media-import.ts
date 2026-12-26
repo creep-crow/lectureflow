@@ -371,22 +371,35 @@ async function decodeAndRenderWithWebAudio(
         ? audioCtx.sampleRate
         : undefined;
 
+    const hasReliableChannelCount =
+      typeof probed.numberOfChannels === "number" &&
+      Number.isFinite(probed.numberOfChannels) &&
+      probed.numberOfChannels > 0;
+    const hasReliableSampleRate =
+      typeof probed.sampleRate === "number" &&
+      Number.isFinite(probed.sampleRate) &&
+      probed.sampleRate > 0;
+
     if (hasReliableDuration) {
-      const sourceSampleRate = probed.sampleRate ?? 48000;
+      const sourceSampleRate = hasReliableSampleRate ? probed.sampleRate! : 48000;
       const effectiveSampleRate =
         contextSampleRate !== undefined
           ? Math.max(sourceSampleRate, contextSampleRate)
           : sourceSampleRate;
-      const estChannels = probed.numberOfChannels ?? 2;
+      const estChannels = hasReliableChannelCount ? probed.numberOfChannels! : 2;
       const estFloat32Bytes =
         probed.durationSeconds! * effectiveSampleRate * estChannels * 4;
       if (estFloat32Bytes > maxFallbackPcmBytes) {
         throw createFallbackMemoryLimitError();
       }
-    } else {
-      // Unknown-duration files on the non-streaming Web Audio fallback path:
-      // never rely on a compressed-size expansion heuristic (low-bitrate Opus/VBR can
-      // exceed 100x+ expansion). Instead, scan headers/packets in bounded slices to
+    }
+
+    if (!hasReliableDuration || !hasReliableChannelCount || !hasReliableSampleRate) {
+      // Unknown duration, channel count, or sample rate on the non-streaming Web Audio
+      // fallback path: never assume stereo/48 kHz and skip bounds checking (e.g. a 5.1
+      // 6-channel recording can exceed the 512 MiB Float32 ceiling even when stereo
+      // would fit), and never rely on a compressed-size expansion heuristic (low-bitrate
+      // Opus/VBR can exceed 100x+ expansion). Scan headers/packets in bounded slices to
       // compute decoded duration and Float32 PCM bytes accounting for channels and
       // AudioContext resampling, or decline unsafe whole-file fallback when no bound
       // can be established.
@@ -1204,7 +1217,7 @@ export async function transcribeMediaChunks(
           lastError = undefined;
           break;
         } catch (err) {
-          if (signal?.aborted || isAbortError(err)) {
+          if (signal?.aborted || (!signal && isAbortError(err))) {
             return {
               completedChunks,
               totalChunks,
@@ -1241,7 +1254,7 @@ export async function transcribeMediaChunks(
           try {
             await sleep(delay, signal);
           } catch (sleepErr) {
-            if (signal?.aborted || isAbortError(sleepErr)) {
+            if (signal?.aborted || (!signal && isAbortError(sleepErr))) {
               return {
                 completedChunks,
                 totalChunks,
@@ -1293,7 +1306,10 @@ export async function transcribeMediaChunks(
       i++;
     }
   } catch (err) {
-    if (!inOnChunkTranscript && (signal?.aborted || isAbortError(err))) {
+    if (
+      !inOnChunkTranscript &&
+      (signal?.aborted || (!signal && isAbortError(err)))
+    ) {
       return {
         completedChunks,
         totalChunks: lastReportedTotal,
@@ -1697,7 +1713,7 @@ export async function runChunkedMediaImport(
       };
     }
   } catch (err) {
-    if (isAbortError(err) || signal.aborted) {
+    if (signal.aborted) {
       session?.disposeTranslator();
       await session?.finalizePendingSaves?.();
       const cancelCounts = session

@@ -38,7 +38,14 @@ import {
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
+import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
+import {
+  applyLocalSegmentEdit,
+  applyOptimisticSegmentEdit,
+  revertOptimisticSegmentEdit,
+  type SegmentEditOptimisticPatch,
+} from "@/lib/segment-edit";
 import {
   clearConnectionSettings,
   readConnectionSettings,
@@ -138,6 +145,7 @@ export default function RecordDetail() {
   const summaryTitleRefs = useRef<Map<string, HTMLHeadingElement>>(new Map());
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
+  const segmentsRevisionRef = useRef<number>(0);
   const exportAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () => new ClassroomExportController({ initialScopeId: id }),
@@ -392,6 +400,7 @@ export default function RecordDetail() {
         if (isFirstForClassroom) {
           notesLoadedIdRef.current = id;
           revisionRef.current = partial.classroom.revision;
+          segmentsRevisionRef.current = partial.classroom.segments_revision ?? 0;
           loadNotesForClassroom(partial.classroom);
         }
         setData((prev) => {
@@ -421,6 +430,7 @@ export default function RecordDetail() {
             revisionRef.current = result.classroom.revision;
             loadNotesForClassroom(result.classroom);
           }
+          segmentsRevisionRef.current = result.classroom.segments_revision ?? 0;
           setData((prev) =>
             prev && prev.classroom.id === result.classroom.id
               ? {
@@ -466,19 +476,147 @@ export default function RecordDetail() {
   }, [data?.classroom.title]);
   const summaryLeaveBlockedReason =
     "正在生成课堂总结，请等待完成或停止后再离开当前页面。";
+  const segmentEditLeaveBlockedReason =
+    "有未保存的转写片段编辑，请先保存或按 Esc 取消后再离开当前页面。";
+  const rawSegments = data?.segments;
+  const visibleSegments = useMemo(
+    () => (rawSegments ? displaySegments(rawSegments) : []),
+    [rawSegments],
+  );
+  const handleApplySegmentOptimistic = useCallback(
+    (
+      classroomId: string,
+      anchorId: string,
+      english: string,
+      chinese: string,
+      clearedIds?: readonly string[],
+    ) => {
+      let patch: SegmentEditOptimisticPatch | null = null;
+      let rolledBack = false;
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        const applied = applyOptimisticSegmentEdit(
+          prev.segments,
+          classroomId,
+          anchorId,
+          english,
+          chinese,
+          clearedIds,
+        );
+        patch = applied.patch;
+        return {
+          ...prev,
+          segments: applied.segments,
+        };
+      });
+      return () => {
+        if (rolledBack) return;
+        rolledBack = true;
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== classroomId || !patch) return prev;
+          const reverted = revertOptimisticSegmentEdit(
+            prev.segments,
+            prev.classroom.id,
+            patch,
+          );
+          return reverted === prev.segments
+            ? prev
+            : { ...prev, segments: reverted };
+        });
+      };
+    },
+    [],
+  );
+  const handleSegmentCommitSuccess = useCallback(
+    (
+      classroomId: string,
+      result: {
+        segment: ClassroomData["segments"][number];
+        cleared_segment_ids: string[];
+        segments_revision: number;
+      },
+    ) => {
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        segmentsRevisionRef.current = result.segments_revision;
+        return {
+          ...prev,
+          classroom: {
+            ...prev.classroom,
+            segments_revision: result.segments_revision,
+          },
+          segments: applyLocalSegmentEdit(
+            prev.segments,
+            result.segment.id,
+            result.segment.english,
+            result.segment.chinese,
+            result.cleared_segment_ids,
+          ),
+        };
+      });
+    },
+    [],
+  );
+  const handleSegmentRefreshOnConflict = useCallback(async () => {
+    const refreshed = await readFullClassroom(id);
+    segmentsRevisionRef.current = refreshed.classroom.segments_revision ?? 0;
+    setData((prev) =>
+      prev && prev.classroom.id === refreshed.classroom.id
+        ? {
+            ...prev,
+            classroom: {
+              ...prev.classroom,
+              title: refreshed.classroom.title,
+              segments_revision: refreshed.classroom.segments_revision ?? 0,
+            },
+            segments: refreshed.segments,
+            analyses: refreshed.analyses,
+            nextCursor: null,
+          }
+        : refreshed,
+    );
+    return {
+      segmentsRevision: refreshed.classroom.segments_revision ?? 0,
+      segments: displaySegments(refreshed.segments),
+    };
+  }, [id]);
+  const handleFocusSegment = useCallback((segmentId: string) => {
+    scrollSeqRef.current += 1;
+    setScrollTarget({ segmentId, seq: scrollSeqRef.current });
+  }, []);
+  const segmentEditor = useSegmentEditor({
+    classroomId: data?.classroom.id ?? null,
+    visibleSegments,
+    showTranslation: translation,
+    enabled: Boolean(data) && !loadingMore && !summary.generating,
+    getExpectedSegmentsRevision: useCallback(
+      () => segmentsRevisionRef.current,
+      [],
+    ),
+    settings,
+    onApplyOptimistic: handleApplySegmentOptimistic,
+    onCommitSuccess: handleSegmentCommitSuccess,
+    onRefreshOnConflict: handleSegmentRefreshOnConflict,
+    onFocusSegment: handleFocusSegment,
+  });
+  const { hasActiveEdit } = segmentEditor;
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
-      if (hasPendingWork() || summary.generating) {
+      if (hasPendingWork() || summary.generating || hasActiveEdit()) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", unload);
     return () => window.removeEventListener("beforeunload", unload);
-  }, [hasPendingWork, summary.generating]);
+  }, [hasPendingWork, summary.generating, hasActiveEdit]);
   function beforeNavigate(): boolean | Promise<boolean> {
     if (summary.generating) {
       setError({ message: summaryLeaveBlockedReason });
+      return false;
+    }
+    if (hasActiveEdit()) {
+      setError({ message: segmentEditLeaveBlockedReason });
       return false;
     }
     if (!hasPendingWork()) return true;
@@ -563,6 +701,8 @@ export default function RecordDetail() {
           const partial = nextCursor !== null;
           if (refreshed.changed && isCurrent()) {
             if (refreshed.segmentsReloaded) {
+              segmentsRevisionRef.current =
+                refreshed.classroom.segments_revision ?? 0;
               setError(null);
             }
             setData((prev) =>
@@ -617,11 +757,6 @@ export default function RecordDetail() {
       });
     });
   }
-  const rawSegments = data?.segments;
-  const visibleSegments = useMemo(
-    () => (rawSegments ? displaySegments(rawSegments) : []),
-    [rawSegments],
-  );
   const analysesList = useMemo(() => data?.analyses ?? [], [data?.analyses]);
   const trimmedSearch = searchQuery.trim();
   const detailSearch = useMemo(
@@ -967,6 +1102,7 @@ export default function RecordDetail() {
                     highlightedSegmentId={highlightedSegmentId}
                     searchQuery={trimmedSearch}
                     scrollTarget={scrollTarget}
+                    segmentEditor={segmentEditor}
                   />
                 </div>
               ) : (

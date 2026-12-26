@@ -4790,6 +4790,229 @@ test("searchClassroomsLike executes a single WITH hits AS MATERIALIZED statement
   }
 });
 
+test("updateSegment updates single segment text, bumps segments_revision, enforces ownership, and syncs FTS5", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-edit-1";
+    const otherOwner = "owner-edit-2";
+    const created = await store.createClassroom(owner, "Linear Algebra");
+    const segId = crypto.randomUUID();
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segId,
+        offset_ms: 12000,
+        english: "Eigenvalus determine matrix stability.",
+        chinese: "特征值决定矩阵稳定性。",
+        translation_group: [],
+      },
+    ]);
+
+    const before = await store.readClassroom(owner, created.id);
+    const revBefore = before.classroom.segments_revision;
+
+    // Ownership isolation
+    await assert.rejects(
+      () =>
+        store.updateSegment(otherOwner, created.id, segId, {
+          english: "Unauthorized edit",
+          chinese: "未授权",
+          expected_segments_revision: revBefore,
+        }),
+      (err) => err?.status === 404,
+    );
+
+    // Validation bounds
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segId, {
+          english: "   ",
+          chinese: "中文",
+          expected_segments_revision: revBefore,
+        }),
+      (err) => err?.status === 400,
+    );
+
+    // Successful edit
+    const updated = await store.updateSegment(owner, created.id, segId, {
+      english: "Eigenvalues determine matrix stability.",
+      chinese: "特征值决定了矩阵的稳定性。",
+      expected_segments_revision: revBefore,
+      expected_english: "Eigenvalus determine matrix stability.",
+      expected_chinese: "特征值决定矩阵稳定性。",
+    });
+    assert.equal(updated.segment.english, "Eigenvalues determine matrix stability.");
+    assert.equal(updated.segment.chinese, "特征值决定了矩阵的稳定性。");
+    assert.deepEqual(updated.cleared_segment_ids, []);
+    assert.equal(updated.segments_revision, revBefore + 1);
+
+    // FTS5 matches new term and no longer matches removed typo
+    const oldHit = await store.managedClassrooms(owner, false, "Eigenvalus", 0, "transcript");
+    assert.equal(oldHit.total, 0);
+    const newHit = await store.managedClassrooms(owner, false, "Eigenvalues", 0, "transcript");
+    assert.equal(newHit.total, 1);
+    assert.equal(newHit.classrooms[0].id, created.id);
+
+    // Clearing Chinese deletes stale Chinese FTS5 entry
+    const clearedZh = await store.updateSegment(owner, created.id, segId, {
+      english: "Eigenvalues determine matrix stability.",
+      chinese: "",
+      expected_segments_revision: updated.segments_revision,
+    });
+    assert.equal(clearedZh.segment.chinese, "");
+    const staleZhHit = await store.managedClassrooms(owner, false, "矩阵的稳定性", 0, "transcript");
+    assert.equal(staleZhHit.total, 0);
+
+    // Summary transcript reflects updated text
+    const summaryData = await store.readClassroomTranscriptForSummary(owner, created.id);
+    assert.equal(summaryData.segments[0].english, "Eigenvalues determine matrix stability.");
+    assert.equal(summaryData.segments[0].chinese, "");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("updateSegment atomically normalizes grouped multi-fragment rows and prevents stale FTS5 matches", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-group-edit";
+    const created = await store.createClassroom(owner, "Quantum Mechanics");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segA,
+        offset_ms: 5000,
+        english: "Schrodinger equation describes",
+        chinese: "薛定谔方程描述",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 8000,
+        english: "quantom wave evolution.",
+        chinese: "量子波演化。",
+        translation_group: [],
+      },
+    ]);
+    await store.refineTranslations(
+      owner,
+      created.id,
+      [
+        { id: segA, chinese: "薛定谔方程描述", translation_group: [] },
+        { id: segB, chinese: "量子波演化。", translation_group: [] },
+      ],
+      [
+        {
+          ids: [segA, segB],
+          translation: "薛定谔方程描述量子波演化。",
+        },
+      ],
+    );
+
+    const before = await store.readClassroom(owner, created.id);
+    const revBefore = before.classroom.segments_revision;
+
+    // Editing a follower row directly is rejected with 409
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segB, {
+          english: "Should fail",
+          chinese: "",
+          expected_segments_revision: revBefore,
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // Editing the anchor writes full edited sentence to anchor and clears follower English
+    const updated = await store.updateSegment(owner, created.id, segA, {
+      english: "Schrödinger equation describes quantum wave evolution.",
+      chinese: "薛定谔方程精确描述量子波函数演化。",
+      expected_segments_revision: revBefore,
+      expected_english: "Schrodinger equation describes quantom wave evolution.",
+      expected_chinese: "薛定谔方程描述量子波演化。",
+    });
+    assert.deepEqual(updated.cleared_segment_ids, [segB]);
+    assert.equal(updated.segments_revision, revBefore + 1);
+
+    const after = await store.readClassroom(owner, created.id);
+    const rowA = after.segments.find((s) => s.id === segA);
+    const rowB = after.segments.find((s) => s.id === segB);
+    assert.equal(rowA.english, "Schrödinger equation describes quantum wave evolution.");
+    assert.equal(rowB.english, "");
+    assert.deepEqual(rowA.translation_group, [segA, segB]);
+
+    // Old typo from follower fragment is gone from FTS5, new term is searchable
+    const staleFollowerHit = await store.managedClassrooms(owner, false, "quantom", 0, "transcript");
+    assert.equal(staleFollowerHit.total, 0);
+    const updatedHit = await store.managedClassrooms(owner, false, "quantum wave evolution", 0, "transcript");
+    assert.equal(updatedHit.total, 1);
+    assert.equal(updatedHit.classrooms[0].id, created.id);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("updateSegment returns 409 on stale expected_segments_revision or expected text without mutating DB or FTS5", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-conflict-edit";
+    const created = await store.createClassroom(owner, "Databases");
+    const segId = crypto.randomUUID();
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Original sentence alpha.",
+        chinese: "原始译文甲。",
+        translation_group: [],
+      },
+    ]);
+    const initial = await store.readClassroom(owner, created.id);
+    const rev0 = initial.classroom.segments_revision;
+
+    // Concurrent edit from another tab bumps revision
+    const first = await store.updateSegment(owner, created.id, segId, {
+      english: "Updated sentence beta.",
+      chinese: "更新译文乙。",
+      expected_segments_revision: rev0,
+    });
+    assert.equal(first.segments_revision, rev0 + 1);
+
+    // Stale revision fails with 409
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segId, {
+          english: "Stale overwrite gamma.",
+          chinese: "过期覆盖丙。",
+          expected_segments_revision: rev0,
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // Stale expected_english fails with 409 even without revision
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segId, {
+          english: "Stale overwrite delta.",
+          chinese: "过期覆盖丁。",
+          expected_english: "Original sentence alpha.",
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // DB and FTS5 still contain beta, not gamma/delta
+    const reloaded = await store.readClassroom(owner, created.id);
+    assert.equal(reloaded.segments[0].english, "Updated sentence beta.");
+    assert.equal(reloaded.classroom.segments_revision, rev0 + 1);
+    const gammaHit = await store.managedClassrooms(owner, false, "gamma", 0, "transcript");
+    assert.equal(gammaHit.total, 0);
+    const betaHit = await store.managedClassrooms(owner, false, "beta", 0, "transcript");
+    assert.equal(betaHit.total, 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("saveSegments and refineTranslations return authoritative segments_revision across ungrouped, grouped, idempotent retries, 3,000-segment single-tab sessions, and concurrent writer gaps", async () => {
   const sqlite = await createMigratedDb();
   try {
@@ -4954,7 +5177,6 @@ test("saveSegments and refineTranslations return authoritative segments_revision
     sqlite.close();
   }
 });
-
 
 
 

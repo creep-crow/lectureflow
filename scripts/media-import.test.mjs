@@ -62,6 +62,8 @@ const decodeEngineUrl = asModule(
       "from " + JSON.stringify(streamProcessorUrl),
     ),
 );
+const { runStreamingDecode, WebCodecsUnsupportedError } =
+  await import(decodeEngineUrl);
 const compiledMediaImportUrl = asModule(
   (await compile("../lib/media-import.ts"))
     .replace(
@@ -6861,6 +6863,817 @@ test("unknown-duration WebM and fragmented MP4 exceeding fallback byte ceiling r
   assert.equal(fmp4DecodeCalled, false);
 });
 
+test("runStreamingDecode drains backpressure via dequeue without mid-stream flush() across addEventListener, ondequeue, and fallback mocks", async () => {
+  const frameCount = 40;
+  const frameBytes = buildMp3CbrFrame(9, 1); // 384 bytes
+  const virtualMp3 = createVirtualSliceFile({
+    name: "backpressure.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * frameCount,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.05);
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // 1. addEventListener("dequeue") mode
+  {
+    let flushCalls = 0;
+    let maxQueueSize = 0;
+    let dequeueDispatches = 0;
+    let activeListeners = 0;
+
+    class EventTargetDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._listeners = new Set();
+        this._pending = [];
+        this._draining = false;
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+      }
+      addEventListener(type, listener) {
+        if (type === "dequeue") {
+          this._listeners.add(listener);
+          activeListeners = this._listeners.size;
+        }
+      }
+      removeEventListener(type, listener) {
+        if (type === "dequeue") {
+          this._listeners.delete(listener);
+          activeListeners = this._listeners.size;
+        }
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize > maxQueueSize) {
+          maxQueueSize = this.decodeQueueSize;
+        }
+        if (!this._draining && this.decodeQueueSize >= 16) {
+          this._draining = true;
+          setTimeout(() => {
+            this._draining = false;
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+            dequeueDispatches++;
+            for (const fn of [...this._listeners]) {
+              this._listeners.delete(fn);
+              activeListeners = this._listeners.size;
+              fn();
+            }
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: EventTargetDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.ok(maxQueueSize >= 16, `expected queue to reach >= 16, got ${maxQueueSize}`);
+    assert.ok(dequeueDispatches >= 2, `expected dequeue dispatches >= 2, got ${dequeueDispatches}`);
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+    assert.equal(activeListeners, 0, "dequeue listeners must be cleaned up");
+  }
+
+  // 2. ondequeue-only mode (preserves and restores prior handler)
+  {
+    let flushCalls = 0;
+    let priorCalls = 0;
+    let restoredHandler = null;
+    const initialHandler = () => {
+      priorCalls++;
+    };
+
+    class OnDequeueDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._pending = [];
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+        this.ondequeue = initialHandler;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize >= 16) {
+          setTimeout(() => {
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+            this.ondequeue?.();
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        restoredHandler = this.ondequeue;
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: OnDequeueDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+    assert.ok(priorCalls >= 1, "existing ondequeue handler should be preserved");
+    assert.equal(restoredHandler, initialHandler, "ondequeue handler must be restored");
+  }
+
+  // 3. Fallback mock without addEventListener or ondequeue (wakes via output callback / event loop)
+  {
+    let flushCalls = 0;
+
+    class MinimalQueueDecoder {
+      static async isConfigSupported() {
+        return { supported: true };
+      }
+      constructor({ output }) {
+        this._output = output;
+        this._pending = [];
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode(chunk) {
+        this._pending.push(chunk);
+        this.decodeQueueSize = this._pending.length;
+        if (this.decodeQueueSize >= 16) {
+          setTimeout(() => {
+            if (this.state === "closed") return;
+            const batch = this._pending.splice(0, 8);
+            this.decodeQueueSize = this._pending.length;
+            for (let i = 0; i < batch.length; i++) {
+              this._output({
+                format: "f32-planar",
+                sampleRate: 48000,
+                numberOfFrames: 48000,
+                numberOfChannels: 1,
+                copyTo(dest) {
+                  dest.set(oneSecondPlane);
+                },
+                close() {},
+              });
+            }
+          }, 0);
+        }
+      }
+      async flush() {
+        flushCalls++;
+        while (this._pending.length > 0) {
+          this._pending.shift();
+          this.decodeQueueSize = this._pending.length;
+          this._output({
+            format: "f32-planar",
+            sampleRate: 48000,
+            numberOfFrames: 48000,
+            numberOfChannels: 1,
+            copyTo(dest) {
+              dest.set(oneSecondPlane);
+            },
+            close() {},
+          });
+        }
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+
+    const chunks = [];
+    for await (const chunk of runStreamingDecode(virtualMp3, {
+      AudioDecoderCtor: MinimalQueueDecoder,
+      EncodedAudioChunkCtor: MockEncodedAudioChunk,
+    })) {
+      chunks.push(chunk);
+    }
+
+    assert.equal(chunks.length, estimateChunkCount(frameCount));
+    assert.equal(flushCalls, 1, "flush() must only be called once at end-of-stream");
+  }
+});
+
+test("pre-chunk-0 WebCodecs flush AbortError wraps as WebCodecsUnsupportedError and falls back to Web Audio", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const fullMp3 = new Uint8Array(frameBytes.length * 10);
+  for (let i = 0; i < 10; i++) {
+    fullMp3.set(frameBytes, i * frameBytes.length);
+  }
+  const virtualMp3 = {
+    ...createVirtualSliceFile({
+      name: "pre-chunk0-fail.mp3",
+      type: "audio/mpeg",
+      size: fullMp3.length,
+      readRange(start, end) {
+        return fullMp3.subarray(start, end);
+      },
+    }),
+    async arrayBuffer() {
+      return fullMp3.buffer.slice(0);
+    },
+  };
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // Case A: error callback fires with EncodingError and flush() rejects with AbortError
+  class ErrorThenFlushAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ error }) {
+      this._error = error;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {}
+    async flush() {
+      this._error(new DOMException("Invalid AAC/MP3 frame", "EncodingError"));
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const controllerA = new AbortController();
+  await assert.rejects(
+    async () => {
+      const iter = runStreamingDecode(virtualMp3, {
+        signal: controllerA.signal,
+        AudioDecoderCtor: ErrorThenFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      });
+      await iter.next();
+    },
+    (err) => {
+      assert.ok(err instanceof WebCodecsUnsupportedError);
+      assert.match(err.message, /Invalid AAC\/MP3 frame/);
+      return true;
+    },
+  );
+
+  // Case B: flush() rejects with AbortError before error callback fires while signal.aborted is false
+  class BareFlushAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor() {
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {}
+    async flush() {
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  const controllerB = new AbortController();
+  await assert.rejects(
+    async () => {
+      const iter = runStreamingDecode(virtualMp3, {
+        signal: controllerB.signal,
+        AudioDecoderCtor: BareFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      });
+      await iter.next();
+    },
+    (err) => {
+      assert.ok(err instanceof WebCodecsUnsupportedError);
+      return true;
+    },
+  );
+
+  // Verify openMediaChunkStream + runChunkedMediaImport fall back to Web Audio instead of cancelling
+  let webAudioFallbackUsed = false;
+  const fallbackSamples = new Float32Array(16000 * 2);
+  fallbackSamples.fill(0.1);
+  class MockFallbackAudioContext {
+    constructor() {
+      this.sampleRate = 16000;
+    }
+    async decodeAudioData() {
+      webAudioFallbackUsed = true;
+      return {
+        duration: 2,
+        sampleRate: 16000,
+        numberOfChannels: 1,
+        length: fallbackSamples.length,
+        getChannelData() {
+          return fallbackSamples;
+        },
+      };
+    }
+    async close() {}
+  }
+  class MockFallbackOfflineAudioContext {
+    constructor() {
+      this.destination = {};
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect() {},
+        start() {},
+      };
+    }
+    async startRendering() {
+      return {
+        getChannelData() {
+          return fallbackSamples;
+        },
+      };
+    }
+  }
+
+  const controllerImport = new AbortController();
+  const transcribed = [];
+  const result = await runChunkedMediaImport({
+    file: virtualMp3,
+    signal: controllerImport.signal,
+    onProgress: () => {},
+    openStream: (file, streamOptions) =>
+      openMediaChunkStream(file, {
+        ...streamOptions,
+        useWorker: false,
+        disableHtmlAudioFallback: true,
+        AudioDecoderCtor: ErrorThenFlushAbortDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        AudioContextCtor: MockFallbackAudioContext,
+        OfflineAudioContextCtor: MockFallbackOfflineAudioContext,
+      }),
+    transcribeChunk: async () => "Fallback decoded lecture text.",
+    setup: async () => ({
+      classroomId: "cls-fallback-ok",
+      transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+      onChunkTranscript: async ({ text }) => {
+        transcribed.push(text);
+      },
+      hasImportedSegments: () => transcribed.length > 0,
+      getCounts: () => ({
+        savedSegments: transcribed.length,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: transcribed.length,
+      }),
+      isPartial: () => false,
+      finishTranslation: async () => {},
+      drainSaves: async () => {},
+      disposeTranslator: () => {},
+    }),
+  });
+
+  assert.equal(webAudioFallbackUsed, true, "expected Web Audio fallback to run");
+  assert.equal(result.phase, "completed");
+  assert.equal(result.cancelled, false);
+  assert.equal(result.savedSegments, 1);
+});
+
+test("post-chunk-0 WebCodecs failure and non-aborted AbortError report error instead of silent cancellation", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const virtualMp3 = createVirtualSliceFile({
+    name: "post-chunk0-fail.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * 22,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.1);
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  // Case A: error callback fires after chunk 0 emitted, and flush() rejects with AbortError
+  class PostChunkErrorDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this._count = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._count++;
+      if (this._count <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+      }
+    }
+    async flush() {
+      this._error(new DOMException("Corrupt packet mid-stream", "EncodingError"));
+      this.state = "closed";
+      throw new DOMException("The request was aborted", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  {
+    const controller = new AbortController();
+    let onErrorCalled = false;
+    let onAbortCalled = false;
+    const saved = [];
+
+    await assert.rejects(
+      () =>
+        runChunkedMediaImport({
+          file: virtualMp3,
+          signal: controller.signal,
+          onProgress: () => {},
+          openStream: (file, streamOptions) =>
+            openMediaChunkStream(file, {
+              ...streamOptions,
+              useWorker: false,
+              disableHtmlAudioFallback: true,
+              AudioDecoderCtor: PostChunkErrorDecoder,
+              EncodedAudioChunkCtor: MockEncodedAudioChunk,
+            }),
+          transcribeChunk: async () => "Chunk 0 transcript.",
+          setup: async () => ({
+            classroomId: "cls-post-err",
+            transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: async ({ text }) => {
+              saved.push(text);
+            },
+            hasImportedSegments: () => saved.length > 0,
+            getCounts: () => ({
+              savedSegments: saved.length,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              transcribedSegments: saved.length,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {},
+            disposeTranslator: () => {},
+            onAbortProgress: () => {
+              onAbortCalled = true;
+            },
+            onError: ({ error }) => {
+              onErrorCalled = true;
+              assert.match(String(error?.message || ""), /Corrupt packet mid-stream/);
+            },
+          }),
+        }),
+      (err) => {
+        assert.notEqual(err.name, "AbortError");
+        assert.match(err.message, /Corrupt packet mid-stream/);
+        return true;
+      },
+    );
+
+    assert.equal(onErrorCalled, true, "onError must be invoked for post-chunk-0 decoder failure");
+    assert.equal(onAbortCalled, false, "onAbortProgress must not be invoked when signal.aborted is false");
+  }
+
+  // Case B: bare flush() AbortError after chunk 0 emitted without error callback
+  class PostChunkBareAbortDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this._count = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._count++;
+      if (this._count <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+      }
+    }
+    async flush() {
+      this.state = "closed";
+      throw new DOMException("Decoder closed mid-flush", "AbortError");
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  {
+    const controller = new AbortController();
+    const emitted = [];
+    await assert.rejects(
+      async () => {
+        for await (const chunk of runStreamingDecode(virtualMp3, {
+          signal: controller.signal,
+          AudioDecoderCtor: PostChunkBareAbortDecoder,
+          EncodedAudioChunkCtor: MockEncodedAudioChunk,
+        })) {
+          emitted.push(chunk);
+        }
+      },
+      (err) => {
+        assert.equal(err.name, "Error", "non-aborted post-chunk-0 AbortError must be wrapped as Error");
+        assert.match(err.message, /Decoder closed mid-flush/);
+        return true;
+      },
+    );
+    assert.equal(emitted.length, 1);
+  }
+
+  // Case C: transcribeMediaChunks requires signal.aborted when signal is provided, but still cancels when no signal is provided
+  {
+    const dummyChunks = [
+      { pcm: new Uint8Array(3200), offsetMs: 0, hasOverlap: false },
+    ];
+    const unAborted = new AbortController();
+    await assert.rejects(
+      () =>
+        transcribeMediaChunks({
+          chunks: dummyChunks,
+          sampleRate: 16000,
+          signal: unAborted.signal,
+          transcribe: async () => {
+            throw new DOMException("Spurious abort", "AbortError");
+          },
+        }),
+      (err) => err?.name === "AbortError",
+    );
+
+    const noSignalResult = await transcribeMediaChunks({
+      chunks: dummyChunks,
+      sampleRate: 16000,
+      transcribe: async () => {
+        throw new DOMException("No-signal abort", "AbortError");
+      },
+    });
+    assert.equal(noSignalResult.cancelled, true);
+  }
+});
+
+test("genuine AbortController.abort() cancels dequeue backpressure wait and runChunkedMediaImport cleanly", async () => {
+  const frameBytes = buildMp3CbrFrame(9, 1);
+  const virtualMp3 = createVirtualSliceFile({
+    name: "abort-during-dequeue.mp3",
+    type: "audio/mpeg",
+    size: frameBytes.length * 40,
+    readRange(start, end) {
+      const out = new Uint8Array(end - start);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = frameBytes[(start + i) % frameBytes.length];
+      }
+      return out;
+    },
+  });
+
+  class MockEncodedAudioChunk {
+    constructor(init) {
+      this.init = init;
+    }
+  }
+
+  const oneSecondPlane = new Float32Array(48000);
+  oneSecondPlane.fill(0.05);
+
+  let decoderClosed = false;
+  let flushCalls = 0;
+  const controller = new AbortController();
+
+  class StalledQueueDecoder {
+    static async isConfigSupported() {
+      return { supported: true };
+    }
+    constructor({ output }) {
+      this._output = output;
+      this._decoded = 0;
+      this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    configure() {
+      this.state = "configured";
+    }
+    decode() {
+      this._decoded++;
+      // Emit chunk 0 (19 frames) so setup() creates a session, then stall on dequeue backpressure.
+      if (this._decoded <= 19) {
+        this._output({
+          format: "f32-planar",
+          sampleRate: 48000,
+          numberOfFrames: 48000,
+          numberOfChannels: 1,
+          copyTo(dest) {
+            dest.set(oneSecondPlane);
+          },
+          close() {},
+        });
+        return;
+      }
+      this.decodeQueueSize++;
+      if (this.decodeQueueSize === 16) {
+        setTimeout(() => controller.abort(), 5);
+      }
+    }
+    async flush() {
+      flushCalls++;
+    }
+    close() {
+      this.state = "closed";
+      decoderClosed = true;
+    }
+  }
+
+  const progressPhases = [];
+  let finalized = false;
+
+  const result = await runChunkedMediaImport({
+    file: virtualMp3,
+    signal: controller.signal,
+    onProgress: (ev) => {
+      progressPhases.push(ev.phase);
+    },
+    openStream: (file, streamOptions) =>
+      openMediaChunkStream(file, {
+        ...streamOptions,
+        useWorker: false,
+        disableHtmlAudioFallback: true,
+        AudioDecoderCtor: StalledQueueDecoder,
+        EncodedAudioChunkCtor: MockEncodedAudioChunk,
+      }),
+    transcribeChunk: async () => "Chunk 0 before abort.",
+    setup: async () => ({
+      classroomId: "cls-genuine-abort",
+      transcribeConfig: { chunkModel: "gemini-2.5-flash" },
+      onChunkTranscript: async () => {},
+      hasImportedSegments: () => false,
+      getCounts: () => ({
+        savedSegments: 0,
+        queuedSegments: 0,
+        failedTranslations: 0,
+        transcribedSegments: 0,
+      }),
+      isPartial: () => false,
+      finishTranslation: async () => {},
+      drainSaves: async () => {},
+      finalizePendingSaves: async () => {
+        finalized = true;
+      },
+      disposeTranslator: () => {},
+    }),
+  });
+
+  assert.equal(decoderClosed, true, "decoder must close when aborted during dequeue wait");
+  assert.equal(flushCalls, 0, "flush() must not be called when aborted mid-stream");
+  assert.equal(finalized, true, "finalizePendingSaves must run on genuine cancellation");
+  assert.equal(progressPhases.at(-1), "cancelled", "final progress phase must be cancelled");
+  assert.equal(result.phase, "cancelled");
+  assert.equal(result.cancelled, true);
+});
+
 test("ImportMediaDialog helpers handle missing translation keys, cancelling state, mid-run error recovery, and destination toggle visibility", async () => {
   const source = await readFile(
     new URL("../components/import-media-dialog.tsx", import.meta.url),
@@ -7278,6 +8091,252 @@ test("two-chunk records import with chunk 1 saved, translation journaled, and ch
   } finally {
     globalThis.fetch = origFetch;
     journal.close();
+  }
+});
+
+test("Repro A: runRecordsMediaImport leaves zero zombie pending entries when version 2 is enqueued while version 1 putPending is delayed", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+
+  // Controllable in-memory IDBFactory that delays pending puts on demand
+  const databases = new Map();
+  const pendingDelays = [];
+  const clone = (val) => structuredClone(val);
+  const controllableIdb = {
+    delayNext(storeName, op, promise) {
+      pendingDelays.push({ storeName, op, promise });
+    },
+    open(name, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction() {
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+            const makeTxRequest = (storeName, op, run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              const idx = pendingDelays.findIndex(
+                (d) => d.storeName === storeName && d.op === op,
+              );
+              const delay =
+                idx === -1 ? null : pendingDelays.splice(idx, 1)[0].promise;
+              const execute = () => {
+                try {
+                  if (settled) return;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              };
+              if (delay) {
+                void delay.then(execute);
+              } else {
+                queueMicrotask(execute);
+              }
+              scheduleFinishCheck();
+              return r;
+            };
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                settled = true;
+              },
+              objectStore(targetName) {
+                const s = state.stores.get(targetName);
+                return {
+                  put(value) {
+                    const copy = clone(value);
+                    return makeTxRequest(targetName, "put", () => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return makeTxRequest(targetName, "get", () => {
+                      const found = s.rows.get(key);
+                      return found ? clone(found) : undefined;
+                    });
+                  },
+                  delete(key) {
+                    return makeTxRequest(targetName, "delete", () => {
+                      s.rows.delete(key);
+                      return undefined;
+                    });
+                  },
+                  getAll() {
+                    return makeTxRequest(targetName, "getAll", () =>
+                      [...s.rows.values()].map((r) => clone(r)),
+                    );
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(query) {
+                        return makeTxRequest(targetName, "index.getAll", () =>
+                          [...s.rows.values()]
+                            .filter(
+                              (r) =>
+                                query === undefined || r[keyPath] === query,
+                            )
+                            .map((r) => clone(r)),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            scheduleFinishCheck();
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+
+  let releaseV1Put;
+  const v1PutGate = new Promise((resolve) => {
+    releaseV1Put = resolve;
+  });
+  let releaseV2Put;
+  const v2PutGate = new Promise((resolve) => {
+    releaseV2Put = resolve;
+  });
+  controllableIdb.delayNext("pending", "put", v1PutGate);
+  controllableIdb.delayNext("pending", "put", v2PutGate);
+
+  const journal = createSegmentJournal(controllableIdb);
+  try {
+    let translateStarted = false;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-repro-a", title: "Repro A" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Rapid translation arrives during v1 write." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        translateStarted = true;
+        // Return translation immediately so v2 is enqueued while v1 putPending is still delayed
+        setTimeout(() => {
+          releaseV1Put();
+          setTimeout(() => releaseV2Put(), 10);
+        }, 5);
+        return new Response(
+          JSON.stringify({ translation: "快速译文在第一版写入期间到达。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        return new Response(JSON.stringify({ groups: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Repro A",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+    });
+
+    assert.equal(translateStarted, true);
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(result.queuedSegments, 0);
+    assert.deepEqual(
+      await journal.listAllPending(),
+      [],
+      "Repro A: completed media import must leave zero zombie pending entries in IndexedDB",
+    );
+
+    const reopened = createSegmentJournal(controllableIdb);
+    assert.deepEqual(await reopened.listAllPending(), []);
+    reopened.close();
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
   }
 });
 
@@ -8555,4 +9614,303 @@ test("openMp4Demuxer and probeMediaDuration handle mixed MP4 (initial moov sampl
     assert.equal(emitted[188].durationUs, Math.round((512 / timescale) * 1_000_000));
   }
 });
+
+test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count containers reject pre-decode with 0 arrayBuffer/decodeAudioData calls", async () => {
+  const { probeMediaDuration, openMp4Demuxer } = await import(demuxerUrl);
+
+  const timescale = 48000;
+  const totalPackets = 22501; // 480.021333 s at 1024 samples/packet -> 552,984,576 Float32 bytes (> 512 MiB)
+  const packetsPerFrag = 469; // 47 * 469 + 458 = 22,501 (48 fragments ~ 10s each, matching -frag_duration 10000000)
+  const payloadBytesPerPacket = 4;
+
+  const buildFragmented51Mp4 = ({ stsdChannels, ascBytes }) => {
+    const ftyp = makeBox(
+      "ftyp",
+      new TextEncoder().encode("iso5\x00\x00\x02\x00iso5iso6mp41"),
+    );
+
+    const mvhdBody = new Uint8Array(96);
+    const mvhdView = new DataView(mvhdBody.buffer);
+    mvhdView.setUint32(8, 1000, false);
+    mvhdView.setUint32(12, 0, false); // empty_moov: unknown duration in mvhd
+    const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+
+    const tkhdBody = new Uint8Array(80);
+    new DataView(tkhdBody.buffer).setUint32(8, 1, false); // track_ID = 1
+    const tkhd = makeFullBox("tkhd", 0, 3, tkhdBody);
+
+    const mdhdBody = new Uint8Array(20);
+    const mdhdView = new DataView(mdhdBody.buffer);
+    mdhdView.setUint32(8, timescale, false);
+    mdhdView.setUint32(12, 0, false);
+    const mdhd = makeFullBox("mdhd", 0, 0, mdhdBody);
+
+    const hdlrBody = new Uint8Array(25);
+    hdlrBody.set(new TextEncoder().encode("soun"), 4);
+    const hdlr = makeFullBox("hdlr", 0, 0, hdlrBody);
+
+    // esds with AudioSpecificConfig (e.g. [0x11, 0xb0] = AAC-LC 48 kHz 5.1/6ch)
+    const dsi = new Uint8Array([0x05, ascBytes.length, ...ascBytes]);
+    const dcdBody = new Uint8Array(13);
+    dcdBody[0] = 0x40;
+    const dcd = joinBytes(new Uint8Array([0x04, dcdBody.length + dsi.length]), dcdBody, dsi);
+    const esDesc = joinBytes(
+      new Uint8Array([0x03, 3 + dcd.length, 0x00, 0x01, 0x00]),
+      dcd,
+    );
+    const esds = makeFullBox("esds", 0, 0, esDesc);
+
+    const entryHdr = new Uint8Array(28);
+    const entryView = new DataView(entryHdr.buffer);
+    entryView.setUint16(6, 1, false);
+    entryView.setUint16(16, stsdChannels, false);
+    entryView.setUint16(18, 16, false);
+    entryView.setUint32(24, timescale << 16, false);
+    const stsd = makeFullBox(
+      "stsd",
+      0,
+      0,
+      new Uint8Array([0, 0, 0, 1]),
+      makeBox("mp4a", entryHdr, esds),
+    );
+
+    const stts = makeFullBox("stts", 0, 0, new Uint8Array([0, 0, 0, 0]));
+    const stsc = makeFullBox("stsc", 0, 0, new Uint8Array([0, 0, 0, 0]));
+    const stsz = makeFullBox("stsz", 0, 0, new Uint8Array(8)); // sampleCount = 0 (empty_moov)
+    const stco = makeFullBox("stco", 0, 0, new Uint8Array([0, 0, 0, 0]));
+
+    const stbl = makeBox("stbl", stsd, stts, stsc, stsz, stco);
+    const minf = makeBox("minf", stbl);
+    const mdia = makeBox("mdia", mdhd, hdlr, minf);
+    const trak = makeBox("trak", tkhd, mdia);
+
+    // mvex -> trex with defaultSampleDuration = 1024, defaultSampleSize = 4
+    const trexBody = new Uint8Array(20);
+    const trexView = new DataView(trexBody.buffer);
+    trexView.setUint32(0, 1, false); // track_ID = 1
+    trexView.setUint32(4, 1, false); // default_sample_description_index
+    trexView.setUint32(8, 1024, false); // default_sample_duration
+    trexView.setUint32(12, payloadBytesPerPacket, false); // default_sample_size
+    const mvex = makeBox("mvex", makeFullBox("trex", 0, 0, trexBody));
+    const moov = makeBox("moov", mvhd, trak, mvex);
+
+    const fragments = [];
+    let remaining = totalPackets;
+    let seqNum = 1;
+    let baseDecodeTime = 0;
+    while (remaining > 0) {
+      const count = Math.min(packetsPerFrag, remaining);
+      remaining -= count;
+
+      const mfhdBody = new Uint8Array(4);
+      new DataView(mfhdBody.buffer).setUint32(0, seqNum++, false);
+      const mfhd = makeFullBox("mfhd", 0, 0, mfhdBody);
+
+      // tfhd: track_ID = 1, default-base-is-moof (0x020000)
+      const tfhdBody = new Uint8Array(4);
+      new DataView(tfhdBody.buffer).setUint32(0, 1, false);
+      const tfhd = makeFullBox("tfhd", 0, 0x020000, tfhdBody);
+
+      const tfdtBody = new Uint8Array(8);
+      new DataView(tfdtBody.buffer).setBigUint64(0, BigInt(baseDecodeTime), false);
+      const tfdt = makeFullBox("tfdt", 1, 0, tfdtBody);
+
+      // trun: data-offset-present (0x000001), uses trex defaults for duration & size
+      const buildTrun = (dataOffset) => {
+        const body = new Uint8Array(8);
+        const view = new DataView(body.buffer);
+        view.setUint32(0, count, false);
+        view.setInt32(4, dataOffset, false);
+        return makeFullBox("trun", 0, 0x000001, body);
+      };
+
+      const dummyMoof = makeBox("moof", mfhd, makeBox("traf", tfhd, tfdt, buildTrun(0)));
+      const moof = makeBox("moof", mfhd, makeBox("traf", tfhd, tfdt, buildTrun(dummyMoof.length + 8)));
+      const mdat = makeBox("mdat", new Uint8Array(count * payloadBytesPerPacket));
+      fragments.push(moof, mdat);
+      baseDecodeTime += count * 1024;
+    }
+
+    return joinBytes(ftyp, moov, ...fragments);
+  };
+
+  // Test both stsd.channelcount=6 and ISO BMFF stsd.channelcount=2 with 5.1 esds (0x11 0xb0)
+  for (const stsdChannels of [6, 2]) {
+    const bytes = buildFragmented51Mp4({
+      stsdChannels,
+      ascBytes: new Uint8Array([0x11, 0xb0]), // AAC-LC, 48 kHz, channelConfiguration=6 (5.1)
+    });
+
+    let arrayBufferCalls = 0;
+    let decodeAudioDataCalls = 0;
+    const file = {
+      name: `six-stsd${stsdChannels}.mp4`,
+      type: "video/mp4",
+      size: bytes.length,
+      slice(start = 0, end = bytes.length) {
+        const sub = bytes.slice(start, end);
+        return { async arrayBuffer() { return sub.buffer; } };
+      },
+      async arrayBuffer() {
+        arrayBufferCalls++;
+        return bytes.slice().buffer;
+      },
+    };
+
+    const probed = await probeMediaDuration(file, { disableHtmlAudioFallback: true });
+    assert.equal(probed.container, "mp4");
+    assert.equal(probed.sampleRate, 48000, `probeMp4 must report 48 kHz (stsdChannels=${stsdChannels})`);
+    assert.equal(probed.numberOfChannels, 6, `probeMp4 must report 6 channels for 5.1 (stsdChannels=${stsdChannels})`);
+    assert.ok(
+      Math.abs((probed.durationSeconds ?? 0) - (totalPackets * 1024) / timescale) < 1e-6,
+      `expected ~480.021333 s, got ${probed.durationSeconds}`,
+    );
+
+    const demuxer = await openMp4Demuxer(file);
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.numberOfChannels, 6);
+    assert.equal(demuxer.config.sampleRate, 48000);
+
+    await assert.rejects(
+      () =>
+        decodeAndResampleMedia(file, {
+          disableHtmlAudioFallback: true,
+          AudioContextCtor: class {
+            sampleRate = 48000;
+            async decodeAudioData() {
+              decodeAudioDataCalls++;
+              throw new Error("decodeAudioData() must not be called for 8-min 5.1 MP4");
+            }
+            async close() {}
+          },
+          OfflineAudioContextCtor: class {},
+        }),
+      /内存/,
+    );
+    assert.equal(arrayBufferCalls, 0, `file.arrayBuffer() must not be called (stsdChannels=${stsdChannels})`);
+    assert.equal(decodeAudioDataCalls, 0, `decodeAudioData() must not be called (stsdChannels=${stsdChannels})`);
+  }
+
+  // Also verify defense-in-depth when probed duration is known WITHOUT numberOfChannels/sampleRate
+  // (e.g. a 5.1 WebM with EBML Info Duration, where probeWebm omits channel count):
+  // decodeAndRenderWithWebAudio must NOT assume stereo and must still run bounded scanning.
+  const ebmlVint = (value) => {
+    if (value < 0x7f) return new Uint8Array([0x80 | value]);
+    if (value < 0x3fff) return new Uint8Array([0x40 | (value >> 8), value & 0xff]);
+    if (value < 0x1fffff) {
+      return new Uint8Array([0x20 | (value >> 16), (value >> 8) & 0xff, value & 0xff]);
+    }
+    return new Uint8Array([
+      0x10 | (value >>> 24),
+      (value >>> 16) & 0xff,
+      (value >>> 8) & 0xff,
+      value & 0xff,
+    ]);
+  };
+  const ebmlElem = (idBytes, payload) =>
+    joinBytes(new Uint8Array(idBytes), ebmlVint(payload.length), payload);
+
+  const ebmlHeader = ebmlElem([0x1a, 0x45, 0xdf, 0xa3], ebmlElem([0x42, 0x86], new Uint8Array([1])));
+  const durationBuf = new Uint8Array(8);
+  new DataView(durationBuf.buffer).setFloat64(0, 480000, false); // 480 s in 1 ms ticks
+  const info = ebmlElem(
+    [0x15, 0x49, 0xa9, 0x66],
+    joinBytes(
+      ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])), // 1,000,000 ns
+      ebmlElem([0x44, 0x89], durationBuf), // known duration = 480 s (stereo would be ~184 MiB < 512 MiB!)
+    ),
+  );
+  const opusHead51 = new Uint8Array(19);
+  opusHead51.set(new TextEncoder().encode("OpusHead"), 0);
+  opusHead51[8] = 1;
+  opusHead51[9] = 6; // 5.1 (6 channels)
+  new DataView(opusHead51.buffer).setUint32(12, 48000, true);
+  const freqBuf = new Uint8Array(4);
+  new DataView(freqBuf.buffer).setFloat32(0, 48000, false);
+  const trackEntry = ebmlElem(
+    [0xae],
+    joinBytes(
+      ebmlElem([0xd7], new Uint8Array([1])),
+      ebmlElem([0x83], new Uint8Array([2])),
+      ebmlElem([0x86], new TextEncoder().encode("A_OPUS")),
+      ebmlElem([0x63, 0xa2], opusHead51),
+      ebmlElem([0xe1], joinBytes(ebmlElem([0xb5], freqBuf), ebmlElem([0x9f], new Uint8Array([6])))),
+    ),
+  );
+  const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], trackEntry);
+
+  // Build 48 clusters x 500 x 20ms Opus packets = 480 s of 5.1 audio (~553 MiB Float32 > 512 MiB)
+  const webmClusters = [];
+  for (let c = 0; c < 48; c++) {
+    const clusterTimeMs = c * 10000;
+    const tcBytes = new Uint8Array([
+      (clusterTimeMs >>> 24) & 0xff,
+      (clusterTimeMs >>> 16) & 0xff,
+      (clusterTimeMs >>> 8) & 0xff,
+      clusterTimeMs & 0xff,
+    ]);
+    const tcElem = ebmlElem([0xe7], tcBytes);
+    const blockCount = 500;
+    const blockSize = 7; // 0xa3 + vint(5) + track(0x81) + relTc(2) + flags(1) + toc(0xf8 = 20ms Opus)
+    const clusterBody = new Uint8Array(tcElem.length + blockCount * blockSize);
+    clusterBody.set(tcElem, 0);
+    let pos = tcElem.length;
+    for (let i = 0; i < blockCount; i++) {
+      const relTc = i * 20;
+      clusterBody[pos++] = 0xa3;
+      clusterBody[pos++] = 0x85; // 5 bytes
+      clusterBody[pos++] = 0x81; // track 1
+      clusterBody[pos++] = (relTc >> 8) & 0xff;
+      clusterBody[pos++] = relTc & 0xff;
+      clusterBody[pos++] = 0x80; // keyframe
+      clusterBody[pos++] = 0xf8; // Opus 20ms 1-frame TOC
+    }
+    webmClusters.push(ebmlElem([0x1f, 0x43, 0xb6, 0x75], clusterBody));
+  }
+  const webm51Bytes = joinBytes(
+    ebmlHeader,
+    ebmlElem([0x18, 0x53, 0x80, 0x67], joinBytes(info, tracks, ...webmClusters)),
+  );
+
+  let webmArrayBufferCalls = 0;
+  let webmDecodeCalls = 0;
+  const webm51File = {
+    name: "eight-min-51.webm",
+    type: "audio/webm",
+    size: webm51Bytes.length,
+    slice(start = 0, end = webm51Bytes.length) {
+      const sub = webm51Bytes.slice(start, end);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+    async arrayBuffer() {
+      webmArrayBufferCalls++;
+      return webm51Bytes.slice().buffer;
+    },
+  };
+
+  const webmProbed = await probeMediaDuration(webm51File, { disableHtmlAudioFallback: true });
+  assert.equal(webmProbed.container, "webm");
+  assert.equal(webmProbed.durationSeconds, 480);
+  assert.equal(webmProbed.numberOfChannels, undefined, "probeWebm leaves channel count unknown");
+
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(webm51File, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            webmDecodeCalls++;
+            throw new Error("decodeAudioData() must not be called for 8-min 5.1 WebM");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webmArrayBufferCalls, 0, "file.arrayBuffer() must not be called for 8-min 5.1 WebM");
+  assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
+});
+
 
