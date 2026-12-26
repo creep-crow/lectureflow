@@ -107,6 +107,7 @@ export class LiveAudioRecorder {
   private transitionChain: Promise<void> = Promise.resolve();
   private writeChain: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
+  private cancelPendingInitWait: (() => void) | null = null;
 
   constructor(options: LiveAudioRecorderOptions) {
     this.classroomId = options.classroomId;
@@ -136,6 +137,7 @@ export class LiveAudioRecorder {
       this.initPromise = this.store
         .getAudioMetadata(this.classroomId)
         .then((meta) => {
+          if (this.stopped) return;
           if (meta) {
             const maxSession = meta.timelineSegments.reduce(
               (max, s) => Math.max(max, s.sessionIndex),
@@ -150,10 +152,37 @@ export class LiveAudioRecorder {
           this.initialized = true;
         })
         .catch(() => {
+          if (this.stopped) return;
           this.initialized = true;
         });
     }
     return this.initPromise;
+  }
+
+  private waitForInitialization(gen: number): Promise<boolean> {
+    if (this.disabled || this.stopped || gen !== this.generation) {
+      return Promise.resolve(false);
+    }
+    if (this.initialized) {
+      return Promise.resolve(true);
+    }
+    const initPromise = this.ensureInitialized();
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (this.cancelPendingInitWait === cancel) {
+          this.cancelPendingInitWait = null;
+        }
+        resolve(ready);
+      };
+      const cancel = () => finish(false);
+      this.cancelPendingInitWait = cancel;
+      void initPromise.then(() => {
+        finish(!this.disabled && !this.stopped && gen === this.generation);
+      });
+    });
   }
 
   private sessionDurationMs(session: ActiveRecorderSession): number {
@@ -172,6 +201,7 @@ export class LiveAudioRecorder {
   ): Promise<void> {
     if (this.disabled || this.stopped) return Promise.resolve();
     const gen = ++this.generation;
+    this.cancelPendingInitWait?.();
     const task = this.transitionChain
       .catch(() => undefined)
       .then(async () => {
@@ -210,8 +240,9 @@ export class LiveAudioRecorder {
       return;
     }
 
-    await this.ensureInitialized();
+    const ready = await this.waitForInitialization(gen);
     if (
+      !ready ||
       this.disabled ||
       this.stopped ||
       gen !== this.generation ||
@@ -475,6 +506,7 @@ export class LiveAudioRecorder {
     this.stopped = true;
     this.generation++;
     this.activeStream = null;
+    this.cancelPendingInitWait?.();
     const task = this.transitionChain
       .catch(() => undefined)
       .then(async () => {

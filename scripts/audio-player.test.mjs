@@ -2134,3 +2134,186 @@ test("hooks/use-classroom.ts tracks audio stop drains across stop paths and awai
     "stop() !active branch must track and await audio stop drain",
   );
 });
+
+test("LiveAudioRecorder cancels pending metadata lookup on stop() before resolution, ignores late resolution after stop(), and preserves active recorder write drain", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  class TrackingMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      this.startCalls = 0;
+      instances.push(this);
+    }
+    start() {
+      this.startCalls += 1;
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob([`final-${this.stream.id}`], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  // Case 1: getAudioMetadata() is blocked (e.g. pending IndexedDB deleteDatabase);
+  // stop() must resolve immediately before metadata resolves, and late resolution
+  // after stop() must never construct or start a MediaRecorder.
+  const baseStore1 = audioStore.createMemoryAudioStore();
+  let resolveMetadata1;
+  let metadataRequested1;
+  const metadataRequestedPromise1 = new Promise((resolve) => {
+    metadataRequested1 = resolve;
+  });
+  let appendCalls1 = 0;
+  const blockedStore1 = {
+    ...baseStore1,
+    getAudioMetadata() {
+      metadataRequested1();
+      return new Promise((resolve) => {
+        resolveMetadata1 = resolve;
+      });
+    },
+    async appendLiveChunk(params) {
+      appendCalls1 += 1;
+      return baseStore1.appendLiveChunk(params);
+    },
+  };
+
+  const live1 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-blocked-idb-stop",
+    store: blockedStore1,
+    recorderCtor: TrackingMediaRecorder,
+    now: () => 1_000,
+  });
+
+  const attachP1 = live1.attachStream({ id: "mic-blocked" }, 0);
+  await metadataRequestedPromise1;
+
+  // stop() while getAudioMetadata() is still unresolved must resolve immediately
+  let stopResolved1 = false;
+  const stopP1 = live1.stop().then(() => {
+    stopResolved1 = true;
+  });
+
+  await Promise.race([
+    Promise.all([attachP1, stopP1]),
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error("stop() hung behind pending getAudioMetadata()")),
+        200,
+      ),
+    ),
+  ]);
+  assert.equal(stopResolved1, true, "stop() must resolve before metadata lookup settles");
+  assert.equal(instances.length, 0, "No MediaRecorder should be created before metadata resolves");
+
+  // Resolve getAudioMetadata() AFTER stop() has already completed
+  resolveMetadata1({
+    classroomId: "cls-blocked-idb-stop",
+    durationMs: 12_000,
+    timelineSegments: [
+      {
+        sessionIndex: 0,
+        timelineStartMs: 0,
+        timelineEndMs: 12_000,
+        audioStartMs: 0,
+        durationMs: 12_000,
+        mimeType: "audio/webm;codecs=opus",
+        startChunkIndex: 0,
+        endChunkIndex: 0,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(
+    instances.length,
+    0,
+    "Late getAudioMetadata() resolution after stop() must never construct a MediaRecorder",
+  );
+  assert.equal(appendCalls1, 0, "Cancelled startup must never write audio chunks");
+
+  // Case 2: Once initialization completes and a MediaRecorder is active,
+  // stop() still preserves the final chunk and awaits the writeChain drain.
+  instances.length = 0;
+  const baseStore2 = audioStore.createMemoryAudioStore();
+  let resolveMetadata2;
+  let metadataRequested2;
+  const metadataRequestedPromise2 = new Promise((resolve) => {
+    metadataRequested2 = resolve;
+  });
+  let releaseWrite2;
+  let writeStarted2;
+  const writeStartedPromise2 = new Promise((resolve) => {
+    writeStarted2 = resolve;
+  });
+  const delayedStore2 = {
+    ...baseStore2,
+    getAudioMetadata() {
+      metadataRequested2();
+      return new Promise((resolve) => {
+        resolveMetadata2 = resolve;
+      });
+    },
+    async appendLiveChunk(params) {
+      writeStarted2();
+      await new Promise((resolve) => {
+        releaseWrite2 = resolve;
+      });
+      return baseStore2.appendLiveChunk(params);
+    },
+  };
+
+  let wallMs = 2_000;
+  const live2 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-active-drain-after-init",
+    store: delayedStore2,
+    recorderCtor: TrackingMediaRecorder,
+    now: () => wallMs,
+  });
+
+  const attach2a = live2.attachStream({ id: "mic-old" }, 0);
+  await metadataRequestedPromise2;
+  // Superseding attachStream cancels the first pre-recorder wait and takes over
+  const attach2b = live2.attachStream({ id: "mic-latest" }, 500);
+  resolveMetadata2(null);
+  await Promise.all([attach2a, attach2b]);
+
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].stream.id, "mic-latest");
+  assert.equal(instances[0].state, "recording");
+
+  wallMs = 6_000;
+  let stopResolved2 = false;
+  const stopP2 = live2.stop().then(() => {
+    stopResolved2 = true;
+  });
+  await writeStartedPromise2;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    stopResolved2,
+    false,
+    "stop() for an active recorder must still wait for the final chunk write drain",
+  );
+
+  releaseWrite2();
+  await stopP2;
+  assert.equal(stopResolved2, true);
+
+  const loaded = await baseStore2.getClassroomAudio("cls-active-drain-after-init");
+  assert.ok(loaded);
+  assert.equal(loaded.sessions.length, 1);
+  assert.equal(await loaded.sessions[0].blob.text(), "final-mic-latest");
+  assert.equal(loaded.meta.durationMs, 4_000);
+});
