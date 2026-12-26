@@ -19,6 +19,7 @@ import {
   clampSegmentOffset,
   drainSaves,
   flushSegmentBatch,
+  isSplittableSaveError,
   normalizeSegmentForSave,
   type QueuedSegmentItem,
 } from "@/lib/save-queue";
@@ -371,7 +372,13 @@ export async function runRecordsMediaImport(
                     resolveAckPhaseHandoff = resolve;
                   });
                 } catch (err) {
-                  if (!isAbortError(err) && !signal.aborted) {
+                  const isMultiSegmentSplitError =
+                    attemptedItems.length > 1 && isSplittableSaveError(err);
+                  if (
+                    !isAbortError(err) &&
+                    !signal.aborted &&
+                    !isMultiSegmentSplitError
+                  ) {
                     for (const item of attemptedItems) {
                       item.attempts += 1;
                     }

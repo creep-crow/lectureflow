@@ -5697,3 +5697,351 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
     env.restore();
   }
 });
+
+test("runRecordsMediaImport preserves retry budget across multi-segment split errors so healthy neighbors recover and bad segments quarantine", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 291s produces 18 chunks (stride 17s): chunk 0 flushes first while chunks 1..17 enqueue into a 17-segment batch.
+  const env = createFakeAudioEnv(291);
+  const journal = createSegmentJournal(null);
+
+  try {
+    let chunkIdx = 0;
+    let releaseFirstPost;
+    const firstPostGate = new Promise((resolve) => {
+      releaseFirstPost = resolve;
+    });
+    let saw17SegmentBatch = false;
+    let injectedTransient503 = false;
+    let firstPostHandled = false;
+    const savedTexts = new Set();
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-split-17", title: "Split 17 Batch" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        if (chunkIdx === 18) {
+          // Release chunk 0's in-flight POST after all 17 remaining segments are transcribed.
+          setTimeout(() => releaseFirstPost(), 0);
+        }
+        const text =
+          idx === 17
+            ? "Segment 18 bad payload."
+            : idx === 15
+              ? "Segment 16 healthy neighbor."
+              : `Segment ${idx + 1} healthy text.`;
+        return new Response(JSON.stringify({ text }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-split-17/segments") {
+        const payload = JSON.parse(init.body);
+        const segs = payload.segments;
+        if (!firstPostHandled && segs.length === 1 && segs[0].offset_ms === 0) {
+          firstPostHandled = true;
+          await firstPostGate;
+          savedTexts.add(segs[0].english);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (segs.length === 17) {
+          saw17SegmentBatch = true;
+        }
+        if (segs.some((s) => s.english === "Segment 18 bad payload.")) {
+          return new Response(
+            JSON.stringify({ error: "invalid segment payload" }),
+            {
+              status: 422,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        if (
+          !injectedTransient503 &&
+          segs.some((s) => s.english === "Segment 16 healthy neighbor.")
+        ) {
+          injectedTransient503 = true;
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        for (const seg of segs) {
+          savedTexts.add(seg.english);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Split 17 Batch",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 4,
+        baseDelayMs: 2,
+        maxDelayMs: 2,
+        flushIntervalMs: 60_000,
+      },
+    });
+
+    assert.equal(chunkIdx, 18, "expected all 18 chunks to be transcribed");
+    assert.equal(saw17SegmentBatch, true, "expected a 17-segment batch POST");
+    assert.equal(
+      injectedTransient503,
+      true,
+      "expected transient 503 on healthy neighbor after split",
+    );
+    assert.equal(result.savedSegments, 17);
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.unpersistedSegments, 1);
+    assert.equal(result.transcribedSegments, 18);
+    assert.equal(savedTexts.size, 17);
+    assert.equal(savedTexts.has("Segment 16 healthy neighbor."), true);
+    assert.equal(savedTexts.has("Segment 18 bad payload."), false);
+
+    const pending = await journal.listAllPending();
+    assert.deepEqual(
+      pending,
+      [],
+      "no segments should remain stuck in journal.pending",
+    );
+    const quarantined = await journal.listAllQuarantined();
+    assert.equal(quarantined.length, 1);
+    assert.equal(quarantined[0].status, 422);
+    assert.equal(quarantined[0].segment.english, "Segment 18 bad payload.");
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport still enforces saveRetry.maxAttempts for persistent 503 and non-splittable 4xx on multi-segment batches", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "indexedDB",
+  );
+  // 55s produces 4 chunks (offsets 0, 17000, 34000, 51000).
+  const env = createFakeAudioEnv(55);
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    // 1. Multi-segment persistent 503 still increments attempts and stops at maxAttempts.
+    {
+      let chunkIdx = 0;
+      let releaseFirstPost;
+      const firstPostGate = new Promise((resolve) => {
+        releaseFirstPost = resolve;
+      });
+      let firstPostHandled = false;
+      let multiBatchPosts = 0;
+      const attemptsByOffset = new Map();
+      const saveRetry = {
+        maxAttempts: 3,
+        baseDelayMs: 2,
+        maxDelayMs: 2,
+        flushIntervalMs: 60_000,
+      };
+
+      globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path === "/api/classrooms" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: "cls-multi-503", title: "Multi 503" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/gemini/transcribe") {
+          const idx = chunkIdx++;
+          if (chunkIdx === 4) {
+            setTimeout(() => releaseFirstPost(), 0);
+          }
+          return new Response(
+            JSON.stringify({ text: `Multi 503 segment ${idx + 1}.` }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate") {
+          return new Response(JSON.stringify({ error: "translation disabled" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (path === "/api/classrooms/cls-multi-503/segments") {
+          const payload = JSON.parse(init.body);
+          const segs = payload.segments;
+          if (!firstPostHandled && segs.length === 1 && segs[0].offset_ms === 0) {
+            firstPostHandled = true;
+            await firstPostGate;
+          }
+          if (segs.length > 1) {
+            multiBatchPosts++;
+          }
+          for (const seg of segs) {
+            attemptsByOffset.set(
+              seg.offset_ms,
+              (attemptsByOffset.get(seg.offset_ms) ?? 0) + 1,
+            );
+          }
+          return new Response(JSON.stringify({ error: "offline" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          runRecordsMediaImport({
+            file: env.file,
+            title: "Multi 503",
+            settings: baseImportSettings,
+            signal: new AbortController().signal,
+            onProgress: () => {},
+            saveRetry,
+          }),
+        /offline|503/i,
+      );
+
+      assert.ok(multiBatchPosts >= 1, "expected multi-segment 503 POSTs");
+      for (const [offset, count] of attemptsByOffset.entries()) {
+        assert.equal(
+          count,
+          saveRetry.maxAttempts,
+          `offset ${offset} should be attempted exactly maxAttempts=${saveRetry.maxAttempts} times`,
+        );
+      }
+    }
+
+    // 2. Multi-segment non-splittable 4xx (403) increments attempts, does not split, and stops without retrying.
+    {
+      let chunkIdx = 0;
+      let releaseFirstPost;
+      const firstPostGate = new Promise((resolve) => {
+        releaseFirstPost = resolve;
+      });
+      let firstPostHandled = false;
+      const postSizes = [];
+
+      globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path === "/api/classrooms" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: "cls-multi-403", title: "Multi 403" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/gemini/transcribe") {
+          const idx = chunkIdx++;
+          if (chunkIdx === 4) {
+            setTimeout(() => releaseFirstPost(), 0);
+          }
+          return new Response(
+            JSON.stringify({ text: `Multi 403 segment ${idx + 1}.` }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate") {
+          return new Response(JSON.stringify({ error: "translation disabled" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (path === "/api/classrooms/cls-multi-403/segments") {
+          const payload = JSON.parse(init.body);
+          const segs = payload.segments;
+          if (!firstPostHandled && segs.length === 1 && segs[0].offset_ms === 0) {
+            firstPostHandled = true;
+            await firstPostGate;
+          }
+          postSizes.push(segs.length);
+          return new Response(JSON.stringify({ error: "forbidden" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      await assert.rejects(
+        () =>
+          runRecordsMediaImport({
+            file: env.file,
+            title: "Multi 403",
+            settings: baseImportSettings,
+            signal: new AbortController().signal,
+            onProgress: () => {},
+            saveRetry: {
+              maxAttempts: 4,
+              baseDelayMs: 2,
+              maxDelayMs: 2,
+              flushIntervalMs: 60_000,
+            },
+          }),
+        /forbidden|403/i,
+      );
+
+      assert.deepEqual(
+        postSizes,
+        [1, 4],
+        "expected initial held chunk 0 POST followed by a single non-split multi-segment 403 POST",
+      );
+    }
+  } finally {
+    if (origIndexedDB) {
+      Object.defineProperty(globalThis, "indexedDB", origIndexedDB);
+    } else {
+      delete globalThis.indexedDB;
+    }
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
