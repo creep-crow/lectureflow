@@ -1730,8 +1730,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
             WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
             THEN excluded.chinese
             ELSE segments.chinese
-          END,
-          speaker=COALESCE(segments.speaker, excluded.speaker)
+          END
         WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`
           : `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
         SELECT
@@ -1878,15 +1877,17 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
         mustBeLastSeqs.push(existingSeqs.at(-1)!);
       }
     }
+    const anchorExisting = existingById.get(ids[0]);
     const anchorSpeaker =
-      existingById.get(ids[0])?.speaker ??
-      normalizeSpeakerInput(incomingById.get(ids[0])?.speaker) ??
-      "";
+      (anchorExisting !== undefined
+        ? anchorExisting.speaker
+        : normalizeSpeakerInput(incomingById.get(ids[0])?.speaker)) ?? "";
     for (const memberId of ids.slice(1)) {
+      const memberExisting = existingById.get(memberId);
       const memberSpeaker =
-        existingById.get(memberId)?.speaker ??
-        normalizeSpeakerInput(incomingById.get(memberId)?.speaker) ??
-        "";
+        (memberExisting !== undefined
+          ? memberExisting.speaker
+          : normalizeSpeakerInput(incomingById.get(memberId)?.speaker)) ?? "";
       if (memberSpeaker !== anchorSpeaker) {
         throw new HttpError(400, "翻译分组不能跨发言人合并。");
       }
@@ -2062,8 +2063,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           WHEN trim(excluded.chinese)<>'' AND segments.translation_group='[]' AND segments.translation_anchor_id IS NULL
           THEN excluded.chinese
           ELSE segments.chinese
-        END,
-        speaker=COALESCE(segments.speaker, excluded.speaker)
+        END
       WHERE segments.owner=excluded.owner AND segments.classroom_id=excluded.classroom_id`
           : `INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese)
       SELECT inc.id, ?, ?, inc.offset_ms, inc.english, inc.chinese

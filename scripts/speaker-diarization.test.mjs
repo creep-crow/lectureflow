@@ -454,6 +454,112 @@ test("concurrent speaker relabel between SELECT and batch rejects refineTranslat
         .total,
       1,
     );
+
+    // Case 3: Delayed replays after PATCH clears a segment's speaker to null.
+    // Save A and B with speaker_1, then PATCH B with { speaker: null }.
+    // Neither an ordinary POST replay of B nor a grouped [A, B] POST replay
+    // may restore speaker_1 or merge across the cleared speaker boundary.
+    const replayRoom = await store.createClassroom(owner, "Delayed Replay Room");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const initialSaved = await store.saveSegments(owner, replayRoom.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "First utterance from speaker one.",
+        chinese: "发言人一的第一句话。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Second utterance initially speaker one.",
+        chinese: "最初标记为发言人一的第二句话。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+    assert.equal(initialSaved.saved, 2);
+    assert.equal(initialSaved.segments_revision, 1);
+
+    const clearedB = await store.updateSegment(owner, replayRoom.id, segB, {
+      speaker: null,
+      expected_segments_revision: initialSaved.segments_revision,
+    });
+    assert.equal(clearedB.segment.speaker, undefined);
+    assert.equal(clearedB.segments_revision, 2);
+    const ftsAfterClear = readFtsRows(replayRoom.id);
+
+    // 3a: Delayed ordinary POST replaying original B with speaker_1 must NOT restore speaker_1.
+    await store.saveSegments(owner, replayRoom.id, [
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Second utterance initially speaker one.",
+        chinese: "最初标记为发言人一的第二句话。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+    const afterOrdinaryReplay = await store.readClassroom(owner, replayRoom.id);
+    const replayedRowA = afterOrdinaryReplay.segments.find((r) => r.id === segA);
+    const replayedRowB = afterOrdinaryReplay.segments.find((r) => r.id === segB);
+    assert.equal(replayedRowA.speaker, "speaker_1");
+    assert.equal(replayedRowB.speaker, undefined);
+
+    // 3b: Delayed grouped [A, B] POST replay must be rejected (400) and leave rows & FTS unmerged.
+    const revBeforeGroupedReplay = afterOrdinaryReplay.classroom.segments_revision;
+    const ftsBeforeGroupedReplay = readFtsRows(replayRoom.id);
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, replayRoom.id, [
+          {
+            id: segA,
+            offset_ms: 1000,
+            english: "First utterance from speaker one.",
+            chinese: "不应跨越已清除发言人边界的合并译文。",
+            translation_group: [segA, segB],
+            speaker: "speaker_1",
+          },
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Second utterance initially speaker one.",
+            chinese: "",
+            translation_group: [],
+            speaker: "speaker_1",
+          },
+        ]),
+      (err) => err?.status === 400,
+    );
+    const afterGroupedReplay = await store.readClassroom(owner, replayRoom.id);
+    assert.equal(
+      afterGroupedReplay.classroom.segments_revision,
+      revBeforeGroupedReplay,
+    );
+    const finalRowA = afterGroupedReplay.segments.find((r) => r.id === segA);
+    const finalRowB = afterGroupedReplay.segments.find((r) => r.id === segB);
+    assert.equal(finalRowA.speaker, "speaker_1");
+    assert.equal(finalRowB.speaker, undefined);
+    assert.deepEqual(finalRowA.translation_group, []);
+    assert.deepEqual(finalRowB.translation_group, []);
+    assert.equal(finalRowA.chinese, "发言人一的第一句话。");
+    assert.equal(finalRowB.chinese, "最初标记为发言人一的第二句话。");
+    assert.deepEqual(readFtsRows(replayRoom.id), ftsBeforeGroupedReplay);
+    assert.deepEqual(readFtsRows(replayRoom.id), ftsAfterClear);
+    assert.equal(
+      (
+        await store.managedClassrooms(
+          owner,
+          false,
+          "不应跨越已清除发言人边界",
+          0,
+          "transcript",
+        )
+      ).total,
+      0,
+    );
   } finally {
     activeDb = baseAdapter;
     sqlite.close();
