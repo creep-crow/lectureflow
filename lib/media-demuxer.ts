@@ -38,6 +38,13 @@ export type DemuxedAudioConfig = {
   sampleRate: number;
   numberOfChannels: number;
   description?: Uint8Array;
+  /**
+   * When explicitly false, numberOfChannels is a fallback placeholder rather than
+   * an authoritative channel count from container/codec metadata (e.g. MP4 AAC with
+   * channelConfiguration=0 in-band PCE or an unmapped channelConfiguration), so
+   * decoded-memory bounds scanning must not trust it as an upper bound.
+   */
+  channelCountVerified?: boolean;
 };
 
 export type DemuxedAudioPacket = {
@@ -1653,7 +1660,8 @@ const AAC_SAMPLE_RATES = [
   96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
   16000, 12000, 11025, 8000, 7350,
 ];
-const AAC_CHANNEL_COUNTS = [0, 1, 2, 3, 4, 5, 6, 8];
+// ISO/IEC 14496-3 Table 1.19 channelConfiguration -> channel count (0 = PCE/reserved)
+const AAC_CHANNEL_COUNTS = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8];
 
 function parseAacAudioSpecificConfig(asc: Uint8Array): {
   audioObjectType?: number;
@@ -1697,12 +1705,13 @@ function parseAacAudioSpecificConfig(asc: Uint8Array): {
   }
 
   const channelConfiguration = readBits(4);
-  const numberOfChannels =
+  const mappedChannels =
     channelConfiguration !== undefined &&
     channelConfiguration >= 1 &&
     channelConfiguration < AAC_CHANNEL_COUNTS.length
       ? AAC_CHANNEL_COUNTS[channelConfiguration]
-      : undefined;
+      : 0;
+  const numberOfChannels = mappedChannels > 0 ? mappedChannels : undefined;
 
   return {
     audioObjectType,
@@ -1884,9 +1893,10 @@ function parseMp4AudioSampleEntry(
       if (!hasV2Channels && parsed.numberOfChannels !== undefined && parsed.numberOfChannels > 0) {
         numberOfChannels = parsed.numberOfChannels;
         verifiedChannels = parsed.numberOfChannels;
-      } else if (parsed.channelConfiguration === 0 && !hasV2Channels) {
-        // Channel layout is defined in an in-band PCE, so stsd channelcount (often 2)
-        // cannot be trusted as an upper bound for multi-channel AAC.
+      } else if (parsed.channelConfiguration !== undefined && !hasV2Channels) {
+        // Channel layout is defined in an in-band PCE (channelConfiguration === 0)
+        // or uses an unmapped MPEG-4 channelConfiguration, so stsd channelcount
+        // (often 2) cannot be trusted as an upper bound for multi-channel AAC.
         verifiedChannels = undefined;
       }
     }
@@ -2020,12 +2030,19 @@ export async function openMp4Demuxer(
     const audioEntry = parseMp4AudioSampleEntry(moov, stblStart, stbl.end, timescale);
     if (!audioEntry) continue;
 
-    const { codec, description, sampleRate, numberOfChannels } = audioEntry;
+    const {
+      codec,
+      description,
+      sampleRate,
+      numberOfChannels,
+      verifiedNumberOfChannels,
+    } = audioEntry;
     const effectiveTimescale = timescale > 0 ? timescale : sampleRate || 48000;
     const config: DemuxedAudioConfig = {
       codec,
       sampleRate,
       numberOfChannels,
+      channelCountVerified: verifiedNumberOfChannels !== undefined,
       ...(description ? { description } : {}),
     };
     const MAX_MP4_SAMPLE_BYTES = 16 * 1024 * 1024;
@@ -3106,7 +3123,7 @@ export async function openWebmDemuxer(
   let audioDefaultDurationNs = 0;
   let codec = "";
   let sampleRate = 48000;
-  let numberOfChannels = 2;
+  let numberOfChannels = 1;
   let description: Uint8Array | undefined;
   let firstClusterOffset = -1;
 
@@ -3156,7 +3173,7 @@ export async function openWebmDemuxer(
           let codecId = "";
           let codecPrivate: Uint8Array | undefined;
           let sr = 48000;
-          let ch = 2;
+          let ch = 1;
           while (ep < entryEnd) {
             const fid = readEbmlVint(head, ep, false);
             if (!fid) break;
@@ -3189,7 +3206,7 @@ export async function openWebmDemuxer(
                   const parsedSr = readEbmlFloat(head, ap, asz.value);
                   if (Number.isFinite(parsedSr) && parsedSr > 0) sr = Math.round(parsedSr);
                 } else if (aid.value === 0x9f) {
-                  ch = readEbmlUint(head, ap, asz.value) || 2;
+                  ch = readEbmlUint(head, ap, asz.value) || 1;
                 }
                 ap += asz.value;
               }
@@ -3198,11 +3215,18 @@ export async function openWebmDemuxer(
           }
           if (trackType === 2 && trackNum >= 0) {
             if (codecId === "A_OPUS") {
+              const opusHeadChannels =
+                codecPrivate &&
+                codecPrivate.length >= 10 &&
+                ascii(codecPrivate, 0, 8) === "OpusHead" &&
+                codecPrivate[9] > 0
+                  ? codecPrivate[9]
+                  : undefined;
               audioTrackNumber = trackNum;
               audioDefaultDurationNs = defaultDurationNs;
               codec = "opus";
               sampleRate = 48000;
-              numberOfChannels = ch;
+              numberOfChannels = opusHeadChannels ?? ch;
               description = codecPrivate;
               break;
             } else if (codecId === "A_VORBIS") {
@@ -3699,6 +3723,7 @@ export async function scanContainerDecodedBounds(
     return null;
   }
   if (!demuxer || options.signal?.aborted) return null;
+  if (demuxer.config.channelCountVerified === false) return null;
 
   const sourceSampleRate =
     Number.isFinite(demuxer.config.sampleRate) && demuxer.config.sampleRate > 0
