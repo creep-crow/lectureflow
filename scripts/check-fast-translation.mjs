@@ -107,6 +107,7 @@ assert.equal(
 await request("/api/classrooms/" + c.id + "/refine", {
   expected: rows.map((r) => ({
     id: r.id,
+    english: r.english,
     chinese: r.chinese,
     translation_group: [],
   })),

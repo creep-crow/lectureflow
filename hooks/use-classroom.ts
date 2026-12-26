@@ -244,6 +244,9 @@ export function useClassroom() {
     [translationPending, setTranslationPending] = useState(0),
     [draftPending, setDraftPending] = useState(0),
     [refining, setRefining] = useState(false),
+    [refiningSegmentIds, setRefiningSegmentIds] = useState<ReadonlySet<string>>(
+      () => new Set(),
+    ),
     [streamCharacters, setStreamCharacters] = useState(0),
     [thinkingActive, setThinkingActive] = useState(false),
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]),
@@ -1038,12 +1041,15 @@ export function useClassroom() {
           }
         },
         onRefined: async (window, groups) => {
+          const translator = semantic.current;
+          const windowIds = window.expected.map((r) => r.id);
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
-          const included = new Set(window.expected.map((r) => r.id));
+          const included = new Set(windowIds);
           // Wait for initial translations to be saved; never re-upload stale prior groups.
           if (
             !(await drainSaves(
@@ -1056,6 +1062,7 @@ export function useClassroom() {
             throw new Error("初译尚未保存，保留现有译文，请先重试同步。");
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
@@ -1068,6 +1075,7 @@ export function useClassroom() {
           );
           if (
             currentRef.current?.id !== id ||
+            translator?.hasInvalidatedDuringRefine?.(windowIds) ||
             !snapshotMatches(segmentsRef.current, window.expected)
           ) {
             if (currentRef.current?.id === id) {
@@ -1090,6 +1098,17 @@ export function useClassroom() {
           setTranslationPending(pendingRef.current);
           setDraftPending(count);
           setRefining(polishing);
+          const activeRefiningIds =
+            semantic.current?.getRefiningIds?.() ?? new Set<string>();
+          setRefiningSegmentIds((prev) => {
+            if (
+              prev.size === activeRefiningIds.size &&
+              [...activeRefiningIds].every((segId) => prev.has(segId))
+            ) {
+              return prev;
+            }
+            return new Set(activeRefiningIds);
+          });
           if (!pendingRef.current) setThinkingActive(false);
         },
         onError: (message, ids, stage) => {
@@ -1150,6 +1169,7 @@ export function useClassroom() {
     setTranslationPending(0);
     setDraftPending(0);
     setRefining(false);
+    setRefiningSegmentIds((prev) => (prev.size === 0 ? prev : new Set()));
     setStreamCharacters(0);
     setThinkingActive(false);
   }
@@ -3191,6 +3211,7 @@ export function useClassroom() {
     translationPending,
     draftPending,
     refining,
+    refiningSegmentIds,
     unpersistedSegmentIds,
     getExpectedSegmentsRevisionForEdit,
     applySegmentEditOptimistic,
