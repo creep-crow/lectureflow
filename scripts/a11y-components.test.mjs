@@ -137,6 +137,7 @@ const transcriptAnnouncementDataUrl =
 
 const {
   createTranscriptAnnouncementState,
+  createTranscriptAnnouncementTracker,
   formatTranscriptAnnouncement,
   resolveTranscriptAnnouncement,
 } = await import(transcriptAnnouncementDataUrl);
@@ -451,6 +452,215 @@ test("resolveTranscriptAnnouncement announces only newly appended live segments"
   );
 });
 
+test("createTranscriptAnnouncementTracker scans only unseen tail, handles semantic merge shrinks, and re-seeds on out-of-order idle-to-live transitions", () => {
+  const tracker = createTranscriptAnnouncementTracker();
+  const seenIdsRef = tracker.seenIds;
+
+  // Helper that tracks which array indices are accessed during an update.
+  function trackReads(items) {
+    const accessed = new Set();
+    const proxy = new Proxy(items, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          accessed.add(Number(prop));
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return { proxy, accessed };
+  }
+
+  // Seed 20 historical segments on initialization (emits "" to clear stale live region).
+  const initialSegments = Array.from({ length: 20 }, (_, i) => ({
+    id: `seg-${i}`,
+    english: `Historical sentence ${i}.`,
+    chinese: `历史句子 ${i}。`,
+  }));
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: initialSegments,
+      isLiveCapture: false,
+      showTranslation: true,
+    }),
+    "",
+  );
+  assert.equal(tracker.initialized, true);
+  assert.equal(tracker.sessionKey, "cls-1");
+  assert.equal(tracker.lastSegmentId, "seg-19");
+  assert.equal(tracker.seenIds, seenIdsRef);
+  assert.equal(tracker.seenIds.size, 20);
+
+  // Idle background append records only new tail IDs in place without announcing or cloning seenIds.
+  const idleAppended = [
+    ...initialSegments,
+    { id: "seg-20", english: "Synced while idle.", chinese: "" },
+  ];
+  const idleRead = trackReads(idleAppended);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: idleRead.proxy,
+      isLiveCapture: false,
+      showTranslation: true,
+    }),
+    null,
+  );
+  assert.equal(tracker.seenIds, seenIdsRef);
+  assert.equal(tracker.lastSegmentId, "seg-20");
+  assert.equal(tracker.seenIds.has("seg-20"), true);
+  // Tail scan only touches indices 19 and 20, never scanning earlier rows 0..18.
+  assert.deepEqual([...idleRead.accessed].sort((a, b) => a - b), [19, 20]);
+
+  // Starting live capture on the same idle-synced list does not re-announce history.
+  const liveStartRead = trackReads(idleAppended);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: liveStartRead.proxy,
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    null,
+  );
+  assert.deepEqual([...liveStartRead.accessed], [20]);
+
+  // Live batch append scans backward from tail and announces in chronological order.
+  const liveBatch = [
+    ...idleAppended,
+    { id: "seg-21", english: "  First live line. ", chinese: " 第一句。 " },
+    { id: "seg-22", english: "Second live line.", chinese: "" },
+  ];
+  const batchRead = trackReads(liveBatch);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: batchRead.proxy,
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    "First live line. 第一句。 Second live line.",
+  );
+  assert.equal(tracker.seenIds, seenIdsRef);
+  assert.equal(tracker.lastSegmentId, "seg-22");
+  // Backward scan stops at index 20 (seg-20 already seen); earlier rows 0..19 untouched.
+  assert.deepEqual([...batchRead.accessed].sort((a, b) => a - b), [20, 21, 22]);
+
+  // In-place draft translation update short-circuits in O(1) touching only the tail index.
+  const draftUpdated = liveBatch.map((seg, idx) =>
+    idx === liveBatch.length - 1 ? { ...seg, chinese: "第二句草稿。" } : seg,
+  );
+  const draftRead = trackReads(draftUpdated);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: draftRead.proxy,
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    null,
+  );
+  assert.deepEqual([...draftRead.accessed], [22]);
+
+  // Semantic merge shrinks array by merging seg-21 + seg-22 into seg-21 -> O(1) no-op.
+  const mergedShrunk = [
+    ...idleAppended,
+    {
+      id: "seg-21",
+      english: "First live line. Second live line.",
+      chinese: "合并后的语义译文。",
+    },
+  ];
+  const mergeRead = trackReads(mergedShrunk);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: mergeRead.proxy,
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    null,
+  );
+  assert.equal(tracker.lastSegmentId, "seg-21");
+  assert.deepEqual([...mergeRead.accessed], [21]);
+
+  // Next live append after semantic merge announces only the newly spoken segment.
+  const afterMerge = [
+    ...mergedShrunk,
+    { id: "seg-23", english: "After semantic merge.", chinese: "" },
+  ];
+  const afterMergeRead = trackReads(afterMerge);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: afterMergeRead.proxy,
+      isLiveCapture: true,
+      showTranslation: false,
+    }),
+    "After semantic merge.",
+  );
+  assert.equal(tracker.lastSegmentId, "seg-23");
+  assert.deepEqual([...afterMergeRead.accessed].sort((a, b) => a - b), [21, 22]);
+
+  // Idle out-of-order replacement inserts unseen IDs before an already-seen tail.
+  const outOfOrderIdle = [
+    { id: "seg-reordered-a", english: "Inserted while idle A.", chinese: "" },
+    { id: "seg-reordered-b", english: "Inserted while idle B.", chinese: "" },
+    { id: "seg-23", english: "After semantic merge.", chinese: "" },
+  ];
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: outOfOrderIdle,
+      isLiveCapture: false,
+      showTranslation: true,
+    }),
+    null,
+  );
+  // While idle, out-of-order prefix is not scanned yet.
+  assert.equal(tracker.seenIds.has("seg-reordered-b"), false);
+
+  // Transitioning idle -> live re-seeds seenIds once so reordered prefix never announces
+  // even if a later semantic merge shrinks the tail back to seg-reordered-b.
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: outOfOrderIdle,
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    null,
+  );
+  assert.equal(tracker.seenIds.has("seg-reordered-a"), true);
+  assert.equal(tracker.seenIds.has("seg-reordered-b"), true);
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-1",
+      segments: outOfOrderIdle.slice(0, 2),
+      isLiveCapture: true,
+      showTranslation: true,
+    }),
+    null,
+  );
+
+  // Session switch clears seenIds, seeds new session once, and emits "" to clear stale text.
+  assert.equal(
+    tracker.update({
+      sessionKey: "cls-2",
+      segments: [{ id: "c2-1", english: "New classroom.", chinese: "" }],
+      isLiveCapture: false,
+      showTranslation: true,
+    }),
+    "",
+  );
+  assert.equal(tracker.sessionKey, "cls-2");
+  assert.equal(tracker.lastSegmentId, "c2-1");
+  assert.equal(tracker.seenIds, seenIdsRef);
+  assert.equal(tracker.seenIds.size, 1);
+  assert.equal(tracker.seenIds.has("c2-1"), true);
+  assert.equal(tracker.seenIds.has("seg-0"), false);
+});
+
 test("live and archive transcript scroll containers expose region landmarks and decouple live announcements", async () => {
   const [livePageSource, archivePageSource] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
@@ -481,6 +691,13 @@ test("live and archive transcript scroll containers expose region landmarks and 
     livePageSource,
     /<LiveStatusRegion as="div" className="sr-only">\s*\{liveAnnouncement\}\s*<\/LiveStatusRegion>/,
   );
+
+  // Home uses a ref-backed incremental announcement tracker updated in useEffect (no mid-render setState).
+  assert.match(
+    livePageSource,
+    /const announcementTrackerRef = useRef<TranscriptAnnouncementTracker \| null>\(\s*null,\s*\);/,
+  );
+  assert.doesNotMatch(livePageSource, /setAnnouncementTracker/);
 
   // Archive .record-transcript-scroll has role="region", tabIndex={0}, and aria-label="课堂原文".
   const archiveScrollMatch = archivePageSource.match(

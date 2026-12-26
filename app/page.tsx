@@ -72,9 +72,8 @@ import {
   type ScrollMetrics,
 } from "@/lib/transcript-scroll";
 import {
-  createTranscriptAnnouncementState,
-  resolveTranscriptAnnouncement,
-  type TranscriptAnnouncementState,
+  createTranscriptAnnouncementTracker,
+  type TranscriptAnnouncementTracker,
 } from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
@@ -137,22 +136,14 @@ export default function Home() {
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [dismissedNotesError, setDismissedNotesError] =
       useState<RecoveryError | null>(null),
-    [announcementTracker, setAnnouncementTracker] = useState<{
-      state: TranscriptAnnouncementState;
-      announcement: string;
-      segments: typeof c.segments;
-      sessionKey: string | null;
-      isLiveCapture: boolean;
-    }>(() => ({
-      state: createTranscriptAnnouncementState(),
-      announcement: "",
-      segments: [],
-      sessionKey: null,
-      isLiveCapture: false,
-    }));
+    [liveAnnouncement, setLiveAnnouncement] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
   const followRef = useRef(follow);
   const assistantCollapsedRef = useRef(assistantCollapsed);
+  const translationRef = useRef(translation);
+  const announcementTrackerRef = useRef<TranscriptAnnouncementTracker | null>(
+    null,
+  );
   const programmaticScroll = useRef(false);
   const layoutShiftGuard = useRef(false);
   const layoutShiftFrames = useRef<[number | null, number | null]>([
@@ -173,6 +164,9 @@ export default function Home() {
   useEffect(() => {
     assistantCollapsedRef.current = assistantCollapsed;
   }, [assistantCollapsed]);
+  useEffect(() => {
+    translationRef.current = translation;
+  }, [translation]);
   useEffect(() => {
     const frames = layoutShiftFrames.current;
     return () => {
@@ -476,31 +470,22 @@ export default function Home() {
                   ? "当前课堂自动保存已暂停，请重试同步或导出备份后再离开。"
                   : "仍有未保存的课堂转写，请等待同步完成后再离开。"
                 : "";
-  if (
-    !announcementTracker.state.initialized ||
-    announcementTracker.sessionKey !== announcementSessionKey ||
-    announcementTracker.segments !== c.segments ||
-    announcementTracker.isLiveCapture !== isLiveCapture
-  ) {
-    const resolved = resolveTranscriptAnnouncement({
-      state: announcementTracker.state,
+  useEffect(() => {
+    const tracker =
+      announcementTrackerRef.current ??
+      (announcementTrackerRef.current = createTranscriptAnnouncementTracker());
+    const nextAnnouncement = tracker.update({
       sessionKey: announcementSessionKey,
       segments: c.segments,
       isLiveCapture,
-      showTranslation: translation,
+      showTranslation: translationRef.current,
     });
-    setAnnouncementTracker({
-      state: resolved.nextState,
-      announcement:
-        resolved.announcement !== null
-          ? resolved.announcement
-          : announcementTracker.announcement,
-      segments: c.segments,
-      sessionKey: announcementSessionKey,
-      isLiveCapture,
-    });
-  }
-  const liveAnnouncement = announcementTracker.announcement;
+    if (nextAnnouncement !== null) {
+      setLiveAnnouncement((prev) =>
+        prev === nextAnnouncement ? prev : nextAnnouncement,
+      );
+    }
+  }, [announcementSessionKey, c.segments, isLiveCapture]);
   const notesAuthError =
     c.notesErrorInfo &&
     isAuthRecoveryError(c.notesErrorInfo) &&
