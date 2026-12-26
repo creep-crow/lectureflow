@@ -2345,6 +2345,46 @@ test("Fidelity check handles exponent units (acceleration, area, volume), guards
       english: "Velocity is measured in m·s⁻¹ and acceleration in m·s⁻².",
       chinese: "速度的单位是米每秒，加速度的单位是米每二次方秒。",
     },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒的平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒二次方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米/秒平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每二次方秒，数量是2。",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是25米²，数量是2。",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m^2加5。",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m²加5。",
+    },
+    {
+      english: "Calculate m^3 plus 5.",
+      chinese: "计算m³加5。",
+    },
+    {
+      english: "The scaling is 25 m^2.5.",
+      chinese: "标度是 25 m^2.5。",
+    },
   ];
 
   for (let i = 0; i < validExponentCases.length; i++) {
@@ -2397,6 +2437,18 @@ test("Fidelity check handles exponent units (acceleration, area, volume), guards
       english: "The speed is 10 m/s.",
       chinese: "速度是 10 m/s³。",
     },
+    {
+      english: "The area is 25 m².",
+      chinese: "面积是 25 m^2.5。",
+    },
+    {
+      english: "The area is 25 m².",
+      chinese: "面积是 25 m^2/3。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是 9.8 米每秒立方。",
+    },
   ];
 
   for (let i = 0; i < corruptedExponentCases.length; i++) {
@@ -2429,15 +2481,77 @@ test("Fidelity check handles exponent units (acceleration, area, volume), guards
     "unlisted s² must not degrade to base unit s and cause false unit_mismatch",
   );
 
-  // Exponent unit tokens in translation must not mask a dropped standalone number
-  const maskedNumberIssues = checkTranslationFidelity(
-    [{ id: "exp-mask-1", text: "The area is 25 m^2 and the count is 2." }],
-    [{ ids: ["exp-mask-1"], translation: "面积是 25 m^2。" }],
-  );
-  assert.ok(
-    maskedNumberIssues.some((i) => i.code === "missing_numeric_token"),
-    "m^2 in translation must not satisfy a dropped standalone 2",
-  );
+  // Exponent unit tokens in translation (SI and Chinese spellings) must not mask a dropped standalone number,
+  // algebraic exponents must not be masked as units, and fractional powers must not match integer-exponent prefixes
+  const missingNumericCases = [
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是 25 m^2。",
+      reason: "m^2 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是25米²。",
+      reason: "米² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是 25 m²。",
+      reason: "m² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每二次方秒。",
+      reason: "米每二次方秒 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每秒²。",
+      reason: "米每秒² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每2次方秒。",
+      reason: "米每2次方秒 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是九点八米每二次方秒。",
+      reason: "Chinese numeral + 米每二次方秒 must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "Acceleration is measured in m/s^2 and the count is 2.",
+      chinese: "加速度的单位是米每二次方秒。",
+      reason: "standalone 米每二次方秒 must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m加5。",
+      reason: "standalone algebraic m^2 must preserve its exponent expectation",
+    },
+    {
+      english: "Calculate m^3 plus 5.",
+      chinese: "计算m加5。",
+      reason: "standalone algebraic m^3 must preserve its exponent expectation",
+    },
+    {
+      english: "The scaling is 25 m^2.5.",
+      chinese: "标度是 25 m²。",
+      reason: "25 m^2.5 must not be accepted as 25 m²",
+    },
+  ];
+
+  for (let i = 0; i < missingNumericCases.length; i++) {
+    const { english, chinese, reason } = missingNumericCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `exp-mask-${i}`, text: english }],
+      [{ ids: [`exp-mask-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
 });
 
 
