@@ -584,6 +584,10 @@ async function loadRecordsMediaImport() {
       "from " + JSON.stringify(segmentSyncUrl),
     )
     .replace(
+      'from "@/lib/semantic-translation"',
+      "from " + JSON.stringify(semanticUrl),
+    )
+    .replace(
       'from "@/lib/translation-key-pool"',
       "from " + JSON.stringify(keyPoolUrl),
     )
@@ -591,11 +595,12 @@ async function loadRecordsMediaImport() {
       'from "@/lib/translation-request"',
       "from " + JSON.stringify(translationRequestUrl),
     );
-  const [recordsMod, journalMod] = await Promise.all([
+  const [recordsMod, journalMod, semanticMod] = await Promise.all([
     import(asModule(recordsImportCode)),
     import(segmentJournalUrl),
+    import(semanticUrl),
   ]);
-  return { ...recordsMod, ...journalMod };
+  return { ...recordsMod, ...journalMod, ...semanticMod };
 }
 
 function createFakeAudioEnv(durationSeconds = 2) {
@@ -1186,7 +1191,11 @@ test("runRecordsMediaImport honors cancellation during translating and saving wh
     assert.equal(trResult.classroomId, "cls-rec-cancel-tr");
     assert.equal(trResult.savedSegments, 1, "already acknowledged segment must be retained");
     assert.equal(trResult.queuedSegments, 0);
-    assert.equal(trResult.failedTranslations, 0, "abort must not be counted as a translation failure");
+    assert.equal(
+      trResult.failedTranslations,
+      1,
+      "untranslated persisted segment must be reconciled into failedTranslations on cancel",
+    );
     assert.equal(acknowledgedPosts, 1);
     assert.ok(trElapsed < 100, `expected prompt cancellation (<100ms), took ${trElapsed}ms`);
     assert.equal(translateEvents.at(-1)?.phase, "cancelled");
@@ -10023,6 +10032,439 @@ test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count contai
   );
   assert.equal(webmArrayBufferCalls, 0, "file.arrayBuffer() must not be called for 8-min 5.1 WebM");
   assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
+});
+
+test("runRecordsMediaImport reconciles uncovered untranslated rows on cancel and excludes translation_group continuations", async () => {
+  const {
+    runRecordsMediaImport,
+    createSegmentJournal,
+    applyReloadTranslationErrors,
+  } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 40s -> 3 chunks (0s, 17s, 34s)
+  const env = createFakeAudioEnv(40);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const controller = new AbortController();
+    const events = [];
+    const savedById = new Map();
+    const savedOrder = [];
+    let transcribeCalls = 0;
+    let refineCommitted = false;
+    let resolveRefineCommitted;
+    const refineCommittedPromise = new Promise((resolve) => {
+      resolveRefineCommitted = resolve;
+    });
+    let chunk3SavedAcked = false;
+    let chunk3TranslateStarted = false;
+    const maybeAbort = () => {
+      if (chunk3SavedAcked && chunk3TranslateStarted && !controller.signal.aborted) {
+        controller.abort();
+      }
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-cancel-reconcile", title: "Cancel Reconcile" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Although the gradient converges," }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (transcribeCalls === 2) {
+          return new Response(
+            JSON.stringify({ text: "we still need a bounded step size." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        // Wait until chunks 1 & 2 are refined into a multi-row translation_group.
+        await refineCommittedPromise;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Response(
+          JSON.stringify({ text: "Chunk three remains untranslated when cancelled." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-reconcile/segments") {
+        const payload = JSON.parse(init.body);
+        for (const seg of payload.segments) {
+          if (!savedById.has(seg.id)) savedOrder.push(seg.id);
+          savedById.set(seg.id, seg);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        if (body.text.includes("Chunk three")) {
+          chunk3TranslateStarted = true;
+          queueMicrotask(maybeAbort);
+          return await new Promise((_resolve, reject) => {
+            const onAbort = () =>
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return new Response(
+          JSON.stringify({ translation: `初译：${body.text}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: [
+              {
+                ids: body.fragments.map((f) => f.id),
+                translation: "虽然梯度收敛，但我们仍需要有界步长。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-cancel-reconcile/refine") {
+        const body = JSON.parse(init.body);
+        for (const group of body.groups) {
+          const [leaderId, ...restIds] = group.ids;
+          const leader = savedById.get(leaderId);
+          if (leader) {
+            savedById.set(leaderId, {
+              ...leader,
+              chinese: group.translation,
+              translation_group: group.ids,
+            });
+          }
+          for (const id of restIds) {
+            const row = savedById.get(id);
+            if (row) {
+              savedById.set(id, {
+                ...row,
+                chinese: "",
+                translation_group: [],
+              });
+            }
+          }
+        }
+        refineCommitted = true;
+        resolveRefineCommitted();
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cancel Reconcile",
+      settings: baseImportSettings,
+      signal: controller.signal,
+      onProgress: (ev) => {
+        events.push(ev);
+        if (ev.savedSegments === 3) {
+          chunk3SavedAcked = true;
+          maybeAbort();
+        }
+      },
+      journal,
+      saveRetry: fastSaveRetry,
+    });
+
+    assert.equal(refineCommitted, true, "expected chunks 1 and 2 to refine into a multi-row group");
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(result.savedSegments, 3);
+
+    const persistedRows = savedOrder.map((id) => savedById.get(id));
+    const reloaded = applyReloadTranslationErrors(persistedRows);
+    const expectedFailed = reloaded.filter((row) => row.translationError).length;
+    assert.equal(
+      expectedFailed,
+      1,
+      "only chunk 3 should be flagged; chunk 2 continuation is covered by chunk 1 leader",
+    );
+    assert.equal(
+      result.failedTranslations,
+      expectedFailed,
+      "cancelled import failedTranslations must match applyReloadTranslationErrors",
+    );
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "cancelled");
+    assert.equal(finalEvent?.failedTranslations, expectedFailed);
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport disposes translator and reconciles untranslated rows before terminal error counts", async () => {
+  const {
+    runRecordsMediaImport,
+    createSegmentJournal,
+    applyReloadTranslationErrors,
+  } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const events = [];
+    const savedById = new Map();
+    const savedOrder = [];
+    let transcribeCalls = 0;
+    let segmentPosts = 0;
+    let releaseLateTranslate;
+    let resolveReadyForChunk2Error;
+    let chunk1Saved = false;
+    let chunk1TranslateStarted = false;
+    const readyForChunk2Error = new Promise((resolve) => {
+      resolveReadyForChunk2Error = resolve;
+    });
+    const maybeUnblockChunk2 = () => {
+      if (chunk1Saved && chunk1TranslateStarted) {
+        resolveReadyForChunk2Error();
+      }
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-err-reconcile", title: "Error Reconcile" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Chunk one stays untranslated when chunk two fails." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        await readyForChunk2Error;
+        return new Response(
+          JSON.stringify({ error: "Invalid audio payload on chunk 2" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-err-reconcile/segments") {
+        segmentPosts++;
+        const payload = JSON.parse(init.body);
+        for (const seg of payload.segments) {
+          if (!savedById.has(seg.id)) savedOrder.push(seg.id);
+          savedById.set(seg.id, seg);
+        }
+        chunk1Saved = true;
+        maybeUnblockChunk2();
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        chunk1TranslateStarted = true;
+        maybeUnblockChunk2();
+        return await new Promise((resolve) => {
+          releaseLateTranslate = () =>
+            resolve(
+              new Response(JSON.stringify({ translation: "迟到的译文" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Error Reconcile",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+          journal,
+          saveRetry: fastSaveRetry,
+        }),
+      /Invalid audio payload on chunk 2/,
+    );
+
+    // Even if the in-flight translation resolves after fatal error, disposeTranslator must ignore it.
+    releaseLateTranslate?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(transcribeCalls, 2);
+    assert.equal(
+      segmentPosts,
+      1,
+      "late translation after disposeTranslator on error must not enqueue another segment save",
+    );
+    const persistedRows = savedOrder.map((id) => savedById.get(id));
+    const expectedFailed = applyReloadTranslationErrors(persistedRows).filter(
+      (row) => row.translationError,
+    ).length;
+    assert.equal(expectedFailed, 1);
+
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "error");
+    assert.equal(finalEvent?.savedSegments, 1);
+    assert.equal(finalEvent?.queuedSegments, 0);
+    assert.equal(finalEvent?.unpersistedSegments, 0);
+    assert.equal(
+      finalEvent?.failedTranslations,
+      expectedFailed,
+      "terminal error event must report failedTranslations matching applyReloadTranslationErrors",
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport excludes unpersistedSegmentIds from failedTranslations to avoid double counting", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = globalThis.indexedDB;
+  // 24s -> 2 chunks (0s, 17s)
+  const env = createFakeAudioEnv(24);
+
+  try {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open() {
+          throw new DOMException(
+            "The operation is insecure.",
+            "SecurityError",
+          );
+        },
+      },
+    });
+
+    const events = [];
+    let transcribeCalls = 0;
+    let segmentSaveAttempted = false;
+    let resolveSaveAttempted;
+    const saveAttemptedPromise = new Promise((resolve) => {
+      resolveSaveAttempted = resolve;
+    });
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-rec-unpersisted-nodup", title: "Unpersisted No Dup" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          return new Response(
+            JSON.stringify({ text: "Unpersisted segment must not also count as failed translation." }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        await saveAttemptedPromise;
+        return new Response(
+          JSON.stringify({ error: "Invalid audio payload on chunk 2" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-rec-unpersisted-nodup/segments") {
+        segmentSaveAttempted = true;
+        resolveSaveAttempted();
+        return new Response(JSON.stringify({ error: "persistent 503" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/translate") {
+        return await new Promise((_resolve, reject) => {
+          const onAbort = () =>
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        runRecordsMediaImport({
+          file: env.file,
+          title: "Unpersisted No Dup",
+          settings: baseImportSettings,
+          signal: new AbortController().signal,
+          onProgress: (ev) => events.push(ev),
+          saveRetry: {
+            maxAttempts: 1,
+            baseDelayMs: 2,
+            maxDelayMs: 2,
+            flushIntervalMs: 60_000,
+          },
+        }),
+      /Invalid audio payload on chunk 2/,
+    );
+
+    assert.equal(segmentSaveAttempted, true);
+    const finalEvent = events.at(-1);
+    assert.equal(finalEvent?.phase, "error");
+    assert.equal(finalEvent?.savedSegments, 0);
+    assert.equal(finalEvent?.queuedSegments, 0);
+    assert.equal(finalEvent?.unpersistedSegments, 1);
+    assert.equal(
+      finalEvent?.failedTranslations,
+      0,
+      "unpersisted segments must not be double-counted in failedTranslations",
+    );
+  } finally {
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: origIndexedDB,
+    });
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
 });
 
 
