@@ -1,0 +1,907 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import React, { act } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const reactUrl = import.meta.resolve("react");
+const lucideUrl = import.meta.resolve("lucide-react");
+const zodUrl = import.meta.resolve("zod");
+
+function asModule(code) {
+  return "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+}
+
+async function compileModule(relativePath, replacements = [], isTsx = false) {
+  let source = await readFile(path.join(root, relativePath), "utf8");
+  source = source.replace(/^"use client";\s*/m, "");
+  source = source.replaceAll('"react"', JSON.stringify(reactUrl));
+  if (isTsx) {
+    source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  }
+  for (const [pattern, replacement] of replacements) {
+    source = source.replaceAll(pattern, replacement);
+  }
+  const output = ts
+    .transpileModule(source, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ES2022,
+        ...(isTsx ? { jsx: ts.JsxEmit.React } : {}),
+      },
+    })
+    .outputText.replace('from "zod"', `from ${JSON.stringify(zodUrl)}`);
+  return isTsx
+    ? `import React from ${JSON.stringify(reactUrl)};\n${output}`
+    : output;
+}
+
+function createFakeDom() {
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.ownerDocument = null;
+      this._listeners = new Map();
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx === -1) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      event.target = event.target ?? this;
+      const ownListeners = this._listeners.get(event.type);
+      if (ownListeners) {
+        event.currentTarget = this;
+        for (const fn of ownListeners) fn(event);
+      }
+      let node = this.parentNode;
+      while (node) {
+        const listeners = node._listeners.get(event.type);
+        if (listeners) {
+          event.currentTarget = node;
+          for (const fn of listeners) fn(event);
+        }
+        node = node.parentNode;
+      }
+      return true;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "") {
+        this.appendChild(this.ownerDocument.createTextNode(String(v)));
+      }
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(v) {
+      super(3, "#text");
+      this._v = String(v);
+    }
+    get nodeValue() {
+      return this._v;
+    }
+    set nodeValue(v) {
+      this._v = String(v);
+    }
+    get textContent() {
+      return this._v;
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = this.nodeName;
+      this.attributes = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.className = "";
+      this.value = "";
+      this.checked = false;
+      this.files = [];
+      this.selected = false;
+    }
+    get options() {
+      return this.childNodes.filter((c) => c.tagName === "OPTION");
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "class") this.className = val;
+      if (k === "disabled") this.disabled = true;
+      if (k === "value") this.value = val;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    focus() {}
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({
+        type: "click",
+        bubbles: true,
+        target: this,
+        currentTarget: this,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+  }
+
+  class FakeIFrameElement extends FakeElement {}
+
+  const fakeDoc = {
+    nodeType: 9,
+    title: "",
+    activeElement: null,
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = fakeDoc;
+      return el;
+    },
+    createTextNode(v) {
+      const t = new FakeText(v);
+      t.ownerDocument = fakeDoc;
+      return t;
+    },
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement = fakeDoc.createElement("html");
+  fakeDoc.body = fakeDoc.createElement("body");
+  fakeDoc.documentElement.appendChild(fakeDoc.body);
+
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  globalThis.window = {
+    document: fakeDoc,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+
+  function restore() {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.HTMLElement = prev.HTMLElement;
+    globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+  }
+
+  return { fakeDoc, findAll, restore };
+}
+
+function getReactProps(node) {
+  const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+  return key ? node[key] : null;
+}
+
+async function loadConnectionSettings() {
+  const uiStubUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    const pass = (tag) => ({ children, asChild, ...props }) =>
+      asChild ? children : React.createElement(tag, props, children);
+    export const DialogTitle = pass("h2");
+    export const DialogDescription = pass("p");
+    export const Collapsible = ({ children, open: _open, onOpenChange: _onOpenChange, ...props }) => React.createElement("div", props, children);
+    export const CollapsibleTrigger = ({ children, asChild }) => asChild ? children : React.createElement("div", null, children);
+    export const CollapsibleContent = ({ children, ...props }) => React.createElement("div", props, children);
+    export const AlertDialog = ({ children }) => React.createElement("div", null, children);
+    export const AlertDialogTrigger = ({ children, asChild }) => asChild ? children : React.createElement("div", null, children);
+    export const AlertDialogContent = ({ children }) => React.createElement("div", null, children);
+    export const AlertDialogHeader = pass("div");
+    export const AlertDialogTitle = pass("h3");
+    export const AlertDialogDescription = pass("p");
+    export const AlertDialogFooter = pass("div");
+    export const AlertDialogCancel = pass("button");
+    export const AlertDialogAction = pass("button");
+    export const Button = pass("button");
+    export const buttonVariants = () => "btn";
+    export const Field = pass("div");
+    export const FieldLabel = pass("label");
+    export const FieldDescription = pass("p");
+    export const FieldError = ({ children, ...props }) => children ? React.createElement("p", props, children) : null;
+  `);
+
+  const translationConfigUrl = asModule(
+    await compileModule("lib/translation-config.ts"),
+  );
+  const connectionPrefsUrl = asModule(
+    await compileModule("lib/connection-preferences.ts", [
+      ['"./translation-config"', JSON.stringify(translationConfigUrl)],
+    ]),
+  );
+  const retryAfterUrl = asModule(await compileModule("lib/retry-after.ts"));
+  const keyPoolUrl = asModule(
+    await compileModule("lib/translation-key-pool.ts", [
+      ['"./retry-after"', JSON.stringify(retryAfterUrl)],
+    ]),
+  );
+  const clientStubUrl = asModule(
+    `export async function api() { return { models: [] }; }`,
+  );
+
+  const settingsUrl = asModule(
+    await compileModule(
+      "components/connection-settings.tsx",
+      [
+        ['"@/components/ui/dialog"', JSON.stringify(uiStubUrl)],
+        ['"@/components/ui/collapsible"', JSON.stringify(uiStubUrl)],
+        ['"@/components/ui/alert-dialog"', JSON.stringify(uiStubUrl)],
+        ['"@/components/ui/button"', JSON.stringify(uiStubUrl)],
+        ['"@/components/ui/field"', JSON.stringify(uiStubUrl)],
+        ['"@/lib/connection-preferences"', JSON.stringify(connectionPrefsUrl)],
+        ['"@/lib/translation-key-pool"', JSON.stringify(keyPoolUrl)],
+        ['"@/lib/classroom-client"', JSON.stringify(clientStubUrl)],
+        ['"@/lib/translation-config"', JSON.stringify(translationConfigUrl)],
+      ],
+      true,
+    ),
+  );
+  return import(settingsUrl);
+}
+
+async function loadRecordsShell() {
+  const nextNavStubUrl = asModule(`export function usePathname() { return "/records"; }`);
+  const navGuardUrl = asModule(await compileModule("lib/navigation-guard.ts"));
+  const linkUrl = asModule(
+    await compileModule(
+      "components/classroom-link.tsx",
+      [
+        ['"next/link"', JSON.stringify(asModule(`
+          import React from ${JSON.stringify(reactUrl)};
+          export default function Link({ href, children, ...props }) {
+            return React.createElement("a", { href, ...props }, children);
+          }
+        `))],
+        ['"@/lib/navigation-guard"', JSON.stringify(navGuardUrl)],
+      ],
+      true,
+    ),
+  );
+  const appShellUrl = asModule(
+    await compileModule(
+      "components/app-shell.tsx",
+      [
+        ['"next/navigation"', JSON.stringify(nextNavStubUrl)],
+        ['"@/components/classroom-link"', JSON.stringify(linkUrl)],
+        ['"@/lib/navigation-guard"', JSON.stringify(navGuardUrl)],
+      ],
+      true,
+    ),
+  );
+  const recordsShellUrl = asModule(
+    await compileModule(
+      "components/records-shell.tsx",
+      [
+        ['"next/navigation"', JSON.stringify(nextNavStubUrl)],
+        ['"@/components/classroom-link"', JSON.stringify(linkUrl)],
+        ['"@/components/app-shell"', JSON.stringify(appShellUrl)],
+        ['"@/lib/navigation-guard"', JSON.stringify(navGuardUrl)],
+      ],
+      true,
+    ),
+  );
+  return import(recordsShellUrl);
+}
+
+async function loadImportMediaDialog() {
+  const dialogStubUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export const Dialog = ({ open, children }) => open ? React.createElement("div", { "data-dialog": "open" }, children) : null;
+    export const DialogContent = ({
+      children,
+      showCloseButton: _showCloseButton,
+      onEscapeKeyDown: _onEscapeKeyDown,
+      onPointerDownOutside: _onPointerDownOutside,
+      ...props
+    }) => React.createElement("div", props, children);
+    export const DialogTitle = ({ children, ...props }) => React.createElement("h2", props, children);
+    export const DialogDescription = ({ children, ...props }) => React.createElement("p", props, children);
+  `);
+  const classroomTypesUrl = asModule(
+    await compileModule("lib/classroom-types.ts"),
+  );
+  const mediaImportUrl = asModule(`
+    export const IMPORT_CHUNK_SECONDS = 25;
+    export const MAX_IMPORT_DURATION_SECONDS = 10800;
+    export const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+    export const MEDIA_FILE_ACCEPT = ".mp3,.wav,.m4a,.mp4";
+    export function deriveClassroomTitle(name) {
+      return name.replace(/\\.[^.]+$/, "");
+    }
+    export function formatFileSize(bytes) {
+      return bytes + " B";
+    }
+    export function formatMediaDuration(sec) {
+      return String(sec);
+    }
+    export function isAbortError(err) {
+      return Boolean(err && err.name === "AbortError");
+    }
+    export function validateMediaFile(file) {
+      if (!file || !file.name) return { ok: false, error: "invalid" };
+      return { ok: true, kind: "audio", extension: ".mp3" };
+    }
+  `);
+  const clientStubUrl = asModule(`
+    export function toRecoveryError(err, fallback) {
+      return { message: err instanceof Error ? err.message : fallback };
+    }
+  `);
+
+  const importDialogUrl = asModule(
+    await compileModule(
+      "components/import-media-dialog.tsx",
+      [
+        ['"@/components/ui/dialog"', JSON.stringify(dialogStubUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+        ['"@/lib/classroom-client"', JSON.stringify(clientStubUrl)],
+        ['"@/lib/media-import"', JSON.stringify(mediaImportUrl)],
+      ],
+      true,
+    ),
+  );
+  return import(importDialogUrl);
+}
+
+const baseSettings = {
+  geminiKey: "gm-saved-live-key",
+  deepseekKey: "sk-saved-deepseek",
+  translationKeys: ["sk-backup"],
+  translationConcurrency: 2,
+  translationStream: false,
+  translationThinking: false,
+  translationThinkingControl: false,
+  translationUrl: "https://api.deepseek.com",
+  translationProtocol: "deepseek",
+  liveModel: "gemini-3.5-transcribe-live",
+  translationModel: "deepseek-chat",
+  deviceId: "usb-mic-42",
+  mode: "chunks",
+  chunkModel: "gemini-3.5-transcribe-custom",
+};
+
+test("ConnectionSettings scope='summary' hides Gemini key, microphone, and live transcription controls while preserving hidden values on submit", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+
+  const html = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      scope: "summary",
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [{ deviceId: "usb-mic-42", label: "USB Mic" }],
+      locked: false,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+
+  assert.match(html, /连接设置/);
+  assert.match(html, /配置当前浏览器用于课堂总结的模型服务参数/);
+  assert.match(html, /翻译与总结模型服务/);
+  assert.match(html, /自定义接口、流式、思考与并发/);
+  assert.match(html, /清除已保存的设置与密钥/);
+  assert.doesNotMatch(html, /Google AI Studio API Key/);
+  assert.doesNotMatch(html, /麦克风设备/);
+  assert.doesNotMatch(html, /转写方式/);
+  assert.doesNotMatch(html, /Gemini 转写模型/);
+  assert.doesNotMatch(html, /转写模式、/);
+
+  // Interactive submit verifies hidden live fields and geminiKey are preserved verbatim
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    let applied = null;
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ConnectionSettings, {
+          scope: "summary",
+          settings: baseSettings,
+          configured: { gemini: false, deepseek: false },
+          missingKeys: null,
+          devices: [],
+          locked: false,
+          onApply: (next) => {
+            applied = next;
+          },
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+
+    const keyTextarea = findAll(
+      container,
+      (n) => n.tagName === "TEXTAREA",
+    )[0];
+    assert.ok(keyTextarea, "Translation API key textarea should render");
+
+    const modelInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        n.getAttribute("id")?.endsWith("-model"),
+    )[0];
+    assert.ok(modelInput, "Translation model input should render");
+
+    await act(async () => {
+      getReactProps(keyTextarea).onChange({
+        target: { value: "sk-rotated-summary-key" },
+      });
+    });
+
+    await act(async () => {
+      getReactProps(modelInput).onChange({
+        target: { value: "deepseek-reasoner" },
+      });
+    });
+
+    const form = findAll(container, (n) => n.tagName === "FORM")[0];
+    assert.ok(form, "Settings form should render");
+
+    await act(async () => {
+      getReactProps(form).onSubmit({ preventDefault() {} });
+    });
+
+    assert.ok(applied, "onApply should be invoked on valid summary submit");
+    assert.equal(applied.deepseekKey, "sk-rotated-summary-key");
+    assert.equal(applied.translationModel, "deepseek-reasoner");
+    assert.equal(applied.geminiKey, "gm-saved-live-key");
+    assert.equal(applied.deviceId, "usb-mic-42");
+    assert.equal(applied.mode, "chunks");
+    assert.equal(applied.liveModel, "gemini-3.5-transcribe-live");
+    assert.equal(applied.chunkModel, "gemini-3.5-transcribe-custom");
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("ConnectionSettings scope='import' shows Gemini key and translation fieldset, hides live controls, and preserves hidden live values on submit", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+
+  const html = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      scope: "import",
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [{ deviceId: "usb-mic-42", label: "USB Mic" }],
+      locked: false,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+
+  assert.match(html, /Google AI Studio API Key/);
+  assert.match(html, /翻译与总结模型服务/);
+  assert.match(html, /自定义接口、流式、思考与并发/);
+  assert.doesNotMatch(html, /麦克风设备/);
+  assert.doesNotMatch(html, /转写方式/);
+  assert.doesNotMatch(html, /Gemini 转写模型/);
+  assert.doesNotMatch(html, /转写模式、/);
+
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    let applied = null;
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ConnectionSettings, {
+          scope: "import",
+          settings: { ...baseSettings, geminiKey: "" },
+          configured: { gemini: false, deepseek: false },
+          missingKeys: null,
+          devices: [],
+          locked: false,
+          onApply: (next) => {
+            applied = next;
+          },
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+
+    const geminiInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        n.getAttribute("id")?.endsWith("-gemini-key"),
+    )[0];
+    assert.ok(geminiInput, "Gemini API key input should render in import scope");
+
+    await act(async () => {
+      getReactProps(geminiInput).onChange({
+        target: { value: "  gm-import-new-key  " },
+      });
+    });
+
+    const form = findAll(container, (n) => n.tagName === "FORM")[0];
+    await act(async () => {
+      getReactProps(form).onSubmit({ preventDefault() {} });
+    });
+
+    assert.ok(applied, "onApply should be invoked on valid import submit");
+    assert.equal(applied.geminiKey, "gm-import-new-key");
+    assert.equal(applied.deviceId, "usb-mic-42");
+    assert.equal(applied.mode, "chunks");
+    assert.equal(applied.liveModel, "gemini-3.5-transcribe-live");
+    assert.equal(applied.chunkModel, "gemini-3.5-transcribe-custom");
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("ConnectionSettings defaults to scope='live' and renders all live controls", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+
+  const html = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      settings: baseSettings,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [{ deviceId: "usb-mic-42", label: "USB Mic" }],
+      locked: false,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+
+  assert.match(html, /连接课堂模型/);
+  assert.match(html, /Google AI Studio API Key/);
+  assert.match(html, /麦克风设备/);
+  assert.match(html, /转写方式/);
+  assert.match(html, /Gemini 转写模型/);
+  assert.match(html, /转写模式、自定义接口、流式、思考与并发/);
+});
+
+test("RecordsShell renders persistent 连接设置 trigger when onOpenSettings is provided and invokes it on click", async () => {
+  const { RecordsShell } = await loadRecordsShell();
+
+  const withoutSettingsHtml = renderToStaticMarkup(
+    React.createElement(RecordsShell, null, React.createElement("div", null, "body")),
+  );
+  assert.doesNotMatch(withoutSettingsHtml, /连接设置/);
+
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    let clicks = 0;
+    await act(async () => {
+      rootNode.render(
+        React.createElement(
+          RecordsShell,
+          { onOpenSettings: () => { clicks += 1; } },
+          React.createElement("div", null, "records"),
+        ),
+      );
+    });
+
+    const settingsBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("连接设置"),
+    )[0];
+    assert.ok(settingsBtn, "RecordsShell should render 连接设置 button");
+
+    await act(async () => {
+      getReactProps(settingsBtn).onClick();
+    });
+    assert.equal(clicks, 1);
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("ImportMediaDialog preserves selected file and classroom title when opening settings and clears missing-key warning after save", async () => {
+  const { ImportMediaDialog } = await loadImportMediaDialog();
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    const openChanges = [];
+    let settingsOpens = 0;
+    const renderDialog = (missingGeminiKey) =>
+      React.createElement(ImportMediaDialog, {
+        open: true,
+        onOpenChange: (next) => openChanges.push(next),
+        canAppendCurrent: false,
+        missingConnectionKeys: missingGeminiKey
+          ? { gemini: true, translation: false }
+          : null,
+        onOpenSettings: () => {
+          settingsOpens += 1;
+        },
+        onRunImport: async () => ({
+          phase: "completed",
+          cancelled: false,
+          savedSegments: 1,
+          queuedSegments: 0,
+          failedTranslations: 0,
+          transcribedSegments: 1,
+        }),
+        onCancelImport: () => {},
+      });
+
+    await act(async () => {
+      rootNode.render(renderDialog(true));
+    });
+
+    // Pick a file via the hidden file input
+    const fileInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        (n.type === "file" || n.getAttribute("type") === "file"),
+    )[0];
+    assert.ok(fileInput, "File input should exist");
+
+    const sampleFile = {
+      name: "MIT-6S191-Lecture04.mp3",
+      size: 2048,
+      type: "audio/mpeg",
+    };
+
+    await act(async () => {
+      getReactProps(fileInput).onChange({
+        target: { files: [sampleFile], value: "C:\\fakepath\\MIT-6S191-Lecture04.mp3" },
+      });
+    });
+
+    // Customize classroom title
+    const titleInput = findAll(
+      container,
+      (n) => n.tagName === "INPUT" && n.getAttribute("id") === "import-lecture-title",
+    )[0];
+    assert.ok(titleInput, "Classroom title input should exist");
+
+    await act(async () => {
+      getReactProps(titleInput).onChange({
+        target: { value: "Deep Generative Modeling" },
+      });
+    });
+
+    // Click 打开连接设置 inside the missing Gemini key notice
+    const openSettingsBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("打开连接设置"),
+    )[0];
+    assert.ok(openSettingsBtn, "打开连接设置 button should render when Gemini key is missing");
+
+    await act(async () => {
+      getReactProps(openSettingsBtn).onClick();
+    });
+
+    assert.equal(settingsOpens, 1, "Clicking 打开连接设置 should invoke onOpenSettings");
+    assert.deepEqual(
+      openChanges,
+      [],
+      "Clicking 打开连接设置 must not close or reset ImportMediaDialog",
+    );
+    assert.match(container.textContent, /MIT-6S191-Lecture04\.mp3/);
+    assert.equal(getReactProps(titleInput).value, "Deep Generative Modeling");
+
+    // Simulate saving Gemini key in ConnectionSettings -> missingGeminiKey becomes false
+    await act(async () => {
+      rootNode.render(renderDialog(false));
+    });
+
+    assert.doesNotMatch(container.textContent, /尚未配置 Gemini API Key/);
+    assert.match(container.textContent, /MIT-6S191-Lecture04\.mp3/);
+    assert.equal(getReactProps(titleInput).value, "Deep Generative Modeling");
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("Records and record detail routes wire RecordsShell settings trigger and scoped ConnectionSettings dialogs", async () => {
+  const [recordsSrc, detailSrc] = await Promise.all([
+    readFile(path.join(root, "app/records/page.tsx"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  // /records wires RecordsShell + ImportMediaDialog to openSettingsDialog and mounts scope="import"
+  assert.match(recordsSrc, /<RecordsShell[\s\S]*onOpenSettings=\{openSettingsDialog\}/);
+  assert.match(recordsSrc, /<ImportMediaDialog[\s\S]*onOpenSettings=\{openSettingsDialog\}/);
+  assert.doesNotMatch(recordsSrc, /onOpenSettings=\{\(\) => router\.push\("\/"\)\}/);
+  assert.match(
+    recordsSrc,
+    /<ConnectionSettings[\s\S]*scope="import"[\s\S]*saveConnectionSettings\(localStorage, nextSettings\)[\s\S]*setImportSettings\(nextSettings\)/,
+  );
+
+  // /records/[id] wires RecordsShell to openSettingsDialog and mounts scope="summary"
+  assert.match(detailSrc, /<RecordsShell[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\(false\)\}/);
+  assert.match(detailSrc, /<ConnectionSettings[\s\S]*scope="summary"/);
+});
+
+test("ImportMediaDialog renders saved and queued counts separately on mid-run error without double-counting an overlapping segment", async () => {
+  const { ImportMediaDialog } = await loadImportMediaDialog();
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    const openedClassrooms = [];
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ImportMediaDialog, {
+          open: true,
+          onOpenChange: () => {},
+          canAppendCurrent: false,
+          missingConnectionKeys: null,
+          onOpenClassroom: (id) => openedClassrooms.push(id),
+          onRunImport: async ({ onProgress }) => {
+            onProgress({
+              phase: "error",
+              completedChunks: 1,
+              currentChunk: 2,
+              totalChunks: 2,
+              classroomId: "cls-overlap-dom",
+              savedSegments: 1,
+              queuedSegments: 1,
+              failedTranslations: 0,
+              transcribedSegments: 1,
+            });
+            throw new Error("Chunk two rejected by provider.");
+          },
+          onCancelImport: () => {},
+        }),
+      );
+    });
+
+    const fileInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "INPUT" &&
+        (n.type === "file" || n.getAttribute("type") === "file"),
+    )[0];
+    await act(async () => {
+      getReactProps(fileInput).onChange({
+        target: {
+          files: [{ name: "lecture-two-chunks.wav", size: 4096, type: "audio/wav" }],
+          value: "C:\\fakepath\\lecture-two-chunks.wav",
+        },
+      });
+    });
+
+    const startBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("开始导入"),
+    )[0];
+    assert.ok(startBtn, "开始导入 button should render");
+
+    await act(async () => {
+      await getReactProps(startBtn).onClick();
+    });
+
+    assert.match(container.textContent, /Chunk two rejected by provider\./);
+    assert.match(container.textContent, /已确认保存 1 段，待同步 1 段/);
+    assert.doesNotMatch(container.textContent, /已保留\s*2\s*段/);
+
+    const viewBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("查看已保留内容"),
+    )[0];
+    assert.ok(viewBtn, "查看已保留内容 recovery CTA should render");
+
+    await act(async () => {
+      getReactProps(viewBtn).onClick();
+    });
+    assert.deepEqual(openedClassrooms, ["cls-overlap-dom"]);
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});

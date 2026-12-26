@@ -254,6 +254,12 @@ export function missingKeysNotice(
   };
 }
 
+const MISSING_KEYS_START_ERRORS = new Set([
+  "请先在连接设置中配置 Gemini API Key 和翻译 API Key，再导入音视频文件。",
+  "请先在连接设置中配置 Gemini API Key，再导入音视频文件。",
+  "请先在连接设置中配置翻译 API Key，再导入音视频文件。",
+]);
+
 export function shouldShowDestinationToggle(
   canAppendCurrent: boolean,
   appendCurrentDisabledReason?: string,
@@ -287,6 +293,26 @@ export function resolvePartialRecovery(
     return null;
   }
   return { classroomId, savedSegments, queuedSegments };
+}
+
+export function buildPartialRecoveryHint(
+  partialRecovery: PartialRecoveryState | null,
+  phase: ImportPhase,
+  destination: ImportDestination,
+): string {
+  if (phase !== "error" || !partialRecovery) return "";
+  const { savedSegments, queuedSegments } = partialRecovery;
+  const retainedCopy =
+    savedSegments > 0 && queuedSegments > 0
+      ? `已保留部分内容（已确认保存 ${savedSegments} 段，待同步 ${queuedSegments} 段）。`
+      : savedSegments > 0
+        ? `已确认保存 ${savedSegments} 段内容。`
+        : `已暂存待同步 ${queuedSegments} 段内容。`;
+  const retryCopy =
+    destination === "new"
+      ? "点击“重新导入（新建课堂）”将创建新课堂，建议先查看已保留内容。"
+      : "建议先查看已保留内容。";
+  return `${retainedCopy}${retryCopy}`;
 }
 
 export function ImportMediaDialog({
@@ -488,6 +514,9 @@ export function ImportMediaDialog({
     }
   }
 
+  const effectiveErrorMessage = MISSING_KEYS_START_ERRORS.has(errorMessage)
+    ? (missingKeysCopy?.startError ?? "")
+    : errorMessage;
   const percent = computeProgressPercent(progress);
   const statusText = progressStatusCopy(progress, isCancelling);
   const warningNotice = progressWarningNotice(progress);
@@ -526,14 +555,11 @@ export function ImportMediaDialog({
         : "重新导入"
       : "开始导入";
 
-  const partialRecoveryHint =
-    progress.phase === "error" && partialRecovery
-      ? `已保留 ${partialRecovery.savedSegments + partialRecovery.queuedSegments} 段内容。${
-          effectiveDestination === "new"
-            ? "点击“重新导入（新建课堂）”将创建新课堂，建议先查看已保留内容。"
-            : "建议先查看已保留内容。"
-        }`
-      : "";
+  const partialRecoveryHint = buildPartialRecoveryHint(
+    partialRecovery,
+    progress.phase,
+    effectiveDestination,
+  );
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -711,7 +737,7 @@ export function ImportMediaDialog({
           {/* Classroom Transition Guard Notice */}
           {(createNewBlocked || appendCurrentBlocked) &&
             !importBusy &&
-            !errorMessage && (
+            !effectiveErrorMessage && (
               <div className="import-alert is-warning" role="status">
                 <AlertCircle size={16} aria-hidden="true" />
                 <div className="import-alert-copy">
@@ -727,7 +753,7 @@ export function ImportMediaDialog({
             )}
 
           {/* Missing Connection Keys Notice */}
-          {missingKeysCopy && !errorMessage && (
+          {missingKeysCopy && !effectiveErrorMessage && (
             <div className="import-alert is-warning" role="status">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
@@ -737,7 +763,6 @@ export function ImportMediaDialog({
                     type="button"
                     className="import-alert-action"
                     onClick={() => {
-                      handleOpenChange(false);
                       onOpenSettings();
                     }}
                   >
@@ -750,12 +775,12 @@ export function ImportMediaDialog({
           )}
 
           {/* Actionable Error Message */}
-          {errorMessage && (
+          {effectiveErrorMessage && (
             <div className="import-alert is-error" role="alert">
               <AlertCircle size={16} aria-hidden="true" />
               <div className="import-alert-copy">
                 <span>
-                  {errorMessage}
+                  {effectiveErrorMessage}
                   {partialRecoveryHint ? ` ${partialRecoveryHint}` : ""}
                 </span>
                 {hasMissingKeys && onOpenSettings && (
@@ -763,7 +788,6 @@ export function ImportMediaDialog({
                     type="button"
                     className="import-alert-action"
                     onClick={() => {
-                      handleOpenChange(false);
                       onOpenSettings();
                     }}
                   >
