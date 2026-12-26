@@ -1373,6 +1373,10 @@ test("Fidelity check handles source scientific notation (× 10^n), uppercase acr
 test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / m·s⁻¹ while rejecting wrong compound units", () => {
   const validCompoundCases = [
     {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米。",
+    },
+    {
       english: "The speed is 300 meters per second.",
       chinese: "速度是每秒300米。",
     },
@@ -1476,6 +1480,62 @@ test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / 
     {
       english: "The speed is 10 m·s^-1.",
       chinese: "速度为每小时10公里。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米³。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米^2。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米^3。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10 m²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10 m2。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米平方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米立方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米二次方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米的平方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10平方米。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10立方米。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米·千克。",
+    },
+    {
+      english: "The train travels at 100 km/h.",
+      chinese: "列车以每小时100公里²行驶。",
     },
   ];
   for (let i = 0; i < wrongCompoundCases.length; i++) {

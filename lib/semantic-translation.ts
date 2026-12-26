@@ -299,8 +299,10 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "m/s",
     dimension: "speed",
     siFactor: 1,
-    enPattern: /^(?:m\/s|m·s\^-1|m·s⁻¹|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
-    zhPattern: /^(?:米每秒|米\/秒|米／秒|(?:m\/s|m·s\^-1|m·s⁻¹)(?![a-zA-Z]))/i,
+    enPattern:
+      /^(?:m\/s|m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹])|meters?\s+per\s+second|metres?\s+per\s+second)(?![a-zA-Z])/i,
+    zhPattern:
+      /^(?:米每秒|米\/秒|米／秒|(?:m\/s|m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))(?![a-zA-Z]))/i,
   },
   {
     id: "km/h",
@@ -608,22 +610,25 @@ type PrefixPerCompoundRule = {
   pattern: RegExp;
 };
 
+const PREFIX_PER_NUMERATOR_BOUNDARY =
+  "(?!\\s*(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]|\\^|平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪]|的\\s*(?:平方|立方|(?:[二两兩三四五六七八九十\\d]+\\s*)?次[方幂冪])|[·⋅]\\s*(?:[a-zA-Z]|米|秒|克|升|千克|公斤|小时|毫克|毫升)))";
+
 const PREFIX_PER_COMPOUND_RULES: readonly PrefixPerCompoundRule[] = (
   [
-    ["m/s", "秒钟?", "米|m(?![a-zA-Z/])"],
-    ["km/h", "(?:个)?小时", "千米|公里|km(?![a-zA-Z/])"],
+    ["m/s", "秒钟?", "米|m(?![a-zA-Z0-9/])"],
+    ["km/h", "(?:个)?小时", "千米|公里|km(?![a-zA-Z0-9/])"],
     ["mph", "(?:个)?小时", "英里"],
-    ["mg/mL", "毫升|m[lL](?![a-zA-Z])", "毫克|mg(?![a-zA-Z])"],
-    ["mg/kg", "千克|公斤|kg(?![a-zA-Z])", "毫克|mg(?![a-zA-Z])"],
-    ["Gbps", "秒钟?", "吉比特|千兆比特|Gb(?![a-zA-Z])"],
-    ["Mbps", "秒钟?", "兆比特|Mb(?![a-zA-Z])"],
-    ["MB/s", "秒钟?", "兆字节|MB(?![a-zA-Z])"],
-    ["KB/s", "秒钟?", "千字节|[kK]B(?![a-zA-Z])"],
+    ["mg/mL", "毫升|m[lL](?![a-zA-Z0-9])", "毫克|mg(?![a-zA-Z0-9])"],
+    ["mg/kg", "千克|公斤|kg(?![a-zA-Z0-9])", "毫克|mg(?![a-zA-Z0-9])"],
+    ["Gbps", "秒钟?", "吉比特|千兆比特|Gb(?![a-zA-Z0-9])"],
+    ["Mbps", "秒钟?", "兆比特|Mb(?![a-zA-Z0-9])"],
+    ["MB/s", "秒钟?", "兆字节|MB(?![a-zA-Z0-9])"],
+    ["KB/s", "秒钟?", "千字节|[kK]B(?![a-zA-Z0-9])"],
   ] as const
 ).map(([id, denom, numer]) => ({
   spec: UNIT_SPEC_BY_ID.get(id)!,
   pattern: new RegExp(
-    `每\\s*(?:${denom})\\s*(${PREFIX_PER_VALUE_PATTERN})\\s*(?:${numer})`,
+    `每\\s*(?:${denom})\\s*(${PREFIX_PER_VALUE_PATTERN})\\s*(?:${numer})${PREFIX_PER_NUMERATOR_BOUNDARY}`,
     "g",
   ),
 }));
@@ -1391,7 +1396,7 @@ function extractTranslationNumbers(text: string): number[] {
   // 0. Strip recognized exponent-bearing SI unit tokens (e.g. m·s^-1, m·s⁻¹) so their unit exponent is not counted as a standalone number,
   // then extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 before stripping superscripts
   let remaining = normalizeFullWidthDigits(text)
-    .replace(/(?:m·s\^-1|m·s⁻¹)(?![a-zA-Z])/gi, " ")
+    .replace(/(?:m·s\^-1(?![0-9])|m·s⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]))(?![a-zA-Z])/gi, " ")
     .replace(
       SCIENTIFIC_TEN_POWER_RE,
       (_full, mantissaRaw: string, expAscii?: string, expSup?: string) => {
