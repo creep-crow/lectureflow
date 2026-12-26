@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toRecoveryError, type RecoveryError } from "@/lib/classroom-client";
 import type { Segment } from "@/lib/classroom-types";
 import {
@@ -652,18 +652,34 @@ export function useSegmentEditor(
     return currentDraft !== currentOriginal;
   }, []);
 
-  return {
-    activeEdit,
-    retranslatePrompt,
-    isSegmentEditable,
-    startEdit,
-    updateDraft,
-    cancelEdit,
-    commitEdit,
-    retryCommit,
-    dismissError,
-    triggerRetranslate,
-    dismissRetranslate,
-    hasActiveEdit,
-  };
+  return useMemo(
+    () => ({
+      activeEdit,
+      retranslatePrompt,
+      isSegmentEditable,
+      startEdit,
+      updateDraft,
+      cancelEdit,
+      commitEdit,
+      retryCommit,
+      dismissError,
+      triggerRetranslate,
+      dismissRetranslate,
+      hasActiveEdit,
+    }),
+    [
+      activeEdit,
+      retranslatePrompt,
+      isSegmentEditable,
+      startEdit,
+      updateDraft,
+      cancelEdit,
+      commitEdit,
+      retryCommit,
+      dismissError,
+      triggerRetranslate,
+      dismissRetranslate,
+      hasActiveEdit,
+    ],
+  );
 }

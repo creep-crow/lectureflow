@@ -420,6 +420,7 @@ async function createUseSegmentEditorHarness() {
     export function __setHooks(h) { _hooks = h; }
     export function useState(init) { return _hooks.useState(init); }
     export function useRef(init) { return _hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
     export function useCallback(fn) { return fn; }
     export function useEffect(fn, deps) { _hooks.useEffect(fn, deps); }
   `;
