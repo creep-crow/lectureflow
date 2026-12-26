@@ -2277,7 +2277,8 @@ test("Source wiring scopes sync pause per classroom, isolates classroom exports,
     pageSource,
     /dismissQuarantinedSegment\(segmentId, classroomId\)/,
   );
-  assert.match(drawerSource, /已删除或回收站课堂 \(404\)/);
+  assert.match(drawerSource, /已移入回收站或删除的课堂/);
+  assert.doesNotMatch(drawerSource, /已删除或回收站课堂 \(404\)/);
   assert.match(drawerSource, /onRetryItem\(item\.segment\.id, item\.classroomId\)/);
   assert.match(
     drawerSource,
