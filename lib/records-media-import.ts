@@ -115,30 +115,33 @@ export async function runRecordsMediaImport(
       const audioStore = shouldRetainAudio
         ? (params.audioStore ?? getClassroomAudioStore())
         : null;
-      const initialAudioDurationMs = Math.max(
-        0,
-        Math.round((getDurationSeconds() ?? 0) * 1000),
-      );
+      let savedAudioDurationMs = 0;
       let retainedSessionIndex: number | null = null;
-      const audioRetentionOp: Promise<void> = audioStore
-        ? audioStore
-            .saveMediaBlob({
-              classroomId,
-              blob: file,
-              source: "import",
-              fileName: file.name,
-              mimeType: file.type,
-              durationMs: initialAudioDurationMs,
-            })
-            .then((res) => {
-              if (res.ok) {
-                retainedSessionIndex = res.sessionIndex ?? 0;
-              } else if (res.reason === "quota" || res.reason === "limit") {
-                params.onAudioWarning?.(res.message);
-              }
-            })
-            .catch(() => undefined)
-        : Promise.resolve();
+      let audioRetentionOp: Promise<void> | null = null;
+      const startAudioRetention = () => {
+        if (!audioStore || audioRetentionOp) return;
+        savedAudioDurationMs = Math.max(
+          0,
+          Math.round((getDurationSeconds() ?? 0) * 1000),
+        );
+        audioRetentionOp = audioStore
+          .saveMediaBlob({
+            classroomId,
+            blob: file,
+            source: "import",
+            fileName: file.name,
+            mimeType: file.type,
+            durationMs: savedAudioDurationMs,
+          })
+          .then((res) => {
+            if (res.ok) {
+              retainedSessionIndex = res.sessionIndex ?? 0;
+            } else if (res.reason === "quota" || res.reason === "limit") {
+              params.onAudioWarning?.(res.message);
+            }
+          })
+          .catch(() => undefined);
+      };
       const activeJournal = params.journal ?? createSegmentJournal();
       const ownsJournal = !params.journal;
       const journalOps = new Set<Promise<unknown>>();
@@ -681,6 +684,7 @@ export async function runRecordsMediaImport(
           const nextOffset = clampSegmentOffset(Math.max(lastOffset, offsetMs));
           const parts = splitFinalizedUtterance(text, nextOffset);
           if (!parts.length) return;
+          startAudioRetention();
           lastOffset = parts[parts.length - 1].offset_ms;
           segments = [...segments, ...parts];
           const lastPart = parts[parts.length - 1];
@@ -736,13 +740,17 @@ export async function runRecordsMediaImport(
           signal.removeEventListener("abort", onAbort);
           translator.dispose();
           pool.dispose?.();
-          await Promise.allSettled([waitForLocalAcks(), audioRetentionOp]);
-          if (audioStore && retainedSessionIndex !== null) {
+          await Promise.allSettled(
+            audioRetentionOp
+              ? [waitForLocalAcks(), audioRetentionOp]
+              : [waitForLocalAcks()],
+          );
+          if (audioRetentionOp && audioStore && retainedSessionIndex !== null) {
             const finalDurationMs = Math.max(
               0,
               Math.round((getDurationSeconds() ?? 0) * 1000),
             );
-            if (finalDurationMs > initialAudioDurationMs) {
+            if (finalDurationMs > savedAudioDurationMs) {
               await audioStore
                 .updateSessionDuration?.(
                   classroomId,

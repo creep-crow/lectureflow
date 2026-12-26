@@ -2837,32 +2837,35 @@ export function useClassroom() {
           const shouldRetainAudio =
             params.retainLocalAudio ?? settingsRef.current.retainLocalAudio;
           const audioStore = shouldRetainAudio ? getClassroomAudioStore() : null;
-          const initialAudioDurationMs = Math.max(
-            0,
-            Math.round((getDurationSeconds() ?? 0) * 1000),
-          );
+          let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
-          const audioRetentionOp: Promise<void> = audioStore
-            ? audioStore
-                .saveMediaBlob({
-                  classroomId,
-                  blob: params.file,
-                  source: "import",
-                  fileName: params.file.name,
-                  mimeType: params.file.type,
-                  durationMs: initialAudioDurationMs,
-                  timelineStartMs: baseOffsetMs,
-                  append: isAppendingToCurrent,
-                })
-                .then((res) => {
-                  if (res.ok) {
-                    retainedSessionIndex = res.sessionIndex ?? 0;
-                  } else if (res.reason === "quota" || res.reason === "limit") {
-                    setAudioStorageWarning(res.message);
-                  }
-                })
-                .catch(() => undefined)
-            : Promise.resolve();
+          let audioRetentionOp: Promise<void> | null = null;
+          const startAudioRetention = () => {
+            if (!audioStore || audioRetentionOp) return;
+            savedAudioDurationMs = Math.max(
+              0,
+              Math.round((getDurationSeconds() ?? 0) * 1000),
+            );
+            audioRetentionOp = audioStore
+              .saveMediaBlob({
+                classroomId,
+                blob: params.file,
+                source: "import",
+                fileName: params.file.name,
+                mimeType: params.file.type,
+                durationMs: savedAudioDurationMs,
+                timelineStartMs: baseOffsetMs,
+                append: isAppendingToCurrent,
+              })
+              .then((res) => {
+                if (res.ok) {
+                  retainedSessionIndex = res.sessionIndex ?? 0;
+                } else if (res.reason === "quota" || res.reason === "limit") {
+                  setAudioStorageWarning(res.message);
+                }
+              })
+              .catch(() => undefined);
+          };
           const translator = semanticFor(classroomId);
 
           return {
@@ -2882,6 +2885,7 @@ export function useClassroom() {
               );
               const parts = splitFinalizedUtterance(text, nextOffset);
               if (!parts.length) return;
+              startAudioRetention();
               const finalOffset = parts[parts.length - 1].offset_ms;
               setElapsedBoundary(finalOffset);
               updateSegments((rows) => [...rows, ...parts]);
@@ -2951,13 +2955,14 @@ export function useClassroom() {
               });
             },
             cleanup: async () => {
+              if (!audioRetentionOp) return;
               await audioRetentionOp;
               if (audioStore && retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),
                 );
-                if (finalDurationMs > initialAudioDurationMs) {
+                if (finalDurationMs > savedAudioDurationMs) {
                   await audioStore
                     .updateSessionDuration?.(
                       classroomId,
