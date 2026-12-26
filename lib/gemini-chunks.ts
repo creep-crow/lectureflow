@@ -233,6 +233,7 @@ export class GeminiChunks {
   private backpressurePaused = false;
   private processing?: Promise<void>;
   private stopPromise?: Promise<void>;
+  private pendingBufferedPcm: BufferedPcmFrame[] = [];
   private startupFrames: StartupFrame[] | null = null;
 
   private readonly maxAttempts: number;
@@ -410,6 +411,42 @@ export class GeminiChunks {
     }
   }
 
+  private drainPendingStartupPcm(
+    expectedStartupFrames?: StartupFrame[],
+    options: { stopOnStopping?: boolean } = {},
+  ) {
+    const stopOnStopping = Boolean(options.stopOnStopping);
+    const pendingBuffered = this.pendingBufferedPcm;
+    this.pendingBufferedPcm = [];
+    for (const frame of pendingBuffered) {
+      if (!this.active || this.aborted || (stopOnStopping && this.stopping)) {
+        return;
+      }
+      this.handleFrame(
+        frame.bytes,
+        Math.min(1, frame.rawLevel * 5),
+        frame.rawLevel,
+        frame.at,
+      );
+    }
+    const startupFrames = expectedStartupFrames ?? this.startupFrames;
+    if (!startupFrames) return;
+    while (
+      this.active &&
+      !this.aborted &&
+      (!stopOnStopping || !this.stopping) &&
+      this.startupFrames === startupFrames &&
+      startupFrames.length > 0
+    ) {
+      const frame = startupFrames.shift()!;
+      this.handleFrame(frame.chunk, frame.level, frame.rawLevel, frame.now);
+    }
+    if (this.startupFrames === startupFrames) {
+      this.startupFrames = null;
+      startupFrames.length = 0;
+    }
+  }
+
   async start(deviceId = "", bufferedPcm: BufferedPcmFrame[] = []) {
     this.stopped = false;
     this.stopping = false;
@@ -421,45 +458,34 @@ export class GeminiChunks {
     this.overlapFrames = 0;
     this.lastTranscript = "";
     this.abortController = new AbortController();
+    this.pendingBufferedPcm = bufferedPcm.slice();
     const startupFrames: StartupFrame[] = [];
     this.startupFrames = startupFrames;
     try {
       const started = await this.mic.start(deviceId, this.micCallbacks());
       if (!started || !this.active || this.stopping) {
+        if (!this.stopping) {
+          this.pendingBufferedPcm = [];
+        }
         if (started) await this.mic.release();
         return;
       }
-      for (const frame of bufferedPcm) {
-        if (!this.active || this.stopping) return;
-        this.handleFrame(
-          frame.bytes,
-          Math.min(1, frame.rawLevel * 5),
-          frame.rawLevel,
-          frame.at,
-        );
-      }
-      while (
-        this.active &&
-        !this.stopping &&
-        this.startupFrames === startupFrames &&
-        startupFrames.length > 0
-      ) {
-        const frame = startupFrames.shift()!;
-        this.handleFrame(frame.chunk, frame.level, frame.rawLevel, frame.now);
-      }
+      this.drainPendingStartupPcm(startupFrames, { stopOnStopping: true });
       if (!this.active || this.stopping) return;
       if (this.startupFrames === startupFrames) {
         this.startupFrames = null;
       }
       this.callbacks.onState("live");
     } catch (e) {
-      await this.cleanup();
+      if (!this.stopping) {
+        await this.cleanup();
+      }
       throw mapMicError(e);
     } finally {
-      if (this.startupFrames === startupFrames) {
+      if (this.startupFrames === startupFrames && !this.stopping) {
         this.startupFrames = null;
+        startupFrames.length = 0;
       }
-      startupFrames.length = 0;
     }
   }
 
@@ -471,6 +497,7 @@ export class GeminiChunks {
     this.detached = false;
     this.aborted = false;
     this.backpressurePaused = false;
+    this.pendingBufferedPcm = [];
     this.startupFrames = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
@@ -490,7 +517,11 @@ export class GeminiChunks {
   detachMicForHandoff(): { mic: MicCapture; drain: Promise<void> } {
     this.detached = true;
     this.active = false;
-    this.startupFrames = null;
+    this.pendingBufferedPcm = [];
+    if (this.startupFrames) {
+      this.startupFrames.length = 0;
+      this.startupFrames = null;
+    }
     this.backpressurePaused = false;
     this.flush({ keepOverlap: false });
     return {
@@ -739,15 +770,26 @@ export class GeminiChunks {
       if (!this.detached) {
         if (this.active) {
           await this.mic.flush();
+          if (this.active && !this.aborted) {
+            this.drainPendingStartupPcm();
+          }
           this.active = false;
-          this.startupFrames = null;
+          this.pendingBufferedPcm = [];
+          if (this.startupFrames) {
+            this.startupFrames.length = 0;
+            this.startupFrames = null;
+          }
           await this.mic.release();
           this.backpressurePaused = false;
           this.flush({ keepOverlap: false });
         }
       } else {
         this.active = false;
-        this.startupFrames = null;
+        this.pendingBufferedPcm = [];
+        if (this.startupFrames) {
+          this.startupFrames.length = 0;
+          this.startupFrames = null;
+        }
         this.backpressurePaused = false;
         this.flush({ keepOverlap: false });
       }
@@ -764,7 +806,11 @@ export class GeminiChunks {
     this.active = false;
     this.stopping = true;
     this.aborted = true;
-    this.startupFrames = null;
+    this.pendingBufferedPcm = [];
+    if (this.startupFrames) {
+      this.startupFrames.length = 0;
+      this.startupFrames = null;
+    }
     this.backpressurePaused = false;
     this.abortController.abort();
     this.jobs = [];

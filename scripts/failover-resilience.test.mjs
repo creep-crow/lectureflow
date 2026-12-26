@@ -4511,10 +4511,10 @@ test("GeminiChunks.start preserves [1,2,3,4] frame order when live frames arrive
   }
 });
 
-test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelled AudioContext.resume()", async () => {
+test("GeminiChunks.start drains accepted buffer on normal stop and discards on failed or cleaned-up AudioContext.resume()", async () => {
   for (const mode of ["reject", "stop", "cleanup"]) {
     const fake = setupFakeBrowser();
-    let transcribeCalls = 0;
+    const wavPayloads = [];
     const states = [];
     let settleResume;
     let rejectResume;
@@ -4537,9 +4537,9 @@ test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelle
     });
 
     const chunks = new GeminiChunks({
-      transcribe: async () => {
-        transcribeCalls++;
-        return "should not transcribe";
+      transcribe: async (audio) => {
+        wavPayloads.push(Buffer.from(audio, "base64"));
+        return "Drained during pending resume";
       },
       onFinal() {},
       onInterim() {},
@@ -4562,6 +4562,7 @@ test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelle
         const stopPromise = chunks.stop();
         settleResume();
         await Promise.all([stopPromise, startPromise]);
+        await chunks.stop();
       } else {
         const cleanupPromise = chunks.cleanup();
         settleResume();
@@ -4569,11 +4570,26 @@ test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelle
       }
 
       await tick();
-      assert.equal(
-        transcribeCalls,
-        0,
-        `must not transcribe buffered or startup frames on ${mode}`,
-      );
+      if (mode === "stop") {
+        assert.equal(
+          wavPayloads.length,
+          1,
+          "normal stop while resume() is pending must drain accepted buffer once",
+        );
+        const pcm = wavPayloads[0].subarray(44);
+        assert.equal(pcm.length, 3 * 3200);
+        assert.deepEqual(
+          [0, 1, 2].map((i) => pcm[i * 3200]),
+          [1, 2, 3],
+          "normal stop drain must preserve [1,2,3] order",
+        );
+      } else {
+        assert.equal(
+          wavPayloads.length,
+          0,
+          `must not transcribe buffered or startup frames on ${mode}`,
+        );
+      }
       assert.ok(
         !states.includes("live"),
         `must not emit live state on ${mode}`,
@@ -4588,6 +4604,11 @@ test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelle
         null,
         `startupFrames must be cleared on ${mode}`,
       );
+      assert.deepEqual(
+        chunks.pendingBufferedPcm,
+        [],
+        `pendingBufferedPcm must be cleared on ${mode}`,
+      );
       assert.equal(
         fake.audio.state,
         "closed",
@@ -4595,6 +4616,143 @@ test("GeminiChunks.start cleans up startup-buffered frames on failed or cancelle
       );
     } finally {
       await chunks.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("GeminiFailoverController drains accepted bufferedPcm once on normal stop while fallback getUserMedia is pending, and discards on cleanup", async () => {
+  for (const action of ["stop", "cleanup"]) {
+    const fake = setupFakeBrowser();
+    const wavPayloads = [];
+    const finals = [];
+    const errors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const origGetUserMedia = navigator.mediaDevices.getUserMedia;
+    let gumCalls = 0;
+    let releaseSecondGum;
+    let secondGumEntered;
+    const secondGumStarted = new Promise((r) => {
+      secondGumEntered = r;
+    });
+    navigator.mediaDevices.getUserMedia = (...args) => {
+      gumCalls++;
+      if (gumCalls === 1) {
+        return origGetUserMedia.apply(navigator.mediaDevices, args);
+      }
+      secondGumEntered();
+      return new Promise((resolve) => {
+        releaseSecondGum = resolve;
+      });
+    };
+
+    let tokenCalls = 0;
+    const controller = new GeminiFailoverController(
+      {
+        token: async () => {
+          tokenCalls++;
+          if (tokenCalls === 1) {
+            return {
+              token: "initial-token",
+              model: "gemini-3.5-transcribe-live",
+              config: {},
+            };
+          }
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        },
+        transcribe: async (audio) => {
+          wavPayloads.push(Buffer.from(audio, "base64"));
+          return "Recovered on stop during pending getUserMedia";
+        },
+        onFinal: (text) => finals.push(text),
+        onInterim() {},
+        onState() {},
+        onLevel() {},
+        onError: (msg) => {
+          if (msg) errors.push(msg);
+        },
+      },
+      {
+        preferredMode: "live",
+        maxProbes: 0,
+        liveOptions: {
+          sleep: async () => {
+            await tick();
+          },
+        },
+      },
+    );
+
+    try {
+      await controller.start();
+      assert.equal(gumCalls, 1);
+
+      // Close live socket, buffer 15 speech frames (3,200 bytes each), and stop mic before failover
+      fake.sockets[0].close();
+      fake.sendSpeechFrames(15, 0x55);
+      await controller.activeLive.mic.release();
+
+      // Wait until fallback chunks.start() is awaiting the delayed getUserMedia request
+      await secondGumStarted;
+      assert.equal(controller.isFallbackActive, true);
+      assert.equal(wavPayloads.length, 0);
+
+      if (action === "stop") {
+        await controller.stop();
+      } else {
+        await controller.cleanup();
+      }
+
+      // Release the pending getUserMedia request after stop/cleanup completes
+      const delayedStream = await origGetUserMedia.call(navigator.mediaDevices);
+      const delayedTracks = delayedStream.getTracks();
+      releaseSecondGum(delayedStream);
+      await tick();
+      await tick();
+
+      if (action === "stop") {
+        // Calling stop() a second time must not drain the accepted buffer again
+        await controller.stop();
+        await tick();
+
+        assert.deepEqual(errors, []);
+        assert.equal(
+          wavPayloads.length,
+          1,
+          "normal stop during pending fallback getUserMedia must drain accepted buffer once",
+        );
+        const pcm = wavPayloads[0].subarray(44);
+        assert.equal(pcm.length, 15 * 3200);
+        assert.ok(
+          pcm.every((b) => b === 0x55),
+          "drained WAV PCM must match all 15 buffered frames",
+        );
+        assert.deepEqual(finals, [
+          "Recovered on stop during pending getUserMedia",
+        ]);
+      } else {
+        assert.deepEqual(errors, []);
+        assert.equal(
+          wavPayloads.length,
+          0,
+          "explicit cleanup during pending fallback getUserMedia must discard accepted buffer",
+        );
+        assert.deepEqual(finals, []);
+      }
+
+      assert.ok(
+        delayedTracks.every((t) => t.stopped),
+        `delayed getUserMedia tracks must be stopped after ${action}`,
+      );
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await controller.cleanup();
       fake.restore();
     }
   }
