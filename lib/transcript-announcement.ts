@@ -172,10 +172,13 @@ export function createTranscriptAnnouncementTracker(): TranscriptAnnouncementTra
 
       const transitionedToLive = !wasLiveCapture;
       wasLiveCapture = true;
-      const shouldReseedOnLiveTransition =
-        transitionedToLive && nonLiveOutOfOrder;
-      if (shouldReseedOnLiveTransition) {
+      if (transitionedToLive && nonLiveOutOfOrder) {
         nonLiveOutOfOrder = false;
+        if (lastSegmentsRef !== null) {
+          for (let i = 0; i < lastSegmentsRef.length; i += 1) {
+            seenIds.add(lastSegmentsRef[i].id);
+          }
+        }
       }
 
       if (length === 0) {
@@ -186,11 +189,6 @@ export function createTranscriptAnnouncementTracker(): TranscriptAnnouncementTra
       }
 
       if (seenIds.has(tailId!)) {
-        if (shouldReseedOnLiveTransition) {
-          for (let i = 0; i < length; i += 1) {
-            seenIds.add(segments[i].id);
-          }
-        }
         lastSegmentId = tailId;
         lastSegmentCount = length;
         lastSegmentsRef = segments;
@@ -198,11 +196,6 @@ export function createTranscriptAnnouncementTracker(): TranscriptAnnouncementTra
       }
 
       const firstNewIndex = findUnseenTailStart(segments, seenIds);
-      if (shouldReseedOnLiveTransition && firstNewIndex > 0) {
-        for (let i = 0; i < firstNewIndex; i += 1) {
-          seenIds.add(segments[i].id);
-        }
-      }
 
       let announcement = "";
       for (let i = firstNewIndex; i < length; i += 1) {

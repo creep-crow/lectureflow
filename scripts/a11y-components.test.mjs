@@ -661,6 +661,73 @@ test("createTranscriptAnnouncementTracker scans only unseen tail, handles semant
   assert.equal(tracker.seenIds.has("seg-0"), false);
 });
 
+test("createTranscriptAnnouncementTracker re-seeds from the last idle snapshot on out-of-order idle-to-live transitions", () => {
+  const segA = { id: "A", english: "A", chinese: "" };
+  const segB = { id: "B", english: "B", chinese: "" };
+  const segX = { id: "X", english: "X", chinese: "" };
+  const segC = { id: "C", english: "C", chinese: "" };
+
+  // Case 1: Tail shrinks on the first live update after an out-of-order idle refresh.
+  // X came from the idle refresh, so transitioning to [A, X] live must stay silent.
+  const shrinkTracker = createTranscriptAnnouncementTracker();
+  assert.equal(
+    shrinkTracker.update({
+      sessionKey: "cls-shrink",
+      segments: [segA, segB],
+      isLiveCapture: false,
+    }),
+    "",
+  );
+  assert.equal(
+    shrinkTracker.update({
+      sessionKey: "cls-shrink",
+      segments: [segA, segX, segB],
+      isLiveCapture: false,
+    }),
+    null,
+  );
+  assert.equal(
+    shrinkTracker.update({
+      sessionKey: "cls-shrink",
+      segments: [segA, segX],
+      isLiveCapture: true,
+    }),
+    null,
+  );
+  assert.equal(shrinkTracker.seenIds.has("X"), true);
+  assert.equal(shrinkTracker.lastSegmentId, "X");
+
+  // Case 2: First live list is [A, X, C] after [A, X, B] idle; only C should be announced.
+  const replaceTailTracker = createTranscriptAnnouncementTracker();
+  assert.equal(
+    replaceTailTracker.update({
+      sessionKey: "cls-replace",
+      segments: [segA, segB],
+      isLiveCapture: false,
+    }),
+    "",
+  );
+  assert.equal(
+    replaceTailTracker.update({
+      sessionKey: "cls-replace",
+      segments: [segA, segX, segB],
+      isLiveCapture: false,
+    }),
+    null,
+  );
+  assert.equal(
+    replaceTailTracker.update({
+      sessionKey: "cls-replace",
+      segments: [segA, segX, segC],
+      isLiveCapture: true,
+    }),
+    "C",
+  );
+  assert.equal(replaceTailTracker.seenIds.has("X"), true);
+  assert.equal(replaceTailTracker.seenIds.has("C"), true);
+  assert.equal(replaceTailTracker.lastSegmentId, "C");
+});
+
 test("live and archive transcript scroll containers expose region landmarks and decouple live announcements", async () => {
   const [livePageSource, archivePageSource] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
