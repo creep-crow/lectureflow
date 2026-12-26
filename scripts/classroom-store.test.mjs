@@ -3539,6 +3539,27 @@ test("Drizzle migration 0009 preserves post-0008 saveSegments entries and matche
       query: "don’t skip",
     },
     {
+      name: "post-apostrophe-split-contractions-ascii",
+      parts: ["don'", "t stop", "and", "we'", "re ready", "while", "I'", "ve seen", "it'", "ll work"],
+      chinese: "不要停，我们准备好了。",
+      query: "don't stop",
+      expected: "don't stop and we're ready while I've seen it'll work",
+    },
+    {
+      name: "post-apostrophe-split-contractions-curly-and-suffixes",
+      parts: ["Don’", "t exceed", "Newton'", "s law", "they'", "d agree", "I'", "m here"],
+      chinese: "不要违反牛顿定律。",
+      query: "Don’t exceed",
+      expected: "Don’t exceed Newton's law they'd agree I'm here",
+    },
+    {
+      name: "post-apostrophe-closing-quotes-and-word-boundaries",
+      parts: ["He said 'hi'", "then left.", "He said 'ok'", "so we continued.", "don'", "ts", "'", "t"],
+      chinese: "闭合单引号与词边界测试。",
+      query: "then left",
+      expected: "He said 'hi' then left. He said 'ok' so we continued. don' ts ' t",
+    },
+    {
       name: "leading-hyphens-signed-numbers-percent",
       parts: ["real", "-time", "3", "-D", "left", "- right", "temp", "-5", "delta", "-0", ".5", "50", "%"],
       chinese: "实时三维参数。",
@@ -3577,6 +3598,9 @@ test("Drizzle migration 0009 preserves post-0008 saveSegments entries and matche
     const ids = testCase.parts.map(() => crypto.randomUUID());
     const anchorOffset = offsetMs;
     const expected = joinEnglishFragments(testCase.parts);
+    if (testCase.expected !== undefined) {
+      assert.equal(expected, testCase.expected, `Unexpected joinEnglishFragments output for ${testCase.name}`);
+    }
     expectedByAnchor.set(ids[0], {
       name: testCase.name,
       offset_ms: anchorOffset,

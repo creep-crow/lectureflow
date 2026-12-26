@@ -31,6 +31,8 @@ const NO_SPACE_BEFORE =
   /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 const LEADING_DECIMAL = /^\.\d/;
 const TRAILING_DIGIT = /\d$/;
+const TRAILING_WORD_APOSTROPHE = /\w['’]$/;
+const LEADING_CONTRACTION_SUFFIX = /^(?:t|s|re|ve|ll|d|m)\b/i;
 
 /** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {
@@ -45,12 +47,16 @@ export function joinEnglishFragments(parts: string[]): string {
       const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
       const isSplitDecimal =
         TRAILING_DIGIT.test(out) && LEADING_DECIMAL.test(part);
+      const isSplitPostApostropheContraction =
+        TRAILING_WORD_APOSTROPHE.test(out) &&
+        LEADING_CONTRACTION_SUFFIX.test(part);
       if (
         NO_SPACE_AFTER.test(out) ||
         NO_SPACE_BEFORE.test(part) ||
         noSpaceAfterQuote ||
         noSpaceBeforeQuote ||
-        isSplitDecimal
+        isSplitDecimal ||
+        isSplitPostApostropheContraction
       ) {
         out += part;
       } else {

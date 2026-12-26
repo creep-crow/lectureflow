@@ -97,6 +97,14 @@ WITH RECURSIVE
 				OR (j.`quote_open` = 1 AND substr(j.`content`, -1, 1) = char(34))
 				OR (j.`quote_open` = 1 AND substr(m.`part`, 1, 1) = char(34))
 				OR (substr(j.`content`, -1, 1) GLOB '[0-9]' AND substr(m.`part`, 1, 1) = '.' AND substr(m.`part`, 2, 1) GLOB '[0-9]')
+				OR (
+					substr(j.`content`, -2, 1) GLOB '[A-Za-z0-9_]'
+					AND substr(j.`content`, -1, 1) IN (char(39), char(8217))
+					AND (
+						(lower(substr(m.`part`, 1, 1)) IN ('t', 's', 'd', 'm') AND NOT (substr(m.`part`, 2, 1) GLOB '[A-Za-z0-9_]'))
+						OR (lower(substr(m.`part`, 1, 2)) IN ('re', 've', 'll') AND NOT (substr(m.`part`, 3, 1) GLOB '[A-Za-z0-9_]'))
+					)
+				)
 			THEN j.`content` || m.`part`
 			ELSE j.`content` || ' ' || m.`part`
 		END AS `content`,
