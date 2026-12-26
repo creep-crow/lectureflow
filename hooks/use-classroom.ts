@@ -2648,6 +2648,19 @@ export function useClassroom() {
               } else {
                 translator.dispose();
               }
+              if (currentRef.current?.id !== classroomId) return;
+              updateSegments((rows) => {
+                const reloaded = applyReloadTranslationErrors(rows);
+                let changed = false;
+                const next = rows.map((row, index) => {
+                  if (!importedSegmentIds.has(row.id)) return row;
+                  const nextError = reloaded[index].translationError;
+                  if (Boolean(row.translationError) === nextError) return row;
+                  changed = true;
+                  return { ...row, translationError: nextError };
+                });
+                return changed ? next : rows;
+              });
             },
             getPreview: () => latestPreview,
             onAbortProgress: ({ counts, preview }) => {
