@@ -5178,5 +5178,201 @@ test("saveSegments and refineTranslations return authoritative segments_revision
   }
 });
 
+test("updateSegment dissolves multi-member and single-member groups on empty or whitespace-only Chinese edits, deletes followers, cleans FTS5, and allows saveSegments draft recovery", async () => {
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-dissolve-group";
+    const created = await store.createClassroom(owner, "Electromagnetism");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const segC = crypto.randomUUID();
+
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Maxwell equations unify",
+        chinese: "麦克斯韦方程组统一了",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 3000,
+        english: "elektromagnetic phenomena.",
+        chinese: "电磁现象。",
+        translation_group: [],
+      },
+      {
+        id: segC,
+        offset_ms: 6000,
+        english: "Gauss law relates flux to charge.",
+        chinese: "高斯定律将通量与电荷联系起来。",
+        translation_group: [],
+      },
+    ]);
+
+    await store.refineTranslations(
+      owner,
+      created.id,
+      [
+        { id: segA, chinese: "麦克斯韦方程组统一了", translation_group: [] },
+        { id: segB, chinese: "电磁现象。", translation_group: [] },
+        {
+          id: segC,
+          chinese: "高斯定律将通量与电荷联系起来。",
+          translation_group: [],
+        },
+      ],
+      [
+        {
+          ids: [segA, segB],
+          translation: "麦克斯韦方程组统一了电磁现象。",
+        },
+        {
+          ids: [segC],
+          translation: "高斯定律描述电通量与电荷的关系。",
+        },
+      ],
+    );
+
+    const before = await store.readClassroom(owner, created.id);
+    const revBefore = before.classroom.segments_revision;
+
+    // Stale revision on empty-Chinese edit must reject with 409 without deleting follower or dissolving anchor
+    await assert.rejects(
+      () =>
+        store.updateSegment(owner, created.id, segA, {
+          english: "Maxwell equations unify electromagnetic phenomena.",
+          chinese: "",
+          expected_segments_revision: revBefore - 1,
+        }),
+      (err) => err?.status === 409,
+    );
+    const stillPresentB = sqlite
+      .prepare("SELECT id, translation_anchor_id FROM segments WHERE id=?")
+      .get(segB);
+    assert.equal(stillPresentB?.id, segB);
+    assert.equal(stillPresentB?.translation_anchor_id, segA);
+
+    // 1. Empty Chinese edit on multi-member group dissolves metadata, deletes follower, and cleans FTS5
+    const dissolvedMulti = await store.updateSegment(owner, created.id, segA, {
+      english: "Maxwell equations unify electromagnetic phenomena.",
+      chinese: "",
+      expected_segments_revision: revBefore,
+      expected_english: "Maxwell equations unify elektromagnetic phenomena.",
+      expected_chinese: "麦克斯韦方程组统一了电磁现象。",
+    });
+    assert.deepEqual(dissolvedMulti.segment.translation_group, []);
+    assert.deepEqual(dissolvedMulti.cleared_segment_ids, [segB]);
+    assert.equal(dissolvedMulti.segments_revision, revBefore + 1);
+
+    const dbRowA = sqlite
+      .prepare(
+        "SELECT english, chinese, translation_group, translation_anchor_id FROM segments WHERE id=?",
+      )
+      .get(segA);
+    assert.equal(
+      dbRowA.english,
+      "Maxwell equations unify electromagnetic phenomena.",
+    );
+    assert.equal(dbRowA.chinese, "");
+    assert.equal(dbRowA.translation_group, "[]");
+    assert.equal(dbRowA.translation_anchor_id, null);
+
+    const dbRowB = sqlite
+      .prepare("SELECT id FROM segments WHERE id=?")
+      .get(segB);
+    assert.equal(dbRowB, undefined);
+
+    // Old follower typo and cleared Chinese are absent from FTS5, while updated anchor English is searchable
+    const staleFollowerTypo = await store.managedClassrooms(
+      owner,
+      false,
+      "elektromagnetic",
+      0,
+      "transcript",
+    );
+    assert.equal(staleFollowerTypo.total, 0);
+    const staleMultiZh = await store.managedClassrooms(
+      owner,
+      false,
+      "麦克斯韦方程组统一了电磁现象",
+      0,
+      "transcript",
+    );
+    assert.equal(staleMultiZh.total, 0);
+    const updatedMultiEn = await store.managedClassrooms(
+      owner,
+      false,
+      "electromagnetic phenomena",
+      0,
+      "transcript",
+    );
+    assert.equal(updatedMultiEn.total, 1);
+
+    // saveSegments now accepts draft Chinese recovery on the dissolved anchor
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Maxwell equations unify electromagnetic phenomena.",
+        chinese: "重译后的麦克斯韦方程组。",
+        translation_group: [],
+      },
+    ]);
+    const recoveredA = (await store.readClassroom(owner, created.id)).segments.find(
+      (s) => s.id === segA,
+    );
+    assert.equal(recoveredA.chinese, "重译后的麦克斯韦方程组。");
+    assert.deepEqual(recoveredA.translation_group, []);
+
+    // 2. Whitespace-only Chinese edit on single-member refined group dissolves metadata without failing changes() check
+    const revBeforeC = (await store.readClassroom(owner, created.id)).classroom
+      .segments_revision;
+    const dissolvedSingle = await store.updateSegment(owner, created.id, segC, {
+      english: "Gauss law relates electric flux to charge.",
+      chinese: "   ",
+      expected_segments_revision: revBeforeC,
+    });
+    assert.deepEqual(dissolvedSingle.segment.translation_group, []);
+    assert.deepEqual(dissolvedSingle.cleared_segment_ids, []);
+    assert.equal(dissolvedSingle.segments_revision, revBeforeC + 1);
+
+    const dbRowC = sqlite
+      .prepare(
+        "SELECT english, chinese, translation_group, translation_anchor_id FROM segments WHERE id=?",
+      )
+      .get(segC);
+    assert.equal(dbRowC.translation_group, "[]");
+    assert.equal(dbRowC.translation_anchor_id, null);
+
+    const staleSingleZh = await store.managedClassrooms(
+      owner,
+      false,
+      "电通量与电荷的关系",
+      0,
+      "transcript",
+    );
+    assert.equal(staleSingleZh.total, 0);
+
+    // saveSegments accepts draft Chinese recovery on the dissolved single-member anchor
+    await store.saveSegments(owner, created.id, [
+      {
+        id: segC,
+        offset_ms: 6000,
+        english: "Gauss law relates electric flux to charge.",
+        chinese: "高斯定律重译。",
+        translation_group: [],
+      },
+    ]);
+    const recoveredC = (await store.readClassroom(owner, created.id)).segments.find(
+      (s) => s.id === segC,
+    );
+    assert.equal(recoveredC.chinese, "高斯定律重译。");
+  } finally {
+    sqlite.close();
+  }
+});
+
 
 

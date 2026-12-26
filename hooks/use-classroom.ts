@@ -2095,7 +2095,7 @@ export function useClassroom() {
       const active = currentRef.current;
       if (!active || demoRef.current) return;
       const translator = semanticFor(active.id);
-      if (segment.chinese || segment.translation_group?.length) {
+      if (segment.chinese.trim()) {
         translator.retryRefinement(segment.id);
         return;
       }
@@ -2104,7 +2104,7 @@ export function useClassroom() {
         const index = visible.findIndex((s) => s.id === segment.id);
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
-            if (s.chinese || s.translation_group?.length) break;
+            if (s.chinese.trim()) break;
             appendForTranslation(translator, active.id, {
               id: s.id,
               text: s.english,
@@ -2646,7 +2646,7 @@ export function useClassroom() {
     const saved = await drainAllSaves();
     if (saved && id && currentRef.current?.id === id) {
       const failedDrafts = segmentsRef.current.filter(
-        (s) => !s.chinese && s.translationError,
+        (s) => !s.chinese.trim() && s.translationError && s.english.trim(),
       );
       const failedRefinements = segmentsRef.current
         .filter((s) => s.chinese && s.refinementError)
@@ -3097,6 +3097,7 @@ export function useClassroom() {
           result.segment.english,
           result.segment.chinese,
           result.cleared_segment_ids,
+          result.segment.translation_group,
         ),
       );
       if (currentRef.current && currentRef.current.id === classroomId) {

@@ -117,9 +117,9 @@ export function collectRefinedSegmentIds(
   const refined = new Set<string>();
   for (const row of segments) {
     const ids = row.translation_group;
-    if (ids?.length) {
+    if (ids?.length && row.chinese.trim()) {
       refined.add(row.id);
-      if (row.chinese && ids[0] === row.id) {
+      if (ids[0] === row.id) {
         for (const id of ids) refined.add(id);
       }
     }

@@ -1437,3 +1437,143 @@ test("computeCaretOffsetFromClick supports caretRangeFromPoint and container chi
     },
   );
 });
+
+test("applyLocalSegmentEdit dissolves group metadata and removes cleared followers when server returns empty translation_group", () => {
+  const raw = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "First half",
+      chinese: "完整译文",
+      translation_group: ["seg-a", "seg-b"],
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "second half.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-single",
+      offset_ms: 3000,
+      english: "Single refined sentence.",
+      chinese: "单句精修译文。",
+      translation_group: ["seg-single"],
+    },
+    {
+      id: "seg-c",
+      offset_ms: 4000,
+      english: "Following sentence.",
+      chinese: "下一句。",
+      translation_group: [],
+    },
+  ];
+
+  // Non-empty Chinese edit keeps translation_group and follower row intact
+  const keptGroup = applyLocalSegmentEdit(
+    raw,
+    "seg-a",
+    "First half second half.",
+    "修改后的完整译文",
+    ["seg-b"],
+    ["seg-a", "seg-b"],
+  );
+  assert.equal(keptGroup.length, 4);
+  assert.deepEqual(keptGroup[0].translation_group, ["seg-a", "seg-b"]);
+  assert.equal(keptGroup[1].id, "seg-b");
+  assert.equal(keptGroup[1].english, "");
+
+  // Empty Chinese edit with server translation_group: [] dissolves anchor and removes cleared follower
+  const dissolvedMulti = applyLocalSegmentEdit(
+    raw,
+    "seg-a",
+    "First half second half.",
+    "",
+    ["seg-b"],
+    [],
+  );
+  assert.deepEqual(
+    dissolvedMulti.map((s) => s.id),
+    ["seg-a", "seg-single", "seg-c"],
+  );
+  assert.equal(dissolvedMulti[0].english, "First half second half.");
+  assert.equal(dissolvedMulti[0].chinese, "");
+  assert.deepEqual(dissolvedMulti[0].translation_group, []);
+  const displayed = displaySegments(dissolvedMulti);
+  assert.deepEqual(
+    displayed.map((s) => s.id),
+    ["seg-a", "seg-single", "seg-c"],
+  );
+
+  // Whitespace-only Chinese edit on single-member group clears translation_group without dropping anchor
+  const dissolvedSingle = applyLocalSegmentEdit(
+    dissolvedMulti,
+    "seg-single",
+    "Single refined sentence.",
+    "   ",
+    [],
+    [],
+  );
+  assert.deepEqual(
+    dissolvedSingle.map((s) => s.id),
+    ["seg-a", "seg-single", "seg-c"],
+  );
+  assert.deepEqual(dissolvedSingle[1].translation_group, []);
+});
+
+test("collectRefinedSegmentIds and classroom/records hooks allow draft recovery for empty or whitespace-only Chinese rows", async () => {
+  const idbHelpersUrl = await compileTsToDataUrl("../lib/idb-helpers.ts");
+  const segmentJournalUrl = await compileTsToDataUrl("../lib/segment-journal.ts", [
+    ['"./classroom-types"', JSON.stringify(classroomTypesUrl)],
+    ['"./idb-helpers"', JSON.stringify(idbHelpersUrl)],
+    ['"./semantic-translation"', JSON.stringify(semanticUrl)],
+  ]);
+  const { collectRefinedSegmentIds } = await import(segmentJournalUrl);
+
+  const refined = collectRefinedSegmentIds([
+    {
+      id: "legacy-empty",
+      chinese: "",
+      translation_group: ["legacy-empty", "legacy-follower"],
+    },
+    {
+      id: "legacy-whitespace",
+      chinese: "   ",
+      translation_group: ["legacy-whitespace"],
+    },
+    {
+      id: "real-refined",
+      chinese: "精修译文",
+      translation_group: ["real-refined", "real-follower"],
+    },
+  ]);
+  assert.deepEqual([...refined].sort(), ["real-follower", "real-refined"]);
+  assert.equal(refined.has("legacy-empty"), false);
+  assert.equal(refined.has("legacy-follower"), false);
+  assert.equal(refined.has("legacy-whitespace"), false);
+
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(hookSource, /if\s*\(\s*segment\.chinese\.trim\(\)\s*\)\s*\{\s*translator\.retryRefinement/);
+  assert.match(hookSource, /if\s*\(\s*s\.chinese\.trim\(\)\s*\)\s*break;/);
+  assert.match(
+    hookSource,
+    /!s\.chinese\.trim\(\)\s*&&\s*s\.translationError\s*&&\s*s\.english\.trim\(\)/,
+  );
+  assert.match(
+    hookSource,
+    /applyLocalSegmentEdit\(\s*rows,\s*result\.segment\.id,\s*result\.segment\.english,\s*result\.segment\.chinese,\s*result\.cleared_segment_ids,\s*result\.segment\.translation_group,?\s*\)/,
+  );
+
+  const recordsPageSource = await readFile(
+    new URL("../app/records/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    recordsPageSource,
+    /applyLocalSegmentEdit\(\s*prev\.segments,\s*result\.segment\.id,\s*result\.segment\.english,\s*result\.segment\.chinese,\s*result\.cleared_segment_ids,\s*result\.segment\.translation_group,?\s*\)/,
+  );
+});

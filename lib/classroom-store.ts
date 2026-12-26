@@ -396,7 +396,6 @@ function buildSingleSegmentEditFtsStmts(
   english: string,
   chinese: string,
 ): PreparedStatement[] {
-  const allIdsJson = JSON.stringify([anchorId, ...followerIds]);
   const followerIdsJson = JSON.stringify(followerIds);
   return [
     d1
@@ -410,20 +409,15 @@ function buildSingleSegmentEditFtsStmts(
           FROM segments AS s
           JOIN classroom_search_fts_keys AS k
             ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-          WHERE s.id IN (SELECT value FROM json_each(?))
+          WHERE s.id=?
             AND +s.owner=? AND +s.classroom_id=?
             AND length(trim(s.chinese))=0
           UNION ALL
           SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND (
-              length(trim(s.english))=0
-              OR (s.translation_anchor_id IS NOT NULL AND s.translation_anchor_id<>s.id)
-            )
+          FROM classroom_search_fts_keys AS k
+          WHERE k.source_id IN (SELECT value FROM json_each(?))
+            AND k.owner=? AND k.classroom_id=?
+            AND k.source_type IN ('english','chinese')
         )`,
       )
       .bind(
@@ -432,7 +426,7 @@ function buildSingleSegmentEditFtsStmts(
         classroomId,
         english,
         chinese,
-        allIdsJson,
+        anchorId,
         owner,
         classroomId,
         followerIdsJson,
@@ -2242,20 +2236,34 @@ export async function updateSegment(
 
   const normalizedFollowers =
     expectedMemberEnglish.length > 1 ? followerIds : [];
-  const desired = [
-    {
-      id: target.id,
-      english: nextEnglish,
-      chinese: nextChinese,
-      update_chinese: 1,
-    },
-    ...normalizedFollowers.map((fid) => ({
-      id: fid,
-      english: "",
-      chinese: "",
-      update_chinese: 0,
-    })),
-  ];
+  const hasGroup =
+    (parsedTarget.translation_group?.length ?? 0) > 0 ||
+    target.translation_anchor_id !== null;
+  const dissolveGroup = nextChinese.trim().length === 0 && hasGroup;
+
+  const desired = dissolveGroup
+    ? [
+        {
+          id: target.id,
+          english: nextEnglish,
+          chinese: nextChinese,
+          update_chinese: 1,
+        },
+      ]
+    : [
+        {
+          id: target.id,
+          english: nextEnglish,
+          chinese: nextChinese,
+          update_chinese: 1,
+        },
+        ...normalizedFollowers.map((fid) => ({
+          id: fid,
+          english: "",
+          chinese: "",
+          update_chinese: 0,
+        })),
+      ];
 
   const expectedRevParam =
     input.expected_segments_revision !== undefined
@@ -2309,7 +2317,13 @@ export async function updateSegment(
       UPDATE segments
       SET
         english=d.english,
-        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END
+        chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${
+          dissolveGroup
+            ? `,
+        translation_group='[]',
+        translation_anchor_id=NULL`
+            : ""
+        }
       FROM desired AS d
       WHERE segments.id=d.id
         AND +segments.classroom_id=?
@@ -2331,28 +2345,50 @@ export async function updateSegment(
       id,
       owner,
     );
+
+  const shouldDeleteFollowers = dissolveGroup && normalizedFollowers.length > 0;
+  const deleteFollowersStmt = shouldDeleteFollowers
+    ? d1
+        .prepare(
+          `DELETE FROM segments
+          WHERE id IN (SELECT value FROM json_each(?))
+            AND +classroom_id=?
+            AND +owner=?
+            AND changes()=1`,
+        )
+        .bind(JSON.stringify(normalizedFollowers), id, owner)
+    : null;
+
+  const expectedLastChanges = shouldDeleteFollowers
+    ? normalizedFollowers.length
+    : desired.length;
   const bumpRevStmt = d1
     .prepare(
       "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()=?",
     )
-    .bind(id, owner, desired.length);
+    .bind(id, owner, expectedLastChanges);
 
-  const [updateResult] = await batchWithFtsFallback(
-    d1,
-    [updateStmt, bumpRevStmt],
-    {
-      after: buildSingleSegmentEditFtsStmts(
-        d1,
-        owner,
-        id,
-        target.id,
-        normalizedFollowers,
-        nextEnglish,
-        nextChinese,
-      ),
-    },
-  );
-  if (updateResult.meta.changes !== desired.length) {
+  const batchStmts = deleteFollowersStmt
+    ? [updateStmt, deleteFollowersStmt, bumpRevStmt]
+    : [updateStmt, bumpRevStmt];
+
+  const batchResults = await batchWithFtsFallback(d1, batchStmts, {
+    after: buildSingleSegmentEditFtsStmts(
+      d1,
+      owner,
+      id,
+      target.id,
+      normalizedFollowers,
+      nextEnglish,
+      nextChinese,
+    ),
+  });
+  const updateResult = batchResults[0];
+  const deleteResult = deleteFollowersStmt ? batchResults[1] : null;
+  if (
+    updateResult.meta.changes !== desired.length ||
+    (deleteResult && deleteResult.meta.changes !== normalizedFollowers.length)
+  ) {
     throw new HttpError(
       409,
       "课堂转写已在其他窗口更新，请刷新后重试保存。",
@@ -2367,7 +2403,7 @@ export async function updateSegment(
       offset_ms: parsedTarget.offset_ms,
       english: nextEnglish,
       chinese: nextChinese,
-      translation_group: parsedTarget.translation_group,
+      translation_group: dissolveGroup ? [] : parsedTarget.translation_group,
     },
     cleared_segment_ids: normalizedFollowers,
     segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,
