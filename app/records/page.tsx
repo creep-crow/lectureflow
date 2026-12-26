@@ -53,6 +53,7 @@ import {
   saveConnectionSettings,
 } from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
+import { getClassroomAudioStore } from "@/lib/audio-store";
 import { createSegmentJournal } from "@/lib/segment-journal";
 type Page = {
   classrooms: ClassroomRecord[];
@@ -742,7 +743,7 @@ export default function RecordsPage() {
           <DialogTitle>将课堂移入回收站？</DialogTitle>
           <DialogDescription>
             「{remove?.title}」将从课堂列表及 Agent
-            可读取的记录中隐藏。原文、译文、笔记和总结仍保留，可以在回收站恢复。
+            可读取的记录中隐藏，并清除该课堂的本地音频以释放浏览器存储空间。原文、译文、笔记和总结仍保留，可以在回收站恢复（恢复后可重新关联本地音频）。
           </DialogDescription>
           <RecoveryBanner
             error={dialogError}
@@ -785,6 +786,13 @@ export default function RecordsPage() {
                         // Best-effort local journal cleanup after server soft-delete succeeds.
                       } finally {
                         journal.close();
+                      }
+                      try {
+                        await getClassroomAudioStore().deleteClassroomAudio(
+                          removedId,
+                        );
+                      } catch {
+                        // Best-effort local audio cleanup after server soft-delete succeeds.
                       }
                     },
                     "课堂已移入回收站，可随时恢复。",

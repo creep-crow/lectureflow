@@ -10025,4 +10025,503 @@ test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count contai
   assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
 });
 
+test("runRecordsMediaImport defers saveMediaBlob until first non-empty transcript segment, writes at most once, and reports quota/limit warnings", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const journal = createSegmentJournal(null);
+
+  const makeMockAudioStore = (saveResultFactory) => {
+    const savedBlobs = [];
+    const updatedDurations = [];
+    return {
+      savedBlobs,
+      updatedDurations,
+      store: {
+        async appendLiveChunk() {
+          return { ok: true, totalBytes: 0, chunkIndex: 0 };
+        },
+        async saveMediaBlob(input) {
+          savedBlobs.push(input);
+          if (saveResultFactory) return saveResultFactory(input);
+          return {
+            ok: true,
+            totalBytes: input.blob.size,
+            chunkIndex: 0,
+            sessionIndex: 0,
+          };
+        },
+        async updateSessionDuration(classroomId, sessionIndex, durationMs) {
+          updatedDurations.push({ classroomId, sessionIndex, durationMs });
+        },
+        async getAudioMetadata() {
+          return null;
+        },
+        async getClassroomAudio() {
+          return null;
+        },
+        async deleteClassroomAudio() {},
+        close() {},
+      },
+    };
+  };
+
+  // Helper: 2-chunk WAV (35 seconds -> 2 chunks at 30s chunk size)
+  const makeTwoChunkEnv = () => createFakeAudioEnv(35);
+
+  try {
+    // 1. Chunk 0 failure (HTTP 500) -> 0 saveMediaBlob calls and 0 updateSessionDuration calls
+    {
+      const env = createFakeAudioEnv(4);
+      const mock = makeMockAudioStore();
+      try {
+        globalThis.fetch = async (url, init) => {
+          const path = String(url);
+          if (path === "/api/classrooms" && init?.method === "POST") {
+            return new Response(
+              JSON.stringify({ id: "cls-defer-fail", title: "Chunk 0 Fail" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/gemini/transcribe") {
+            return new Response(JSON.stringify({ error: "Gemini failure" }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        await assert.rejects(
+          () =>
+            runRecordsMediaImport({
+              file: env.file,
+              title: "Chunk 0 Fail",
+              settings: { ...baseImportSettings, retainLocalAudio: true },
+              retainLocalAudio: true,
+              signal: new AbortController().signal,
+              onProgress: () => {},
+              journal,
+              audioStore: mock.store,
+            }),
+        );
+        assert.equal(mock.savedBlobs.length, 0, "chunk 0 failure must not call saveMediaBlob");
+        assert.equal(mock.updatedDurations.length, 0, "chunk 0 failure must not call updateSessionDuration");
+      } finally {
+        env.restore();
+      }
+    }
+
+    // 2. Abort during chunk 0 before any transcript arrives -> 0 saveMediaBlob calls
+    {
+      const env = createFakeAudioEnv(4);
+      const mock = makeMockAudioStore();
+      const abort = new AbortController();
+      try {
+        globalThis.fetch = async (url, init) => {
+          const path = String(url);
+          if (path === "/api/classrooms" && init?.method === "POST") {
+            return new Response(
+              JSON.stringify({ id: "cls-defer-abort", title: "Chunk 0 Abort" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/gemini/transcribe") {
+            abort.abort();
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            throw err;
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const res = await runRecordsMediaImport({
+          file: env.file,
+          title: "Chunk 0 Abort",
+          settings: { ...baseImportSettings, retainLocalAudio: true },
+          retainLocalAudio: true,
+          signal: abort.signal,
+          onProgress: () => {},
+          journal,
+          audioStore: mock.store,
+        });
+        assert.equal(res.phase, "cancelled");
+        assert.equal(mock.savedBlobs.length, 0, "chunk 0 abort must not call saveMediaBlob");
+        assert.equal(mock.updatedDurations.length, 0, "chunk 0 abort must not call updateSessionDuration");
+      } finally {
+        env.restore();
+      }
+    }
+
+    // 3. Empty transcript on all chunks -> 0 saveMediaBlob calls
+    {
+      const env = createFakeAudioEnv(4);
+      const mock = makeMockAudioStore();
+      try {
+        globalThis.fetch = async (url, init) => {
+          const path = String(url);
+          if (path === "/api/classrooms" && init?.method === "POST") {
+            return new Response(
+              JSON.stringify({ id: "cls-defer-empty", title: "Empty Transcript" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/gemini/transcribe") {
+            return new Response(JSON.stringify({ text: "   " }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const res = await runRecordsMediaImport({
+          file: env.file,
+          title: "Empty Transcript",
+          settings: { ...baseImportSettings, retainLocalAudio: true },
+          retainLocalAudio: true,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          journal,
+          audioStore: mock.store,
+        });
+        assert.equal(res.phase, "completed");
+        assert.equal(mock.savedBlobs.length, 0, "empty transcript must not call saveMediaBlob");
+        assert.equal(mock.updatedDurations.length, 0);
+      } finally {
+        env.restore();
+      }
+    }
+
+    // 4. Multi-chunk import: chunk 0 empty, chunk 1 + chunk 2 non-empty -> saveMediaBlob called once on chunk 1
+    // Also verify quota/limit warning propagation via onAudioWarning
+    {
+      const env = createFakeAudioEnv(65); // 3 chunks
+      const warnings = [];
+      const mock = makeMockAudioStore(() => ({
+        ok: false,
+        reason: "quota",
+        message: "浏览器本地存储空间不足。",
+      }));
+      let transcribeCalls = 0;
+      let savedBeforeFirstTranscript = false;
+      try {
+        globalThis.fetch = async (url, init) => {
+          const path = String(url);
+          if (path === "/api/classrooms" && init?.method === "POST") {
+            return new Response(
+              JSON.stringify({ id: "cls-defer-multi", title: "Multi Chunk" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/gemini/transcribe") {
+            transcribeCalls++;
+            if (transcribeCalls === 1) {
+              if (mock.savedBlobs.length > 0) savedBeforeFirstTranscript = true;
+              return new Response(JSON.stringify({ text: "   " }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (transcribeCalls === 2) {
+              if (mock.savedBlobs.length > 0) savedBeforeFirstTranscript = true;
+            }
+            return new Response(
+              JSON.stringify({ text: `Chunk ${transcribeCalls} transcript sentence.` }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/translate") {
+            return new Response(JSON.stringify({ translation: "译文句子。" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (path === "/api/translate/segments") {
+            const body = JSON.parse(init.body);
+            const groups = (body.fragments || []).map((f) => ({
+              ids: [f.id],
+              translation: "译文句子。",
+            }));
+            return new Response(JSON.stringify({ groups }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        };
+
+        const res = await runRecordsMediaImport({
+          file: env.file,
+          title: "Multi Chunk",
+          settings: { ...baseImportSettings, retainLocalAudio: true },
+          retainLocalAudio: true,
+          signal: new AbortController().signal,
+          onProgress: () => {},
+          onAudioWarning: (msg) => warnings.push(msg),
+          journal,
+          audioStore: mock.store,
+        });
+        assert.equal(res.phase, "completed");
+        assert.equal(savedBeforeFirstTranscript, false, "saveMediaBlob must not fire before first non-empty chunk");
+        assert.equal(mock.savedBlobs.length, 1, "saveMediaBlob must run at most once per import session");
+        assert.deepEqual(warnings, ["浏览器本地存储空间不足。"]);
+        assert.equal(mock.updatedDurations.length, 0, "failed saveMediaBlob must not call updateSessionDuration");
+      } finally {
+        env.restore();
+      }
+    }
+
+    // 5. Partial import: chunk 0 produces a segment, chunk 1 aborts -> audio blob is still persisted
+    {
+      const env = makeTwoChunkEnv();
+      const mock = makeMockAudioStore();
+      const abort = new AbortController();
+      let transcribeCalls = 0;
+      try {
+        globalThis.fetch = async (url, init) => {
+          const path = String(url);
+          if (path === "/api/classrooms" && init?.method === "POST") {
+            return new Response(
+              JSON.stringify({ id: "cls-defer-partial", title: "Partial Import" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (path === "/api/gemini/transcribe") {
+            transcribeCalls++;
+            if (transcribeCalls === 1) {
+              return new Response(
+                JSON.stringify({ text: "First chunk succeeded." }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            abort.abort();
+            const err = new Error("Aborted on chunk 2");
+            err.name = "AbortError";
+            throw err;
+          }
+          if (path === "/api/translate") {
+            return new Response(JSON.stringify({ translation: "第一段成功。" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const res = await runRecordsMediaImport({
+          file: env.file,
+          title: "Partial Import",
+          settings: { ...baseImportSettings, retainLocalAudio: true },
+          retainLocalAudio: true,
+          signal: abort.signal,
+          onProgress: () => {},
+          journal,
+          audioStore: mock.store,
+        });
+        assert.equal(res.phase, "cancelled");
+        assert.equal(mock.savedBlobs.length, 1, "partial import with transcribed segments must keep audio blob");
+        assert.equal(mock.savedBlobs[0].classroomId, "cls-defer-partial");
+      } finally {
+        env.restore();
+      }
+    }
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("failed append import leaves 60s classroom audio unchanged, classroom delete clears audio, and hooks/use-classroom.ts + app/records/page.tsx wire cleanup", async () => {
+  const timelineUrl = asModule(await compile("../lib/audio-timeline.ts"));
+  const idbHelpersUrl = asModule(await compile("../lib/idb-helpers.ts"));
+  const audioStoreUrl = asModule(
+    (await compile("../lib/audio-store.ts"))
+      .replace('from "./idb-helpers"', "from " + JSON.stringify(idbHelpersUrl))
+      .replace('from "./audio-timeline"', "from " + JSON.stringify(timelineUrl)),
+  );
+  const [{ createMemoryAudioStore }, { retainedAudioTimelineEndMs }] =
+    await Promise.all([import(audioStoreUrl), import(timelineUrl)]);
+
+  // 1. Seed a 60-second classroom recording in memory audio store
+  const store = createMemoryAudioStore();
+  const classroomId = "cls-append-60s";
+  const baselineBlob = new Blob([new Uint8Array(48_000)], { type: "audio/webm" });
+  const seedRes = await store.appendLiveChunk({
+    classroomId,
+    sessionIndex: 0,
+    blob: baselineBlob,
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 60_000,
+    audioStartMs: 0,
+    durationMs: 60_000,
+  });
+  assert.equal(seedRes.ok, true);
+  const beforeMeta = await store.getAudioMetadata(classroomId);
+  assert.ok(beforeMeta);
+  assert.equal(beforeMeta.totalBytes, 48_000);
+  assert.equal(beforeMeta.durationMs, 60_000);
+  assert.equal(retainedAudioTimelineEndMs(beforeMeta.timelineSegments), 60_000);
+
+  // 2. Simulate failed 1 MB, 30-minute append import via runChunkedMediaImport using the deferred-retention pattern
+  const appendFile = new Blob([new Uint8Array(1_048_576)], { type: "audio/mpeg" });
+  Object.defineProperty(appendFile, "name", { value: "append-30m.mp3" });
+  let saveCalls = 0;
+  let updateDurationCalls = 0;
+
+  await assert.rejects(
+    () =>
+      runChunkedMediaImport({
+        file: appendFile,
+        signal: new AbortController().signal,
+        onProgress: () => {},
+        decode: async () => ({
+          pcm: new Int16Array(16_000 * 60),
+          sampleRate: 16_000,
+          durationSeconds: 1800,
+        }),
+        slice: () => [
+          { index: 0, offsetMs: 0, pcm: new Int16Array(16_000 * 30) },
+        ],
+        transcribeChunk: async () => {
+          throw new Error("Chunk 0 transcription error");
+        },
+        setup: async ({ getDurationSeconds }) => {
+          const retainedAudioEndMs = await store
+            .getAudioMetadata(classroomId)
+            .then((meta) =>
+              meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
+            );
+          let savedAudioDurationMs = 0;
+          let retainedSessionIndex = null;
+          let audioRetentionOp = null;
+          const startAudioRetention = () => {
+            if (audioRetentionOp) return;
+            saveCalls++;
+            savedAudioDurationMs = Math.max(
+              0,
+              Math.round((getDurationSeconds() ?? 0) * 1000),
+            );
+            audioRetentionOp = store
+              .saveMediaBlob({
+                classroomId,
+                blob: appendFile,
+                source: "import",
+                fileName: "append-30m.mp3",
+                mimeType: "audio/mpeg",
+                durationMs: savedAudioDurationMs,
+                timelineStartMs: retainedAudioEndMs,
+                append: true,
+              })
+              .then((res) => {
+                if (res.ok) retainedSessionIndex = res.sessionIndex ?? 0;
+              });
+          };
+          return {
+            classroomId,
+            transcribeConfig: { geminiKey: "k", chunkModel: "gemini-2.5-flash" },
+            onChunkTranscript: ({ text }) => {
+              if (!text.trim()) return;
+              startAudioRetention();
+            },
+            hasImportedSegments: () => false,
+            getCounts: () => ({
+              savedSegments: 0,
+              queuedSegments: 0,
+              failedTranslations: 0,
+              transcribedSegments: 0,
+            }),
+            isPartial: () => false,
+            finishTranslation: async () => {},
+            drainSaves: async () => {},
+            disposeTranslator: () => {},
+            cleanup: async () => {
+              if (!audioRetentionOp) return;
+              await audioRetentionOp;
+              if (retainedSessionIndex !== null) {
+                const finalDurationMs = Math.max(
+                  0,
+                  Math.round((getDurationSeconds() ?? 0) * 1000),
+                );
+                if (finalDurationMs > savedAudioDurationMs) {
+                  updateDurationCalls++;
+                  await store.updateSessionDuration(
+                    classroomId,
+                    retainedSessionIndex,
+                    finalDurationMs,
+                  );
+                }
+              }
+            },
+          };
+        },
+      }),
+    /Chunk 0 transcription error/,
+  );
+
+  assert.equal(saveCalls, 0);
+  assert.equal(updateDurationCalls, 0);
+  const afterMeta = await store.getAudioMetadata(classroomId);
+  assert.ok(afterMeta);
+  assert.equal(afterMeta.totalBytes, 48_000, "failed append must leave totalBytes unchanged");
+  assert.equal(afterMeta.durationMs, 60_000, "failed append must leave durationMs unchanged");
+  assert.equal(
+    retainedAudioTimelineEndMs(afterMeta.timelineSegments),
+    60_000,
+    "failed append must leave retainedAudioTimelineEndMs unchanged",
+  );
+
+  // 3. Deleting classroom audio clears metadata completely
+  await store.deleteClassroomAudio(classroomId);
+  assert.equal(await store.getAudioMetadata(classroomId), null);
+  assert.equal(await store.getClassroomAudio(classroomId), null);
+
+  // 4. Verify real source wiring in hooks/use-classroom.ts and app/records/page.tsx
+  const [useClassroomSrc, recordsPageSrc] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/records/page.tsx", import.meta.url), "utf8"),
+  ]);
+
+  // hooks/use-classroom.ts defers saveMediaBlob behind startAudioRetention() called inside onChunkTranscript
+  const setupToChunkIdx = useClassroomSrc.indexOf("const startAudioRetention = () => {");
+  assert.ok(setupToChunkIdx > 0, "hooks/use-classroom.ts must define startAudioRetention");
+  assert.match(
+    useClassroomSrc,
+    /const startAudioRetention = \(\) => \{\s*if \(!audioStore \|\| audioRetentionOp\) return;/,
+    "hooks/use-classroom.ts must guard startAudioRetention to run at most once",
+  );
+  assert.match(
+    useClassroomSrc,
+    /const parts = splitFinalizedUtterance\(text, nextOffset\);\s*if \(!parts\.length\) return;\s*startAudioRetention\(\);/,
+    "hooks/use-classroom.ts must trigger startAudioRetention lazily on first non-empty transcript",
+  );
+  assert.match(
+    useClassroomSrc,
+    /cleanup: async \(\) => \{\s*if \(!audioRetentionOp\) return;\s*await audioRetentionOp;/,
+    "hooks/use-classroom.ts cleanup must skip awaiting audio write and updateSessionDuration when not triggered",
+  );
+
+  // app/records/page.tsx calls deleteClassroomAudio(removedId) in a best-effort try/catch after DELETE
+  assert.match(
+    recordsPageSrc,
+    /import \{ getClassroomAudioStore \} from "@\/lib\/audio-store";/,
+    "app/records/page.tsx must import getClassroomAudioStore",
+  );
+  assert.match(
+    recordsPageSrc,
+    /DELETE[\s\S]*?deleteClassroomAudio\(\s*removedId,?\s*\)/,
+    "app/records/page.tsx must call deleteClassroomAudio(removedId) after DELETE succeeds",
+  );
+  assert.match(
+    recordsPageSrc,
+    /清除该课堂的本地音频[\s\S]*?原文、译文、笔记和总结仍保留，可以在回收站恢复/,
+    "app/records/page.tsx Trash confirmation must explain local audio removal and restorable transcript/notes/summaries",
+  );
+});
+
+
 
