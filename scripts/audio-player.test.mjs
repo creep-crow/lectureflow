@@ -996,8 +996,8 @@ test("createClassroomAudioStore recovers from db.onclose, db.onversionchange, re
   assert.equal(idbBlocked.getOpenCount(), 2);
 });
 
-test("LiveAudioRecorder stops and warns on unsupported and persistent error results while tolerating transient errors", async () => {
-  const { recorder } = await loadAudioModules();
+test("LiveAudioRecorder retries failed chunks in order and stops without saving incomplete recordings on unrecoverable errors", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
 
   const instances = [];
   class FakeMediaRecorder {
@@ -1057,6 +1057,7 @@ test("LiveAudioRecorder stops and warns on unsupported and persistent error resu
     classroomId: "cls-unsupported",
     store: unsupportedStore,
     recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 0,
     now: () => 1_000,
     onWarning: (msg) => unsupportedWarnings.push(msg),
   });
@@ -1073,72 +1074,178 @@ test("LiveAudioRecorder stops and warns on unsupported and persistent error resu
   assert.equal(unsupportedWarnings.length, 1);
   assert.match(unsupportedWarnings[0], /不支持本地 IndexedDB/);
 
-  // 2. Transient "error" results reset on ok: true; 3 consecutive "error" results stop and warn once
-  const sequence = [
-    { ok: false, reason: "error", message: "transient-1" },
-    { ok: false, reason: "error", message: "transient-2" },
-    { ok: true, totalBytes: 10, chunkIndex: 0 },
-    { ok: false, reason: "error", message: "transient-3" },
-    { ok: true, totalBytes: 20, chunkIndex: 1 },
-    { ok: false, reason: "error", message: "persistent-1" },
-    { ok: false, reason: "error", message: "persistent-2" },
-    { ok: false, reason: "error", message: "本地音频保存失败，转写与笔记不受影响。" },
-    { ok: false, reason: "error", message: "should-not-be-called" },
-  ];
-  let errorStoreCalls = 0;
-  const errorStore = {
-    async appendLiveChunk() {
-      const next = sequence[errorStoreCalls] ?? {
-        ok: false,
-        reason: "error",
-        message: "extra",
-      };
-      errorStoreCalls += 1;
-      return next;
+  // 2. First-chunk transient failure retries the same chunk in order and preserves all 4 chunks (including header)
+  const recoveryBackingStore = audioStore.createMemoryAudioStore();
+  let recoveryAttempts = 0;
+  const attemptedRecoveryLabels = [];
+  const recoveryStore = {
+    ...recoveryBackingStore,
+    async appendLiveChunk(input) {
+      recoveryAttempts += 1;
+      attemptedRecoveryLabels.push(await input.blob.text());
+      if (recoveryAttempts === 1) {
+        return {
+          ok: false,
+          reason: "error",
+          message: "transient first-chunk error",
+        };
+      }
+      return recoveryBackingStore.appendLiveChunk(input);
     },
-    async saveMediaBlob() {
-      return { ok: false, reason: "error", message: "error" };
-    },
-    async getAudioMetadata() {
-      return null;
-    },
-    async getClassroomAudio() {
-      return null;
-    },
-    async deleteClassroomAudio() {},
-    close() {},
   };
 
-  const errorWarnings = [];
-  const liveErrors = new recorder.LiveAudioRecorder({
-    classroomId: "cls-errors",
-    store: errorStore,
+  const recoveryWarnings = [];
+  let recoveryClock = 2_000;
+  const liveRecovery = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-recovery",
+    store: recoveryStore,
     recorderCtor: FakeMediaRecorder,
-    now: () => 2_000,
-    onWarning: (msg) => errorWarnings.push(msg),
+    retryDelayMs: 5,
+    now: () => {
+      recoveryClock += 250;
+      return recoveryClock;
+    },
+    onWarning: (msg) => recoveryWarnings.push(msg),
   });
-  await liveErrors.attachStream({ id: "mic-errors" }, 0);
-  const recErrors = instances[instances.length - 1];
+  await liveRecovery.attachStream({ id: "mic-recovery" }, 0);
+  const recRecovery = instances[instances.length - 1];
 
-  // Emit 5 chunks (2 errors, 1 ok, 1 error, 1 ok) -> must stay recording with 0 warnings
-  for (let i = 0; i < 5; i += 1) {
-    recErrors.emitChunk(`ok-or-transient-${i}`);
-  }
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(recErrors.state, "recording");
-  assert.equal(errorWarnings.length, 0);
-  assert.equal(errorStoreCalls, 5);
+  // Emit all 4 chunks back-to-back while chunk 0 is failing & retrying
+  recRecovery.emitChunk("WEBM-HEADER|");
+  recRecovery.emitChunk("cluster-1|");
+  recRecovery.emitChunk("cluster-2|");
+  recRecovery.emitChunk("cluster-3");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(recRecovery.state, "recording");
+  await liveRecovery.stop();
 
-  // Emit 4 more chunks -> 3rd consecutive error disables, warns once, and stops MediaRecorder
-  for (let i = 0; i < 4; i += 1) {
-    recErrors.emitChunk(`persistent-${i}`);
-  }
-  await liveErrors.stop();
+  assert.equal(recoveryWarnings.length, 0);
+  assert.deepEqual(attemptedRecoveryLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-2|",
+    "cluster-3",
+  ]);
+  const recoveredAudio = await recoveryBackingStore.getClassroomAudio(
+    "cls-first-chunk-recovery",
+  );
+  assert.ok(recoveredAudio);
+  assert.equal(recoveredAudio.meta.chunkCount, 4);
+  assert.equal(
+    await recoveredAudio.sessions[0].blob.text(),
+    "WEBM-HEADER|cluster-1|cluster-2|cluster-3",
+  );
 
-  assert.equal(recErrors.state, "inactive");
-  assert.equal(errorStoreCalls, 8);
-  assert.equal(errorWarnings.length, 1);
-  assert.match(errorWarnings[0], /本地音频保存失败/);
+  // 3. Unrecoverable first-chunk failure stops after bounded retries, warns once, and leaves no headerless suffix in store
+  const unrecoverableBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedUnrecoverableLabels = [];
+  const unrecoverableStore = {
+    ...unrecoverableBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedUnrecoverableLabels.push(text);
+      if (text === "WEBM-HEADER|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return unrecoverableBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const unrecoverableWarnings = [];
+  const liveUnrecoverable = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-unrecoverable",
+    store: unrecoverableStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 3_000,
+    onWarning: (msg) => unrecoverableWarnings.push(msg),
+  });
+  await liveUnrecoverable.attachStream({ id: "mic-unrecoverable" }, 0);
+  const recUnrecoverable = instances[instances.length - 1];
+
+  // Even though chunks 1-3 would succeed if attempted, they must NOT be written after chunk 0 fails permanently
+  recUnrecoverable.emitChunk("WEBM-HEADER|");
+  recUnrecoverable.emitChunk("cluster-1|");
+  recUnrecoverable.emitChunk("cluster-2|");
+  recUnrecoverable.emitChunk("cluster-3");
+  await liveUnrecoverable.stop();
+
+  assert.equal(recUnrecoverable.state, "inactive");
+  assert.deepEqual(attemptedUnrecoverableLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+  ]);
+  assert.equal(unrecoverableWarnings.length, 1);
+  assert.match(unrecoverableWarnings[0], /本地音频保存失败/);
+  assert.equal(
+    await unrecoverableBackingStore.getAudioMetadata(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+  assert.equal(
+    await unrecoverableBackingStore.getClassroomAudio(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+
+  // 4. Unrecoverable mid-session failure stops cleanly without appending post-gap chunks
+  const midFailBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedMidFailLabels = [];
+  const midFailStore = {
+    ...midFailBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedMidFailLabels.push(text);
+      if (text === "cluster-1|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return midFailBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const midFailWarnings = [];
+  const liveMidFail = new recorder.LiveAudioRecorder({
+    classroomId: "cls-mid-chunk-unrecoverable",
+    store: midFailStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 4_000,
+    onWarning: (msg) => midFailWarnings.push(msg),
+  });
+  await liveMidFail.attachStream({ id: "mic-mid-fail" }, 0);
+  const recMidFail = instances[instances.length - 1];
+
+  recMidFail.emitChunk("WEBM-HEADER|");
+  recMidFail.emitChunk("cluster-1|");
+  recMidFail.emitChunk("cluster-2");
+  await liveMidFail.stop();
+
+  assert.equal(recMidFail.state, "inactive");
+  assert.deepEqual(attemptedMidFailLabels, [
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-1|",
+    "cluster-1|",
+  ]);
+  assert.equal(midFailWarnings.length, 1);
+  const midFailAudio = await midFailBackingStore.getClassroomAudio(
+    "cls-mid-chunk-unrecoverable",
+  );
+  assert.ok(midFailAudio);
+  assert.equal(midFailAudio.meta.chunkCount, 1);
+  assert.equal(await midFailAudio.sessions[0].blob.text(), "WEBM-HEADER|");
 });
 
 test("appended imports persist measured durationMs and seek accurately in both session A and session B", async () => {

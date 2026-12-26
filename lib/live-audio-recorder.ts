@@ -1,6 +1,8 @@
 import {
   getClassroomAudioStore,
+  type AppendLiveChunkInput,
   type AppendLiveChunkSegmentRange,
+  type AudioWriteResult,
   type ClassroomAudioStore,
 } from "./audio-store";
 
@@ -10,6 +12,7 @@ import {
 export const DEFAULT_AUDIO_BITS_PER_SECOND = 32000;
 export const DEFAULT_TIMESLICE_MS = 5000;
 export const MAX_CONSECUTIVE_WRITE_ERRORS = 3;
+export const DEFAULT_WRITE_RETRY_DELAY_MS = 50;
 
 const PREFERRED_MIME_TYPES = [
   "audio/webm;codecs=opus",
@@ -62,6 +65,7 @@ export type LiveAudioRecorderOptions = {
   recorderCtor?: MediaRecorderCtorLike | null;
   audioBitsPerSecond?: number;
   timesliceMs?: number;
+  retryDelayMs?: number;
   now?: () => number;
   onWarning?: (message: string) => void;
 };
@@ -77,6 +81,7 @@ export class LiveAudioRecorder {
   private readonly recorderCtor: MediaRecorderCtorLike | null;
   private readonly audioBitsPerSecond: number;
   private readonly timesliceMs: number;
+  private readonly retryDelayMs: number;
   private readonly now: () => number;
   private readonly onWarning?: (message: string) => void;
 
@@ -85,7 +90,6 @@ export class LiveAudioRecorder {
   private initialized = false;
   private disabled = false;
   private warningEmitted = false;
-  private consecutiveWriteErrors = 0;
   private sessionIndex = 0;
   private audioBaseMs = 0;
   private segmentTimelineStartMs = 0;
@@ -110,6 +114,10 @@ export class LiveAudioRecorder {
     this.audioBitsPerSecond =
       options.audioBitsPerSecond ?? DEFAULT_AUDIO_BITS_PER_SECOND;
     this.timesliceMs = options.timesliceMs ?? DEFAULT_TIMESLICE_MS;
+    this.retryDelayMs = Math.max(
+      0,
+      options.retryDelayMs ?? DEFAULT_WRITE_RETRY_DELAY_MS,
+    );
     this.now = options.now ?? (() => performance.now());
     this.onWarning = options.onWarning;
   }
@@ -227,32 +235,59 @@ export class LiveAudioRecorder {
         this.pendingPriorSegments.length > 0
           ? this.pendingPriorSegments.splice(0)
           : undefined;
+      const payload: AppendLiveChunkInput = {
+        classroomId: this.classroomId,
+        sessionIndex: sessionIdx,
+        blob,
+        mimeType: resolvedMime,
+        timelineStartMs,
+        timelineEndMs,
+        audioStartMs,
+        durationMs,
+        ...(priorSegments ? { priorSegments } : {}),
+      };
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.disabled) return;
-          const result = await this.store.appendLiveChunk({
-            classroomId: this.classroomId,
-            sessionIndex: sessionIdx,
-            blob,
-            mimeType: resolvedMime,
-            timelineStartMs,
-            timelineEndMs,
-            audioStartMs,
-            durationMs,
-            ...(priorSegments ? { priorSegments } : {}),
-          });
-          if (result.ok) {
-            this.consecutiveWriteErrors = 0;
-          } else if (
-            result.reason === "quota" ||
-            result.reason === "limit" ||
-            result.reason === "unsupported"
+          for (
+            let attempt = 1;
+            attempt <= MAX_CONSECUTIVE_WRITE_ERRORS;
+            attempt += 1
           ) {
-            this.disableWithWarning(result.message);
-          } else if (result.reason === "error") {
-            this.consecutiveWriteErrors += 1;
-            if (this.consecutiveWriteErrors >= MAX_CONSECUTIVE_WRITE_ERRORS) {
+            if (this.disabled) return;
+            let result: AudioWriteResult;
+            try {
+              result = await this.store.appendLiveChunk(payload);
+            } catch (err) {
+              result = {
+                ok: false,
+                reason: "error",
+                message:
+                  err instanceof Error && err.message
+                    ? err.message
+                    : "本地音频保存失败，转写与笔记不受影响。",
+              };
+            }
+            if (result.ok) {
+              return;
+            }
+            if (
+              result.reason === "quota" ||
+              result.reason === "limit" ||
+              result.reason === "unsupported"
+            ) {
               this.disableWithWarning(result.message);
+              return;
+            }
+            if (attempt >= MAX_CONSECUTIVE_WRITE_ERRORS) {
+              this.disableWithWarning(result.message);
+              return;
+            }
+            const delayMs = this.retryDelayMs * attempt;
+            if (delayMs > 0) {
+              await new Promise<void>((resolve) =>
+                setTimeout(resolve, delayMs),
+              );
             }
           }
         })
