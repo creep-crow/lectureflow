@@ -38,6 +38,7 @@ export function normalizeSegmentForSave(
     offset_ms: clampSegmentOffset(segment.offset_ms),
     translation_group: segment.translation_group,
     ...(segment.speaker ? { speaker: segment.speaker } : {}),
+    ...(segment.explicit_retry ? { explicit_retry: true } : {}),
   };
 }
 

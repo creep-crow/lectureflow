@@ -16,6 +16,7 @@ const schema = z
             // Empty means an initial translation has not been grouped yet.
             translation_group: z.array(identifier).max(20).optional(),
             speaker: speakerId.nullable().optional(),
+            explicit_retry: z.boolean().optional(),
           })
           .strict(),
       )

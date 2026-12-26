@@ -1548,10 +1548,12 @@ export default function RecordDetail() {
             preload="metadata"
             onTimeUpdate={audioPlayer.audioHandlers.onTimeUpdate}
             onLoadedMetadata={audioPlayer.audioHandlers.onLoadedMetadata}
+            onDurationChange={audioPlayer.audioHandlers.onDurationChange}
             onCanPlay={audioPlayer.audioHandlers.onCanPlay}
             onPlay={audioPlayer.audioHandlers.onPlay}
             onPause={audioPlayer.audioHandlers.onPause}
             onEnded={audioPlayer.audioHandlers.onEnded}
+            onError={audioPlayer.audioHandlers.onError}
           />
           {audioPlayer.hasAudio && (
             <RecordAudioPlayer
@@ -1561,14 +1563,18 @@ export default function RecordDetail() {
               playbackRate={audioPlayer.playbackRate}
               sessionCount={audioPlayer.sessionCount}
               deleting={audioPlayer.deleting}
+              attaching={audioPlayer.attaching}
               warning={audioPlayer.warning}
+              playbackError={audioPlayer.playbackError}
               onDismissWarning={audioPlayer.dismissWarning}
               onTogglePlay={audioPlayer.togglePlay}
+              onRetryPlay={audioPlayer.retryPlay}
               onSeekMs={audioPlayer.seekToAudioMs}
               onSkipSeconds={audioPlayer.skipSeconds}
               onCycleSpeed={audioPlayer.cycleSpeed}
               onDownload={audioPlayer.downloadAudio}
               onDelete={audioPlayer.deleteAudio}
+              onReplaceFile={audioPlayer.attachLocalFile}
             />
           )}
         </div>

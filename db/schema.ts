@@ -38,6 +38,7 @@ export const segments = sqliteTable(
     translationGroup: text("translation_group").notNull().default("[]"),
     translationAnchorId: text("translation_anchor_id"),
     speaker: text("speaker"),
+    manuallyEdited: integer("manually_edited").notNull().default(0),
   },
   (t) => [
     index("idx_segments_classroom_seq").on(t.classroomId, t.seq),
