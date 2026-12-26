@@ -1231,25 +1231,323 @@ async function findMp4MoovBox(file: SliceableMediaFile): Promise<Uint8Array | nu
   return null;
 }
 
+interface Mp4TrexDefaults {
+  defaultSampleDuration: number;
+  defaultSampleSize: number;
+}
+
+function parseMp4Mvex(moov: Uint8Array): {
+  hasMvex: boolean;
+  mehdDuration?: number;
+  trexByTrackId: Map<number, Mp4TrexDefaults>;
+} {
+  const mvex = findChildBox(moov, 0, moov.length, "mvex");
+  const trexByTrackId = new Map<number, Mp4TrexDefaults>();
+  if (!mvex) {
+    return { hasMvex: false, trexByTrackId };
+  }
+
+  let mehdDuration: number | undefined;
+  const mvexStart = mvex.start + mvex.headerSize;
+  const mehd = findChildBox(moov, mvexStart, mvex.end, "mehd");
+  if (mehd) {
+    const mb = mehd.start + mehd.headerSize;
+    if (mb < mehd.end) {
+      const ver = moov[mb];
+      if (ver === 1 && mb + 12 <= mehd.end) {
+        const d = u64be(moov, mb + 4);
+        if (d > 0) mehdDuration = d;
+      } else if (ver === 0 && mb + 8 <= mehd.end) {
+        const d = u32be(moov, mb + 4);
+        if (d > 0) mehdDuration = d;
+      }
+    }
+  }
+
+  const trexes = listChildBoxes(moov, mvexStart, mvex.end, "trex");
+  for (const trex of trexes) {
+    const tb = trex.start + trex.headerSize;
+    if (tb + 24 <= trex.end) {
+      const trackId = u32be(moov, tb + 4);
+      const defaultSampleDuration = u32be(moov, tb + 12);
+      const defaultSampleSize = u32be(moov, tb + 16);
+      trexByTrackId.set(trackId, {
+        defaultSampleDuration,
+        defaultSampleSize,
+      });
+    }
+  }
+
+  return { hasMvex: true, mehdDuration, trexByTrackId };
+}
+
+function findMp4AudioTrackTiming(moov: Uint8Array): {
+  trackId?: number;
+  timescale: number;
+  initialPts: number;
+} | null {
+  const traks = listChildBoxes(moov, 0, moov.length, "trak");
+  for (const trak of traks) {
+    const trakStart = trak.start + trak.headerSize;
+    const mdia = findChildBox(moov, trakStart, trak.end, "mdia");
+    if (!mdia) continue;
+    const mdiaStart = mdia.start + mdia.headerSize;
+    const hdlr = findChildBox(moov, mdiaStart, mdia.end, "hdlr");
+    if (!hdlr) continue;
+    const hdlrBody = hdlr.start + hdlr.headerSize;
+    if (hdlrBody + 12 > hdlr.end) continue;
+    if (ascii(moov, hdlrBody + 8, 4) !== "soun") continue;
+
+    let trackId: number | undefined;
+    const tkhd = findChildBox(moov, trakStart, trak.end, "tkhd");
+    if (tkhd) {
+      const tkhdBody = tkhd.start + tkhd.headerSize;
+      if (tkhdBody < tkhd.end) {
+        const tkhdVer = moov[tkhdBody];
+        if (tkhdVer === 1 && tkhdBody + 24 <= tkhd.end) {
+          trackId = u32be(moov, tkhdBody + 20);
+        } else if (tkhdVer === 0 && tkhdBody + 16 <= tkhd.end) {
+          trackId = u32be(moov, tkhdBody + 12);
+        }
+      }
+    }
+
+    let timescale = 0;
+    const mdhd = findChildBox(moov, mdiaStart, mdia.end, "mdhd");
+    if (mdhd) {
+      const mb = mdhd.start + mdhd.headerSize;
+      if (mb < mdhd.end) {
+        const ver = moov[mb];
+        if (ver === 1 && mb + 24 <= mdhd.end) {
+          timescale = u32be(moov, mb + 20);
+        } else if (ver === 0 && mb + 16 <= mdhd.end) {
+          timescale = u32be(moov, mb + 12);
+        }
+      }
+    }
+
+    let initialPts = 0;
+    const minf = findChildBox(moov, mdiaStart, mdia.end, "minf");
+    const stbl = minf
+      ? findChildBox(moov, minf.start + minf.headerSize, minf.end, "stbl")
+      : null;
+    const stts = stbl
+      ? findChildBox(moov, stbl.start + stbl.headerSize, stbl.end, "stts")
+      : null;
+    if (stts) {
+      const sttsBody = stts.start + stts.headerSize;
+      if (sttsBody + 8 <= stts.end) {
+        const sttsCount = u32be(moov, sttsBody + 4);
+        if (sttsBody + 8 + sttsCount * 8 <= stts.end) {
+          for (let i = 0; i < sttsCount; i++) {
+            const count = u32be(moov, sttsBody + 8 + i * 8);
+            const delta = u32be(moov, sttsBody + 12 + i * 8);
+            initialPts += count * delta;
+          }
+        }
+      }
+    }
+
+    return { trackId, timescale, initialPts };
+  }
+  return null;
+}
+
 async function probeMp4(file: SliceableMediaFile): Promise<ProbedMediaInfo | null> {
   const moov = await findMp4MoovBox(file);
   if (!moov) return null;
 
   const mvhd = findChildBox(moov, 0, moov.length, "mvhd");
-  if (!mvhd) return { container: "mp4" };
-
-  const body = mvhd.start + mvhd.headerSize;
-  const version = moov[body];
   let timescale = 0;
   let duration = 0;
-  if (version === 1 && body + 32 <= mvhd.end) {
-    timescale = u32be(moov, body + 20);
-    duration = u64be(moov, body + 24);
-  } else if (version === 0 && body + 20 <= mvhd.end) {
-    timescale = u32be(moov, body + 12);
-    duration = u32be(moov, body + 16);
+  if (mvhd) {
+    const body = mvhd.start + mvhd.headerSize;
+    const version = moov[body];
+    if (version === 1 && body + 32 <= mvhd.end) {
+      timescale = u32be(moov, body + 20);
+      duration = u64be(moov, body + 24);
+    } else if (version === 0 && body + 20 <= mvhd.end) {
+      timescale = u32be(moov, body + 12);
+      duration = u32be(moov, body + 16);
+    }
   }
 
+  const { hasMvex, mehdDuration, trexByTrackId } = parseMp4Mvex(moov);
+  const hasMoof = await hasMp4MoofBox(file);
+
+  if (!hasMvex && !hasMoof) {
+    return {
+      container: "mp4",
+      durationSeconds:
+        timescale > 0 && duration > 0 ? duration / timescale : undefined,
+    };
+  }
+
+  if (hasMoof) {
+    const audioTiming = findMp4AudioTrackTiming(moov);
+    if (audioTiming && audioTiming.timescale > 0) {
+      const audioTrackId = audioTiming.trackId;
+      const trexDefaults =
+        audioTrackId !== undefined ? trexByTrackId.get(audioTrackId) : undefined;
+      let currentPts = audioTiming.initialPts;
+      let maxEndPts = audioTiming.initialPts;
+      let boxOffset = 0;
+      let boxesVisited = 0;
+      let moofsVisited = 0;
+      let scanComplete = true;
+      let sawUnknownFragmentDuration = false;
+      const MAX_PROBE_BOXES = 16384;
+      const MAX_PROBE_MOOF_BOXES = 4096;
+
+      while (boxOffset + 8 <= file.size) {
+        if (boxesVisited >= MAX_PROBE_BOXES || moofsVisited >= MAX_PROBE_MOOF_BOXES) {
+          scanComplete = false;
+          break;
+        }
+        const box = await readMp4BoxHeader(file, boxOffset);
+        if (!box || box.size <= 0) {
+          scanComplete = false;
+          break;
+        }
+        boxesVisited++;
+        const nextBoxOffset = boxOffset + box.size;
+
+        if (box.type !== "moof") {
+          boxOffset = nextBoxOffset;
+          continue;
+        }
+        moofsVisited++;
+        if (box.size > 32 * 1024 * 1024) {
+          scanComplete = false;
+          break;
+        }
+
+        const moof = await readSlice(
+          file,
+          box.start + box.headerSize,
+          box.start + box.size,
+        );
+        const trafs = listChildBoxes(moof, 0, moof.length, "traf");
+        for (const traf of trafs) {
+          const trafStart = traf.start + traf.headerSize;
+          const tfhd = findChildBox(moof, trafStart, traf.end, "tfhd");
+          if (!tfhd) continue;
+          const tfhdBody = tfhd.start + tfhd.headerSize;
+          if (tfhdBody + 8 > tfhd.end) continue;
+
+          const tfhdFlags =
+            (moof[tfhdBody + 1] << 16) |
+            (moof[tfhdBody + 2] << 8) |
+            moof[tfhdBody + 3];
+          const trafTrackId = u32be(moof, tfhdBody + 4);
+          if (audioTrackId !== undefined && trafTrackId !== audioTrackId) {
+            continue;
+          }
+
+          let tfhdPos = tfhdBody + 8;
+          let defaultSampleDuration = trexDefaults?.defaultSampleDuration ?? 0;
+          if (tfhdFlags & 0x000001) tfhdPos += 8; // base-data-offset
+          if (tfhdFlags & 0x000002) tfhdPos += 4; // sample-description-index
+          if (tfhdFlags & 0x000008) {
+            if (tfhdPos + 4 > tfhd.end) {
+              scanComplete = false;
+              break;
+            }
+            defaultSampleDuration = u32be(moof, tfhdPos);
+            tfhdPos += 4;
+          }
+
+          const tfdt = findChildBox(moof, trafStart, traf.end, "tfdt");
+          if (tfdt) {
+            const tfdtBody = tfdt.start + tfdt.headerSize;
+            if (tfdtBody < tfdt.end) {
+              const tfdtVer = moof[tfdtBody];
+              if (tfdtVer === 1 && tfdtBody + 12 <= tfdt.end) {
+                currentPts = u64be(moof, tfdtBody + 4);
+              } else if (tfdtVer === 0 && tfdtBody + 8 <= tfdt.end) {
+                currentPts = u32be(moof, tfdtBody + 4);
+              }
+            }
+          }
+
+          const truns = listChildBoxes(moof, trafStart, traf.end, "trun");
+          for (const trun of truns) {
+            const trunBody = trun.start + trun.headerSize;
+            if (trunBody + 8 > trun.end) continue;
+            const trunFlags =
+              (moof[trunBody + 1] << 16) |
+              (moof[trunBody + 2] << 8) |
+              moof[trunBody + 3];
+            const trunCount = u32be(moof, trunBody + 4);
+            let trunPos = trunBody + 8;
+
+            const hasDataOffset = (trunFlags & 0x000001) !== 0;
+            const hasFirstSampleFlags = (trunFlags & 0x000004) !== 0;
+            const hasSampleDuration = (trunFlags & 0x000100) !== 0;
+            const hasSampleSize = (trunFlags & 0x000200) !== 0;
+            const hasSampleFlags = (trunFlags & 0x000400) !== 0;
+            const hasSampleCto = (trunFlags & 0x000800) !== 0;
+
+            if (hasDataOffset) trunPos += 4;
+            if (hasFirstSampleFlags) trunPos += 4;
+
+            const entryStride =
+              (hasSampleDuration ? 4 : 0) +
+              (hasSampleSize ? 4 : 0) +
+              (hasSampleFlags ? 4 : 0) +
+              (hasSampleCto ? 4 : 0);
+            if (trunPos + trunCount * entryStride > trun.end) {
+              scanComplete = false;
+              break;
+            }
+
+            let trunDuration = 0;
+            if (trunCount > 0) {
+              if (hasSampleDuration) {
+                for (let s = 0; s < trunCount; s++) {
+                  trunDuration += u32be(moof, trunPos + s * entryStride);
+                }
+              } else if (defaultSampleDuration > 0) {
+                trunDuration = trunCount * defaultSampleDuration;
+              } else {
+                sawUnknownFragmentDuration = true;
+              }
+            }
+
+            currentPts += trunDuration;
+            if (currentPts > maxEndPts) {
+              maxEndPts = currentPts;
+            }
+          }
+          if (!scanComplete) break;
+        }
+        if (!scanComplete) break;
+        boxOffset = nextBoxOffset;
+      }
+
+      if (scanComplete && !sawUnknownFragmentDuration && maxEndPts > 0) {
+        return {
+          container: "mp4",
+          durationSeconds: maxEndPts / audioTiming.timescale,
+        };
+      }
+    }
+
+    if (mehdDuration !== undefined && timescale > 0) {
+      return {
+        container: "mp4",
+        durationSeconds: mehdDuration / timescale,
+      };
+    }
+    return { container: "mp4", durationSeconds: undefined };
+  }
+
+  if (mehdDuration !== undefined && timescale > 0) {
+    return {
+      container: "mp4",
+      durationSeconds: mehdDuration / timescale,
+    };
+  }
   return {
     container: "mp4",
     durationSeconds:
@@ -1394,32 +1692,9 @@ export async function openMp4Demuxer(
   const moov = await findMp4MoovBox(file);
   if (!moov) return null;
 
-  // Parse optional mvex -> trex defaults for fragmented MP4
-  const mvex = findChildBox(moov, 0, moov.length, "mvex");
-  const trexByTrackId = new Map<
-    number,
-    { defaultSampleDuration: number; defaultSampleSize: number }
-  >();
-  if (mvex) {
-    const trexes = listChildBoxes(
-      moov,
-      mvex.start + mvex.headerSize,
-      mvex.end,
-      "trex",
-    );
-    for (const trex of trexes) {
-      const tb = trex.start + trex.headerSize;
-      if (tb + 24 <= trex.end) {
-        const trackId = u32be(moov, tb + 4);
-        const defaultSampleDuration = u32be(moov, tb + 12);
-        const defaultSampleSize = u32be(moov, tb + 16);
-        trexByTrackId.set(trackId, {
-          defaultSampleDuration,
-          defaultSampleSize,
-        });
-      }
-    }
-  }
+  // Parse optional mvex -> trex defaults for fragmented / mixed MP4
+  const { hasMvex, trexByTrackId } = parseMp4Mvex(moov);
+  const isFragmented = hasMvex || (await hasMp4MoofBox(file));
 
   const traks = listChildBoxes(moov, 0, moov.length, "trak");
   for (const trak of traks) {
@@ -1581,288 +1856,290 @@ export async function openMp4Demuxer(
       }
     }
 
-    // Fragmented MP4 (moof/traf/trun) path when stsz has no samples
-    if (sampleCount === 0) {
-      const isFragmented = Boolean(mvex) || (await hasMp4MoofBox(file));
-      if (!isFragmented) continue;
+    const trexDefaults =
+      trackId !== undefined ? trexByTrackId.get(trackId) : undefined;
+    const audioTrackId = trackId;
 
-      const trexDefaults =
-        trackId !== undefined ? trexByTrackId.get(trackId) : undefined;
-      const audioTrackId = trackId;
+    async function* fragmentedPackets(
+      initialPts: number,
+      signal?: AbortSignal,
+    ): AsyncGenerator<DemuxedAudioPacket> {
+      let boxOffset = 0;
+      let currentPts = initialPts;
 
-      async function* fragmentedPackets(
-        signal?: AbortSignal,
-      ): AsyncGenerator<DemuxedAudioPacket> {
-        let boxOffset = 0;
-        let currentPts = 0;
+      while (boxOffset + 8 <= file.size) {
+        if (signal?.aborted) return;
+        const box = await readMp4BoxHeader(file, boxOffset);
+        if (!box || box.size <= 0) break;
+        const nextBoxOffset = boxOffset + box.size;
 
-        while (boxOffset + 8 <= file.size) {
-          if (signal?.aborted) return;
-          const box = await readMp4BoxHeader(file, boxOffset);
-          if (!box || box.size <= 0) break;
-          const nextBoxOffset = boxOffset + box.size;
-
-          if (box.type !== "moof") {
-            boxOffset = nextBoxOffset;
-            continue;
-          }
-          if (box.size > 32 * 1024 * 1024) {
-            throw new Error("Fragmented MP4 moof box exceeds maximum allowed size.");
-          }
-
-          const moofStart = box.start;
-          const moof = await readSlice(
-            file,
-            box.start + box.headerSize,
-            box.start + box.size,
-          );
-          const trafs = listChildBoxes(moof, 0, moof.length, "traf");
-          let prevTrafDataEnd = moofStart;
-
-          for (const traf of trafs) {
-            if (signal?.aborted) return;
-            const trafStart = traf.start + traf.headerSize;
-            const tfhd = findChildBox(moof, trafStart, traf.end, "tfhd");
-            if (!tfhd) continue;
-            const tfhdBody = tfhd.start + tfhd.headerSize;
-            if (tfhdBody + 8 > tfhd.end) continue;
-
-            const tfhdFlags =
-              (moof[tfhdBody + 1] << 16) |
-              (moof[tfhdBody + 2] << 8) |
-              moof[tfhdBody + 3];
-            const trafTrackId = u32be(moof, tfhdBody + 4);
-            const isTargetAudioTraf =
-              audioTrackId === undefined || trafTrackId === audioTrackId;
-            const trafTrexDefaults = isTargetAudioTraf
-              ? trexDefaults
-              : trexByTrackId.get(trafTrackId);
-
-            let tfhdPos = tfhdBody + 8;
-            const hasBaseDataOffset = (tfhdFlags & 0x000001) !== 0;
-            const defaultBaseIsMoof = (tfhdFlags & 0x020000) !== 0;
-            // Per ISO/IEC 14496-12 §8.8.7.2: when neither base-data-offset-present (0x01)
-            // nor default-base-is-moof (0x020000) is set, the implicit base-data-offset is
-            // moofStart for the first traf and the preceding traf's data end for subsequent trafs.
-            let baseDataOffset = defaultBaseIsMoof ? moofStart : prevTrafDataEnd;
-            let defaultSampleDuration = trafTrexDefaults?.defaultSampleDuration ?? 0;
-            let defaultSampleSize = trafTrexDefaults?.defaultSampleSize ?? 0;
-
-            if (hasBaseDataOffset) {
-              if (tfhdPos + 8 > tfhd.end) {
-                throw new Error("Malformed fragmented MP4 tfhd box.");
-              }
-              baseDataOffset = u64be(moof, tfhdPos);
-              tfhdPos += 8;
-            }
-            if (tfhdFlags & 0x000002) tfhdPos += 4; // sample-description-index
-            if (tfhdFlags & 0x000008) {
-              if (tfhdPos + 4 > tfhd.end) {
-                throw new Error("Malformed fragmented MP4 tfhd box.");
-              }
-              defaultSampleDuration = u32be(moof, tfhdPos);
-              tfhdPos += 4;
-            }
-            if (tfhdFlags & 0x000010) {
-              if (tfhdPos + 4 > tfhd.end) {
-                throw new Error("Malformed fragmented MP4 tfhd box.");
-              }
-              defaultSampleSize = u32be(moof, tfhdPos);
-              tfhdPos += 4;
-            }
-            if (tfhdFlags & 0x000020) tfhdPos += 4; // default-sample-flags
-
-            if (isTargetAudioTraf) {
-              const tfdt = findChildBox(moof, trafStart, traf.end, "tfdt");
-              if (tfdt) {
-                const tfdtBody = tfdt.start + tfdt.headerSize;
-                if (tfdtBody < tfdt.end) {
-                  const tfdtVer = moof[tfdtBody];
-                  if (tfdtVer === 1 && tfdtBody + 12 <= tfdt.end) {
-                    currentPts = u64be(moof, tfdtBody + 4);
-                  } else if (tfdtVer === 0 && tfdtBody + 8 <= tfdt.end) {
-                    currentPts = u32be(moof, tfdtBody + 4);
-                  }
-                }
-              }
-            }
-
-            const truns = listChildBoxes(moof, trafStart, traf.end, "trun");
-            let trunCursorOffset = baseDataOffset;
-
-            for (const trun of truns) {
-              if (signal?.aborted) return;
-              const trunBody = trun.start + trun.headerSize;
-              if (trunBody + 8 > trun.end) continue;
-
-              const trunFlags =
-                (moof[trunBody + 1] << 16) |
-                (moof[trunBody + 2] << 8) |
-                moof[trunBody + 3];
-              const trunCount = u32be(moof, trunBody + 4);
-              let trunPos = trunBody + 8;
-
-              const hasDataOffset = (trunFlags & 0x000001) !== 0;
-              const hasFirstSampleFlags = (trunFlags & 0x000004) !== 0;
-              const hasSampleDuration = (trunFlags & 0x000100) !== 0;
-              const hasSampleSize = (trunFlags & 0x000200) !== 0;
-              const hasSampleFlags = (trunFlags & 0x000400) !== 0;
-              const hasSampleCto = (trunFlags & 0x000800) !== 0;
-
-              let sampleFileOffset = trunCursorOffset;
-              if (hasDataOffset) {
-                if (trunPos + 4 > trun.end) {
-                  throw new Error("Malformed fragmented MP4 trun box.");
-                }
-                const dataOffset = i32be(moof, trunPos);
-                trunPos += 4;
-                sampleFileOffset = baseDataOffset + dataOffset;
-              }
-              if (hasFirstSampleFlags) {
-                if (trunPos + 4 > trun.end) {
-                  throw new Error("Malformed fragmented MP4 trun box.");
-                }
-                trunPos += 4;
-              }
-
-              const entryStride =
-                (hasSampleDuration ? 4 : 0) +
-                (hasSampleSize ? 4 : 0) +
-                (hasSampleFlags ? 4 : 0) +
-                (hasSampleCto ? 4 : 0);
-              if (trunPos + trunCount * entryStride > trun.end) {
-                throw new Error("Truncated fragmented MP4 trun sample table.");
-              }
-
-              const getTrunSampleSize = (idx: number): number => {
-                if (!hasSampleSize) return defaultSampleSize;
-                const off =
-                  trunPos + idx * entryStride + (hasSampleDuration ? 4 : 0);
-                return u32be(moof, off);
-              };
-
-              if (!isTargetAudioTraf) {
-                // Advance implicit base-data-offset cursor past non-audio track data
-                // without reading its mdat bytes.
-                if (hasSampleSize) {
-                  for (let s = 0; s < trunCount; s++) {
-                    sampleFileOffset += getTrunSampleSize(s);
-                  }
-                } else {
-                  sampleFileOffset += trunCount * defaultSampleSize;
-                }
-                trunCursorOffset = sampleFileOffset;
-                continue;
-              }
-
-              let bufStart = 0;
-              let buf: Uint8Array = new Uint8Array(0);
-
-              for (let s = 0; s < trunCount; s++) {
-                if (signal?.aborted) return;
-                const entryOff = trunPos + s * entryStride;
-                const delta = hasSampleDuration
-                  ? u32be(moof, entryOff)
-                  : defaultSampleDuration || 1024;
-                const sz = getTrunSampleSize(s);
-
-                if (
-                  !Number.isSafeInteger(sampleFileOffset) ||
-                  sampleFileOffset < 0 ||
-                  sampleFileOffset > file.size
-                ) {
-                  throw new Error("Invalid fragmented MP4 sample offset.");
-                }
-                if (
-                  !Number.isSafeInteger(sz) ||
-                  sz < 0 ||
-                  sz > MAX_MP4_SAMPLE_BYTES
-                ) {
-                  throw new Error("Invalid fragmented MP4 sample size.");
-                }
-                if (sampleFileOffset + sz > file.size) {
-                  throw new Error("Fragmented MP4 sample extends past end of file.");
-                }
-
-                const timestampUs = Math.round(
-                  (currentPts / effectiveTimescale) * 1_000_000,
-                );
-                const durationUs = Math.round(
-                  (delta / effectiveTimescale) * 1_000_000,
-                );
-                currentPts += delta;
-
-                if (sz === 0) continue;
-
-                let data: Uint8Array;
-                if (sz > READ_BLOCK_BYTES) {
-                  data = new Uint8Array(sz);
-                  let written = 0;
-                  while (written < sz) {
-                    if (signal?.aborted) return;
-                    const toRead = Math.min(READ_BLOCK_BYTES, sz - written);
-                    const part = await readSlice(
-                      file,
-                      sampleFileOffset + written,
-                      sampleFileOffset + written + toRead,
-                    );
-                    if (part.length !== toRead) {
-                      throw new Error(
-                        "Unexpected EOF while reading fragmented MP4 sample.",
-                      );
-                    }
-                    data.set(part, written);
-                    written += part.length;
-                  }
-                } else {
-                  if (
-                    sampleFileOffset < bufStart ||
-                    sampleFileOffset + sz > bufStart + buf.length
-                  ) {
-                    let batchBytes = sz;
-                    for (let k = s + 1; k < trunCount; k++) {
-                      const nextSz = getTrunSampleSize(k);
-                      if (
-                        !Number.isSafeInteger(nextSz) ||
-                        nextSz < 0 ||
-                        batchBytes + nextSz > READ_BLOCK_BYTES ||
-                        sampleFileOffset + batchBytes + nextSz > file.size
-                      ) {
-                        break;
-                      }
-                      batchBytes += nextSz;
-                    }
-                    buf = await readSlice(
-                      file,
-                      sampleFileOffset,
-                      sampleFileOffset + batchBytes,
-                    );
-                    if (buf.length < sz) {
-                      throw new Error(
-                        "Unexpected EOF while reading fragmented MP4 sample.",
-                      );
-                    }
-                    bufStart = sampleFileOffset;
-                  }
-                  const rel = sampleFileOffset - bufStart;
-                  data = buf.slice(rel, rel + sz);
-                }
-
-                sampleFileOffset += sz;
-                yield { data, timestampUs, durationUs, keyframe: true };
-              }
-
-              trunCursorOffset = sampleFileOffset;
-            }
-
-            prevTrafDataEnd = trunCursorOffset;
-          }
-
+        if (box.type !== "moof") {
           boxOffset = nextBoxOffset;
+          continue;
         }
-      }
+        if (box.size > 32 * 1024 * 1024) {
+          throw new Error("Fragmented MP4 moof box exceeds maximum allowed size.");
+        }
 
-      return { config, packets: fragmentedPackets };
+        const moofStart = box.start;
+        const moof = await readSlice(
+          file,
+          box.start + box.headerSize,
+          box.start + box.size,
+        );
+        const trafs = listChildBoxes(moof, 0, moof.length, "traf");
+        let prevTrafDataEnd = moofStart;
+
+        for (const traf of trafs) {
+          if (signal?.aborted) return;
+          const trafStart = traf.start + traf.headerSize;
+          const tfhd = findChildBox(moof, trafStart, traf.end, "tfhd");
+          if (!tfhd) continue;
+          const tfhdBody = tfhd.start + tfhd.headerSize;
+          if (tfhdBody + 8 > tfhd.end) continue;
+
+          const tfhdFlags =
+            (moof[tfhdBody + 1] << 16) |
+            (moof[tfhdBody + 2] << 8) |
+            moof[tfhdBody + 3];
+          const trafTrackId = u32be(moof, tfhdBody + 4);
+          const isTargetAudioTraf =
+            audioTrackId === undefined || trafTrackId === audioTrackId;
+          const trafTrexDefaults = isTargetAudioTraf
+            ? trexDefaults
+            : trexByTrackId.get(trafTrackId);
+
+          let tfhdPos = tfhdBody + 8;
+          const hasBaseDataOffset = (tfhdFlags & 0x000001) !== 0;
+          const defaultBaseIsMoof = (tfhdFlags & 0x020000) !== 0;
+          // Per ISO/IEC 14496-12 §8.8.7.2: when neither base-data-offset-present (0x01)
+          // nor default-base-is-moof (0x020000) is set, the implicit base-data-offset is
+          // moofStart for the first traf and the preceding traf's data end for subsequent trafs.
+          let baseDataOffset = defaultBaseIsMoof ? moofStart : prevTrafDataEnd;
+          let defaultSampleDuration = trafTrexDefaults?.defaultSampleDuration ?? 0;
+          let defaultSampleSize = trafTrexDefaults?.defaultSampleSize ?? 0;
+
+          if (hasBaseDataOffset) {
+            if (tfhdPos + 8 > tfhd.end) {
+              throw new Error("Malformed fragmented MP4 tfhd box.");
+            }
+            baseDataOffset = u64be(moof, tfhdPos);
+            tfhdPos += 8;
+          }
+          if (tfhdFlags & 0x000002) tfhdPos += 4; // sample-description-index
+          if (tfhdFlags & 0x000008) {
+            if (tfhdPos + 4 > tfhd.end) {
+              throw new Error("Malformed fragmented MP4 tfhd box.");
+            }
+            defaultSampleDuration = u32be(moof, tfhdPos);
+            tfhdPos += 4;
+          }
+          if (tfhdFlags & 0x000010) {
+            if (tfhdPos + 4 > tfhd.end) {
+              throw new Error("Malformed fragmented MP4 tfhd box.");
+            }
+            defaultSampleSize = u32be(moof, tfhdPos);
+            tfhdPos += 4;
+          }
+          if (tfhdFlags & 0x000020) tfhdPos += 4; // default-sample-flags
+
+          if (isTargetAudioTraf) {
+            const tfdt = findChildBox(moof, trafStart, traf.end, "tfdt");
+            if (tfdt) {
+              const tfdtBody = tfdt.start + tfdt.headerSize;
+              if (tfdtBody < tfdt.end) {
+                const tfdtVer = moof[tfdtBody];
+                if (tfdtVer === 1 && tfdtBody + 12 <= tfdt.end) {
+                  currentPts = u64be(moof, tfdtBody + 4);
+                } else if (tfdtVer === 0 && tfdtBody + 8 <= tfdt.end) {
+                  currentPts = u32be(moof, tfdtBody + 4);
+                }
+              }
+            }
+          }
+
+          const truns = listChildBoxes(moof, trafStart, traf.end, "trun");
+          let trunCursorOffset = baseDataOffset;
+
+          for (const trun of truns) {
+            if (signal?.aborted) return;
+            const trunBody = trun.start + trun.headerSize;
+            if (trunBody + 8 > trun.end) continue;
+
+            const trunFlags =
+              (moof[trunBody + 1] << 16) |
+              (moof[trunBody + 2] << 8) |
+              moof[trunBody + 3];
+            const trunCount = u32be(moof, trunBody + 4);
+            let trunPos = trunBody + 8;
+
+            const hasDataOffset = (trunFlags & 0x000001) !== 0;
+            const hasFirstSampleFlags = (trunFlags & 0x000004) !== 0;
+            const hasSampleDuration = (trunFlags & 0x000100) !== 0;
+            const hasSampleSize = (trunFlags & 0x000200) !== 0;
+            const hasSampleFlags = (trunFlags & 0x000400) !== 0;
+            const hasSampleCto = (trunFlags & 0x000800) !== 0;
+
+            let sampleFileOffset = trunCursorOffset;
+            if (hasDataOffset) {
+              if (trunPos + 4 > trun.end) {
+                throw new Error("Malformed fragmented MP4 trun box.");
+              }
+              const dataOffset = i32be(moof, trunPos);
+              trunPos += 4;
+              sampleFileOffset = baseDataOffset + dataOffset;
+            }
+            if (hasFirstSampleFlags) {
+              if (trunPos + 4 > trun.end) {
+                throw new Error("Malformed fragmented MP4 trun box.");
+              }
+              trunPos += 4;
+            }
+
+            const entryStride =
+              (hasSampleDuration ? 4 : 0) +
+              (hasSampleSize ? 4 : 0) +
+              (hasSampleFlags ? 4 : 0) +
+              (hasSampleCto ? 4 : 0);
+            if (trunPos + trunCount * entryStride > trun.end) {
+              throw new Error("Truncated fragmented MP4 trun sample table.");
+            }
+
+            const getTrunSampleSize = (idx: number): number => {
+              if (!hasSampleSize) return defaultSampleSize;
+              const off =
+                trunPos + idx * entryStride + (hasSampleDuration ? 4 : 0);
+              return u32be(moof, off);
+            };
+
+            if (!isTargetAudioTraf) {
+              // Advance implicit base-data-offset cursor past non-audio track data
+              // without reading its mdat bytes.
+              if (hasSampleSize) {
+                for (let s = 0; s < trunCount; s++) {
+                  sampleFileOffset += getTrunSampleSize(s);
+                }
+              } else {
+                sampleFileOffset += trunCount * defaultSampleSize;
+              }
+              trunCursorOffset = sampleFileOffset;
+              continue;
+            }
+
+            let bufStart = 0;
+            let buf: Uint8Array = new Uint8Array(0);
+
+            for (let s = 0; s < trunCount; s++) {
+              if (signal?.aborted) return;
+              const entryOff = trunPos + s * entryStride;
+              const delta = hasSampleDuration
+                ? u32be(moof, entryOff)
+                : defaultSampleDuration || 1024;
+              const sz = getTrunSampleSize(s);
+
+              if (
+                !Number.isSafeInteger(sampleFileOffset) ||
+                sampleFileOffset < 0 ||
+                sampleFileOffset > file.size
+              ) {
+                throw new Error("Invalid fragmented MP4 sample offset.");
+              }
+              if (
+                !Number.isSafeInteger(sz) ||
+                sz < 0 ||
+                sz > MAX_MP4_SAMPLE_BYTES
+              ) {
+                throw new Error("Invalid fragmented MP4 sample size.");
+              }
+              if (sampleFileOffset + sz > file.size) {
+                throw new Error("Fragmented MP4 sample extends past end of file.");
+              }
+
+              const timestampUs = Math.round(
+                (currentPts / effectiveTimescale) * 1_000_000,
+              );
+              const durationUs = Math.round(
+                (delta / effectiveTimescale) * 1_000_000,
+              );
+              currentPts += delta;
+
+              if (sz === 0) continue;
+
+              let data: Uint8Array;
+              if (sz > READ_BLOCK_BYTES) {
+                data = new Uint8Array(sz);
+                let written = 0;
+                while (written < sz) {
+                  if (signal?.aborted) return;
+                  const toRead = Math.min(READ_BLOCK_BYTES, sz - written);
+                  const part = await readSlice(
+                    file,
+                    sampleFileOffset + written,
+                    sampleFileOffset + written + toRead,
+                  );
+                  if (part.length !== toRead) {
+                    throw new Error(
+                      "Unexpected EOF while reading fragmented MP4 sample.",
+                    );
+                  }
+                  data.set(part, written);
+                  written += part.length;
+                }
+              } else {
+                if (
+                  sampleFileOffset < bufStart ||
+                  sampleFileOffset + sz > bufStart + buf.length
+                ) {
+                  let batchBytes = sz;
+                  for (let k = s + 1; k < trunCount; k++) {
+                    const nextSz = getTrunSampleSize(k);
+                    if (
+                      !Number.isSafeInteger(nextSz) ||
+                      nextSz < 0 ||
+                      batchBytes + nextSz > READ_BLOCK_BYTES ||
+                      sampleFileOffset + batchBytes + nextSz > file.size
+                    ) {
+                      break;
+                    }
+                    batchBytes += nextSz;
+                  }
+                  buf = await readSlice(
+                    file,
+                    sampleFileOffset,
+                    sampleFileOffset + batchBytes,
+                  );
+                  if (buf.length < sz) {
+                    throw new Error(
+                      "Unexpected EOF while reading fragmented MP4 sample.",
+                    );
+                  }
+                  bufStart = sampleFileOffset;
+                }
+                const rel = sampleFileOffset - bufStart;
+                data = buf.slice(rel, rel + sz);
+              }
+
+              sampleFileOffset += sz;
+              yield { data, timestampUs, durationUs, keyframe: true };
+            }
+
+            trunCursorOffset = sampleFileOffset;
+          }
+
+          prevTrafDataEnd = trunCursorOffset;
+        }
+
+        boxOffset = nextBoxOffset;
+      }
+    }
+
+    // Fragmented MP4 (empty_moov: stsz has no initial samples)
+    if (sampleCount === 0) {
+      if (!isFragmented) continue;
+      return {
+        config,
+        packets: (signal?: AbortSignal) => fragmentedPackets(0, signal),
+      };
     }
 
     const stsc = findChildBox(moov, stblStart, stbl.end, "stsc");
@@ -2050,6 +2327,11 @@ export async function openMp4Demuxer(
         throw new Error(
           `Incomplete MP4 sample table: expected ${sampleCount} samples, got ${sampleIdx}.`,
         );
+      }
+
+      // Mixed MP4 (initial moov samples followed by moof/mdat fragments)
+      if (isFragmented && !signal?.aborted) {
+        yield* fragmentedPackets(currentPts, signal);
       }
     }
 
