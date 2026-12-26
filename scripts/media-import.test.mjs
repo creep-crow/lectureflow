@@ -5966,6 +5966,903 @@ test("runRecordsMediaImport waits for entire local acknowledgement phase of an a
   }
 });
 
+// ---------------------------------------------------------------------------
+// Hardened streaming demuxers & unknown-duration fallback size guard tests
+// ---------------------------------------------------------------------------
+
+function makeBox(type, ...parts) {
+  const bodyLen = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(8 + bodyLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function makeFullBox(type, version, flags, ...parts) {
+  const header = new Uint8Array([
+    version & 0xff,
+    (flags >> 16) & 0xff,
+    (flags >> 8) & 0xff,
+    flags & 0xff,
+  ]);
+  return makeBox(type, header, ...parts);
+}
+
+function joinBytes(...arrays) {
+  const total = arrays.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrays) {
+    out.set(a, off);
+    off += a.length;
+  }
+  return out;
+}
+
+function makeSliceableFile(bytes, name, type) {
+  return {
+    name,
+    size: bytes.byteLength,
+    type,
+    slice(start = 0, end = bytes.byteLength) {
+      const sub = bytes.slice(start, end);
+      return {
+        async arrayBuffer() {
+          return sub.buffer;
+        },
+      };
+    },
+    async arrayBuffer() {
+      return bytes.slice().buffer;
+    },
+  };
+}
+
+function buildMinimalMp4({
+  entryType,
+  entryVersion = 0,
+  sampleRate = 48000,
+  channels = 2,
+  childBox,
+  samples = [new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]), new Uint8Array([0x11, 0x22, 0x33])],
+}) {
+  const ftyp = makeBox("ftyp", new TextEncoder().encode("isom\x00\x00\x02\x00isom"));
+  const mvhdBody = new Uint8Array(96);
+  const mvhdView = new DataView(mvhdBody.buffer);
+  mvhdView.setUint32(8, sampleRate, false); // timescale
+  mvhdView.setUint32(12, sampleRate * 2, false); // duration = 2s
+  const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+
+  const tkhdBody = new Uint8Array(80);
+  new DataView(tkhdBody.buffer).setUint32(8, 1, false); // track_ID = 1
+  const tkhd = makeFullBox("tkhd", 0, 3, tkhdBody);
+
+  const mdhdBody = new Uint8Array(20);
+  new DataView(mdhdBody.buffer).setUint32(8, sampleRate, false);
+  new DataView(mdhdBody.buffer).setUint32(12, sampleRate * 2, false);
+  const mdhd = makeFullBox("mdhd", 0, 0, mdhdBody);
+
+  const hdlrBody = new Uint8Array(20);
+  hdlrBody.set(new TextEncoder().encode("soun"), 4);
+  const hdlr = makeFullBox("hdlr", 0, 0, hdlrBody);
+
+  let sampleEntryHeader;
+  if (entryVersion === 1) {
+    sampleEntryHeader = new Uint8Array(44); // 28 base + 16 QT v1 fields
+    const v = new DataView(sampleEntryHeader.buffer);
+    v.setUint16(6, 1, false); // data_reference_index
+    v.setUint16(8, 1, false); // version = 1
+    v.setUint16(16, channels, false);
+    v.setUint16(18, 16, false);
+    v.setUint32(24, sampleRate << 16, false);
+  } else if (entryVersion === 2) {
+    sampleEntryHeader = new Uint8Array(64); // 28 base + 36 QT v2 fields
+    const v = new DataView(sampleEntryHeader.buffer);
+    v.setUint16(6, 1, false);
+    v.setUint16(8, 2, false); // version = 2
+    v.setUint16(16, 3, false);
+    v.setUint16(18, 16, false);
+    v.setUint32(24, 0x00010000, false);
+    v.setUint32(28, 72, false); // sizeOfStructOnly
+    v.setFloat64(32, sampleRate, false); // audioSampleRate (float64)
+    v.setUint32(40, channels, false); // numAudioChannels
+  } else {
+    sampleEntryHeader = new Uint8Array(28);
+    const v = new DataView(sampleEntryHeader.buffer);
+    v.setUint16(6, 1, false);
+    v.setUint16(8, 0, false);
+    v.setUint16(16, channels, false);
+    v.setUint16(18, 16, false);
+    v.setUint32(24, sampleRate << 16, false);
+  }
+  const sampleEntry = makeBox(entryType, sampleEntryHeader, childBox);
+  const stsdCount = new Uint8Array(4);
+  new DataView(stsdCount.buffer).setUint32(0, 1, false);
+  const stsd = makeFullBox("stsd", 0, 0, stsdCount, sampleEntry);
+
+  const sttsBody = new Uint8Array(12);
+  const sttsView = new DataView(sttsBody.buffer);
+  sttsView.setUint32(0, 1, false);
+  sttsView.setUint32(4, samples.length, false);
+  sttsView.setUint32(8, 1024, false);
+  const stts = makeFullBox("stts", 0, 0, sttsBody);
+
+  const stscBody = new Uint8Array(16);
+  const stscView = new DataView(stscBody.buffer);
+  stscView.setUint32(0, 1, false);
+  stscView.setUint32(4, 1, false);
+  stscView.setUint32(8, samples.length, false);
+  stscView.setUint32(12, 1, false);
+  const stsc = makeFullBox("stsc", 0, 0, stscBody);
+
+  const stszBody = new Uint8Array(8 + samples.length * 4);
+  const stszView = new DataView(stszBody.buffer);
+  stszView.setUint32(0, 0, false);
+  stszView.setUint32(4, samples.length, false);
+  samples.forEach((s, i) => stszView.setUint32(8 + i * 4, s.length, false));
+  const stsz = makeFullBox("stsz", 0, 0, stszBody);
+
+  const buildWithOffset = (mdatDataOffset) => {
+    const stcoBody = new Uint8Array(8);
+    new DataView(stcoBody.buffer).setUint32(0, 1, false);
+    new DataView(stcoBody.buffer).setUint32(4, mdatDataOffset, false);
+    const stco = makeFullBox("stco", 0, 0, stcoBody);
+    const stbl = makeBox("stbl", stsd, stts, stsc, stsz, stco);
+    const minf = makeBox("minf", stbl);
+    const mdia = makeBox("mdia", mdhd, hdlr, minf);
+    const trak = makeBox("trak", tkhd, mdia);
+    const moov = makeBox("moov", mvhd, trak);
+    return moov;
+  };
+
+  const probeMoov = buildWithOffset(0);
+  const mdatDataOffset = ftyp.length + probeMoov.length + 8;
+  const moov = buildWithOffset(mdatDataOffset);
+  const mdat = makeBox("mdat", ...samples);
+  return joinBytes(ftyp, moov, mdat);
+}
+
+test("openMp4Demuxer parses QuickTime v1/v2 AudioSampleEntry, optional ES_Descriptor flags, MP4 Opus dOps->OpusHead, and MP4 FLAC dfLa->fLaC", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+
+  // 1. QuickTime v1 AudioSampleEntry + ES_Descriptor with streamDependenceFlag (0x80), URL_Flag (0x40), OCRstreamFlag (0x20)
+  const asc = new Uint8Array([0x11, 0x90]); // AAC-LC 48 kHz stereo
+  const dsi = new Uint8Array([0x05, asc.length, ...asc]);
+  const dcdBody = new Uint8Array(13);
+  dcdBody[0] = 0x40; // MPEG-4 Audio
+  const dcd = joinBytes(new Uint8Array([0x04, dcdBody.length + dsi.length]), dcdBody, dsi);
+  const urlBytes = new TextEncoder().encode("https://x");
+  const esDescHeader = joinBytes(
+    new Uint8Array([0x00, 0x01, 0xe0]), // ES_ID=1, flags = 0x80 | 0x40 | 0x20
+    new Uint8Array([0x00, 0x02]), // dependsOn_ES_ID
+    new Uint8Array([urlBytes.length]),
+    urlBytes,
+    new Uint8Array([0x00, 0x03]), // OCR_ES_Id
+  );
+  const esDesc = joinBytes(
+    new Uint8Array([0x03, esDescHeader.length + dcd.length]),
+    esDescHeader,
+    dcd,
+  );
+  const esdsBox = makeFullBox("esds", 0, 0, esDesc);
+
+  const qtV1Bytes = buildMinimalMp4({
+    entryType: "mp4a",
+    entryVersion: 1,
+    sampleRate: 48000,
+    channels: 2,
+    childBox: esdsBox,
+  });
+  const qtV1Demuxer = await openMp4Demuxer(
+    makeSliceableFile(qtV1Bytes, "qt-v1.m4a", "audio/mp4"),
+  );
+  assert.ok(qtV1Demuxer, "QuickTime v1 MP4 should open");
+  assert.equal(qtV1Demuxer.config.codec, "mp4a.40.2");
+  assert.equal(qtV1Demuxer.config.sampleRate, 48000);
+  assert.equal(qtV1Demuxer.config.numberOfChannels, 2);
+  assert.deepEqual(qtV1Demuxer.config.description, asc);
+  const qtV1Packets = [];
+  for await (const p of qtV1Demuxer.packets()) qtV1Packets.push(p);
+  assert.equal(qtV1Packets.length, 2);
+  assert.deepEqual(qtV1Packets[0].data, new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]));
+
+  // 2. QuickTime v2 AudioSampleEntry with esds wrapped inside QuickTime wave atom
+  const waveBox = makeBox("wave", esdsBox);
+  const qtV2Bytes = buildMinimalMp4({
+    entryType: "mp4a",
+    entryVersion: 2,
+    sampleRate: 44100,
+    channels: 1,
+    childBox: waveBox,
+  });
+  const qtV2Demuxer = await openMp4Demuxer(
+    makeSliceableFile(qtV2Bytes, "qt-v2.m4a", "audio/mp4"),
+  );
+  assert.ok(qtV2Demuxer, "QuickTime v2 MP4 should open");
+  assert.equal(qtV2Demuxer.config.codec, "mp4a.40.2");
+  assert.equal(qtV2Demuxer.config.sampleRate, 44100);
+  assert.equal(qtV2Demuxer.config.numberOfChannels, 1);
+  assert.deepEqual(qtV2Demuxer.config.description, asc);
+
+  // 3. MP4 Opus with dOps -> valid RFC 7845 OpusHead description (LE fields, version 1)
+  const dOpsPayload = new Uint8Array(11);
+  const dOpsView = new DataView(dOpsPayload.buffer);
+  dOpsPayload[0] = 0; // dOps version = 0
+  dOpsPayload[1] = 2; // 2 channels
+  dOpsView.setUint16(2, 312, false); // PreSkip (BE)
+  dOpsView.setUint32(4, 48000, false); // InputSampleRate (BE)
+  dOpsView.setInt16(8, -128, false); // OutputGain (BE)
+  dOpsPayload[10] = 0; // ChannelMappingFamily
+  const dOpsBox = makeBox("dOps", dOpsPayload);
+
+  const mp4OpusBytes = buildMinimalMp4({
+    entryType: "Opus",
+    sampleRate: 48000,
+    channels: 2,
+    childBox: dOpsBox,
+  });
+  const opusDemuxer = await openMp4Demuxer(
+    makeSliceableFile(mp4OpusBytes, "opus.mp4", "audio/mp4"),
+  );
+  assert.ok(opusDemuxer, "MP4 Opus should open");
+  assert.equal(opusDemuxer.config.codec, "opus");
+  assert.equal(opusDemuxer.config.sampleRate, 48000);
+  assert.equal(opusDemuxer.config.numberOfChannels, 2);
+  const opusDesc = opusDemuxer.config.description;
+  assert.ok(opusDesc && opusDesc.length === 19, "OpusHead should be 19 bytes");
+  assert.equal(new TextDecoder().decode(opusDesc.subarray(0, 8)), "OpusHead");
+  assert.equal(opusDesc[8], 1, "OpusHead version must be 1");
+  assert.equal(opusDesc[9], 2, "OpusHead channel count");
+  const opusDescView = new DataView(opusDesc.buffer, opusDesc.byteOffset, opusDesc.byteLength);
+  assert.equal(opusDescView.getUint16(10, true), 312, "PreSkip must be little-endian");
+  assert.equal(opusDescView.getUint32(12, true), 48000, "InputSampleRate must be little-endian");
+  assert.equal(opusDescView.getInt16(16, true), -128, "OutputGain must be little-endian");
+  assert.equal(opusDesc[18], 0, "ChannelMappingFamily");
+
+  // 4. MP4 FLAC with dfLa -> description must start with "fLaC" marker + metadata blocks
+  const streamInfoBlock = new Uint8Array(38);
+  streamInfoBlock[0] = 0x80; // last metadata block, type 0 (STREAMINFO)
+  streamInfoBlock[3] = 34; // length = 34
+  const dfLaBox = makeFullBox("dfLa", 0, 0, streamInfoBlock);
+
+  const mp4FlacBytes = buildMinimalMp4({
+    entryType: "fLaC",
+    sampleRate: 48000,
+    channels: 2,
+    childBox: dfLaBox,
+  });
+  const flacDemuxer = await openMp4Demuxer(
+    makeSliceableFile(mp4FlacBytes, "flac.mp4", "audio/mp4"),
+  );
+  assert.ok(flacDemuxer, "MP4 FLAC should open");
+  assert.equal(flacDemuxer.config.codec, "flac");
+  const flacDesc = flacDemuxer.config.description;
+  assert.ok(flacDesc && flacDesc.length === 4 + streamInfoBlock.length);
+  assert.equal(new TextDecoder().decode(flacDesc.subarray(0, 4)), "fLaC");
+  assert.deepEqual(flacDesc.subarray(4), streamInfoBlock);
+});
+
+test("openMp4Demuxer streams fragmented MP4 (moof/traf/trun) audio track packets and skips non-audio trafs", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+
+  const ftyp = makeBox("ftyp", new TextEncoder().encode("iso5\x00\x00\x02\x00iso5mp41"));
+  // mvhd with duration = 0 (typical for fragmented MP4)
+  const mvhdBody = new Uint8Array(96);
+  new DataView(mvhdBody.buffer).setUint32(8, 1000, false);
+  new DataView(mvhdBody.buffer).setUint32(12, 0, false);
+  const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+
+  // Track 1: video (ignored)
+  const vTkhdBody = new Uint8Array(80);
+  new DataView(vTkhdBody.buffer).setUint32(8, 1, false);
+  const vTkhd = makeFullBox("tkhd", 0, 3, vTkhdBody);
+  const vHdlrBody = new Uint8Array(20);
+  vHdlrBody.set(new TextEncoder().encode("vide"), 4);
+  const vTrak = makeBox("trak", vTkhd, makeBox("mdia", makeFullBox("hdlr", 0, 0, vHdlrBody)));
+
+  // Track 2: audio (AAC, empty stsz)
+  const aTkhdBody = new Uint8Array(80);
+  new DataView(aTkhdBody.buffer).setUint32(8, 2, false);
+  const aTkhd = makeFullBox("tkhd", 0, 3, aTkhdBody);
+  const aMdhdBody = new Uint8Array(20);
+  new DataView(aMdhdBody.buffer).setUint32(8, 48000, false);
+  const aMdhd = makeFullBox("mdhd", 0, 0, aMdhdBody);
+  const aHdlrBody = new Uint8Array(20);
+  aHdlrBody.set(new TextEncoder().encode("soun"), 4);
+  const aHdlr = makeFullBox("hdlr", 0, 0, aHdlrBody);
+
+  const asc = new Uint8Array([0x11, 0x90]);
+  const esds = makeFullBox(
+    "esds",
+    0,
+    0,
+    new Uint8Array([
+      0x03, 0x19, 0x00, 0x02, 0x00,
+      0x04, 0x11, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x05, 0x02, ...asc,
+    ]),
+  );
+  const entryHeader = new Uint8Array(28);
+  const ehv = new DataView(entryHeader.buffer);
+  ehv.setUint16(6, 1, false);
+  ehv.setUint16(16, 2, false);
+  ehv.setUint16(18, 16, false);
+  ehv.setUint32(24, 48000 << 16, false);
+  const stsdCount = new Uint8Array([0, 0, 0, 1]);
+  const stsd = makeFullBox("stsd", 0, 0, stsdCount, makeBox("mp4a", entryHeader, esds));
+  const emptyStsz = makeFullBox("stsz", 0, 0, new Uint8Array(8));
+  const emptyStts = makeFullBox("stts", 0, 0, new Uint8Array(4));
+  const emptyStsc = makeFullBox("stsc", 0, 0, new Uint8Array(4));
+  const emptyStco = makeFullBox("stco", 0, 0, new Uint8Array(4));
+  const aTrak = makeBox(
+    "trak",
+    aTkhd,
+    makeBox("mdia", aMdhd, aHdlr, makeBox("minf", makeBox("stbl", stsd, emptyStts, emptyStsc, emptyStsz, emptyStco))),
+  );
+
+  // mvex -> trex for track 2 with default_sample_duration = 1024, default_sample_size = 4
+  const trexBody = new Uint8Array(20);
+  const trexView = new DataView(trexBody.buffer);
+  trexView.setUint32(0, 2, false); // track_ID = 2
+  trexView.setUint32(4, 1, false); // default_sample_description_index
+  trexView.setUint32(8, 1024, false); // default_sample_duration
+  trexView.setUint32(12, 4, false); // default_sample_size
+  const mvex = makeBox("mvex", makeFullBox("trex", 0, 0, trexBody));
+  const moov = makeBox("moov", mvhd, vTrak, aTrak, mvex);
+
+  const buildFragment = ({ videoPayload, audioSamples, baseDecodeTime, useExplicitSizes }) => {
+    // Video traf (track 1)
+    const vTfhdBody = new Uint8Array(4);
+    new DataView(vTfhdBody.buffer).setUint32(0, 1, false);
+    const vTfhd = makeFullBox("tfhd", 0, 0x020000, vTfhdBody);
+    const vTrunBody = new Uint8Array(12);
+    const vTrunView = new DataView(vTrunBody.buffer);
+    vTrunView.setUint32(0, 1, false); // 1 sample
+    vTrunView.setInt32(4, 0, false); // placeholder
+    vTrunView.setUint32(8, videoPayload.length, false);
+    const vTraf = makeBox("traf", vTfhd, makeFullBox("trun", 0, 0x000201, vTrunBody));
+
+    // Audio traf (track 2)
+    const aTfhdBody = new Uint8Array(4);
+    new DataView(aTfhdBody.buffer).setUint32(0, 2, false);
+    const aTfhd = makeFullBox("tfhd", 0, 0x020000, aTfhdBody); // default-base-is-moof
+    const tfdtBody = new Uint8Array(8);
+    new DataView(tfdtBody.buffer).setBigUint64(0, BigInt(baseDecodeTime), false);
+    const tfdt = makeFullBox("tfdt", 1, 0, tfdtBody);
+
+    const buildMoofWithAudioOffset = (audioDataOffset) => {
+      let trunFlags = 0x000001; // data-offset-present
+      let entryBytes = new Uint8Array(0);
+      if (useExplicitSizes) {
+        trunFlags |= 0x000300; // sample-duration-present | sample-size-present
+        entryBytes = new Uint8Array(audioSamples.length * 8);
+        const ev = new DataView(entryBytes.buffer);
+        audioSamples.forEach((s, i) => {
+          ev.setUint32(i * 8, 960, false);
+          ev.setUint32(i * 8 + 4, s.length, false);
+        });
+      }
+      const trunHead = new Uint8Array(8);
+      const thv = new DataView(trunHead.buffer);
+      thv.setUint32(0, audioSamples.length, false);
+      thv.setInt32(4, audioDataOffset, false);
+      const aTrun = makeFullBox("trun", 0, trunFlags, trunHead, entryBytes);
+      const aTraf = makeBox("traf", aTfhd, tfdt, aTrun);
+      return makeBox("moof", vTraf, aTraf);
+    };
+
+    const probeMoof = buildMoofWithAudioOffset(0);
+    // Audio data starts right after moof + mdat header (8) + videoPayload
+    const audioDataOffset = probeMoof.length + 8 + videoPayload.length;
+    const moof = buildMoofWithAudioOffset(audioDataOffset);
+    const mdat = makeBox("mdat", videoPayload, ...audioSamples);
+    return joinBytes(moof, mdat);
+  };
+
+  const frag1 = buildFragment({
+    videoPayload: new Uint8Array([0xfe, 0xed, 0xfa, 0xce]),
+    audioSamples: [new Uint8Array([1, 2, 3, 4, 5]), new Uint8Array([6, 7, 8])],
+    baseDecodeTime: 0,
+    useExplicitSizes: true,
+  });
+  const frag2 = buildFragment({
+    videoPayload: new Uint8Array([0xde, 0xad]),
+    audioSamples: [new Uint8Array([9, 10, 11, 12]), new Uint8Array([13, 14, 15, 16])],
+    baseDecodeTime: 1920,
+    useExplicitSizes: false, // exercises trex defaultSampleDuration (1024) and defaultSampleSize (4)
+  });
+
+  const fmp4Bytes = joinBytes(ftyp, moov, frag1, frag2);
+  let maxSliceBytes = 0;
+  const file = {
+    name: "obs-recording.mp4",
+    size: fmp4Bytes.byteLength,
+    type: "video/mp4",
+    slice(start = 0, end = fmp4Bytes.byteLength) {
+      maxSliceBytes = Math.max(maxSliceBytes, end - start);
+      const sub = fmp4Bytes.slice(start, end);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+  };
+
+  const demuxer = await openMp4Demuxer(file);
+  assert.ok(demuxer, "fragmented MP4 must open instead of returning null");
+  assert.equal(demuxer.config.codec, "mp4a.40.2");
+  assert.deepEqual(demuxer.config.description, asc);
+
+  const packets = [];
+  for await (const p of demuxer.packets()) packets.push(p);
+  assert.equal(packets.length, 4);
+  assert.deepEqual(packets[0].data, new Uint8Array([1, 2, 3, 4, 5]));
+  assert.equal(packets[0].timestampUs, 0);
+  assert.equal(packets[0].durationUs, 20000);
+  assert.deepEqual(packets[1].data, new Uint8Array([6, 7, 8]));
+  assert.equal(packets[1].timestampUs, 20000);
+  assert.deepEqual(packets[2].data, new Uint8Array([9, 10, 11, 12]));
+  assert.equal(packets[2].timestampUs, 40000);
+  assert.deepEqual(packets[3].data, new Uint8Array([13, 14, 15, 16]));
+  assert.ok(maxSliceBytes <= 256 * 1024);
+});
+
+test("WAVE_FORMAT_EXTENSIBLE (0xFFFE) 48 kHz 24-bit stereo PCM and 32-bit float WAV stream through runStreamingDecode without WebCodecs", async () => {
+  const { parseWavHeader } = await import(demuxerUrl);
+  const { runStreamingDecode, WebCodecsUnsupportedError } = await import(decodeEngineUrl);
+
+  const buildExtensibleWav = ({ subFormatTag, sampleRate, channels, bitsPerSample, frames }) => {
+    const bytesPerSample = bitsPerSample / 8;
+    const blockAlign = bytesPerSample * channels;
+    const dataSize = frames * blockAlign;
+    const fmtSize = 40;
+    const buf = new ArrayBuffer(12 + 8 + fmtSize + 8 + dataSize);
+    const u8 = new Uint8Array(buf);
+    const v = new DataView(buf);
+    u8.set(new TextEncoder().encode("RIFF"), 0);
+    v.setUint32(4, buf.byteLength - 8, true);
+    u8.set(new TextEncoder().encode("WAVE"), 8);
+    u8.set(new TextEncoder().encode("fmt "), 12);
+    v.setUint32(16, fmtSize, true);
+    v.setUint16(20, 0xfffe, true); // WAVE_FORMAT_EXTENSIBLE
+    v.setUint16(22, channels, true);
+    v.setUint32(24, sampleRate, true);
+    v.setUint32(28, sampleRate * blockAlign, true);
+    v.setUint16(32, blockAlign, true);
+    v.setUint16(34, bitsPerSample, true);
+    v.setUint16(36, 22, true); // cbSize
+    v.setUint16(38, bitsPerSample, true); // wValidBitsPerSample
+    v.setUint32(40, channels === 2 ? 3 : 4, true); // dwChannelMask
+    // SubFormat GUID: {0000xxxx-0000-0010-8000-00aa00389b71}
+    v.setUint16(44, subFormatTag, true);
+    u8.set(
+      [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+      46,
+    );
+    u8.set(new TextEncoder().encode("data"), 60);
+    v.setUint32(64, dataSize, true);
+
+    const dataStart = 68;
+    for (let f = 0; f < frames; f++) {
+      const sample = Math.sin((2 * Math.PI * 440 * f) / sampleRate) * 0.5;
+      for (let c = 0; c < channels; c++) {
+        const o = dataStart + f * blockAlign + c * bytesPerSample;
+        if (subFormatTag === 3 && bitsPerSample === 32) {
+          v.setFloat32(o, sample, true);
+        } else if (bitsPerSample === 24) {
+          const int24 = Math.round(sample * 8388607);
+          u8[o] = int24 & 0xff;
+          u8[o + 1] = (int24 >> 8) & 0xff;
+          u8[o + 2] = (int24 >> 16) & 0xff;
+        }
+      }
+    }
+    return u8;
+  };
+
+  // 1. 48 kHz 24-bit stereo PCM (0xFFFE, SubFormat 0x0001)
+  const pcm24Bytes = buildExtensibleWav({
+    subFormatTag: 1,
+    sampleRate: 48000,
+    channels: 2,
+    bitsPerSample: 24,
+    frames: 48000, // 1 second
+  });
+  const pcm24File = makeSliceableFile(pcm24Bytes, "recorder-24bit.wav", "audio/wav");
+  const header24 = await parseWavHeader(pcm24File);
+  assert.ok(header24);
+  assert.equal(header24.audioFormat, 0xfffe);
+  assert.equal(header24.subFormat, 1);
+  assert.equal(header24.bitsPerSample, 24);
+
+  const chunks24 = [];
+  for await (const c of runStreamingDecode(pcm24File, {
+    AudioDecoderCtor: undefined,
+    EncodedAudioChunkCtor: undefined,
+  })) {
+    chunks24.push(c);
+  }
+  assert.equal(chunks24.length, 1);
+  assert.equal(chunks24[0].pcm.byteLength, 16000 * 2);
+
+  // 2. 48 kHz 32-bit mono IEEE float (0xFFFE, SubFormat 0x0003)
+  const float32Bytes = buildExtensibleWav({
+    subFormatTag: 3,
+    sampleRate: 48000,
+    channels: 1,
+    bitsPerSample: 32,
+    frames: 24000, // 0.5 second
+  });
+  const float32File = makeSliceableFile(float32Bytes, "float32.wav", "audio/wav");
+  const chunks32 = [];
+  for await (const c of runStreamingDecode(float32File, {
+    AudioDecoderCtor: undefined,
+    EncodedAudioChunkCtor: undefined,
+  })) {
+    chunks32.push(c);
+  }
+  assert.equal(chunks32.length, 1);
+  assert.equal(chunks32[0].pcm.byteLength, 8000 * 2);
+
+  // 3. Unsupported SubFormat (e.g. ADPCM 0x0002) must NOT stream as raw PCM
+  const unsupportedBytes = buildExtensibleWav({
+    subFormatTag: 2,
+    sampleRate: 48000,
+    channels: 2,
+    bitsPerSample: 24,
+    frames: 480,
+  });
+  const unsupportedFile = makeSliceableFile(unsupportedBytes, "adpcm.wav", "audio/wav");
+  await assert.rejects(async () => {
+    for await (const chunk of runStreamingDecode(unsupportedFile, {
+      AudioDecoderCtor: undefined,
+      EncodedAudioChunkCtor: undefined,
+    })) {
+      assert.fail(`unexpected chunk emitted: ${chunk.pcm.byteLength}`);
+    }
+  }, WebCodecsUnsupportedError);
+});
+
+test("openOggDemuxer skips non-Opus multiplexed serials, multi-page OpusTags, and granule === -1 without timestamp overflow", async () => {
+  const { openOggDemuxer } = await import(demuxerUrl);
+
+  const makeOggPage = ({ headerType, granuleLo, granuleHi, serial, seq, segments, body }) => {
+    const out = new Uint8Array(27 + segments.length + body.length);
+    const v = new DataView(out.buffer);
+    out.set(new TextEncoder().encode("OggS"), 0);
+    out[4] = 0; // version
+    out[5] = headerType;
+    v.setUint32(6, granuleLo >>> 0, true);
+    v.setUint32(10, granuleHi >>> 0, true);
+    v.setUint32(14, serial >>> 0, true);
+    v.setUint32(18, seq >>> 0, true);
+    v.setUint32(22, 0, true); // crc (unchecked)
+    out[26] = segments.length;
+    out.set(segments, 27);
+    out.set(body, 27 + segments.length);
+    return out;
+  };
+
+  const VIDEO_SERIAL = 0x11223344;
+  const OPUS_SERIAL = 0x55667788;
+
+  // BOS page 0: non-Opus video track
+  const videoBosBody = joinBytes(new Uint8Array([0x80]), new TextEncoder().encode("theora-header-data"));
+  const p0 = makeOggPage({
+    headerType: 0x02,
+    granuleLo: 0,
+    granuleHi: 0,
+    serial: VIDEO_SERIAL,
+    seq: 0,
+    segments: [videoBosBody.length],
+    body: videoBosBody,
+  });
+
+  // BOS page 1: OpusHead (2 channels, preSkip 312)
+  const opusHead = new Uint8Array(19);
+  opusHead.set(new TextEncoder().encode("OpusHead"), 0);
+  opusHead[8] = 1;
+  opusHead[9] = 2;
+  new DataView(opusHead.buffer).setUint16(10, 312, true);
+  const p1 = makeOggPage({
+    headerType: 0x02,
+    granuleLo: 0,
+    granuleHi: 0,
+    serial: OPUS_SERIAL,
+    seq: 0,
+    segments: [opusHead.length],
+    body: opusHead,
+  });
+
+  // Multi-page OpusTags spanning 3 pages (pages 2, 3, 4) with granule = -1 on continuation pages
+  const tagsPart1 = new Uint8Array(255);
+  tagsPart1.set(new TextEncoder().encode("OpusTags"), 0);
+  const tagsPart2 = new Uint8Array(255).fill(0x41);
+  const tagsPart3 = new Uint8Array(20).fill(0x42);
+
+  const p2 = makeOggPage({
+    headerType: 0x00,
+    granuleLo: 0xffffffff,
+    granuleHi: 0xffffffff,
+    serial: OPUS_SERIAL,
+    seq: 1,
+    segments: [255],
+    body: tagsPart1,
+  });
+  const p3 = makeOggPage({
+    headerType: 0x01,
+    granuleLo: 0xffffffff,
+    granuleHi: 0xffffffff,
+    serial: OPUS_SERIAL,
+    seq: 2,
+    segments: [255],
+    body: tagsPart2,
+  });
+  // Interleaved video data page that must be skipped
+  const pVideoData = makeOggPage({
+    headerType: 0x00,
+    granuleLo: 999999,
+    granuleHi: 0,
+    serial: VIDEO_SERIAL,
+    seq: 1,
+    segments: [6],
+    body: new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
+  });
+  const p4 = makeOggPage({
+    headerType: 0x01,
+    granuleLo: 0,
+    granuleHi: 0,
+    serial: OPUS_SERIAL,
+    seq: 3,
+    segments: [20],
+    body: tagsPart3,
+  });
+
+  // Audio packet 1 on page with granule = 960 (20 ms)
+  const audio1 = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+  const p5 = makeOggPage({
+    headerType: 0x00,
+    granuleLo: 960,
+    granuleHi: 0,
+    serial: OPUS_SERIAL,
+    seq: 4,
+    segments: [audio1.length],
+    body: audio1,
+  });
+
+  // Audio packet 2 completing on a page with granule === -1 (0xFFFFFFFFFFFFFFFF)
+  const audio2 = new Uint8Array([0x50, 0x60, 0x70]);
+  const p6 = makeOggPage({
+    headerType: 0x00,
+    granuleLo: 0xffffffff,
+    granuleHi: 0xffffffff,
+    serial: OPUS_SERIAL,
+    seq: 5,
+    segments: [audio2.length],
+    body: audio2,
+  });
+
+  // Audio packet 3 on final EOS page with granule = 2880 (60 ms)
+  const audio3 = new Uint8Array([0x80, 0x90]);
+  const p7 = makeOggPage({
+    headerType: 0x04,
+    granuleLo: 2880,
+    granuleHi: 0,
+    serial: OPUS_SERIAL,
+    seq: 6,
+    segments: [audio3.length],
+    body: audio3,
+  });
+
+  const oggBytes = joinBytes(p0, p1, p2, p3, pVideoData, p4, p5, p6, p7);
+  const oggFile = makeSliceableFile(oggBytes, "multiplexed.ogg", "audio/ogg");
+
+  const probed = await probeMediaDuration(oggFile, { disableHtmlAudioFallback: true });
+  assert.equal(probed.container, "ogg");
+  assert.equal(probed.sampleRate, 48000);
+  assert.equal(probed.numberOfChannels, 2);
+  assert.ok(
+    probed.durationSeconds !== undefined && Math.abs(probed.durationSeconds - (2880 - 312) / 48000) < 1e-6,
+    "probeOgg should compute duration from Opus serial final granule",
+  );
+
+  const demuxer = await openOggDemuxer(oggFile);
+  assert.ok(demuxer, "multiplexed Ogg Opus should open");
+  assert.equal(demuxer.config.codec, "opus");
+  assert.equal(demuxer.config.numberOfChannels, 2);
+
+  const packets = [];
+  for await (const pkt of demuxer.packets()) packets.push(pkt);
+  assert.equal(packets.length, 3, "must emit only the 3 Opus audio packets");
+  assert.deepEqual(packets[0].data, audio1);
+  assert.equal(packets[0].timestampUs, 20000);
+  assert.deepEqual(packets[1].data, audio2);
+  assert.equal(Number.isSafeInteger(packets[1].timestampUs), true);
+  assert.equal(packets[1].timestampUs, 40000, "granule -1 must not overflow timestampUs");
+  assert.deepEqual(packets[2].data, audio3);
+  assert.equal(packets[2].timestampUs, 60000);
+});
+
+test("openWebmDemuxer demuxes 50,000 synthetic frames in linear time without per-element carry copies", async () => {
+  const { openWebmDemuxer } = await import(demuxerUrl);
+
+  const ebmlVintSize = (n) => {
+    if (n < 0x7f) return new Uint8Array([0x80 | n]);
+    if (n < 0x3fff) return new Uint8Array([0x40 | (n >> 8), n & 0xff]);
+    if (n < 0x1fffff) return new Uint8Array([0x20 | (n >> 16), (n >> 8) & 0xff, n & 0xff]);
+    return new Uint8Array([0x10 | (n >>> 24), (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  };
+  const ebmlElem = (idBytes, body) =>
+    joinBytes(new Uint8Array(idBytes), ebmlVintSize(body.length), body);
+
+  const ebmlHeader = ebmlElem([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array([0x42, 0x86, 0x81, 0x01]));
+  const info = ebmlElem(
+    [0x15, 0x49, 0xa9, 0x66],
+    ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])), // 1,000,000 ns
+  );
+  const trackEntry = ebmlElem(
+    [0xae],
+    joinBytes(
+      ebmlElem([0xd7], new Uint8Array([1])), // TrackNumber = 1
+      ebmlElem([0x83], new Uint8Array([2])), // TrackType = 2 (audio)
+      ebmlElem([0x86], new TextEncoder().encode("A_OPUS")),
+    ),
+  );
+  const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], trackEntry);
+
+  const runWebmDemux = async (frameCount) => {
+    // Each SimpleBlock: 0xA3 + size(0x88 = 8 bytes) + trackVint(0x81) + relTc(2) + flags(0x80) + 4-byte payload = 10 bytes
+    const blockSize = 10;
+    const clusterTsElem = ebmlElem([0xe7], new Uint8Array([0]));
+    const clusterBody = new Uint8Array(clusterTsElem.length + frameCount * blockSize);
+    clusterBody.set(clusterTsElem, 0);
+    let pos = clusterTsElem.length;
+    for (let i = 0; i < frameCount; i++) {
+      clusterBody[pos++] = 0xa3;
+      clusterBody[pos++] = 0x88; // 8 bytes payload
+      clusterBody[pos++] = 0x81; // track 1
+      const relTc = i & 0x7fff;
+      clusterBody[pos++] = (relTc >> 8) & 0xff;
+      clusterBody[pos++] = relTc & 0xff;
+      clusterBody[pos++] = 0x80; // keyframe, no lacing
+      clusterBody[pos++] = i & 0xff;
+      clusterBody[pos++] = (i >> 8) & 0xff;
+      clusterBody[pos++] = 0xaa;
+      clusterBody[pos++] = 0x55;
+    }
+    const cluster = ebmlElem([0x1f, 0x43, 0xb6, 0x75], clusterBody);
+    const segmentBody = joinBytes(info, tracks, cluster);
+    const webmBytes = joinBytes(ebmlHeader, ebmlElem([0x18, 0x53, 0x80, 0x67], segmentBody));
+
+    const file = makeSliceableFile(webmBytes, "long-lecture.webm", "audio/webm");
+    const demuxer = await openWebmDemuxer(file);
+    assert.ok(demuxer);
+
+    const t0 = performance.now();
+    let count = 0;
+    let lastTs = -1;
+    for await (const pkt of demuxer.packets()) {
+      count++;
+      lastTs = pkt.timestampUs;
+    }
+    return { count, lastTs, elapsedMs: performance.now() - t0 };
+  };
+
+  const small = await runWebmDemux(5_000);
+  const large = await runWebmDemux(50_000);
+
+  assert.equal(small.count, 5_000);
+  assert.equal(large.count, 50_000);
+  assert.equal(large.lastTs, ((50_000 - 1) & 0x7fff) * 1000);
+  assert.ok(
+    large.elapsedMs < 1500,
+    `50,000-frame WebM demux took ${large.elapsedMs.toFixed(1)} ms (expected linear time < 1500 ms)`,
+  );
+  // 10x more frames must scale roughly linearly (quadratic carry.slice would be ~100x)
+  const scaleRatio = large.elapsedMs / Math.max(1, small.elapsedMs);
+  assert.ok(
+    scaleRatio < 25,
+    `50k/5k WebM demux scaling ratio ${scaleRatio.toFixed(1)}x indicates non-linear copying`,
+  );
+});
+
+test("unknown-duration WebM and fragmented MP4 exceeding fallback byte ceiling reject before file.arrayBuffer() or decodeAudioData()", async () => {
+  // 1. Unknown-duration WebM (no Duration element in EBML Info), virtual 16 MiB (> 8 MiB ceiling for 512 MiB PCM)
+  const webmHeader = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01,
+    0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  ]);
+  let webmArrayBufferCalled = false;
+  let webmDecodeCalled = false;
+  let webmCtxClosed = false;
+
+  const oversizedWebm = {
+    name: "mediarecorder-2h.webm",
+    size: 16 * 1024 * 1024,
+    type: "audio/webm",
+    slice(start = 0, end = 16 * 1024 * 1024) {
+      const len = Math.min(end - start, webmHeader.length);
+      const buf = new Uint8Array(Math.max(0, len));
+      if (start < webmHeader.length) {
+        buf.set(webmHeader.subarray(start, Math.min(end, webmHeader.length)), 0);
+      }
+      return { async arrayBuffer() { return buf.buffer; } };
+    },
+    async arrayBuffer() {
+      webmArrayBufferCalled = true;
+      throw new Error("file.arrayBuffer() must not be called for oversized unknown-duration WebM");
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(oversizedWebm, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            webmDecodeCalled = true;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {
+            webmCtxClosed = true;
+          }
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webmArrayBufferCalled, false);
+  assert.equal(webmDecodeCalled, false);
+  assert.equal(webmCtxClosed, true);
+
+  // 2. Unknown-duration fragmented MP4 (mvhd duration = 0), virtual 16 MiB
+  const ftyp = makeBox("ftyp", new TextEncoder().encode("iso5\x00\x00\x02\x00iso5"));
+  const mvhdBody = new Uint8Array(96);
+  new DataView(mvhdBody.buffer).setUint32(8, 1000, false);
+  new DataView(mvhdBody.buffer).setUint32(12, 0, false); // unknown duration
+  const fmp4Prefix = joinBytes(ftyp, makeBox("moov", makeFullBox("mvhd", 0, 0, mvhdBody)));
+
+  let fmp4ArrayBufferCalled = false;
+  let fmp4DecodeCalled = false;
+  const oversizedFmp4 = {
+    name: "obs-fragmented.mp4",
+    size: 16 * 1024 * 1024,
+    type: "video/mp4",
+    slice(start = 0, end = 16 * 1024 * 1024) {
+      const sliceEnd = Math.min(end, fmp4Prefix.length);
+      const sub = start < sliceEnd ? fmp4Prefix.slice(start, sliceEnd) : new Uint8Array(0);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+    async arrayBuffer() {
+      fmp4ArrayBufferCalled = true;
+      throw new Error("file.arrayBuffer() must not be called for oversized unknown-duration fMP4");
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(oversizedFmp4, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            fmp4DecodeCalled = true;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(fmp4ArrayBufferCalled, false);
+  assert.equal(fmp4DecodeCalled, false);
+});
+
 test("runStreamingDecode drains backpressure via dequeue without mid-stream flush() across addEventListener, ondequeue, and fallback mocks", async () => {
   const frameCount = 40;
   const frameBytes = buildMp3CbrFrame(9, 1); // 384 bytes
@@ -7790,3 +8687,1230 @@ test("runRecordsMediaImport still enforces saveRetry.maxAttempts for persistent 
     env.restore();
   }
 });
+
+test("openMp4Demuxer honors implicit base-data-offset from preceding video traf in video-first fMP4 (omit_tfhd_offset)", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+
+  const makeTkhd = (trackId) => {
+    const body = new Uint8Array(80);
+    new DataView(body.buffer).setUint32(8, trackId, false);
+    return makeFullBox("tkhd", 0, 3, body);
+  };
+  const makeMdhd = (timescale) => {
+    const body = new Uint8Array(20);
+    new DataView(body.buffer).setUint32(8, timescale, false);
+    return makeFullBox("mdhd", 0, 0, body);
+  };
+  const makeHdlr = (handlerType) => {
+    const body = new Uint8Array(20);
+    body.set(new TextEncoder().encode(handlerType), 4);
+    return makeFullBox("hdlr", 0, 0, body);
+  };
+  const makeTrex = (trackId, defaultDuration, defaultSize) => {
+    const body = new Uint8Array(20);
+    const v = new DataView(body.buffer);
+    v.setUint32(0, trackId, false);
+    v.setUint32(4, 1, false);
+    v.setUint32(8, defaultDuration, false);
+    v.setUint32(12, defaultSize, false);
+    return makeFullBox("trex", 0, 0, body);
+  };
+
+  // Video track (track_ID = 1) precedes audio track (track_ID = 2)
+  const videoStsdEntry = new Uint8Array(86);
+  new DataView(videoStsdEntry.buffer).setUint32(0, videoStsdEntry.length, false);
+  videoStsdEntry.set(new TextEncoder().encode("avc1"), 4);
+  const videoTrak = makeBox(
+    "trak",
+    joinBytes(
+      makeTkhd(1),
+      makeBox(
+        "mdia",
+        joinBytes(
+          makeMdhd(30000),
+          makeHdlr("vide"),
+          makeBox(
+            "minf",
+            makeBox(
+              "stbl",
+              joinBytes(
+                makeFullBox("stsd", 0, 0, joinBytes(new Uint8Array([0, 0, 0, 1]), videoStsdEntry)),
+                makeFullBox("stsz", 0, 0, new Uint8Array(8)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  const asc = new Uint8Array([0x11, 0x90]); // AAC-LC 48 kHz stereo
+  const esdsPayload = new Uint8Array([
+    0x03, 21, 0x00, 0x01, 0x00,
+    0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x05, 2, asc[0], asc[1],
+  ]);
+  const audioEntryBody = new Uint8Array(28);
+  const aev = new DataView(audioEntryBody.buffer);
+  aev.setUint16(16, 2, false);
+  aev.setUint32(24, 48000 << 16, false);
+  const mp4aEntry = makeBox(
+    "mp4a",
+    joinBytes(audioEntryBody, makeFullBox("esds", 0, 0, esdsPayload)),
+  );
+  const audioTrak = makeBox(
+    "trak",
+    joinBytes(
+      makeTkhd(2),
+      makeBox(
+        "mdia",
+        joinBytes(
+          makeMdhd(48000),
+          makeHdlr("soun"),
+          makeBox(
+            "minf",
+            makeBox(
+              "stbl",
+              joinBytes(
+                makeFullBox("stsd", 0, 0, joinBytes(new Uint8Array([0, 0, 0, 1]), mp4aEntry)),
+                makeFullBox("stsz", 0, 0, new Uint8Array(8)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  const ftyp = makeBox("ftyp", new TextEncoder().encode("iso5\x00\x00\x02\x00iso5mp41"));
+  const mvex = makeBox("mvex", joinBytes(makeTrex(1, 1000, 500), makeTrex(2, 1024, 0)));
+  const moov = makeBox("moov", joinBytes(videoTrak, audioTrak, mvex));
+
+  // Fragment 1: FFmpeg -movflags +empty_moov+omit_tfhd_offset+frag_keyframe layout
+  // Video traf (track 1): tfhd flags 0x38 (no base-data-offset, no default-base-is-moof) -> implicit base = moofStart
+  //   trun flags 0x201 (data-offset + sample-size): 2 video samples (1000 + 677 = 1677 bytes)
+  // Audio traf (track 2): tfhd flags 0x38 (no base-data-offset, no default-base-is-moof) -> implicit base = prevTrafDataEnd
+  //   trun flags 0x201 (data-offset = 0, sample-size): 3 audio packets immediately following video bytes in mdat
+  const videoBytes1 = new Uint8Array(1677).fill(0xee);
+  const audioPkt1 = new Uint8Array([0xa1, 0xa2, 0xa3, 0xa4, 0xa5]);
+  const audioPkt2 = new Uint8Array([0xb1, 0xb2, 0xb3, 0xb4]);
+  const audioPkt3 = new Uint8Array([0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6]);
+
+  const buildTfhd0x38 = (trackId, defaultDur, defaultSize, defaultFlags = 0) => {
+    const body = new Uint8Array(16);
+    const v = new DataView(body.buffer);
+    v.setUint32(0, trackId, false);
+    v.setUint32(4, defaultDur, false);
+    v.setUint32(8, defaultSize, false);
+    v.setUint32(12, defaultFlags, false);
+    return makeFullBox("tfhd", 0, 0x000038, body);
+  };
+  const buildTrunSizes = (dataOffset, sizes) => {
+    const body = new Uint8Array(8 + sizes.length * 4);
+    const v = new DataView(body.buffer);
+    v.setUint32(0, sizes.length, false);
+    v.setInt32(4, dataOffset, false);
+    for (let i = 0; i < sizes.length; i++) {
+      v.setUint32(8 + i * 4, sizes[i], false);
+    }
+    return makeFullBox("trun", 0, 0x000201, body);
+  };
+
+  const mfhd1 = makeFullBox("mfhd", 0, 0, new Uint8Array([0, 0, 0, 1]));
+  const audioTfdt1 = makeFullBox("tfdt", 0, 0, new Uint8Array([0, 0, 0, 0]));
+  const audioTraf1 = makeBox(
+    "traf",
+    joinBytes(
+      buildTfhd0x38(2, 1024, 0),
+      audioTfdt1,
+      // FFmpeg emits data_offset = 0 on audio trun because implicit base is end of video traf!
+      buildTrunSizes(0, [audioPkt1.length, audioPkt2.length, audioPkt3.length]),
+    ),
+  );
+  const videoTfhd1 = buildTfhd0x38(1, 1000, 0);
+  const videoTrunPlaceholder = buildTrunSizes(0, [1000, 677]);
+  const moof1Size =
+    8 +
+    mfhd1.length +
+    (8 + videoTfhd1.length + videoTrunPlaceholder.length) +
+    audioTraf1.length;
+  const videoTraf1 = makeBox(
+    "traf",
+    joinBytes(videoTfhd1, buildTrunSizes(moof1Size + 8, [1000, 677])),
+  );
+  const moof1 = makeBox("moof", joinBytes(mfhd1, videoTraf1, audioTraf1));
+  assert.equal(moof1.length, moof1Size);
+  const mdat1 = makeBox("mdat", joinBytes(videoBytes1, audioPkt1, audioPkt2, audioPkt3));
+
+  // Fragment 2: Video traf relies on trex defaultSampleSize (500 bytes x 2 = 1000 bytes, no trun sample sizes),
+  // followed by audio traf with default-base-is-moof (0x020000) and explicit moof-relative data_offset.
+  const videoBytes2 = new Uint8Array(1000).fill(0xdd);
+  const audioPkt4 = new Uint8Array([0xd1, 0xd2, 0xd3, 0xd4, 0xd5]);
+  const mfhd2 = makeFullBox("mfhd", 0, 0, new Uint8Array([0, 0, 0, 2]));
+  const videoTfhd2 = makeFullBox("tfhd", 0, 0x000000, new Uint8Array([0, 0, 0, 1])); // uses trex defaultSampleSize=500
+  const videoTrun2Placeholder = makeFullBox("trun", 0, 0x000001, new Uint8Array([0, 0, 0, 2, 0, 0, 0, 0]));
+  const audioTfhd2 = makeFullBox("tfhd", 0, 0x020008, new Uint8Array([0, 0, 0, 2, 0, 0, 4, 0])); // default-base-is-moof + defaultDur=1024
+  const audioTrun2Placeholder = buildTrunSizes(0, [audioPkt4.length]);
+  const moof2Size =
+    8 +
+    mfhd2.length +
+    (8 + videoTfhd2.length + videoTrun2Placeholder.length) +
+    (8 + audioTfhd2.length + audioTrun2Placeholder.length);
+  const videoTrun2Body = new Uint8Array(8);
+  new DataView(videoTrun2Body.buffer).setUint32(0, 2, false);
+  new DataView(videoTrun2Body.buffer).setInt32(4, moof2Size + 8, false);
+  const videoTraf2 = makeBox("traf", joinBytes(videoTfhd2, makeFullBox("trun", 0, 0x000001, videoTrun2Body)));
+  const audioTraf2 = makeBox("traf", joinBytes(audioTfhd2, buildTrunSizes(moof2Size + 8 + videoBytes2.length, [audioPkt4.length])));
+  const moof2 = makeBox("moof", joinBytes(mfhd2, videoTraf2, audioTraf2));
+  assert.equal(moof2.length, moof2Size);
+  const mdat2 = makeBox("mdat", joinBytes(videoBytes2, audioPkt4));
+
+  const fmp4Bytes = joinBytes(ftyp, moov, moof1, mdat1, moof2, mdat2);
+  const fmp4File = makeSliceableFile(fmp4Bytes, "video-first-omit-tfhd-offset.mp4", "video/mp4");
+
+  const demuxer = await openMp4Demuxer(fmp4File);
+  assert.ok(demuxer, "video-first fMP4 must open");
+  assert.equal(demuxer.config.codec, "mp4a.40.2");
+
+  const packets = [];
+  for await (const pkt of demuxer.packets()) {
+    packets.push(pkt);
+  }
+  assert.equal(packets.length, 4, "must extract all 4 audio packets across both fragments");
+  assert.deepEqual(packets[0].data, audioPkt1, "packet 0 must come from mdat after video bytes, not moof header");
+  assert.deepEqual(packets[1].data, audioPkt2);
+  assert.deepEqual(packets[2].data, audioPkt3);
+  assert.deepEqual(packets[3].data, audioPkt4, "default-base-is-moof traf must still resolve relative to moofStart");
+});
+
+test("openOggDemuxer decodes chained Opus/Ogg logical streams (2 x 51 packets) and rejects incompatible chaining", async () => {
+  const { openOggDemuxer, scanContainerDecodedBounds } = await import(demuxerUrl);
+
+  const makeOggPage = ({ headerType, granuleLo, granuleHi, serial, seq, segments, body }) => {
+    const out = new Uint8Array(27 + segments.length + body.length);
+    const v = new DataView(out.buffer);
+    out.set(new TextEncoder().encode("OggS"), 0);
+    out[4] = 0;
+    out[5] = headerType;
+    v.setUint32(6, granuleLo >>> 0, true);
+    v.setUint32(10, granuleHi >>> 0, true);
+    v.setUint32(14, serial >>> 0, true);
+    v.setUint32(18, seq >>> 0, true);
+    v.setUint32(22, 0, true);
+    out[26] = segments.length;
+    out.set(segments, 27);
+    out.set(body, 27 + segments.length);
+    return out;
+  };
+
+  const buildOneSecondOpusLogicalStream = (serial, channels, tagByte) => {
+    const pages = [];
+    const opusHead = new Uint8Array(19);
+    opusHead.set(new TextEncoder().encode("OpusHead"), 0);
+    opusHead[8] = 1;
+    opusHead[9] = channels;
+    new DataView(opusHead.buffer).setUint16(10, 312, true); // preSkip
+    pages.push(
+      makeOggPage({
+        headerType: 0x02, // BOS
+        granuleLo: 0,
+        granuleHi: 0,
+        serial,
+        seq: 0,
+        segments: [opusHead.length],
+        body: opusHead,
+      }),
+    );
+
+    const opusTags = new TextEncoder().encode("OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00");
+    pages.push(
+      makeOggPage({
+        headerType: 0x00,
+        granuleLo: 0,
+        granuleHi: 0,
+        serial,
+        seq: 1,
+        segments: [opusTags.length],
+        body: opusTags,
+      }),
+    );
+
+    // 51 Opus 20ms packets (TOC 0xFC = CELT 48 kHz 20ms 1-frame) -> ~1.02s
+    const totalPackets = 51;
+    let seq = 2;
+    for (let i = 0; i < totalPackets; i++) {
+      const pkt = new Uint8Array([0xfc, tagByte, i & 0xff, 0x55]);
+      const isLast = i === totalPackets - 1;
+      pages.push(
+        makeOggPage({
+          headerType: isLast ? 0x04 : 0x00, // EOS on last page
+          granuleLo: (i + 1) * 960,
+          granuleHi: 0,
+          serial,
+          seq: seq++,
+          segments: [pkt.length],
+          body: pkt,
+        }),
+      );
+    }
+    return joinBytes(...pages);
+  };
+
+  // 1. Two consecutive 1-second Opus logical streams with different serials (51 + 51 = 102 packets)
+  const stream1 = buildOneSecondOpusLogicalStream(0x11111111, 2, 0x01);
+  const stream2 = buildOneSecondOpusLogicalStream(0x22222222, 2, 0x02);
+  const chainedBytes = joinBytes(stream1, stream2);
+  const chainedFile = makeSliceableFile(chainedBytes, "chained-2s.ogg", "audio/ogg");
+
+  const probed = await probeMediaDuration(chainedFile, { disableHtmlAudioFallback: true });
+  assert.equal(probed.container, "ogg");
+  assert.equal(
+    probed.durationSeconds,
+    undefined,
+    "probeOgg must not return truncated 1s duration for chained Ogg streams",
+  );
+
+  const demuxer = await openOggDemuxer(chainedFile);
+  assert.ok(demuxer);
+  const packets = [];
+  for await (const pkt of demuxer.packets()) {
+    packets.push(pkt);
+  }
+  assert.equal(packets.length, 102, "must decode all 102/102 packets across both chained streams");
+  assert.equal(packets[0].data[1], 0x01);
+  assert.equal(packets[50].data[1], 0x01);
+  assert.equal(packets[51].data[1], 0x02);
+  assert.equal(packets[101].data[1], 0x02);
+  assert.ok(
+    packets[101].timestampUs >= 2_000_000,
+    `expected monotonic timestamps >= 2.0s, got ${packets[101].timestampUs} us`,
+  );
+  for (let i = 1; i < packets.length; i++) {
+    assert.ok(
+      packets[i].timestampUs >= packets[i - 1].timestampUs,
+      `timestamp regressed at packet ${i}: ${packets[i].timestampUs} < ${packets[i - 1].timestampUs}`,
+    );
+  }
+
+  const bounds = await scanContainerDecodedBounds(chainedFile, {
+    maxDurationSeconds: 10,
+    maxFloat32Bytes: 16 * 1024 * 1024,
+  });
+  assert.ok(bounds);
+  assert.equal(bounds.exceeded, null);
+  assert.ok(bounds.durationSeconds >= 2.0, `expected >= 2.0s scanned duration, got ${bounds.durationSeconds}`);
+
+  // 2. Incompatible chained stream (channel count changes 2 -> 1) must explicitly reject
+  const mismatchedBytes = joinBytes(
+    buildOneSecondOpusLogicalStream(0x33333333, 2, 0x01),
+    buildOneSecondOpusLogicalStream(0x44444444, 1, 0x02),
+  );
+  const mismatchedFile = makeSliceableFile(mismatchedBytes, "chained-mismatch.ogg", "audio/ogg");
+  const mismatchedDemuxer = await openOggDemuxer(mismatchedFile);
+  assert.ok(mismatchedDemuxer);
+  await assert.rejects(async () => {
+    for await (const pkt of mismatchedDemuxer.packets()) {
+      assert.ok(pkt.data.length > 0);
+    }
+  }, /Unsupported chained Ogg Opus/);
+});
+
+test("unknown-duration 25-min 24 kbps Opus WebM (-live 1), resampling, multi-channel, and unbounded containers reject before arrayBuffer() or decodeAudioData()", async () => {
+  const ebmlVintSize = (n) => {
+    if (n < 0x7f) return new Uint8Array([0x80 | n]);
+    if (n < 0x3fff) return new Uint8Array([0x40 | (n >> 8), n & 0xff]);
+    if (n < 0x1fffff) return new Uint8Array([0x20 | (n >> 16), (n >> 8) & 0xff, n & 0xff]);
+    return new Uint8Array([0x10 | (n >>> 24), (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  };
+  const ebmlElem = (idBytes, body) =>
+    joinBytes(new Uint8Array(idBytes), ebmlVintSize(body.length), body);
+
+  // Build a real-structure unknown-duration WebM (-live 1: unknown Segment size, no Info.Duration)
+  // with 20 ms CBR Opus SimpleBlocks (TOC 0xFC = 48 kHz CELT 20 ms 1-frame).
+  const buildLiveOpusWebmFile = ({
+    name,
+    durationSeconds,
+    channels = 2,
+    payloadBytes = 60, // 24 kbps @ 20 ms = 60 bytes/packet -> ~4.97 MB for 25 min
+  }) => {
+    const ebmlHeader = ebmlElem([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array([0x42, 0x86, 0x81, 0x01]));
+    const info = ebmlElem(
+      [0x15, 0x49, 0xa9, 0x66],
+      ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])), // 1 ms TimestampScale, NO Duration
+    );
+    const opusHead = new Uint8Array(19);
+    opusHead.set(new TextEncoder().encode("OpusHead"), 0);
+    opusHead[8] = 1;
+    opusHead[9] = channels;
+    const srFloat = new Uint8Array(4);
+    new DataView(srFloat.buffer).setFloat32(0, 48000, false);
+    const audioSettings = ebmlElem(
+      [0xe1],
+      joinBytes(
+        ebmlElem([0xb5], srFloat),
+        ebmlElem([0x9f], new Uint8Array([channels])),
+      ),
+    );
+    const trackEntry = ebmlElem(
+      [0xae],
+      joinBytes(
+        ebmlElem([0xd7], new Uint8Array([1])),
+        ebmlElem([0x83], new Uint8Array([2])),
+        ebmlElem([0x86], new TextEncoder().encode("A_OPUS")),
+        ebmlElem([0x63, 0xa2], opusHead),
+        audioSettings,
+      ),
+    );
+    const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], trackEntry);
+    const segUnknownHeader = new Uint8Array([
+      0x18, 0x53, 0x80, 0x67,
+      0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // unknown size (-live 1)
+    ]);
+    const prefix = joinBytes(ebmlHeader, segUnknownHeader, info, tracks);
+
+    // 1 Cluster per second (50 x 20ms frames per cluster)
+    const framesPerCluster = 50;
+    const blockPayloadSize = 4 + payloadBytes; // trackVint(1) + relTc(2) + flags(1) + opusPacket
+    const blockSize = 1 + ebmlVintSize(blockPayloadSize).length + blockPayloadSize;
+    const totalClusters = Math.ceil(durationSeconds);
+    const clusterTsLen = 1 + 1 + 4; // 0xE7 + 0x84 + 4-byte uint32 timestamp
+    const clusterBodyLen = clusterTsLen + framesPerCluster * blockSize;
+    const clusterHeaderLen = 4 + ebmlVintSize(clusterBodyLen).length;
+    const clusterLen = clusterHeaderLen + clusterBodyLen;
+    const totalSize = prefix.length + totalClusters * clusterLen;
+
+    // Pre-build a reusable cluster template for fast virtual range reads
+    const clusterTemplate = new Uint8Array(clusterLen);
+    clusterTemplate.set([0x1f, 0x43, 0xb6, 0x75], 0);
+    clusterTemplate.set(ebmlVintSize(clusterBodyLen), 4);
+    clusterTemplate[clusterHeaderLen] = 0xe7;
+    clusterTemplate[clusterHeaderLen + 1] = 0x84; // 4-byte cluster timestamp
+    let p = clusterHeaderLen + clusterTsLen;
+    const blockSizeVint = ebmlVintSize(blockPayloadSize);
+    for (let f = 0; f < framesPerCluster; f++) {
+      clusterTemplate[p++] = 0xa3; // SimpleBlock
+      clusterTemplate.set(blockSizeVint, p);
+      p += blockSizeVint.length;
+      clusterTemplate[p++] = 0x81; // Track 1
+      const relTc = f * 20;
+      clusterTemplate[p++] = (relTc >> 8) & 0xff;
+      clusterTemplate[p++] = relTc & 0xff;
+      clusterTemplate[p++] = 0x80; // keyframe, no lacing
+      clusterTemplate[p++] = 0xfc; // Opus TOC: 48 kHz CELT 20 ms 1-frame
+      p += payloadBytes - 1;
+    }
+
+    let arrayBufferCalls = 0;
+    const file = {
+      name,
+      size: totalSize,
+      type: "audio/webm",
+      slice(start = 0, end = totalSize) {
+        const s = Math.max(0, Math.min(totalSize, start));
+        const e = Math.max(s, Math.min(totalSize, end));
+        const out = new Uint8Array(e - s);
+        let pos = s;
+        let outPos = 0;
+        if (pos < prefix.length) {
+          const take = Math.min(e, prefix.length) - pos;
+          out.set(prefix.subarray(pos, pos + take), outPos);
+          pos += take;
+          outPos += take;
+        }
+        while (pos < e) {
+          const rel = pos - prefix.length;
+          const clusterIdx = Math.floor(rel / clusterLen);
+          const inCluster = rel % clusterLen;
+          const take = Math.min(e - pos, clusterLen - inCluster);
+          const slice = clusterTemplate.slice(inCluster, inCluster + take);
+          // Patch 4-byte big-endian cluster timestamp (clusterIdx * 1000 ms) if overlapped
+          const tsStart = clusterHeaderLen + 2;
+          const tsMs = clusterIdx * 1000;
+          for (let b = 0; b < 4; b++) {
+            const byteIdx = tsStart + b;
+            if (byteIdx >= inCluster && byteIdx < inCluster + take) {
+              slice[byteIdx - inCluster] = (tsMs >>> ((3 - b) * 8)) & 0xff;
+            }
+          }
+          out.set(slice, outPos);
+          pos += take;
+          outPos += take;
+        }
+        return { async arrayBuffer() { return out.buffer; } };
+      },
+      async arrayBuffer() {
+        arrayBufferCalls++;
+        const full = await this.slice(0, totalSize).arrayBuffer();
+        return full;
+      },
+      getArrayBufferCalls: () => arrayBufferCalls,
+    };
+    return file;
+  };
+
+  // 1. 25-minute (1500s) 48 kHz stereo 24 kbps CBR Opus WebM (-live 1):
+  //    ~4.97 MB compressed (< 8 MiB old 64x ceiling!), but decodes to 576,000,000 Float32 bytes (> 512 MiB).
+  const webm25Min = buildLiveOpusWebmFile({
+    name: "live-25min-24kbps.webm",
+    durationSeconds: 1500,
+    channels: 2,
+    payloadBytes: 60,
+  });
+  assert.ok(
+    webm25Min.size > 4_500_000 && webm25Min.size < 5_500_000,
+    `expected ~4.97 MB file, got ${webm25Min.size} bytes`,
+  );
+  let decodeCalls25Min = 0;
+  let closeCalls25Min = 0;
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(webm25Min, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            decodeCalls25Min++;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {
+            closeCalls25Min++;
+          }
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webm25Min.getArrayBufferCalls(), 0, "must not call file.arrayBuffer() on 25-min 24 kbps WebM");
+  assert.equal(decodeCalls25Min, 0, "must not call decodeAudioData() on 25-min 24 kbps WebM");
+  assert.equal(closeCalls25Min, 1, "must close AudioContext on pre-decode rejection");
+
+  // 2. Resampling guard: 12-min (720s) 48 kHz stereo WebM fits in 512 MiB at 48 kHz (276 MB),
+  //    but exceeds 512 MiB when AudioContext resamples to 96 kHz (553 MB).
+  const webm12Min = buildLiveOpusWebmFile({
+    name: "live-12min-96k-ctx.webm",
+    durationSeconds: 720,
+    channels: 2,
+    payloadBytes: 60,
+  });
+  let decodeCalls96k = 0;
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(webm12Min, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 96000;
+          async decodeAudioData() {
+            decodeCalls96k++;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webm12Min.getArrayBufferCalls(), 0);
+  assert.equal(decodeCalls96k, 0);
+
+  // 3. Multi-channel guard: 9-min (540s) 48 kHz 6-channel (5.1) WebM decodes to 622 MB Float32 (> 512 MiB).
+  const webm9Min6Ch = buildLiveOpusWebmFile({
+    name: "live-9min-6ch.webm",
+    durationSeconds: 540,
+    channels: 6,
+    payloadBytes: 90,
+  });
+  let decodeCalls6Ch = 0;
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(webm9Min6Ch, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            decodeCalls6Ch++;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webm9Min6Ch.getArrayBufferCalls(), 0);
+  assert.equal(decodeCalls6Ch, 0);
+
+  // 4. Short 2-second unknown-duration Opus WebM (-live 1) passes bounded check and decodes normally
+  const webm2Sec = buildLiveOpusWebmFile({
+    name: "live-2sec.webm",
+    durationSeconds: 2,
+    channels: 2,
+    payloadBytes: 60,
+  });
+  let decodeCalls2Sec = 0;
+  const ok2Sec = await decodeAndResampleMedia(webm2Sec, {
+    disableHtmlAudioFallback: true,
+    AudioContextCtor: class {
+      sampleRate = 48000;
+      async decodeAudioData() {
+        decodeCalls2Sec++;
+        return { duration: 2, length: 96000, sampleRate: 48000, numberOfChannels: 2 };
+      }
+      async close() {}
+    },
+    OfflineAudioContextCtor: class {
+      constructor(_ch, len) {
+        this._len = len;
+        this.destination = {};
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      async startRendering() {
+        return { getChannelData: () => new Float32Array(this._len) };
+      }
+    },
+  });
+  assert.equal(webm2Sec.getArrayBufferCalls(), 1);
+  assert.equal(decodeCalls2Sec, 1);
+  assert.equal(ok2Sec.durationSeconds, 2);
+
+  // 5. Unbounded container (> 64 KiB Ogg Vorbis with no tail granule -> openOggDemuxer returns null)
+  //    must decline whole-file fallback before calling arrayBuffer() or decodeAudioData()
+  const vorbisBos = new Uint8Array(64);
+  vorbisBos.set(new TextEncoder().encode("OggS"), 0);
+  vorbisBos[5] = 0x02;
+  vorbisBos[26] = 1;
+  vorbisBos[27] = 30;
+  vorbisBos[28] = 0x01;
+  vorbisBos.set(new TextEncoder().encode("vorbis"), 29);
+  vorbisBos[39] = 2; // channels
+  new DataView(vorbisBos.buffer).setUint32(40, 48000, true);
+  let vorbisArrayBufferCalls = 0;
+  let vorbisDecodeCalls = 0;
+  const unboundedVorbis = {
+    name: "unbounded-vorbis.ogg",
+    size: 512 * 1024,
+    type: "audio/ogg",
+    slice(start = 0, end = 512 * 1024) {
+      const sub = start < vorbisBos.length ? vorbisBos.slice(start, Math.min(end, vorbisBos.length)) : new Uint8Array(0);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+    async arrayBuffer() {
+      vorbisArrayBufferCalls++;
+      throw new Error("file.arrayBuffer() must not be called when no bound can be established");
+    },
+  };
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(unboundedVorbis, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            vorbisDecodeCalls++;
+            throw new Error("decodeAudioData() must not be called");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(vorbisArrayBufferCalls, 0);
+  assert.equal(vorbisDecodeCalls, 0);
+});
+
+test("openMp4Demuxer and probeMediaDuration handle mixed MP4 (initial moov samples + subsequent moof fragments)", async () => {
+  const { openMp4Demuxer } = await import(demuxerUrl);
+  const joinBytes = (...parts) => {
+    const total = parts.reduce((acc, p) => acc + p.length, 0);
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) {
+      out.set(p, pos);
+      pos += p.length;
+    }
+    return out;
+  };
+  const makeBox = (type, payload) => {
+    const out = new Uint8Array(8 + payload.length);
+    new DataView(out.buffer).setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+  };
+  const makeFullBox = (type, version, flags, payload) => {
+    const body = new Uint8Array(4 + payload.length);
+    body[0] = version;
+    body[1] = (flags >> 16) & 0xff;
+    body[2] = (flags >> 8) & 0xff;
+    body[3] = flags & 0xff;
+    body.set(payload, 4);
+    return makeBox(type, body);
+  };
+  const makeTkhd = (trackId) => {
+    const body = new Uint8Array(80);
+    new DataView(body.buffer).setUint32(8, trackId, false);
+    return makeFullBox("tkhd", 0, 3, body);
+  };
+  const makeMdhd = (timescale, duration) => {
+    const body = new Uint8Array(20);
+    const v = new DataView(body.buffer);
+    v.setUint32(8, timescale, false);
+    v.setUint32(12, duration, false);
+    return makeFullBox("mdhd", 0, 0, body);
+  };
+  const makeHdlr = (handlerType) => {
+    const body = new Uint8Array(20);
+    for (let i = 0; i < 4; i++) body[4 + i] = handlerType.charCodeAt(i);
+    return makeFullBox("hdlr", 0, 0, body);
+  };
+  const makeTrex = (trackId, defaultDuration, defaultSize) => {
+    const body = new Uint8Array(20);
+    const v = new DataView(body.buffer);
+    v.setUint32(0, trackId, false);
+    v.setUint32(4, 1, false);
+    v.setUint32(8, defaultDuration, false);
+    v.setUint32(12, defaultSize, false);
+    return makeFullBox("trex", 0, 0, body);
+  };
+  const makeTfdt = (baseDecodeTime) => {
+    const body = new Uint8Array(4);
+    new DataView(body.buffer).setUint32(0, baseDecodeTime, false);
+    return makeFullBox("tfdt", 0, 0, body);
+  };
+  const makeTfhd = (trackId, flags, defaultDuration) => {
+    const hasDefaultDur = (flags & 0x000008) !== 0;
+    const body = new Uint8Array(4 + (hasDefaultDur ? 4 : 0));
+    const v = new DataView(body.buffer);
+    v.setUint32(0, trackId, false);
+    if (hasDefaultDur) v.setUint32(4, defaultDuration, false);
+    return makeFullBox("tfhd", 0, flags, body);
+  };
+  const makeTrun = (dataOffset, sizes, durations) => {
+    const hasDur = Array.isArray(durations);
+    const flags = 0x000201 | (hasDur ? 0x000100 : 0);
+    const stride = hasDur ? 8 : 4;
+    const body = new Uint8Array(8 + sizes.length * stride);
+    const v = new DataView(body.buffer);
+    v.setUint32(0, sizes.length, false);
+    v.setInt32(4, dataOffset, false);
+    for (let i = 0; i < sizes.length; i++) {
+      let off = 8 + i * stride;
+      if (hasDur) {
+        v.setUint32(off, durations[i], false);
+        off += 4;
+      }
+      v.setUint32(off, sizes[i], false);
+    }
+    return makeFullBox("trun", 0, flags, body);
+  };
+
+  // Mirror FFmpeg: ffmpeg -f lavfi -i "anullsrc=r=48000:cl=stereo:d=4" -c:a aac -frag_duration 1000000 mixed.mp4
+  // without empty_moov:
+  //   - Initial moov holds 47 AAC frames (47 * 1024 = 48128 ticks = 1.002667 s)
+  //   - Subsequent 3 moof/mdat fragments hold 47 + 47 + 48 = 142 frames (total 189 packets)
+  //   - Final frame has duration 512 ticks -> total 193024 / 48000 = 4.021333 s
+  const timescale = 48000;
+  const totalPackets = 189;
+  const expectedPayloads = Array.from({ length: totalPackets }, (_, i) => {
+    const len = 6 + (i % 5);
+    const pkt = new Uint8Array(len);
+    pkt[0] = 0xde;
+    pkt[1] = i & 0xff;
+    pkt[2] = (i >> 8) & 0xff;
+    for (let j = 3; j < len; j++) pkt[j] = (i * 7 + j) & 0xff;
+    return pkt;
+  });
+
+  const moovCount = 47;
+  const frag1Count = 47;
+  const frag2Count = 47;
+  const frag3Count = 48;
+
+  const moovPackets = expectedPayloads.slice(0, moovCount);
+  const frag1Packets = expectedPayloads.slice(moovCount, moovCount + frag1Count);
+  const frag2Packets = expectedPayloads.slice(
+    moovCount + frag1Count,
+    moovCount + frag1Count + frag2Count,
+  );
+  const frag3Packets = expectedPayloads.slice(moovCount + frag1Count + frag2Count);
+
+  const asc = new Uint8Array([0x11, 0x90]); // AAC-LC 48 kHz stereo
+  const esdsPayload = new Uint8Array([
+    0x03, 21, 0x00, 0x01, 0x00,
+    0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x05, 2, asc[0], asc[1],
+  ]);
+  const audioEntryBody = new Uint8Array(28);
+  const aev = new DataView(audioEntryBody.buffer);
+  aev.setUint16(16, 2, false);
+  aev.setUint32(24, timescale << 16, false);
+  const mp4aEntry = makeBox(
+    "mp4a",
+    joinBytes(audioEntryBody, makeFullBox("esds", 0, 0, esdsPayload)),
+  );
+
+  // Build stts (47 x 1024), stsc (1 chunk of 47 samples), stsz (47 sizes)
+  const sttsBody = new Uint8Array(12);
+  new DataView(sttsBody.buffer).setUint32(0, 1, false);
+  new DataView(sttsBody.buffer).setUint32(4, moovCount, false);
+  new DataView(sttsBody.buffer).setUint32(8, 1024, false);
+  const stscBody = new Uint8Array(16);
+  new DataView(stscBody.buffer).setUint32(0, 1, false);
+  new DataView(stscBody.buffer).setUint32(4, 1, false);
+  new DataView(stscBody.buffer).setUint32(8, moovCount, false);
+  new DataView(stscBody.buffer).setUint32(12, 1, false);
+  const stszBody = new Uint8Array(8 + moovCount * 4);
+  const stszView = new DataView(stszBody.buffer);
+  stszView.setUint32(0, 0, false);
+  stszView.setUint32(4, moovCount, false);
+  for (let i = 0; i < moovCount; i++) {
+    stszView.setUint32(8 + i * 4, moovPackets[i].length, false);
+  }
+
+  const mvhdBody = new Uint8Array(96);
+  // mvhd reports only the initial moov duration (1.002667 s -> 1003 ms) as FFmpeg does without empty_moov
+  new DataView(mvhdBody.buffer).setUint32(8, 1000, false);
+  new DataView(mvhdBody.buffer).setUint32(12, 1003, false);
+  const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+  const ftyp = makeBox("ftyp", new TextEncoder().encode("iso5\x00\x00\x02\x00iso5mp41"));
+
+  const buildMixedMp4 = (includeMvex) => {
+    const buildMoovWithOffset = (mdatPayloadOffset) => {
+      const stcoBody = new Uint8Array(8);
+      new DataView(stcoBody.buffer).setUint32(0, 1, false);
+      new DataView(stcoBody.buffer).setUint32(4, mdatPayloadOffset, false);
+
+      const audioTrak = makeBox(
+        "trak",
+        joinBytes(
+          makeTkhd(1),
+          makeBox(
+            "mdia",
+            joinBytes(
+              makeMdhd(timescale, moovCount * 1024),
+              makeHdlr("soun"),
+              makeBox(
+                "minf",
+                makeBox(
+                  "stbl",
+                  joinBytes(
+                    makeFullBox("stsd", 0, 0, joinBytes(new Uint8Array([0, 0, 0, 1]), mp4aEntry)),
+                    makeFullBox("stts", 0, 0, sttsBody),
+                    makeFullBox("stsc", 0, 0, stscBody),
+                    makeFullBox("stsz", 0, 0, stszBody),
+                    makeFullBox("stco", 0, 0, stcoBody),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      const children = [mvhd, audioTrak];
+      if (includeMvex) {
+        children.push(makeBox("mvex", makeTrex(1, 1024, 0)));
+      }
+      return makeBox("moov", joinBytes(...children));
+    };
+
+    const placeholderMoov = buildMoovWithOffset(0);
+    const initialMdatPayloadOffset = ftyp.length + placeholderMoov.length + 8;
+    const moov = buildMoovWithOffset(initialMdatPayloadOffset);
+    const initialMdat = makeBox("mdat", joinBytes(...moovPackets));
+
+    const buildFragment = (seqNum, pkts, { baseDecodeTime, durations }) => {
+      const mfhd = makeFullBox("mfhd", 0, 0, new Uint8Array([0, 0, 0, seqNum]));
+      const tfhd = makeTfhd(1, 0x020008, 1024); // default-base-is-moof + default-sample-duration
+      const sizes = pkts.map((p) => p.length);
+      const makeMoof = (dataOffset) => {
+        const trafParts = [tfhd];
+        if (baseDecodeTime !== undefined) {
+          trafParts.push(makeTfdt(baseDecodeTime));
+        }
+        trafParts.push(makeTrun(dataOffset, sizes, durations));
+        return makeBox("moof", joinBytes(mfhd, makeBox("traf", joinBytes(...trafParts))));
+      };
+      const placeholder = makeMoof(0);
+      const moof = makeMoof(placeholder.length + 8);
+      const mdat = makeBox("mdat", joinBytes(...pkts));
+      return joinBytes(moof, mdat);
+    };
+
+    const frag1 = buildFragment(1, frag1Packets, { baseDecodeTime: 47 * 1024 });
+    // Fragment 2 omits tfdt to verify monotonic continuation from Fragment 1
+    const frag2 = buildFragment(2, frag2Packets, {});
+    // Fragment 3 includes per-sample durations with a 512-tick trailing frame (total 193024 / 48000 = 4.021333 s)
+    const frag3Durations = Array.from({ length: frag3Count }, (_, i) =>
+      i === frag3Count - 1 ? 512 : 1024,
+    );
+    const frag3 = buildFragment(3, frag3Packets, {
+      baseDecodeTime: (47 + 47 + 47) * 1024,
+      durations: frag3Durations,
+    });
+
+    return joinBytes(ftyp, moov, initialMdat, frag1, frag2, frag3);
+  };
+
+  const makeSliceableFile = (bytes, name, type) => ({
+    name,
+    type,
+    size: bytes.length,
+    slice(start = 0, end = bytes.length) {
+      const sub = bytes.slice(start, end);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+    async arrayBuffer() {
+      return bytes.slice().buffer;
+    },
+  });
+
+  for (const includeMvex of [true, false]) {
+    const bytes = buildMixedMp4(includeMvex);
+    const file = makeSliceableFile(
+      bytes,
+      includeMvex ? "mixed.mp4" : "mixed-no-mvex.mp4",
+      "video/mp4",
+    );
+
+    const probed = await probeMediaDuration(file, { disableHtmlAudioFallback: true });
+    assert.equal(probed.container, "mp4");
+    assert.equal(typeof probed.durationSeconds, "number");
+    assert.ok(
+      Math.abs(probed.durationSeconds - 193024 / 48000) < 1e-6,
+      `expected ~4.021333 s (193024/48000), got ${probed.durationSeconds} (includeMvex=${includeMvex})`,
+    );
+
+    const demuxer = await openMp4Demuxer(file);
+    assert.ok(demuxer, `mixed MP4 must open (includeMvex=${includeMvex})`);
+
+    const emitted = [];
+    for await (const pkt of demuxer.packets()) {
+      emitted.push(pkt);
+    }
+    assert.equal(
+      emitted.length,
+      totalPackets,
+      `expected all ${totalPackets} packets (47 moov + 142 moof), got ${emitted.length} (includeMvex=${includeMvex})`,
+    );
+
+    for (let i = 0; i < totalPackets; i++) {
+      assert.deepEqual(emitted[i].data, expectedPayloads[i], `payload mismatch at packet ${i}`);
+      if (i > 0) {
+        assert.ok(
+          emitted[i].timestampUs > emitted[i - 1].timestampUs,
+          `timestamps must increase monotonically at packet ${i}`,
+        );
+      }
+    }
+
+    assert.equal(emitted[0].timestampUs, 0);
+    assert.equal(emitted[46].timestampUs, Math.round((46 * 1024 / timescale) * 1_000_000));
+    assert.equal(emitted[47].timestampUs, Math.round((47 * 1024 / timescale) * 1_000_000));
+    assert.equal(emitted[94].timestampUs, Math.round((94 * 1024 / timescale) * 1_000_000));
+    assert.equal(emitted[188].timestampUs, Math.round((188 * 1024 / timescale) * 1_000_000));
+    assert.equal(emitted[188].durationUs, Math.round((512 / timescale) * 1_000_000));
+  }
+});
+
+test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count containers reject pre-decode with 0 arrayBuffer/decodeAudioData calls", async () => {
+  const { probeMediaDuration, openMp4Demuxer } = await import(demuxerUrl);
+
+  const timescale = 48000;
+  const totalPackets = 22501; // 480.021333 s at 1024 samples/packet -> 552,984,576 Float32 bytes (> 512 MiB)
+  const packetsPerFrag = 469; // 47 * 469 + 458 = 22,501 (48 fragments ~ 10s each, matching -frag_duration 10000000)
+  const payloadBytesPerPacket = 4;
+
+  const buildFragmented51Mp4 = ({ stsdChannels, ascBytes }) => {
+    const ftyp = makeBox(
+      "ftyp",
+      new TextEncoder().encode("iso5\x00\x00\x02\x00iso5iso6mp41"),
+    );
+
+    const mvhdBody = new Uint8Array(96);
+    const mvhdView = new DataView(mvhdBody.buffer);
+    mvhdView.setUint32(8, 1000, false);
+    mvhdView.setUint32(12, 0, false); // empty_moov: unknown duration in mvhd
+    const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+
+    const tkhdBody = new Uint8Array(80);
+    new DataView(tkhdBody.buffer).setUint32(8, 1, false); // track_ID = 1
+    const tkhd = makeFullBox("tkhd", 0, 3, tkhdBody);
+
+    const mdhdBody = new Uint8Array(20);
+    const mdhdView = new DataView(mdhdBody.buffer);
+    mdhdView.setUint32(8, timescale, false);
+    mdhdView.setUint32(12, 0, false);
+    const mdhd = makeFullBox("mdhd", 0, 0, mdhdBody);
+
+    const hdlrBody = new Uint8Array(25);
+    hdlrBody.set(new TextEncoder().encode("soun"), 4);
+    const hdlr = makeFullBox("hdlr", 0, 0, hdlrBody);
+
+    // esds with AudioSpecificConfig (e.g. [0x11, 0xb0] = AAC-LC 48 kHz 5.1/6ch)
+    const dsi = new Uint8Array([0x05, ascBytes.length, ...ascBytes]);
+    const dcdBody = new Uint8Array(13);
+    dcdBody[0] = 0x40;
+    const dcd = joinBytes(new Uint8Array([0x04, dcdBody.length + dsi.length]), dcdBody, dsi);
+    const esDesc = joinBytes(
+      new Uint8Array([0x03, 3 + dcd.length, 0x00, 0x01, 0x00]),
+      dcd,
+    );
+    const esds = makeFullBox("esds", 0, 0, esDesc);
+
+    const entryHdr = new Uint8Array(28);
+    const entryView = new DataView(entryHdr.buffer);
+    entryView.setUint16(6, 1, false);
+    entryView.setUint16(16, stsdChannels, false);
+    entryView.setUint16(18, 16, false);
+    entryView.setUint32(24, timescale << 16, false);
+    const stsd = makeFullBox(
+      "stsd",
+      0,
+      0,
+      new Uint8Array([0, 0, 0, 1]),
+      makeBox("mp4a", entryHdr, esds),
+    );
+
+    const stts = makeFullBox("stts", 0, 0, new Uint8Array([0, 0, 0, 0]));
+    const stsc = makeFullBox("stsc", 0, 0, new Uint8Array([0, 0, 0, 0]));
+    const stsz = makeFullBox("stsz", 0, 0, new Uint8Array(8)); // sampleCount = 0 (empty_moov)
+    const stco = makeFullBox("stco", 0, 0, new Uint8Array([0, 0, 0, 0]));
+
+    const stbl = makeBox("stbl", stsd, stts, stsc, stsz, stco);
+    const minf = makeBox("minf", stbl);
+    const mdia = makeBox("mdia", mdhd, hdlr, minf);
+    const trak = makeBox("trak", tkhd, mdia);
+
+    // mvex -> trex with defaultSampleDuration = 1024, defaultSampleSize = 4
+    const trexBody = new Uint8Array(20);
+    const trexView = new DataView(trexBody.buffer);
+    trexView.setUint32(0, 1, false); // track_ID = 1
+    trexView.setUint32(4, 1, false); // default_sample_description_index
+    trexView.setUint32(8, 1024, false); // default_sample_duration
+    trexView.setUint32(12, payloadBytesPerPacket, false); // default_sample_size
+    const mvex = makeBox("mvex", makeFullBox("trex", 0, 0, trexBody));
+    const moov = makeBox("moov", mvhd, trak, mvex);
+
+    const fragments = [];
+    let remaining = totalPackets;
+    let seqNum = 1;
+    let baseDecodeTime = 0;
+    while (remaining > 0) {
+      const count = Math.min(packetsPerFrag, remaining);
+      remaining -= count;
+
+      const mfhdBody = new Uint8Array(4);
+      new DataView(mfhdBody.buffer).setUint32(0, seqNum++, false);
+      const mfhd = makeFullBox("mfhd", 0, 0, mfhdBody);
+
+      // tfhd: track_ID = 1, default-base-is-moof (0x020000)
+      const tfhdBody = new Uint8Array(4);
+      new DataView(tfhdBody.buffer).setUint32(0, 1, false);
+      const tfhd = makeFullBox("tfhd", 0, 0x020000, tfhdBody);
+
+      const tfdtBody = new Uint8Array(8);
+      new DataView(tfdtBody.buffer).setBigUint64(0, BigInt(baseDecodeTime), false);
+      const tfdt = makeFullBox("tfdt", 1, 0, tfdtBody);
+
+      // trun: data-offset-present (0x000001), uses trex defaults for duration & size
+      const buildTrun = (dataOffset) => {
+        const body = new Uint8Array(8);
+        const view = new DataView(body.buffer);
+        view.setUint32(0, count, false);
+        view.setInt32(4, dataOffset, false);
+        return makeFullBox("trun", 0, 0x000001, body);
+      };
+
+      const dummyMoof = makeBox("moof", mfhd, makeBox("traf", tfhd, tfdt, buildTrun(0)));
+      const moof = makeBox("moof", mfhd, makeBox("traf", tfhd, tfdt, buildTrun(dummyMoof.length + 8)));
+      const mdat = makeBox("mdat", new Uint8Array(count * payloadBytesPerPacket));
+      fragments.push(moof, mdat);
+      baseDecodeTime += count * 1024;
+    }
+
+    return joinBytes(ftyp, moov, ...fragments);
+  };
+
+  // Test both stsd.channelcount=6 and ISO BMFF stsd.channelcount=2 with 5.1 esds (0x11 0xb0)
+  for (const stsdChannels of [6, 2]) {
+    const bytes = buildFragmented51Mp4({
+      stsdChannels,
+      ascBytes: new Uint8Array([0x11, 0xb0]), // AAC-LC, 48 kHz, channelConfiguration=6 (5.1)
+    });
+
+    let arrayBufferCalls = 0;
+    let decodeAudioDataCalls = 0;
+    const file = {
+      name: `six-stsd${stsdChannels}.mp4`,
+      type: "video/mp4",
+      size: bytes.length,
+      slice(start = 0, end = bytes.length) {
+        const sub = bytes.slice(start, end);
+        return { async arrayBuffer() { return sub.buffer; } };
+      },
+      async arrayBuffer() {
+        arrayBufferCalls++;
+        return bytes.slice().buffer;
+      },
+    };
+
+    const probed = await probeMediaDuration(file, { disableHtmlAudioFallback: true });
+    assert.equal(probed.container, "mp4");
+    assert.equal(probed.sampleRate, 48000, `probeMp4 must report 48 kHz (stsdChannels=${stsdChannels})`);
+    assert.equal(probed.numberOfChannels, 6, `probeMp4 must report 6 channels for 5.1 (stsdChannels=${stsdChannels})`);
+    assert.ok(
+      Math.abs((probed.durationSeconds ?? 0) - (totalPackets * 1024) / timescale) < 1e-6,
+      `expected ~480.021333 s, got ${probed.durationSeconds}`,
+    );
+
+    const demuxer = await openMp4Demuxer(file);
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.numberOfChannels, 6);
+    assert.equal(demuxer.config.sampleRate, 48000);
+
+    await assert.rejects(
+      () =>
+        decodeAndResampleMedia(file, {
+          disableHtmlAudioFallback: true,
+          AudioContextCtor: class {
+            sampleRate = 48000;
+            async decodeAudioData() {
+              decodeAudioDataCalls++;
+              throw new Error("decodeAudioData() must not be called for 8-min 5.1 MP4");
+            }
+            async close() {}
+          },
+          OfflineAudioContextCtor: class {},
+        }),
+      /内存/,
+    );
+    assert.equal(arrayBufferCalls, 0, `file.arrayBuffer() must not be called (stsdChannels=${stsdChannels})`);
+    assert.equal(decodeAudioDataCalls, 0, `decodeAudioData() must not be called (stsdChannels=${stsdChannels})`);
+  }
+
+  // Also verify defense-in-depth when probed duration is known WITHOUT numberOfChannels/sampleRate
+  // (e.g. a 5.1 WebM with EBML Info Duration, where probeWebm omits channel count):
+  // decodeAndRenderWithWebAudio must NOT assume stereo and must still run bounded scanning.
+  const ebmlVint = (value) => {
+    if (value < 0x7f) return new Uint8Array([0x80 | value]);
+    if (value < 0x3fff) return new Uint8Array([0x40 | (value >> 8), value & 0xff]);
+    if (value < 0x1fffff) {
+      return new Uint8Array([0x20 | (value >> 16), (value >> 8) & 0xff, value & 0xff]);
+    }
+    return new Uint8Array([
+      0x10 | (value >>> 24),
+      (value >>> 16) & 0xff,
+      (value >>> 8) & 0xff,
+      value & 0xff,
+    ]);
+  };
+  const ebmlElem = (idBytes, payload) =>
+    joinBytes(new Uint8Array(idBytes), ebmlVint(payload.length), payload);
+
+  const ebmlHeader = ebmlElem([0x1a, 0x45, 0xdf, 0xa3], ebmlElem([0x42, 0x86], new Uint8Array([1])));
+  const durationBuf = new Uint8Array(8);
+  new DataView(durationBuf.buffer).setFloat64(0, 480000, false); // 480 s in 1 ms ticks
+  const info = ebmlElem(
+    [0x15, 0x49, 0xa9, 0x66],
+    joinBytes(
+      ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])), // 1,000,000 ns
+      ebmlElem([0x44, 0x89], durationBuf), // known duration = 480 s (stereo would be ~184 MiB < 512 MiB!)
+    ),
+  );
+  const opusHead51 = new Uint8Array(19);
+  opusHead51.set(new TextEncoder().encode("OpusHead"), 0);
+  opusHead51[8] = 1;
+  opusHead51[9] = 6; // 5.1 (6 channels)
+  new DataView(opusHead51.buffer).setUint32(12, 48000, true);
+  const freqBuf = new Uint8Array(4);
+  new DataView(freqBuf.buffer).setFloat32(0, 48000, false);
+  const trackEntry = ebmlElem(
+    [0xae],
+    joinBytes(
+      ebmlElem([0xd7], new Uint8Array([1])),
+      ebmlElem([0x83], new Uint8Array([2])),
+      ebmlElem([0x86], new TextEncoder().encode("A_OPUS")),
+      ebmlElem([0x63, 0xa2], opusHead51),
+      ebmlElem([0xe1], joinBytes(ebmlElem([0xb5], freqBuf), ebmlElem([0x9f], new Uint8Array([6])))),
+    ),
+  );
+  const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], trackEntry);
+
+  // Build 48 clusters x 500 x 20ms Opus packets = 480 s of 5.1 audio (~553 MiB Float32 > 512 MiB)
+  const webmClusters = [];
+  for (let c = 0; c < 48; c++) {
+    const clusterTimeMs = c * 10000;
+    const tcBytes = new Uint8Array([
+      (clusterTimeMs >>> 24) & 0xff,
+      (clusterTimeMs >>> 16) & 0xff,
+      (clusterTimeMs >>> 8) & 0xff,
+      clusterTimeMs & 0xff,
+    ]);
+    const tcElem = ebmlElem([0xe7], tcBytes);
+    const blockCount = 500;
+    const blockSize = 7; // 0xa3 + vint(5) + track(0x81) + relTc(2) + flags(1) + toc(0xf8 = 20ms Opus)
+    const clusterBody = new Uint8Array(tcElem.length + blockCount * blockSize);
+    clusterBody.set(tcElem, 0);
+    let pos = tcElem.length;
+    for (let i = 0; i < blockCount; i++) {
+      const relTc = i * 20;
+      clusterBody[pos++] = 0xa3;
+      clusterBody[pos++] = 0x85; // 5 bytes
+      clusterBody[pos++] = 0x81; // track 1
+      clusterBody[pos++] = (relTc >> 8) & 0xff;
+      clusterBody[pos++] = relTc & 0xff;
+      clusterBody[pos++] = 0x80; // keyframe
+      clusterBody[pos++] = 0xf8; // Opus 20ms 1-frame TOC
+    }
+    webmClusters.push(ebmlElem([0x1f, 0x43, 0xb6, 0x75], clusterBody));
+  }
+  const webm51Bytes = joinBytes(
+    ebmlHeader,
+    ebmlElem([0x18, 0x53, 0x80, 0x67], joinBytes(info, tracks, ...webmClusters)),
+  );
+
+  let webmArrayBufferCalls = 0;
+  let webmDecodeCalls = 0;
+  const webm51File = {
+    name: "eight-min-51.webm",
+    type: "audio/webm",
+    size: webm51Bytes.length,
+    slice(start = 0, end = webm51Bytes.length) {
+      const sub = webm51Bytes.slice(start, end);
+      return { async arrayBuffer() { return sub.buffer; } };
+    },
+    async arrayBuffer() {
+      webmArrayBufferCalls++;
+      return webm51Bytes.slice().buffer;
+    },
+  };
+
+  const webmProbed = await probeMediaDuration(webm51File, { disableHtmlAudioFallback: true });
+  assert.equal(webmProbed.container, "webm");
+  assert.equal(webmProbed.durationSeconds, 480);
+  assert.equal(webmProbed.numberOfChannels, undefined, "probeWebm leaves channel count unknown");
+
+  await assert.rejects(
+    () =>
+      decodeAndResampleMedia(webm51File, {
+        disableHtmlAudioFallback: true,
+        AudioContextCtor: class {
+          sampleRate = 48000;
+          async decodeAudioData() {
+            webmDecodeCalls++;
+            throw new Error("decodeAudioData() must not be called for 8-min 5.1 WebM");
+          }
+          async close() {}
+        },
+        OfflineAudioContextCtor: class {},
+      }),
+    /内存/,
+  );
+  assert.equal(webmArrayBufferCalls, 0, "file.arrayBuffer() must not be called for 8-min 5.1 WebM");
+  assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
+});
+
+
