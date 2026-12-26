@@ -560,6 +560,7 @@ export default function RecordDetail() {
             result.segment.english,
             result.segment.chinese,
             result.cleared_segment_ids,
+            result.segment.translation_group,
           ),
         };
       });
