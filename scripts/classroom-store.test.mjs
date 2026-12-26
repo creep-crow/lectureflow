@@ -5393,6 +5393,112 @@ test("updateSegment dissolves multi-member and single-member groups on empty or 
   }
 });
 
+test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both JS pre-check and SQLite permitted CTE without overwriting chinese", async () => {
+  let injectRace = false;
+  let injectedRace = false;
+  let raceSegId = "";
+  let sqlite;
+  sqlite = await createMigratedDb(undefined, () => {
+    if (injectRace && !injectedRace) {
+      injectedRace = true;
+      sqlite
+        .prepare("UPDATE segments SET english=? WHERE id=?")
+        .run("Never administer the drug.", raceSegId);
+    }
+  });
+  try {
+    const owner = "english-guard-owner";
+    const room = await store.createClassroom(owner, "English Guard Lecture");
+    const segId = crypto.randomUUID();
+    raceSegId = segId;
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 0,
+        english: "Do administer the drug.",
+        chinese: "初译：应该给药。",
+        translation_group: [],
+      },
+    ]);
+
+    // 1. JS pre-check: edit English in D1 (keeping Chinese unchanged), then attempt stale refine.
+    await store.updateSegment(owner, room.id, segId, {
+      english: "Do not administer the drug.",
+      chinese: "初译：应该给药。",
+    });
+    const revBefore = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+
+    await assert.rejects(
+      store.refineTranslations(
+        owner,
+        room.id,
+        [
+          {
+            id: segId,
+            english: "Do administer the drug.",
+            chinese: "初译：应该给药。",
+            translation_group: [],
+          },
+        ],
+        [{ ids: [segId], translation: "过时润色：务必给药。" }],
+      ),
+      (err) => err?.status === 409,
+    );
+
+    const afterPreCheck = sqlite
+      .prepare("SELECT english, chinese FROM segments WHERE id=?")
+      .get(segId);
+    assert.equal(afterPreCheck.english, "Do not administer the drug.");
+    assert.equal(afterPreCheck.chinese, "初译：应该给药。");
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBefore,
+    );
+
+    // 2. SQLite permitted CTE race: mutate s.english after JS pre-check SELECT, right before d1.batch() UPDATE.
+    injectRace = true;
+    try {
+      await assert.rejects(
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: segId,
+              english: "Do not administer the drug.",
+              chinese: "初译：应该给药。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [segId], translation: "并发过时润色：不要给药。" }],
+        ),
+        (err) => err?.status === 409,
+      );
+    } finally {
+      injectRace = false;
+    }
+
+    assert.equal(injectedRace, true);
+    const afterCteRace = sqlite
+      .prepare("SELECT english, chinese FROM segments WHERE id=?")
+      .get(segId);
+    assert.equal(afterCteRace.english, "Never administer the drug.");
+    assert.equal(afterCteRace.chinese, "初译：应该给药。");
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBefore,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("refineTranslations rejects with 409 when English-only updateSegment commits between SELECT and write batch, keeping classroom_search_fts synced on latest English", async () => {
   const sqlite = await createMigratedDb();
   const baseAdapter = activeDb;
@@ -5796,6 +5902,150 @@ test("dissolving a merged group retires follower IDs and rejects delayed replays
     assert.equal(segIdsAfterRace.includes(segD), true);
   } finally {
     activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
+test("0009 legacy DB without retired_segments keeps ordinary reads/writes working but rejects multi-member group dissolution without modifying rows, revision, or FTS", async () => {
+  const files = await migrationFiles();
+  const upTo0009 = files.filter((f) => f.name < "0010_");
+  assert.ok(
+    upTo0009.some((f) => f.name.startsWith("0009_")),
+    "Expected 0009 migration file",
+  );
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0009) await execMigration(sqlite, file.fullPath);
+  const prevDb = activeDb;
+  activeDb = createD1Adapter(sqlite);
+  try {
+    const retiredTable = sqlite
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='retired_segments'",
+      )
+      .get();
+    assert.equal(retiredTable, undefined);
+
+    const owner = "owner-legacy-0009";
+    const room = await store.createClassroom(owner, "Legacy 0009 Classroom");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+
+    // Ordinary legacy ungrouped write works
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法",
+        translation_group: [],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "布拉沃",
+        translation_group: [],
+      },
+    ]);
+
+    // Ordinary legacy grouped write works
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法布拉沃",
+        translation_group: [segA, segB],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+
+    // Ordinary legacy non-dissolving edit on merged group works
+    const edited = await store.updateSegment(owner, room.id, segA, {
+      english: "Alpha Bravo",
+      chinese: "阿尔法与布拉沃",
+    });
+    assert.deepEqual(edited.segment.translation_group, [segA, segB]);
+
+    // Ordinary legacy readClassroom works
+    const before = await store.readClassroom(owner, room.id);
+    assert.deepEqual(before.retired_segment_ids ?? [], []);
+    assert.equal(before.segments.length, 2);
+    const revBefore = before.classroom.segments_revision;
+    const rowsBefore = sqlite
+      .prepare(
+        "SELECT id, seq, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id=? ORDER BY seq",
+      )
+      .all(room.id);
+    const ftsBefore = sqlite
+      .prepare(
+        "SELECT k.source_type, k.source_id, f.content FROM classroom_search_fts_keys k JOIN classroom_search_fts f ON f.rowid=k.doc_id WHERE k.classroom_id=? ORDER BY k.doc_id",
+      )
+      .all(room.id);
+
+    // Clearing translation (empty or whitespace-only) on multi-member group must be rejected
+    // without modifying segments, segments_revision, or FTS when retired_segments is missing.
+    for (const emptyChinese of ["", "   "]) {
+      await assert.rejects(
+        () =>
+          store.updateSegment(owner, room.id, segA, {
+            english: "Alpha Bravo",
+            chinese: emptyChinese,
+            expected_segments_revision: revBefore,
+          }),
+        (err) => err?.status === 503,
+      );
+    }
+
+    const revAfter = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+    assert.equal(revAfter, revBefore);
+
+    const rowsAfter = sqlite
+      .prepare(
+        "SELECT id, seq, english, chinese, translation_group, translation_anchor_id FROM segments WHERE classroom_id=? ORDER BY seq",
+      )
+      .all(room.id);
+    assert.deepEqual(rowsAfter, rowsBefore);
+
+    const ftsAfter = sqlite
+      .prepare(
+        "SELECT k.source_type, k.source_id, f.content FROM classroom_search_fts_keys k JOIN classroom_search_fts f ON f.rowid=k.doc_id WHERE k.classroom_id=? ORDER BY k.doc_id",
+      )
+      .all(room.id);
+    assert.deepEqual(ftsAfter, ftsBefore);
+
+    // Stale replay of B after rejected dissolution must not duplicate Bravo in transcript or FTS
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "布拉沃",
+        translation_group: [],
+      },
+    ]);
+    const afterReplay = await store.readClassroom(owner, room.id);
+    assert.equal(afterReplay.segments.length, 2);
+    const searchBravo = await store.managedClassrooms(
+      owner,
+      false,
+      "Bravo",
+      0,
+      "transcript",
+    );
+    assert.equal(searchBravo.total, 1);
+    assert.equal(searchBravo.classrooms[0].match_count, 1);
+  } finally {
+    activeDb = prevDb;
     sqlite.close();
   }
 });

@@ -1,5 +1,5 @@
 "use client";
-import { useRef, useState } from "react";
+import { memo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   Download,
@@ -12,50 +12,66 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import type {
+  AudioPlaybackError,
+  PlaybackTimeStore,
+} from "@/hooks/use-record-audio-player";
 import { formatTime } from "@/lib/classroom-types";
 import { MEDIA_FILE_ACCEPT } from "@/lib/media-import";
 
+const EMPTY_SUBSCRIBE = () => () => {};
+const ZERO_SNAPSHOT = () => 0;
+
 export type RecordAudioPlayerProps = {
   playing: boolean;
-  currentTimeMs: number;
+  currentTimeMs?: number;
+  playbackTimeStore?: PlaybackTimeStore;
   durationMs: number;
   playbackRate: number;
   sessionCount?: number;
   deleting?: boolean;
+  attaching?: boolean;
   warning?: string | null;
+  playbackError?: AudioPlaybackError | null;
   onDismissWarning?: () => void;
   onTogglePlay: () => void;
+  onRetryPlay?: () => void;
   onSeekMs: (ms: number) => void;
   onSkipSeconds: (deltaSeconds: number) => void;
   onCycleSpeed: () => void;
   onDownload: () => void;
   onDelete: () => void | Promise<void>;
+  onReplaceFile?: (file: File) => void | Promise<void>;
 };
 
-export function RecordAudioPlayer({
-  playing,
+const RecordAudioProgress = memo(function RecordAudioProgress({
   currentTimeMs,
+  playbackTimeStore,
   durationMs,
-  playbackRate,
-  sessionCount = 1,
-  deleting = false,
-  warning,
-  onDismissWarning,
-  onTogglePlay,
+  disabled = false,
   onSeekMs,
-  onSkipSeconds,
-  onCycleSpeed,
-  onDownload,
-  onDelete,
-}: RecordAudioPlayerProps) {
-  const [confirmDelete, setConfirmDelete] = useState(false);
+}: {
+  currentTimeMs?: number;
+  playbackTimeStore?: PlaybackTimeStore;
+  durationMs: number;
+  disabled?: boolean;
+  onSeekMs: (ms: number) => void;
+}) {
+  const subscribedTimeMs = useSyncExternalStore(
+    playbackTimeStore ? playbackTimeStore.subscribe : EMPTY_SUBSCRIBE,
+    playbackTimeStore ? playbackTimeStore.getSnapshot : ZERO_SNAPSHOT,
+    playbackTimeStore ? playbackTimeStore.getServerSnapshot : ZERO_SNAPSHOT,
+  );
+  const effectiveCurrentTimeMs = playbackTimeStore
+    ? subscribedTimeMs
+    : (currentTimeMs ?? 0);
 
   const safeDurationMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
   const safeCurrentMs = Math.max(
     0,
     Math.min(
       safeDurationMs > 0 ? safeDurationMs : Number.MAX_SAFE_INTEGER,
-      Number.isFinite(currentTimeMs) ? currentTimeMs : 0,
+      Number.isFinite(effectiveCurrentTimeMs) ? effectiveCurrentTimeMs : 0,
     ),
   );
   const maxSeconds = safeDurationMs > 0 ? safeDurationMs / 1000 : 0;
@@ -64,28 +80,157 @@ export function RecordAudioPlayer({
     maxSeconds > 0 ? Math.min(100, Math.max(0, (currentSeconds / maxSeconds) * 100)) : 0;
 
   return (
+    <>
+      <span className="record-audio-time is-current" aria-label="当前播放时间">
+        {formatTime(safeCurrentMs)}
+      </span>
+
+      <div className="record-audio-slider-wrap">
+        <input
+          type="range"
+          className="record-audio-slider"
+          min={0}
+          max={maxSeconds > 0 ? maxSeconds : 1}
+          step={0.1}
+          value={maxSeconds > 0 ? currentSeconds : 0}
+          disabled={disabled || maxSeconds <= 0}
+          aria-label="音频播放进度"
+          aria-valuetext={`${formatTime(safeCurrentMs)} / ${formatTime(safeDurationMs)}`}
+          style={{
+            background: `linear-gradient(to right, var(--primary) ${progressPct}%, #c8d5ce ${progressPct}%)`,
+          }}
+          onChange={(e) => {
+            const nextSec = Number(e.target.value);
+            if (Number.isFinite(nextSec)) {
+              onSeekMs(Math.round(nextSec * 1000));
+            }
+          }}
+        />
+      </div>
+
+      <span className="record-audio-time is-total" aria-label="音频总时长">
+        {formatTime(safeDurationMs)}
+      </span>
+    </>
+  );
+});
+
+export const RecordAudioPlayer = memo(function RecordAudioPlayer({
+  playing,
+  currentTimeMs,
+  playbackTimeStore,
+  durationMs,
+  playbackRate,
+  sessionCount = 1,
+  deleting = false,
+  attaching = false,
+  warning,
+  playbackError,
+  onDismissWarning,
+  onTogglePlay,
+  onRetryPlay,
+  onSeekMs,
+  onSkipSeconds,
+  onCycleSpeed,
+  onDownload,
+  onDelete,
+  onReplaceFile,
+}: RecordAudioPlayerProps) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletePending, setDeletePending] = useState(false);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+
+  const isDeleting = deleting || deletePending;
+  const safeDurationMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
+  const maxSeconds = safeDurationMs > 0 ? safeDurationMs / 1000 : 0;
+  const isUnrecoverable = Boolean(playbackError?.fatal);
+  const playbackDisabled = maxSeconds <= 0 || isUnrecoverable;
+  const warningText = warning ?? playbackError?.message ?? null;
+
+  const handleConfirmDelete = async () => {
+    if (isDeleting) return;
+    setDeletePending(true);
+    try {
+      await onDelete();
+    } catch {
+      // Errors are surfaced by onDelete via warning state.
+    } finally {
+      setDeletePending(false);
+      setConfirmDelete(false);
+    }
+  };
+  return (
     <footer
       className="record-audio-player"
       role="region"
       aria-label="课堂音频播放器"
       data-segment-edit-control="true"
     >
-      {warning && (
+      {warningText && (
         <div className="record-audio-warning" role="status">
           <span className="record-audio-warning-copy">
             <AlertTriangle size={14} aria-hidden="true" />
-            {warning}
+            {warningText}
           </span>
-          {onDismissWarning && (
-            <button
-              type="button"
-              className="icon-btn record-audio-warning-close"
-              aria-label="关闭音频提示"
-              onClick={onDismissWarning}
-            >
-              <X size={14} aria-hidden="true" />
-            </button>
-          )}
+          <span className="record-audio-warning-actions">
+            {playbackError?.recovery === "retry" && onRetryPlay && (
+              <button
+                type="button"
+                className="record-audio-warning-action"
+                onClick={onRetryPlay}
+              >
+                重试播放
+              </button>
+            )}
+            {playbackError?.recovery === "replace_or_delete" && (
+              <>
+                {onReplaceFile && (
+                  <>
+                    <input
+                      ref={replaceInputRef}
+                      type="file"
+                      accept={MEDIA_FILE_ACCEPT}
+                      className="sr-only"
+                      aria-label="更换本地音频文件"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) {
+                          void onReplaceFile(file);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="record-audio-warning-action"
+                      disabled={attaching || isDeleting}
+                      onClick={() => replaceInputRef.current?.click()}
+                    >
+                      {attaching ? "正在更换…" : "更换音频"}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="record-audio-warning-action is-danger"
+                  disabled={isDeleting || attaching}
+                  onClick={() => void handleConfirmDelete()}
+                >
+                  {isDeleting ? "删除中…" : "删除录音"}
+                </button>
+              </>
+            )}
+            {onDismissWarning && (
+              <button
+                type="button"
+                className="icon-btn record-audio-warning-close"
+                aria-label="关闭音频提示"
+                onClick={onDismissWarning}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </span>
         </div>
       )}
       <div className="record-audio-player-inner">
@@ -94,6 +239,7 @@ export function RecordAudioPlayer({
           className="record-audio-play-btn"
           aria-label={playing ? "暂停播放" : "开始播放"}
           title={playing ? "暂停 (Space)" : "播放 (Space)"}
+          disabled={playbackDisabled}
           onMouseDown={(e) => {
             if (e.button === 0) e.preventDefault();
           }}
@@ -112,6 +258,7 @@ export function RecordAudioPlayer({
             className="record-audio-skip-btn"
             aria-label="后退 5 秒"
             title="后退 5 秒 (←)"
+            disabled={playbackDisabled}
             onMouseDown={(e) => {
               if (e.button === 0) e.preventDefault();
             }}
@@ -127,6 +274,7 @@ export function RecordAudioPlayer({
             className="record-audio-skip-btn"
             aria-label="前进 5 秒"
             title="前进 5 秒 (→)"
+            disabled={playbackDisabled}
             onMouseDown={(e) => {
               if (e.button === 0) e.preventDefault();
             }}
@@ -139,36 +287,13 @@ export function RecordAudioPlayer({
           </button>
         </div>
 
-        <span className="record-audio-time is-current" aria-label="当前播放时间">
-          {formatTime(safeCurrentMs)}
-        </span>
-
-        <div className="record-audio-slider-wrap">
-          <input
-            type="range"
-            className="record-audio-slider"
-            min={0}
-            max={maxSeconds > 0 ? maxSeconds : 1}
-            step={0.1}
-            value={maxSeconds > 0 ? currentSeconds : 0}
-            disabled={maxSeconds <= 0}
-            aria-label="音频播放进度"
-            aria-valuetext={`${formatTime(safeCurrentMs)} / ${formatTime(safeDurationMs)}`}
-            style={{
-              background: `linear-gradient(to right, var(--primary) ${progressPct}%, #c8d5ce ${progressPct}%)`,
-            }}
-            onChange={(e) => {
-              const nextSec = Number(e.target.value);
-              if (Number.isFinite(nextSec)) {
-                onSeekMs(Math.round(nextSec * 1000));
-              }
-            }}
-          />
-        </div>
-
-        <span className="record-audio-time is-total" aria-label="音频总时长">
-          {formatTime(safeDurationMs)}
-        </span>
+        <RecordAudioProgress
+          currentTimeMs={currentTimeMs}
+          playbackTimeStore={playbackTimeStore}
+          durationMs={durationMs}
+          disabled={playbackDisabled}
+          onSeekMs={onSeekMs}
+        />
 
         <button
           type="button"
@@ -206,18 +331,15 @@ export function RecordAudioPlayer({
             <button
               type="button"
               className="record-audio-confirm-btn"
-              disabled={deleting}
-              onClick={() => {
-                setConfirmDelete(false);
-                void onDelete();
-              }}
+              disabled={isDeleting}
+              onClick={() => void handleConfirmDelete()}
             >
-              {deleting ? "删除中…" : "确认删除"}
+              {isDeleting ? "删除中…" : "确认删除"}
             </button>
             <button
               type="button"
               className="record-audio-cancel-btn"
-              disabled={deleting}
+              disabled={isDeleting}
               onClick={() => setConfirmDelete(false)}
             >
               取消
@@ -229,7 +351,7 @@ export function RecordAudioPlayer({
             className="record-audio-icon-btn is-danger"
             aria-label="删除本地录音"
             title="删除本地录音（保留转写与笔记）"
-            disabled={deleting}
+            disabled={isDeleting}
             onClick={() => setConfirmDelete(true)}
           >
             <Trash2 size={18} aria-hidden="true" />
@@ -238,7 +360,7 @@ export function RecordAudioPlayer({
       </div>
     </footer>
   );
-}
+});
 
 export type MissingAudioPromptProps = {
   attaching?: boolean;

@@ -73,10 +73,10 @@
       "breakpoints": true
     },
     {
-      "idx": 10,
+      "idx": 12,
       "version": "6",
-      "when": 1798200000000,
-      "tag": "0010_retired_segments",
+      "when": 1798400000000,
+      "tag": "0012_retired_segments",
       "breakpoints": true
     }
   ]

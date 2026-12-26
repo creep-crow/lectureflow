@@ -250,6 +250,26 @@ test("buildRetranslateContext separates translated context from untranslated loo
       JSON.stringify(oversizedCtx.lookback).length <=
       11000,
   );
+
+  // Glossary serialized size is subtracted from the shared 11,000-char budget.
+  const largeGlossary = "T".repeat(1024);
+  const glossarySegments = [
+    { id: "g1", offset_ms: 0, english: "A".repeat(5200), chinese: "甲" },
+    { id: "g2", offset_ms: 1000, english: "B".repeat(5200), chinese: "乙" },
+    { id: "g3", offset_ms: 2000, english: "Target", chinese: "目标" },
+  ];
+  const withGlossaryCtx = buildRetranslateContext(
+    glossarySegments,
+    "g3",
+    largeGlossary,
+  );
+  assert.equal(withGlossaryCtx.context, `${"B".repeat(5200)} => 乙`);
+  assert.ok(
+    withGlossaryCtx.context.length +
+      JSON.stringify(withGlossaryCtx.lookback).length +
+      JSON.stringify(largeGlossary).length <=
+      11000,
+  );
 });
 
 test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner, and re-translate action", () => {
@@ -420,6 +440,7 @@ async function createUseSegmentEditorHarness() {
     export function __setHooks(h) { _hooks = h; }
     export function useState(init) { return _hooks.useState(init); }
     export function useRef(init) { return _hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
     export function useCallback(fn) { return fn; }
     export function useEffect(fn, deps) { _hooks.useEffect(fn, deps); }
   `;
@@ -1367,6 +1388,174 @@ test("FastTranslator.invalidate suppresses delayed draft resolution, delayed dra
   } finally {
     translator.dispose();
   }
+});
+
+test("requestSegmentRetranslation forwards trimmed customVocabulary as glossary and omits whitespace-only values", async () => {
+  const captured = [];
+  const captureClientUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `export async function api(path, init) {
+         globalThis.__capturedRetranslateCalls.push({ path, init, body: JSON.parse(init.body) });
+         return { translation: "反向传播计算梯度。" };
+       }`,
+    ).toString("base64");
+  const captureSegmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
+    ['"./classroom-client"', JSON.stringify(captureClientUrl)],
+    ['"./connection-preferences"', JSON.stringify(stubPrefsUrl)],
+    ['"./translation-config"', JSON.stringify(stubConfigUrl)],
+  ]);
+  const { requestSegmentRetranslation } = await import(captureSegmentEditUrl);
+
+  const segments = [
+    { id: "s1", offset_ms: 0, english: "First sentence.", chinese: "第一句。" },
+    { id: "s2", offset_ms: 1000, english: "Backpropagation computes gradients.", chinese: "" },
+  ];
+  const baseSettings = {
+    deepseekKey: "",
+    translationKeys: [],
+    translationModel: "deepseek-chat",
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+
+  globalThis.__capturedRetranslateCalls = captured;
+  try {
+    await requestSegmentRetranslation({
+      classroomId: "cls-1",
+      text: "Backpropagation computes gradients.",
+      segments,
+      segmentId: "s2",
+      settings: {
+        ...baseSettings,
+        customVocabulary: "  backpropagation = 反向传播  ",
+      },
+    });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].path, "/api/translate");
+    assert.equal(captured[0].body.glossary, "backpropagation = 反向传播");
+
+    await requestSegmentRetranslation({
+      classroomId: "cls-1",
+      text: "Backpropagation computes gradients.",
+      segments,
+      segmentId: "s2",
+      settings: {
+        ...baseSettings,
+        customVocabulary: "   \n\t  ",
+      },
+    });
+    assert.equal(captured.length, 2);
+    assert.equal(captured[1].path, "/api/translate");
+    assert.equal("glossary" in captured[1].body, false);
+  } finally {
+    delete globalThis.__capturedRetranslateCalls;
+  }
+});
+
+test("useSegmentEditor triggerRetranslate carries customVocabulary through settings and omits whitespace-only glossary", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const translateBodies = [];
+  setApiHandler(async (path, init) => {
+    const body = JSON.parse(init.body);
+    if (path === "/api/translate") {
+      translateBodies.push(body);
+      return { translation: "反向传播计算梯度。" };
+    }
+    if (init.method === "PATCH") {
+      return {
+        segment: {
+          id: "seg-a",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 3,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Old English.",
+      chinese: "旧中文。",
+      translation_group: [],
+    },
+  ];
+  let customVocabulary = "  backpropagation = 反向传播  ";
+
+  const makeOptions = () => ({
+    classroomId: "cls-1",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "deepseek-chat",
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      translationThinking: false,
+      translationThinkingControl: false,
+      customVocabulary,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {};
+    },
+    onCommitSuccess: (_classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(makeOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Backpropagation computes gradients.");
+  editor = render(makeOptions());
+  assert.equal(await editor.commitEdit(), true);
+  editor = render(makeOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-a");
+
+  await editor.triggerRetranslate();
+  assert.equal(translateBodies.length, 1);
+  assert.equal(translateBodies[0].glossary, "backpropagation = 反向传播");
+
+  customVocabulary = "   \n  ";
+  editor = render(makeOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Backpropagation computes exact gradients.");
+  editor = render(makeOptions());
+  assert.equal(await editor.commitEdit(), true);
+  editor = render(makeOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-a");
+
+  await editor.triggerRetranslate();
+  assert.equal(translateBodies.length, 2);
+  assert.equal("glossary" in translateBodies[1], false);
 });
 
 test("app/page.tsx applies active-edit guard to importing into a new classroom", async () => {

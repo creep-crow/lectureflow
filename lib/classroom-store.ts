@@ -2676,14 +2676,13 @@ export async function updateSegment(
       deleteResult = batchResults[1];
       retireResult = batchResults[2];
     } catch (error) {
-      if (!isMissingRetiredSegmentsTableError(error)) throw error;
-      const batchResults = await batchWithFtsFallback(
-        d1,
-        [updateStmt, deleteFollowersStmt, bumpRevStmt],
-        { after: editFtsAfter },
-      );
-      updateResult = batchResults[0];
-      deleteResult = batchResults[1];
+      if (isMissingRetiredSegmentsTableError(error)) {
+        throw new HttpError(
+          503,
+          "数据库尚未完成迁移，暂无法清空合并译文。请完成数据库升级后重试。",
+        );
+      }
+      throw error;
     }
   } else {
     const batchResults = await batchWithFtsFallback(

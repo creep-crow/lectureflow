@@ -143,6 +143,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
   retainLocalAudio: boolean;
+  customVocabulary: string;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -160,6 +161,7 @@ export const initialSettings: Settings = {
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
   retainLocalAudio: false,
+  customVocabulary: "",
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -948,8 +950,8 @@ export function useClassroom() {
       ),
     [flush],
   );
-  const markSegmentEdited = useCallback(
-    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+  const collectAffectedEditIds = useCallback(
+    (anchorId: string, clearedIds?: readonly string[]) => {
       const affected = new Set<string>([anchorId]);
       if (clearedIds) {
         for (const id of clearedIds) affected.add(id);
@@ -960,6 +962,13 @@ export function useClassroom() {
           affected.add(memberId);
         }
       }
+      return [...affected];
+    },
+    [],
+  );
+  const markSegmentEdited = useCallback(
+    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+      const affected = collectAffectedEditIds(anchorId, clearedIds);
       for (const segId of affected) {
         const key = `${classroomId}:${segId}`;
         segmentEditRevisionRef.current.set(
@@ -969,7 +978,7 @@ export function useClassroom() {
       }
       if (semantic.current && semanticId.current === classroomId) {
         const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
-        const invalidated = semantic.current.invalidate?.([...affected]);
+        const invalidated = semantic.current.invalidate?.(affected);
         if (Array.isArray(invalidated)) {
           return invalidated.includes(anchorId);
         }
@@ -977,7 +986,7 @@ export function useClassroom() {
       }
       return false;
     },
-    [],
+    [collectAffectedEditIds],
   );
   const appendForTranslation = useCallback(
     (
@@ -1924,6 +1933,7 @@ export function useClassroom() {
           },
           transcribe: async (audio, previousTranscript) => {
             const s = settingsRef.current;
+            const customVocabulary = s.customVocabulary.trim();
             const result = await api<{ text: string }>(
               "/api/gemini/transcribe",
               {
@@ -1934,13 +1944,20 @@ export function useClassroom() {
                   model: s.chunkModel,
                   classroomId: id,
                   ...(previousTranscript ? { previousTranscript } : {}),
+                  ...(customVocabulary ? { customVocabulary } : {}),
                 }),
               },
             );
             return result.text;
           },
         },
-        { preferredMode: settingsRef.current.mode },
+        (() => {
+          const customVocabulary = settingsRef.current.customVocabulary.trim();
+          return {
+            preferredMode: settingsRef.current.mode,
+            ...(customVocabulary ? { liveOptions: { customVocabulary } } : {}),
+          };
+        })(),
       );
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
@@ -2917,6 +2934,7 @@ export function useClassroom() {
             transcribeConfig: () => ({
               geminiKey: settingsRef.current.geminiKey,
               chunkModel: settingsRef.current.chunkModel,
+              customVocabulary: settingsRef.current.customVocabulary,
             }),
             onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
               const lastOffset = maxSegmentOffset(segmentsRef.current);
@@ -3065,7 +3083,14 @@ export function useClassroom() {
       if (demoRef.current || currentRef.current?.id !== classroomId) {
         return () => {};
       }
-      const translatorAtApply = semantic.current;
+      const translatorAtApply =
+        semantic.current && semanticId.current === classroomId
+          ? semantic.current
+          : null;
+      const affectedIds = collectAffectedEditIds(anchorId, clearedIds);
+      const newlyPinnedIds = translatorAtApply
+        ? affectedIds.filter((segId) => !translatorAtApply.isPinned?.(segId))
+        : [];
       const cancelledActiveDraft = markSegmentEdited(
         classroomId,
         anchorId,
@@ -3074,6 +3099,13 @@ export function useClassroom() {
       const editKey = `${classroomId}:${anchorId}`;
       const editRevisionAtApply =
         segmentEditRevisionRef.current.get(editKey) ?? 0;
+      const editRevisionsAtApply = new Map<string, number>();
+      for (const segId of newlyPinnedIds) {
+        editRevisionsAtApply.set(
+          segId,
+          segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ?? 0,
+        );
+      }
       let patch: SegmentEditOptimisticPatch | null = null;
       updateSegments((rows) => {
         const applied = applyOptimisticSegmentEdit(
@@ -3092,6 +3124,21 @@ export function useClassroom() {
         if (rolledBack || !patch) return;
         rolledBack = true;
         if (demoRef.current || currentRef.current?.id !== classroomId) return;
+        if (
+          translatorAtApply &&
+          semantic.current === translatorAtApply &&
+          semanticId.current === classroomId &&
+          newlyPinnedIds.length
+        ) {
+          const toRelease = newlyPinnedIds.filter(
+            (segId) =>
+              (segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ??
+                0) === (editRevisionsAtApply.get(segId) ?? 0),
+          );
+          if (toRelease.length) {
+            translatorAtApply.unpin?.(toRelease);
+          }
+        }
         const appliedPatch = patch;
         updateSegments((rows) => {
           const reverted = revertOptimisticSegmentEdit(
@@ -3126,7 +3173,7 @@ export function useClassroom() {
         });
       };
     },
-    [markSegmentEdited, updateSegments],
+    [collectAffectedEditIds, markSegmentEdited, updateSegments],
   );
   const commitSegmentEditResult = useCallback(
     (classroomId: string, result: SegmentEditPatchResult) => {

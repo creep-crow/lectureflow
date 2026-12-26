@@ -415,7 +415,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     import { createRequire } from "node:module";
     const React = createRequire(${JSON.stringify(import.meta.url)})("react");
     export default React;
-    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
   `);
   const lucideUrl = asModule(`
     import { createRequire } from "node:module";
@@ -643,6 +643,609 @@ test("audio-store and LiveAudioRecorder degrade gracefully when indexedDB getter
       delete globalThis.indexedDB;
     }
   }
+});
+
+function createFakeAudioIndexedDB() {
+  const metaMap = new Map();
+  const chunksMap = new Map();
+  const handles = [];
+  let openCount = 0;
+  let blockNextOpen = false;
+  let closeAfterOpenCount = 0;
+
+  function makeInvalidStateError() {
+    const err = new Error(
+      "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+    );
+    err.name = "InvalidStateError";
+    return err;
+  }
+
+  function createHandle() {
+    const storeNames = new Set();
+    const db = {
+      isClosed: false,
+      closeCalls: 0,
+      onclose: null,
+      onversionchange: null,
+      objectStoreNames: {
+        contains: (name) => storeNames.has(name),
+      },
+      createObjectStore(name) {
+        storeNames.add(name);
+        return {
+          createIndex() {},
+        };
+      },
+      close() {
+        db.closeCalls += 1;
+        db.isClosed = true;
+      },
+      simulateAbnormalClose({ emitOnClose = true } = {}) {
+        db.isClosed = true;
+        if (emitOnClose) {
+          db.onclose?.();
+        }
+      },
+      simulateVersionChange() {
+        db.onversionchange?.();
+      },
+      transaction() {
+        if (db.isClosed) {
+          throw makeInvalidStateError();
+        }
+        let aborted = false;
+        let pendingRequests = 0;
+        let completeScheduled = false;
+        const scheduleComplete = () => {
+          if (completeScheduled || aborted || pendingRequests > 0) return;
+          completeScheduled = true;
+          setTimeout(() => {
+            completeScheduled = false;
+            if (!aborted && pendingRequests === 0) {
+              tx.oncomplete?.();
+            }
+          }, 0);
+        };
+        const makeTxRequest = (value) => {
+          pendingRequests += 1;
+          const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            req.result = value;
+            req.onsuccess?.();
+            pendingRequests -= 1;
+            scheduleComplete();
+          });
+          return req;
+        };
+        const tx = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          abort() {
+            aborted = true;
+            queueMicrotask(() => {
+              tx.onabort?.();
+            });
+          },
+          objectStore(name) {
+            if (name === "metadata") {
+              return {
+                get: (key) => makeTxRequest(metaMap.get(key)),
+                put: (val) => {
+                  metaMap.set(val.classroomId, structuredClone(val));
+                  return makeTxRequest(val.classroomId);
+                },
+                delete: (key) => {
+                  metaMap.delete(key);
+                  return makeTxRequest(undefined);
+                },
+              };
+            }
+            if (name === "chunks") {
+              return {
+                put: (val) => {
+                  chunksMap.set(`${val.classroomId}:${val.chunkIndex}`, val);
+                  return makeTxRequest([val.classroomId, val.chunkIndex]);
+                },
+                delete: (key) => {
+                  chunksMap.delete(`${key[0]}:${key[1]}`);
+                  return makeTxRequest(undefined);
+                },
+                index() {
+                  return {
+                    getAll: (classroomId) =>
+                      makeTxRequest(
+                        [...chunksMap.values()].filter(
+                          (c) => c.classroomId === classroomId,
+                        ),
+                      ),
+                    getAllKeys: (classroomId) =>
+                      makeTxRequest(
+                        [...chunksMap.values()]
+                          .filter((c) => c.classroomId === classroomId)
+                          .map((c) => [c.classroomId, c.chunkIndex]),
+                      ),
+                  };
+                },
+              };
+            }
+            throw new Error(`Unknown store: ${name}`);
+          },
+        };
+        scheduleComplete();
+        return tx;
+      },
+    };
+    handles.push(db);
+    return db;
+  }
+
+  const factory = {
+    open() {
+      openCount += 1;
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      if (blockNextOpen) {
+        blockNextOpen = false;
+        queueMicrotask(() => {
+          req.onblocked?.();
+        });
+        return req;
+      }
+      const db = createHandle();
+      if (closeAfterOpenCount > 0) {
+        closeAfterOpenCount -= 1;
+        db.isClosed = true;
+      }
+      req.result = db;
+      queueMicrotask(() => {
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  return {
+    factory,
+    handles,
+    getOpenCount: () => openCount,
+    setBlockNextOpen: (v) => {
+      blockNextOpen = v;
+    },
+    setCloseAfterOpenCount: (n) => {
+      closeAfterOpenCount = n;
+    },
+  };
+}
+
+test("createClassroomAudioStore recovers from db.onclose, db.onversionchange, request.onblocked, and closed-connection InvalidStateError", async () => {
+  const { audioStore } = await loadAudioModules();
+
+  // 1. db.onclose clears cached dbPromise and reopens cleanly
+  const idb1 = createFakeAudioIndexedDB();
+  const store1 = audioStore.createClassroomAudioStore({
+    indexedDB: idb1.factory,
+  });
+
+  const write1 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["part-1-"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(write1.ok, true);
+  assert.equal(idb1.getOpenCount(), 1);
+
+  idb1.handles[0].simulateAbnormalClose({ emitOnClose: true });
+
+  const write2 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["part-2"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  assert.equal(write2.ok, true);
+  assert.equal(idb1.getOpenCount(), 2);
+
+  // Stale onclose from handle[0] must NOT clear handle[1]
+  idb1.handles[0].onclose?.();
+  const loadedAfterStaleClose = await store1.getClassroomAudio("cls-recover");
+  assert.ok(loadedAfterStaleClose);
+  assert.equal(await loadedAfterStaleClose.sessions[0].blob.text(), "part-1-part-2");
+  assert.equal(idb1.getOpenCount(), 2);
+
+  // 2. db.onversionchange closes old handle, clears dbPromise, and reopens on next op
+  idb1.handles[1].simulateVersionChange();
+  assert.equal(idb1.handles[1].closeCalls, 1);
+  assert.equal(idb1.handles[1].isClosed, true);
+
+  const metaAfterVersionChange = await store1.getAudioMetadata("cls-recover");
+  assert.ok(metaAfterVersionChange);
+  assert.equal(metaAfterVersionChange.chunkCount, 2);
+  assert.equal(idb1.getOpenCount(), 3);
+
+  // Stale onversionchange from handle[0] must NOT invalidate handle[2]
+  idb1.handles[0].simulateVersionChange();
+  assert.ok(await store1.getAudioMetadata("cls-recover"));
+  assert.equal(idb1.getOpenCount(), 3);
+
+  // 3. InvalidStateError without onclose triggers a single reopen-and-retry across methods
+  idb1.handles[2].simulateAbnormalClose({ emitOnClose: false });
+  const write3 = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["-part-3"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 15_000,
+    audioStartMs: 0,
+    durationMs: 15_000,
+  });
+  assert.equal(write3.ok, true);
+  assert.equal(idb1.getOpenCount(), 4);
+
+  // Retry on saveMediaBlob, updateSessionDuration, getClassroomAudio, and deleteClassroomAudio
+  idb1.handles[3].simulateAbnormalClose({ emitOnClose: false });
+  const savedMedia = await store1.saveMediaBlob({
+    classroomId: "cls-media-retry",
+    blob: new Blob(["mp3-retry"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "retry.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 10_000,
+  });
+  assert.equal(savedMedia.ok, true);
+  assert.equal(idb1.getOpenCount(), 5);
+
+  idb1.handles[4].simulateAbnormalClose({ emitOnClose: false });
+  await store1.updateSessionDuration("cls-media-retry", 0, 25_000);
+  assert.equal(idb1.getOpenCount(), 6);
+  const updatedMeta = await store1.getAudioMetadata("cls-media-retry");
+  assert.equal(updatedMeta?.durationMs, 25_000);
+
+  idb1.handles[5].simulateAbnormalClose({ emitOnClose: false });
+  await store1.deleteClassroomAudio("cls-media-retry");
+  assert.equal(idb1.getOpenCount(), 7);
+  assert.equal(await store1.getAudioMetadata("cls-media-retry"), null);
+
+  // Persistent InvalidStateError only retries once (does not loop infinitely)
+  idb1.handles[6].simulateAbnormalClose({ emitOnClose: false });
+  idb1.setCloseAfterOpenCount(1);
+  const failedRetry = await store1.appendLiveChunk({
+    classroomId: "cls-recover",
+    sessionIndex: 0,
+    blob: new Blob(["fail"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 20_000,
+    audioStartMs: 0,
+    durationMs: 20_000,
+  });
+  assert.equal(failedRetry.ok, false);
+  assert.equal(failedRetry.reason, "error");
+  assert.equal(idb1.getOpenCount(), 8);
+
+  // 4. request.onblocked rejects cleanly and clears dbPromise so subsequent ops recover
+  const idbBlocked = createFakeAudioIndexedDB();
+  idbBlocked.setBlockNextOpen(true);
+  const storeBlocked = audioStore.createClassroomAudioStore({
+    indexedDB: idbBlocked.factory,
+  });
+
+  const blockedRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["blocked"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.reason, "error");
+  assert.equal(idbBlocked.getOpenCount(), 1);
+
+  const unblockedRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["unblocked"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 5_000,
+    audioStartMs: 0,
+    durationMs: 5_000,
+  });
+  assert.equal(unblockedRes.ok, true);
+  assert.equal(idbBlocked.getOpenCount(), 2);
+
+  // 5. Explicit store.close() closes handle and prevents automatic reopening
+  storeBlocked.close();
+  await Promise.resolve();
+  assert.equal(idbBlocked.handles[0].isClosed, true);
+  const afterCloseRes = await storeBlocked.appendLiveChunk({
+    classroomId: "cls-blocked",
+    sessionIndex: 0,
+    blob: new Blob(["after-close"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  assert.equal(afterCloseRes.ok, false);
+  assert.equal(afterCloseRes.reason, "unsupported");
+  assert.equal(await storeBlocked.getAudioMetadata("cls-blocked"), null);
+  assert.equal(idbBlocked.getOpenCount(), 2);
+});
+
+test("LiveAudioRecorder retries failed chunks in order and stops without saving incomplete recordings on unrecoverable errors", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  class FakeMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.onstop?.();
+    }
+    emitChunk(label) {
+      this.ondataavailable?.({
+        data: new Blob([label], { type: this.mimeType }),
+      });
+    }
+  }
+
+  // 1. "unsupported" immediately disables, warns once, and stops MediaRecorder
+  const unsupportedWarnings = [];
+  let unsupportedCalls = 0;
+  const unsupportedStore = {
+    async appendLiveChunk() {
+      unsupportedCalls += 1;
+      return {
+        ok: false,
+        reason: "unsupported",
+        message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+      };
+    },
+    async saveMediaBlob() {
+      return { ok: false, reason: "unsupported", message: "unsupported" };
+    },
+    async getAudioMetadata() {
+      return null;
+    },
+    async getClassroomAudio() {
+      return null;
+    },
+    async deleteClassroomAudio() {},
+    close() {},
+  };
+
+  const liveUnsupported = new recorder.LiveAudioRecorder({
+    classroomId: "cls-unsupported",
+    store: unsupportedStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 0,
+    now: () => 1_000,
+    onWarning: (msg) => unsupportedWarnings.push(msg),
+  });
+  await liveUnsupported.attachStream({ id: "mic-unsupported" }, 0);
+  const recUnsupported = instances[instances.length - 1];
+  assert.equal(recUnsupported.state, "recording");
+
+  recUnsupported.emitChunk("c1");
+  recUnsupported.emitChunk("c2");
+  await liveUnsupported.stop();
+
+  assert.equal(recUnsupported.state, "inactive");
+  assert.equal(unsupportedCalls, 1);
+  assert.equal(unsupportedWarnings.length, 1);
+  assert.match(unsupportedWarnings[0], /不支持本地 IndexedDB/);
+
+  // 2. First-chunk transient failure retries the same chunk in order and preserves all 4 chunks (including header)
+  const recoveryBackingStore = audioStore.createMemoryAudioStore();
+  let recoveryAttempts = 0;
+  const attemptedRecoveryLabels = [];
+  const recoveryStore = {
+    ...recoveryBackingStore,
+    async appendLiveChunk(input) {
+      recoveryAttempts += 1;
+      attemptedRecoveryLabels.push(await input.blob.text());
+      if (recoveryAttempts === 1) {
+        return {
+          ok: false,
+          reason: "error",
+          message: "transient first-chunk error",
+        };
+      }
+      return recoveryBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const recoveryWarnings = [];
+  let recoveryClock = 2_000;
+  const liveRecovery = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-recovery",
+    store: recoveryStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => {
+      recoveryClock += 250;
+      return recoveryClock;
+    },
+    onWarning: (msg) => recoveryWarnings.push(msg),
+  });
+  await liveRecovery.attachStream({ id: "mic-recovery" }, 0);
+  const recRecovery = instances[instances.length - 1];
+
+  // Emit all 4 chunks back-to-back while chunk 0 is failing & retrying
+  recRecovery.emitChunk("WEBM-HEADER|");
+  recRecovery.emitChunk("cluster-1|");
+  recRecovery.emitChunk("cluster-2|");
+  recRecovery.emitChunk("cluster-3");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(recRecovery.state, "recording");
+  await liveRecovery.stop();
+
+  assert.equal(recoveryWarnings.length, 0);
+  assert.deepEqual(attemptedRecoveryLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-2|",
+    "cluster-3",
+  ]);
+  const recoveredAudio = await recoveryBackingStore.getClassroomAudio(
+    "cls-first-chunk-recovery",
+  );
+  assert.ok(recoveredAudio);
+  assert.equal(recoveredAudio.meta.chunkCount, 4);
+  assert.equal(
+    await recoveredAudio.sessions[0].blob.text(),
+    "WEBM-HEADER|cluster-1|cluster-2|cluster-3",
+  );
+
+  // 3. Unrecoverable first-chunk failure stops after bounded retries, warns once, and leaves no headerless suffix in store
+  const unrecoverableBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedUnrecoverableLabels = [];
+  const unrecoverableStore = {
+    ...unrecoverableBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedUnrecoverableLabels.push(text);
+      if (text === "WEBM-HEADER|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return unrecoverableBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const unrecoverableWarnings = [];
+  const liveUnrecoverable = new recorder.LiveAudioRecorder({
+    classroomId: "cls-first-chunk-unrecoverable",
+    store: unrecoverableStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 3_000,
+    onWarning: (msg) => unrecoverableWarnings.push(msg),
+  });
+  await liveUnrecoverable.attachStream({ id: "mic-unrecoverable" }, 0);
+  const recUnrecoverable = instances[instances.length - 1];
+
+  // Even though chunks 1-3 would succeed if attempted, they must NOT be written after chunk 0 fails permanently
+  recUnrecoverable.emitChunk("WEBM-HEADER|");
+  recUnrecoverable.emitChunk("cluster-1|");
+  recUnrecoverable.emitChunk("cluster-2|");
+  recUnrecoverable.emitChunk("cluster-3");
+  await liveUnrecoverable.stop();
+
+  assert.equal(recUnrecoverable.state, "inactive");
+  assert.deepEqual(attemptedUnrecoverableLabels, [
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+    "WEBM-HEADER|",
+  ]);
+  assert.equal(unrecoverableWarnings.length, 1);
+  assert.match(unrecoverableWarnings[0], /本地音频保存失败/);
+  assert.equal(
+    await unrecoverableBackingStore.getAudioMetadata(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+  assert.equal(
+    await unrecoverableBackingStore.getClassroomAudio(
+      "cls-first-chunk-unrecoverable",
+    ),
+    null,
+  );
+
+  // 4. Unrecoverable mid-session failure stops cleanly without appending post-gap chunks
+  const midFailBackingStore = audioStore.createMemoryAudioStore();
+  const attemptedMidFailLabels = [];
+  const midFailStore = {
+    ...midFailBackingStore,
+    async appendLiveChunk(input) {
+      const text = await input.blob.text();
+      attemptedMidFailLabels.push(text);
+      if (text === "cluster-1|") {
+        return {
+          ok: false,
+          reason: "error",
+          message: "本地音频保存失败，转写与笔记不受影响。",
+        };
+      }
+      return midFailBackingStore.appendLiveChunk(input);
+    },
+  };
+
+  const midFailWarnings = [];
+  const liveMidFail = new recorder.LiveAudioRecorder({
+    classroomId: "cls-mid-chunk-unrecoverable",
+    store: midFailStore,
+    recorderCtor: FakeMediaRecorder,
+    retryDelayMs: 5,
+    now: () => 4_000,
+    onWarning: (msg) => midFailWarnings.push(msg),
+  });
+  await liveMidFail.attachStream({ id: "mic-mid-fail" }, 0);
+  const recMidFail = instances[instances.length - 1];
+
+  recMidFail.emitChunk("WEBM-HEADER|");
+  recMidFail.emitChunk("cluster-1|");
+  recMidFail.emitChunk("cluster-2");
+  await liveMidFail.stop();
+
+  assert.equal(recMidFail.state, "inactive");
+  assert.deepEqual(attemptedMidFailLabels, [
+    "WEBM-HEADER|",
+    "cluster-1|",
+    "cluster-1|",
+    "cluster-1|",
+  ]);
+  assert.equal(midFailWarnings.length, 1);
+  const midFailAudio = await midFailBackingStore.getClassroomAudio(
+    "cls-mid-chunk-unrecoverable",
+  );
+  assert.ok(midFailAudio);
+  assert.equal(midFailAudio.meta.chunkCount, 1);
+  assert.equal(await midFailAudio.sessions[0].blob.text(), "WEBM-HEADER|");
 });
 
 test("appended imports persist measured durationMs and seek accurately in both session A and session B", async () => {
@@ -1014,14 +1617,19 @@ test("attachLocalFile and handleLoadedMetadata persist durationMs so seeking in 
       { sessionIndex: 1, sessionOffsetMs: 15_000, virtualAudioMs: 45_000 },
     );
 
-    // Case 2: Attached file A saved with durationMs: 0, B appended at 30s, then handleLoadedMetadata
-    // measures A's 30s duration and persists it into timelineSegments (shifting B's audioStartMs to 30s).
-    stateValues.length = 0;
-    refs.length = 0;
-    effects.length = 0;
-    nextProbeDuration = Number.NaN; // simulate unreadable duration during initial attach
-    player = useRenderPlayer("cls-attach-zero");
-    await player.attachLocalFile(fileA);
+    // Case 2: Existing session A saved with durationMs: 0 (e.g. streaming import), B appended at 30s,
+    // then handleLoadedMetadata measures A's 30s duration and persists it into timelineSegments
+    // (shifting B's audioStartMs to 30s).
+    await memoryStore.saveMediaBlob({
+      classroomId: "cls-attach-zero",
+      blob: fileA,
+      source: "import",
+      fileName: "part-a.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 0,
+      timelineStartMs: 0,
+      append: false,
+    });
 
     const metaZero = await memoryStore.getAudioMetadata("cls-attach-zero");
     assert.ok(metaZero);
@@ -1353,7 +1961,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     import { createRequire } from "node:module";
     const React = createRequire(${JSON.stringify(import.meta.url)})("react");
     export default React;
-    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
   `);
   const lucideUrl = asModule(`
     import { createRequire } from "node:module";
@@ -1544,4 +2152,1860 @@ export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) 
     playerHtml,
     /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
+});
+
+test("findActiveSegmentId binary search matches linear scan across sorted, duplicate, tolerance, and unsorted inputs", async () => {
+  const { timeline } = await loadAudioModules();
+
+  function referenceLinearScan(segments, timelineMs) {
+    if (timelineMs === null || !Number.isFinite(timelineMs) || !segments.length) {
+      return null;
+    }
+    const target = Math.max(0, timelineMs) + 250;
+    let activeId = null;
+    let activeOffset = -1;
+    for (const seg of segments) {
+      if (seg.offset_ms <= target && seg.offset_ms >= activeOffset) {
+        activeOffset = seg.offset_ms;
+        activeId = seg.id;
+      }
+    }
+    return activeId ?? segments[0]?.id ?? null;
+  }
+
+  // 1. Sorted with duplicates and non-zero start offset
+  const sortedWithDuplicates = [
+    { id: "s0", offset_ms: 1_000 },
+    { id: "s1", offset_ms: 5_000 },
+    { id: "s2", offset_ms: 5_000 },
+    { id: "s3", offset_ms: 12_000 },
+    { id: "s4", offset_ms: 12_000 },
+    { id: "s5", offset_ms: 30_000 },
+  ];
+  const probeTimes = [
+    null,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    -500,
+    0,
+    749,
+    750,
+    999,
+    1_000,
+    4_749,
+    4_750,
+    5_000,
+    11_749,
+    11_750,
+    12_000,
+    29_749,
+    29_750,
+    30_000,
+    99_999,
+  ];
+  for (const t of probeTimes) {
+    assert.equal(
+      timeline.findActiveSegmentId(sortedWithDuplicates, t),
+      referenceLinearScan(sortedWithDuplicates, t),
+      `mismatch for sortedWithDuplicates at t=${String(t)}`,
+    );
+  }
+
+  // 2. Unsorted fallback must match linear scan exactly
+  const unsorted = [
+    { id: "u0", offset_ms: 15_000 },
+    { id: "u1", offset_ms: 3_000 },
+    { id: "u2", offset_ms: 25_000 },
+    { id: "u3", offset_ms: 3_000 },
+    { id: "u4", offset_ms: 10_000 },
+  ];
+  for (const t of [0, 2_750, 3_000, 9_800, 14_900, 20_000, 30_000]) {
+    assert.equal(
+      timeline.findActiveSegmentId(unsorted, t),
+      referenceLinearScan(unsorted, t),
+      `mismatch for unsorted at t=${String(t)}`,
+    );
+  }
+
+  // 3. Large 3,000-segment sorted array parity
+  const largeSorted = Array.from({ length: 3_000 }, (_, i) => ({
+    id: `seg-${i}`,
+    offset_ms: i * 5_000,
+  }));
+  for (let tick = 0; tick < 240; tick++) {
+    const t = tick * 250;
+    assert.equal(
+      timeline.findActiveSegmentId(largeSorted, t),
+      referenceLinearScan(largeSorted, t),
+    );
+  }
+  assert.equal(timeline.findActiveSegmentId(largeSorted, 14_995_000), "seg-2999");
+});
+
+test("buildAudioTimelineIndex and playbackPositionToTimelineMs match across multi-session and pause-gap timelines", async () => {
+  const { timeline } = await loadAudioModules();
+
+  const segments = [
+    {
+      sessionIndex: 0,
+      timelineStartMs: 0,
+      timelineEndMs: 20_000,
+      audioStartMs: 0,
+      durationMs: 20_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 0,
+      endChunkIndex: 3,
+    },
+    {
+      sessionIndex: 0,
+      timelineStartMs: 35_000,
+      timelineEndMs: 55_000,
+      audioStartMs: 20_000,
+      durationMs: 20_000,
+      mimeType: "audio/webm",
+      startChunkIndex: 4,
+      endChunkIndex: 7,
+    },
+    {
+      sessionIndex: 1,
+      timelineStartMs: 70_000,
+      timelineEndMs: 100_000,
+      audioStartMs: 40_000,
+      durationMs: 30_000,
+      mimeType: "audio/mpeg",
+      startChunkIndex: 8,
+      endChunkIndex: 10,
+    },
+  ];
+
+  const index = timeline.buildAudioTimelineIndex(segments);
+  assert.equal(index.sessionBaseAudioMs.get(0), 0);
+  assert.equal(index.sessionBaseAudioMs.get(1), 40_000);
+
+  const probes = [
+    [0, -100, 0],
+    [0, 0, 0],
+    [0, 12_500, 12_500],
+    [0, 20_000, 35_000],
+    [0, 25_000, 40_000],
+    [0, 40_000, 55_000],
+    [1, 0, 70_000],
+    [1, 15_000, 85_000],
+    [1, 30_000, 100_000],
+    [99, 4_200, 4_200],
+  ];
+
+  for (const [sessionIndex, offsetMs, expected] of probes) {
+    assert.equal(
+      timeline.playbackPositionToTimelineMs(sessionIndex, offsetMs, segments),
+      expected,
+    );
+    assert.equal(
+      timeline.playbackPositionToTimelineMs(sessionIndex, offsetMs, index),
+      expected,
+    );
+  }
+  assert.equal(timeline.playbackPositionToTimelineMs(0, 1_234, []), 1_234);
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(0, 1_234, timeline.buildAudioTimelineIndex([])),
+    1_234,
+  );
+});
+
+test("useRecordAudioPlayer isolates 4 Hz playback ticks in playbackTimeStore and keeps handlers stable", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-iso",
+    blob: new Blob(["session-0-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-1.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 0,
+    append: false,
+  });
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-iso",
+    blob: new Blob(["session-1-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "part-2.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 30_000,
+    timelineStartMs: 30_000,
+    append: true,
+  });
+
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+  let effectCursor = 0;
+  let stateChangeCount = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__isoAudioHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect(fn, deps) { hooks.useEffect(fn, deps); }
+  `);
+
+  globalThis.__isoAudioHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const nextVal =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+        if (!Object.is(stateValues[idx], nextVal)) {
+          stateValues[idx] = nextVal;
+          stateChangeCount += 1;
+        }
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      effects[idx] = { fn, deps };
+    },
+  };
+
+  globalThis.__isoAudioMemoryStore = memoryStore;
+  globalThis.__isoAudioApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__isoAudioMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__isoAudioMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__isoAudioApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__isoAudioMemoryStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer } = await import(asModule(hookCode));
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:iso-audio-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const audioEl = {
+      currentTime: 0,
+      duration: 30,
+      playbackRate: 1,
+      paused: false,
+      readyState: 2,
+      play: async () => {},
+      pause: () => {},
+    };
+    const audioRef = { current: audioEl };
+    const segments = Array.from({ length: 12 }, (_, i) => ({
+      id: `seg-${i}`,
+      classroom_id: "cls-iso",
+      seq: i,
+      offset_ms: i * 5_000,
+      english: `Segment ${i}`,
+      chinese: `片段 ${i}`,
+      created_at: i,
+    }));
+
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef,
+        classroomId: "cls-iso",
+        classroomTitle: "Isolation Test",
+        segments,
+      });
+    };
+
+    let player = useRenderPlayer();
+    // Run load effect
+    for (const eff of effects) {
+      eff.fn();
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.playbackTimeStore.getServerSnapshot(), 0);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 0);
+
+    let notifications = 0;
+    const unsubscribe = player.playbackTimeStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    const initialHandlers = player.audioHandlers;
+    const initialDismissWarning = player.dismissWarning;
+    const initialStore = player.playbackTimeStore;
+    const initialSeekToTimelineMs = player.seekToTimelineMs;
+
+    // First tick at 0.25s activates seg-0
+    stateChangeCount = 0;
+    audioEl.currentTime = 0.25;
+    player.audioHandlers.onTimeUpdate();
+    assert.equal(stateChangeCount, 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 250);
+    assert.equal(notifications, 1);
+
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-0");
+    assert.equal(player.audioHandlers, initialHandlers);
+    assert.equal(player.dismissWarning, initialDismissWarning);
+    assert.equal(player.playbackTimeStore, initialStore);
+    assert.equal(player.seekToTimelineMs, initialSeekToTimelineMs);
+
+    // 17 more 4 Hz ticks within seg-0 (0.50s .. 4.50s) must trigger ZERO React state updates
+    stateChangeCount = 0;
+    for (let ms = 500; ms <= 4_500; ms += 250) {
+      audioEl.currentTime = ms / 1000;
+      player.audioHandlers.onTimeUpdate();
+    }
+    assert.equal(stateChangeCount, 0);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 4_500);
+    assert.equal(notifications, 18);
+
+    // Crossing into seg-1 at 5.0s triggers exactly 1 state update
+    audioEl.currentTime = 5.0;
+    player.audioHandlers.onTimeUpdate();
+    assert.equal(stateChangeCount, 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 5_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-1");
+    assert.equal(player.audioHandlers, initialHandlers);
+    assert.equal(player.dismissWarning, initialDismissWarning);
+
+    // Seeking notifies subscribers and updates activeAudioSegmentId
+    const prevNotifications = notifications;
+    player.seekToTimelineMs(15_000, { autoPlay: false });
+    assert.equal(notifications, prevNotifications + 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 15_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    // Ending session 0 advances to session 1 at 30_000ms and notifies subscribers
+    const preEndedNotifications = notifications;
+    player.audioHandlers.onEnded();
+    assert.equal(notifications, preEndedNotifications + 1);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 30_000);
+    player = useRenderPlayer();
+    assert.equal(player.activeAudioSegmentId, "seg-6");
+
+    // Deleting audio resets snapshot to 0 and notifies subscribers
+    const preDeleteNotifications = notifications;
+    await player.deleteAudio();
+    assert.ok(notifications > preDeleteNotifications);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 0);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, false);
+    assert.equal(player.activeAudioSegmentId, null);
+
+    unsubscribe();
+  } finally {
+    delete globalThis.__isoAudioHookHarness;
+    delete globalThis.__isoAudioMemoryStore;
+    delete globalThis.__isoAudioApplyDuration;
+    delete globalThis.__isoAudioMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
+test("useRecordAudioPlayer recomputes activeAudioSegmentId when visible segments regroup or clear while paused without media events", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-paused-regroup",
+    blob: new Blob(["session-0-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "lecture.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 60_000,
+    timelineStartMs: 0,
+    append: false,
+  });
+
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+  let effectCursor = 0;
+  let stateChangeCount = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__pausedRegroupHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect(fn, deps) { hooks.useEffect(fn, deps); }
+  `);
+
+  globalThis.__pausedRegroupHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const nextVal =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+        if (!Object.is(stateValues[idx], nextVal)) {
+          stateValues[idx] = nextVal;
+          stateChangeCount += 1;
+        }
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      const prev = effects[idx];
+      effects[idx] = {
+        fn,
+        deps,
+        prevDeps: prev?.prevDeps,
+        cleanup: prev?.cleanup,
+      };
+    },
+  };
+
+  globalThis.__pausedRegroupMemoryStore = memoryStore;
+  globalThis.__pausedRegroupApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__pausedRegroupMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__pausedRegroupMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__pausedRegroupApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__pausedRegroupMemoryStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer: runRecordAudioPlayer } = await import(
+    asModule(hookCode),
+  );
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:paused-regroup-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const audioEl = {
+      currentTime: 0,
+      duration: 60,
+      playbackRate: 1,
+      paused: false,
+      readyState: 2,
+      play: async () => {},
+      pause: () => {
+        audioEl.paused = true;
+      },
+    };
+    const audioRef = { current: audioEl };
+
+    const initialSegments = Array.from({ length: 6 }, (_, i) => ({
+      id: `seg-${i}`,
+      classroom_id: "cls-paused-regroup",
+      seq: i,
+      offset_ms: i * 5_000,
+      english: `Segment ${i}`,
+      chinese: `片段 ${i}`,
+      created_at: i,
+    }));
+
+    const renderPlayer = (segments) => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      effectCursor = 0;
+      return runRecordAudioPlayer({
+        audioRef,
+        classroomId: "cls-paused-regroup",
+        classroomTitle: "Paused Regroup Test",
+        segments,
+      });
+    };
+
+    const renderWithEffects = (segments) => {
+      let result;
+      for (let pass = 0; pass < 5; pass += 1) {
+        const beforeStateChanges = stateChangeCount;
+        result = renderPlayer(segments);
+        for (const eff of effects) {
+          const shouldRun =
+            eff.prevDeps === undefined ||
+            eff.deps === undefined ||
+            !depsEqual(eff.prevDeps, eff.deps);
+          if (shouldRun) {
+            if (typeof eff.cleanup === "function") {
+              eff.cleanup();
+            }
+            eff.prevDeps = eff.deps;
+            eff.cleanup = eff.fn();
+          }
+        }
+        if (stateChangeCount === beforeStateChanges) {
+          break;
+        }
+      }
+      return result;
+    };
+
+    let player = renderWithEffects(initialSegments);
+    await new Promise((r) => setTimeout(r, 10));
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.hasAudio, true);
+
+    let notifications = 0;
+    const unsubscribe = player.playbackTimeStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Play to 15 s so seg-3 is active, then pause playback
+    audioEl.currentTime = 15;
+    player.audioHandlers.onPlay();
+    player.audioHandlers.onTimeUpdate();
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.playing, true);
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    audioEl.paused = true;
+    player.audioHandlers.onPause();
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.playing, false);
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    // Regroup visible segments while paused so seg-3 (15 s) is merged into seg-2 (10 s)
+    // No timeupdate or other media event is dispatched.
+    const regroupedSegments = initialSegments
+      .filter((seg) => seg.id !== "seg-3")
+      .map((seg) =>
+        seg.id === "seg-2"
+          ? { ...seg, english: "Segment 2 + Segment 3" }
+          : seg,
+      );
+    const notificationsBeforeRegroup = notifications;
+    stateChangeCount = 0;
+    player = renderWithEffects(regroupedSegments);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 1);
+    assert.equal(notifications, notificationsBeforeRegroup);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 15_000);
+
+    // Changing an unrelated segment while paused must not trigger extra React state updates
+    const editedUnrelated = regroupedSegments.map((seg) =>
+      seg.id === "seg-0" ? { ...seg, english: "Edited Segment 0" } : seg,
+    );
+    stateChangeCount = 0;
+    player = renderWithEffects(editedUnrelated);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 0);
+
+    // Removing all visible segments while paused clears activeAudioSegmentId without a media event
+    stateChangeCount = 0;
+    player = renderWithEffects([]);
+    assert.equal(player.activeAudioSegmentId, null);
+    assert.equal(stateChangeCount, 1);
+
+    // Restoring visible segments while paused restores seg-2 at 15 s without a media event
+    stateChangeCount = 0;
+    player = renderWithEffects(regroupedSegments);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 1);
+
+    // High-frequency 4 Hz ticks within seg-2 remain isolated with zero React state updates
+    audioEl.paused = false;
+    player.audioHandlers.onPlay();
+    player = renderWithEffects(regroupedSegments);
+    stateChangeCount = 0;
+    const notificationsBeforeTicks = notifications;
+    for (let ms = 15_250; ms <= 16_000; ms += 250) {
+      audioEl.currentTime = ms / 1000;
+      player.audioHandlers.onTimeUpdate();
+    }
+    assert.equal(stateChangeCount, 0);
+    assert.equal(notifications, notificationsBeforeTicks + 4);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 16_000);
+
+    unsubscribe();
+  } finally {
+    for (const eff of effects) {
+      if (typeof eff?.cleanup === "function") {
+        eff.cleanup();
+      }
+    }
+    delete globalThis.__pausedRegroupHookHarness;
+    delete globalThis.__pausedRegroupMemoryStore;
+    delete globalThis.__pausedRegroupApplyDuration;
+    delete globalThis.__pausedRegroupMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
+test("RecordAudioPlayer subscribes via playbackTimeStore with SSR-safe server snapshot", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const { RecordAudioPlayer } = await import(playerUrl);
+
+  let serverSnapshotCalls = 0;
+  const store = {
+    subscribe: () => () => {},
+    getSnapshot: () => 42_000,
+    getServerSnapshot: () => {
+      serverSnapshotCalls += 1;
+      return 0;
+    },
+  };
+
+  const ssrHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: true,
+      playbackTimeStore: store,
+      durationMs: 125_000,
+      playbackRate: 1,
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete() {},
+    }),
+  );
+  assert.ok(serverSnapshotCalls >= 1);
+  assert.match(ssrHtml, /aria-label="当前播放时间">00:00</);
+  assert.match(ssrHtml, /aria-label="音频总时长">02:05</);
+});
+
+test("useSegmentEditor returns a stable controller object reference when edit state is unchanged", async () => {
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__segEditorStableHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect() {}
+  `);
+
+  globalThis.__segEditorStableHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+  };
+
+  const clientStubUrl = asModule(`
+    export function toRecoveryError(err, fallback = "error") {
+      return { message: err?.message ?? fallback };
+    }
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const segmentEditStubUrl = asModule(`
+    export const SEGMENT_CHINESE_MAX_LENGTH = 4000;
+    export const SEGMENT_ENGLISH_MAX_LENGTH = 4000;
+    export async function patchSegment() { throw new Error("unused"); }
+    export async function requestSegmentRetranslation() { throw new Error("unused"); }
+    export function resolveNextEditableTarget() { return null; }
+  `);
+  const editorUrl = asModule(
+    await compileTs("../hooks/use-segment-editor.ts", [
+      ['from "react"', `from ${JSON.stringify(reactHarnessUrl)}`],
+      ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
+      ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+      ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
+    ]),
+  );
+  const { useSegmentEditor } = await import(editorUrl);
+
+  try {
+    const stableOptions = {
+      classroomId: "cls-1",
+      visibleSegments: [],
+      showTranslation: true,
+      enabled: true,
+      getExpectedSegmentsRevision: () => 1,
+      settings: {
+        deepseekKey: "",
+        translationKeys: [],
+        translationUrl: "",
+        translationProtocol: "deepseek",
+        translationModel: "text",
+        translationThinking: false,
+        translationThinkingControl: false,
+      },
+      onApplyOptimistic: () => () => {},
+      onCommitSuccess: () => {},
+      onRefreshOnConflict: async () => null,
+    };
+
+    const useRenderEditor = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      return useSegmentEditor(stableOptions);
+    };
+
+    const first = useRenderEditor();
+    const second = useRenderEditor();
+    assert.equal(second, first);
+  } finally {
+    delete globalThis.__segEditorStableHarness;
+  }
+});
+
+test("measureMediaBlobDurationMs and attachLocalFile reject corrupt, timed-out, and zero-duration files before persistence", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+  let saveCalls = 0;
+  const wrappedStore = {
+    ...memoryStore,
+    async saveMediaBlob(input) {
+      saveCalls += 1;
+      return memoryStore.saveMediaBlob(input);
+    },
+  };
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioProbeHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioProbeHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioProbeStore = wrappedStore;
+  globalThis.__audioProbeApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__audioProbeMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioProbeMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioProbeApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioProbeStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
+    asModule(hookCode)
+  );
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let probeMode = "ok";
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:probe-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "audio");
+      const listeners = new Map();
+      const el = {
+        preload: "",
+        duration: probeMode === "ok" ? 12.5 : 0,
+        error: probeMode === "decode_error" ? { code: 3 } : null,
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        removeAttribute() {},
+        load() {},
+        set src(_v) {
+          if (probeMode === "timeout") {
+            return;
+          }
+          queueMicrotask(() => {
+            if (probeMode === "decode_error") {
+              listeners.get("error")?.();
+            } else {
+              listeners.get("loadedmetadata")?.();
+            }
+          });
+        },
+      };
+      return el;
+    },
+  };
+
+  try {
+    // 1. Direct probe results
+    probeMode = "ok";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["valid"], { type: "audio/mpeg" })),
+      { status: "ok", durationMs: 12_500 },
+    );
+
+    probeMode = "decode_error";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["corrupt"], { type: "audio/mpeg" })),
+      { status: "decode_error", mediaErrorCode: 3 },
+    );
+
+    probeMode = "zero_duration";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["zero"], { type: "audio/mpeg" })),
+      { status: "zero_duration", durationMs: 0 },
+    );
+
+    // Empty blob returns zero_duration immediately
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob([], { type: "audio/mpeg" })),
+      { status: "zero_duration", durationMs: 0 },
+    );
+
+    probeMode = "timeout";
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(new Blob(["slow"], { type: "audio/mpeg" }), 25),
+      { status: "timeout" },
+    );
+
+    // 2. attachLocalFile blocks saveMediaBlob on decode_error and zero_duration
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: null },
+        classroomId: "cls-probe-reject",
+        segments: [],
+      });
+    };
+
+    probeMode = "decode_error";
+    let player = useRenderPlayer();
+    await player.attachLocalFile(
+      new File(["not-real-audio"], "broken.mp3", { type: "audio/mpeg" }),
+    );
+    player = useRenderPlayer();
+    assert.equal(saveCalls, 0);
+    assert.equal(player.hasAudio, false);
+    assert.match(player.warning ?? "", /无法解析所选音频文件/);
+
+    probeMode = "zero_duration";
+    await player.attachLocalFile(
+      new File(["empty-frames"], "zero.mp3", { type: "audio/mpeg" }),
+    );
+    player = useRenderPlayer();
+    assert.equal(saveCalls, 0);
+    assert.equal(player.hasAudio, false);
+    assert.match(player.warning ?? "", /时长为 0/);
+    assert.equal(await memoryStore.getClassroomAudio("cls-probe-reject"), null);
+  } finally {
+    delete globalThis.__audioProbeHookHarness;
+    delete globalThis.__audioProbeStore;
+    delete globalThis.__audioProbeApplyDuration;
+    delete globalThis.__audioProbeMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+  }
+});
+
+test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and maps <audio> onError events", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-err",
+    blob: new Blob(["audio-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "lecture.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 60_000,
+  });
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioErrHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioErrHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioErrStore = memoryStore;
+  globalThis.__audioErrApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__audioErrMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioErrMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioErrApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioErrStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer } = await import(asModule(hookCode));
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => "blob:cls-err-0";
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    let nextPlayError = null;
+    let playCallCount = 0;
+    const audioEl = {
+      currentTime: 0,
+      duration: 60,
+      playbackRate: 1,
+      paused: true,
+      readyState: 2,
+      error: null,
+      play() {
+        playCallCount += 1;
+        if (nextPlayError) {
+          return Promise.reject(nextPlayError);
+        }
+        return Promise.resolve();
+      },
+      pause() {
+        this.paused = true;
+      },
+    };
+
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: audioEl },
+        classroomId: "cls-err",
+        segments: [],
+      });
+    };
+
+    // Initial load effect
+    let player = useRenderPlayer();
+    effects[0]();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    // Sync durationMsRef effect
+    effects[1]?.();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 60_000);
+
+    // 1. AbortError during seek/play is ignored without surfacing a warning
+    const abortErr = new Error("The play() request was interrupted.");
+    abortErr.name = "AbortError";
+    nextPlayError = abortErr;
+    player.seekToAudioMs(10_000, { autoPlay: true });
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.warning, null);
+    assert.equal(player.playbackError, null);
+
+    // 2. NotAllowedError surfaces retryable autoplay block and retryPlay clears it
+    const notAllowed = new Error("Autoplay blocked");
+    notAllowed.name = "NotAllowedError";
+    nextPlayError = notAllowed;
+    player.togglePlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "autoplay_blocked");
+    assert.equal(player.playbackError?.recovery, "retry");
+    assert.equal(player.playbackError?.fatal, false);
+    assert.match(player.warning ?? "", /自动播放/);
+
+    nextPlayError = null;
+    player.retryPlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
+
+    // 3. NotSupportedError surfaces fatal unsupported_source and blocks further togglePlay
+    const notSupported = new Error("Unsupported format");
+    notSupported.name = "NotSupportedError";
+    nextPlayError = notSupported;
+    player.togglePlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "unsupported_source");
+    assert.equal(player.playbackError?.recovery, "replace_or_delete");
+    assert.equal(player.playbackError?.fatal, true);
+    assert.match(player.warning ?? "", /不支持该音频格式/);
+
+    const callsBeforeBlockedToggle = playCallCount;
+    player.togglePlay();
+    assert.equal(playCallCount, callsBeforeBlockedToggle);
+
+    // 4. <audio> onError stops playing state and maps MediaError codes
+    player.audioHandlers.onPlay();
+    player = useRenderPlayer();
+    assert.equal(player.playing, true);
+    audioEl.error = { code: 3 }; // MEDIA_ERR_DECODE
+    player.audioHandlers.onError();
+    player = useRenderPlayer();
+    assert.equal(player.playing, false);
+    assert.equal(player.playbackError?.kind, "decode_error");
+    assert.equal(player.playbackError?.recovery, "replace_or_delete");
+    assert.equal(player.playbackError?.fatal, true);
+    assert.match(player.warning ?? "", /解码失败/);
+
+    audioEl.error = { code: 2 }; // MEDIA_ERR_NETWORK
+    player.audioHandlers.onError();
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "network_error");
+    assert.equal(player.playbackError?.recovery, "retry");
+    assert.equal(player.playbackError?.fatal, false);
+  } finally {
+    delete globalThis.__audioErrHookHarness;
+    delete globalThis.__audioErrStore;
+    delete globalThis.__audioErrApplyDuration;
+    delete globalThis.__audioErrMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
+test("RecordAudioPlayer disables controls on zero duration or fatal error, renders inline recovery actions, and holds deleting state until onDelete settles", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useSyncExternalStore, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const { RecordAudioPlayer } = await import(playerUrl);
+
+  // 1. Zero duration disables Play, Skip, and progress slider
+  const zeroHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 0,
+      durationMs: 0,
+      playbackRate: 1,
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(zeroHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+  assert.match(zeroHtml, /aria-label="后退 5 秒"[^>]*disabled=""/);
+  assert.match(zeroHtml, /aria-label="前进 5 秒"[^>]*disabled=""/);
+  assert.match(zeroHtml, /class="record-audio-slider"[^>]*disabled=""/);
+
+  // 2. Retryable autoplay error shows inline Retry button and keeps controls enabled
+  const autoplayHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 10_000,
+      durationMs: 60_000,
+      playbackRate: 1,
+      warning: "浏览器阻止了自动播放，请点击“重试播放”继续收听。",
+      playbackError: {
+        kind: "autoplay_blocked",
+        message: "浏览器阻止了自动播放，请点击“重试播放”继续收听。",
+        recovery: "retry",
+        fatal: false,
+      },
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onRetryPlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+    }),
+  );
+  assert.match(autoplayHtml, /重试播放/);
+  assert.doesNotMatch(autoplayHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+
+  // 3. Fatal decode error disables Play/Skip/Slider and shows Replace + Delete inline actions
+  const fatalHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: false,
+      currentTimeMs: 10_000,
+      durationMs: 60_000,
+      playbackRate: 1,
+      warning: "本地音频解码失败，文件可能已损坏，请更换音频或删除本地录音。",
+      playbackError: {
+        kind: "decode_error",
+        message: "本地音频解码失败，文件可能已损坏，请更换音频或删除本地录音。",
+        recovery: "replace_or_delete",
+        fatal: true,
+      },
+      onDismissWarning() {},
+      onTogglePlay() {},
+      onSeekMs() {},
+      onSkipSeconds() {},
+      onCycleSpeed() {},
+      onDownload() {},
+      onDelete: async () => {},
+      onReplaceFile: async () => {},
+    }),
+  );
+  assert.match(fatalHtml, /更换音频/);
+  assert.match(fatalHtml, /删除录音/);
+  assert.match(fatalHtml, /class="record-audio-play-btn"[^>]*disabled=""/);
+  assert.match(fatalHtml, /aria-label="后退 5 秒"[^>]*disabled=""/);
+  assert.match(fatalHtml, /aria-label="前进 5 秒"[^>]*disabled=""/);
+  assert.match(fatalHtml, /class="record-audio-slider"[^>]*disabled=""/);
+
+  // 4. Delete confirmation awaits onDelete() before collapsing confirmDelete, keeping 删除中… visible
+  const stateValues = [];
+  const refs = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+
+  const statefulReactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    const hooks = globalThis.__recordAudioPlayerDeleteHarness;
+    export default React;
+    export function memo(fn) { return fn; }
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
+  `);
+
+  globalThis.__recordAudioPlayerDeleteHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+  };
+
+  try {
+    const statefulPlayerUrl = asModule(
+      await compileTs(
+        "../components/record-audio-player.tsx",
+        [
+          ['from "react"', `from ${JSON.stringify(statefulReactUrl)}`],
+          ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+          ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+          ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+        ],
+        true,
+      ),
+    );
+    const { RecordAudioPlayer: StatefulPlayer } = await import(statefulPlayerUrl);
+
+    let resolveDelete;
+    const onDelete = () =>
+      new Promise((resolve) => {
+        resolveDelete = resolve;
+      });
+
+    const renderTree = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      return StatefulPlayer({
+        playing: false,
+        currentTimeMs: 0,
+        durationMs: 30_000,
+        playbackRate: 1,
+        deleting: false,
+        onTogglePlay() {},
+        onSeekMs() {},
+        onSkipSeconds() {},
+        onCycleSpeed() {},
+        onDownload() {},
+        onDelete,
+      });
+    };
+
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== "object") return null;
+      if (pred(node)) return node;
+      const children = node.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findNode(child, pred);
+          if (found) return found;
+        }
+      } else if (children) {
+        return findNode(children, pred);
+      }
+      return null;
+    };
+
+    // Click trash button to open confirmation group
+    let tree = renderTree();
+    const trashBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.["aria-label"] === "删除本地录音",
+    );
+    assert.ok(trashBtn);
+    trashBtn.props.onClick();
+
+    // Confirm group is now open with "确认删除"
+    tree = renderTree();
+    let confirmBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+    );
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn.props.children, "确认删除");
+
+    // Click confirm delete: while onDelete is pending, confirm group stays open and shows "删除中…"
+    confirmBtn.props.onClick();
+    tree = renderTree();
+    confirmBtn = findNode(
+      tree,
+      (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+    );
+    assert.ok(confirmBtn, "confirm group must stay mounted while onDelete is pending");
+    assert.equal(confirmBtn.props.children, "删除中…");
+    assert.equal(confirmBtn.props.disabled, true);
+
+    // Resolve onDelete: confirm group collapses back to trash button
+    resolveDelete();
+    await new Promise((r) => setTimeout(r, 10));
+    tree = renderTree();
+    assert.equal(
+      findNode(
+        tree,
+        (n) => n.type === "button" && n.props?.className === "record-audio-confirm-btn",
+      ),
+      null,
+    );
+    assert.ok(
+      findNode(
+        tree,
+        (n) => n.type === "button" && n.props?.["aria-label"] === "删除本地录音",
+      ),
+    );
+  } finally {
+    delete globalThis.__recordAudioPlayerDeleteHarness;
+  }
+});
+
+test("ConnectionSettings retention helper copy uses plain Chinese without internal storage jargon", async () => {
+  const src = await readFile(
+    new URL("../components/connection-settings.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(src, /Opus/);
+  assert.doesNotMatch(src, /IndexedDB（lectureflow-audio-store）/);
+  assert.doesNotMatch(src, /lectureflow-audio-store/);
+  assert.match(src, /当前浏览器本地存储/);
+});
+
+test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration via bounded fallback and attachLocalFile preserves previous recording on empty/corrupt replacement", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  const stateValues = [];
+  const refs = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__audioWebmFallbackHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn) { return fn(); }
+    export function useCallback(fn) { return fn; }
+    export function useEffect(fn) { hooks.useEffect(fn); }
+  `);
+
+  globalThis.__audioWebmFallbackHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        stateValues[idx] =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useEffect(fn) {
+      const idx = effectCursor++;
+      effects[idx] = fn;
+    },
+  };
+
+  globalThis.__audioWebmFallbackStore = memoryStore;
+  globalThis.__audioWebmFallbackApplyDuration =
+    audioStore.applySessionDurationUpdate;
+  globalThis.__audioWebmFallbackMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__audioWebmFallbackMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__audioWebmFallbackApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__audioWebmFallbackStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
+    asModule(hookCode)
+  );
+
+  const origDocument = globalThis.document;
+  const origWindow = globalThis.window;
+  const origAudioContext = globalThis.AudioContext;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  let scenario = "infinity_seek_durationchange";
+  let decodeCalls = 0;
+  let audioCtxClosed = 0;
+  let nextDecodedResult = { duration: 0.8, length: 38400 };
+  let nextDecodeError = null;
+  let urlSeq = 0;
+
+  URL.createObjectURL = () => `blob:webm-fallback-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.AudioContext = class FakeAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1;
+      if (nextDecodeError) {
+        throw nextDecodeError;
+      }
+      return nextDecodedResult;
+    }
+    async close() {
+      audioCtxClosed += 1;
+    }
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "audio");
+      const listeners = new Map();
+      let currentTimeValue = 0;
+      const el = {
+        preload: "",
+        duration: Number.POSITIVE_INFINITY,
+        error: null,
+        buffered: { length: 0, end: () => 0 },
+        get currentTime() {
+          return currentTimeValue;
+        },
+        set currentTime(val) {
+          currentTimeValue = val;
+          queueMicrotask(() => {
+            if (scenario === "infinity_seek_durationchange") {
+              el.duration = 0.8;
+              currentTimeValue = 0.8;
+              listeners.get("durationchange")?.();
+            } else if (scenario === "infinity_seek_currenttime") {
+              // Edge-like stream WebM: duration stays Infinity, currentTime clamps to 0.248 s
+              currentTimeValue = 0.248;
+              listeners.get("timeupdate")?.();
+              listeners.get("seeked")?.();
+            } else if (scenario === "infinity_seek_zero") {
+              // Genuinely empty container: seek resolves duration = 0
+              el.duration = 0;
+              currentTimeValue = 0;
+              listeners.get("durationchange")?.();
+            } else if (
+              scenario === "infinity_decode_fallback" ||
+              scenario === "infinity_decode_empty" ||
+              scenario === "infinity_decode_corrupt" ||
+              scenario === "infinity_oversized_unknown"
+            ) {
+              // Seek settles at 0 without resolving finite duration -> triggers bounded decodeAudioData fallback
+              currentTimeValue = 0;
+              listeners.get("seeked")?.();
+            }
+          });
+        },
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        removeEventListener(type) {
+          listeners.delete(type);
+        },
+        removeAttribute() {},
+        load() {},
+        set src(_v) {
+          queueMicrotask(() => {
+            if (scenario === "corrupt_error") {
+              el.error = { code: 4 };
+              listeners.get("error")?.();
+            } else {
+              listeners.get("loadedmetadata")?.();
+            }
+          });
+        },
+      };
+      return el;
+    },
+  };
+
+  try {
+    const webmBlob = new Blob([new Uint8Array(2945)], {
+      type: "audio/webm;codecs=opus",
+    });
+
+    // 1. Infinity metadata resolved via seek-to-end durationchange
+    scenario = "infinity_seek_durationchange";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 800,
+    });
+    assert.equal(decodeCalls, 0);
+
+    // 2. Infinity metadata where duration remains Infinity on seeked, but currentTime clamps to 0.248 s
+    scenario = "infinity_seek_currenttime";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 248,
+    });
+    assert.equal(decodeCalls, 0);
+
+    // 3. Infinity metadata where seek cannot resolve duration -> bounded decodeAudioData fallback succeeds
+    scenario = "infinity_decode_fallback";
+    nextDecodeError = null;
+    nextDecodedResult = { duration: 0.78, length: 37440 };
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "ok",
+      durationMs: 780,
+    });
+    assert.equal(decodeCalls, 1);
+    assert.equal(audioCtxClosed, 1);
+
+    // 4. Genuinely empty stream-style WebM resolved to finite 0 on seek -> zero_duration
+    scenario = "infinity_seek_zero";
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "zero_duration",
+      durationMs: 0,
+    });
+
+    // 5. Genuinely empty stream-style WebM decoded with 0 frames -> zero_duration
+    scenario = "infinity_decode_empty";
+    nextDecodeError = null;
+    nextDecodedResult = { duration: 0, length: 0 };
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "zero_duration",
+      durationMs: 0,
+    });
+
+    // 6. Corrupt stream-style WebM where decodeAudioData fails -> decode_error
+    scenario = "infinity_decode_corrupt";
+    nextDecodeError = new Error("Unable to decode audio data");
+    assert.deepEqual(await measureMediaBlobDurationMs(webmBlob), {
+      status: "decode_error",
+    });
+
+    // 7. Oversized (> 16 MB) unresolved Infinity blob skips decodeAudioData and returns unknown_duration (distinct from zero_duration)
+    scenario = "infinity_oversized_unknown";
+    const callsBeforeOversized = decodeCalls;
+    const oversizedPseudoBlob = {
+      size: 17 * 1024 * 1024,
+      type: "audio/webm;codecs=opus",
+      async arrayBuffer() {
+        throw new Error("should not read oversized blob into memory");
+      },
+    };
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(oversizedPseudoBlob, 100),
+      { status: "unknown_duration" },
+    );
+    assert.equal(decodeCalls, callsBeforeOversized);
+
+    // 8. Re-linking a stream-style MediaRecorder WebM via attachLocalFile succeeds,
+    //    and subsequent empty or corrupt replacements preserve the previous recording.
+    const useRenderPlayer = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      return useRecordAudioPlayer({
+        audioRef: { current: null },
+        classroomId: "cls-webm-relink",
+        segments: [],
+      });
+    };
+
+    scenario = "infinity_seek_durationchange";
+    let player = useRenderPlayer();
+    const firstWebm = new File([new Uint8Array(2945)], "lecture-recording.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(firstWebm);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.equal(player.warning, null);
+    const savedBeforeBadReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.ok(savedBeforeBadReplace);
+    assert.equal(savedBeforeBadReplace.meta.fileName, "lecture-recording.webm");
+    assert.equal(savedBeforeBadReplace.meta.durationMs, 800);
+
+    // Attempt replacement with a genuinely empty file -> rejected, previous recording preserved
+    const emptyReplacement = new File([], "empty.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(emptyReplacement);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.match(player.warning ?? "", /时长为 0/);
+    const afterEmptyReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterEmptyReplace?.meta.fileName, "lecture-recording.webm");
+    assert.equal(afterEmptyReplace?.meta.durationMs, 800);
+
+    // Attempt replacement with a corrupt file -> rejected, previous recording preserved
+    scenario = "corrupt_error";
+    const corruptReplacement = new File(["corrupt-bytes"], "corrupt.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(corruptReplacement);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 800);
+    assert.match(player.warning ?? "", /无法解析所选音频文件/);
+    const afterCorruptReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterCorruptReplace?.meta.fileName, "lecture-recording.webm");
+    assert.equal(afterCorruptReplace?.meta.durationMs, 800);
+
+    // Valid replacement with Edge-like Infinity/currentTime=0.248 WebM succeeds and updates store
+    scenario = "infinity_seek_currenttime";
+    const secondWebm = new File([new Uint8Array(2945)], "edge-export.webm", {
+      type: "audio/webm;codecs=opus",
+    });
+    await player.attachLocalFile(secondWebm);
+    player = useRenderPlayer();
+    assert.equal(player.hasAudio, true);
+    assert.equal(player.durationMs, 248);
+    assert.equal(player.warning, null);
+    const afterValidReplace = await memoryStore.getClassroomAudio(
+      "cls-webm-relink",
+    );
+    assert.equal(afterValidReplace?.meta.fileName, "edge-export.webm");
+    assert.equal(afterValidReplace?.meta.durationMs, 248);
+  } finally {
+    delete globalThis.__audioWebmFallbackHarness;
+    delete globalThis.__audioWebmFallbackStore;
+    delete globalThis.__audioWebmFallbackApplyDuration;
+    delete globalThis.__audioWebmFallbackMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.document = origDocument;
+    globalThis.window = origWindow;
+    globalThis.AudioContext = origAudioContext;
+  }
 });

@@ -30,6 +30,75 @@ export type PlaybackPosition = {
   virtualAudioMs: number;
 };
 
+export type AudioTimelineSessionEntry = {
+  segments: readonly AudioTimelineSegment[];
+  baseAudioMs: number;
+};
+
+export type AudioTimelineIndex = {
+  segments: readonly AudioTimelineSegment[];
+  bySession: ReadonlyMap<number, AudioTimelineSessionEntry>;
+  sessionBaseAudioMs: ReadonlyMap<number, number>;
+};
+
+const timelineIndexCache = new WeakMap<
+  readonly AudioTimelineSegment[],
+  { length: number; index: AudioTimelineIndex }
+>();
+
+/**
+ * Pre-indexes audio timeline segments by `sessionIndex` with precomputed
+ * per-session base audio offsets so `playbackPositionToTimelineMs` runs
+ * without per-tick `.filter()` or `.reduce()` allocations.
+ */
+export function buildAudioTimelineIndex(
+  segments: readonly AudioTimelineSegment[],
+): AudioTimelineIndex {
+  const grouped = new Map<number, AudioTimelineSegment[]>();
+  const sessionBaseAudioMs = new Map<number, number>();
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    let list = grouped.get(seg.sessionIndex);
+    if (!list) {
+      list = [];
+      grouped.set(seg.sessionIndex, list);
+      sessionBaseAudioMs.set(seg.sessionIndex, seg.audioStartMs);
+    } else {
+      const prevBase = sessionBaseAudioMs.get(seg.sessionIndex)!;
+      if (seg.audioStartMs < prevBase) {
+        sessionBaseAudioMs.set(seg.sessionIndex, seg.audioStartMs);
+      }
+    }
+    list.push(seg);
+  }
+  const bySession = new Map<number, AudioTimelineSessionEntry>();
+  for (const [sessionIndex, sessionSegs] of grouped) {
+    bySession.set(sessionIndex, {
+      segments: sessionSegs,
+      baseAudioMs: sessionBaseAudioMs.get(sessionIndex) ?? sessionSegs[0].audioStartMs,
+    });
+  }
+  return { segments, bySession, sessionBaseAudioMs };
+}
+
+export function getAudioTimelineIndex(
+  segmentsOrIndex: readonly AudioTimelineSegment[] | AudioTimelineIndex,
+): AudioTimelineIndex {
+  if (!Array.isArray(segmentsOrIndex)) {
+    return segmentsOrIndex as AudioTimelineIndex;
+  }
+  const cached = timelineIndexCache.get(segmentsOrIndex);
+  if (cached && cached.length === segmentsOrIndex.length) {
+    return cached.index;
+  }
+  const index = buildAudioTimelineIndex(segmentsOrIndex);
+  timelineIndexCache.set(segmentsOrIndex, {
+    length: segmentsOrIndex.length,
+    index,
+  });
+  return index;
+}
+
 export function nextPlaybackSpeed(current: number): PlaybackSpeed {
   const idx = PLAYBACK_SPEEDS.findIndex((s) => Math.abs(s - current) < 0.01);
   if (idx < 0) return 1;
@@ -155,21 +224,19 @@ export function timelineMsToPlaybackPosition(
 export function playbackPositionToTimelineMs(
   sessionIndex: number,
   sessionOffsetMs: number,
-  segments: readonly AudioTimelineSegment[],
+  segmentsOrIndex: readonly AudioTimelineSegment[] | AudioTimelineIndex,
 ): number {
   const clampedOffset = Math.max(0, Number.isFinite(sessionOffsetMs) ? sessionOffsetMs : 0);
-  if (!segments.length) return clampedOffset;
+  const index = getAudioTimelineIndex(segmentsOrIndex);
+  if (!index.segments.length) return clampedOffset;
 
-  const sessionSegs = segments.filter((s) => s.sessionIndex === sessionIndex);
-  if (!sessionSegs.length) {
+  const entry = index.bySession.get(sessionIndex);
+  if (!entry || !entry.segments.length) {
     return clampedOffset;
   }
 
-  const sessionBaseAudioMs = sessionSegs.reduce(
-    (min, s) => Math.min(min, s.audioStartMs),
-    sessionSegs[0].audioStartMs,
-  );
-  const virtualAudioMs = sessionBaseAudioMs + clampedOffset;
+  const sessionSegs = entry.segments;
+  const virtualAudioMs = entry.baseAudioMs + clampedOffset;
 
   for (let i = 0; i < sessionSegs.length; i++) {
     const seg = sessionSegs[i];
@@ -249,6 +316,45 @@ export function virtualAudioMsToSessionPosition(
   };
 }
 
+const sortedSegmentsCache = new WeakMap<
+  readonly Pick<Segment, "id" | "offset_ms">[],
+  { length: number; sorted: boolean }
+>();
+let lastSortedSegments: readonly Pick<Segment, "id" | "offset_ms">[] | null = null;
+let lastSortedLength = -1;
+let lastSortedResult = false;
+
+function isSortedByOffsetMs(
+  segments: readonly Pick<Segment, "id" | "offset_ms">[],
+): boolean {
+  const len = segments.length;
+  if (segments === lastSortedSegments && len === lastSortedLength) {
+    return lastSortedResult;
+  }
+  const cached = sortedSegmentsCache.get(segments);
+  if (cached && cached.length === len) {
+    lastSortedSegments = segments;
+    lastSortedLength = len;
+    lastSortedResult = cached.sorted;
+    return cached.sorted;
+  }
+  let sorted = true;
+  let prev = 0;
+  for (let i = 0; i < len; i++) {
+    const offset = segments[i].offset_ms;
+    if (!Number.isFinite(offset) || offset < prev) {
+      sorted = false;
+      break;
+    }
+    prev = offset;
+  }
+  sortedSegmentsCache.set(segments, { length: len, sorted });
+  lastSortedSegments = segments;
+  lastSortedLength = len;
+  lastSortedResult = sorted;
+  return sorted;
+}
+
 /**
  * Finds the active transcript segment ID for a given classroom timeline offset.
  * Returns the latest segment whose `offset_ms <= timelineMs` (with a small
@@ -262,6 +368,21 @@ export function findActiveSegmentId(
     return null;
   }
   const target = Math.max(0, timelineMs) + 250;
+  if (isSortedByOffsetMs(segments)) {
+    let lo = 0;
+    let hi = segments.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (segments[mid].offset_ms <= target) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best >= 0 ? segments[best].id : segments[0].id;
+  }
   let activeId: string | null = null;
   let activeOffset = -1;
   for (const seg of segments) {
