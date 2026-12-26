@@ -324,6 +324,7 @@ const refinementSnapshot = async () =>
     .filter((r) => refinementIds.includes(r.id))
     .map((r) => ({
       id: r.id,
+      english: r.english,
       chinese: r.chinese,
       translation_group: r.translation_group,
     }));
@@ -485,7 +486,7 @@ check(
   (
     await request(refinementPath, {
       expected: [
-        { id: crypto.randomUUID(), chinese: "", translation_group: [] },
+        { id: crypto.randomUUID(), english: "", chinese: "", translation_group: [] },
       ],
       groups: [{ ids: [refinementIds[0]], translation: "x" }],
     })
