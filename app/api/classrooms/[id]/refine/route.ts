@@ -8,6 +8,7 @@ const schema = z
         z
           .object({
             id: identifier,
+            english: z.string().max(12000),
             chinese: z.string().max(16000),
             translation_group: z.array(identifier).max(20).default([]),
           })
