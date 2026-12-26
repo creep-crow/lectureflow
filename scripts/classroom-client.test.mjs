@@ -2603,6 +2603,263 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
   assert.match(vtt.content, /00:00:12\.400 --> 00:00:17\.100/);
   assert.doesNotMatch(vtt.content, /今天我们来分析/);
 
+  // 4b. SRT & WebVTT timing edge cases: equal timestamps, trailing merged groups, empty rows
+  const parseSubtitleBounds = (content, separator) => {
+    const escapedSep = separator === "." ? "\\." : ",";
+    const tsRe = new RegExp(
+      `^(\\d{2}):(\\d{2}):(\\d{2})${escapedSep}(\\d{3}) --> (\\d{2}):(\\d{2}):(\\d{2})${escapedSep}(\\d{3})$`,
+    );
+    const toMs = (h, m, s, ms) =>
+      ((Number(h) * 60 + Number(m)) * 60 + Number(s)) * 1000 + Number(ms);
+    const bounds = [];
+    for (const line of content.split("\n")) {
+      const match = line.match(tsRe);
+      if (match) {
+        bounds.push({
+          startMs: toMs(match[1], match[2], match[3], match[4]),
+          endMs: toMs(match[5], match[6], match[7], match[8]),
+        });
+      }
+    }
+    return bounds;
+  };
+  const assertMonotonicNonOverlapping = (bounds) => {
+    for (let i = 0; i < bounds.length; i++) {
+      assert.ok(
+        bounds[i].startMs < bounds[i].endMs,
+        `cue ${i + 1} startMs (${bounds[i].startMs}) < endMs (${bounds[i].endMs})`,
+      );
+      if (i > 0) {
+        assert.ok(
+          bounds[i - 1].endMs <= bounds[i].startMs,
+          `cue ${i} endMs (${bounds[i - 1].endMs}) <= cue ${i + 1} startMs (${bounds[i].startMs})`,
+        );
+      }
+    }
+  };
+
+  // Equal-timestamp run followed by a later cue (1000, 1000, 2000 ms)
+  const tiedRunData = {
+    ...sampleData,
+    segments: [
+      { id: "t1", offset_ms: 1000, english: "First line.", chinese: "第一句。" },
+      { id: "t2", offset_ms: 1000, english: "Second line.", chinese: "第二句。" },
+      { id: "t3", offset_ms: 2000, english: "Third line.", chinese: "第三句。" },
+    ],
+  };
+  const tiedSrt = buildClassroomExport(tiedRunData, {
+    format: "srt",
+    language: "bilingual",
+  });
+  const tiedSrtBounds = parseSubtitleBounds(tiedSrt.content, ",");
+  assert.deepEqual(tiedSrtBounds, [
+    { startMs: 1000, endMs: 1500 },
+    { startMs: 1500, endMs: 2000 },
+    { startMs: 2000, endMs: 2000 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(tiedSrtBounds);
+  const tiedVtt = buildClassroomExport(tiedRunData, {
+    format: "vtt",
+    language: "bilingual",
+  });
+  const tiedVttBounds = parseSubtitleBounds(tiedVtt.content, ".");
+  assert.deepEqual(tiedVttBounds, tiedSrtBounds);
+  assertMonotonicNonOverlapping(tiedVttBounds);
+
+  // Tight tied run with fewer milliseconds than cues (3 cues at 1000 ms before 1001 ms)
+  // Combines simultaneous cues into a single positive-duration cue preserving all lines
+  const tightTiedData = {
+    ...sampleData,
+    segments: [
+      { id: "k1", offset_ms: 1000, english: "One.", chinese: "一。" },
+      { id: "k2", offset_ms: 1000, english: "Two.", chinese: "二。" },
+      { id: "k3", offset_ms: 1000, english: "Three.", chinese: "三。" },
+      { id: "k4", offset_ms: 1001, english: "Four.", chinese: "四。" },
+    ],
+  };
+  const tightSrt = buildClassroomExport(tightTiedData, {
+    format: "srt",
+    language: "en",
+  });
+  const tightSrtBounds = parseSubtitleBounds(tightSrt.content, ",");
+  assert.deepEqual(tightSrtBounds, [
+    { startMs: 1000, endMs: 1001 },
+    { startMs: 1001, endMs: 1001 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(tightSrtBounds);
+  assert.equal(
+    tightSrt.content,
+    [
+      "1\n00:00:01,000 --> 00:00:01,001\nOne.\nTwo.\nThree.",
+      "2\n00:00:01,001 --> 00:00:05,001\nFour.",
+    ].join("\n\n"),
+  );
+
+  const tightVtt = buildClassroomExport(tightTiedData, {
+    format: "vtt",
+    language: "en",
+  });
+  const tightVttBounds = parseSubtitleBounds(tightVtt.content, ".");
+  assert.deepEqual(tightVttBounds, tightSrtBounds);
+  assertMonotonicNonOverlapping(tightVttBounds);
+  assert.equal(
+    tightVtt.content,
+    [
+      "WEBVTT",
+      "1\n00:00:01.000 --> 00:00:01.001\nOne.\nTwo.\nThree.",
+      "2\n00:00:01.001 --> 00:00:05.001\nFour.",
+    ].join("\n\n"),
+  );
+
+  // Exact 1 ms per cue boundary (2 cues at 1000 ms before 1002 ms) stays split with positive duration
+  const exactMsPerCueData = {
+    ...sampleData,
+    segments: [
+      { id: "ex1", offset_ms: 1000, english: "First.", chinese: "一。" },
+      { id: "ex2", offset_ms: 1000, english: "Second.", chinese: "二。" },
+      { id: "ex3", offset_ms: 1002, english: "Third.", chinese: "三。" },
+    ],
+  };
+  const exactSrtBounds = parseSubtitleBounds(
+    buildClassroomExport(exactMsPerCueData, { format: "srt", language: "en" }).content,
+    ",",
+  );
+  assert.deepEqual(exactSrtBounds, [
+    { startMs: 1000, endMs: 1001 },
+    { startMs: 1001, endMs: 1002 },
+    { startMs: 1002, endMs: 1002 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(exactSrtBounds);
+  const exactVttBounds = parseSubtitleBounds(
+    buildClassroomExport(exactMsPerCueData, { format: "vtt", language: "en" }).content,
+    ".",
+  );
+  assert.deepEqual(exactVttBounds, exactSrtBounds);
+  assertMonotonicNonOverlapping(exactVttBounds);
+
+  // Trailing tied run (two cues at 1000 ms with no following cue)
+  const trailingTiedData = {
+    ...sampleData,
+    segments: [
+      { id: "tr1", offset_ms: 1000, english: "Alpha.", chinese: "甲。" },
+      { id: "tr2", offset_ms: 1000, english: "Beta.", chinese: "乙。" },
+    ],
+  };
+  const trailingTiedBounds = parseSubtitleBounds(
+    buildClassroomExport(trailingTiedData, { format: "vtt", language: "en" }).content,
+    ".",
+  );
+  assert.deepEqual(trailingTiedBounds, [
+    { startMs: 1000, endMs: 1000 + DEFAULT_CUE_DURATION_MS },
+    {
+      startMs: 1000 + DEFAULT_CUE_DURATION_MS,
+      endMs: 1000 + 2 * DEFAULT_CUE_DURATION_MS,
+    },
+  ]);
+  assertMonotonicNonOverlapping(trailingTiedBounds);
+
+  // Trailing multi-fragment merged translation_group (1000, 6000, 11000 ms)
+  const mergedTrailingData = {
+    ...sampleData,
+    segments: [
+      {
+        id: "m1",
+        offset_ms: 1000,
+        english: "Part one",
+        chinese: "合并后的完整译文。",
+        translation_group: ["m1", "m2", "m3"],
+      },
+      {
+        id: "m2",
+        offset_ms: 6000,
+        english: "part two",
+        chinese: "",
+        translation_group: ["m1", "m2", "m3"],
+      },
+      {
+        id: "m3",
+        offset_ms: 11000,
+        english: "part three.",
+        chinese: "",
+        translation_group: ["m1", "m2", "m3"],
+      },
+    ],
+  };
+  const mergedSrt = buildClassroomExport(mergedTrailingData, {
+    format: "srt",
+    language: "bilingual",
+  });
+  assert.deepEqual(parseSubtitleBounds(mergedSrt.content, ","), [
+    { startMs: 1000, endMs: 11000 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  const mergedVtt = buildClassroomExport(mergedTrailingData, {
+    format: "vtt",
+    language: "bilingual",
+  });
+  assert.deepEqual(parseSubtitleBounds(mergedVtt.content, "."), [
+    { startMs: 1000, endMs: 11000 + DEFAULT_CUE_DURATION_MS },
+  ]);
+
+  // Partial export with missing translation_group member falls back to anchor offset_ms
+  const partialMergedData = {
+    ...sampleData,
+    segments: [
+      {
+        id: "pm1",
+        offset_ms: 1000,
+        english: "Part one",
+        chinese: "第一部分。",
+        translation_group: ["pm1", "pm2", "pm3"],
+      },
+      {
+        id: "pm2",
+        offset_ms: 6000,
+        english: "part two",
+        chinese: "第二部分。",
+        translation_group: ["pm1", "pm2", "pm3"],
+      },
+    ],
+  };
+  const partialMergedBounds = parseSubtitleBounds(
+    buildClassroomExport(partialMergedData, {
+      format: "srt",
+      language: "bilingual",
+      partial: true,
+    }).content,
+    ",",
+  );
+  assert.deepEqual(partialMergedBounds, [
+    { startMs: 1000, endMs: 6000 },
+    { startMs: 6000, endMs: 6000 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(partialMergedBounds);
+
+  // Empty-line rows in single-language export are filtered before end-time calculation
+  const emptyLineData = {
+    ...sampleData,
+    segments: [
+      { id: "e1", offset_ms: 1000, english: "First", chinese: "第一段。" },
+      { id: "e2", offset_ms: 2000, english: "English only", chinese: "   " },
+      { id: "e3", offset_ms: 7000, english: "Third", chinese: "第三段。" },
+      { id: "e4", offset_ms: 9000, english: "Trailing English only", chinese: "" },
+    ],
+  };
+  const zhOnlySrt = buildClassroomExport(emptyLineData, {
+    format: "srt",
+    language: "zh",
+  });
+  const zhOnlyBounds = parseSubtitleBounds(zhOnlySrt.content, ",");
+  assert.deepEqual(zhOnlyBounds, [
+    { startMs: 1000, endMs: 7000 },
+    { startMs: 7000, endMs: 7000 + DEFAULT_CUE_DURATION_MS },
+  ]);
+  assertMonotonicNonOverlapping(zhOnlyBounds);
+  const zhOnlyVttBounds = parseSubtitleBounds(
+    buildClassroomExport(emptyLineData, { format: "vtt", language: "zh" }).content,
+    ".",
+  );
+  assert.deepEqual(zhOnlyVttBounds, zhOnlyBounds);
+
   // 5. CSV: RFC 4180 escaping for commas, quotes, and newlines + partial notice row
   assert.equal(escapeCsvField('a, "b"\nc'), '"a, ""b""\nc"');
   const csv = buildClassroomExport(sampleData, {

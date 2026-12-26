@@ -41,6 +41,24 @@ export function hasNewerRevision(
   return incomingRevision > (currentRevision ?? 0);
 }
 
+export function nextLocalSegmentsRevision(
+  currentRevision: number | undefined,
+  returnedRevision: number | undefined,
+): number {
+  const local = currentRevision ?? 0;
+  if (
+    typeof returnedRevision !== "number" ||
+    !Number.isInteger(returnedRevision) ||
+    returnedRevision < 0
+  ) {
+    return local;
+  }
+  if (returnedRevision === local || returnedRevision === local + 1) {
+    return returnedRevision;
+  }
+  return local;
+}
+
 export function analysesChanged(
   prev: readonly Analysis[],
   next: readonly Analysis[],

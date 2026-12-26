@@ -72,13 +72,14 @@ const rows = Array.from({ length: 103 }, (_, i) => ({
   chinese: "测试句 " + i,
   translation_group: [],
 }));
+const initialSegSave = await request("/api/classrooms/" + id + "/segments", {
+  segments: [{ ...rows[0], chinese: "" }],
+});
 check(
-  (
-    await request("/api/classrooms/" + id + "/segments", {
-      segments: [{ ...rows[0], chinese: "" }],
-    })
-  ).status === 200,
-  "browser ungrouped raw fragment can be saved with an explicit empty group",
+  initialSegSave.status === 200 &&
+    initialSegSave.data.saved === 1 &&
+    initialSegSave.data.segments_revision === 1,
+  "browser ungrouped raw fragment can be saved with an explicit empty group and returns segments_revision",
 );
 for (let i = 0; i < rows.length; i += 40)
   assert.equal(
@@ -228,7 +229,13 @@ const grouped = await request("/api/classrooms/" + id + "/segments", {
     },
   ],
 });
-check(grouped.status === 200, "semantic translation group saved");
+check(
+  grouped.status === 200 &&
+    grouped.data.saved === 1 &&
+    Number.isInteger(grouped.data.segments_revision) &&
+    grouped.data.segments_revision > 0,
+  "semantic translation group saved and returns segments_revision",
+);
 const groupedRead = await request("/api/classrooms/" + id);
 check(
   groupedRead.data.segments[0].english === rows[0].english &&
@@ -356,9 +363,13 @@ check(
   ).status === 400,
   "post-edit must cover all original IDs without omissions",
 );
+const refineRes = await request(refinementPath, joined);
 check(
-  (await request(refinementPath, joined)).status === 200,
-  "completed initial translations may be merged and polished atomically",
+  refineRes.status === 200 &&
+    refineRes.data.saved === 3 &&
+    Number.isInteger(refineRes.data.segments_revision) &&
+    refineRes.data.segments_revision > grouped.data.segments_revision,
+  "completed initial translations may be merged and polished atomically and return segments_revision",
 );
 const mergedSnapshot = await refinementSnapshot();
 check(

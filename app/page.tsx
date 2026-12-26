@@ -63,9 +63,8 @@ import {
   findMatchingSegmentIndices,
   findNearestDisplaySegmentByTimestamp,
 } from "@/lib/transcript-search";
-import { usesDefaultTranslationKey } from "@/lib/translation-config";
 import {
-  missingConnectionKeys,
+  resolveMissingConnectionKeys,
   type MissingConnectionKeys,
 } from "@/lib/connection-preferences";
 import {
@@ -767,22 +766,9 @@ export default function Home() {
     setSettingsOpen(true);
     void c.refreshDevices();
   }
+  const importMissingKeys = resolveMissingConnectionKeys(c.settings, configured);
   function begin() {
-    let hasServerTranslationKey = false;
-    if (configured.deepseek) {
-      try {
-        hasServerTranslationKey = usesDefaultTranslationKey(
-          c.settings.translationProtocol,
-          c.settings.translationUrl,
-        );
-      } catch {
-        hasServerTranslationKey = false;
-      }
-    }
-    const missing = missingConnectionKeys(c.settings, {
-      gemini: configured.gemini,
-      hasServerTranslationKey,
-    });
+    const missing = resolveMissingConnectionKeys(c.settings, configured);
     if (missing) {
       setSummarySettingsIntent(false);
       setStartPrompt(missing);
@@ -1776,8 +1762,13 @@ export default function Home() {
         appendCurrentDisabledReason={appendCurrentImportDisabledReason}
         canCreateNew={!locked && !activeSegmentEdit}
         createNewDisabledReason={importTransitionDisabledReason}
-        missingGeminiKey={!c.settings.geminiKey.trim() && !configured.gemini}
+        missingConnectionKeys={importMissingKeys}
         onOpenSettings={openConnectionSettings}
+        onOpenClassroom={(classroomId) => {
+          if (c.current?.id !== classroomId || c.demo) {
+            void c.loadClassroom(classroomId);
+          }
+        }}
         resolvePreviewChinese={(segmentId) =>
           c.rawSegments.find((s) => s.id === segmentId)?.chinese
         }
