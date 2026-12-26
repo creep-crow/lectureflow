@@ -28,13 +28,8 @@ import {
   type SegmentJournal,
 } from "@/lib/segment-journal";
 import { splitFinalizedUtterance } from "@/lib/segment-sync";
-import type { TranslationGroup } from "@/lib/semantic-translation";
-import { translationApi } from "@/lib/translation-client";
-import {
-  translationStageOptions,
-  type TranslationStage,
-} from "@/lib/translation-config";
 import { TranslationKeyPool } from "@/lib/translation-key-pool";
+import { createTranslationCallbacks } from "@/lib/translation-request";
 
 const DEFAULT_SAVE_MAX_ATTEMPTS = 4;
 const DEFAULT_SAVE_BASE_DELAY_MS = 500;
@@ -547,77 +542,18 @@ export async function runRecordsMediaImport(
         }
       };
 
-      function requestTranslation<T>(
-        path: string,
-        payload: Record<string, unknown>,
-        stage: TranslationStage,
-      ) {
-        const { thinking, thinkingControl } = translationStageOptions(
-          stage,
-          settings.translationThinking,
-          settings.translationThinkingControl,
-        );
-        return pool.run((key) =>
-          translationApi<T>(
-            path,
-            {
-              method: "POST",
-              signal,
-              timeoutMs:
-                settings.translationStream || thinking ? 180000 : 55000,
-              headers: key ? { "x-translation-key": key } : {},
-              body: JSON.stringify({
-                ...payload,
-                classroomId,
-                model: settings.translationModel,
-                baseUrl: settings.translationUrl,
-                protocol: settings.translationProtocol,
-                stream: settings.translationStream,
-                thinking,
-                thinkingControl,
-              }),
-            },
-            settings.translationStream,
-            () => {},
-          ),
-        );
-      }
+      const { translate, refine } = createTranslationCallbacks({
+        classroomId,
+        getConfig: () => settings,
+        getPool: () => pool,
+        getSignal: () => signal,
+      });
 
       const translator = new FastTranslator({
         concurrency: () => pool.concurrency,
         snapshot: () => segments,
-        translate: async (fragment, context, lookback) => {
-          const result = await requestTranslation<{
-            translation: string;
-            fidelityPassed?: boolean;
-          }>(
-            "/api/translate",
-            {
-              text: fragment.text,
-              context,
-              ...(lookback.length ? { lookback } : {}),
-            },
-            "draft",
-          );
-          return result.fidelityPassed === false
-            ? { translation: result.translation, fidelityPassed: false }
-            : result.translation;
-        },
-        refine: async (window) => {
-          const result = await requestTranslation<{
-            groups: TranslationGroup[];
-          }>(
-            "/api/translate/segments",
-            {
-              fragments: window.fragments,
-              drafts: window.drafts,
-              context: window.context,
-              force: true,
-            },
-            "refine",
-          );
-          return result.groups;
-        },
+        translate,
+        refine,
         onDraft: (fragment, translation) => {
           if (signal.aborted) return;
           failedTranslationIds.delete(fragment.id);

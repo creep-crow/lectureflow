@@ -337,6 +337,11 @@ export default function Home() {
   }, [summary.generating]);
   const summaryGeneratingGuardMessage =
     "正在生成课堂总结，请等待完成或停止后再切换课堂或离开当前页面。";
+  const classroomTitles = useMemo(
+    () =>
+      Object.fromEntries(c.classrooms.map((item) => [item.id, item.title])),
+    [c.classrooms],
+  );
   const recording = c.status !== "idle",
     geminiKeyRecovery =
       c.status === "live" &&
@@ -1596,6 +1601,7 @@ export default function Home() {
             activeRetryableItems={c.activeRetryableQuarantined}
             backgroundRetryableItems={c.backgroundRetryableQuarantined}
             orphaned404Items={c.orphaned404Quarantined}
+            classroomTitles={classroomTitles}
             onExportActiveClassroom={() => void c.exportClassroom()}
             exporting={c.exporting}
             onRetryActiveGroup={() => c.retryQuarantinedGroup("active")}

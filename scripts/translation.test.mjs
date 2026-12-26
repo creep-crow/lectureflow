@@ -280,14 +280,28 @@ test("Draft stage disables DeepSeek thinking and never enables OpenAI reasoning_
     "medium",
   );
 
-  // Verify source wiring splits draft (/api/translate) and refine (/api/translate/segments).
-  const hookSource = await readFile(
-    new URL("../hooks/use-classroom.ts", import.meta.url),
-    "utf8",
+  // Verify source wiring splits draft (/api/translate) and refine (/api/translate/segments)
+  // through the shared lib/translation-request.ts helper used by both callers.
+  const [translationRequestSource, hookSource, recordsImportSource] =
+    await Promise.all([
+      readFile(
+        new URL("../lib/translation-request.ts", import.meta.url),
+        "utf8",
+      ),
+      readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+      readFile(
+        new URL("../lib/records-media-import.ts", import.meta.url),
+        "utf8",
+      ),
+    ]);
+  assert.match(translationRequestSource, /translationStageOptions\(\s*stage,/);
+  assert.match(translationRequestSource, /"\/api\/translate",[\s\S]*?"draft"/);
+  assert.match(
+    translationRequestSource,
+    /"\/api\/translate\/segments",[\s\S]*?"refine"/,
   );
-  assert.match(hookSource, /translationStageOptions\(\s*stage,/);
-  assert.match(hookSource, /"\/api\/translate",[\s\S]*?"draft"/);
-  assert.match(hookSource, /"\/api\/translate\/segments",[\s\S]*?"refine"/);
+  assert.match(hookSource, /createTranslationCallbacks\(/);
+  assert.match(recordsImportSource, /createTranslationCallbacks\(/);
 
   const draftRouteSource = await readFile(
     new URL("../app/api/translate/route.ts", import.meta.url),
@@ -780,12 +794,13 @@ test("Structured context arrays avoid double-encoding while string context remai
   }));
   assert.equal(config.translationContext.safeParse(huge).success, false);
 
-  // hooks/use-classroom.ts must send structured context directly without JSON.stringify
-  const hookSource = await readFile(
-    new URL("../hooks/use-classroom.ts", import.meta.url),
-    "utf8",
-  );
+  // hooks/use-classroom.ts and lib/translation-request.ts must send structured context directly without JSON.stringify
+  const [hookSource, translationRequestSource] = await Promise.all([
+    readFile(new URL("../hooks/use-classroom.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/translation-request.ts", import.meta.url), "utf8"),
+  ]);
   assert.ok(!hookSource.includes("context: JSON.stringify("));
+  assert.ok(!translationRequestSource.includes("context: JSON.stringify("));
 });
 
 test("System prompts explicitly enforce negation/polarity preservation and anti-repetition rules", async () => {
@@ -1233,5 +1248,209 @@ test("/api/translate separates LOOKBACK from CONTEXT, instructs not to translate
     delete globalThis.__capturedTranslatePayloads;
     delete globalThis.__mockTranslateResponses;
     delete globalThis.__capturedUsageCalls;
+  }
+});
+
+test("createTranslationCallbacks builds draft/refine payloads, timeouts, key headers, abort signals, progress forwarding, and fidelityPassed mapping", async () => {
+  const calls = [];
+  let nextResponse = { translation: "你好世界" };
+  let emitProgressEvent = null;
+
+  const clientStubUrl = asModule(`
+    export async function translationApi(path, options, streaming, progress) {
+      return globalThis.__testTranslationRequestApi(path, options, streaming, progress);
+    }
+  `);
+  const translationRequestUrl = asModule(
+    compile(
+      await readFile(
+        new URL("../lib/translation-request.ts", import.meta.url),
+        "utf8",
+      ),
+    )
+      .replace(
+        'from "./translation-client"',
+        "from " + JSON.stringify(clientStubUrl),
+      )
+      .replace(
+        'from "./translation-config"',
+        "from " + JSON.stringify(configUrl),
+      ),
+  );
+  const { createTranslationCallbacks } = await import(translationRequestUrl);
+
+  globalThis.__testTranslationRequestApi = async (
+    path,
+    options,
+    streaming,
+    progress,
+  ) => {
+    calls.push({
+      path,
+      options,
+      streaming,
+      progress,
+      body: JSON.parse(options.body),
+    });
+    if (emitProgressEvent) {
+      progress(emitProgressEvent);
+    }
+    return nextResponse;
+  };
+
+  try {
+    let activeConfig = {
+      translationModel: "deepseek-chat",
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      translationStream: false,
+      translationThinking: true,
+      translationThinkingControl: true,
+    };
+    let activeKey = "sk-key-1";
+    let activeSignal = new AbortController().signal;
+    const seenPools = [];
+    const progressEvents = [];
+
+    const { translate, refine } = createTranslationCallbacks({
+      classroomId: "cls-42",
+      getConfig: () => activeConfig,
+      getPool: (cfg) => {
+        seenPools.push(cfg);
+        return {
+          run: (fn) => fn(activeKey),
+        };
+      },
+      getSignal: () => activeSignal,
+      onProgress: (event) => progressEvents.push(event),
+    });
+
+    // 1. Draft without lookback: thinking forced false -> 55000ms timeout, lookback omitted, string returned
+    const draftRes1 = await translate(
+      { id: "s1", text: "Hello world" },
+      [{ english: "Prev", chinese: "前文" }],
+      [],
+    );
+    assert.equal(draftRes1, "你好世界");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].path, "/api/translate");
+    assert.equal(calls[0].options.method, "POST");
+    assert.equal(calls[0].options.signal, activeSignal);
+    assert.equal(calls[0].options.timeoutMs, 55000);
+    assert.deepEqual(calls[0].options.headers, {
+      "x-translation-key": "sk-key-1",
+    });
+    assert.equal(calls[0].streaming, false);
+    assert.deepEqual(calls[0].body, {
+      text: "Hello world",
+      context: [{ english: "Prev", chinese: "前文" }],
+      classroomId: "cls-42",
+      model: "deepseek-chat",
+      baseUrl: "https://api.deepseek.com",
+      protocol: "deepseek",
+      stream: false,
+      thinking: false,
+      thinkingControl: true,
+    });
+    assert.equal("lookback" in calls[0].body, false);
+
+    // 2. Draft with lookback, fidelityPassed: false, empty key, dynamic streaming & signal change
+    const secondController = new AbortController();
+    activeSignal = secondController.signal;
+    activeKey = "";
+    activeConfig = {
+      ...activeConfig,
+      translationStream: true,
+      translationThinking: false,
+    };
+    nextResponse = { translation: "可能不完整", fidelityPassed: false };
+    emitProgressEvent = { type: "progress", characters: 12, thinking: false };
+
+    const draftRes2 = await translate(
+      { id: "s2", text: "Do not skip" },
+      [],
+      ["previous clause"],
+    );
+    assert.deepEqual(draftRes2, {
+      translation: "可能不完整",
+      fidelityPassed: false,
+    });
+    assert.equal(calls[1].options.signal, secondController.signal);
+    assert.equal(calls[1].options.timeoutMs, 180000);
+    assert.deepEqual(calls[1].options.headers, {});
+    assert.equal(calls[1].streaming, true);
+    assert.deepEqual(calls[1].body.lookback, ["previous clause"]);
+    assert.deepEqual(progressEvents, [emitProgressEvent]);
+
+    // 3. Refine with thinking enabled (non-streaming) -> 180000ms timeout, force: true, returns groups
+    activeConfig = {
+      ...activeConfig,
+      translationStream: false,
+      translationThinking: true,
+      translationThinkingControl: false,
+    };
+    activeKey = "sk-key-2";
+    emitProgressEvent = null;
+    nextResponse = {
+      groups: [{ ids: ["s1", "s2"], translation: "合并译文" }],
+    };
+
+    const refineRes = await refine({
+      fragments: [
+        { id: "s1", text: "Hello world" },
+        { id: "s2", text: "Do not skip" },
+      ],
+      expected: [],
+      drafts: [{ id: "s1", ids: ["s1"], translation: "你好世界" }],
+      context: [{ english: "Prev", chinese: "前文" }],
+    });
+    assert.deepEqual(refineRes, [
+      { ids: ["s1", "s2"], translation: "合并译文" },
+    ]);
+    assert.equal(calls[2].path, "/api/translate/segments");
+    assert.equal(calls[2].options.timeoutMs, 180000);
+    assert.deepEqual(calls[2].options.headers, {
+      "x-translation-key": "sk-key-2",
+    });
+    assert.deepEqual(calls[2].body, {
+      fragments: [
+        { id: "s1", text: "Hello world" },
+        { id: "s2", text: "Do not skip" },
+      ],
+      drafts: [{ id: "s1", ids: ["s1"], translation: "你好世界" }],
+      context: [{ english: "Prev", chinese: "前文" }],
+      force: true,
+      classroomId: "cls-42",
+      model: "deepseek-chat",
+      baseUrl: "https://api.deepseek.com",
+      protocol: "deepseek",
+      stream: false,
+      thinking: true,
+      thinkingControl: false,
+    });
+    assert.equal(seenPools.length, 3);
+
+    // 4. Default no-op onProgress and omitted getSignal work cleanly
+    const defaultCallbacks = createTranslationCallbacks({
+      classroomId: "cls-default",
+      getConfig: () => ({
+        ...activeConfig,
+        translationThinking: false,
+      }),
+      getPool: () => ({ run: (fn) => fn("") }),
+    });
+    nextResponse = { translation: "默认回调" };
+    emitProgressEvent = { type: "progress", characters: 4, thinking: true };
+    const defaultRes = await defaultCallbacks.translate(
+      { id: "s3", text: "Default" },
+      [],
+      [],
+    );
+    assert.equal(defaultRes, "默认回调");
+    assert.equal(calls[3].options.signal, undefined);
+    assert.equal(calls[3].options.timeoutMs, 55000);
+    assert.equal(typeof calls[3].progress, "function");
+  } finally {
+    delete globalThis.__testTranslationRequestApi;
   }
 });

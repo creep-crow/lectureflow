@@ -141,10 +141,11 @@ const summaryClientUrl = asModule(
     ),
 );
 
-const [summaryGen, summaryClient, config] = await Promise.all([
+const [summaryGen, summaryClient, config, classroomClient] = await Promise.all([
   import(summaryGeneratorUrl),
   import(summaryClientUrl),
   import(translationConfigUrl),
+  import(classroomClientUrl),
 ]);
 
 const fakeConnection = {
@@ -471,4 +472,225 @@ test("summarizeClassroom streams SSE progress and resolves saved Analysis", asyn
   assert.equal(progressReceived.length, 1);
   assert.equal(progressReceived[0].characters, 18);
   assert.equal(progressReceived[0].stage, "single");
+});
+
+const summaryTestSettings = {
+  deepseekKey: "sk-user-key",
+  translationKeys: [],
+  translationUrl: config.DEEPSEEK_URL,
+  translationProtocol: "deepseek",
+  translationModel: "deepseek-flash",
+  translationThinking: false,
+  translationThinkingControl: false,
+};
+
+test("summarizeClassroom propagates ApiError.code on HTTP errors (including after local 401 refresh) and SSE error frames", async (t) => {
+  const savedLocation = globalThis.location;
+  t.after(() => {
+    if (savedLocation === undefined) {
+      delete globalThis.location;
+    } else {
+      globalThis.location = savedLocation;
+    }
+  });
+  globalThis.location = { protocol: "http:", hostname: "127.0.0.1" };
+
+  // 1. Local 401 triggers refreshLocalSession once, retries, and preserves ApiError.code on subsequent 401
+  let summarizeCalls = 0;
+  let reauthCalls = 0;
+  const retryFetch = async (url) => {
+    if (String(url) === "/signin-with-chatgpt?return_to=%2F") {
+      reauthCalls++;
+      return new Response(null, { status: 200 });
+    }
+    summarizeCalls++;
+    return Response.json(
+      {
+        error: "本地会话已过期",
+        code: "LOCAL_SESSION_EXPIRED",
+        upstreamCategory: "permanent",
+        upstreamStatus: 401,
+      },
+      { status: 401, headers: { "Retry-After": "10" } },
+    );
+  };
+
+  await assert.rejects(
+    () =>
+      summaryClient.summarizeClassroom({
+        classroomId: "cls-auth-1",
+        settings: summaryTestSettings,
+        fetchImpl: retryFetch,
+      }),
+    (err) =>
+      err instanceof classroomClient.ApiError &&
+      err.status === 401 &&
+      err.code === "LOCAL_SESSION_EXPIRED" &&
+      err.retryAfter === "10" &&
+      err.upstreamCategory === "permanent" &&
+      err.upstreamStatus === 401,
+  );
+  assert.equal(reauthCalls, 1);
+  assert.equal(summarizeCalls, 2);
+
+  // 2. SSE error event propagates ApiError.code and upstream metadata
+  const sseErrorBody = `data: ${JSON.stringify({
+    type: "error",
+    status: 401,
+    error: "会话失效，请重新登录",
+    code: "SESSION_EXPIRED",
+    retryAfter: "5",
+    upstreamCategory: "permanent",
+    upstreamStatus: 401,
+  })}\n\n`;
+  const sseErrorFetch = async () =>
+    new Response(sseErrorBody, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+    });
+
+  await assert.rejects(
+    () =>
+      summaryClient.summarizeClassroom({
+        classroomId: "cls-auth-2",
+        settings: summaryTestSettings,
+        fetchImpl: sseErrorFetch,
+      }),
+    (err) =>
+      err instanceof classroomClient.ApiError &&
+      err.status === 401 &&
+      err.code === "SESSION_EXPIRED" &&
+      err.retryAfter === "5" &&
+      err.upstreamCategory === "permanent" &&
+      err.upstreamStatus === 401,
+  );
+});
+
+test("summarizeClassroom uses composeFetchSignal for timeout handling during fetch and active SSE streaming", async (t) => {
+  // 1. Timeout during active SSE streaming cancels the reader and throws ApiError(0, API_TIMEOUT_MESSAGE)
+  let streamCancelled = false;
+  const stalledStreamFetch = async (_url, init) => {
+    const keepAlive = setTimeout(() => {}, 5000);
+    init.signal.addEventListener("abort", () => clearTimeout(keepAlive), {
+      once: true,
+    });
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({ type: "progress", characters: 10, thinking: true, stage: "single" })}\n\n`,
+            ),
+          );
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      },
+    );
+  };
+
+  await assert.rejects(
+    () =>
+      summaryClient.summarizeClassroom({
+        classroomId: "cls-timeout-stream",
+        settings: summaryTestSettings,
+        timeoutMs: 25,
+        fetchImpl: stalledStreamFetch,
+      }),
+    (err) =>
+      err instanceof classroomClient.ApiError &&
+      err.status === 0 &&
+      err.message === classroomClient.API_TIMEOUT_MESSAGE,
+  );
+  assert.equal(streamCancelled, true);
+
+  // 2. Fallback path in composeFetchSignal when AbortSignal.any is unavailable
+  const savedAny = AbortSignal.any;
+  t.after(() => {
+    AbortSignal.any = savedAny;
+  });
+  AbortSignal.any = undefined;
+
+  const stalledFetch = async (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), {
+        once: true,
+      });
+    });
+
+  await assert.rejects(
+    () =>
+      summaryClient.summarizeClassroom({
+        classroomId: "cls-timeout-fallback",
+        settings: summaryTestSettings,
+        timeoutMs: 25,
+        fetchImpl: stalledFetch,
+      }),
+    (err) =>
+      err instanceof classroomClient.ApiError &&
+      err.status === 0 &&
+      err.message === classroomClient.API_TIMEOUT_MESSAGE,
+  );
+});
+
+test("summarizeClassroom aborts active SSE streaming immediately when caller signal aborts", async () => {
+  const controller = new AbortController();
+  let readerCancelled = false;
+  const progressEvents = [];
+
+  const openStreamFetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(streamController) {
+          streamController.enqueue(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({
+                type: "progress",
+                characters: 12,
+                thinking: false,
+                stage: "chunk",
+                chunkIndex: 1,
+                chunkTotal: 3,
+              })}\n\n`,
+            ),
+          );
+        },
+        cancel() {
+          readerCancelled = true;
+        },
+      }),
+      {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      },
+    );
+
+  await assert.rejects(
+    () =>
+      summaryClient.summarizeClassroom({
+        classroomId: "cls-abort-stream",
+        settings: summaryTestSettings,
+        signal: controller.signal,
+        timeoutMs: 5000,
+        onProgress: (ev) => {
+          progressEvents.push(ev);
+          controller.abort();
+        },
+        fetchImpl: openStreamFetch,
+      }),
+    (err) =>
+      !(err instanceof classroomClient.ApiError) &&
+      summaryClient.isAbortError(err) &&
+      err.message === "已取消生成课堂总结。",
+  );
+
+  assert.equal(progressEvents.length, 1);
+  assert.equal(progressEvents[0].chunkIndex, 1);
+  assert.equal(progressEvents[0].chunkTotal, 3);
+  assert.equal(readerCancelled, true);
 });
