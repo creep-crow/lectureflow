@@ -50,8 +50,9 @@ import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import { NotesEditor } from "@/components/notes-editor";
 import { QuarantineRecoveryDrawer } from "@/components/quarantine-recovery-drawer";
 import { RecoveryBanner } from "@/components/recovery-banner";
-import { SummaryMarkdown } from "@/components/summary-markdown";
+import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import {
@@ -590,6 +591,20 @@ export default function Home() {
     if (!target) return;
     jumpToSegment(target.id, { timestampMs: offsetMs, autoClearHighlight: true });
   }
+  const handleTimestampJumpRef = useRef(handleTimestampJump);
+  useEffect(() => {
+    handleTimestampJumpRef.current = handleTimestampJump;
+  });
+  const onSummaryTimestampClick = useCallback((offsetMs: number) => {
+    handleTimestampJumpRef.current(offsetMs);
+  }, []);
+  const analysisTimestampOffsets = useMemo(() => {
+    const map = new Map<string, Set<number>>();
+    for (const a of c.analyses) {
+      map.set(a.id, collectSummaryMarkdownTimestampOffsets(a.content));
+    }
+    return map;
+  }, [c.analyses]);
   function handleSearchChange(nextQuery: string) {
     setSearchState({
       sessionKey: announcementSessionKey,
@@ -1612,22 +1627,24 @@ export default function Home() {
                       aria-label="课堂总结列表"
                       tabIndex={0}
                     >
-                      {c.analyses.map((a) => (
-                        <article className="analysis-card" key={a.id}>
-                          <div className="analysis-meta">
-                            <Sparkles size={13} aria-hidden="true" />
-                            AI 助手 ·{" "}
-                            {new Date(a.created_at).toLocaleDateString("zh-CN")}
-                          </div>
-                          <h3>{a.title}</h3>
-                          <SummaryMarkdown
-                            content={a.content}
-                            className="summary-text"
-                            onTimestampClick={handleTimestampJump}
-                            activeTimestampMs={activeTimestampMs}
+                      {c.analyses.map((a) => {
+                        const cardActiveTimestampMs =
+                          activeTimestampMs !== null &&
+                          analysisTimestampOffsets
+                            .get(a.id)
+                            ?.has(activeTimestampMs)
+                            ? activeTimestampMs
+                            : null;
+                        return (
+                          <SummaryCard
+                            key={a.id}
+                            analysis={a}
+                            variant="live"
+                            onTimestampClick={onSummaryTimestampClick}
+                            activeTimestampMs={cardActiveTimestampMs}
                           />
-                        </article>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 ) : (
