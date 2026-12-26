@@ -1617,6 +1617,7 @@ export async function openMp4Demuxer(
             box.start + box.size,
           );
           const trafs = listChildBoxes(moof, 0, moof.length, "traf");
+          let prevTrafDataEnd = moofStart;
 
           for (const traf of trafs) {
             if (signal?.aborted) return;
@@ -1631,16 +1632,23 @@ export async function openMp4Demuxer(
               (moof[tfhdBody + 2] << 8) |
               moof[tfhdBody + 3];
             const trafTrackId = u32be(moof, tfhdBody + 4);
-            if (audioTrackId !== undefined && trafTrackId !== audioTrackId) {
-              continue;
-            }
+            const isTargetAudioTraf =
+              audioTrackId === undefined || trafTrackId === audioTrackId;
+            const trafTrexDefaults = isTargetAudioTraf
+              ? trexDefaults
+              : trexByTrackId.get(trafTrackId);
 
             let tfhdPos = tfhdBody + 8;
-            let baseDataOffset = moofStart;
-            let defaultSampleDuration = trexDefaults?.defaultSampleDuration ?? 0;
-            let defaultSampleSize = trexDefaults?.defaultSampleSize ?? 0;
+            const hasBaseDataOffset = (tfhdFlags & 0x000001) !== 0;
+            const defaultBaseIsMoof = (tfhdFlags & 0x020000) !== 0;
+            // Per ISO/IEC 14496-12 §8.8.7.2: when neither base-data-offset-present (0x01)
+            // nor default-base-is-moof (0x020000) is set, the implicit base-data-offset is
+            // moofStart for the first traf and the preceding traf's data end for subsequent trafs.
+            let baseDataOffset = defaultBaseIsMoof ? moofStart : prevTrafDataEnd;
+            let defaultSampleDuration = trafTrexDefaults?.defaultSampleDuration ?? 0;
+            let defaultSampleSize = trafTrexDefaults?.defaultSampleSize ?? 0;
 
-            if (tfhdFlags & 0x000001) {
+            if (hasBaseDataOffset) {
               if (tfhdPos + 8 > tfhd.end) {
                 throw new Error("Malformed fragmented MP4 tfhd box.");
               }
@@ -1664,15 +1672,17 @@ export async function openMp4Demuxer(
             }
             if (tfhdFlags & 0x000020) tfhdPos += 4; // default-sample-flags
 
-            const tfdt = findChildBox(moof, trafStart, traf.end, "tfdt");
-            if (tfdt) {
-              const tfdtBody = tfdt.start + tfdt.headerSize;
-              if (tfdtBody < tfdt.end) {
-                const tfdtVer = moof[tfdtBody];
-                if (tfdtVer === 1 && tfdtBody + 12 <= tfdt.end) {
-                  currentPts = u64be(moof, tfdtBody + 4);
-                } else if (tfdtVer === 0 && tfdtBody + 8 <= tfdt.end) {
-                  currentPts = u32be(moof, tfdtBody + 4);
+            if (isTargetAudioTraf) {
+              const tfdt = findChildBox(moof, trafStart, traf.end, "tfdt");
+              if (tfdt) {
+                const tfdtBody = tfdt.start + tfdt.headerSize;
+                if (tfdtBody < tfdt.end) {
+                  const tfdtVer = moof[tfdtBody];
+                  if (tfdtVer === 1 && tfdtBody + 12 <= tfdt.end) {
+                    currentPts = u64be(moof, tfdtBody + 4);
+                  } else if (tfdtVer === 0 && tfdtBody + 8 <= tfdt.end) {
+                    currentPts = u32be(moof, tfdtBody + 4);
+                  }
                 }
               }
             }
@@ -1730,6 +1740,20 @@ export async function openMp4Demuxer(
                   trunPos + idx * entryStride + (hasSampleDuration ? 4 : 0);
                 return u32be(moof, off);
               };
+
+              if (!isTargetAudioTraf) {
+                // Advance implicit base-data-offset cursor past non-audio track data
+                // without reading its mdat bytes.
+                if (hasSampleSize) {
+                  for (let s = 0; s < trunCount; s++) {
+                    sampleFileOffset += getTrunSampleSize(s);
+                  }
+                } else {
+                  sampleFileOffset += trunCount * defaultSampleSize;
+                }
+                trunCursorOffset = sampleFileOffset;
+                continue;
+              }
 
               let bufStart = 0;
               let buf: Uint8Array = new Uint8Array(0);
@@ -1830,6 +1854,8 @@ export async function openMp4Demuxer(
 
               trunCursorOffset = sampleFileOffset;
             }
+
+            prevTrafDataEnd = trunCursorOffset;
           }
 
           boxOffset = nextBoxOffset;
@@ -2043,10 +2069,14 @@ type OggBosAudioTrack = {
   sampleRate: number;
   channels: number;
   preSkip: number;
+  initialBosSerials: Set<number>;
 };
 
 function findOggBosAudioTrack(head: Uint8Array): OggBosAudioTrack | null {
   let offset = 0;
+  const initialBosSerials = new Set<number>();
+  let found: Omit<OggBosAudioTrack, "initialBosSerials"> | null = null;
+
   while (offset + 27 <= head.length) {
     if (ascii(head, offset, 4) !== "OggS") break;
     const headerType = head[offset + 5];
@@ -2063,35 +2093,39 @@ function findOggBosAudioTrack(head: Uint8Array): OggBosAudioTrack | null {
     if (pageEnd > head.length) break;
 
     const serial = u32le(head, offset + 14);
-    if (bodySize >= 16 && ascii(head, payloadStart, 8) === "OpusHead") {
-      return {
-        codec: "opus",
-        serial,
-        channels: head[payloadStart + 9] || 2,
-        preSkip: u16le(head, payloadStart + 10),
-        sampleRate: 48000, // Opus granule position is always at 48 kHz
-      };
-    }
-    if (
-      bodySize >= 16 &&
-      head[payloadStart] === 0x01 &&
-      ascii(head, payloadStart + 1, 6) === "vorbis"
-    ) {
-      const sampleRate = u32le(head, payloadStart + 12);
-      if (sampleRate > 0) {
-        return {
-          codec: "vorbis",
+    initialBosSerials.add(serial);
+
+    if (!found) {
+      if (bodySize >= 16 && ascii(head, payloadStart, 8) === "OpusHead") {
+        found = {
+          codec: "opus",
           serial,
-          channels: head[payloadStart + 11] || 2,
-          preSkip: 0,
-          sampleRate,
+          channels: head[payloadStart + 9] || 2,
+          preSkip: u16le(head, payloadStart + 10),
+          sampleRate: 48000, // Opus granule position is always at 48 kHz
         };
+      } else if (
+        bodySize >= 16 &&
+        head[payloadStart] === 0x01 &&
+        ascii(head, payloadStart + 1, 6) === "vorbis"
+      ) {
+        const sampleRate = u32le(head, payloadStart + 12);
+        if (sampleRate > 0) {
+          found = {
+            codec: "vorbis",
+            serial,
+            channels: head[payloadStart + 11] || 2,
+            preSkip: 0,
+            sampleRate,
+          };
+        }
       }
     }
 
     offset = pageEnd;
   }
-  return null;
+
+  return found ? { ...found, initialBosSerials } : null;
 }
 
 async function probeOgg(file: SliceableMediaFile): Promise<ProbedMediaInfo | null> {
@@ -2102,10 +2136,13 @@ async function probeOgg(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
   const bos = findOggBosAudioTrack(head);
   if (!bos || bos.sampleRate <= 0) return null;
 
-  // Read last 65 KiB to find the last OggS page's granule_position for this audio serial
+  // Read last 65 KiB to find the last OggS page's granule_position for this audio serial.
+  // If any page in the tail belongs to a serial not in initialBosSerials, the file contains
+  // chained logical bitstreams whose total duration cannot be derived from a single granule.
   const tailStart = Math.max(0, file.size - 65536);
   const tail = await readSlice(file, tailStart, file.size);
   let lastGranule = -1;
+  let hasChainedSerial = false;
   for (let i = tail.length - 27; i >= 0; i--) {
     if (
       tail[i] === 0x4f &&
@@ -2113,16 +2150,29 @@ async function probeOgg(file: SliceableMediaFile): Promise<ProbedMediaInfo | nul
       tail[i + 2] === 0x67 &&
       tail[i + 3] === 0x53
     ) {
-      if (u32le(tail, i + 14) !== bos.serial) continue;
+      const serial = u32le(tail, i + 14);
+      if (!bos.initialBosSerials.has(serial)) {
+        hasChainedSerial = true;
+        break;
+      }
+      if (serial !== bos.serial || lastGranule > 0) continue;
       const granuleLo = u32le(tail, i + 6);
       const granuleHi = u32le(tail, i + 10);
       if (granuleLo === 0xffffffff && granuleHi === 0xffffffff) continue;
       const granule = granuleLo + granuleHi * 4294967296;
       if (Number.isSafeInteger(granule) && granule > 0) {
         lastGranule = granule;
-        break;
       }
     }
+  }
+
+  if (hasChainedSerial) {
+    return {
+      container: "ogg",
+      sampleRate: bos.sampleRate,
+      numberOfChannels: bos.channels,
+      durationSeconds: undefined,
+    };
   }
 
   const effectiveSamples = Math.max(0, lastGranule - bos.preSkip);
@@ -2151,7 +2201,7 @@ export async function openOggDemuxer(
     return null;
   }
 
-  const opusSerial = bos.serial;
+  const initialOpusSerial = bos.serial;
   const config: DemuxedAudioConfig = {
     codec: "opus",
     sampleRate: 48000,
@@ -2162,9 +2212,14 @@ export async function openOggDemuxer(
     let filePos = 0;
     let carry = new Uint8Array(0);
     let packetParts: Uint8Array[] = [];
+    let activeSerial = initialOpusSerial;
     let opusPacketIndex = 0;
     let packetsEmitted = 0;
     let lastTimestampUs = 0;
+    let streamBaseTimestampUs = 0;
+    let endedStreamTimestampUs = 0;
+    let seenEos = false;
+    let pendingChainedNonOpusBos = false;
 
     while (filePos < file.size || carry.length > 0) {
       if (signal?.aborted) return;
@@ -2196,14 +2251,42 @@ export async function openOggDemuxer(
         const pageSize = 27 + nSegs + bodySize;
         if (offset + pageSize > carry.length) break;
 
-        // Filter out non-Opus multiplexed bitstreams (e.g. Ogg video / skeleton)
+        const headerType = carry[offset + 5];
+        const isBos = (headerType & 0x02) !== 0;
+        const isEos = (headerType & 0x04) !== 0;
         const serial = u32le(carry, offset + 14);
-        if (serial !== opusSerial) {
+        const pageDataStart = offset + 27 + nSegs;
+
+        // Distinguish a chained logical stream (new BOS after EOS) from a parallel
+        // non-audio multiplexed stream (different serial while active stream has not ended).
+        if (seenEos && isBos) {
+          if (bodySize >= 16 && ascii(carry, pageDataStart, 8) === "OpusHead") {
+            const chainedChannels = carry[pageDataStart + 9] || 2;
+            if (chainedChannels !== config.numberOfChannels) {
+              throw new Error(
+                `Unsupported chained Ogg Opus stream with changing channel count (${config.numberOfChannels} -> ${chainedChannels}).`,
+              );
+            }
+            activeSerial = serial;
+            seenEos = false;
+            pendingChainedNonOpusBos = false;
+            opusPacketIndex = 0;
+            packetParts = [];
+            streamBaseTimestampUs = endedStreamTimestampUs;
+          } else {
+            pendingChainedNonOpusBos = true;
+            offset += pageSize;
+            continue;
+          }
+        } else if (serial !== activeSerial) {
+          if (seenEos && pendingChainedNonOpusBos) {
+            throw new Error("Unsupported chained non-Opus Ogg logical stream.");
+          }
+          // Skip parallel non-Opus multiplexed bitstreams (e.g. Ogg video / skeleton)
           offset += pageSize;
           continue;
         }
 
-        const headerType = carry[offset + 5];
         if ((headerType & 0x01) === 0 && packetParts.length > 0) {
           packetParts = [];
         }
@@ -2216,7 +2299,7 @@ export async function openOggDemuxer(
         const hasValidGranule =
           !isNoGranule && Number.isSafeInteger(granule) && granule > 0;
 
-        let dataPos = offset + 27 + nSegs;
+        let dataPos = pageDataStart;
         for (let i = 0; i < nSegs; i++) {
           const segLen = carry[offset + 27 + i];
           if (segLen > 0) {
@@ -2240,17 +2323,31 @@ export async function openOggDemuxer(
               ascii(pkt, 0, 8) !== "OpusHead" &&
               ascii(pkt, 0, 8) !== "OpusTags"
             ) {
-              const tsUs = hasValidGranule
-                ? Math.round((granule / 48000) * 1_000_000)
+              let tsUs = hasValidGranule
+                ? streamBaseTimestampUs + Math.round((granule / 48000) * 1_000_000)
                 : packetsEmitted === 0
-                  ? 0
+                  ? streamBaseTimestampUs
                   : lastTimestampUs + 20_000;
+              if (packetsEmitted > 0 && tsUs < lastTimestampUs) {
+                tsUs = lastTimestampUs;
+              }
               lastTimestampUs = tsUs;
               packetsEmitted++;
               yield { data: pkt, timestampUs: tsUs, keyframe: true };
             }
           }
         }
+
+        if (isEos) {
+          seenEos = true;
+          endedStreamTimestampUs = hasValidGranule
+            ? streamBaseTimestampUs + Math.round((granule / 48000) * 1_000_000)
+            : packetsEmitted > 0
+              ? lastTimestampUs + 20_000
+              : streamBaseTimestampUs;
+          packetParts = [];
+        }
+
         offset += pageSize;
       }
 
@@ -3061,4 +3158,149 @@ export async function openStreamingPacketDemuxer(
     return openMp4Demuxer(file);
   }
   return openMp3Demuxer(file);
+}
+
+/**
+ * Parses RFC 6716 Opus packet duration in seconds from the TOC byte and
+ * optional frame-count byte (code 3).
+ */
+function parseOpusPacketDurationSeconds(packet: Uint8Array): number {
+  if (packet.length === 0) return 0;
+  const toc = packet[0];
+  const config = (toc >> 3) & 0x1f;
+  let frameDurationMs: number;
+  if (config < 12) {
+    // SILK-only: 10, 20, 40, 60 ms
+    const silkMs = [10, 20, 40, 60];
+    frameDurationMs = silkMs[config & 0x03];
+  } else if (config < 16) {
+    // Hybrid: 10, 20 ms
+    frameDurationMs = (config & 0x01) === 0 ? 10 : 20;
+  } else {
+    // CELT-only: 2.5, 5, 10, 20 ms
+    const celtMs = [2.5, 5, 10, 20];
+    frameDurationMs = celtMs[config & 0x03];
+  }
+
+  const code = toc & 0x03;
+  let frameCount: number;
+  if (code === 0) {
+    frameCount = 1;
+  } else if (code === 1 || code === 2) {
+    frameCount = 2;
+  } else {
+    if (packet.length < 2) return 0;
+    frameCount = packet[1] & 0x3f;
+    if (frameCount <= 0) return 0;
+  }
+  return (frameDurationMs * frameCount) / 1000;
+}
+
+/**
+ * Scans container packets in bounded slices (<= READ_BLOCK_BYTES) to establish
+ * decoded duration and Float32 PCM memory bounds (accounting for channel count
+ * and AudioContext output resampling rate) without reading the full file or
+ * invoking decodeAudioData(). Stops early as soon as either limit is exceeded.
+ * Returns null if no reliable bound can be established.
+ */
+export async function scanContainerDecodedBounds(
+  file: SliceableMediaFile,
+  options: {
+    maxDurationSeconds?: number;
+    maxFloat32Bytes?: number;
+    outputSampleRate?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Mp3DecodedBoundsResult | null> {
+  if (!file || !Number.isFinite(file.size) || file.size < 12) return null;
+  if (typeof file.slice !== "function") return null;
+  if (options.signal?.aborted) return null;
+
+  const outputSampleRate =
+    typeof options.outputSampleRate === "number" &&
+    Number.isFinite(options.outputSampleRate) &&
+    options.outputSampleRate > 0
+      ? options.outputSampleRate
+      : undefined;
+
+  let demuxer: Awaited<ReturnType<typeof openStreamingPacketDemuxer>>;
+  try {
+    demuxer = await openStreamingPacketDemuxer(file);
+  } catch {
+    return null;
+  }
+  if (!demuxer || options.signal?.aborted) return null;
+
+  const sourceSampleRate =
+    Number.isFinite(demuxer.config.sampleRate) && demuxer.config.sampleRate > 0
+      ? demuxer.config.sampleRate
+      : 48000;
+  const effectiveSampleRate =
+    outputSampleRate !== undefined
+      ? Math.max(sourceSampleRate, outputSampleRate)
+      : sourceSampleRate;
+  const channels = Math.max(1, demuxer.config.numberOfChannels || 2);
+  const bytesPerSecond = effectiveSampleRate * channels * 4;
+
+  let accumulatedDurationSeconds = 0;
+  let timelineDurationSeconds = 0;
+  let packetCount = 0;
+
+  try {
+    for await (const pkt of demuxer.packets(options.signal)) {
+      if (options.signal?.aborted) return null;
+
+      let pktDurationSeconds = 0;
+      if (
+        pkt.durationUs !== undefined &&
+        Number.isFinite(pkt.durationUs) &&
+        pkt.durationUs > 0
+      ) {
+        pktDurationSeconds = pkt.durationUs / 1_000_000;
+      } else if (demuxer.config.codec === "opus") {
+        pktDurationSeconds = parseOpusPacketDurationSeconds(pkt.data);
+      }
+
+      accumulatedDurationSeconds += pktDurationSeconds;
+      const pktEndSeconds = pkt.timestampUs / 1_000_000 + pktDurationSeconds;
+      if (pktEndSeconds > timelineDurationSeconds) {
+        timelineDurationSeconds = pktEndSeconds;
+      }
+      packetCount++;
+
+      const durationSeconds = Math.max(
+        accumulatedDurationSeconds,
+        timelineDurationSeconds,
+      );
+      const float32Bytes = durationSeconds * bytesPerSecond;
+
+      if (
+        options.maxDurationSeconds !== undefined &&
+        durationSeconds > options.maxDurationSeconds
+      ) {
+        return { durationSeconds, float32Bytes, exceeded: "duration" };
+      }
+      if (
+        options.maxFloat32Bytes !== undefined &&
+        float32Bytes > options.maxFloat32Bytes
+      ) {
+        return { durationSeconds, float32Bytes, exceeded: "memory" };
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (options.signal?.aborted) return null;
+  const durationSeconds = Math.max(
+    accumulatedDurationSeconds,
+    timelineDurationSeconds,
+  );
+  if (packetCount === 0 || durationSeconds <= 0) return null;
+
+  return {
+    durationSeconds,
+    float32Bytes: durationSeconds * bytesPerSecond,
+    exceeded: null,
+  };
 }

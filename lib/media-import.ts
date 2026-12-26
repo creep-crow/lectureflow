@@ -12,6 +12,7 @@ import {
 } from "./media-decode-engine";
 import {
   probeMediaDuration,
+  scanContainerDecodedBounds,
   scanMp3DecodedBounds,
   type ProbedMediaInfo,
   type SliceableMediaFile,
@@ -381,19 +382,29 @@ async function decodeAndRenderWithWebAudio(
       if (estFloat32Bytes > maxFallbackPcmBytes) {
         throw createFallbackMemoryLimitError();
       }
-    } else if (
-      probed.container === "mp3" &&
-      typeof file.slice === "function"
-    ) {
-      // Unindexed / unreliable-duration MP3 on the non-streaming Web Audio fallback path:
-      // scan frame headers in bounded windows before calling file.arrayBuffer() or decodeAudioData(),
-      // accounting for both source PCM size and AudioContext output resampling rate.
-      const bounds = await scanMp3DecodedBounds(file as SliceableMediaFile, {
-        maxDurationSeconds,
-        maxFloat32Bytes: maxFallbackPcmBytes,
-        outputSampleRate: contextSampleRate,
-        signal,
-      });
+    } else {
+      // Unknown-duration files on the non-streaming Web Audio fallback path:
+      // never rely on a compressed-size expansion heuristic (low-bitrate Opus/VBR can
+      // exceed 100x+ expansion). Instead, scan headers/packets in bounded slices to
+      // compute decoded duration and Float32 PCM bytes accounting for channels and
+      // AudioContext resampling, or decline unsafe whole-file fallback when no bound
+      // can be established.
+      const bounds =
+        typeof file.slice === "function"
+          ? probed.container === "mp3"
+            ? await scanMp3DecodedBounds(file as SliceableMediaFile, {
+                maxDurationSeconds,
+                maxFloat32Bytes: maxFallbackPcmBytes,
+                outputSampleRate: contextSampleRate,
+                signal,
+              })
+            : await scanContainerDecodedBounds(file as SliceableMediaFile, {
+                maxDurationSeconds,
+                maxFloat32Bytes: maxFallbackPcmBytes,
+                outputSampleRate: contextSampleRate,
+                signal,
+              })
+          : null;
       if (signal?.aborted) throw createAbortError();
       if (bounds?.exceeded === "duration") {
         throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
@@ -401,24 +412,14 @@ async function decodeAndRenderWithWebAudio(
       if (bounds?.exceeded === "memory") {
         throw createFallbackMemoryLimitError();
       }
-    } else {
-      // Unknown-duration non-MP3 containers (e.g. MediaRecorder WebM or fragmented MP4)
-      // on the non-streaming Web Audio fallback path: enforce a conservative compressed-size
-      // ceiling before reading the full file into memory or calling decodeAudioData().
-      // At 48 kHz stereo Float32 (384 KB/s) vs ~48 kbps compressed (6 KB/s), worst-case
-      // expansion is 64x, scaled proportionally if AudioContext runs above 48 kHz.
-      const sourceSampleRate = probed.sampleRate ?? 48000;
-      const effectiveSampleRate =
-        contextSampleRate !== undefined
-          ? Math.max(sourceSampleRate, contextSampleRate)
-          : sourceSampleRate;
-      const rateScale = Math.max(1, effectiveSampleRate / 48000);
-      const worstCaseExpansionRatio = 64 * rateScale;
-      const maxSafeUnknownDurationBytes = Math.floor(
-        maxFallbackPcmBytes / worstCaseExpansionRatio,
-      );
-      if (file.size > maxSafeUnknownDurationBytes) {
-        throw createFallbackMemoryLimitError();
+      if (!bounds) {
+        const maxUnboundedFileBytes = Math.min(
+          64 * 1024,
+          Math.floor(maxFallbackPcmBytes / 256),
+        );
+        if (file.size > maxUnboundedFileBytes) {
+          throw createFallbackMemoryLimitError();
+        }
       }
     }
 
