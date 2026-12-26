@@ -97,6 +97,112 @@ async function readSlice(
   return new Uint8Array(0);
 }
 
+class StreamingByteBuffer {
+  private readonly file: SliceableMediaFile;
+  private readonly blockBytes: number;
+  private readonly maxBufferedBytes: number | undefined;
+  filePos: number;
+  carry: Uint8Array = new Uint8Array(0);
+  carryOffset = 0;
+
+  constructor(
+    file: SliceableMediaFile,
+    startOffset = 0,
+    options?: { blockBytes?: number; maxBufferedBytes?: number },
+  ) {
+    this.file = file;
+    this.filePos = startOffset;
+    this.blockBytes = options?.blockBytes ?? READ_BLOCK_BYTES;
+    this.maxBufferedBytes = options?.maxBufferedBytes;
+  }
+
+  get unreadLength(): number {
+    return this.carry.length - this.carryOffset;
+  }
+
+  get eof(): boolean {
+    return this.filePos >= this.file.size;
+  }
+
+  get hasMore(): boolean {
+    return this.filePos < this.file.size || this.unreadLength > 0;
+  }
+
+  async refill(lowWaterBytes?: number): Promise<boolean> {
+    if (lowWaterBytes !== undefined && this.unreadLength >= lowWaterBytes) {
+      return false;
+    }
+    if (this.eof) return false;
+    const unread = this.unreadLength;
+    let readLimit = this.blockBytes;
+    if (this.maxBufferedBytes !== undefined) {
+      const remainingCapacity = this.maxBufferedBytes - unread;
+      if (remainingCapacity <= 0) return false;
+      readLimit = Math.min(readLimit, remainingCapacity);
+    }
+    const nextEnd = Math.min(this.file.size, this.filePos + readLimit);
+    if (nextEnd <= this.filePos) return false;
+    const block = await readSlice(this.file, this.filePos, nextEnd);
+    this.filePos = nextEnd;
+    if (block.length === 0) return false;
+    if (unread === 0) {
+      this.carry = block;
+      this.carryOffset = 0;
+    } else {
+      const merged = new Uint8Array(unread + block.length);
+      merged.set(this.carry.subarray(this.carryOffset), 0);
+      merged.set(block, unread);
+      this.carry = merged;
+      this.carryOffset = 0;
+    }
+    return true;
+  }
+
+  async ensureBytes(needed: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.unreadLength >= needed) return true;
+    if (needed > this.unreadLength + (this.file.size - this.filePos)) {
+      return false;
+    }
+    while (this.unreadLength < needed && !this.eof) {
+      if (signal?.aborted) return false;
+      if (!(await this.refill())) break;
+    }
+    return this.unreadLength >= needed;
+  }
+
+  consume(n: number): void {
+    if (n <= 0) return;
+    this.carryOffset += n;
+    if (this.carryOffset >= this.carry.length) {
+      this.reset();
+    }
+  }
+
+  skip(totalSkip: number): void {
+    if (totalSkip <= 0) return;
+    const unread = this.unreadLength;
+    if (totalSkip <= unread) {
+      this.consume(totalSkip);
+    } else {
+      const skipFromFile = totalSkip - unread;
+      this.reset();
+      this.filePos = Math.min(this.file.size, this.filePos + skipFromFile);
+    }
+  }
+
+  reset(): void {
+    this.carry = new Uint8Array(0);
+    this.carryOffset = 0;
+  }
+
+  trimToTail(tailBytes: number): void {
+    const keep = Math.max(0, tailBytes);
+    const unread = this.unreadLength;
+    if (unread <= keep) return;
+    this.consume(unread - keep);
+  }
+}
+
 function ascii(bytes: Uint8Array, offset: number, length: number): string {
   let s = "";
   const end = Math.min(bytes.length, offset + length);
@@ -559,37 +665,24 @@ export async function scanMp3DecodedBounds(
   const firstRel = findFirstMp3FrameOffset(probeWindow, 0);
   if (firstRel < 0) return null;
 
-  let filePos = id3Size + firstRel;
-  let carry: Uint8Array = new Uint8Array(0);
+  const buf = new StreamingByteBuffer(file, id3Size + firstRel);
   let durationSeconds = 0;
   let float32Bytes = 0;
   let frameCount = 0;
 
-  while (filePos < file.size || carry.length > 0) {
+  while (buf.hasMore) {
     if (options.signal?.aborted) return null;
 
-    if (filePos < file.size && carry.length < 16384) {
-      const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-      const block = await readSlice(file, filePos, nextEnd);
-      filePos = nextEnd;
-      if (block.length > 0) {
-        if (carry.length === 0) {
-          carry = block;
-        } else {
-          const merged = new Uint8Array(carry.length + block.length);
-          merged.set(carry, 0);
-          merged.set(block, carry.length);
-          carry = merged;
-        }
-      }
-    }
+    await buf.refill(16384);
 
-    let offset = 0;
+    const carry = buf.carry;
+    const startOffset = buf.carryOffset;
+    let offset = startOffset;
     while (offset + 4 <= carry.length) {
       if (options.signal?.aborted) return null;
       const h = parseMp3FrameHeader(carry, offset);
       if (!h) {
-        if (ascii(carry, offset, 3) === "TAG" && filePos >= file.size) {
+        if (ascii(carry, offset, 3) === "TAG" && buf.eof) {
           return { durationSeconds, float32Bytes, exceeded: null };
         }
         offset++;
@@ -623,12 +716,13 @@ export async function scanMp3DecodedBounds(
       }
     }
 
-    if (offset > 0) {
-      carry = carry.slice(offset);
-    } else if (filePos >= file.size) {
+    const consumed = offset - startOffset;
+    if (consumed > 0) {
+      buf.consume(consumed);
+    } else if (buf.eof) {
       break;
-    } else if (carry.length >= READ_BLOCK_BYTES) {
-      carry = carry.slice(carry.length - 3);
+    } else if (buf.unreadLength >= READ_BLOCK_BYTES) {
+      buf.trimToTail(3);
     }
   }
 
@@ -663,35 +757,22 @@ export async function openMp3Demuxer(
   };
 
   async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
-    let filePos = audioStart;
-    let carry: Uint8Array = new Uint8Array(0);
+    const buf = new StreamingByteBuffer(file, audioStart);
     let totalSamples = 0;
 
-    while (filePos < file.size || carry.length > 0) {
+    while (buf.hasMore) {
       if (signal?.aborted) return;
-      if (filePos < file.size && carry.length < 16384) {
-        const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-        const block = await readSlice(file, filePos, nextEnd);
-        filePos = nextEnd;
-        if (block.length > 0) {
-          if (carry.length === 0) {
-            carry = block;
-          } else {
-            const merged = new Uint8Array(carry.length + block.length);
-            merged.set(carry, 0);
-            merged.set(block, carry.length);
-            carry = merged;
-          }
-        }
-      }
+      await buf.refill(16384);
 
-      let offset = 0;
+      const carry = buf.carry;
+      const startOffset = buf.carryOffset;
+      let offset = startOffset;
       while (offset + 4 <= carry.length) {
         if (signal?.aborted) return;
         const h = parseMp3FrameHeader(carry, offset);
         if (!h) {
           // Stop at trailing ID3v1 tag
-          if (ascii(carry, offset, 3) === "TAG" && filePos >= file.size) {
+          if (ascii(carry, offset, 3) === "TAG" && buf.eof) {
             return;
           }
           offset++;
@@ -713,9 +794,10 @@ export async function openMp3Demuxer(
         };
       }
 
-      if (offset > 0) {
-        carry = carry.slice(offset);
-      } else if (filePos >= file.size) {
+      const consumed = offset - startOffset;
+      if (consumed > 0) {
+        buf.consume(consumed);
+      } else if (buf.eof) {
         break;
       }
     }
@@ -973,48 +1055,20 @@ export async function openFlacDemuxer(
   };
 
   async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
-    let filePos = audioStart;
-    let carry: Uint8Array = new Uint8Array(0);
-    let carryOffset = 0;
+    const buf = new StreamingByteBuffer(file, audioStart, {
+      maxBufferedBytes: MAX_FLAC_FRAME_BYTES,
+    });
     let totalSamples = 0;
     let scanPos = 0;
 
-    const unreadLength = () => carry.length - carryOffset;
-
-    const appendNextBlock = async (): Promise<boolean> => {
-      if (filePos >= file.size) return false;
-      const unread = unreadLength();
-      const remainingCapacity = MAX_FLAC_FRAME_BYTES - unread;
-      if (remainingCapacity <= 0) return false;
-      const nextEnd = Math.min(
-        file.size,
-        filePos + Math.min(READ_BLOCK_BYTES, remainingCapacity),
-      );
-      if (nextEnd <= filePos) return false;
-      const block = await readSlice(file, filePos, nextEnd);
-      filePos = nextEnd;
-      if (block.length === 0) return false;
-      if (unread === 0) {
-        carry = block;
-        carryOffset = 0;
-      } else {
-        const merged = new Uint8Array(unread + block.length);
-        merged.set(carry.subarray(carryOffset), 0);
-        merged.set(block, unread);
-        carry = merged;
-        carryOffset = 0;
-      }
-      return true;
-    };
-
-    while (filePos < file.size || unreadLength() > 0) {
+    while (buf.hasMore) {
       if (signal?.aborted) return;
 
-      if (filePos < file.size && unreadLength() < 65536) {
-        await appendNextBlock();
-      }
-      if (unreadLength() === 0) break;
+      await buf.refill(65536);
+      if (buf.unreadLength === 0) break;
 
+      const carry = buf.carry;
+      const carryOffset = buf.carryOffset;
       const currentHeader = parseFlacFrameHeader(
         carry,
         carryOffset,
@@ -1025,14 +1079,13 @@ export async function openFlacDemuxer(
         throw new Error("Invalid FLAC frame header.");
       }
 
-      const unread = unreadLength();
+      const unread = buf.unreadLength;
       // A minimal valid FLAC frame needs header + >=1 subframe byte + 2-byte CRC-16.
       const minFrameSize = currentHeader.headerSize + 3;
       const startScan = Math.max(scanPos, minFrameSize);
-      const scanLimit =
-        filePos >= file.size
-          ? unread - MIN_FLAC_HEADER_BYTES
-          : unread - MAX_FLAC_HEADER_BYTES;
+      const scanLimit = buf.eof
+        ? unread - MIN_FLAC_HEADER_BYTES
+        : unread - MAX_FLAC_HEADER_BYTES;
 
       let nextSync = -1;
       for (let i = startScan; i <= scanLimit; i++) {
@@ -1057,11 +1110,7 @@ export async function openFlacDemuxer(
 
       if (nextSync > 0) {
         const frame = carry.slice(carryOffset, carryOffset + nextSync);
-        carryOffset += nextSync;
-        if (carryOffset >= carry.length) {
-          carry = new Uint8Array(0);
-          carryOffset = 0;
-        }
+        buf.consume(nextSync);
         scanPos = 0;
         const timestampUs = Math.round(
           (totalSamples / currentHeader.sampleRate) * 1_000_000,
@@ -1076,7 +1125,7 @@ export async function openFlacDemuxer(
           durationUs,
           keyframe: true,
         };
-      } else if (filePos >= file.size) {
+      } else if (buf.eof) {
         if (unread < minFrameSize) {
           throw new Error("Truncated FLAC frame at end of file.");
         }
@@ -1092,8 +1141,7 @@ export async function openFlacDemuxer(
         );
         totalSamples += currentHeader.blockSize;
         const frame = carryOffset > 0 ? carry.slice(carryOffset) : carry;
-        carry = new Uint8Array(0);
-        carryOffset = 0;
+        buf.reset();
         yield {
           data: frame,
           timestampUs,
@@ -1108,7 +1156,7 @@ export async function openFlacDemuxer(
           );
         }
         scanPos = Math.max(startScan, scanLimit + 1);
-        const appended = await appendNextBlock();
+        const appended = await buf.refill();
         if (!appended) break;
       }
     }
@@ -2678,8 +2726,7 @@ export async function openOggDemuxer(
   };
 
   async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
-    let filePos = 0;
-    let carry = new Uint8Array(0);
+    const buf = new StreamingByteBuffer(file, 0);
     let packetParts: Uint8Array[] = [];
     let activeSerial = initialOpusSerial;
     let opusPacketIndex = 0;
@@ -2690,21 +2737,13 @@ export async function openOggDemuxer(
     let seenEos = false;
     let pendingChainedNonOpusBos = false;
 
-    while (filePos < file.size || carry.length > 0) {
+    while (buf.hasMore) {
       if (signal?.aborted) return;
-      if (filePos < file.size && carry.length < 65536) {
-        const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-        const block = await readSlice(file, filePos, nextEnd);
-        filePos = nextEnd;
-        if (block.length > 0) {
-          const merged = new Uint8Array(carry.length + block.length);
-          merged.set(carry, 0);
-          merged.set(block, carry.length);
-          carry = merged;
-        }
-      }
+      await buf.refill(65536);
 
-      let offset = 0;
+      const carry = buf.carry;
+      const startOffset = buf.carryOffset;
+      let offset = startOffset;
       while (offset + 27 <= carry.length) {
         if (signal?.aborted) return;
         if (ascii(carry, offset, 4) !== "OggS") {
@@ -2820,9 +2859,10 @@ export async function openOggDemuxer(
         offset += pageSize;
       }
 
-      if (offset > 0) {
-        carry = carry.slice(offset);
-      } else if (filePos >= file.size) {
+      const consumed = offset - startOffset;
+      if (consumed > 0) {
+        buf.consume(consumed);
+      } else if (buf.eof) {
         break;
       }
     }
@@ -3237,57 +3277,20 @@ export async function openWebmDemuxer(
   };
 
   async function* packets(signal?: AbortSignal): AsyncGenerator<DemuxedAudioPacket> {
-    let filePos = startOffset;
-    let carry: Uint8Array = new Uint8Array(0);
-    let carryOffset = 0;
+    const buf = new StreamingByteBuffer(file, startOffset);
     let clusterTimestamp = 0;
     const defaultDurUs =
       audioDefaultDurationNs > 0
         ? Math.round(audioDefaultDurationNs / 1000)
         : undefined;
 
-    const unreadLength = () => carry.length - carryOffset;
-
-    const ensureBytes = async (needed: number): Promise<boolean> => {
-      if (needed > unreadLength() + (file.size - filePos)) {
-        return false;
-      }
-      while (unreadLength() < needed && filePos < file.size) {
-        if (signal?.aborted) return false;
-        const nextEnd = Math.min(file.size, filePos + READ_BLOCK_BYTES);
-        const block = await readSlice(file, filePos, nextEnd);
-        filePos = nextEnd;
-        if (block.length === 0) break;
-        const unread = unreadLength();
-        if (unread === 0) {
-          carry = block;
-          carryOffset = 0;
-        } else {
-          const merged = new Uint8Array(unread + block.length);
-          merged.set(carry.subarray(carryOffset), 0);
-          merged.set(block, unread);
-          carry = merged;
-          carryOffset = 0;
-        }
-      }
-      return unreadLength() >= needed;
-    };
-
-    const consume = (n: number) => {
-      carryOffset += n;
-      if (carryOffset >= carry.length) {
-        carry = new Uint8Array(0);
-        carryOffset = 0;
-      }
-    };
-
-    while (filePos < file.size || unreadLength() > 0) {
+    while (buf.hasMore) {
       if (signal?.aborted) return;
 
       // Parse exact EBML element ID and size VINT header length so legal short
       // terminal elements (e.g. a 9-byte SimpleBlock at EOF) are never dropped.
-      if (unreadLength() < 1 && !(await ensureBytes(1))) break;
-      const idFirst = carry[carryOffset];
+      if (buf.unreadLength < 1 && !(await buf.ensureBytes(1, signal))) break;
+      const idFirst = buf.carry[buf.carryOffset];
       let idValue: number;
       let idLength: number;
       if ((idFirst & 0x80) !== 0) {
@@ -3298,22 +3301,22 @@ export async function openWebmDemuxer(
         if (idLength === 0 || idLength > 4) {
           throw new Error("Malformed WebM element ID.");
         }
-        if (unreadLength() < idLength && !(await ensureBytes(idLength))) {
+        if (buf.unreadLength < idLength && !(await buf.ensureBytes(idLength, signal))) {
           if (signal?.aborted) return;
           throw new Error("Truncated WebM element ID at end of file.");
         }
-        const id = readEbmlVint(carry, carryOffset, false);
+        const id = readEbmlVint(buf.carry, buf.carryOffset, false);
         if (!id) {
           throw new Error("Malformed WebM element ID.");
         }
         idValue = id.value;
       }
 
-      if (unreadLength() < idLength + 1 && !(await ensureBytes(idLength + 1))) {
+      if (buf.unreadLength < idLength + 1 && !(await buf.ensureBytes(idLength + 1, signal))) {
         if (signal?.aborted) return;
         throw new Error("Truncated WebM element size at end of file.");
       }
-      const szFirst = carry[carryOffset + idLength];
+      const szFirst = buf.carry[buf.carryOffset + idLength];
       let szValue: number;
       let szLength: number;
       let szIsUnknown: boolean;
@@ -3327,11 +3330,11 @@ export async function openWebmDemuxer(
           throw new Error("Malformed WebM element size.");
         }
         const hdrLen = idLength + szLength;
-        if (unreadLength() < hdrLen && !(await ensureBytes(hdrLen))) {
+        if (buf.unreadLength < hdrLen && !(await buf.ensureBytes(hdrLen, signal))) {
           if (signal?.aborted) return;
           throw new Error("Truncated WebM element header at end of file.");
         }
-        const sz = readEbmlVint(carry, carryOffset + idLength, true);
+        const sz = readEbmlVint(buf.carry, buf.carryOffset + idLength, true);
         if (!sz) {
           throw new Error("Malformed WebM element size.");
         }
@@ -3342,7 +3345,7 @@ export async function openWebmDemuxer(
 
       // Container elements: step into Cluster (0x1F43B675) and BlockGroup (0xA0)
       if (idValue === 0x1f43b675 || idValue === 0xa0) {
-        consume(headerLen);
+        buf.consume(headerLen);
         continue;
       }
 
@@ -3353,16 +3356,7 @@ export async function openWebmDemuxer(
 
       if (!isSimpleBlock && !isBlock && !isClusterTs) {
         if (szIsUnknown) break;
-        const totalSkip = headerLen + szValue;
-        const unread = unreadLength();
-        if (totalSkip <= unread) {
-          consume(totalSkip);
-        } else {
-          const skipFromFile = totalSkip - unread;
-          carry = new Uint8Array(0);
-          carryOffset = 0;
-          filePos = Math.min(file.size, filePos + skipFromFile);
-        }
+        buf.skip(headerLen + szValue);
         continue;
       }
 
@@ -3371,15 +3365,16 @@ export async function openWebmDemuxer(
       }
 
       const elemTotal = headerLen + szValue;
-      if (unreadLength() < elemTotal && !(await ensureBytes(elemTotal))) {
+      if (buf.unreadLength < elemTotal && !(await buf.ensureBytes(elemTotal, signal))) {
         if (signal?.aborted) return;
         throw new Error("Truncated WebM block element at end of file.");
       }
 
-      const payloadStart = carryOffset + headerLen;
+      const carry = buf.carry;
+      const payloadStart = buf.carryOffset + headerLen;
       if (isClusterTs) {
         clusterTimestamp = readEbmlUint(carry, payloadStart, szValue);
-        consume(elemTotal);
+        buf.consume(elemTotal);
         continue;
       }
 
@@ -3415,7 +3410,7 @@ export async function openWebmDemuxer(
               0,
               Math.round(((clusterTimestamp + relTc) * timestampScale) / 1000),
             );
-            consume(elemTotal);
+            buf.consume(elemTotal);
             if (defaultDurUs !== undefined) {
               yield {
                 data: frameData,
@@ -3440,7 +3435,7 @@ export async function openWebmDemuxer(
             Math.round(((clusterTimestamp + relTc) * timestampScale) / 1000),
           );
 
-          consume(elemTotal);
+          buf.consume(elemTotal);
           for (let i = 0; i < frames.length; i++) {
             if (signal?.aborted) return;
             if (defaultDurUs !== undefined) {
@@ -3462,7 +3457,7 @@ export async function openWebmDemuxer(
         }
       }
 
-      consume(elemTotal);
+      buf.consume(elemTotal);
     }
   }
 

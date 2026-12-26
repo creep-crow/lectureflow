@@ -10025,4 +10025,359 @@ test("8-minute 5.1 fragmented AAC MP4 (six.mp4) and unknown-channel-count contai
   assert.equal(webmDecodeCalls, 0, "decodeAudioData() must not be called for 8-min 5.1 WebM");
 });
 
+test("openMp3Demuxer and scanMp3DecodedBounds cursor compaction preserves frames across multi-block refills, stops at ID3v1 TAG, respects abort, and keeps slice copies <= 2x input", async () => {
+  const { openMp3Demuxer, scanMp3DecodedBounds } = await import(demuxerUrl);
+
+  // MPEG-1 Layer 3, 128 kbps, 44.1 kHz, stereo, no padding => 417 bytes, 1152 samples/frame.
+  const frameLen = 417;
+  const samplesPerFrame = 1152;
+  const sampleRate = 44100;
+  const channels = 2;
+  const frameCount = 2000; // 834,000 bytes > 3 * 256 KiB
+
+  const expectedFrames = [];
+  for (let i = 0; i < frameCount; i++) {
+    const frame = new Uint8Array(frameLen);
+    frame[0] = 0xff;
+    frame[1] = 0xfb;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    frame.fill((i * 13 + 5) & 0xff, 4);
+    frame[4] = (i >> 8) & 0xff;
+    frame[5] = i & 0xff;
+    expectedFrames.push(frame);
+  }
+
+  // Trailing 128-byte ID3v1 tag containing a fake MP3 sync header to ensure TAG stops parsing.
+  const id3v1 = new Uint8Array(128);
+  id3v1.set(new TextEncoder().encode("TAG"), 0);
+  id3v1.set([0xff, 0xfb, 0x90, 0x00], 32);
+
+  const mp3Bytes = concatUint8(...expectedFrames, id3v1);
+  assert.ok(mp3Bytes.length > 3 * 256 * 1024, "MP3 fixture must span multiple 256 KiB blocks");
+
+  let sliceCopiedBytes = 0;
+  const origSlice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = origSlice.call(this, start, end);
+    sliceCopiedBytes += result.byteLength;
+    return result;
+  };
+
+  const packets = [];
+  try {
+    const demuxer = await openMp3Demuxer(
+      createVirtualSliceFile({
+        name: "multi-block-cursor.mp3",
+        type: "audio/mpeg",
+        size: mp3Bytes.length,
+        readRange: (s, e) => mp3Bytes.subarray(s, e),
+      }),
+    );
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.codec, "mp3");
+    assert.equal(demuxer.config.sampleRate, sampleRate);
+    assert.equal(demuxer.config.numberOfChannels, channels);
+    for await (const pkt of demuxer.packets()) {
+      packets.push(pkt);
+    }
+  } finally {
+    Uint8Array.prototype.slice = origSlice;
+  }
+
+  assert.equal(packets.length, frameCount);
+  for (let i = 0; i < packets.length; i++) {
+    const expectedTs = Math.round(((i * samplesPerFrame) / sampleRate) * 1_000_000);
+    const expectedDur = Math.round((samplesPerFrame / sampleRate) * 1_000_000);
+    assert.equal(packets[i].timestampUs, expectedTs, `timestamp mismatch at frame ${i}`);
+    assert.equal(packets[i].durationUs, expectedDur, `duration mismatch at frame ${i}`);
+    assert.deepEqual(packets[i].data, expectedFrames[i], `payload mismatch at frame ${i}`);
+    assert.equal(
+      packets[i].data.buffer.byteLength,
+      packets[i].data.byteLength,
+      `frame ${i} must not retain an oversized backing buffer`,
+    );
+  }
+  assert.ok(
+    sliceCopiedBytes <= mp3Bytes.length * 2,
+    `expected openMp3Demuxer slice copies (${sliceCopiedBytes} B) <= 2x input (${mp3Bytes.length * 2} B)`,
+  );
+
+  // Verify scanMp3DecodedBounds across multi-block refills with <= 2x slice copies.
+  let boundsSliceCopiedBytes = 0;
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = origSlice.call(this, start, end);
+    boundsSliceCopiedBytes += result.byteLength;
+    return result;
+  };
+  let bounds;
+  try {
+    bounds = await scanMp3DecodedBounds(
+      createVirtualSliceFile({
+        name: "multi-block-bounds.mp3",
+        type: "audio/mpeg",
+        size: mp3Bytes.length,
+        readRange: (s, e) => mp3Bytes.subarray(s, e),
+      }),
+    );
+  } finally {
+    Uint8Array.prototype.slice = origSlice;
+  }
+  assert.ok(bounds);
+  assert.equal(bounds.exceeded, null);
+  assert.ok(
+    Math.abs(bounds.durationSeconds - (frameCount * samplesPerFrame) / sampleRate) < 1e-6,
+    `unexpected durationSeconds: ${bounds.durationSeconds}`,
+  );
+  assert.equal(bounds.float32Bytes, frameCount * samplesPerFrame * channels * 4);
+  assert.ok(
+    boundsSliceCopiedBytes <= mp3Bytes.length * 2,
+    `expected scanMp3DecodedBounds slice copies (${boundsSliceCopiedBytes} B) <= 2x input (${mp3Bytes.length * 2} B)`,
+  );
+
+  // Verify mid-stream abort for scanMp3DecodedBounds stops before reading all blocks.
+  const boundsAbort = new AbortController();
+  let boundsReads = 0;
+  const abortedBounds = await scanMp3DecodedBounds(
+    createVirtualSliceFile({
+      name: "abort-bounds.mp3",
+      type: "audio/mpeg",
+      size: mp3Bytes.length,
+      readRange: (s, e) => {
+        boundsReads++;
+        if (boundsReads >= 3) {
+          boundsAbort.abort();
+        }
+        return mp3Bytes.subarray(s, e);
+      },
+    }),
+    { signal: boundsAbort.signal },
+  );
+  assert.equal(abortedBounds, null);
+  assert.ok(boundsReads <= 3, `expected scanMp3DecodedBounds to stop on abort, got ${boundsReads} reads`);
+
+  // Verify mid-stream abort for openMp3Demuxer stops without reading remaining blocks.
+  const demuxAbort = new AbortController();
+  let demuxReads = 0;
+  const abortDemuxer = await openMp3Demuxer(
+    createVirtualSliceFile({
+      name: "abort-demux.mp3",
+      type: "audio/mpeg",
+      size: mp3Bytes.length,
+      readRange: (s, e) => {
+        demuxReads++;
+        return mp3Bytes.subarray(s, e);
+      },
+    }),
+  );
+  assert.ok(abortDemuxer);
+  const partialPackets = [];
+  for await (const pkt of abortDemuxer.packets(demuxAbort.signal)) {
+    partialPackets.push(pkt);
+    if (partialPackets.length === 5) {
+      demuxAbort.abort();
+    }
+  }
+  assert.equal(partialPackets.length, 5);
+  assert.ok(demuxReads <= 3, `expected openMp3Demuxer to stop on abort, got ${demuxReads} reads`);
+});
+
+test("scanMp3DecodedBounds retains trailing 3 bytes across >256 KiB non-frame garbage spans without losing straddling MP3 frames", async () => {
+  const { scanMp3DecodedBounds } = await import(demuxerUrl);
+
+  const frameLen = 417;
+  const samplesPerFrame = 1152;
+  const sampleRate = 44100;
+  const channels = 2;
+  const makeMp3Frame = (tag) => {
+    const f = new Uint8Array(frameLen);
+    f[0] = 0xff;
+    f[1] = 0xfb;
+    f[2] = 0x90;
+    f[3] = 0x00;
+    f.fill(tag & 0xff, 4);
+    return f;
+  };
+
+  // Two consecutive frames at offset 0 satisfy findFirstMp3FrameOffset sync verification,
+  // then garbage so Frame 2 starts at 256 KiB - 3 (its 4-byte header straddles the first
+  // 256 KiB read boundary), then >256 KiB garbage so Frame 3 straddles the next boundary at -2 bytes.
+  const blockBytes = 256 * 1024;
+  const frame0 = makeMp3Frame(0x11);
+  const frame1 = makeMp3Frame(0x12);
+  const gap1 = new Uint8Array(blockBytes - 3 - frameLen * 2);
+  const frame2 = makeMp3Frame(0x22);
+  const gap2 = new Uint8Array(blockBytes - 2 - (frameLen - 3));
+  const frame3 = makeMp3Frame(0x33);
+
+  const mp3Bytes = concatUint8(frame0, frame1, gap1, frame2, gap2, frame3);
+  const result = await scanMp3DecodedBounds(
+    createVirtualSliceFile({
+      name: "straddling-garbage.mp3",
+      type: "audio/mpeg",
+      size: mp3Bytes.length,
+      readRange: (s, e) => mp3Bytes.subarray(s, e),
+    }),
+  );
+
+  assert.ok(result);
+  assert.equal(result.exceeded, null);
+  assert.ok(
+    Math.abs(result.durationSeconds - (4 * samplesPerFrame) / sampleRate) < 1e-6,
+    `expected 4 frames decoded across straddling boundaries, got duration ${result.durationSeconds}`,
+  );
+  assert.equal(result.float32Bytes, 4 * samplesPerFrame * channels * 4);
+});
+
+test("openOggDemuxer cursor compaction preserves packets across multi-block refills, respects abort, and keeps slice copies <= 2x input", async () => {
+  const { openOggDemuxer } = await import(demuxerUrl);
+
+  const makeOggPage = ({ headerType, granuleLo, granuleHi, serial, seq, segments, body }) => {
+    const out = new Uint8Array(27 + segments.length + body.length);
+    const v = new DataView(out.buffer);
+    out.set(new TextEncoder().encode("OggS"), 0);
+    out[4] = 0;
+    out[5] = headerType;
+    v.setUint32(6, granuleLo >>> 0, true);
+    v.setUint32(10, granuleHi >>> 0, true);
+    v.setUint32(14, serial >>> 0, true);
+    v.setUint32(18, seq >>> 0, true);
+    v.setUint32(22, 0, true);
+    out[26] = segments.length;
+    out.set(segments, 27);
+    out.set(body, 27 + segments.length);
+    return out;
+  };
+
+  const OPUS_SERIAL = 0x22446688;
+  const opusHead = new Uint8Array(19);
+  opusHead.set(new TextEncoder().encode("OpusHead"), 0);
+  opusHead[8] = 1;
+  opusHead[9] = 2;
+  new DataView(opusHead.buffer).setUint16(10, 312, true);
+
+  const opusTags = new Uint8Array(24);
+  opusTags.set(new TextEncoder().encode("OpusTags"), 0);
+
+  const pages = [
+    makeOggPage({
+      headerType: 0x02,
+      granuleLo: 0,
+      granuleHi: 0,
+      serial: OPUS_SERIAL,
+      seq: 0,
+      segments: [opusHead.length],
+      body: opusHead,
+    }),
+    makeOggPage({
+      headerType: 0x00,
+      granuleLo: 0,
+      granuleHi: 0,
+      serial: OPUS_SERIAL,
+      seq: 1,
+      segments: [opusTags.length],
+      body: opusTags,
+    }),
+  ];
+
+  // 420 multi-segment packets x 2000 bytes = ~855 KiB (> 3 * 256 KiB)
+  const packetCount = 420;
+  const expectedPayloads = [];
+  const expectedTimestamps = [];
+  for (let i = 0; i < packetCount; i++) {
+    const payload = new Uint8Array(2000);
+    payload.fill((i * 17 + 9) & 0xff);
+    payload[0] = (i >> 8) & 0xff;
+    payload[1] = i & 0xff;
+    expectedPayloads.push(payload);
+    const granule = (i + 1) * 960;
+    expectedTimestamps.push(Math.round((granule / 48000) * 1_000_000));
+    const segments = [255, 255, 255, 255, 255, 255, 255, 215]; // 7*255 + 215 = 2000
+    pages.push(
+      makeOggPage({
+        headerType: i === packetCount - 1 ? 0x04 : 0x00,
+        granuleLo: granule,
+        granuleHi: 0,
+        serial: OPUS_SERIAL,
+        seq: i + 2,
+        segments,
+        body: payload,
+      }),
+    );
+  }
+
+  const oggBytes = concatUint8(...pages);
+  assert.ok(oggBytes.length > 3 * 256 * 1024, "Ogg fixture must span multiple 256 KiB blocks");
+
+  let sliceCopiedBytes = 0;
+  const origSlice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (start, end) {
+    const result = origSlice.call(this, start, end);
+    sliceCopiedBytes += result.byteLength;
+    return result;
+  };
+
+  const packets = [];
+  try {
+    const demuxer = await openOggDemuxer(
+      createVirtualSliceFile({
+        name: "multi-block-cursor.ogg",
+        type: "audio/ogg",
+        size: oggBytes.length,
+        readRange: (s, e) => oggBytes.subarray(s, e),
+      }),
+    );
+    assert.ok(demuxer);
+    assert.equal(demuxer.config.codec, "opus");
+    assert.equal(demuxer.config.sampleRate, 48000);
+    assert.equal(demuxer.config.numberOfChannels, 2);
+    for await (const pkt of demuxer.packets()) {
+      packets.push(pkt);
+    }
+  } finally {
+    Uint8Array.prototype.slice = origSlice;
+  }
+
+  assert.equal(packets.length, packetCount);
+  for (let i = 0; i < packets.length; i++) {
+    assert.equal(packets[i].timestampUs, expectedTimestamps[i], `timestamp mismatch at packet ${i}`);
+    assert.deepEqual(packets[i].data, expectedPayloads[i], `payload mismatch at packet ${i}`);
+    assert.equal(
+      packets[i].data.buffer.byteLength,
+      packets[i].data.byteLength,
+      `packet ${i} must not retain an oversized backing buffer`,
+    );
+  }
+  assert.ok(
+    sliceCopiedBytes <= oggBytes.length * 2,
+    `expected openOggDemuxer slice copies (${sliceCopiedBytes} B) <= 2x input (${oggBytes.length * 2} B)`,
+  );
+
+  // Verify mid-stream abort stops without reading remaining blocks.
+  const abortController = new AbortController();
+  let reads = 0;
+  const abortDemuxer = await openOggDemuxer(
+    createVirtualSliceFile({
+      name: "abort-cursor.ogg",
+      type: "audio/ogg",
+      size: oggBytes.length,
+      readRange: (s, e) => {
+        reads++;
+        return oggBytes.subarray(s, e);
+      },
+    }),
+  );
+  assert.ok(abortDemuxer);
+  const partialPackets = [];
+  for await (const pkt of abortDemuxer.packets(abortController.signal)) {
+    partialPackets.push(pkt);
+    if (partialPackets.length === 5) {
+      abortController.abort();
+    }
+  }
+  assert.equal(partialPackets.length, 5);
+  assert.ok(reads <= 3, `expected openOggDemuxer to stop on abort, got ${reads} reads`);
+});
+
+
 
