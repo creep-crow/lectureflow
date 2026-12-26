@@ -93,11 +93,16 @@ const summaryGeneratorUrl = asModule(
     ),
 );
 
+const abortableSleepUrl = asModule(await compileTs("lib/abortable-sleep.ts"));
 const classroomPollingUrl = asModule(
   await compileTs("lib/classroom-polling.ts"),
 );
 const classroomClientUrl = asModule(
   (await compileTs("lib/classroom-client.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace(
       'from "./classroom-types"',
       "from " + JSON.stringify(classroomTypesUrl),
@@ -112,7 +117,10 @@ const classroomClientUrl = asModule(
     ),
 );
 const connectionPreferencesUrl = asModule(
-  await compileTs("lib/connection-preferences.ts"),
+  (await compileTs("lib/connection-preferences.ts")).replace(
+    'from "./translation-config"',
+    "from " + JSON.stringify(translationConfigUrl),
+  ),
 );
 const summaryClientUrl = asModule(
   (await compileTs("lib/summary-client.ts"))

@@ -1,3 +1,4 @@
+import { sleepOrThrowAbort } from "./abortable-sleep";
 import { api } from "./classroom-client";
 import {
   formatPreviousTranscript,
@@ -1004,22 +1005,6 @@ export async function primeMediaChunkStream(
   };
 }
 
-function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(createAbortError());
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(createAbortError());
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function isRetryableImportChunkError(error: unknown): boolean {
   if (isAbortError(error) || isAuthFailure(error)) return false;
   const record = error as
@@ -1156,7 +1141,8 @@ export async function transcribeMediaChunks(
     maxDelayMs = 8000,
     retryAfterMaxMs = 15000,
     jitterRatio = 0.25,
-    sleep = abortableSleep,
+    sleep = (ms, sleepSignal) =>
+      sleepOrThrowAbort(ms, sleepSignal, createAbortError),
     random = Math.random,
     now = Date.now,
   } = options;

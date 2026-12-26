@@ -1370,3 +1370,365 @@ test("Fidelity check handles source scientific notation (× 10^n), uppercase acr
   );
 });
 
+test("Fidelity check accepts prefix-per Chinese compound units and SI m·s^-1 / m·s⁻¹ while rejecting wrong compound units", () => {
+  const validCompoundCases = [
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米。",
+    },
+    {
+      english: "The speed is 300 meters per second.",
+      chinese: "速度是每秒300米。",
+    },
+    {
+      english: "The train travels at 100 km/h.",
+      chinese: "列车以每小时100公里行驶。",
+    },
+    {
+      english: "Do not exceed 5 mg/kg.",
+      chinese: "不要超过每公斤5毫克。",
+    },
+    {
+      english: "The concentration is 2 mg/mL.",
+      chinese: "浓度为每毫升2毫克。",
+    },
+    {
+      english: "Throughput reaches 100 MB/s.",
+      chinese: "吞吐量达到每秒100兆字节。",
+    },
+    {
+      english: "The velocity is 10 m·s^-1.",
+      chinese: "速度是 10 m·s^-1。",
+    },
+    {
+      english: "The velocity is 10 m·s^-1.",
+      chinese: "速度是 10 m·s⁻¹。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每秒10米。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为10米每秒。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为10 m/s。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每小时36公里。",
+    },
+    {
+      english: "The speed is 3 × 10^8 m·s^-1.",
+      chinese: "速度为每秒3乘以10的8次方米。",
+    },
+    {
+      english: "Bandwidth is 10 Gbps and 500 KB/s.",
+      chinese: "带宽为每秒10吉比特和每秒500千字节。",
+    },
+    {
+      english: "The speed is 300 meters per second.",
+      chinese: "速度是每秒三百米。",
+    },
+    {
+      english: "The speed of light is 3 × 10^8 m/s.",
+      chinese: "光速是每秒3乘以10的8次方米。",
+    },
+    // Non-compound 每 phrases must still work normally without over-matching
+    {
+      english: "Use 5 mg per dose.",
+      chinese: "每次5毫克。",
+    },
+    {
+      english: "Take it 2 times a day.",
+      chinese: "每天2次。",
+    },
+  ];
+
+  for (let i = 0; i < validCompoundCases.length; i++) {
+    const { english, chinese } = validCompoundCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `cmp${i}`, text: english }],
+        [{ ids: [`cmp${i}`], translation: chinese }],
+      ),
+      [],
+      `expected compound unit translation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Wrong compound unit conversions or non-compound substitutes must still fail with unit_mismatch
+  const wrongCompoundCases = [
+    {
+      english: "Do not exceed 5 mg/kg.",
+      chinese: "不要超过每公斤5克。",
+    },
+    {
+      english: "Do not exceed 5 mg/kg.",
+      chinese: "不要超过每次5毫克。",
+    },
+    {
+      english: "The concentration is 2 mg/mL.",
+      chinese: "浓度为每升2毫克。",
+    },
+    {
+      english: "Throughput reaches 100 MB/s.",
+      chinese: "吞吐量达到每秒100兆比特。",
+    },
+    {
+      english: "The speed is 10 m·s^-1.",
+      chinese: "速度为每小时10公里。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米³。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米^2。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米^3。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10 m²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10 m2。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米平方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米立方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米二次方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米的平方。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10平方米。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10立方米。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度为每秒10米·千克。",
+    },
+    {
+      english: "The train travels at 100 km/h.",
+      chinese: "列车以每小时100公里²行驶。",
+    },
+  ];
+  for (let i = 0; i < wrongCompoundCases.length; i++) {
+    const { english, chinese } = wrongCompoundCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cmp-bad${i}`, text: english }],
+      [{ ids: [`cmp-bad${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // A unit exponent in the translation (m·s^-1) must not mask a missing standalone -1
+  const maskedOffsetIssues = checkTranslationFidelity(
+    [{ id: "cmp-mask", text: "The speed is 10 m/s and the offset is -1." }],
+    [{ ids: ["cmp-mask"], translation: "速度是 10 m·s^-1。" }],
+  );
+  assert.ok(
+    maskedOffsetIssues.some((issue) => issue.code === "missing_numeric_token"),
+    "unit exponent in translation must not satisfy a dropped standalone -1",
+  );
+});
+
+test("Fidelity check handles algebraic subtraction and spoken Chinese powers of 10 while guarding unary negatives and wrong exponents", () => {
+  const validMathCases = [
+    {
+      english: "We iterate up to n minus 1.",
+      chinese: "我们迭代到 n 减 1。",
+    },
+    {
+      english: "We iterate up to n minus 1.",
+      chinese: "我们迭代到 n-1。",
+    },
+    {
+      english: "The degree is k minus 1.",
+      chinese: "次数是 k 减 1。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x 减 5。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x-5。",
+    },
+    {
+      english: "We have a minus 5 percent return.",
+      chinese: "回报率为负5%。",
+    },
+    {
+      english: "We have a minus 5 percent return.",
+      chinese: "回报率为-5%。",
+    },
+    {
+      english: "A minus 5 percent return is expected.",
+      chinese: "预期回报率为负5%。",
+    },
+    {
+      english: "Evaluate (a + b) minus 1.",
+      chinese: "计算 (a + b) 减 1。",
+    },
+    {
+      english: "Avogadro number is 6.02 × 10^23.",
+      chinese: "阿伏伽德罗常数是6.02乘以10的23次方。",
+    },
+    {
+      english: "The electron charge is 1.6e-19.",
+      chinese: "电子电荷是1.6乘以10的负19次方。",
+    },
+    {
+      english: "Avogadro number is 6.02 × 10^23.",
+      chinese: "阿伏伽德罗常数是6.02乘10的二十三次幂。",
+    },
+    {
+      english: "The electron charge is 1.6e-19.",
+      chinese: "电子电荷是1.6乘以十的负十九次方。",
+    },
+    {
+      english: "The speed of light is 3 × 10^8 m/s.",
+      chinese: "光速是3乘以10的8次方米每秒。",
+    },
+  ];
+  for (let i = 0; i < validMathCases.length; i++) {
+    const { english, chinese } = validMathCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `math${i}`, text: english }],
+        [{ ids: [`math${i}`], translation: chinese }],
+      ),
+      [],
+      `expected math translation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Negative guards: unary minus 5 -> 5 (including after article "a") and wrong exponents must fail
+  const articleMinusWrongSign = checkTranslationFidelity(
+    [{ id: "math-art-bad", text: "We have a minus 5 percent return." }],
+    [{ ids: ["math-art-bad"], translation: "回报率为5%。" }],
+  );
+  assert.ok(
+    articleMinusWrongSign.some((issue) => issue.code === "missing_numeric_token"),
+    'expected missing_numeric_token for "We have a minus 5 percent return." -> "回报率为5%。"',
+  );
+  assert.ok(
+    articleMinusWrongSign.some((issue) => issue.code === "unit_mismatch"),
+    'expected unit_mismatch for "We have a minus 5 percent return." -> "回报率为5%。"',
+  );
+
+  const invalidMathCases = [
+    {
+      english: "The temperature is minus 5 degrees.",
+      chinese: "温度是5度。",
+    },
+    {
+      english: "Minus 5 is below zero.",
+      chinese: "5小于零。",
+    },
+    {
+      english: "The offset is negative 0.25.",
+      chinese: "偏移量是0.25。",
+    },
+    {
+      english: "Compute x minus 5.",
+      chinese: "计算 x 减 -5。",
+    },
+    {
+      english: "Avogadro number is 6.02 × 10^23.",
+      chinese: "阿伏伽德罗常数是6.02乘以10的22次方。",
+    },
+    {
+      english: "The electron charge is 1.6e-19.",
+      chinese: "电子电荷是1.6乘以10的19次方。",
+    },
+  ];
+  for (let i = 0; i < invalidMathCases.length; i++) {
+    const { english, chinese } = invalidMathCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `math-bad${i}`, text: english }],
+      [{ ids: [`math-bad${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `expected missing_numeric_token for "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("joinEnglishFragments recombines post-apostrophe split contractions and catches inverted negation while preserving spaces after closing quotes", () => {
+  assert.equal(
+    joinEnglishFragments(["Don'", "t exceed 0.25 mg."]),
+    "Don't exceed 0.25 mg.",
+  );
+  assert.equal(
+    joinEnglishFragments(["Don’", "t exceed 0.25 mg."]),
+    "Don’t exceed 0.25 mg.",
+  );
+  assert.equal(joinEnglishFragments(["we'", "re ready"]), "we're ready");
+  assert.equal(joinEnglishFragments(["I'", "ve seen it"]), "I've seen it");
+  assert.equal(joinEnglishFragments(["it'", "ll work"]), "it'll work");
+  assert.equal(joinEnglishFragments(["they'", "d agree"]), "they'd agree");
+  assert.equal(joinEnglishFragments(["I'", "m here"]), "I'm here");
+  assert.equal(joinEnglishFragments(["Newton'", "s law"]), "Newton's law");
+
+  // Keep spaces after closing single quotes in normal prose
+  assert.equal(
+    joinEnglishFragments(["He said 'hi'", "then left."]),
+    "He said 'hi' then left.",
+  );
+  assert.equal(
+    joinEnglishFragments(["He said 'ok'", "so we continued."]),
+    "He said 'ok' so we continued.",
+  );
+
+  // Split contraction must still trigger negation_polarity_loss on inverted Chinese
+  const splitNegFragments = [
+    { id: "sc1", text: "Don'" },
+    { id: "sc2", text: "t exceed 0.25 mg." },
+  ];
+  const invertedIssues = checkTranslationFidelity(splitNegFragments, [
+    { ids: ["sc1", "sc2"], translation: "可以超过0.25毫克。" },
+  ]);
+  assert.ok(
+    invertedIssues.some((i) => i.code === "negation_polarity_loss"),
+    "split contraction Don' + t must detect negation_polarity_loss when inverted",
+  );
+  assert.deepEqual(
+    checkTranslationFidelity(splitNegFragments, [
+      { ids: ["sc1", "sc2"], translation: "不要超过0.25毫克。" },
+    ]),
+    [],
+  );
+});
+
+
