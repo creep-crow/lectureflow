@@ -111,7 +111,24 @@ async function loadClassroomStore() {
   );
 }
 
+async function loadSemanticTranslation() {
+  const semanticSrc = await readFile(
+    path.join(root, "lib/semantic-translation.ts"),
+    "utf8",
+  );
+  const semanticJs = ts.transpileModule(semanticSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  return import(
+    "data:text/javascript;base64," + Buffer.from(semanticJs).toString("base64")
+  );
+}
+
 const store = await loadClassroomStore();
+const { joinEnglishFragments } = await loadSemanticTranslation();
 
 async function migrationFiles() {
   const dir = path.join(root, "drizzle");
@@ -3183,13 +3200,13 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
   const insertSeg = sqlite.prepare(
     "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,translation_anchor_id) VALUES (?,?,?,?,?,?,?,?)",
   );
-  // Group 1: s1 (anchor) + s2 (absorbed) + s2_empty (whitespace-only absorbed)
+  // Group 1: s1 (anchor) + s2 (absorbed) + s2-empty (empty absorbed)
   insertSeg.run(
     "s1",
     classroomId,
     owner,
     1000,
-    "  Do not  ",
+    "Do not ",
     "切勿超过规定剂量。",
     JSON.stringify(["s1", "s2", "s2-empty"]),
     "s1",
@@ -3199,7 +3216,7 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
     classroomId,
     owner,
     4000,
-    "  exceed 0.25 mg per dose. ",
+    "exceed 0.25 mg per dose.",
     "",
     "[]",
     "s1",
@@ -3209,7 +3226,7 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
     classroomId,
     owner,
     5000,
-    "   ",
+    "",
     "",
     "[]",
     "s1",
@@ -3258,8 +3275,50 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
     "missing-anchor-id",
   );
 
-  // Apply 0008 and then 0009
+  // Apply 0008 and verify pre-0009 stale behavior before running 0009
   await execMigration(sqlite, migration0008.fullPath);
+  activeDb = createD1Adapter(sqlite);
+
+  assert.equal(
+    (
+      await store.managedClassrooms(
+        owner,
+        false,
+        "Do not exceed",
+        0,
+        "transcript",
+      )
+    ).total,
+    0,
+    "Pre-0009 stale 0008 backfill misses cross-fragment English phrase",
+  );
+  const pre0009AbsorbedEn = await store.managedClassrooms(
+    owner,
+    false,
+    "0.25 mg",
+    0,
+    "transcript",
+  );
+  assert.equal(pre0009AbsorbedEn.total, 1);
+  assert.equal(
+    pre0009AbsorbedEn.classrooms[0].matches[0].offset_ms,
+    4000,
+    "Pre-0009 stale 0008 backfill indexes absorbed English at absorbed offset",
+  );
+  assert.equal(
+    (
+      await store.managedClassrooms(
+        owner,
+        false,
+        "跳过测试（旧草稿）",
+        0,
+        "transcript",
+      )
+    ).total,
+    1,
+    "Pre-0009 stale 0008 backfill surfaces stale absorbed Chinese draft",
+  );
+
   const nonSegmentKeysBefore = sqlite
     .prepare(
       "SELECT doc_id, source_type, source_id FROM classroom_search_fts_keys WHERE source_type IN ('title','notes','summary') ORDER BY doc_id",
@@ -3278,7 +3337,7 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
     .all();
   assert.deepEqual(nonSegmentKeysAfter, nonSegmentKeysBefore);
 
-  // Verify exact English FTS5 entries (merged on anchors, ungrouped preserved, no absorbed or orphan rows)
+  // Verify exact English FTS5 entries (merged via joinEnglishFragments rules on anchors, ungrouped preserved, no absorbed or orphan rows)
   const englishFtsRows = sqlite
     .prepare(
       "SELECT source_id, offset_ms, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english' ORDER BY offset_ms",
@@ -3290,9 +3349,25 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
       content: r.content,
     }));
   assert.deepEqual(englishFtsRows, [
-    { source_id: "s1", offset_ms: 1000, content: "Do not exceed 0.25 mg per dose." },
-    { source_id: "s3", offset_ms: 7000, content: "Run every check before release." },
-    { source_id: "s5", offset_ms: 12000, content: "Standalone verification step." },
+    {
+      source_id: "s1",
+      offset_ms: 1000,
+      content: joinEnglishFragments([
+        "Do not ",
+        "exceed 0.25 mg per dose.",
+        "",
+      ]),
+    },
+    {
+      source_id: "s3",
+      offset_ms: 7000,
+      content: joinEnglishFragments(["Run every check", "before release."]),
+    },
+    {
+      source_id: "s5",
+      offset_ms: 12000,
+      content: "Standalone verification step.",
+    },
   ]);
 
   // Verify exact Chinese FTS5 entries (anchors + ungrouped only; stale absorbed draft s4 and orphan excluded)
@@ -3396,6 +3471,200 @@ test("Drizzle migration 0009 rebuilds grouped segment FTS5 entries and excludes 
       .total,
     1,
   );
+
+  sqlite.close();
+});
+
+test("Drizzle migration 0009 preserves post-0008 saveSegments entries and matches joinEnglishFragments across decimals, punctuation, contractions, hyphens, and quotes", async () => {
+  const files = await migrationFiles();
+  const upTo0008 = files.filter((f) => f.name < "0009_");
+  const migration0009 = files.find((f) => f.name.startsWith("0009_"));
+  assert.ok(migration0009, "Expected 0009 migration file");
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0008) await execMigration(sqlite, file.fullPath);
+  activeDb = createD1Adapter(sqlite);
+
+  const owner = "migration-0009-parity-owner";
+  const created = await store.createClassroom(owner, "Join Parity Classroom");
+  const classroomId = created.id;
+
+  const cases = [
+    {
+      name: "split-decimal",
+      parts: ["Dose 0", ".25 mg"],
+      chinese: "剂量 0.25 毫克。",
+      query: "0.25",
+    },
+    {
+      name: "multi-decimal-version",
+      parts: ["Release v1", ".2", ".3"],
+      chinese: "版本 v1.2.3。",
+      query: "v1.2.3",
+    },
+    {
+      name: "leading-decimal-after-word",
+      parts: ["Use", ".25 mg."],
+      chinese: "使用 .25 毫克。",
+      query: "Use .25",
+    },
+    {
+      name: "hyphen-and-punctuation",
+      parts: ["This is non-", "convex optimization", ", without", "constraints."],
+      chinese: "这是无约束非凸优化。",
+      query: "non-convex",
+    },
+    {
+      name: "brackets-possessive-contraction",
+      parts: ["See (", "eq.", "1", ")", ";", "Newton", "'s law", "do", "n't fail", "!"],
+      chinese: "见式1；牛顿定律不会失效！",
+      query: "don't fail",
+    },
+    {
+      name: "contractions-ascii-and-curly",
+      parts: ["we", "'re", "sure", "it", "'ll", "work", "and", "don", "’t", "stop"],
+      chinese: "我们确定它会起作用且不要停。",
+      query: "we're sure",
+    },
+    {
+      name: "contractions-more-and-word-boundary",
+      parts: ["I", "'ve", "heard", "they", "'d", "say", "I", "'m", "foo", "'so", "bar", "'read", "baz", "n'ts"],
+      chinese: "边界收缩测试。",
+      query: "foo 'so",
+    },
+    {
+      name: "curly-nt-contraction",
+      parts: ["do", "n’t", "skip", "steps"],
+      chinese: "不要跳过步骤。",
+      query: "don’t skip",
+    },
+    {
+      name: "leading-hyphens-signed-numbers-percent",
+      parts: ["real", "-time", "3", "-D", "left", "- right", "temp", "-5", "delta", "-0", ".5", "50", "%"],
+      chinese: "实时三维参数。",
+      query: "real-time 3-D",
+    },
+    {
+      name: "double-quote-parity",
+      parts: ['He said "', "array[", "0", "]", ":", "ready", "?"],
+      chinese: "他说数组就绪了吗？",
+      query: '"array[0]:',
+    },
+    {
+      name: "quoted-decimal-and-paired-quotes",
+      parts: ['"', ".25", '"', "and", 'Compare "a"', "and", '"b"', "here."],
+      chinese: "比较引号。",
+      query: '".25" and',
+    },
+    {
+      name: "curly-quotes",
+      parts: ["“", "quoted", "”", "and", "‘", "single", "’"],
+      chinese: "中文弯引号测试。",
+      query: "“quoted”",
+    },
+    {
+      name: "empty-fragment",
+      parts: ["real", "", "-time", ""],
+      chinese: "空片段实时测试。",
+      query: "real-time",
+    },
+  ];
+
+  const segmentsToSave = [];
+  const expectedByAnchor = new Map();
+  let offsetMs = 1000;
+  for (const testCase of cases) {
+    const ids = testCase.parts.map(() => crypto.randomUUID());
+    const anchorOffset = offsetMs;
+    const expected = joinEnglishFragments(testCase.parts);
+    expectedByAnchor.set(ids[0], {
+      name: testCase.name,
+      offset_ms: anchorOffset,
+      content: expected,
+      query: testCase.query,
+    });
+    testCase.parts.forEach((part, idx) => {
+      segmentsToSave.push({
+        id: ids[idx],
+        offset_ms: offsetMs,
+        english: part,
+        chinese: idx === 0 ? testCase.chinese : "",
+        translation_group: idx === 0 ? ids : [],
+      });
+      offsetMs += 1000;
+    });
+  }
+
+  await store.saveSegments(owner, classroomId, segmentsToSave);
+
+  const readEnglishFts = () =>
+    sqlite
+      .prepare(
+        "SELECT source_id, offset_ms, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english' ORDER BY offset_ms",
+      )
+      .all(owner, classroomId)
+      .map((r) => ({
+        source_id: r.source_id,
+        offset_ms: r.offset_ms,
+        content: r.content,
+      }));
+
+  // Pre-0009 assertions: saveSegments on 0008 already produces exact joinEnglishFragments content
+  const beforeRows = readEnglishFts();
+  assert.equal(beforeRows.length, cases.length);
+  for (const row of beforeRows) {
+    const exp = expectedByAnchor.get(row.source_id);
+    assert.ok(exp, `Unexpected anchor ${row.source_id}`);
+    assert.equal(row.offset_ms, exp.offset_ms);
+    assert.equal(row.content, exp.content, `Pre-0009 mismatch for ${exp.name}`);
+  }
+  const preDecimalSearch = await store.managedClassrooms(
+    owner,
+    false,
+    "0.25",
+    0,
+    "transcript",
+  );
+  assert.equal(preDecimalSearch.total, 1);
+  assert.ok(
+    preDecimalSearch.classrooms[0].matches.some(
+      (m) => m.offset_ms === 1000 && m.source === "english",
+    ),
+    'Pre-0009 search for "0.25" must find "Dose 0.25 mg"',
+  );
+
+  // Run migration 0009 (and verify idempotency)
+  await execMigration(sqlite, migration0009.fullPath);
+  await execMigration(sqlite, migration0009.fullPath);
+
+  // Post-0009 assertions: every entry must remain byte-for-byte identical to saveSegments / joinEnglishFragments
+  const afterRows = readEnglishFts();
+  assert.deepEqual(
+    afterRows,
+    beforeRows,
+    "Migration 0009 must not corrupt already-correct grouped English FTS entries",
+  );
+
+  for (const [, exp] of expectedByAnchor) {
+    const res = await store.managedClassrooms(
+      owner,
+      false,
+      exp.query,
+      0,
+      "transcript",
+    );
+    assert.equal(
+      res.total,
+      1,
+      `Post-0009 search for ${JSON.stringify(exp.query)} (${exp.name}) must match`,
+    );
+    assert.ok(
+      res.classrooms[0].matches.some(
+        (m) => m.source === "english" && m.offset_ms === exp.offset_ms,
+      ),
+      `Post-0009 search for ${JSON.stringify(exp.query)} (${exp.name}) must hit anchor offset ${exp.offset_ms}`,
+    );
+  }
 
   sqlite.close();
 });
