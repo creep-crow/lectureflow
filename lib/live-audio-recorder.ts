@@ -9,6 +9,7 @@ import {
  */
 export const DEFAULT_AUDIO_BITS_PER_SECOND = 32000;
 export const DEFAULT_TIMESLICE_MS = 5000;
+export const MAX_CONSECUTIVE_WRITE_ERRORS = 3;
 
 const PREFERRED_MIME_TYPES = [
   "audio/webm;codecs=opus",
@@ -84,6 +85,7 @@ export class LiveAudioRecorder {
   private initialized = false;
   private disabled = false;
   private warningEmitted = false;
+  private consecutiveWriteErrors = 0;
   private sessionIndex = 0;
   private audioBaseMs = 0;
   private segmentTimelineStartMs = 0;
@@ -116,6 +118,18 @@ export class LiveAudioRecorder {
     if (this.warningEmitted) return;
     this.warningEmitted = true;
     this.onWarning?.(message);
+  }
+
+  private disableWithWarning(message: string) {
+    this.disabled = true;
+    this.emitWarningOnce(message);
+    try {
+      if (this.activeRecorder && this.activeRecorder.state !== "inactive") {
+        this.activeRecorder.stop();
+      }
+    } catch {
+      // Ignore stop failures after disabling.
+    }
   }
 
   private ensureInitialized(): Promise<void> {
@@ -227,17 +241,18 @@ export class LiveAudioRecorder {
             durationMs,
             ...(priorSegments ? { priorSegments } : {}),
           });
-          if (!result.ok) {
-            if (result.reason === "quota" || result.reason === "limit") {
-              this.disabled = true;
-              this.emitWarningOnce(result.message);
-              try {
-                if (this.activeRecorder && this.activeRecorder.state !== "inactive") {
-                  this.activeRecorder.stop();
-                }
-              } catch {
-                // Ignore stop failures after disabling.
-              }
+          if (result.ok) {
+            this.consecutiveWriteErrors = 0;
+          } else if (
+            result.reason === "quota" ||
+            result.reason === "limit" ||
+            result.reason === "unsupported"
+          ) {
+            this.disableWithWarning(result.message);
+          } else if (result.reason === "error") {
+            this.consecutiveWriteErrors += 1;
+            if (this.consecutiveWriteErrors >= MAX_CONSECUTIVE_WRITE_ERRORS) {
+              this.disableWithWarning(result.message);
             }
           }
         })
