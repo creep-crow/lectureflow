@@ -246,6 +246,9 @@ const MIXED_SCALE_RE = new RegExp(
 const SCIENTIFIC_TEN_POWER_RE =
   /(?<![a-zA-Z0-9_.])((?:负|負|零下)?\s*(?:(?<![a-zA-Z0-9_.)\]])[+-])?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX*]\s*10(?:\^([+-]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))/g;
 
+const BARE_TEN_POWER_RE =
+  /(?<![a-zA-Z0-9_.])((?:(?:负|負|零下)\s*)?(?:(?<![a-zA-Z0-9_.)\]])[+-])?)10(?:\^([+-]?\d+)(?!\d|\.\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\.\d)/g;
+
 const SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE = new RegExp(
   `((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.])(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?))\\s*(?:乘以|乘上|乘|[×xX*])\\s*(?:10|十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
   "g",
@@ -277,6 +280,11 @@ const SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX =
 
 const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
+  "gi",
+);
+
+const SOURCE_BARE_TEN_POWER_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?)10(?:\\^([+-]?\\d+)(?!\\d|\\.\\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\\.\\d)`,
   "gi",
 );
 
@@ -649,6 +657,8 @@ const RANGE_CONNECTOR_START_RE = /^\s*(?:到|至|[-—~～])\s*/;
 const ARABIC_START_RE = new RegExp(
   `^((?:负|負|零下)\\s*)?(?:[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?`,
 );
+
+const CN_NUMERAL_START_RE = new RegExp(`^(?:${CN_NUMERAL_RE.source})`);
 
 function normalizeFullWidthDigits(text: string): string {
   return text
@@ -1028,6 +1038,39 @@ function extractSourceNumericExpectations(
     }
   }
 
+  for (const match of normalized.matchAll(SOURCE_BARE_TEN_POWER_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
+    const value = parseScientificTenPower(
+      `${match[1] ?? ""}1`,
+      match[2],
+      match[3],
+    );
+    if (value !== null) {
+      const matchedUnit = matchSourceUnit(
+        normalized,
+        index,
+        full,
+        String(value),
+      );
+      consumedSpans.push([
+        index,
+        index + full.length + (matchedUnit?.matchedLength ?? 0),
+      ]);
+      const unit = matchedUnit?.spec;
+      const key = `${value}|${unit?.id ?? ""}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push({ raw: full, acceptedValues: [value], unit });
+      }
+    } else {
+      consumedSpans.push([index, index + full.length]);
+    }
+  }
+
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
     const full = match[0];
     const index = match.index ?? 0;
@@ -1074,6 +1117,44 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
     const full = match[0];
     const index = match.index ?? 0;
     const value = parseScientificTenPower(match[1], match[2], match[3]);
+    if (value !== null) {
+      const matchedUnit = matchSourceUnit(
+        normalized,
+        index,
+        full,
+        String(value),
+      );
+      consumedSpans.push([
+        index,
+        index + full.length + (matchedUnit?.matchedLength ?? 0),
+      ]);
+      if (matchedUnit) {
+        const key = `${matchedUnit.spec.id}|${value}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push({
+            raw: `${full} ${matchedUnit.rawUnit}`.trim(),
+            value,
+            unit: matchedUnit.spec,
+          });
+        }
+      }
+    } else {
+      consumedSpans.push([index, index + full.length]);
+    }
+  }
+
+  for (const match of normalized.matchAll(SOURCE_BARE_TEN_POWER_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
+    const value = parseScientificTenPower(
+      `${match[1] ?? ""}1`,
+      match[2],
+      match[3],
+    );
     if (value !== null) {
       const matchedUnit = matchSourceUnit(
         normalized,
@@ -1152,6 +1233,73 @@ function matchZhUnitAtStart(
   return null;
 }
 
+function parsePercentRangeUpperBound(afterConn: string): number | null {
+  if (/^(?:(?:负|負|零下)\s*|[+-])?百分之/.test(afterConn)) {
+    return null;
+  }
+  const arabicMatch = ARABIC_START_RE.exec(afterConn);
+  if (arabicMatch) {
+    const afterUpper = afterConn.slice(arabicMatch[0].length);
+    if (/^\s*分之/.test(afterUpper)) return null;
+    if (matchZhUnitAtStart(afterUpper)) return null;
+    const cnScale = CN_MIXED_SCALE_START_RE.exec(afterUpper);
+    if (cnScale && matchZhUnitAtStart(afterUpper.slice(cnScale[0].length))) {
+      return null;
+    }
+    return parseSignedArabic(arabicMatch[0]);
+  }
+  const cnMatch = CN_NUMERAL_START_RE.exec(afterConn);
+  if (cnMatch) {
+    const rawUpper = cnMatch[0];
+    const afterUpper = afterConn.slice(rawUpper.length);
+    const tailFromLastChar = afterConn.slice(rawUpper.length - 1);
+    if (/^\s*分之/.test(afterUpper)) return null;
+    if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) return null;
+    if (matchZhUnitAtStart(afterUpper)) return null;
+    return parseSignedArabicOrChinese(rawUpper);
+  }
+  return null;
+}
+
+function matchRangeUpperUnit(afterConn: string): UnitSpec | null {
+  const arabicMatch = ARABIC_START_RE.exec(afterConn);
+  if (arabicMatch) {
+    const afterNext = afterConn.slice(arabicMatch[0].length);
+    const direct = matchZhUnitAtStart(afterNext);
+    if (direct) return direct.spec;
+    const cnScale = CN_MIXED_SCALE_START_RE.exec(afterNext);
+    if (cnScale) {
+      const scaled = matchZhUnitAtStart(afterNext.slice(cnScale[0].length));
+      if (scaled) return scaled.spec;
+    }
+    const enScale = EN_SCALE_START_RE.exec(afterNext);
+    if (enScale) {
+      const scaled = matchZhUnitAtStart(afterNext.slice(enScale[0].length));
+      if (scaled) return scaled.spec;
+    }
+    return null;
+  }
+  const cnMatch = CN_NUMERAL_START_RE.exec(afterConn);
+  if (cnMatch) {
+    const rawNext = cnMatch[0];
+    const afterNext = afterConn.slice(rawNext.length);
+    const tailFromLastChar = afterConn.slice(rawNext.length - 1);
+    if (CN_METRIC_UNIT_START_RE.test(tailFromLastChar)) {
+      const negPrefix = /^(?:负|負|零下)\s*/.exec(rawNext);
+      const nextToken = negPrefix
+        ? rawNext.slice(negPrefix[0].length)
+        : rawNext;
+      if (nextToken.length > 1) {
+        const unitFromLast = matchZhUnitAtStart(tailFromLastChar);
+        if (unitFromLast) return unitFromLast.spec;
+      }
+    }
+    const direct = matchZhUnitAtStart(afterNext);
+    if (direct) return direct.spec;
+  }
+  return null;
+}
+
 function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   const pairs: TranslationUnitPair[] = [];
   let remaining = normalizeFullWidthDigits(stripCodeAndLatex(text));
@@ -1216,17 +1364,50 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       return " ".repeat(full.length);
     },
   );
+  remaining = remaining.replace(
+    BARE_TEN_POWER_RE,
+    (
+      full,
+      signRaw?: string,
+      expAscii?: string,
+      expSup?: string,
+      offset?: number,
+    ) => {
+      const val = parseScientificTenPower(
+        `${signRaw ?? ""}1`,
+        expAscii,
+        expSup,
+      );
+      if (val !== null) {
+        const tail = remaining.slice((offset ?? 0) + full.length);
+        const unitMatch = matchZhUnitAtStart(tail);
+        if (unitMatch) {
+          pairs.push({ value: val, unit: unitMatch.spec });
+        }
+      }
+      return " ".repeat(full.length);
+    },
+  );
 
-  // 2. Chinese prefix percentages (e.g. 百分之零点五 -> 0.5%, 百分之百 -> 100%, 百分之95 -> 95%)
+  // 2. Chinese prefix percentages (e.g. 百分之零点五 -> 0.5%, 百分之百 -> 100%, 百分之95 -> 95%, 百分之十到二十 -> 10%, 20%)
   remaining = remaining.replace(
     CN_PERCENT_PREFIX_RE,
-    (full, signRaw: string, numRaw: string) => {
+    (full, signRaw: string, numRaw: string, offset: number) => {
       const val = parseArabicOrChineseToken(numRaw);
       if (val !== null) {
         pairs.push({
           value: signRaw ? -Math.abs(val) : val,
           unit: PERCENT_UNIT_SPEC,
         });
+        const tail = remaining.slice(offset + full.length);
+        const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+        if (rangeMatch) {
+          const afterConn = tail.slice(rangeMatch[0].length);
+          const upperVal = parsePercentRangeUpperBound(afterConn);
+          if (upperVal !== null) {
+            pairs.push({ value: upperVal, unit: PERCENT_UNIT_SPEC });
+          }
+        }
       }
       return " ".repeat(full.length);
     },
@@ -1244,7 +1425,22 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
     },
   );
 
-  // 4. Idiomatic Chinese plus-half + unit (e.g. 一个半小时 -> 1.5 h)
+  // 4a. Idiomatic Chinese 一半 / 半数 (0.5 + trailing unit, or 50% without a unit)
+  remaining = remaining.replace(
+    /(?:一半|半数)/g,
+    (full, offset: number) => {
+      const tail = remaining.slice(offset + full.length);
+      const unitMatch = matchZhUnitAtStart(tail);
+      if (unitMatch) {
+        pairs.push({ value: 0.5, unit: unitMatch.spec });
+      } else {
+        pairs.push({ value: 50, unit: PERCENT_UNIT_SPEC });
+      }
+      return " ".repeat(full.length);
+    },
+  );
+
+  // 4b. Idiomatic Chinese plus-half + unit (e.g. 一个半小时 -> 1.5 h, 两半小时 -> 2.5 h)
   remaining = remaining.replace(
     CN_AMBIGUOUS_PLUS_HALF_RE,
     (full, unitPrefix?: string, barePrefix?: string, offset?: number) => {
@@ -1259,16 +1455,14 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
     },
   );
 
-  // 5. Idiomatic Chinese half + unit (e.g. 半小时 -> 0.5 h, 一半 -> 50%)
+  // 5. Bare idiomatic Chinese half + unit (e.g. 半小时 -> 0.5 h, 半个小时 -> 0.5 h)
   remaining = remaining.replace(
-    /(?:一半|半(?:个)?)/g,
+    /半(?:个)?/g,
     (full, offset: number) => {
       const tail = remaining.slice(offset + full.length);
       const unitMatch = matchZhUnitAtStart(tail);
       if (unitMatch) {
         pairs.push({ value: 0.5, unit: unitMatch.spec });
-      } else if (full === "一半") {
-        pairs.push({ value: 50, unit: PERCENT_UNIT_SPEC });
       }
       return " ".repeat(full.length);
     },
@@ -1276,6 +1470,7 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
 
   // 6. Arabic numbers (+ optional Chinese/English scale word) followed by a unit
   // Track consumed spans so metric unit prefixes like 千 in 2千米 are not re-parsed as Chinese numerals.
+  const preStep6Remaining = remaining;
   const consumedSpans: Array<[number, number]> = [];
   for (const match of remaining.matchAll(ARABIC_NUMBER_RE)) {
     const full = match[0];
@@ -1384,6 +1579,20 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       if (parsed !== null) {
         pairs.push({ value: sign * parsed, unit: unitAfter.spec });
       }
+      continue;
+    }
+
+    const preStep6TailAfter = preStep6Remaining.slice(index + rawToken.length);
+    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(preStep6TailAfter);
+    if (rangeMatch) {
+      const parsed = parseChineseNumeral(token);
+      if (parsed !== null) {
+        const afterConn = preStep6TailAfter.slice(rangeMatch[0].length);
+        const rangeUnit = matchRangeUpperUnit(afterConn);
+        if (rangeUnit) {
+          pairs.push({ value: sign * parsed, unit: rangeUnit });
+        }
+      }
     }
   }
 
@@ -1423,6 +1632,18 @@ function extractTranslationNumbers(text: string): number[] {
           mantissaRaw,
           expSignRaw,
           expRaw,
+        );
+        if (val !== null) values.push(val);
+        return " ";
+      },
+    )
+    .replace(
+      BARE_TEN_POWER_RE,
+      (_full, signRaw?: string, expAscii?: string, expSup?: string) => {
+        const val = parseScientificTenPower(
+          `${signRaw ?? ""}1`,
+          expAscii,
+          expSup,
         );
         if (val !== null) values.push(val);
         return " ";

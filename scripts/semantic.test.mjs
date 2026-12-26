@@ -1731,4 +1731,273 @@ test("joinEnglishFragments recombines post-apostrophe split contractions and cat
   );
 });
 
+test("Fidelity check handles 一半/半数 percentages, 一半小时 vs 1.5 hours, and preserves 一个半小时 and 两半", () => {
+  const validHalfCases = [
+    {
+      english: "50% of students passed the exam.",
+      chinese: "一半的学生通过了考试。",
+    },
+    {
+      english: "50% of students passed the exam.",
+      chinese: "半数学生通过了考试。",
+    },
+    {
+      english: "We need 0.5 hours to finish the lab.",
+      chinese: "我们需要一半小时完成实验。",
+    },
+    {
+      english: "We need 0.5 hours to finish the lab.",
+      chinese: "我们需要半小时完成实验。",
+    },
+    {
+      english: "We need 0.5 hours to finish the lab.",
+      chinese: "我们需要半个小时完成实验。",
+    },
+    {
+      english: "We need 1.5 hours for this experiment.",
+      chinese: "这个实验需要一个半小时。",
+    },
+    {
+      english: "We need 2.5 hours for this experiment.",
+      chinese: "这个实验需要两半小时。",
+    },
+    {
+      english: "The score is 2.5.",
+      chinese: "分数是两半。",
+    },
+    {
+      english: "The project took 2.5 years.",
+      chinese: "这个项目用了两年半。",
+    },
+  ];
+
+  for (let i = 0; i < validHalfCases.length; i++) {
+    const { english, chinese } = validHalfCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `half-ok-${i}`, text: english }],
+        [{ ids: [`half-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected half phrasing to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 一半小时 is 0.5 h, NOT 1.5 h
+  const misparsedHalfHour = checkTranslationFidelity(
+    [{ id: "half-bad-1", text: "We need 1.5 hours for this experiment." }],
+    [{ ids: ["half-bad-1"], translation: "这个实验需要一半小时。" }],
+  );
+  assert.ok(
+    misparsedHalfHour.some((i) => i.code === "missing_numeric_token"),
+    "一半小时 must fail missing_numeric_token for 1.5 hours",
+  );
+  assert.ok(
+    misparsedHalfHour.some((i) => i.code === "unit_mismatch"),
+    "一半小时 must fail unit_mismatch for 1.5 hours",
+  );
+
+  // 半数 without a unit must not satisfy 0.5 hours
+  const halfCountForHours = checkTranslationFidelity(
+    [{ id: "half-bad-2", text: "We need 0.5 hours." }],
+    [{ ids: ["half-bad-2"], translation: "我们需要半数样本。" }],
+  );
+  assert.ok(
+    halfCountForHours.some((i) => i.code === "unit_mismatch"),
+    "半数 without a time unit must fail unit_mismatch for 0.5 hours",
+  );
+});
+
+test("Fidelity check handles bare powers of 10 (10^n and 10ⁿ) while guarding 210^3, 10^2.5, plain 10, and mantissa scientific notation", () => {
+  const validBarePowerCases = [
+    {
+      english: "The pulse lasts 10^-3 s.",
+      chinese: "脉冲持续 10^-3 秒。",
+    },
+    {
+      english: "The pulse lasts 10^-3 s.",
+      chinese: "脉冲持续 1 毫秒。",
+    },
+    {
+      english: "The pulse lasts 10⁻³ s.",
+      chinese: "脉冲持续 0.001 秒。",
+    },
+    {
+      english: "The sample size is 10^4.",
+      chinese: "样本量是 10^4。",
+    },
+    {
+      english: "The sample size is 10^4.",
+      chinese: "样本量是 10000。",
+    },
+    {
+      english: "The sample size is 10⁴.",
+      chinese: "样本量是 1万。",
+    },
+    {
+      english: "The offset is -10^3 m.",
+      chinese: "偏移量是 -10^3 米。",
+    },
+    {
+      english: "The offset is -10^3 m.",
+      chinese: "偏移量是 -1 千米。",
+    },
+    {
+      english: "The offset is negative 10^-3 s.",
+      chinese: "偏移量是 -1 毫秒。",
+    },
+    {
+      english: "The offset is -10^4.",
+      chinese: "偏移量是负10^4。",
+    },
+    {
+      english: "Take 10 samples.",
+      chinese: "取 10 个样本。",
+    },
+    {
+      english: "The speed of light is 3 × 10^8 m/s.",
+      chinese: "光速是 3 × 10^8 米每秒。",
+    },
+    {
+      english: "Evaluate 210^3 and 10^2.5.",
+      chinese: "计算 210^3 和 10^2.5。",
+    },
+  ];
+
+  for (let i = 0; i < validBarePowerCases.length; i++) {
+    const { english, chinese } = validBarePowerCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `pow-ok-${i}`, text: english }],
+        [{ ids: [`pow-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected bare power case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 10^4 must not match plain 10
+  const plainTenForPower = checkTranslationFidelity(
+    [{ id: "pow-bad-1", text: "The sample size is 10^4." }],
+    [{ ids: ["pow-bad-1"], translation: "样本量是 10。" }],
+  );
+  assert.ok(
+    plainTenForPower.some((i) => i.code === "missing_numeric_token"),
+    "plain 10 must fail missing_numeric_token for 10^4",
+  );
+
+  // 10^-3 s must not match 10 s or -3 s
+  const splitBarePower = checkTranslationFidelity(
+    [{ id: "pow-bad-2", text: "The pulse lasts 10^-3 s." }],
+    [{ ids: ["pow-bad-2"], translation: "脉冲持续 10 秒，误差 -3 秒。" }],
+  );
+  assert.ok(
+    splitBarePower.some((i) => i.code === "missing_numeric_token"),
+    "10 and -3 must fail missing_numeric_token for 10^-3 s",
+  );
+  assert.ok(
+    splitBarePower.some((i) => i.code === "unit_mismatch"),
+    "10 s and -3 s must fail unit_mismatch for 10^-3 s",
+  );
+
+  // Dropping sign on -10^3 m must fail
+  const wrongSignBarePower = checkTranslationFidelity(
+    [{ id: "pow-bad-3", text: "The offset is -10^3 m." }],
+    [{ ids: ["pow-bad-3"], translation: "偏移量是 10^3 米。" }],
+  );
+  assert.ok(
+    wrongSignBarePower.some((i) => i.code === "missing_numeric_token"),
+    "dropping negative sign on -10^3 m must fail missing_numeric_token",
+  );
+  assert.ok(
+    wrongSignBarePower.some((i) => i.code === "unit_mismatch"),
+    "dropping negative sign on -10^3 m must fail unit_mismatch",
+  );
+
+  // Guard: 210^3 must not satisfy 10^3, and 10^2.5 must not satisfy 10^2
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "pow-guard-1", text: "The count is 10^3." }],
+      [{ ids: ["pow-guard-1"], translation: "数量是 210^3。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+    "210^3 must not match bare 10^3",
+  );
+  assert.ok(
+    checkTranslationFidelity(
+      [{ id: "pow-guard-2", text: "The count is 10^2." }],
+      [{ ids: ["pow-guard-2"], translation: "数量是 10^2.5。" }],
+    ).some((i) => i.code === "missing_numeric_token"),
+    "10^2.5 must not match bare 10^2",
+  );
+});
+
+test("Fidelity check propagates units across Chinese percentage and measurement ranges while guarding repeated prefixes and mixed units", () => {
+  const validRangeCases = [
+    {
+      english: "Between 10% and 20% of cells responded.",
+      chinese: "百分之十到二十的细胞有反应。",
+    },
+    {
+      english: "Between 10% and 20% of cells responded.",
+      chinese: "百分之10到20的细胞有反应。",
+    },
+    {
+      english: "Between 10% and 20% of cells responded.",
+      chinese: "百分之十到百分之二十的细胞有反应。",
+    },
+    {
+      english: "Administer 10 mg to 20 mg of the drug.",
+      chinese: "给予十到二十毫克该药物。",
+    },
+    {
+      english: "Administer 10 mg to 20 mg of the drug.",
+      chinese: "给予十到20毫克该药物。",
+    },
+    {
+      english: "Administer 10 mg to 20 mg of the drug.",
+      chinese: "给予十至二十毫克该药物。",
+    },
+    {
+      english: "The distance is 1 km to 2 km.",
+      chinese: "距离是一到两千米。",
+    },
+    {
+      english: "Wait 5 to 10 minutes.",
+      chinese: "等待5-10分钟。",
+    },
+  ];
+
+  for (let i = 0; i < validRangeCases.length; i++) {
+    const { english, chinese } = validRangeCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `range-ok-${i}`, text: english }],
+        [{ ids: [`range-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected Chinese range case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Non-percent unit on upper bound of 百分之 range must not be treated as %
+  const nonPercentUpper = checkTranslationFidelity(
+    [{ id: "range-bad-1", text: "Between 10% and 20% of cells responded." }],
+    [{ ids: ["range-bad-1"], translation: "百分之十到20毫克的细胞有反应。" }],
+  );
+  assert.ok(
+    nonPercentUpper.some((i) => i.code === "unit_mismatch"),
+    "百分之十到20毫克 must not attach % to 20毫克",
+  );
+
+  // Wrong unit on Chinese measurement range must still fail
+  const wrongRangeUnit = checkTranslationFidelity(
+    [{ id: "range-bad-2", text: "Administer 10 mg to 20 mg of the drug." }],
+    [{ ids: ["range-bad-2"], translation: "给予十到二十微克该药物。" }],
+  );
+  assert.ok(
+    wrongRangeUnit.some((i) => i.code === "unit_mismatch"),
+    "十到二十微克 must fail unit_mismatch for 10 mg to 20 mg",
+  );
+});
+
 
