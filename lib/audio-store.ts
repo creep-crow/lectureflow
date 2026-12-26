@@ -58,6 +58,13 @@ export type AudioWriteResult =
       message: string;
     };
 
+export type AppendLiveChunkSegmentRange = {
+  timelineStartMs: number;
+  timelineEndMs: number;
+  audioStartMs: number;
+  durationMs: number;
+};
+
 export type AppendLiveChunkInput = {
   classroomId: string;
   sessionIndex: number;
@@ -67,6 +74,7 @@ export type AppendLiveChunkInput = {
   timelineEndMs: number;
   audioStartMs: number;
   durationMs: number;
+  priorSegments?: readonly AppendLiveChunkSegmentRange[];
 };
 
 export type SaveMediaBlobInput = {
@@ -150,6 +158,49 @@ function mergeTimelineSegment(
   }
   next.push(incoming);
   return next;
+}
+
+function mergeLiveChunkTimelineSegments(
+  existing: readonly AudioTimelineSegment[],
+  input: AppendLiveChunkInput,
+  chunkIndex: number,
+  mimeType: string,
+): AudioTimelineSegment[] {
+  let timelineSegments = [...existing];
+  const prior = input.priorSegments ?? [];
+  for (const seg of prior) {
+    const durationMs = Math.max(0, Math.round(seg.durationMs));
+    if (durationMs <= 0) continue;
+    const timelineStartMs = Math.max(0, Math.round(seg.timelineStartMs));
+    const timelineEndMs = Math.max(
+      timelineStartMs + durationMs,
+      Math.round(seg.timelineEndMs),
+    );
+    timelineSegments = mergeTimelineSegment(timelineSegments, {
+      timelineStartMs,
+      timelineEndMs,
+      audioStartMs: Math.max(0, Math.round(seg.audioStartMs)),
+      durationMs,
+      sessionIndex: input.sessionIndex,
+      mimeType,
+      startChunkIndex: chunkIndex,
+      endChunkIndex: chunkIndex,
+    });
+  }
+  const incomingDurationMs = Math.max(0, Math.round(input.durationMs));
+  if (incomingDurationMs > 0 || prior.length === 0) {
+    timelineSegments = mergeTimelineSegment(timelineSegments, {
+      timelineStartMs: Math.max(0, Math.round(input.timelineStartMs)),
+      timelineEndMs: Math.max(0, Math.round(input.timelineEndMs)),
+      audioStartMs: Math.max(0, Math.round(input.audioStartMs)),
+      durationMs: incomingDurationMs,
+      sessionIndex: input.sessionIndex,
+      mimeType,
+      startChunkIndex: chunkIndex,
+      endChunkIndex: chunkIndex,
+    });
+  }
+  return timelineSegments;
 }
 
 function computeMetaDurationMs(
@@ -374,24 +425,17 @@ export function createClassroomAudioStore(options?: {
         };
         chunksStore.put(chunkRecord);
 
-        const incomingSeg: AudioTimelineSegment = {
-          timelineStartMs: Math.max(0, Math.round(input.timelineStartMs)),
-          timelineEndMs: Math.max(0, Math.round(input.timelineEndMs)),
-          audioStartMs: Math.max(0, Math.round(input.audioStartMs)),
-          durationMs: Math.max(0, Math.round(input.durationMs)),
-          sessionIndex: input.sessionIndex,
-          mimeType: input.mimeType || input.blob.type || "audio/webm",
-          startChunkIndex: chunkIndex,
-          endChunkIndex: chunkIndex,
-        };
-        const timelineSegments = mergeTimelineSegment(
+        const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
+        const timelineSegments = mergeLiveChunkTimelineSegments(
           existing?.timelineSegments ?? [],
-          incomingSeg,
+          input,
+          chunkIndex,
+          resolvedMime,
         );
         const nextMeta: ClassroomAudioMeta = {
           classroomId: input.classroomId,
           source: existing?.source ?? "live",
-          mimeType: existing?.mimeType || incomingSeg.mimeType,
+          mimeType: existing?.mimeType || resolvedMime,
           fileName: existing?.fileName,
           totalBytes: nextBytes,
           durationMs: computeMetaDurationMs(timelineSegments),
@@ -727,24 +771,17 @@ export function createMemoryAudioStore(options?: {
       });
       chunksByClassroom.set(input.classroomId, list);
 
-      const incomingSeg: AudioTimelineSegment = {
-        timelineStartMs: Math.max(0, Math.round(input.timelineStartMs)),
-        timelineEndMs: Math.max(0, Math.round(input.timelineEndMs)),
-        audioStartMs: Math.max(0, Math.round(input.audioStartMs)),
-        durationMs: Math.max(0, Math.round(input.durationMs)),
-        sessionIndex: input.sessionIndex,
-        mimeType: input.mimeType || input.blob.type || "audio/webm",
-        startChunkIndex: chunkIndex,
-        endChunkIndex: chunkIndex,
-      };
-      const timelineSegments = mergeTimelineSegment(
+      const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
+      const timelineSegments = mergeLiveChunkTimelineSegments(
         existing?.timelineSegments ?? [],
-        incomingSeg,
+        input,
+        chunkIndex,
+        resolvedMime,
       );
       metas.set(input.classroomId, {
         classroomId: input.classroomId,
         source: existing?.source ?? "live",
-        mimeType: existing?.mimeType || incomingSeg.mimeType,
+        mimeType: existing?.mimeType || resolvedMime,
         fileName: existing?.fileName,
         totalBytes: nextBytes,
         durationMs: computeMetaDurationMs(timelineSegments),

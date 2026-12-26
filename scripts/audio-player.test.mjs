@@ -1175,3 +1175,165 @@ test("audio-timeline uses half-open intervals at touching boundaries and audio-s
   assert.equal(loaded.meta.timelineSegments[1].timelineEndMs, 50_000);
 });
 
+test("LiveAudioRecorder preserves pre-timeslice audio across same-recorder pause/resume without a second attachStream", async () => {
+  const { audioStore, recorder, timeline } = await loadAudioModules();
+
+  const instances = [];
+  class StopOnlyMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      this.pauseCalls = 0;
+      this.resumeCalls = 0;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    pause() {
+      this.pauseCalls += 1;
+      this.state = "paused";
+    }
+    resume() {
+      this.resumeCalls += 1;
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob(["single-session-stop-chunk"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  // Case 1: Continuous classroom timeline (mute/stall at 2s before 5s timeslice,
+  // stall for 3s, resume at classroom offset 2000ms, record another 3s, stop).
+  const store1 = audioStore.createMemoryAudioStore();
+  let wallMs = 1_000;
+  const live1 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-same-recorder-continuous",
+    store: store1,
+    recorderCtor: StopOnlyMediaRecorder,
+    timesliceMs: 5_000,
+    now: () => wallMs,
+  });
+
+  await live1.attachStream({ id: "mic-1" }, 0);
+  assert.equal(instances.length, 1);
+
+  wallMs = 3_000; // 2s recorded before first timeslice
+  live1.pause(2_000);
+  assert.equal(instances[0].pauseCalls, 1);
+  assert.equal(instances[0].state, "paused");
+
+  wallMs = 6_000; // 3s stall
+  live1.resume(2_000);
+  assert.equal(instances[0].resumeCalls, 1);
+  assert.equal(instances[0].state, "recording");
+
+  wallMs = 9_000; // 3s more recorded (5s total active audio)
+  await live1.stop();
+  assert.equal(instances.length, 1);
+
+  const loaded1 = await store1.getClassroomAudio("cls-same-recorder-continuous");
+  assert.ok(loaded1);
+  assert.equal(loaded1.sessions.length, 1);
+  assert.equal(loaded1.meta.durationMs, 5_000);
+  assert.equal(loaded1.meta.timelineSegments.length, 1);
+  assert.equal(loaded1.meta.timelineSegments[0].timelineStartMs, 0);
+  assert.equal(loaded1.meta.timelineSegments[0].timelineEndMs, 5_000);
+  assert.equal(loaded1.meta.timelineSegments[0].audioStartMs, 0);
+  assert.equal(loaded1.meta.timelineSegments[0].durationMs, 5_000);
+
+  // Clicking 1s and 4s transcript entries maps to audio 1s and 4s (not 0s and 2s)
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(1_000, loaded1.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 1_000, virtualAudioMs: 1_000 },
+  );
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(4_000, loaded1.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 4_000, virtualAudioMs: 4_000 },
+  );
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(0, 1_000, loaded1.meta.timelineSegments),
+    1_000,
+  );
+  assert.equal(
+    timeline.playbackPositionToTimelineMs(0, 4_000, loaded1.meta.timelineSegments),
+    4_000,
+  );
+
+  // Case 2: Discontinuous classroom timeline on same MediaRecorder before first timeslice
+  // (record 2s, pause at 2s, stall 3s, resume at classroom offset 5000ms, record 3s, stop).
+  const store2 = audioStore.createMemoryAudioStore();
+  wallMs = 10_000;
+  const live2 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-same-recorder-gap",
+    store: store2,
+    recorderCtor: StopOnlyMediaRecorder,
+    timesliceMs: 5_000,
+    now: () => wallMs,
+  });
+
+  await live2.attachStream({ id: "mic-2" }, 0);
+  assert.equal(instances.length, 2);
+
+  wallMs = 12_000; // 2s recorded
+  live2.pause(2_000);
+  wallMs = 15_000; // 3s stall, timeline jumps to 5s
+  live2.resume(5_000);
+  wallMs = 18_000; // 3s more recorded
+  await live2.stop();
+  assert.equal(instances.length, 2);
+
+  const loaded2 = await store2.getClassroomAudio("cls-same-recorder-gap");
+  assert.ok(loaded2);
+  assert.equal(loaded2.sessions.length, 1);
+  assert.equal(loaded2.meta.durationMs, 5_000);
+  assert.equal(loaded2.meta.timelineSegments.length, 2);
+  assert.deepEqual(
+    {
+      timelineStartMs: loaded2.meta.timelineSegments[0].timelineStartMs,
+      timelineEndMs: loaded2.meta.timelineSegments[0].timelineEndMs,
+      audioStartMs: loaded2.meta.timelineSegments[0].audioStartMs,
+      durationMs: loaded2.meta.timelineSegments[0].durationMs,
+    },
+    {
+      timelineStartMs: 0,
+      timelineEndMs: 2_000,
+      audioStartMs: 0,
+      durationMs: 2_000,
+    },
+  );
+  assert.deepEqual(
+    {
+      timelineStartMs: loaded2.meta.timelineSegments[1].timelineStartMs,
+      timelineEndMs: loaded2.meta.timelineSegments[1].timelineEndMs,
+      audioStartMs: loaded2.meta.timelineSegments[1].audioStartMs,
+      durationMs: loaded2.meta.timelineSegments[1].durationMs,
+    },
+    {
+      timelineStartMs: 5_000,
+      timelineEndMs: 8_000,
+      audioStartMs: 2_000,
+      durationMs: 3_000,
+    },
+  );
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(1_000, loaded2.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 1_000, virtualAudioMs: 1_000 },
+  );
+  assert.deepEqual(
+    timeline.timelineMsToPlaybackPosition(6_000, loaded2.meta.timelineSegments),
+    { sessionIndex: 0, sessionOffsetMs: 3_000, virtualAudioMs: 3_000 },
+  );
+});

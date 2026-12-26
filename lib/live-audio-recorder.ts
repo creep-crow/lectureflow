@@ -1,5 +1,6 @@
 import {
   getClassroomAudioStore,
+  type AppendLiveChunkSegmentRange,
   type ClassroomAudioStore,
 } from "./audio-store";
 
@@ -90,6 +91,8 @@ export class LiveAudioRecorder {
   private segmentStartedWallMs = 0;
   private segmentPaused = false;
   private segmentActiveDurationMs = 0;
+  private pausedTimelineMs: number | null = null;
+  private pendingPriorSegments: AppendLiveChunkSegmentRange[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
 
@@ -195,6 +198,8 @@ export class LiveAudioRecorder {
     this.segmentActiveDurationMs = 0;
     this.segmentStartedWallMs = this.now();
     this.segmentPaused = false;
+    this.pausedTimelineMs = null;
+    this.pendingPriorSegments = [];
     this.activeRecorder = recorder;
 
     recorder.ondataavailable = (event) => {
@@ -204,6 +209,10 @@ export class LiveAudioRecorder {
       const timelineStartMs = this.segmentTimelineStartMs;
       const timelineEndMs = timelineStartMs + durationMs;
       const audioStartMs = this.segmentAudioStartMs;
+      const priorSegments =
+        this.pendingPriorSegments.length > 0
+          ? this.pendingPriorSegments.splice(0)
+          : undefined;
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.disabled) return;
@@ -216,6 +225,7 @@ export class LiveAudioRecorder {
             timelineEndMs,
             audioStartMs,
             durationMs,
+            ...(priorSegments ? { priorSegments } : {}),
           });
           if (!result.ok) {
             if (result.reason === "quota" || result.reason === "limit") {
@@ -256,10 +266,10 @@ export class LiveAudioRecorder {
     this.segmentActiveDurationMs = elapsed;
     this.segmentStartedWallMs = 0;
     this.segmentPaused = true;
-    if (timelineMs !== undefined) {
-      // Finalize current segment's timeline boundary before pause.
-      void timelineMs;
-    }
+    this.pausedTimelineMs =
+      timelineMs !== undefined && Number.isFinite(timelineMs)
+        ? Math.max(0, Math.round(timelineMs))
+        : null;
     try {
       if (
         this.activeRecorder.state === "recording" &&
@@ -277,15 +287,40 @@ export class LiveAudioRecorder {
    */
   resume(timelineMs: number) {
     if (!this.activeRecorder || !this.segmentPaused) return;
-    // Advance audioBaseMs by what was recorded before the pause, and open a new
-    // timeline segment aligned with the resumed classroom timeline.
-    const recordedSoFar = this.segmentActiveDurationMs;
-    this.audioBaseMs = this.segmentAudioStartMs + recordedSoFar;
-    this.segmentAudioStartMs = Math.round(this.audioBaseMs);
-    this.segmentTimelineStartMs = Math.max(0, Math.round(timelineMs));
-    this.segmentActiveDurationMs = 0;
-    this.segmentStartedWallMs = this.now();
-    this.segmentPaused = false;
+    const recordedSoFar = Math.max(0, Math.round(this.segmentActiveDurationMs));
+    const resumedTimelineMs = Math.max(0, Math.round(timelineMs));
+    const continuousBoundaryMs =
+      this.pausedTimelineMs !== null
+        ? this.pausedTimelineMs
+        : this.segmentTimelineStartMs + recordedSoFar;
+
+    if (resumedTimelineMs <= continuousBoundaryMs) {
+      // Classroom timeline stayed continuous across the pause: keep the
+      // session origin and accumulated pre-pause duration intact so samples
+      // captured before the first timeslice remain accurately aligned.
+      this.segmentStartedWallMs = this.now();
+      this.segmentPaused = false;
+      this.pausedTimelineMs = null;
+    } else {
+      // Classroom timeline jumped across the pause: preserve the unflushed
+      // pre-pause interval before opening the resumed timeline segment.
+      if (recordedSoFar > 0) {
+        this.pendingPriorSegments.push({
+          timelineStartMs: this.segmentTimelineStartMs,
+          timelineEndMs: this.segmentTimelineStartMs + recordedSoFar,
+          audioStartMs: this.segmentAudioStartMs,
+          durationMs: recordedSoFar,
+        });
+      }
+      this.audioBaseMs = this.segmentAudioStartMs + recordedSoFar;
+      this.segmentAudioStartMs = Math.round(this.audioBaseMs);
+      this.segmentTimelineStartMs = resumedTimelineMs;
+      this.segmentActiveDurationMs = 0;
+      this.segmentStartedWallMs = this.now();
+      this.segmentPaused = false;
+      this.pausedTimelineMs = null;
+    }
+
     try {
       if (
         this.activeRecorder.state === "paused" &&
