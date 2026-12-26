@@ -5539,5 +5539,266 @@ test("refineTranslations rejects with 409 when English-only updateSegment commit
   }
 });
 
+test("dissolving a merged group retires follower IDs and rejects delayed replays without duplicating transcript or FTS5 results", async () => {
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  try {
+    const owner = "owner-dissolve-replay";
+    const room = await store.createClassroom(owner, "Dissolve Replay Guard");
+    const segA = crypto.randomUUID();
+    const segB = crypto.randomUUID();
+    const segC = crypto.randomUUID();
+
+    // Group "Alpha" (A) and "Bravo" (B)
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "阿尔法布拉沃",
+        translation_group: [segA, segB],
+      },
+      {
+        id: segB,
+        offset_ms: 2000,
+        english: "Bravo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+
+    // Clear translation on A -> A gets "Alpha Bravo", B is deleted and retired
+    const dissolved = await store.updateSegment(owner, room.id, segA, {
+      english: "Alpha Bravo",
+      chinese: "   ",
+    });
+    assert.equal(dissolved.segment.english, "Alpha Bravo");
+    assert.equal(dissolved.segment.chinese, "");
+    assert.deepEqual(dissolved.segment.translation_group, []);
+    assert.deepEqual(dissolved.cleared_segment_ids, [segB]);
+
+    const retiredRow = sqlite
+      .prepare(
+        "SELECT id, classroom_id, owner, anchor_id FROM retired_segments WHERE id=?",
+      )
+      .get(segB);
+    assert.deepEqual({ ...retiredRow }, {
+      id: segB,
+      classroom_id: room.id,
+      owner,
+      anchor_id: segA,
+    });
+
+    const afterDissolve = await store.readClassroom(owner, room.id);
+    assert.deepEqual(
+      afterDissolve.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+        translation_group: s.translation_group,
+      })),
+      [{ id: segA, english: "Alpha Bravo", chinese: "", translation_group: [] }],
+    );
+    assert.deepEqual(afterDissolve.retired_segment_ids, [segB]);
+    const revAfterDissolve = afterDissolve.classroom.segments_revision;
+
+    // 1. Stale ungrouped POST of original B from another client is rejected with 409
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // 2. Mixed batch [B, C] is rejected atomically (neither B nor C inserted, revision unchanged)
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "布拉沃",
+            translation_group: [],
+          },
+          {
+            id: segC,
+            offset_ms: 3000,
+            english: "Charlie",
+            chinese: "查理",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // 3. Stale grouped POST of [A (group [A, B]), B] is rejected with 409
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segA,
+            offset_ms: 1000,
+            english: "Alpha",
+            chinese: "过期合并译文",
+            translation_group: [segA, segB],
+          },
+          {
+            id: segB,
+            offset_ms: 2000,
+            english: "Bravo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+
+    // Verify transcript, revision, and FTS5 are completely untouched
+    const afterReplays = await store.readClassroom(owner, room.id);
+    assert.equal(afterReplays.classroom.segments_revision, revAfterDissolve);
+    assert.deepEqual(
+      afterReplays.segments.map((s) => s.id),
+      [segA],
+    );
+    const ftsBravo = sqlite
+      .prepare(
+        "SELECT source_id, content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='english' AND classroom_search_fts MATCH ?",
+      )
+      .all(owner, room.id, '"Bravo"');
+    assert.deepEqual(
+      ftsBravo.map((r) => ({ ...r })),
+      [{ source_id: segA, content: "Alpha Bravo" }],
+    );
+
+    // 4. Stale ungrouped replay of original A (pre-dissolution English "Alpha") does NOT overwrite A's Chinese
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha",
+        chinese: "过期甲译文",
+        translation_group: [],
+      },
+    ]);
+    const afterStaleA = (await store.readClassroom(owner, room.id)).segments[0];
+    assert.equal(afterStaleA.english, "Alpha Bravo");
+    assert.equal(afterStaleA.chinese, "");
+
+    // 5. Valid draft recovery for dissolved A ("Alpha Bravo") and new segment C both succeed
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha Bravo",
+        chinese: "重译阿尔法布拉沃",
+        translation_group: [],
+      },
+      {
+        id: segC,
+        offset_ms: 3000,
+        english: "Charlie",
+        chinese: "查理",
+        translation_group: [],
+      },
+    ]);
+    const finalRead = await store.readClassroom(owner, room.id);
+    assert.deepEqual(
+      finalRead.segments.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+      })),
+      [
+        { id: segA, english: "Alpha Bravo", chinese: "重译阿尔法布拉沃" },
+        { id: segC, english: "Charlie", chinese: "查理" },
+      ],
+    );
+    const searchBravo = await store.managedClassrooms(
+      owner,
+      false,
+      "Bravo",
+      0,
+      "transcript",
+    );
+    assert.equal(searchBravo.total, 1);
+    assert.equal(searchBravo.classrooms[0].match_count, 1);
+
+    // 6. Atomic race: updateSegment dissolves [D, E] between grouped saveSegments pre-check and write batch
+    const segD = crypto.randomUUID();
+    const segE = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segD,
+        offset_ms: 4000,
+        english: "Delta",
+        chinese: "德尔塔伊普西隆",
+        translation_group: [segD, segE],
+      },
+      {
+        id: segE,
+        offset_ms: 5000,
+        english: "Echo",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    let raceTriggered = false;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !raceTriggered &&
+          stmts.some((s) => /\bINSERT\s+INTO\s+segments\b/i.test(s._sql))
+        ) {
+          raceTriggered = true;
+          activeDb = baseAdapter;
+          await store.updateSegment(owner, room.id, segD, {
+            english: "Delta Echo",
+            chinese: "",
+          });
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    await assert.rejects(
+      () =>
+        store.saveSegments(owner, room.id, [
+          {
+            id: segD,
+            offset_ms: 4000,
+            english: "Delta",
+            chinese: "德尔塔伊普西隆",
+            translation_group: [segD, segE],
+          },
+          {
+            id: segE,
+            offset_ms: 5000,
+            english: "Echo",
+            chinese: "",
+            translation_group: [],
+          },
+        ]),
+      (err) => err?.status === 409,
+    );
+    assert.equal(raceTriggered, true);
+    const segIdsAfterRace = (await store.readClassroom(owner, room.id)).segments.map(
+      (s) => s.id,
+    );
+    assert.equal(segIdsAfterRace.includes(segE), false);
+    assert.equal(segIdsAfterRace.includes(segD), true);
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+});
+
 
 

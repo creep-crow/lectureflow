@@ -425,7 +425,7 @@ export function BilingualTranscriptRow({
                     : undefined
                 }
               >
-                {segment.chinese
+                {segment.chinese.trim()
                   ? renderHighlightedText(segment.chinese, searchQuery)
                   : "这段尚未保存翻译。"}
               </p>
@@ -495,7 +495,7 @@ export function BilingualTranscriptRow({
               onCommit={onCommitEdit}
               onCancel={onCancelEdit}
             />
-          ) : segment.chinese ? (
+          ) : segment.chinese.trim() ? (
             <>
               <p
                 className={

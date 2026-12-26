@@ -696,8 +696,13 @@ export function useClassroom() {
       classroomId: string,
       serverSegments: Segment[],
       pending: PendingJournalEntry[],
+      retiredSegmentIds?: readonly string[],
     ) => {
-      const superseded = findSupersededPendingEntries(serverSegments, pending);
+      const superseded = findSupersededPendingEntries(
+        serverSegments,
+        pending,
+        retiredSegmentIds,
+      );
       if (!superseded.length) return;
       const journal = getJournal();
       let removed = false;
@@ -733,10 +738,16 @@ export function useClassroom() {
       setCurrent(data.classroom);
       exportController.setScope(data.classroom.id);
       const pending = pendingForClassroom(data.classroom.id);
-      pruneSupersededPending(data.classroom.id, data.segments, pending);
+      pruneSupersededPending(
+        data.classroom.id,
+        data.segments,
+        pending,
+        data.retired_segment_ids,
+      );
       const merged = mergePendingSegments(
         applyReloadTranslationErrors(data.segments),
         pending,
+        data.retired_segment_ids,
       );
       updateSegments(() => merged);
       loadNotesForClassroom(data.classroom);
@@ -1426,8 +1437,17 @@ export function useClassroom() {
           )
             return;
           const pending = pendingForClassroom(id);
-          pruneSupersededPending(id, full.segments, pending);
-          const mergedSegments = mergePendingSegments(full.segments, pending);
+          pruneSupersededPending(
+            id,
+            full.segments,
+            pending,
+            full.retired_segment_ids,
+          );
+          const mergedSegments = mergePendingSegments(
+            full.segments,
+            pending,
+            full.retired_segment_ids,
+          );
           updateSegments(() => mergedSegments);
           applyAnalyses(full.analyses);
           setElapsedBoundary(
@@ -2396,7 +2416,12 @@ export function useClassroom() {
           }
           const pending = pendingForClassroom(active.id);
           if (refreshed.segmentsReloaded) {
-            pruneSupersededPending(active.id, refreshed.segments, pending);
+            pruneSupersededPending(
+              active.id,
+              refreshed.segments,
+              pending,
+              refreshed.retired_segment_ids,
+            );
           }
           const pendingIds = new Set(pending.map((item) => item.segment.id));
           const quarantinedEntries: PendingJournalEntry[] =
@@ -2410,10 +2435,11 @@ export function useClassroom() {
                 seq: -1000000 + idx,
                 updatedAt: item.quarantinedAt,
               }));
-          const exportSegments = mergePendingSegments(refreshed.segments, [
-            ...quarantinedEntries,
-            ...pending,
-          ]);
+          const exportSegments = mergePendingSegments(
+            refreshed.segments,
+            [...quarantinedEntries, ...pending],
+            refreshed.retired_segment_ids,
+          );
           if (
             refreshed.changed &&
             isCurrent() &&
@@ -2426,6 +2452,7 @@ export function useClassroom() {
               const syncedSegments = mergePendingSegments(
                 refreshed.segments,
                 pendingForClassroom(active.id),
+                refreshed.retired_segment_ids,
               );
               updateSegments(() => syncedSegments);
               setElapsedBoundary(
@@ -3109,6 +3136,17 @@ export function useClassroom() {
         result.segment.id,
         result.cleared_segment_ids,
       );
+      if (
+        result.segment.translation_group?.length === 0 &&
+        result.cleared_segment_ids.length > 0
+      ) {
+        pruneSupersededPending(
+          classroomId,
+          [],
+          pendingForClassroom(classroomId),
+          result.cleared_segment_ids,
+        );
+      }
       segmentsRevisionKnownRef.current = true;
       updateSegments((rows) =>
         applyLocalSegmentEdit(
@@ -3129,7 +3167,12 @@ export function useClassroom() {
         setCurrent(updated);
       }
     },
-    [markSegmentEdited, updateSegments],
+    [
+      markSegmentEdited,
+      pendingForClassroom,
+      pruneSupersededPending,
+      updateSegments,
+    ],
   );
   const refreshSegmentsForConflict = useCallback(async () => {
     const active = currentRef.current;
@@ -3138,7 +3181,17 @@ export function useClassroom() {
     if (currentRef.current?.id !== active.id) return null;
     segmentsRevisionKnownRef.current = true;
     const pending = pendingForClassroom(active.id);
-    const mergedSegments = mergePendingSegments(full.segments, pending);
+    pruneSupersededPending(
+      active.id,
+      full.segments,
+      pending,
+      full.retired_segment_ids,
+    );
+    const mergedSegments = mergePendingSegments(
+      full.segments,
+      pending,
+      full.retired_segment_ids,
+    );
     updateSegments(() => mergedSegments);
     const updatedClassroom: Classroom = {
       ...currentRef.current,
@@ -3152,7 +3205,12 @@ export function useClassroom() {
       segmentsRevision: updatedClassroom.segments_revision ?? 0,
       segments: displaySegments(mergedSegments),
     };
-  }, [applyAnalyses, pendingForClassroom, updateSegments]);
+  }, [
+    applyAnalyses,
+    pendingForClassroom,
+    pruneSupersededPending,
+    updateSegments,
+  ]);
   return {
     settings,
     setSettings,

@@ -127,28 +127,45 @@ export function collectRefinedSegmentIds(
   return refined;
 }
 
+function referencesRetiredSegment(
+  segment: Pick<PersistedSegment, "id" | "translation_group">,
+  retiredIds: ReadonlySet<string> | null,
+): boolean {
+  if (!retiredIds || retiredIds.size === 0) return false;
+  if (retiredIds.has(segment.id)) return true;
+  const group = segment.translation_group;
+  return Boolean(group?.some((memberId) => retiredIds.has(memberId)));
+}
+
 export function findSupersededPendingEntries(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
+  retiredSegmentIds?: Iterable<string>,
 ): PendingJournalEntry[] {
-  if (!pendingEntries.length || !serverSegments.length) return [];
-  const refinedServerIds = collectRefinedSegmentIds(serverSegments);
-  if (!refinedServerIds.size) return [];
+  if (!pendingEntries.length) return [];
+  const refinedServerIds = serverSegments.length
+    ? collectRefinedSegmentIds(serverSegments)
+    : new Set<string>();
+  const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
+  if (!refinedServerIds.size && (!retiredIds || !retiredIds.size)) return [];
   return pendingEntries.filter(
     (entry) =>
-      !entry.segment.translation_group?.length &&
-      refinedServerIds.has(entry.segment.id),
+      (!entry.segment.translation_group?.length &&
+        refinedServerIds.has(entry.segment.id)) ||
+      referencesRetiredSegment(entry.segment, retiredIds),
   );
 }
 
 export function mergePendingSegments(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
+  retiredSegmentIds?: Iterable<string>,
 ): Segment[] {
   if (!pendingEntries.length) {
     return applyReloadTranslationErrors(serverSegments);
   }
   const orderedPending = [...pendingEntries].sort((a, b) => a.seq - b.seq);
+  const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
   const byId = new Map<string, PendingJournalEntry>();
   for (const entry of orderedPending) {
     byId.set(entry.segment.id, entry);
@@ -160,8 +177,9 @@ export function mergePendingSegments(
     if (!pending) return row;
     seen.add(row.id);
     if (
-      !pending.segment.translation_group?.length &&
-      refinedServerIds.has(row.id)
+      (!pending.segment.translation_group?.length &&
+        refinedServerIds.has(row.id)) ||
+      referencesRetiredSegment(pending.segment, retiredIds)
     ) {
       return row;
     }
@@ -183,6 +201,7 @@ export function mergePendingSegments(
   for (const entry of orderedPending) {
     if (seen.has(entry.segment.id)) continue;
     seen.add(entry.segment.id);
+    if (referencesRetiredSegment(entry.segment, retiredIds)) continue;
     unmatched.push(entry);
   }
   if (!unmatched.length) {

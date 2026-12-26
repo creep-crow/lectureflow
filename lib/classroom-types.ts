@@ -50,12 +50,14 @@ export type ClassroomData = {
   segments: Segment[];
   analyses: Analysis[];
   nextCursor: number | null;
+  retired_segment_ids?: string[];
 };
 export type ClassroomPage = {
   classroom?: Classroom;
   segments: Segment[];
   analyses?: Analysis[];
   nextCursor: number | null;
+  retired_segment_ids?: string[];
 };
 export type SegmentWriteResponse = {
   saved: number;

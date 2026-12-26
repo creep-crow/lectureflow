@@ -1537,7 +1537,10 @@ test("hooks/use-classroom.ts guards onDraft against refined rows and prunes supe
     "utf8",
   );
   assert.match(hookSource, /collectRefinedSegmentIds\(segmentsRef\.current\)\.has\(fragment\.id\)/);
-  assert.match(hookSource, /findSupersededPendingEntries\(serverSegments,\s*pending\)/);
+  assert.match(
+    hookSource,
+    /findSupersededPendingEntries\(\s*serverSegments,\s*pending(?:,\s*retiredSegmentIds)?\s*,?\s*\)/,
+  );
   const pruneCalls = hookSource.match(/pruneSupersededPending\(/g) || [];
   assert.ok(
     pruneCalls.length >= 3,
@@ -3261,6 +3264,158 @@ test("SegmentJournal waits for in-flight mutations in listAllPending, listPendin
 
   journal.close();
   memJournal.close();
+});
+
+test("Journal recovery and late save flush after group dissolution prune retired followers and quarantine stale replays without duplicating transcript", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const classroomId = "cls-dissolve-recovery";
+  const segA = "11111111-1111-4111-8111-111111111111";
+  const segB = "22222222-2222-4222-8222-222222222222";
+  const segC = "33333333-3333-4333-8333-333333333333";
+
+  // Client holds stale pending entries for retired follower B, stale grouped A, and valid new C
+  await journal.putPending({
+    key: journalKey(classroomId, segA),
+    classroomId,
+    segment: {
+      id: segA,
+      offset_ms: 1000,
+      english: "Alpha",
+      chinese: "旧合并译文",
+      translation_group: [segA, segB],
+    },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await journal.putPending({
+    key: journalKey(classroomId, segB),
+    classroomId,
+    segment: {
+      id: segB,
+      offset_ms: 2000,
+      english: "Bravo",
+      chinese: "",
+    },
+    version: 1,
+    seq: 2,
+    updatedAt: 200,
+  });
+  await journal.putPending({
+    key: journalKey(classroomId, segC),
+    classroomId,
+    segment: {
+      id: segC,
+      offset_ms: 3000,
+      english: "Charlie",
+      chinese: "查理",
+    },
+    version: 1,
+    seq: 3,
+    updatedAt: 300,
+  });
+
+  // Server has dissolved [A, B]: A now holds "Alpha Bravo" with empty Chinese, B is retired
+  const serverSegments = [
+    {
+      id: segA,
+      offset_ms: 1000,
+      english: "Alpha Bravo",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const retiredIds = [segB];
+
+  const pendingBefore = await journal.listPendingForClassroom(classroomId);
+  const superseded = findSupersededPendingEntries(
+    serverSegments,
+    pendingBefore,
+    retiredIds,
+  );
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    [segA, segB],
+  );
+
+  // Merging with retiredIds keeps dissolved A intact, drops retired B, and keeps valid C
+  const merged = mergePendingSegments(serverSegments, pendingBefore, retiredIds);
+  assert.deepEqual(
+    merged.map((s) => ({ id: s.id, english: s.english, chinese: s.chinese })),
+    [
+      { id: segA, english: "Alpha Bravo", chinese: "" },
+      { id: segC, english: "Charlie", chinese: "查理" },
+    ],
+  );
+
+  // Late save flush before reload: batch [B, C] hits 409 on retired B, splits, quarantines B, and persists C
+  const queue = new Map([
+    [
+      segB,
+      {
+        classroomId,
+        segment: { id: segB, offset_ms: 2000, english: "Bravo", chinese: "" },
+        version: 1,
+        seq: 2,
+      },
+    ],
+    [
+      segC,
+      {
+        classroomId,
+        segment: {
+          id: segC,
+          offset_ms: 3000,
+          english: "Charlie",
+          chinese: "查理",
+        },
+        version: 1,
+        seq: 3,
+      },
+    ],
+  ]);
+  const persisted = [];
+  const flushRes = await flushSegmentBatch({
+    queue,
+    async postBatch(_cid, segments) {
+      if (segments.some((s) => retiredIds.includes(s.id))) {
+        const err = new Error("原文片段已合并并解散，请刷新课堂后重试。");
+        err.status = 409;
+        throw err;
+      }
+      persisted.push(...segments.map((s) => s.id));
+    },
+    async onAck(item) {
+      queue.delete(item.segment.id);
+      await journal.ackPending(item.classroomId, item.segment.id, item.version);
+    },
+    async onQuarantine(item, status, reason) {
+      queue.delete(item.segment.id);
+      return journal.quarantinePending(
+        {
+          key: journalKey(item.classroomId, item.segment.id),
+          classroomId: item.classroomId,
+          segment: item.segment,
+          status,
+          reason,
+          quarantinedAt: 400,
+        },
+        item.version,
+      );
+    },
+  });
+  assert.equal(flushRes.ok, true);
+  assert.equal(flushRes.quarantinedCount, 1);
+  assert.deepEqual(persisted, [segC]);
+  assert.equal(queue.size, 0);
+  const quarantinedRows = await journal.listQuarantinedForClassroom(classroomId);
+  assert.deepEqual(
+    quarantinedRows.map((q) => ({ id: q.segment.id, status: q.status })),
+    [{ id: segB, status: 409 }],
+  );
+
+  journal.close();
 });
 
 
