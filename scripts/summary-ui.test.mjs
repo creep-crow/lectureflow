@@ -601,6 +601,17 @@ test("archived record view blocks summary generation when notes.flush() returns 
     import React from ${JSON.stringify(reactUrl)};
     export function SummaryMarkdown({ content }) { return React.createElement("div", null, content); }
   `);
+  const summaryCardUrl = asModule(
+    await compileModule(
+      "components/summary-card.tsx",
+      [
+        ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+      ],
+      true,
+    ),
+  );
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList() { return React.createElement("div", null); }
@@ -743,6 +754,8 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
         ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/components/summary-card"', JSON.stringify(summaryCardUrl)],
+        ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
@@ -959,6 +972,17 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
     import React from ${JSON.stringify(reactUrl)};
     export function SummaryMarkdown({ content }) { return React.createElement("div", null, content); }
   `);
+  const summaryCardLiveUrl = asModule(
+    await compileModule(
+      "components/summary-card.tsx",
+      [
+        ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
+        ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+      ],
+      true,
+    ),
+  );
   const transcriptListShimUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function TranscriptList() { return React.createElement("div", null); }
@@ -1145,6 +1169,8 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/quarantine-recovery-drawer"', JSON.stringify(quarantineDrawerShimUrl)],
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
+        ['"@/components/summary-card"', JSON.stringify(summaryCardLiveUrl)],
+        ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],

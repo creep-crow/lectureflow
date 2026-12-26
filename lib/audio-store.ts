@@ -119,6 +119,17 @@ export function isQuotaExceededError(error: unknown): boolean {
   return /quota|storage.*full|exceeded.*storage/i.test(message);
 }
 
+function isClosedConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  if (name === "InvalidStateError" || err.code === 11) {
+    return true;
+  }
+  return /database connection is closing|connection.*closed/i.test(message);
+}
+
 function toWriteFailure(error: unknown): AudioWriteResult {
   if (isQuotaExceededError(error)) {
     return {
@@ -308,8 +319,10 @@ function assembleSessions(
 function openAudioDb(
   factory: IDBFactory,
   dbName: string,
+  onInvalidate?: () => void,
 ): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const request = factory.open(dbName, AUDIO_STORE_DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -325,11 +338,42 @@ function openAudioDb(
         });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
+    request.onsuccess = () => {
+      const db = request.result;
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close failures on late success after onblocked/onerror.
+        }
+        return;
+      }
+      settled = true;
+      db.onclose = () => {
+        onInvalidate?.();
+      };
+      db.onversionchange = () => {
+        onInvalidate?.();
+        try {
+          db.close();
+        } catch {
+          // Ignore close failures during version change.
+        }
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (settled) return;
+      settled = true;
+      onInvalidate?.();
       reject(request.error ?? new Error("无法打开本地音频数据库"));
-    request.onblocked = () =>
-      reject(new Error("本地音频数据库被其他标签页占用，无法打开"));
+    };
+    request.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      onInvalidate?.();
+      reject(new Error("本地音频数据库打开被阻塞"));
+    };
   });
 }
 
@@ -354,7 +398,7 @@ export function createClassroomAudioStore(options?: {
   const getFactory = (throwOnError = false): IDBFactory | null => {
     if (explicitFactory !== undefined) return explicitFactory;
     try {
-      return typeof indexedDB !== "undefined" ? indexedDB : null;
+      return typeof indexedDB !== "undefined" && indexedDB ? indexedDB : null;
     } catch (err) {
       if (throwOnError) throw err;
       return null;
@@ -363,112 +407,134 @@ export function createClassroomAudioStore(options?: {
   const dbName = options?.dbName ?? AUDIO_STORE_DB_NAME;
   const maxBytes = options?.maxBytes ?? MAX_AUDIO_STORE_BYTES;
   let dbPromise: Promise<IDBDatabase> | null = null;
-  let hasOpenedDb = false;
+  let closed = false;
 
-  const getDb = async (opts?: {
+  const invalidateDbPromise = (target: Promise<IDBDatabase> | null) => {
+    if (target && dbPromise === target) {
+      dbPromise = null;
+    }
+  };
+
+  const getDbEntry = async (opts?: {
     throwOnFactoryError?: boolean;
-  }): Promise<IDBDatabase | null> => {
+  }): Promise<{
+    db: IDBDatabase;
+    promise: Promise<IDBDatabase>;
+  } | null> => {
+    if (closed) return null;
     const factory = getFactory(opts?.throwOnFactoryError);
     if (!factory) return null;
     if (!dbPromise) {
-      const opened = openAudioDb(factory, dbName)
-        .then((db) => {
-          hasOpenedDb = true;
-          const clearIfCurrent = () => {
-            if (dbPromise === opened) {
-              dbPromise = null;
-            }
-          };
-          db.onclose = clearIfCurrent;
-          db.onversionchange = () => {
-            clearIfCurrent();
-            db.close();
-          };
-          return db;
-        })
-        .catch((err) => {
-          if (dbPromise === opened) {
-            dbPromise = null;
-          }
-          throw err;
-        });
-      dbPromise = opened;
+      let currentPromise: Promise<IDBDatabase> | null = null;
+      currentPromise = openAudioDb(factory, dbName, () => {
+        invalidateDbPromise(currentPromise);
+      }).catch((err) => {
+        invalidateDbPromise(currentPromise);
+        throw err;
+      });
+      dbPromise = currentPromise;
     }
-    return dbPromise;
+    const promise = dbPromise;
+    const db = await promise;
+    if (closed) return null;
+    return { db, promise };
   };
+
+  async function withDb<T>(
+    operation: (db: IDBDatabase) => Promise<T>,
+    onUnavailable: () => T,
+    opts?: { throwOnFactoryError?: boolean },
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const entry = await getDbEntry({
+        throwOnFactoryError: opts?.throwOnFactoryError,
+      });
+      if (!entry) return onUnavailable();
+      try {
+        return await operation(entry.db);
+      } catch (err) {
+        if (attempt === 0 && !closed && isClosedConnectionError(err)) {
+          invalidateDbPromise(entry.promise);
+          try {
+            entry.db.close();
+          } catch {
+            // Ignore close failures on an already-closed handle.
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    return onUnavailable();
+  }
 
   return {
     async appendLiveChunk(input) {
       if (!input.blob || input.blob.size === 0) {
         return { ok: true, totalBytes: 0, chunkIndex: 0 };
       }
-      let db: IDBDatabase | null;
       try {
-        db = await getDb();
-      } catch (err) {
-        return toWriteFailure(err);
-      }
-      if (!db) {
-        return {
-          ok: false,
-          reason: "unsupported",
-          message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
-        };
-      }
+        return await withDb<AudioWriteResult>(
+          async (db) => {
+            const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
+            const metaStore = tx.objectStore(META_STORE);
+            const chunksStore = tx.objectStore(CHUNKS_STORE);
+            const existing = (await requestToPromise(
+              metaStore.get(input.classroomId),
+            )) as ClassroomAudioMeta | undefined;
 
-      try {
-        const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
-        const metaStore = tx.objectStore(META_STORE);
-        const chunksStore = tx.objectStore(CHUNKS_STORE);
-        const existing = (await requestToPromise(
-          metaStore.get(input.classroomId),
-        )) as ClassroomAudioMeta | undefined;
+            const prevBytes = existing?.totalBytes ?? 0;
+            const nextBytes = prevBytes + input.blob.size;
+            if (nextBytes > maxBytes) {
+              tx.abort();
+              return {
+                ok: false,
+                reason: "limit",
+                message: `本地录音已达到单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 存储上限，后续录音将不再写入本地存储（转写与笔记不受影响）。`,
+              };
+            }
 
-        const prevBytes = existing?.totalBytes ?? 0;
-        const nextBytes = prevBytes + input.blob.size;
-        if (nextBytes > maxBytes) {
-          tx.abort();
-          return {
+            const chunkIndex = existing?.chunkCount ?? 0;
+            const now = Date.now();
+            const chunkRecord: AudioChunkRecord = {
+              classroomId: input.classroomId,
+              chunkIndex,
+              sessionIndex: input.sessionIndex,
+              blob: input.blob,
+              byteLength: input.blob.size,
+              createdAt: now,
+            };
+            chunksStore.put(chunkRecord);
+
+            const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
+            const timelineSegments = mergeLiveChunkTimelineSegments(
+              existing?.timelineSegments ?? [],
+              input,
+              chunkIndex,
+              resolvedMime,
+            );
+            const nextMeta: ClassroomAudioMeta = {
+              classroomId: input.classroomId,
+              source: existing?.source ?? "live",
+              mimeType: existing?.mimeType || resolvedMime,
+              fileName: existing?.fileName,
+              totalBytes: nextBytes,
+              durationMs: computeMetaDurationMs(timelineSegments),
+              chunkCount: chunkIndex + 1,
+              timelineSegments,
+              createdAt: existing?.createdAt ?? now,
+              updatedAt: now,
+            };
+            metaStore.put(nextMeta);
+            await transactionDone(tx);
+            return { ok: true, totalBytes: nextBytes, chunkIndex };
+          },
+          () => ({
             ok: false,
-            reason: "limit",
-            message: `本地录音已达到单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 存储上限，后续录音将不再写入本地存储（转写与笔记不受影响）。`,
-          };
-        }
-
-        const chunkIndex = existing?.chunkCount ?? 0;
-        const now = Date.now();
-        const chunkRecord: AudioChunkRecord = {
-          classroomId: input.classroomId,
-          chunkIndex,
-          sessionIndex: input.sessionIndex,
-          blob: input.blob,
-          byteLength: input.blob.size,
-          createdAt: now,
-        };
-        chunksStore.put(chunkRecord);
-
-        const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
-        const timelineSegments = mergeLiveChunkTimelineSegments(
-          existing?.timelineSegments ?? [],
-          input,
-          chunkIndex,
-          resolvedMime,
+            reason: "unsupported",
+            message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+          }),
         );
-        const nextMeta: ClassroomAudioMeta = {
-          classroomId: input.classroomId,
-          source: existing?.source ?? "live",
-          mimeType: existing?.mimeType || resolvedMime,
-          fileName: existing?.fileName,
-          totalBytes: nextBytes,
-          durationMs: computeMetaDurationMs(timelineSegments),
-          chunkCount: chunkIndex + 1,
-          timelineSegments,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        };
-        metaStore.put(nextMeta);
-        await transactionDone(tx);
-        return { ok: true, totalBytes: nextBytes, chunkIndex };
       } catch (err) {
         return toWriteFailure(err);
       }
@@ -489,139 +555,137 @@ export function createClassroomAudioStore(options?: {
           message: `文件超过本地音频存储上限（${Math.round(maxBytes / (1024 * 1024))} MB），未保存到本地播放器。`,
         };
       }
-      let db: IDBDatabase | null;
       try {
-        db = await getDb();
-      } catch (err) {
-        return toWriteFailure(err);
-      }
-      if (!db) {
-        return {
-          ok: false,
-          reason: "unsupported",
-          message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
-        };
-      }
+        return await withDb<AudioWriteResult>(
+          async (db) => {
+            const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
+            const metaStore = tx.objectStore(META_STORE);
+            const chunksStore = tx.objectStore(CHUNKS_STORE);
+            const existing = (await requestToPromise(
+              metaStore.get(input.classroomId),
+            )) as ClassroomAudioMeta | undefined;
 
-      try {
-        const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
-        const metaStore = tx.objectStore(META_STORE);
-        const chunksStore = tx.objectStore(CHUNKS_STORE);
-        const existing = (await requestToPromise(
-          metaStore.get(input.classroomId),
-        )) as ClassroomAudioMeta | undefined;
+            const now = Date.now();
+            const mimeType = input.mimeType || input.blob.type || "audio/mpeg";
+            const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
 
-        const now = Date.now();
-        const mimeType = input.mimeType || input.blob.type || "audio/mpeg";
-        const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
+            if (input.append && existing) {
+              const nextBytes = existing.totalBytes + input.blob.size;
+              if (nextBytes > maxBytes) {
+                tx.abort();
+                return {
+                  ok: false,
+                  reason: "limit",
+                  message: `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 本地存储上限，本次未保存本地音频。`,
+                };
+              }
+              const chunkIndex = existing.chunkCount;
+              const nextSessionIndex =
+                existing.timelineSegments.reduce(
+                  (max, s) => Math.max(max, s.sessionIndex),
+                  -1,
+                ) + 1;
+              const audioStartMs = computeMetaDurationMs(
+                existing.timelineSegments,
+                existing.durationMs,
+              );
+              const existingTimelineEndMs = retainedAudioTimelineEndMs(
+                existing.timelineSegments,
+              );
+              const timelineStartMs = Math.max(
+                existingTimelineEndMs,
+                Math.round(input.timelineStartMs ?? audioStartMs),
+              );
+              const seg: AudioTimelineSegment = {
+                timelineStartMs,
+                timelineEndMs: timelineStartMs + durationMs,
+                audioStartMs,
+                durationMs,
+                sessionIndex: nextSessionIndex,
+                mimeType,
+                ...(input.fileName ? { fileName: input.fileName } : {}),
+                startChunkIndex: chunkIndex,
+                endChunkIndex: chunkIndex,
+              };
+              chunksStore.put({
+                classroomId: input.classroomId,
+                chunkIndex,
+                sessionIndex: nextSessionIndex,
+                blob: input.blob,
+                byteLength: input.blob.size,
+                createdAt: now,
+              } satisfies AudioChunkRecord);
+              const timelineSegments = [...existing.timelineSegments, seg];
+              metaStore.put({
+                ...existing,
+                totalBytes: nextBytes,
+                durationMs: computeMetaDurationMs(timelineSegments),
+                chunkCount: chunkIndex + 1,
+                timelineSegments,
+                updatedAt: now,
+              } satisfies ClassroomAudioMeta);
+              await transactionDone(tx);
+              return {
+                ok: true,
+                totalBytes: nextBytes,
+                chunkIndex,
+                sessionIndex: nextSessionIndex,
+              };
+            }
 
-        if (input.append && existing) {
-          const nextBytes = existing.totalBytes + input.blob.size;
-          if (nextBytes > maxBytes) {
-            tx.abort();
-            return {
-              ok: false,
-              reason: "limit",
-              message: `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 本地存储上限，本次未保存本地音频。`,
+            if (existing) {
+              await deleteAllChunksForClassroom(chunksStore, input.classroomId);
+            }
+
+            const timelineStartMs = Math.max(
+              0,
+              Math.round(input.timelineStartMs ?? 0),
+            );
+            const seg: AudioTimelineSegment = {
+              timelineStartMs,
+              timelineEndMs: timelineStartMs + durationMs,
+              audioStartMs: 0,
+              durationMs,
+              sessionIndex: 0,
+              mimeType,
+              ...(input.fileName ? { fileName: input.fileName } : {}),
+              startChunkIndex: 0,
+              endChunkIndex: 0,
             };
-          }
-          const chunkIndex = existing.chunkCount;
-          const nextSessionIndex =
-            existing.timelineSegments.reduce(
-              (max, s) => Math.max(max, s.sessionIndex),
-              -1,
-            ) + 1;
-          const audioStartMs = computeMetaDurationMs(
-            existing.timelineSegments,
-            existing.durationMs,
-          );
-          const existingTimelineEndMs = retainedAudioTimelineEndMs(
-            existing.timelineSegments,
-          );
-          const timelineStartMs = Math.max(
-            existingTimelineEndMs,
-            Math.round(input.timelineStartMs ?? audioStartMs),
-          );
-          const seg: AudioTimelineSegment = {
-            timelineStartMs,
-            timelineEndMs: timelineStartMs + durationMs,
-            audioStartMs,
-            durationMs,
-            sessionIndex: nextSessionIndex,
-            mimeType,
-            ...(input.fileName ? { fileName: input.fileName } : {}),
-            startChunkIndex: chunkIndex,
-            endChunkIndex: chunkIndex,
-          };
-          chunksStore.put({
-            classroomId: input.classroomId,
-            chunkIndex,
-            sessionIndex: nextSessionIndex,
-            blob: input.blob,
-            byteLength: input.blob.size,
-            createdAt: now,
-          } satisfies AudioChunkRecord);
-          const timelineSegments = [...existing.timelineSegments, seg];
-          metaStore.put({
-            ...existing,
-            totalBytes: nextBytes,
-            durationMs: computeMetaDurationMs(timelineSegments),
-            chunkCount: chunkIndex + 1,
-            timelineSegments,
-            updatedAt: now,
-          } satisfies ClassroomAudioMeta);
-          await transactionDone(tx);
-          return {
-            ok: true,
-            totalBytes: nextBytes,
-            chunkIndex,
-            sessionIndex: nextSessionIndex,
-          };
-        }
-
-        if (existing) {
-          await deleteAllChunksForClassroom(chunksStore, input.classroomId);
-        }
-
-        const timelineStartMs = Math.max(0, Math.round(input.timelineStartMs ?? 0));
-        const seg: AudioTimelineSegment = {
-          timelineStartMs,
-          timelineEndMs: timelineStartMs + durationMs,
-          audioStartMs: 0,
-          durationMs,
-          sessionIndex: 0,
-          mimeType,
-          ...(input.fileName ? { fileName: input.fileName } : {}),
-          startChunkIndex: 0,
-          endChunkIndex: 0,
-        };
-        chunksStore.put({
-          classroomId: input.classroomId,
-          chunkIndex: 0,
-          sessionIndex: 0,
-          blob: input.blob,
-          byteLength: input.blob.size,
-          createdAt: now,
-        } satisfies AudioChunkRecord);
-        metaStore.put({
-          classroomId: input.classroomId,
-          source: input.source,
-          mimeType,
-          fileName: input.fileName,
-          totalBytes: input.blob.size,
-          durationMs,
-          chunkCount: 1,
-          timelineSegments: [seg],
-          createdAt: now,
-          updatedAt: now,
-        } satisfies ClassroomAudioMeta);
-        await transactionDone(tx);
-        return {
-          ok: true,
-          totalBytes: input.blob.size,
-          chunkIndex: 0,
-          sessionIndex: 0,
-        };
+            chunksStore.put({
+              classroomId: input.classroomId,
+              chunkIndex: 0,
+              sessionIndex: 0,
+              blob: input.blob,
+              byteLength: input.blob.size,
+              createdAt: now,
+            } satisfies AudioChunkRecord);
+            metaStore.put({
+              classroomId: input.classroomId,
+              source: input.source,
+              mimeType,
+              fileName: input.fileName,
+              totalBytes: input.blob.size,
+              durationMs,
+              chunkCount: 1,
+              timelineSegments: [seg],
+              createdAt: now,
+              updatedAt: now,
+            } satisfies ClassroomAudioMeta);
+            await transactionDone(tx);
+            return {
+              ok: true,
+              totalBytes: input.blob.size,
+              chunkIndex: 0,
+              sessionIndex: 0,
+            };
+          },
+          () => ({
+            ok: false,
+            reason: "unsupported",
+            message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+          }),
+        );
       } catch (err) {
         return toWriteFailure(err);
       }
@@ -630,126 +694,107 @@ export function createClassroomAudioStore(options?: {
     async updateSessionDuration(classroomId, sessionIndex, durationMs) {
       const normalizedMs = Math.max(0, Math.round(durationMs));
       if (normalizedMs <= 0) return;
-      let db: IDBDatabase | null;
       try {
-        db = await getDb();
-      } catch {
-        return;
-      }
-      if (!db) return;
-      try {
-        const tx = db.transaction(META_STORE, "readwrite");
-        const metaStore = tx.objectStore(META_STORE);
-        const existing = (await requestToPromise(
-          metaStore.get(classroomId),
-        )) as ClassroomAudioMeta | undefined;
-        if (!existing) {
-          await transactionDone(tx);
-          return;
-        }
-        const updated = applySessionDurationUpdate(
-          existing,
-          sessionIndex,
-          normalizedMs,
+        await withDb<void>(
+          async (db) => {
+            const tx = db.transaction(META_STORE, "readwrite");
+            const metaStore = tx.objectStore(META_STORE);
+            const existing = (await requestToPromise(
+              metaStore.get(classroomId),
+            )) as ClassroomAudioMeta | undefined;
+            if (!existing) {
+              await transactionDone(tx);
+              return;
+            }
+            const updated = applySessionDurationUpdate(
+              existing,
+              sessionIndex,
+              normalizedMs,
+            );
+            if (updated) {
+              metaStore.put(updated satisfies ClassroomAudioMeta);
+            }
+            await transactionDone(tx);
+          },
+          () => undefined,
         );
-        if (updated) {
-          metaStore.put(updated satisfies ClassroomAudioMeta);
-        }
-        await transactionDone(tx);
       } catch {
         // Non-blocking metadata update.
       }
     },
 
     async getAudioMetadata(classroomId) {
-      let db: IDBDatabase | null;
       try {
-        db = await getDb();
-      } catch {
-        return null;
-      }
-      if (!db) return null;
-      try {
-        const tx = db.transaction(META_STORE, "readonly");
-        const meta = (await requestToPromise(
-          tx.objectStore(META_STORE).get(classroomId),
-        )) as ClassroomAudioMeta | undefined;
-        await transactionDone(tx);
-        return meta ?? null;
+        return await withDb<ClassroomAudioMeta | null>(
+          async (db) => {
+            const tx = db.transaction(META_STORE, "readonly");
+            const meta = (await requestToPromise(
+              tx.objectStore(META_STORE).get(classroomId),
+            )) as ClassroomAudioMeta | undefined;
+            await transactionDone(tx);
+            return meta ?? null;
+          },
+          () => null,
+        );
       } catch {
         return null;
       }
     },
 
     async getClassroomAudio(classroomId) {
-      let db: IDBDatabase | null;
       try {
-        db = await getDb();
-      } catch {
-        return null;
-      }
-      if (!db) return null;
-      try {
-        const tx = db.transaction([META_STORE, CHUNKS_STORE], "readonly");
-        const meta = (await requestToPromise(
-          tx.objectStore(META_STORE).get(classroomId),
-        )) as ClassroomAudioMeta | undefined;
-        if (!meta) {
-          await transactionDone(tx);
-          return null;
-        }
-        const index = tx.objectStore(CHUNKS_STORE).index(CLASSROOM_INDEX);
-        const chunks = (await requestToPromise(
-          index.getAll(classroomId),
-        )) as AudioChunkRecord[];
-        await transactionDone(tx);
-        if (!chunks.length) return null;
-        return {
-          meta,
-          sessions: assembleSessions(meta, chunks),
-        };
+        return await withDb<LoadedClassroomAudio | null>(
+          async (db) => {
+            const tx = db.transaction([META_STORE, CHUNKS_STORE], "readonly");
+            const meta = (await requestToPromise(
+              tx.objectStore(META_STORE).get(classroomId),
+            )) as ClassroomAudioMeta | undefined;
+            if (!meta) {
+              await transactionDone(tx);
+              return null;
+            }
+            const index = tx.objectStore(CHUNKS_STORE).index(CLASSROOM_INDEX);
+            const chunks = (await requestToPromise(
+              index.getAll(classroomId),
+            )) as AudioChunkRecord[];
+            await transactionDone(tx);
+            if (!chunks.length) return null;
+            return {
+              meta,
+              sessions: assembleSessions(meta, chunks),
+            };
+          },
+          () => null,
+        );
       } catch {
         return null;
       }
     },
 
     async deleteClassroomAudio(classroomId) {
-      const runDelete = async (db: IDBDatabase): Promise<void> => {
-        const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
-        const metaStore = tx.objectStore(META_STORE);
-        const chunksStore = tx.objectStore(CHUNKS_STORE);
-        metaStore.delete(classroomId);
-        await deleteAllChunksForClassroom(chunksStore, classroomId);
-        await transactionDone(tx);
-      };
-
-      const db = await getDb({ throwOnFactoryError: hasOpenedDb });
-      if (!db) return;
-      try {
-        await runDelete(db);
-      } catch (err) {
-        if (
-          err &&
-          typeof err === "object" &&
-          (err as { name?: unknown }).name === "InvalidStateError"
-        ) {
-          dbPromise = null;
-          const reopened = await getDb({ throwOnFactoryError: hasOpenedDb });
-          if (!reopened) throw err;
-          await runDelete(reopened);
-          return;
-        }
-        throw err;
-      }
+      await withDb<void>(
+        async (db) => {
+          const tx = db.transaction([META_STORE, CHUNKS_STORE], "readwrite");
+          const metaStore = tx.objectStore(META_STORE);
+          const chunksStore = tx.objectStore(CHUNKS_STORE);
+          metaStore.delete(classroomId);
+          await deleteAllChunksForClassroom(chunksStore, classroomId);
+          await transactionDone(tx);
+        },
+        () => undefined,
+        { throwOnFactoryError: true },
+      );
     },
 
     close() {
-      if (!dbPromise) return;
-      const pending = dbPromise;
-      dbPromise = null;
-      void pending
-        .then((db) => db.close())
-        .catch(() => undefined);
+      closed = true;
+      if (dbPromise) {
+        const pending = dbPromise;
+        dbPromise = null;
+        void pending
+          .then((db) => db.close())
+          .catch(() => undefined);
+      }
     },
   };
 }
