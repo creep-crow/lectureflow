@@ -399,30 +399,54 @@ export function patchSegment(
   );
 }
 
+export const RETRANSLATE_CONTEXT_BUDGET = 11000;
+
+export type RetranslateApiResponse = {
+  translation: string;
+  fidelityPassed?: boolean;
+  fidelityIssues?: Array<{ code: string; detail: string }>;
+};
+
 export function buildRetranslateContext(
   segments: readonly Segment[],
   segmentId: string,
+  glossary?: string,
 ): { context: string; lookback: string[] } {
   const index = segments.findIndex((seg) => seg.id === segmentId);
   if (index <= 0) {
     return { context: "", lookback: [] };
   }
+  const trimmedGlossary = glossary?.trim() || "";
+  const glossarySize = trimmedGlossary
+    ? JSON.stringify(trimmedGlossary).length
+    : 0;
+  const budget = Math.max(0, RETRANSLATE_CONTEXT_BUDGET - glossarySize);
   const start = Math.max(0, index - 3);
-  const previous = segments.slice(start, index);
-  const lookback = previous
-    .map((seg) => seg.english.trim())
-    .filter((text) => text.length > 0);
   const contextLines: string[] = [];
-  let totalLength = 0;
-  for (const seg of previous) {
-    const line = seg.chinese.trim()
-      ? `${seg.english.trim()} => ${seg.chinese.trim()}`
-      : seg.english.trim();
-    if (!line) continue;
-    if (totalLength + line.length > 4000) break;
-    contextLines.push(line);
-    totalLength += line.length + 1;
+  const lookback: string[] = [];
+  for (let i = index - 1; i >= start; i--) {
+    const seg = segments[i];
+    const english = seg.english.trim();
+    if (!english) continue;
+    const chinese = seg.chinese.trim();
+    if (chinese) {
+      const candidateContextLines = [...contextLines, `${english} => ${chinese}`];
+      const nextSize =
+        candidateContextLines.join("\n").length +
+        JSON.stringify(lookback).length;
+      if (nextSize > budget) continue;
+      contextLines.push(`${english} => ${chinese}`);
+    } else {
+      const candidateLookback = [...lookback, english];
+      const nextSize =
+        contextLines.join("\n").length +
+        JSON.stringify(candidateLookback).length;
+      if (nextSize > budget) continue;
+      lookback.push(english);
+    }
   }
+  contextLines.reverse();
+  lookback.reverse();
   return {
     context: contextLines.join("\n"),
     lookback,
@@ -442,7 +466,12 @@ export async function requestSegmentRetranslation({
   segmentId: string;
   settings: RetranslateSettings;
 }): Promise<string> {
-  const { context, lookback } = buildRetranslateContext(segments, segmentId);
+  const glossary = settings.customVocabulary?.trim();
+  const { context, lookback } = buildRetranslateContext(
+    segments,
+    segmentId,
+    glossary,
+  );
   const { thinking, thinkingControl } = translationStageOptions(
     "draft",
     settings.translationThinking,
@@ -450,8 +479,7 @@ export async function requestSegmentRetranslation({
   );
   const keys = translationKeys(settings);
   const key = keys[0] ?? "";
-  const glossary = settings.customVocabulary?.trim();
-  const result = await api<{ translation: string }>("/api/translate", {
+  const result = await api<RetranslateApiResponse>("/api/translate", {
     method: "POST",
     timeoutMs: thinking ? 180000 : 55000,
     headers: key ? { "x-translation-key": key } : {},
@@ -469,5 +497,13 @@ export async function requestSegmentRetranslation({
       thinkingControl,
     }),
   });
-  return result.translation;
+  if (result.fidelityPassed === false) {
+    throw new Error("重新翻译未通过忠实度校验，请重试或手动修改译文。");
+  }
+  const translation =
+    typeof result.translation === "string" ? result.translation : "";
+  if (!translation.trim() || translation.length > SEGMENT_CHINESE_MAX_LENGTH) {
+    throw new Error("重新翻译结果为空或过长，请重试或手动修改译文。");
+  }
+  return translation;
 }

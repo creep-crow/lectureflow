@@ -1739,6 +1739,7 @@ export async function runChunkedMediaImport(
         cancelled: true,
       };
     }
+    session?.disposeTranslator();
     if (session?.hasImportedSegments()) {
       await waitWithAbort(session.drainSaves(), signal).catch(() => {});
     }
