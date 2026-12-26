@@ -253,7 +253,10 @@ export function useRecordAudioPlayer({
 
   useEffect(() => {
     segmentsRef.current = segments;
-  }, [segments]);
+    if (activeTimelineMsRef.current !== null) {
+      updateActiveSegmentForTimelineMs(activeTimelineMsRef.current);
+    }
+  }, [segments, updateActiveSegmentForTimelineMs]);
 
   const currentSrc = sessionUrls.get(currentSessionIndex) ?? "";
   const hasAudio = Boolean(audioData && audioData.sessions.length > 0 && currentSrc);

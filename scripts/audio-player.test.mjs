@@ -1940,6 +1940,277 @@ test("useRecordAudioPlayer isolates 4 Hz playback ticks in playbackTimeStore and
   }
 });
 
+test("useRecordAudioPlayer recomputes activeAudioSegmentId when visible segments regroup or clear while paused without media events", async () => {
+  const { audioStore } = await loadAudioModules();
+  const memoryStore = audioStore.createMemoryAudioStore();
+
+  await memoryStore.saveMediaBlob({
+    classroomId: "cls-paused-regroup",
+    blob: new Blob(["session-0-bytes"], { type: "audio/mpeg" }),
+    source: "import",
+    fileName: "lecture.mp3",
+    mimeType: "audio/mpeg",
+    durationMs: 60_000,
+    timelineStartMs: 0,
+    append: false,
+  });
+
+  const depsEqual = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const stateValues = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateCursor = 0;
+  let refCursor = 0;
+  let memoCursor = 0;
+  let effectCursor = 0;
+  let stateChangeCount = 0;
+
+  const reactHarnessUrl = asModule(`
+    const hooks = globalThis.__pausedRegroupHookHarness;
+    export function useState(init) { return hooks.useState(init); }
+    export function useRef(init) { return hooks.useRef(init); }
+    export function useMemo(fn, deps) { return hooks.useMemo(fn, deps); }
+    export function useCallback(fn, deps) { return hooks.useMemo(() => fn, deps); }
+    export function useEffect(fn, deps) { hooks.useEffect(fn, deps); }
+  `);
+
+  globalThis.__pausedRegroupHookHarness = {
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in stateValues)) {
+        stateValues[idx] = typeof init === "function" ? init() : init;
+      }
+      const setState = (next) => {
+        const nextVal =
+          typeof next === "function" ? next(stateValues[idx]) : next;
+        if (!Object.is(stateValues[idx], nextVal)) {
+          stateValues[idx] = nextVal;
+          stateChangeCount += 1;
+        }
+      };
+      return [stateValues[idx], setState];
+    },
+    useRef(init) {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: init };
+      }
+      return refs[idx];
+    },
+    useMemo(fn, deps) {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value;
+      }
+      const value = fn();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      const prev = effects[idx];
+      effects[idx] = {
+        fn,
+        deps,
+        prevDeps: prev?.prevDeps,
+        cleanup: prev?.cleanup,
+      };
+    },
+  };
+
+  globalThis.__pausedRegroupMemoryStore = memoryStore;
+  globalThis.__pausedRegroupApplyDuration = audioStore.applySessionDurationUpdate;
+  globalThis.__pausedRegroupMaxBytes = audioStore.MAX_AUDIO_STORE_BYTES;
+
+  const audioStoreProxyUrl = asModule(`
+    export const MAX_AUDIO_STORE_BYTES = globalThis.__pausedRegroupMaxBytes;
+    export const applySessionDurationUpdate = globalThis.__pausedRegroupApplyDuration;
+    export function getClassroomAudioStore() {
+      return globalThis.__pausedRegroupMemoryStore;
+    }
+  `);
+  const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
+    .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
+    .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+  const { useRecordAudioPlayer: runRecordAudioPlayer } = await import(
+    asModule(hookCode),
+  );
+
+  const origWindow = globalThis.window;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  let urlSeq = 0;
+  URL.createObjectURL = () => `blob:paused-regroup-${++urlSeq}`;
+  URL.revokeObjectURL = () => {};
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const audioEl = {
+      currentTime: 0,
+      duration: 60,
+      playbackRate: 1,
+      paused: false,
+      readyState: 2,
+      play: async () => {},
+      pause: () => {
+        audioEl.paused = true;
+      },
+    };
+    const audioRef = { current: audioEl };
+
+    const initialSegments = Array.from({ length: 6 }, (_, i) => ({
+      id: `seg-${i}`,
+      classroom_id: "cls-paused-regroup",
+      seq: i,
+      offset_ms: i * 5_000,
+      english: `Segment ${i}`,
+      chinese: `片段 ${i}`,
+      created_at: i,
+    }));
+
+    const renderPlayer = (segments) => {
+      stateCursor = 0;
+      refCursor = 0;
+      memoCursor = 0;
+      effectCursor = 0;
+      return runRecordAudioPlayer({
+        audioRef,
+        classroomId: "cls-paused-regroup",
+        classroomTitle: "Paused Regroup Test",
+        segments,
+      });
+    };
+
+    const renderWithEffects = (segments) => {
+      let result;
+      for (let pass = 0; pass < 5; pass += 1) {
+        const beforeStateChanges = stateChangeCount;
+        result = renderPlayer(segments);
+        for (const eff of effects) {
+          const shouldRun =
+            eff.prevDeps === undefined ||
+            eff.deps === undefined ||
+            !depsEqual(eff.prevDeps, eff.deps);
+          if (shouldRun) {
+            if (typeof eff.cleanup === "function") {
+              eff.cleanup();
+            }
+            eff.prevDeps = eff.deps;
+            eff.cleanup = eff.fn();
+          }
+        }
+        if (stateChangeCount === beforeStateChanges) {
+          break;
+        }
+      }
+      return result;
+    };
+
+    let player = renderWithEffects(initialSegments);
+    await new Promise((r) => setTimeout(r, 10));
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.hasAudio, true);
+
+    let notifications = 0;
+    const unsubscribe = player.playbackTimeStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    // Play to 15 s so seg-3 is active, then pause playback
+    audioEl.currentTime = 15;
+    player.audioHandlers.onPlay();
+    player.audioHandlers.onTimeUpdate();
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.playing, true);
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    audioEl.paused = true;
+    player.audioHandlers.onPause();
+    player = renderWithEffects(initialSegments);
+    assert.equal(player.playing, false);
+    assert.equal(player.activeAudioSegmentId, "seg-3");
+
+    // Regroup visible segments while paused so seg-3 (15 s) is merged into seg-2 (10 s)
+    // No timeupdate or other media event is dispatched.
+    const regroupedSegments = initialSegments
+      .filter((seg) => seg.id !== "seg-3")
+      .map((seg) =>
+        seg.id === "seg-2"
+          ? { ...seg, english: "Segment 2 + Segment 3" }
+          : seg,
+      );
+    const notificationsBeforeRegroup = notifications;
+    stateChangeCount = 0;
+    player = renderWithEffects(regroupedSegments);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 1);
+    assert.equal(notifications, notificationsBeforeRegroup);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 15_000);
+
+    // Changing an unrelated segment while paused must not trigger extra React state updates
+    const editedUnrelated = regroupedSegments.map((seg) =>
+      seg.id === "seg-0" ? { ...seg, english: "Edited Segment 0" } : seg,
+    );
+    stateChangeCount = 0;
+    player = renderWithEffects(editedUnrelated);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 0);
+
+    // Removing all visible segments while paused clears activeAudioSegmentId without a media event
+    stateChangeCount = 0;
+    player = renderWithEffects([]);
+    assert.equal(player.activeAudioSegmentId, null);
+    assert.equal(stateChangeCount, 1);
+
+    // Restoring visible segments while paused restores seg-2 at 15 s without a media event
+    stateChangeCount = 0;
+    player = renderWithEffects(regroupedSegments);
+    assert.equal(player.activeAudioSegmentId, "seg-2");
+    assert.equal(stateChangeCount, 1);
+
+    // High-frequency 4 Hz ticks within seg-2 remain isolated with zero React state updates
+    audioEl.paused = false;
+    player.audioHandlers.onPlay();
+    player = renderWithEffects(regroupedSegments);
+    stateChangeCount = 0;
+    const notificationsBeforeTicks = notifications;
+    for (let ms = 15_250; ms <= 16_000; ms += 250) {
+      audioEl.currentTime = ms / 1000;
+      player.audioHandlers.onTimeUpdate();
+    }
+    assert.equal(stateChangeCount, 0);
+    assert.equal(notifications, notificationsBeforeTicks + 4);
+    assert.equal(player.playbackTimeStore.getSnapshot(), 16_000);
+
+    unsubscribe();
+  } finally {
+    for (const eff of effects) {
+      if (typeof eff?.cleanup === "function") {
+        eff.cleanup();
+      }
+    }
+    delete globalThis.__pausedRegroupHookHarness;
+    delete globalThis.__pausedRegroupMemoryStore;
+    delete globalThis.__pausedRegroupApplyDuration;
+    delete globalThis.__pausedRegroupMaxBytes;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.window = origWindow;
+  }
+});
+
 test("RecordAudioPlayer subscribes via playbackTimeStore with SSR-safe server snapshot", async () => {
   const React = require("react");
   const { renderToStaticMarkup } = require("react-dom/server");
