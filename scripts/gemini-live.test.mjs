@@ -1053,7 +1053,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/segment-edit"',
-      `from ${JSON.stringify(segmentEditModuleUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }"))}`,
+      `from ${JSON.stringify(segmentEditModuleUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; } export function reconcileConflictSegment(rows) { return rows; }"))}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -8174,3 +8174,477 @@ test("useClassroom pauses classroom when a current non-superseded segment fails 
     env.restore();
   }
 });
+
+test("useClassroom refreshSegmentsForConflict during live recording reconciles only conflicted segment, keeps in-flight s2 error-free, preserves post-snapshot acked s3, and keeps segments_revision monotonic", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSegmentJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll(
+        'from "./classroom-client"',
+        `from ${JSON.stringify(asModule("export async function api() { throw new Error('unused'); }"))}`,
+      )
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(asModule("export function translationKeys() { return []; }"))}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(asModule("export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }"))}`,
+      ),
+  );
+
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const classroom = {
+    id: "cls-live-conflict",
+    title: "Live Conflict Lecture",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+  let serverRev = 1;
+  const persisted = new Map();
+  let resolveRefreshFetch;
+  const refreshFetchStarted = new Promise((res) => {
+    resolveRefreshFetch = res;
+  });
+  let finishRefreshFetch;
+  const refreshFetchGate = new Promise((res) => {
+    finishRefreshFetch = res;
+  });
+  let translateCallCount = 0;
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: realSegmentJournalUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    translationApiImpl: async (path) => {
+      if (path === "/api/translate") {
+        translateCallCount += 1;
+        if (translateCallCount === 1) {
+          return { translation: "第一句原始译文。" };
+        }
+        // Keep s2 and s3 translations in flight during the conflict retry.
+        return new Promise(() => {});
+      }
+      return { groups: [] };
+    },
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-live-conflict", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        const body = JSON.parse(options.body);
+        for (const seg of body.segments) {
+          persisted.set(seg.id, { ...seg });
+        }
+        serverRev += 1;
+        return { saved: body.segments.length, segments_revision: serverRev };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => {
+      // Snapshot captured BEFORE s3 is emitted and acknowledged!
+      const s1 = [...persisted.values()][0];
+      const s2 = [...persisted.values()][1];
+      const snapshot = [
+        {
+          ...s1,
+          english: "Sentence one edited in another window.",
+          chinese: "第一句已被其他窗口修改。",
+        },
+        ...(s2 ? [{ ...s2 }] : []),
+      ];
+      resolveRefreshFetch();
+      await refreshFetchGate;
+      return {
+        classroom: {
+          ...classroom,
+          segments_revision: 1, // Intentionally older than local rev to verify monotonicity
+        },
+        segments: snapshot,
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  const waitUntil = async (predicate, label, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      h.flushRender();
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    h.flushRender();
+    assert.ok(
+      predicate(),
+      `Timed out waiting for: ${label} (raw=${JSON.stringify(h.current.rawSegments)}, unsaved=${h.current.unsaved}, persisted=${persisted.size}, rev=${h.current.current?.segments_revision})`,
+    );
+  };
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Conflict Lecture");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+      deepseekKey: "test-deepseek-key",
+      mode: "live",
+    });
+    h.flushRender();
+    await h.current.start();
+    await tick();
+
+    // Emit s1 and wait for its initial persist and fast translation draft to land.
+    liveStub.__emitFinal("Sentence one.", 1000);
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 1 &&
+        h.current.rawSegments[0].chinese === "第一句原始译文。" &&
+        persisted.size === 1,
+      "s1 translated and initially persisted",
+    );
+
+    // Emit s2 (onFinal triggers immediate flush of s1's translation + s2; s2 translation remains in flight).
+    liveStub.__emitFinal("Sentence two in flight.", 2000);
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 2 &&
+        h.current.unsaved === 0 &&
+        persisted.size === 2 &&
+        h.current.current.segments_revision >= 3,
+      "s2 persisted with in-flight translation",
+    );
+
+    assert.equal(h.current.rawSegments.length, 2);
+    const s1 = h.current.rawSegments[0];
+    const s2 = h.current.rawSegments[1];
+    assert.equal(s1.chinese, "第一句原始译文。");
+    assert.equal(s2.chinese, "");
+    assert.equal(Boolean(s2.translationError), false);
+
+    const revBeforeRefresh = h.current.current.segments_revision;
+    assert.ok(revBeforeRefresh >= 3);
+
+    // Start 409 conflict refresh for s1 while live recording is active.
+    const refreshPromise = h.current.refreshSegmentsForConflict(s1.id);
+    await refreshFetchStarted;
+
+    // While refresh fetch is in flight, s3 is spoken and acknowledged out of queue.current.
+    liveStub.__emitFinal("Sentence three acknowledged mid-refresh.", 3000);
+    await waitUntil(
+      () =>
+        h.current.rawSegments.length === 3 &&
+        h.current.unsaved === 0 &&
+        h.current.current.segments_revision > revBeforeRefresh,
+      "s3 acknowledged mid-refresh",
+    );
+    const revAfterS3 = h.current.current.segments_revision;
+    assert.ok(revAfterS3 > revBeforeRefresh);
+
+    // Complete the conflict refresh with the stale snapshot (missing s3, older revision).
+    finishRefreshFetch();
+    const refreshed = await refreshPromise;
+    await tick();
+    h.flushRender();
+
+    assert.ok(refreshed);
+    // Only conflicted s1 was updated from server.
+    assert.equal(
+      h.current.rawSegments[0].english,
+      "Sentence one edited in another window.",
+    );
+    assert.equal(
+      h.current.rawSegments[0].chinese,
+      "第一句已被其他窗口修改。",
+    );
+    // In-flight untranslated s2 was NOT flagged with translationError: true.
+    assert.equal(h.current.rawSegments[1].id, s2.id);
+    assert.equal(h.current.rawSegments[1].chinese, "");
+    assert.equal(Boolean(h.current.rawSegments[1].translationError), false);
+    // Newly acknowledged s3 was NOT dropped and has no translationError: true.
+    assert.equal(h.current.rawSegments.length, 3);
+    assert.equal(
+      h.current.rawSegments[2].english,
+      "Sentence three acknowledged mid-refresh.",
+    );
+    assert.equal(Boolean(h.current.rawSegments[2].translationError), false);
+    // Local segments_revision never decreased.
+    assert.ok(h.current.current.segments_revision >= revAfterS3);
+
+    // commitSegmentEditResult with an older segments_revision never decreases local revision.
+    h.current.commitSegmentEditResult(classroom.id, {
+      segment: {
+        id: s1.id,
+        offset_ms: s1.offset_ms,
+        english: "Sentence one edited locally.",
+        chinese: "第一句已被其他窗口修改。",
+      },
+      cleared_segment_ids: [],
+      segments_revision: 2,
+    });
+    await tick();
+    h.flushRender();
+    assert.ok(h.current.current.segments_revision >= revAfterS3);
+  } finally {
+    await h.current.stop();
+    h.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom clears segmentsRevisionKnownRef when isBatchReflectedInSnapshot is false and idle refreshSegmentsForConflict advances segments_revision monotonically", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSegmentJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll(
+        'from "./classroom-client"',
+        `from ${JSON.stringify(asModule("export async function api() { throw new Error('unused'); }"))}`,
+      )
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(asModule("export function translationKeys() { return []; }"))}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(asModule("export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }"))}`,
+      ),
+  );
+
+  const classroom = {
+    id: "cls-idle-conflict",
+    title: "Idle Conflict Lecture",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 5,
+  };
+  const initialSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "Initial sentence.",
+      chinese: "初始译文。",
+      translation_group: [],
+    },
+  ];
+
+  // Seed a quarantined segment that is NOT present in segmentsRef.current so
+  // restoring & flushing it makes isBatchReflectedInSnapshot return false.
+  const preseededJournal = (await import(realSegmentJournalUrl)).createSegmentJournal(null);
+  await preseededJournal.putQuarantined({
+    key: `${classroom.id}:seg-missing`,
+    classroomId: classroom.id,
+    segment: {
+      id: "seg-missing",
+      offset_ms: 2000,
+      english: "Recovered missing segment.",
+      chinese: "恢复的缺失片段。",
+      translation_group: [],
+    },
+    status: 500,
+    reason: "temporary failure",
+    quarantinedAt: Date.now(),
+  });
+  const journalStubUrl = asModule(`
+    export * from ${JSON.stringify(realSegmentJournalUrl)};
+    let _instance = null;
+    export function __setJournal(j) { _instance = j; }
+    export function createSegmentJournal() { return _instance; }
+  `);
+  const journalStubMod = await import(journalStubUrl);
+  journalStubMod.__setJournal(preseededJournal);
+
+  let nextReadRev = 3; // Older than local rev 5 on first idle conflict refresh
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: journalStubUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        return { saved: 1, segments_revision: 6 };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom: { ...classroom, segments_revision: nextReadRev },
+      segments: [
+        {
+          id: "seg-1",
+          offset_ms: 1000,
+          english: "Server updated sentence.",
+          chinese: "服务端更新译文。",
+          translation_group: [],
+        },
+      ],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshImpl: async ({ classroom: c, segments, analyses }) => ({
+      changed: false,
+      segmentsReloaded: false,
+      classroom: c,
+      segments,
+      analyses,
+    }),
+  });
+
+  const waitUntil = async (predicate, label, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      h.flushRender();
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    h.flushRender();
+    assert.ok(predicate(), `Timed out waiting for: ${label}`);
+  };
+
+  try {
+    await tick();
+    await h.current.loadClassroom(classroom.id);
+    await waitUntil(
+      () =>
+        h.current.current?.id === classroom.id &&
+        h.current.rawSegments.length === 1,
+      "classroom loaded",
+    );
+
+    // Initially loaded at rev 3 (nextReadRev); advance via contiguous commits to 5.
+    h.current.commitSegmentEditResult(classroom.id, {
+      segment: { ...initialSegments[0] },
+      cleared_segment_ids: [],
+      segments_revision: 4,
+    });
+    h.current.commitSegmentEditResult(classroom.id, {
+      segment: { ...initialSegments[0] },
+      cleared_segment_ids: [],
+      segments_revision: 5,
+    });
+    await tick();
+    h.flushRender();
+    assert.equal(h.current.current.segments_revision, 5);
+    assert.equal(h.current.getExpectedSegmentsRevisionForEdit(), 5);
+
+    // Retry quarantined seg-missing (absent from segmentsRef.current) ->
+    // isBatchReflectedInSnapshot returns false -> segmentsRevisionKnownRef cleared!
+    await h.current.retryQuarantinedSegment("seg-missing", classroom.id);
+    await waitUntil(
+      () => h.current.getExpectedSegmentsRevisionForEdit() === undefined,
+      "flush clears segmentsRevisionKnownRef when isBatchReflectedInSnapshot returns false",
+    );
+    assert.equal(
+      h.current.getExpectedSegmentsRevisionForEdit(),
+      undefined,
+      "flush must clear segmentsRevisionKnownRef when isBatchReflectedInSnapshot returns false",
+    );
+
+    // Idle refreshSegmentsForConflict with older snapshot (rev 3 < local rev 5) must NOT regress.
+    nextReadRev = 3;
+    const staleRefresh = await h.current.refreshSegmentsForConflict("seg-1");
+    await tick();
+    h.flushRender();
+    assert.equal(staleRefresh?.segmentsRevision, 5);
+    assert.equal(h.current.current.segments_revision, 5);
+
+    // Idle refreshSegmentsForConflict with newer snapshot (rev 8 > local rev 5) advances monotonically.
+    nextReadRev = 8;
+    const freshRefresh = await h.current.refreshSegmentsForConflict("seg-1");
+    await tick();
+    h.flushRender();
+    assert.equal(freshRefresh?.segmentsRevision, 8);
+    assert.equal(h.current.current.segments_revision, 8);
+    assert.equal(h.current.rawSegments[0].english, "Server updated sentence.");
+  } finally {
+    h.unmount();
+    env.restore();
+  }
+});
+

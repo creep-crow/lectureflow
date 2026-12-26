@@ -102,6 +102,7 @@ import {
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  reconcileConflictSegment,
   revertOptimisticSegmentEdit,
   type SegmentEditOptimisticPatch,
   type SegmentEditPatchResult,
@@ -822,10 +823,7 @@ export function useClassroom() {
               isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
             ) {
               advanceLocalSegmentsRevision(classroomId, res.segments_revision);
-            } else if (
-              typeof res?.segments_revision !== "number" &&
-              currentRef.current?.id === classroomId
-            ) {
+            } else if (currentRef.current?.id === classroomId) {
               segmentsRevisionKnownRef.current = false;
             }
           },
@@ -3089,7 +3087,6 @@ export function useClassroom() {
         result.segment.id,
         result.cleared_segment_ids,
       );
-      segmentsRevisionKnownRef.current = true;
       updateSegments((rows) =>
         applyLocalSegmentEdit(
           rows,
@@ -3100,38 +3097,82 @@ export function useClassroom() {
         ),
       );
       if (currentRef.current && currentRef.current.id === classroomId) {
-        const updated: Classroom = {
-          ...currentRef.current,
-          segments_revision: result.segments_revision,
-        };
-        currentRef.current = updated;
-        setCurrent(updated);
+        const localRev = currentRef.current.segments_revision ?? 0;
+        const nextRev = nextLocalSegmentsRevision(
+          localRev,
+          result.segments_revision,
+        );
+        if (nextRev === result.segments_revision) {
+          segmentsRevisionKnownRef.current = true;
+        } else if (result.segments_revision > localRev) {
+          segmentsRevisionKnownRef.current = false;
+        }
+        advanceLocalSegmentsRevision(classroomId, result.segments_revision);
       }
     },
-    [markSegmentEdited, updateSegments],
+    [advanceLocalSegmentsRevision, markSegmentEdited, updateSegments],
   );
-  const refreshSegmentsForConflict = useCallback(async () => {
-    const active = currentRef.current;
-    if (!active || demoRef.current) return null;
-    const full = await readFullClassroom(active.id);
-    if (currentRef.current?.id !== active.id) return null;
-    segmentsRevisionKnownRef.current = true;
-    const pending = pendingForClassroom(active.id);
-    const mergedSegments = mergePendingSegments(full.segments, pending);
-    updateSegments(() => mergedSegments);
-    const updatedClassroom: Classroom = {
-      ...currentRef.current,
-      title: full.classroom.title,
-      segments_revision: full.classroom.segments_revision ?? 0,
-    };
-    currentRef.current = updatedClassroom;
-    setCurrent(updatedClassroom);
-    applyAnalyses(full.analyses);
-    return {
-      segmentsRevision: updatedClassroom.segments_revision ?? 0,
-      segments: displaySegments(mergedSegments),
-    };
-  }, [applyAnalyses, pendingForClassroom, updateSegments]);
+  const refreshSegmentsForConflict = useCallback(
+    async (conflictSegmentId?: string) => {
+      const active = currentRef.current;
+      if (!active || demoRef.current) return null;
+      const idleBeforeFetch = isIdleForSegmentSync();
+      const full = await readFullClassroom(active.id);
+      if (currentRef.current?.id !== active.id) return null;
+      const localRev = currentRef.current.segments_revision ?? 0;
+      const fetchedRev = full.classroom.segments_revision ?? 0;
+      if (idleBeforeFetch && isIdleForSegmentSync()) {
+        const pending = pendingForClassroom(active.id);
+        pruneSupersededPending(active.id, full.segments, pending);
+        const mergedSegments = mergePendingSegments(full.segments, pending);
+        updateSegments(() => mergedSegments);
+        const nextRev = Math.max(localRev, fetchedRev);
+        segmentsRevisionKnownRef.current = fetchedRev >= localRev;
+        const updatedClassroom: Classroom = {
+          ...currentRef.current,
+          title: full.classroom.title,
+          segments_revision: nextRev,
+        };
+        currentRef.current = updatedClassroom;
+        setCurrent(updatedClassroom);
+        applyAnalyses(full.analyses);
+        return {
+          segmentsRevision: nextRev,
+          segments: displaySegments(mergedSegments),
+        };
+      }
+      let reconciledSegments: Segment[] = segmentsRef.current;
+      updateSegments((rows) => {
+        reconciledSegments = reconcileConflictSegment(
+          rows,
+          full.segments,
+          conflictSegmentId,
+        );
+        return reconciledSegments;
+      });
+      segmentsRevisionKnownRef.current = false;
+      if (full.classroom.title !== currentRef.current.title) {
+        const updatedClassroom: Classroom = {
+          ...currentRef.current,
+          title: full.classroom.title,
+          segments_revision: localRev,
+        };
+        currentRef.current = updatedClassroom;
+        setCurrent(updatedClassroom);
+      }
+      return {
+        segmentsRevision: undefined,
+        segments: displaySegments(reconciledSegments),
+      };
+    },
+    [
+      applyAnalyses,
+      isIdleForSegmentSync,
+      pendingForClassroom,
+      pruneSupersededPending,
+      updateSegments,
+    ],
+  );
   return {
     settings,
     setSettings,

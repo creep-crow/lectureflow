@@ -4660,6 +4660,39 @@ details summary {
 .segment-edit-action-btn.is-primary:hover {
   filter: brightness(0.95);
 }
+.segment-edit-orphan-banner {
+  position: sticky;
+  top: 8px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  box-shadow: 0 4px 14px rgba(153, 27, 27, 0.08);
+}
+.segment-edit-orphan-banner .segment-edit-error {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.segment-edit-orphan-draft {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #1f2b27;
+  background: #ffffff;
+  border: 1px solid #fca5a5;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
 .segment-retranslate-bar {
   margin-top: 8px;
   display: inline-flex;
