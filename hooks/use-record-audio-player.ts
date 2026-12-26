@@ -42,28 +42,207 @@ type PendingSeek = {
   autoPlay: boolean;
 };
 
+export type MediaBlobProbeResult =
+  | { status: "ok"; durationMs: number }
+  | { status: "zero_duration"; durationMs: 0 }
+  | { status: "unknown_duration" }
+  | { status: "decode_error"; mediaErrorCode?: number }
+  | { status: "timeout" }
+  | { status: "unsupported" };
+
+export type AudioPlaybackErrorKind =
+  | "autoplay_blocked"
+  | "unsupported_source"
+  | "decode_error"
+  | "network_error"
+  | "playback_failed";
+
+export type AudioPlaybackRecoveryAction = "retry" | "replace_or_delete";
+
+export type AudioPlaybackError = {
+  kind: AudioPlaybackErrorKind;
+  message: string;
+  recovery: AudioPlaybackRecoveryAction;
+  fatal: boolean;
+};
+
+export function classifyPlayRejection(err: unknown): AudioPlaybackError | null {
+  const name =
+    err instanceof Error
+      ? err.name
+      : typeof err === "object" && err !== null && "name" in err
+        ? String((err as { name?: unknown }).name ?? "")
+        : "";
+
+  if (name === "AbortError") {
+    return null;
+  }
+  if (name === "NotAllowedError") {
+    return {
+      kind: "autoplay_blocked",
+      message: "浏览器阻止了自动播放，请点击“重试播放”继续收听。",
+      recovery: "retry",
+      fatal: false,
+    };
+  }
+  if (name === "NotSupportedError") {
+    return {
+      kind: "unsupported_source",
+      message: "当前浏览器无法解码或不支持该音频格式，请更换音频或删除本地录音。",
+      recovery: "replace_or_delete",
+      fatal: true,
+    };
+  }
+  return {
+    kind: "playback_failed",
+    message: "音频播放启动失败，请点击重试。",
+    recovery: "retry",
+    fatal: false,
+  };
+}
+
+export function classifyMediaError(code?: number | null): AudioPlaybackError {
+  switch (code) {
+    case 1: // MEDIA_ERR_ABORTED
+      return {
+        kind: "playback_failed",
+        message: "音频加载被中断，请点击重试。",
+        recovery: "retry",
+        fatal: false,
+      };
+    case 2: // MEDIA_ERR_NETWORK
+      return {
+        kind: "network_error",
+        message: "读取本地音频数据时发生异常，请点击重试。",
+        recovery: "retry",
+        fatal: false,
+      };
+    case 3: // MEDIA_ERR_DECODE
+      return {
+        kind: "decode_error",
+        message: "本地音频解码失败，文件可能已损坏，请更换音频或删除本地录音。",
+        recovery: "replace_or_delete",
+        fatal: true,
+      };
+    case 4: // MEDIA_ERR_SRC_NOT_SUPPORTED
+      return {
+        kind: "unsupported_source",
+        message: "当前浏览器不支持该音频格式或音频源已失效，请更换音频或删除本地录音。",
+        recovery: "replace_or_delete",
+        fatal: true,
+      };
+    default:
+      return {
+        kind: "decode_error",
+        message: "无法加载本地音频，文件可能已损坏或不受支持，请更换音频或删除本地录音。",
+        recovery: "replace_or_delete",
+        fatal: true,
+      };
+  }
+}
+
+function probeFailureWarning(probe: Exclude<MediaBlobProbeResult, { status: "ok" }>): string {
+  switch (probe.status) {
+    case "decode_error":
+      return "无法解析所选音频文件，格式可能不受支持或文件已损坏，请更换其他音频文件。";
+    case "timeout":
+      return "读取音频时长超时，文件可能无法正常解码，请检查文件后重试。";
+    case "zero_duration":
+      return "所选音频文件时长为 0 或内容为空，无法关联回放，请重新选择有效音频。";
+    case "unknown_duration":
+      return "无法确认所选音频文件的有效时长，请确认文件包含可播放音频或重新导出后重试。";
+    case "unsupported":
+      return "当前浏览器环境不支持校验本地音频，请更换浏览器后重试。";
+  }
+}
+
+const UNKNOWN_DURATION_SEEK_TARGET_SECONDS = 1e7;
+const MAX_DECODE_AUDIO_FALLBACK_BYTES = 16 * 1024 * 1024;
+
+type AudioContextCtorLike = new () => {
+  decodeAudioData: (audioData: ArrayBuffer) => Promise<{
+    duration: number;
+    length: number;
+  }>;
+  close?: () => Promise<void> | void;
+};
+
+function resolveAudioContextCtor(): AudioContextCtorLike | null {
+  const scope = globalThis as typeof globalThis & {
+    AudioContext?: AudioContextCtorLike;
+    webkitAudioContext?: AudioContextCtorLike;
+  };
+  return scope.AudioContext ?? scope.webkitAudioContext ?? null;
+}
+
+function readBufferedEndMs(el: HTMLAudioElement): number {
+  try {
+    const buffered = el.buffered;
+    if (!buffered || buffered.length <= 0) return 0;
+    const end = buffered.end(buffered.length - 1);
+    if (Number.isFinite(end) && end > 0) {
+      return Math.round(end * 1000);
+    }
+  } catch {
+    // Ignore TimeRanges errors on synthetic or unready elements.
+  }
+  return 0;
+}
+
+function readClampedCurrentTimeMs(el: HTMLAudioElement): number {
+  const current = el.currentTime;
+  if (
+    Number.isFinite(current) &&
+    current > 0 &&
+    current < UNKNOWN_DURATION_SEEK_TARGET_SECONDS
+  ) {
+    return Math.round(current * 1000);
+  }
+  return 0;
+}
+
 export async function measureMediaBlobDurationMs(
   blob: Blob,
   timeoutMs = 4000,
-): Promise<number> {
+): Promise<MediaBlobProbeResult> {
+  if (!blob || blob.size === 0) {
+    return { status: "zero_duration", durationMs: 0 };
+  }
   if (
     typeof document === "undefined" ||
     typeof URL === "undefined" ||
     typeof URL.createObjectURL !== "function"
   ) {
-    return 0;
+    return { status: "unsupported" };
   }
   const url = URL.createObjectURL(blob);
   const el = document.createElement("audio");
   el.preload = "metadata";
-  return new Promise<number>((resolve) => {
+  return new Promise<MediaBlobProbeResult>((resolve) => {
     let settled = false;
-    const finish = (ms: number) => {
+    let resolvingUnknownDuration = false;
+    let decodeFallbackStarted = false;
+    let observedPlayableMs = 0;
+    let seekTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearSeekTimer = () => {
+      if (seekTimer !== null) {
+        clearTimeout(seekTimer);
+        seekTimer = null;
+      }
+    };
+
+    const finish = (result: MediaBlobProbeResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearSeekTimer();
       el.removeEventListener("loadedmetadata", onLoaded);
       el.removeEventListener("error", onError);
+      el.removeEventListener("durationchange", onDurationChange);
+      el.removeEventListener("seeked", onSeekSettled);
+      el.removeEventListener("ended", onSeekSettled);
+      el.removeEventListener("timeupdate", onTimeUpdate);
       try {
         el.removeAttribute("src");
         el.load();
@@ -75,17 +254,147 @@ export async function measureMediaBlobDurationMs(
       } catch {
         // Ignore revoke errors.
       }
-      resolve(ms);
+      resolve(result);
     };
+
+    const tryResolveFiniteDuration = (): boolean => {
+      if (!Number.isFinite(el.duration)) return false;
+      if (el.duration > 0) {
+        const ms = Math.round(el.duration * 1000);
+        if (ms > 0) {
+          finish({ status: "ok", durationMs: ms });
+          return true;
+        }
+      }
+      finish({ status: "zero_duration", durationMs: 0 });
+      return true;
+    };
+
+    const runDecodeAudioFallback = async () => {
+      if (settled || decodeFallbackStarted) return;
+      decodeFallbackStarted = true;
+      clearSeekTimer();
+
+      const fallbackPlayableMs = Math.max(
+        observedPlayableMs,
+        readClampedCurrentTimeMs(el),
+        readBufferedEndMs(el),
+      );
+      const AudioCtx = resolveAudioContextCtor();
+      if (
+        !AudioCtx ||
+        blob.size > MAX_DECODE_AUDIO_FALLBACK_BYTES ||
+        typeof blob.arrayBuffer !== "function"
+      ) {
+        if (fallbackPlayableMs > 0) {
+          finish({ status: "ok", durationMs: fallbackPlayableMs });
+        } else {
+          finish({ status: "unknown_duration" });
+        }
+        return;
+      }
+
+      let audioCtx: InstanceType<AudioContextCtorLike> | null = null;
+      try {
+        const buffer = await blob.arrayBuffer();
+        if (settled) return;
+        audioCtx = new AudioCtx();
+        const decoded = await audioCtx.decodeAudioData(buffer);
+        if (settled) return;
+        if (
+          Number.isFinite(decoded.duration) &&
+          decoded.duration > 0 &&
+          decoded.length > 0
+        ) {
+          const ms = Math.round(decoded.duration * 1000);
+          if (ms > 0) {
+            finish({ status: "ok", durationMs: ms });
+            return;
+          }
+        }
+        finish({ status: "zero_duration", durationMs: 0 });
+      } catch {
+        if (settled) return;
+        if (fallbackPlayableMs > 0) {
+          finish({ status: "ok", durationMs: fallbackPlayableMs });
+        } else {
+          finish({ status: "decode_error" });
+        }
+      } finally {
+        if (audioCtx) {
+          try {
+            await audioCtx.close?.();
+          } catch {
+            // Ignore AudioContext close errors.
+          }
+        }
+      }
+    };
+
+    const onDurationChange = () => {
+      if (settled || !resolvingUnknownDuration) return;
+      tryResolveFiniteDuration();
+    };
+
+    const onTimeUpdate = () => {
+      if (settled || !resolvingUnknownDuration) return;
+      if (tryResolveFiniteDuration()) return;
+      const currentMs = readClampedCurrentTimeMs(el);
+      if (currentMs > observedPlayableMs) {
+        observedPlayableMs = currentMs;
+      }
+    };
+
+    const onSeekSettled = () => {
+      if (settled || !resolvingUnknownDuration) return;
+      if (tryResolveFiniteDuration()) return;
+      const playableMs = Math.max(
+        observedPlayableMs,
+        readClampedCurrentTimeMs(el),
+        readBufferedEndMs(el),
+      );
+      if (playableMs > 0) {
+        finish({ status: "ok", durationMs: playableMs });
+        return;
+      }
+      void runDecodeAudioFallback();
+    };
+
+    const resolveUnknownDuration = () => {
+      if (settled || resolvingUnknownDuration) return;
+      resolvingUnknownDuration = true;
+      el.addEventListener("durationchange", onDurationChange);
+      el.addEventListener("seeked", onSeekSettled);
+      el.addEventListener("ended", onSeekSettled);
+      el.addEventListener("timeupdate", onTimeUpdate);
+
+      const seekBudgetMs = Math.min(
+        1500,
+        Math.max(10, Math.floor(timeoutMs * 0.5)),
+      );
+      seekTimer = setTimeout(() => {
+        void runDecodeAudioFallback();
+      }, seekBudgetMs);
+
+      try {
+        el.currentTime = UNKNOWN_DURATION_SEEK_TARGET_SECONDS;
+      } catch {
+        void runDecodeAudioFallback();
+      }
+    };
+
     const onLoaded = () => {
-      const ms =
-        Number.isFinite(el.duration) && el.duration > 0
-          ? Math.round(el.duration * 1000)
-          : 0;
-      finish(ms);
+      if (tryResolveFiniteDuration()) return;
+      resolveUnknownDuration();
     };
-    const onError = () => finish(0);
-    const timer = setTimeout(() => finish(0), timeoutMs);
+    const onError = () => {
+      const code = el.error?.code;
+      finish({
+        status: "decode_error",
+        ...(typeof code === "number" ? { mediaErrorCode: code } : {}),
+      });
+    };
+    const timer = setTimeout(() => finish({ status: "timeout" }), timeoutMs);
     el.addEventListener("loadedmetadata", onLoaded);
     el.addEventListener("error", onError);
     el.src = url;
@@ -118,6 +427,9 @@ export function useRecordAudioPlayer({
   const [deleting, setDeleting] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
+  const [playbackError, setPlaybackError] = useState<AudioPlaybackError | null>(
+    null,
+  );
 
   const pendingSeekRef = useRef<PendingSeek | null>(null);
   const urlsRef = useRef<Map<number, string>>(new Map());
@@ -128,6 +440,7 @@ export function useRecordAudioPlayer({
   const activeTimelineMsRef = useRef<number | null>(null);
   const segmentsRef = useRef(segments);
   const playbackRateRef = useRef<PlaybackSpeed>(1);
+  const playbackErrorRef = useRef<AudioPlaybackError | null>(null);
   const playbackTimeListenersRef = useRef<Set<() => void>>(new Set());
 
   const setPlaybackTimeMs = useCallback((nextMs: number) => {
@@ -191,6 +504,9 @@ export function useRecordAudioPlayer({
       setPlaybackTimeMs(0);
       updateActiveSegmentForTimelineMs(null);
       pendingSeekRef.current = null;
+      playbackErrorRef.current = null;
+      setPlaybackError(null);
+      setWarning(null);
       if (!loaded || !loaded.sessions.length) {
         setSessionUrls(new Map());
         setCurrentSessionIndex(0);
@@ -261,6 +577,51 @@ export function useRecordAudioPlayer({
   const currentSrc = sessionUrls.get(currentSessionIndex) ?? "";
   const hasAudio = Boolean(audioData && audioData.sessions.length > 0 && currentSrc);
 
+  const setStructuredPlaybackError = useCallback(
+    (err: AudioPlaybackError | null) => {
+      const prevMessage = playbackErrorRef.current?.message ?? null;
+      playbackErrorRef.current = err;
+      setPlaybackError(err);
+      if (err) {
+        setWarning(err.message);
+      } else if (prevMessage) {
+        setWarning((prev) => (prev === prevMessage ? null : prev));
+      }
+    },
+    [],
+  );
+
+  const attemptPlay = useCallback(
+    (el: HTMLAudioElement) => {
+      el.playbackRate = playbackRateRef.current;
+      let playPromise: Promise<void> | undefined;
+      try {
+        playPromise = el.play();
+      } catch (err) {
+        const mapped = classifyPlayRejection(err);
+        if (mapped) {
+          setPlaying(false);
+          setStructuredPlaybackError(mapped);
+        }
+        return;
+      }
+      if (playPromise && typeof playPromise.then === "function") {
+        void playPromise.then(
+          () => {
+            setStructuredPlaybackError(null);
+          },
+          (err) => {
+            const mapped = classifyPlayRejection(err);
+            if (!mapped) return;
+            setPlaying(false);
+            setStructuredPlaybackError(mapped);
+          },
+        );
+      }
+    },
+    [setStructuredPlaybackError],
+  );
+
   const applyPendingSeek = useCallback(() => {
     const pending = pendingSeekRef.current;
     const el = audioRef.current;
@@ -274,9 +635,9 @@ export function useRecordAudioPlayer({
     }
     el.playbackRate = playbackRateRef.current;
     if (pending.autoPlay) {
-      void el.play().catch(() => {});
+      attemptPlay(el);
     }
-  }, [audioRef]);
+  }, [audioRef, attemptPlay]);
 
   const seekToSessionOffset = useCallback(
     (
@@ -303,7 +664,7 @@ export function useRecordAudioPlayer({
         }
         el.playbackRate = playbackRateRef.current;
         if (autoPlay) {
-          void el.play().catch(() => {});
+          attemptPlay(el);
         }
         return;
       }
@@ -313,11 +674,10 @@ export function useRecordAudioPlayer({
         currentSessionIndexRef.current = sessionIndex;
         setCurrentSessionIndex(sessionIndex);
       } else if (el && autoPlay) {
-        el.playbackRate = playbackRateRef.current;
-        void el.play().catch(() => {});
+        attemptPlay(el);
       }
     },
-    [audioRef, setPlaybackTimeMs, updateActiveSegmentForTimelineMs],
+    [audioRef, attemptPlay, setPlaybackTimeMs, updateActiveSegmentForTimelineMs],
   );
 
   const seekToTimelineMs = useCallback(
@@ -368,6 +728,7 @@ export function useRecordAudioPlayer({
   const skipSeconds = useCallback(
     (deltaSeconds: number) => {
       if (!audioDataRef.current) return;
+      if (durationMsRef.current <= 0 || playbackErrorRef.current?.fatal) return;
       const nextMs = Math.max(
         0,
         durationMsRef.current > 0
@@ -386,12 +747,20 @@ export function useRecordAudioPlayer({
     const el = audioRef.current;
     if (!el || !audioDataRef.current) return;
     if (el.paused) {
-      el.playbackRate = playbackRateRef.current;
-      void el.play().catch(() => {});
+      if (durationMsRef.current <= 0 || playbackErrorRef.current?.fatal) return;
+      attemptPlay(el);
     } else {
       el.pause();
     }
-  }, [audioRef]);
+  }, [audioRef, attemptPlay]);
+
+  const retryPlay = useCallback(() => {
+    const el = audioRef.current;
+    if (!el || !audioDataRef.current) return;
+    if (playbackErrorRef.current?.fatal) return;
+    setStructuredPlaybackError(null);
+    attemptPlay(el);
+  }, [audioRef, attemptPlay, setStructuredPlaybackError]);
 
   const cycleSpeed = useCallback(() => {
     const next = nextPlaybackSpeed(playbackRateRef.current);
@@ -456,14 +825,18 @@ export function useRecordAudioPlayer({
       setAttaching(true);
       setWarning(null);
       try {
-        const measuredDurationMs = await measureMediaBlobDurationMs(file);
+        const probe = await measureMediaBlobDurationMs(file);
+        if (probe.status !== "ok") {
+          setWarning(probeFailureWarning(probe));
+          return;
+        }
         const result = await getClassroomAudioStore().saveMediaBlob({
           classroomId,
           blob: file,
           source: "attached",
           fileName: file.name,
           mimeType: file.type,
-          durationMs: measuredDurationMs,
+          durationMs: probe.durationMs,
         });
         if (!result.ok) {
           setWarning(result.message);
@@ -500,13 +873,11 @@ export function useRecordAudioPlayer({
     updateActiveSegmentForTimelineMs(timelineMs);
   }, [audioRef, setPlaybackTimeMs, updateActiveSegmentForTimelineMs]);
 
-  const handleLoadedMetadata = useCallback(() => {
-    const el = audioRef.current;
-    const loaded = audioDataRef.current;
-    if (!el || !loaded) return;
-    el.playbackRate = playbackRateRef.current;
-    if (Number.isFinite(el.duration) && el.duration > 0) {
+  const syncFiniteElementDuration = useCallback(
+    (el: HTMLAudioElement, loaded: LoadedClassroomAudio) => {
+      if (!Number.isFinite(el.duration) || el.duration <= 0) return;
       const sessionMs = Math.round(el.duration * 1000);
+      if (sessionMs <= 0) return;
       const sessionIndex = currentSessionIndexRef.current;
       const updatedMeta = applySessionDurationUpdate(
         loaded.meta,
@@ -534,9 +905,25 @@ export function useRecordAudioPlayer({
           timelineIndexRef.current.sessionBaseAudioMs.get(sessionIndex) ?? 0;
         setMediaDurationMs((prev) => Math.max(prev, baseMs + sessionMs));
       }
-    }
+    },
+    [classroomId],
+  );
+
+  const handleLoadedMetadata = useCallback(() => {
+    const el = audioRef.current;
+    const loaded = audioDataRef.current;
+    if (!el || !loaded) return;
+    el.playbackRate = playbackRateRef.current;
+    syncFiniteElementDuration(el, loaded);
     applyPendingSeek();
-  }, [audioRef, applyPendingSeek, classroomId]);
+  }, [audioRef, applyPendingSeek, syncFiniteElementDuration]);
+
+  const handleDurationChange = useCallback(() => {
+    const el = audioRef.current;
+    const loaded = audioDataRef.current;
+    if (!el || !loaded) return;
+    syncFiniteElementDuration(el, loaded);
+  }, [audioRef, syncFiniteElementDuration]);
 
   const handleEnded = useCallback(() => {
     const loaded = audioDataRef.current;
@@ -572,6 +959,33 @@ export function useRecordAudioPlayer({
     setPlaying(false);
   }, [setPlaybackTimeMs, updateActiveSegmentForTimelineMs]);
 
+  const handleAudioError = useCallback(
+    (event?: {
+      currentTarget?: { error?: { code?: number } | null } | null;
+    }) => {
+      if (!audioDataRef.current) return;
+      pendingSeekRef.current = null;
+      setPlaying(false);
+      const code =
+        event?.currentTarget?.error?.code ?? audioRef.current?.error?.code;
+      setStructuredPlaybackError(classifyMediaError(code));
+    },
+    [audioRef, setStructuredPlaybackError],
+  );
+
+  const handlePlay = useCallback(() => {
+    setPlaying(true);
+    setStructuredPlaybackError(null);
+  }, [setStructuredPlaybackError]);
+
+  const dismissWarning = useCallback(() => {
+    setWarning(null);
+    if (!playbackErrorRef.current?.fatal) {
+      playbackErrorRef.current = null;
+      setPlaybackError(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!hasAudio) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -591,14 +1005,6 @@ export function useRecordAudioPlayer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasAudio, togglePlay, skipSeconds]);
 
-  const dismissWarning = useCallback(() => {
-    setWarning(null);
-  }, []);
-
-  const handlePlay = useCallback(() => {
-    setPlaying(true);
-  }, []);
-
   const handlePause = useCallback(() => {
     setPlaying(false);
   }, []);
@@ -607,18 +1013,22 @@ export function useRecordAudioPlayer({
     () => ({
       onTimeUpdate: handleTimeUpdate,
       onLoadedMetadata: handleLoadedMetadata,
+      onDurationChange: handleDurationChange,
       onCanPlay: applyPendingSeek,
       onPlay: handlePlay,
       onPause: handlePause,
       onEnded: handleEnded,
+      onError: handleAudioError,
     }),
     [
       handleTimeUpdate,
       handleLoadedMetadata,
+      handleDurationChange,
       applyPendingSeek,
       handlePlay,
       handlePause,
       handleEnded,
+      handleAudioError,
     ],
   );
 
@@ -635,8 +1045,10 @@ export function useRecordAudioPlayer({
     deleting,
     attaching,
     warning,
+    playbackError,
     dismissWarning,
     togglePlay,
+    retryPlay,
     seekToTimelineMs,
     seekToAudioMs,
     skipSeconds,
