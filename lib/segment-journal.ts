@@ -4,7 +4,12 @@ import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export type PersistedSegment = Pick<
   Segment,
-  "id" | "english" | "chinese" | "offset_ms" | "translation_group"
+  | "id"
+  | "english"
+  | "chinese"
+  | "offset_ms"
+  | "translation_group"
+  | "explicit_retry"
 >;
 
 export type PendingJournalEntry = {
@@ -36,7 +41,8 @@ function segmentsEqual(a: PersistedSegment, b: PersistedSegment): boolean {
     a.id !== b.id ||
     a.english !== b.english ||
     a.chinese !== b.chinese ||
-    a.offset_ms !== b.offset_ms
+    a.offset_ms !== b.offset_ms ||
+    Boolean(a.explicit_retry) !== Boolean(b.explicit_retry)
   ) {
     return false;
   }
@@ -137,22 +143,62 @@ function referencesRetiredSegment(
   return Boolean(group?.some((memberId) => retiredIds.has(memberId)));
 }
 
+function isAllowedExplicitRetryForManualRow(
+  serverRow: Segment,
+  pending: PersistedSegment,
+): boolean {
+  return (
+    Boolean(pending.explicit_retry) &&
+    !pending.translation_group?.length &&
+    Boolean(pending.chinese.trim()) &&
+    !serverRow.chinese.trim() &&
+    serverRow.english === pending.english
+  );
+}
+
+function isSupersededPendingEntry(
+  serverRow: Segment | undefined,
+  pending: PersistedSegment,
+  refinedServerIds: ReadonlySet<string>,
+  retiredIds: ReadonlySet<string> | null,
+): boolean {
+  if (referencesRetiredSegment(pending, retiredIds)) return true;
+  if (!serverRow) return false;
+  if (serverRow.english !== pending.english) return true;
+  if (!pending.translation_group?.length) {
+    if (refinedServerIds.has(serverRow.id)) return true;
+    if (
+      serverRow.manually_edited &&
+      !isAllowedExplicitRetryForManualRow(serverRow, pending)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function findSupersededPendingEntries(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
   retiredSegmentIds?: Iterable<string>,
 ): PendingJournalEntry[] {
   if (!pendingEntries.length) return [];
+  const serverById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    serverById.set(row.id, row);
+  }
   const refinedServerIds = serverSegments.length
     ? collectRefinedSegmentIds(serverSegments)
     : new Set<string>();
   const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
-  if (!refinedServerIds.size && (!retiredIds || !retiredIds.size)) return [];
-  return pendingEntries.filter(
-    (entry) =>
-      (!entry.segment.translation_group?.length &&
-        refinedServerIds.has(entry.segment.id)) ||
-      referencesRetiredSegment(entry.segment, retiredIds),
+  if (!serverById.size && (!retiredIds || !retiredIds.size)) return [];
+  return pendingEntries.filter((entry) =>
+    isSupersededPendingEntry(
+      serverById.get(entry.segment.id),
+      entry.segment,
+      refinedServerIds,
+      retiredIds,
+    ),
   );
 }
 
@@ -177,9 +223,12 @@ export function mergePendingSegments(
     if (!pending) return row;
     seen.add(row.id);
     if (
-      (!pending.segment.translation_group?.length &&
-        refinedServerIds.has(row.id)) ||
-      referencesRetiredSegment(pending.segment, retiredIds)
+      isSupersededPendingEntry(
+        row,
+        pending.segment,
+        refinedServerIds,
+        retiredIds,
+      )
     ) {
       return row;
     }

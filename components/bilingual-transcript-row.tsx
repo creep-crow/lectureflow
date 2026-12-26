@@ -204,7 +204,7 @@ export function BilingualTranscriptRow({
   onDismissRetranslate,
 }: BilingualTranscriptRowProps) {
   const isEditingHere =
-    editable && activeEdit !== null && activeEdit.segmentId === segment.id;
+    activeEdit !== null && activeEdit.segmentId === segment.id;
   const isEditingEnglish = isEditingHere && activeEdit.field === "english";
   const isEditingChinese = isEditingHere && activeEdit.field === "chinese";
   const showRetranslate =

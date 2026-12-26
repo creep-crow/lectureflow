@@ -3418,4 +3418,365 @@ test("Journal recovery and late save flush after group dissolution prune retired
   journal.close();
 });
 
+test("Journal recovery and export protect post-dissolution anchor against standalone stale A, stale B, and preserve valid new C", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const classroomId = "cls-dissolve-standalone-anchor";
+  const segA = "aaaaaaaa-1111-4111-8111-111111111111";
+  const segB = "bbbbbbbb-2222-4222-8222-222222222222";
+  const segC = "cccccccc-3333-4333-8333-333333333333";
+
+  // Unacknowledged standalone draft for A (translation_group: []), stale follower B, and valid new C
+  await journal.putPending({
+    key: journalKey(classroomId, segA),
+    classroomId,
+    segment: {
+      id: segA,
+      offset_ms: 1000,
+      english: "Alpha",
+      chinese: "旧单句初译",
+      translation_group: [],
+    },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await journal.putPending({
+    key: journalKey(classroomId, segB),
+    classroomId,
+    segment: {
+      id: segB,
+      offset_ms: 2000,
+      english: "Bravo",
+      chinese: "",
+      translation_group: [],
+    },
+    version: 1,
+    seq: 2,
+    updatedAt: 200,
+  });
+  await journal.putPending({
+    key: journalKey(classroomId, segC),
+    classroomId,
+    segment: {
+      id: segC,
+      offset_ms: 3000,
+      english: "Charlie",
+      chinese: "查理",
+      translation_group: [],
+    },
+    version: 1,
+    seq: 3,
+    updatedAt: 300,
+  });
+
+  // Authoritative post-dissolution server state (tested both without and with manually_edited)
+  const serverWithoutFlag = [
+    {
+      id: segA,
+      offset_ms: 1000,
+      english: "Alpha Bravo",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const serverWithFlag = [
+    {
+      ...serverWithoutFlag[0],
+      manually_edited: true,
+    },
+  ];
+  const retiredIds = [segB];
+
+  const pendingBefore = await journal.listPendingForClassroom(classroomId);
+
+  for (const serverSegments of [serverWithoutFlag, serverWithFlag]) {
+    // Both reconciliation paths must treat standalone stale A and retired B as superseded
+    const superseded = findSupersededPendingEntries(
+      serverSegments,
+      pendingBefore,
+      retiredIds,
+    );
+    assert.deepEqual(
+      superseded.map((e) => e.segment.id),
+      [segA, segB],
+    );
+
+    // Reload / export merge before pruning retains "Alpha Bravo" + "Charlie" without stale translation
+    const mergedBeforePrune = mergePendingSegments(
+      serverSegments,
+      pendingBefore,
+      retiredIds,
+    );
+    assert.deepEqual(
+      mergedBeforePrune.map((s) => ({
+        id: s.id,
+        english: s.english,
+        chinese: s.chinese,
+        translation_group: s.translation_group,
+      })),
+      [
+        {
+          id: segA,
+          english: "Alpha Bravo",
+          chinese: "",
+          translation_group: [],
+        },
+        {
+          id: segC,
+          english: "Charlie",
+          chinese: "查理",
+          translation_group: [],
+        },
+      ],
+    );
+  }
+
+  // Prune superseded entries in IndexedDB (matching load/poll/export pruneSupersededPending)
+  const toPrune = findSupersededPendingEntries(
+    serverWithFlag,
+    pendingBefore,
+    retiredIds,
+  );
+  for (const entry of toPrune) {
+    await journal.ackPending(classroomId, entry.segment.id, entry.version);
+  }
+  const pendingAfterPrune = await journal.listPendingForClassroom(classroomId);
+  assert.deepEqual(
+    pendingAfterPrune.map((e) => e.segment.id),
+    [segC],
+  );
+
+  // Export after pruning retains "Alpha Bravo" + "Charlie" without duplicating or dropping source text
+  const exported = mergePendingSegments(
+    serverWithFlag,
+    pendingAfterPrune,
+    retiredIds,
+  );
+  assert.deepEqual(
+    exported.map((s) => ({ id: s.id, english: s.english, chinese: s.chinese })),
+    [
+      { id: segA, english: "Alpha Bravo", chinese: "" },
+      { id: segC, english: "Charlie", chinese: "查理" },
+    ],
+  );
+
+  // Fresh explicit_retry on the post-dissolution anchor ("Alpha Bravo") is still preserved
+  const freshRetryPending = [
+    {
+      key: journalKey(classroomId, segA),
+      classroomId,
+      segment: {
+        id: segA,
+        offset_ms: 1000,
+        english: "Alpha Bravo",
+        chinese: "阿尔法布拉沃",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 2,
+      seq: 4,
+      updatedAt: 400,
+    },
+    ...pendingAfterPrune,
+  ];
+  assert.deepEqual(
+    findSupersededPendingEntries(serverWithFlag, freshRetryPending, retiredIds),
+    [],
+  );
+  const mergedWithRetry = mergePendingSegments(
+    serverWithFlag,
+    freshRetryPending,
+    retiredIds,
+  );
+  assert.deepEqual(
+    mergedWithRetry.map((s) => ({
+      id: s.id,
+      english: s.english,
+      chinese: s.chinese,
+    })),
+    [
+      { id: segA, english: "Alpha Bravo", chinese: "阿尔法布拉沃" },
+      { id: segC, english: "Charlie", chinese: "查理" },
+    ],
+  );
+
+  journal.close();
+});
+
+test("verifyBug1: findSupersededPendingEntries and mergePendingSegments skip stale ungrouped drafts for manually edited server rows on reload", () => {
+  const serverSegments = [
+    {
+      seq: 1,
+      id: "seg-edited",
+      offset_ms: 1000,
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-unedited",
+      offset_ms: 2000,
+      english: "Unedited English",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-bug1", "seg-edited"),
+      classroomId: "cls-bug1",
+      segment: {
+        id: "seg-edited",
+        offset_ms: 1000,
+        english: "Original English",
+        chinese: "Auto Draft Chinese",
+        translation_group: [],
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-bug1", "seg-unedited"),
+      classroomId: "cls-bug1",
+      segment: {
+        id: "seg-unedited",
+        offset_ms: 2000,
+        english: "Unedited English",
+        chinese: "Pending Draft Chinese",
+        translation_group: [],
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 2000,
+    },
+  ];
+
+  const superseded = findSupersededPendingEntries(serverSegments, pendingEntries);
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    ["seg-edited"],
+  );
+
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged.length, 2);
+  // Manually edited row preserves both English and Chinese from server.
+  assert.equal(merged[0].id, "seg-edited");
+  assert.equal(merged[0].english, "Manual English");
+  assert.equal(merged[0].chinese, "Manual Chinese");
+  assert.equal(merged[0].manually_edited, true);
+  // Unedited row still merges its pending draft translation.
+  assert.equal(merged[1].id, "seg-unedited");
+  assert.equal(merged[1].english, "Unedited English");
+  assert.equal(merged[1].chinese, "Pending Draft Chinese");
+});
+
+test("findSupersededPendingEntries and mergePendingSegments preserve explicit_retry for cleared manual rows while suppressing stale drafts", () => {
+  const serverSegments = [
+    {
+      seq: 1,
+      id: "seg-cleared",
+      offset_ms: 1000,
+      english: "Cleared English",
+      chinese: "",
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      seq: 2,
+      id: "seg-filled",
+      offset_ms: 2000,
+      english: "Manual English",
+      chinese: "Manual Chinese",
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-retry", "seg-cleared"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-cleared",
+        offset_ms: 1000,
+        english: "Cleared English",
+        chinese: "新鲜重试译文",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 2,
+      seq: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-retry", "seg-filled"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-filled",
+        offset_ms: 2000,
+        english: "Manual English",
+        chinese: "Late Explicit Retry",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 3,
+      seq: 2,
+      updatedAt: 2000,
+    },
+  ];
+
+  const superseded = findSupersededPendingEntries(serverSegments, pendingEntries);
+  assert.deepEqual(
+    superseded.map((e) => e.segment.id),
+    ["seg-filled"],
+  );
+
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged[0].id, "seg-cleared");
+  assert.equal(merged[0].chinese, "新鲜重试译文");
+  assert.equal(merged[1].id, "seg-filled");
+  assert.equal(merged[1].chinese, "Manual Chinese");
+
+  // Mismatched English snapshot on explicit_retry must be treated as superseded.
+  const mismatchServer = [
+    {
+      seq: 1,
+      id: "seg-renamed",
+      offset_ms: 1000,
+      english: "First new",
+      chinese: "",
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const mismatchPending = [
+    {
+      key: journalKey("cls-retry", "seg-renamed"),
+      classroomId: "cls-retry",
+      segment: {
+        id: "seg-renamed",
+        offset_ms: 1000,
+        english: "First",
+        chinese: "Stale Draft",
+        translation_group: [],
+        explicit_retry: true,
+      },
+      version: 4,
+      seq: 1,
+      updatedAt: 3000,
+    },
+  ];
+  assert.deepEqual(
+    findSupersededPendingEntries(mismatchServer, mismatchPending).map(
+      (e) => e.segment.id,
+    ),
+    ["seg-renamed"],
+  );
+  const mergedMismatch = mergePendingSegments(mismatchServer, mismatchPending);
+  assert.equal(mergedMismatch[0].english, "First new");
+  assert.equal(mergedMismatch[0].chinese, "");
+});
 

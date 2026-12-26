@@ -334,6 +334,38 @@ test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner
   );
   assert.match(retranslateHtml, /重新翻译此段/);
   assert.match(retranslateHtml, /aria-label="关闭重新翻译提示"/);
+
+  // Active edit stays mounted with sync-blocked error + retry/discard actions even when editable=false
+  const syncingBlockedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: false,
+      activeEdit: {
+        segmentId: "seg-1",
+        field: "chinese",
+        draft: "新的译文草稿。",
+        initialCaretOffset: 7,
+        originalEnglish: segment.english,
+        originalChinese: segment.chinese,
+        saving: false,
+        error: {
+          status: 409,
+          message: "该片段正在同步，请稍候重试保存。",
+        },
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {},
+      onRetryEdit: () => {},
+    }),
+  );
+  assert.match(syncingBlockedHtml, /<textarea /);
+  assert.match(syncingBlockedHtml, /该片段正在同步，请稍候重试保存。/);
+  assert.match(syncingBlockedHtml, /刷新并重试/);
+  assert.match(syncingBlockedHtml, /放弃更改/);
 });
 
 test("revertOptimisticSegmentEdit reverts only matching optimistic fields and cleared followers while preserving newer rows and intervening updates", () => {
@@ -1900,4 +1932,210 @@ test("collectRefinedSegmentIds and classroom/records hooks allow draft recovery 
     recordsPageSource,
     /applyLocalSegmentEdit\(\s*prev\.segments,\s*result\.segment\.id,\s*result\.segment\.english,\s*result\.segment\.chinese,\s*result\.cleared_segment_ids,\s*result\.segment\.translation_group,?\s*\)/,
   );
+});
+
+test("useSegmentEditor startEdit calls markSegmentEdited with follower IDs and commitEdit re-checks canEditSegment before sending PATCH", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  const patchCalls = [];
+  setApiHandler(async (path, init) => {
+    patchCalls.push({ path, method: init.method, body: JSON.parse(init.body) });
+    return {
+      segment: {
+        id: "seg-a",
+        offset_ms: 1000,
+        english: "Manual English",
+        chinese: "手动译文",
+        translation_group: ["seg-a", "seg-b"],
+        manually_edited: true,
+      },
+      cleared_segment_ids: ["seg-b"],
+      segments_revision: 3,
+    };
+  });
+
+  const markCalls = [];
+  let editable = true;
+  const rawSegments = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "Draft part one",
+      chinese: "初译",
+      translation_group: ["seg-a", "seg-b"],
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "part two.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+
+  const makeOptions = () => ({
+    classroomId: "cls-guard",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    canEditSegment: () => editable,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: () => () => {},
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+    markSegmentEdited: (classroomId, anchorId, clearedIds) => {
+      markCalls.push({ classroomId, anchorId, clearedIds });
+    },
+  });
+
+  let editor = render(makeOptions());
+  const visibleA = displaySegments(rawSegments)[0];
+  editor.startEdit(visibleA, "chinese", visibleA.chinese.length);
+  editor = render(makeOptions());
+
+  // startEdit cancels in-flight drafts for anchor and follower segments.
+  assert.deepEqual(markCalls, [
+    { classroomId: "cls-guard", anchorId: "seg-a", clearedIds: ["seg-b"] },
+  ]);
+
+  editor.updateDraft("手动译文");
+  editor = render(makeOptions());
+
+  // Segment becomes temporarily ineligible (e.g. pending save in queue) before commit.
+  editable = false;
+  editor = render(makeOptions());
+  const blockedOk = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(blockedOk, false);
+  assert.equal(patchCalls.length, 0);
+  assert.match(editor.activeEdit?.error?.message ?? "", /正在同步/);
+
+  // Once eligible again, retryCommit succeeds and sends PATCH.
+  editable = true;
+  editor = render(makeOptions());
+  const retryOk = await editor.retryCommit();
+  editor = render(makeOptions());
+  assert.equal(retryOk, true);
+  assert.equal(patchCalls.length, 1);
+  assert.equal(editor.activeEdit, null);
+});
+
+test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, and segment switch without firing on committed save", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  setApiHandler(async () => ({
+    segment: {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "Second edited",
+      chinese: "第二段",
+      translation_group: [],
+      manually_edited: true,
+    },
+    cleared_segment_ids: [],
+    segments_revision: 3,
+  }));
+
+  const cancelCalls = [];
+  const rawSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "First part one",
+      chinese: "",
+      translation_group: ["seg-1", "seg-1b"],
+    },
+    {
+      id: "seg-1b",
+      offset_ms: 1500,
+      english: "part two",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "Second",
+      chinese: "第二段",
+      translation_group: [],
+    },
+  ];
+  const visible = displaySegments(rawSegments);
+
+  const makeOptions = () => ({
+    classroomId: "cls-cancel-cb",
+    visibleSegments: visible,
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: () => () => {},
+    onCommitSuccess: () => {},
+    onRefreshOnConflict: async () => null,
+    markSegmentEdited: () => {},
+    onCancelSegmentEdit: (classroomId, anchorId, clearedIds) => {
+      cancelCalls.push({ classroomId, anchorId, clearedIds });
+    },
+  });
+
+  let editor = render(makeOptions());
+
+  // 1. Open seg-1 then cancelEdit -> notifies onCancelSegmentEdit with follower IDs.
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  editor.cancelEdit();
+  editor = render(makeOptions());
+  assert.deepEqual(cancelCalls, [
+    { classroomId: "cls-cancel-cb", anchorId: "seg-1", clearedIds: ["seg-1b"] },
+  ]);
+
+  // 2. Open seg-1 english, switch to seg-1 chinese (same segment -> NO cancel), then unchanged commit -> cancels.
+  editor.startEdit(visible[0], "english", 0);
+  editor = render(makeOptions());
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 1);
+  await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 2);
+  assert.deepEqual(cancelCalls[1], {
+    classroomId: "cls-cancel-cb",
+    anchorId: "seg-1",
+    clearedIds: ["seg-1b"],
+  });
+
+  // 3. Open seg-1, switch directly to seg-2 -> cancels seg-1.
+  editor.startEdit(visible[0], "chinese", 0);
+  editor = render(makeOptions());
+  editor.startEdit(visible[1], "english", 0);
+  editor = render(makeOptions());
+  assert.equal(cancelCalls.length, 3);
+  assert.deepEqual(cancelCalls[2], {
+    classroomId: "cls-cancel-cb",
+    anchorId: "seg-1",
+    clearedIds: ["seg-1b"],
+  });
+
+  // 4. Edit seg-2 and commit successfully -> does NOT fire onCancelSegmentEdit.
+  editor.updateDraft("Second edited");
+  editor = render(makeOptions());
+  const ok = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(ok, true);
+  assert.equal(cancelCalls.length, 3);
 });
