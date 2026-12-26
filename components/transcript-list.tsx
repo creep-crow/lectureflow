@@ -10,6 +10,12 @@ import {
 } from "react";
 import { BilingualTranscriptRow } from "@/components/bilingual-transcript-row";
 import type { Segment } from "@/lib/classroom-types";
+import type {
+  ActiveSegmentEdit,
+  EditableSegmentField,
+  SegmentRetranslatePrompt,
+} from "@/lib/segment-edit";
+import type { SegmentEditorController } from "@/hooks/use-segment-editor";
 import {
   DEFAULT_FALLBACK_COUNT,
   DEFAULT_OVERSCAN,
@@ -29,6 +35,16 @@ export const TranscriptRow = memo(function TranscriptRow({
   isAudioActive = false,
   isAudioPlaying = false,
   hasAudio = false,
+  editable = false,
+  activeEdit = null,
+  retranslatePrompt = null,
+  onStartEdit,
+  onDraftChange,
+  onCommitEdit,
+  onCancelEdit,
+  onRetryEdit,
+  onRetranslate,
+  onDismissRetranslate,
 }: {
   segment: Segment;
   showTranslation: boolean;
@@ -40,6 +56,20 @@ export const TranscriptRow = memo(function TranscriptRow({
   isAudioActive?: boolean;
   isAudioPlaying?: boolean;
   hasAudio?: boolean;
+  editable?: boolean;
+  activeEdit?: ActiveSegmentEdit | null;
+  retranslatePrompt?: SegmentRetranslatePrompt | null;
+  onStartEdit?: (
+    segment: Segment,
+    field: EditableSegmentField,
+    caretOffset: number | null,
+  ) => void;
+  onDraftChange?: (draft: string) => void;
+  onCommitEdit?: (options?: { advance?: 1 | -1 }) => void;
+  onCancelEdit?: () => void;
+  onRetryEdit?: () => void;
+  onRetranslate?: () => void;
+  onDismissRetranslate?: () => void;
 }) {
   return (
     <BilingualTranscriptRow
@@ -53,6 +83,16 @@ export const TranscriptRow = memo(function TranscriptRow({
       isAudioActive={isAudioActive}
       isAudioPlaying={isAudioPlaying}
       hasAudio={hasAudio}
+      editable={editable}
+      activeEdit={activeEdit}
+      retranslatePrompt={retranslatePrompt}
+      onStartEdit={onStartEdit}
+      onDraftChange={onDraftChange}
+      onCommitEdit={onCommitEdit}
+      onCancelEdit={onCancelEdit}
+      onRetryEdit={onRetryEdit}
+      onRetranslate={onRetranslate}
+      onDismissRetranslate={onDismissRetranslate}
     />
   );
 });
@@ -70,6 +110,16 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   isAudioPlaying,
   hasAudio,
   registerNode,
+  editable,
+  activeEdit,
+  retranslatePrompt,
+  onStartEdit,
+  onDraftChange,
+  onCommitEdit,
+  onCancelEdit,
+  onRetryEdit,
+  onRetranslate,
+  onDismissRetranslate,
 }: {
   segment: Segment;
   measureKey: string;
@@ -83,6 +133,20 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   isAudioPlaying?: boolean;
   hasAudio?: boolean;
   registerNode: (node: HTMLDivElement | null, key: string) => void;
+  editable?: boolean;
+  activeEdit?: ActiveSegmentEdit | null;
+  retranslatePrompt?: SegmentRetranslatePrompt | null;
+  onStartEdit?: (
+    segment: Segment,
+    field: EditableSegmentField,
+    caretOffset: number | null,
+  ) => void;
+  onDraftChange?: (draft: string) => void;
+  onCommitEdit?: (options?: { advance?: 1 | -1 }) => void;
+  onCancelEdit?: () => void;
+  onRetryEdit?: () => void;
+  onRetranslate?: () => void;
+  onDismissRetranslate?: () => void;
 }) {
   const refCallback = useCallback(
     (node: HTMLDivElement | null) => {
@@ -103,6 +167,16 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         isAudioActive={isAudioActive}
         isAudioPlaying={isAudioPlaying}
         hasAudio={hasAudio}
+        editable={editable}
+        activeEdit={activeEdit}
+        retranslatePrompt={retranslatePrompt}
+        onStartEdit={onStartEdit}
+        onDraftChange={onDraftChange}
+        onCommitEdit={onCommitEdit}
+        onCancelEdit={onCancelEdit}
+        onRetryEdit={onRetryEdit}
+        onRetranslate={onRetranslate}
+        onDismissRetranslate={onDismissRetranslate}
       />
     </div>
   );
@@ -129,6 +203,7 @@ export const TranscriptList = memo(function TranscriptList({
   onTimestampClick,
   searchQuery,
   scrollTarget = null,
+  segmentEditor,
 }: {
   segments: Segment[];
   showTranslation: boolean;
@@ -145,6 +220,7 @@ export const TranscriptList = memo(function TranscriptList({
   onTimestampClick?: (segment: Segment) => void;
   searchQuery?: string;
   scrollTarget?: TranscriptScrollTarget | null;
+  segmentEditor?: SegmentEditorController;
 }) {
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   const [measuredHeights, setMeasuredHeights] = useState<
@@ -363,6 +439,9 @@ export const TranscriptList = memo(function TranscriptList({
   const items = [];
   for (let i = range.startIndex; i <= range.endIndex; i++) {
     const segment = segments[i];
+    const isRowEditing = segmentEditor?.activeEdit?.segmentId === segment.id;
+    const isRowRetranslating =
+      segmentEditor?.retranslatePrompt?.segmentId === segment.id;
     items.push(
       <MeasuredTranscriptRow
         key={segment.id}
@@ -378,6 +457,18 @@ export const TranscriptList = memo(function TranscriptList({
         onTimestampClick={onTimestampClick}
         searchQuery={searchQuery}
         registerNode={registerNode}
+        editable={segmentEditor ? segmentEditor.isSegmentEditable(segment) : false}
+        activeEdit={isRowEditing ? segmentEditor.activeEdit : null}
+        retranslatePrompt={
+          isRowRetranslating ? segmentEditor.retranslatePrompt : null
+        }
+        onStartEdit={segmentEditor?.startEdit}
+        onDraftChange={segmentEditor?.updateDraft}
+        onCommitEdit={segmentEditor?.commitEdit}
+        onCancelEdit={segmentEditor?.cancelEdit}
+        onRetryEdit={segmentEditor?.retryCommit}
+        onRetranslate={segmentEditor?.triggerRetranslate}
+        onDismissRetranslate={segmentEditor?.dismissRetranslate}
       />,
     );
   }

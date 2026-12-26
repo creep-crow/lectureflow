@@ -415,7 +415,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     import { createRequire } from "node:module";
     const React = createRequire(${JSON.stringify(import.meta.url)})("react");
     export default React;
-    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, memo } = React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
   `);
   const lucideUrl = asModule(`
     import { createRequire } from "node:module";
@@ -424,6 +424,8 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
       return (props) => React.createElement("svg", { "data-icon": name, ...props });
     }
     export const AlertTriangle = icon("alert-triangle");
+    export const Languages = icon("languages");
+    export const Loader2 = icon("loader-2");
     export const Play = icon("play");
     export const Pause = icon("pause");
     export const RefreshCw = icon("refresh-cw");
@@ -1335,5 +1337,201 @@ test("LiveAudioRecorder preserves pre-timeslice audio across same-recorder pause
   assert.deepEqual(
     timeline.timelineMsToPlaybackPosition(6_000, loaded2.meta.timelineSegments),
     { sessionIndex: 0, sessionOffsetMs: 3_000, virtualAudioMs: 3_000 },
+  );
+});
+
+test("archive BilingualTranscriptRow separates timestamp seek from text edit and preserves active drafts on seek", async () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+
+  const reactUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    export default React;
+    export const { Fragment, useState, useRef, useMemo, useCallback, useEffect, useLayoutEffect, memo } = React;
+  `);
+  const lucideUrl = asModule(`
+    import { createRequire } from "node:module";
+    const React = createRequire(${JSON.stringify(import.meta.url)})("react");
+    function icon(name) {
+      return (props) => React.createElement("svg", { "data-icon": name, ...props });
+    }
+    export const AlertTriangle = icon("alert-triangle");
+    export const Languages = icon("languages");
+    export const Loader2 = icon("loader-2");
+    export const Play = icon("play");
+    export const Pause = icon("pause");
+    export const RefreshCw = icon("refresh-cw");
+    export const RotateCcw = icon("rotate-ccw");
+    export const RotateCw = icon("rotate-cw");
+    export const Download = icon("download");
+    export const Trash2 = icon("trash-2");
+    export const Upload = icon("upload");
+    export const VolumeX = icon("volume-x");
+    export const X = icon("x");
+  `);
+  const typesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const summaryMarkdownStubUrl = asModule(
+    `export function collectSummaryMarkdownTextRuns() { return []; }`,
+  );
+  const searchUrl = asModule(
+    await compileTs("../lib/transcript-search.ts", [
+      ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+      [
+        'from "@/lib/summary-markdown"',
+        `from ${JSON.stringify(summaryMarkdownStubUrl)}`,
+      ],
+    ]),
+  );
+  const mediaImportStubUrl = asModule(
+    `export const MEDIA_FILE_ACCEPT = "audio/*,video/*";`,
+  );
+  const rowUrl = asModule(
+    await compileTs(
+      "../components/bilingual-transcript-row.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
+      ],
+      true,
+    ),
+  );
+  const playerUrl = asModule(
+    await compileTs(
+      "../components/record-audio-player.tsx",
+      [
+        ['from "react"', `from ${JSON.stringify(reactUrl)}`],
+        ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
+        ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
+      ],
+      true,
+    ),
+  );
+
+  const [{ BilingualTranscriptRow }, { RecordAudioPlayer }] = await Promise.all([
+    import(rowUrl),
+    import(playerUrl),
+  ]);
+
+  const segment = {
+    id: "seg-combo-1",
+    offset_ms: 15_000,
+    english: "Gradient decent converges.",
+    chinese: "梯度下降收敛。",
+  };
+
+  // 1. Non-editing archive row: timestamp click seeks, text click edits
+  const sought = [];
+  const startedEdits = [];
+  const idleTree = BilingualTranscriptRow({
+    segment,
+    showTranslation: true,
+    variant: "archive",
+    hasAudio: true,
+    isAudioActive: false,
+    isAudioPlaying: false,
+    onTimestampClick: (seg) => sought.push(seg.offset_ms),
+    editable: true,
+    onStartEdit: (seg, field) => startedEdits.push({ id: seg.id, field }),
+  });
+
+  const [timestampBtn, textContainer] = idleTree.props.children;
+  assert.equal(timestampBtn.type, "button");
+  assert.equal(timestampBtn.props["data-segment-edit-control"], "true");
+
+  // MouseDown on timestamp button prevents focus loss from an active editor
+  let prevented = false;
+  timestampBtn.props.onMouseDown({
+    button: 0,
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+
+  // Clicking timestamp seeks without entering edit mode
+  timestampBtn.props.onClick();
+  assert.deepEqual(sought, [15_000]);
+  assert.deepEqual(startedEdits, []);
+
+  // Clicking English or Chinese text enters edit mode without seeking
+  const [englishNode, chineseNode] = textContainer.props.children;
+  englishNode.props.onClick({
+    currentTarget: null,
+    clientX: 0,
+    clientY: 0,
+  });
+  chineseNode.props.onClick({
+    currentTarget: null,
+    clientX: 0,
+    clientY: 0,
+  });
+  assert.deepEqual(startedEdits, [
+    { id: "seg-combo-1", field: "english" },
+    { id: "seg-combo-1", field: "chinese" },
+  ]);
+  assert.deepEqual(sought, [15_000]);
+
+  // 2. Active edit draft + audio active renders both classes and preserves draft while seeking
+  let committed = 0;
+  let cancelled = 0;
+  const activeEdit = {
+    segmentId: segment.id,
+    field: "english",
+    draft: "Gradient descent converges cleanly.",
+    initialCaretOffset: 16,
+    originalEnglish: segment.english,
+    originalChinese: segment.chinese,
+    saving: false,
+    error: null,
+    pendingCommit: null,
+  };
+  const editingHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "archive",
+      hasAudio: true,
+      isAudioActive: true,
+      isAudioPlaying: true,
+      onTimestampClick: (seg) => sought.push(seg.offset_ms),
+      editable: true,
+      activeEdit,
+      onDraftChange: () => {},
+      onCommitEdit: () => {
+        committed += 1;
+      },
+      onCancelEdit: () => {
+        cancelled += 1;
+      },
+    }),
+  );
+  assert.match(editingHtml, /class="record-transcript is-audio-active is-editing"/);
+  assert.match(editingHtml, /data-segment-edit-control="true"/);
+  assert.match(editingHtml, /Gradient descent converges cleanly\./);
+  assert.equal(committed, 0);
+  assert.equal(cancelled, 0);
+
+  // 3. RecordAudioPlayer marks itself as a segment-edit control so player interactions do not blur-discard drafts
+  const playerHtml = renderToStaticMarkup(
+    React.createElement(RecordAudioPlayer, {
+      playing: true,
+      currentTimeMs: 15_000,
+      durationMs: 60_000,
+      playbackRate: 1,
+      onTogglePlay: () => {},
+      onSeekMs: () => {},
+      onSkipSeconds: () => {},
+      onCycleSpeed: () => {},
+      onDownload: () => {},
+      onDelete: () => {},
+    }),
+  );
+  assert.match(
+    playerHtml,
+    /<footer[^>]*class="record-audio-player"[^>]*data-segment-edit-control="true"/,
   );
 });

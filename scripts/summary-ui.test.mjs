@@ -747,6 +747,22 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        [
+          '"@/hooks/use-segment-editor"',
+          JSON.stringify(
+            asModule(
+              "export function useSegmentEditor() { return { activeEdit: null, retranslatePrompt: null, isSegmentEditable: () => false, startEdit() {}, updateDraft() {}, cancelEdit() {}, commitEdit: async () => true, retryCommit: async () => true, dismissError() {}, triggerRetranslate: async () => {}, dismissRetranslate() {}, hasActiveEdit: () => false }; }",
+            ),
+          ),
+        ],
+        [
+          '"@/lib/segment-edit"',
+          JSON.stringify(
+            asModule(
+              "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+            ),
+          ),
+        ],
         ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
         ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
         ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
@@ -1132,6 +1148,14 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        [
+          '"@/hooks/use-segment-editor"',
+          JSON.stringify(
+            asModule(
+              "export function useSegmentEditor() { return { activeEdit: null, retranslatePrompt: null, isSegmentEditable: () => false, startEdit() {}, updateDraft() {}, cancelEdit() {}, commitEdit: async () => true, retryCommit: async () => true, dismissError() {}, triggerRetranslate: async () => {}, dismissRetranslate() {}, hasActiveEdit: () => false }; }",
+            ),
+          ),
+        ],
         ['"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl)],
         ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
         ['"@/lib/translation-config"', JSON.stringify(translationConfigUrl)],

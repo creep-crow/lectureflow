@@ -912,6 +912,22 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-segment-editor"',
+      JSON.stringify(
+        asModule(
+          "export function useSegmentEditor() { return { activeEdit: null, retranslatePrompt: null, isSegmentEditable: () => false, startEdit() {}, updateDraft() {}, cancelEdit() {}, commitEdit: async () => true, retryCommit: async () => true, dismissError() {}, triggerRetranslate: async () => {}, dismissRetranslate() {}, hasActiveEdit: () => false }; }",
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/segment-edit"',
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
@@ -1627,6 +1643,22 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(realNotesHookUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-segment-editor"',
+      JSON.stringify(
+        asModule(
+          "export function useSegmentEditor() { return { activeEdit: null, retranslatePrompt: null, isSegmentEditable: () => false, startEdit() {}, updateDraft() {}, cancelEdit() {}, commitEdit: async () => true, retryCommit: async () => true, dismissError() {}, triggerRetranslate: async () => {}, dismissRetranslate() {}, hasActiveEdit: () => false }; }",
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/segment-edit"',
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))
@@ -2034,6 +2066,22 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-segment-editor"',
+      JSON.stringify(
+        asModule(
+          "export function useSegmentEditor() { return { activeEdit: null, retranslatePrompt: null, isSegmentEditable: () => false, startEdit() {}, updateDraft() {}, cancelEdit() {}, commitEdit: async () => true, retryCommit: async () => true, dismissError() {}, triggerRetranslate: async () => {}, dismissRetranslate() {}, hasActiveEdit: () => false }; }",
+        ),
+      ),
+    )
+    .replaceAll(
+      '"@/lib/segment-edit"',
+      JSON.stringify(
+        asModule(
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl))
     .replaceAll('"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesShimUrl))
     .replaceAll('"@/components/transcript-list"', JSON.stringify(transcriptListShimUrl))

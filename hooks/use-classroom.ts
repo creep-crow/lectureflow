@@ -100,6 +100,13 @@ import {
   type ImportRunResult,
 } from "@/lib/media-import";
 import {
+  applyLocalSegmentEdit,
+  applyOptimisticSegmentEdit,
+  revertOptimisticSegmentEdit,
+  type SegmentEditOptimisticPatch,
+  type SegmentEditPatchResult,
+} from "@/lib/segment-edit";
+import {
   LIVE_MODEL,
   TRANSLATION_MODEL,
   type Classroom,
@@ -225,6 +232,9 @@ export function useClassroom() {
     [pendingSignatureByClassroom, setPendingSignatureByClassroom] = useState<
       Record<string, string>
     >({}),
+    [queuedSegmentIds, setQueuedSegmentIds] = useState<ReadonlySet<string>>(
+      () => new Set(),
+    ),
     [exportedPendingByClassroom, setExportedPendingByClassroom] = useState<
       Record<string, string>
     >({}),
@@ -276,6 +286,9 @@ export function useClassroom() {
     previousElapsedRef = useRef(0),
     capturePausedRef = useRef(false),
     activeDeviceIdRef = useRef(""),
+    segmentsRevisionKnownRef = useRef(true),
+    segmentEditRevisionRef = useRef(new Map<string, number>()),
+    draftEnqueueRevisionRef = useRef(new Map<string, number>()),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -580,8 +593,10 @@ export function useClassroom() {
   const syncQueueState = useCallback(() => {
     const counts: Record<string, number> = {};
     const versionsByClassroom = new Map<string, string[]>();
+    const ids = new Set<string>();
     for (const item of queue.current.values()) {
       counts[item.classroomId] = (counts[item.classroomId] ?? 0) + 1;
+      ids.add(`${item.classroomId}:${item.segment.id}`);
       const list = versionsByClassroom.get(item.classroomId);
       const token = `${item.segment.id}:${item.version}`;
       if (list) {
@@ -597,6 +612,7 @@ export function useClassroom() {
     setUnsaved(queue.current.size);
     setUnsavedByClassroom(counts);
     setPendingSignatureByClassroom(signatures);
+    setQueuedSegmentIds(ids);
   }, []);
   const markPendingExported = useCallback(
     (classroomId: string, pending: readonly PendingJournalEntry[]) => {
@@ -802,9 +818,15 @@ export function useClassroom() {
               },
             );
             if (
+              typeof res?.segments_revision === "number" &&
               isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
             ) {
-              advanceLocalSegmentsRevision(classroomId, res?.segments_revision);
+              advanceLocalSegmentsRevision(classroomId, res.segments_revision);
+            } else if (
+              typeof res?.segments_revision !== "number" &&
+              currentRef.current?.id === classroomId
+            ) {
+              segmentsRevisionKnownRef.current = false;
             }
           },
           onAck: async (item) => {
@@ -912,6 +934,52 @@ export function useClassroom() {
       ),
     [flush],
   );
+  const markSegmentEdited = useCallback(
+    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+      const affected = new Set<string>([anchorId]);
+      if (clearedIds) {
+        for (const id of clearedIds) affected.add(id);
+      }
+      const anchor = segmentsRef.current.find((row) => row.id === anchorId);
+      if (anchor?.translation_group?.length) {
+        for (const memberId of anchor.translation_group) {
+          affected.add(memberId);
+        }
+      }
+      for (const segId of affected) {
+        const key = `${classroomId}:${segId}`;
+        segmentEditRevisionRef.current.set(
+          key,
+          (segmentEditRevisionRef.current.get(key) ?? 0) + 1,
+        );
+      }
+      if (semantic.current && semanticId.current === classroomId) {
+        const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
+        const invalidated = semantic.current.invalidate?.([...affected]);
+        if (Array.isArray(invalidated)) {
+          return invalidated.includes(anchorId);
+        }
+        return hadAnchorPending;
+      }
+      return false;
+    },
+    [],
+  );
+  const appendForTranslation = useCallback(
+    (
+      translator: FastTranslator,
+      classroomId: string,
+      fragment: { id: string; text: string },
+    ) => {
+      const key = `${classroomId}:${fragment.id}`;
+      draftEnqueueRevisionRef.current.set(
+        key,
+        segmentEditRevisionRef.current.get(key) ?? 0,
+      );
+      translator.append(fragment);
+    },
+    [],
+  );
   const semanticFor = useCallback(
     (id: string) => {
       if (semantic.current && semanticId.current === id)
@@ -938,6 +1006,13 @@ export function useClassroom() {
         refine,
         onDraft: (fragment, translation) => {
           if (currentRef.current?.id !== id) return;
+          const editKey = `${id}:${fragment.id}`;
+          if (
+            (draftEnqueueRevisionRef.current.get(editKey) ?? 0) !==
+            (segmentEditRevisionRef.current.get(editKey) ?? 0)
+          ) {
+            return;
+          }
           if (collectRefinedSegmentIds(segmentsRef.current).has(fragment.id)) {
             return;
           }
@@ -994,12 +1069,20 @@ export function useClassroom() {
           if (
             currentRef.current?.id !== id ||
             !snapshotMatches(segmentsRef.current, window.expected)
-          )
+          ) {
+            if (currentRef.current?.id === id) {
+              segmentsRevisionKnownRef.current = false;
+            }
             return false;
+          }
           updateSegments((rows) =>
             applyRefinement(rows, window.expected, groups),
           );
-          advanceLocalSegmentsRevision(id, res?.segments_revision);
+          if (typeof res?.segments_revision === "number") {
+            advanceLocalSegmentsRevision(id, res.segments_revision);
+          } else {
+            segmentsRevisionKnownRef.current = false;
+          }
           return true;
         },
         onPending: (count, polishing) => {
@@ -1014,9 +1097,20 @@ export function useClassroom() {
           if (importingRef.current && importAbortRef.current?.signal.aborted) {
             return;
           }
+          const activeIds =
+            stage === "draft"
+              ? ids.filter((segId) => {
+                  const editKey = `${id}:${segId}`;
+                  return (
+                    (draftEnqueueRevisionRef.current.get(editKey) ?? 0) ===
+                    (segmentEditRevisionRef.current.get(editKey) ?? 0)
+                  );
+                })
+              : ids;
+          if (!activeIds.length) return;
           updateSegments((rows) =>
             rows.map((s) =>
-              ids.includes(s.id)
+              activeIds.includes(s.id)
                 ? {
                     ...s,
                     ...(stage === "draft"
@@ -1049,6 +1143,7 @@ export function useClassroom() {
     semantic.current?.dispose();
     semantic.current = null;
     semanticId.current = "";
+    draftEnqueueRevisionRef.current.clear();
     keyPool.current?.pool.dispose?.();
     keyPool.current = null;
     pendingRef.current = 0;
@@ -1641,7 +1736,10 @@ export function useClassroom() {
           updateSegments((rows) => [...rows, ...parts]);
           for (const segment of parts) {
             enqueue(id, segment);
-            translator.append({ id: segment.id, text: segment.english });
+            appendForTranslation(translator, id, {
+              id: segment.id,
+              text: segment.english,
+            });
           }
           void flush();
         },
@@ -2007,7 +2105,10 @@ export function useClassroom() {
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
             if (s.chinese || s.translation_group?.length) break;
-            translator.append({ id: s.id, text: s.english });
+            appendForTranslation(translator, active.id, {
+              id: s.id,
+              text: s.english,
+            });
           }
         }
       }
@@ -2018,7 +2119,7 @@ export function useClassroom() {
       );
       void translator.finish();
     },
-    [semanticFor, updateSegments],
+    [appendForTranslation, semanticFor, updateSegments],
   );
   async function showDemo(): Promise<boolean> {
     if (hasClassroomTransitionBlocker()) {
@@ -2560,7 +2661,10 @@ export function useClassroom() {
         );
         for (const seg of failedDrafts) {
           if (!translator.has(seg.id)) {
-            translator.append({ id: seg.id, text: seg.english });
+            appendForTranslation(translator, id, {
+              id: seg.id,
+              text: seg.english,
+            });
           }
         }
         void translator.finish();
@@ -2793,7 +2897,10 @@ export function useClassroom() {
               };
               for (const segment of parts) {
                 enqueue(classroomId, segment);
-                translator.append({ id: segment.id, text: segment.english });
+                appendForTranslation(translator, classroomId, {
+                  id: segment.id,
+                  text: segment.english,
+                });
               }
               void flush();
               emitChunkProgress(chunkIndex, totalChunks);
@@ -2879,6 +2986,152 @@ export function useClassroom() {
       return next;
     });
   }, []);
+  const unpersistedSegmentIds = useMemo(() => {
+    const activeId = current?.id;
+    const ids = new Set<string>();
+    if (!activeId) return ids;
+    const prefix = `${activeId}:`;
+    for (const entry of queuedSegmentIds) {
+      if (entry.startsWith(prefix)) {
+        ids.add(entry.slice(prefix.length));
+      }
+    }
+    for (const item of quarantined) {
+      if (item.classroomId === activeId) {
+        ids.add(item.segment.id);
+      }
+    }
+    return ids;
+  }, [current?.id, queuedSegmentIds, quarantined]);
+  const getExpectedSegmentsRevisionForEdit = useCallback(() => {
+    if (!segmentsRevisionKnownRef.current) return undefined;
+    return currentRef.current?.segments_revision;
+  }, []);
+  const applySegmentEditOptimistic = useCallback(
+    (
+      classroomId: string,
+      anchorId: string,
+      english: string,
+      chinese: string,
+      clearedIds?: readonly string[],
+    ) => {
+      if (demoRef.current || currentRef.current?.id !== classroomId) {
+        return () => {};
+      }
+      const translatorAtApply = semantic.current;
+      const cancelledActiveDraft = markSegmentEdited(
+        classroomId,
+        anchorId,
+        clearedIds,
+      );
+      const editKey = `${classroomId}:${anchorId}`;
+      const editRevisionAtApply =
+        segmentEditRevisionRef.current.get(editKey) ?? 0;
+      let patch: SegmentEditOptimisticPatch | null = null;
+      updateSegments((rows) => {
+        const applied = applyOptimisticSegmentEdit(
+          rows,
+          classroomId,
+          anchorId,
+          english,
+          chinese,
+          clearedIds,
+        );
+        patch = applied.patch;
+        return applied.segments;
+      });
+      let rolledBack = false;
+      return () => {
+        if (rolledBack || !patch) return;
+        rolledBack = true;
+        if (demoRef.current || currentRef.current?.id !== classroomId) return;
+        const appliedPatch = patch;
+        updateSegments((rows) => {
+          const reverted = revertOptimisticSegmentEdit(
+            rows,
+            currentRef.current?.id,
+            appliedPatch,
+          );
+          if (
+            !cancelledActiveDraft ||
+            semantic.current !== translatorAtApply ||
+            semanticId.current !== classroomId ||
+            (segmentEditRevisionRef.current.get(editKey) ?? 0) !==
+              editRevisionAtApply
+          ) {
+            return reverted;
+          }
+          let markedRetryable = false;
+          const next = reverted.map((row) => {
+            if (
+              row.id === anchorId &&
+              row.english === appliedPatch.previousEnglish &&
+              row.chinese === "" &&
+              !row.translationError &&
+              !row.translation_group?.length
+            ) {
+              markedRetryable = true;
+              return { ...row, translationError: true };
+            }
+            return row;
+          });
+          return markedRetryable ? next : reverted;
+        });
+      };
+    },
+    [markSegmentEdited, updateSegments],
+  );
+  const commitSegmentEditResult = useCallback(
+    (classroomId: string, result: SegmentEditPatchResult) => {
+      if (demoRef.current || currentRef.current?.id !== classroomId) return;
+      markSegmentEdited(
+        classroomId,
+        result.segment.id,
+        result.cleared_segment_ids,
+      );
+      segmentsRevisionKnownRef.current = true;
+      updateSegments((rows) =>
+        applyLocalSegmentEdit(
+          rows,
+          result.segment.id,
+          result.segment.english,
+          result.segment.chinese,
+          result.cleared_segment_ids,
+        ),
+      );
+      if (currentRef.current && currentRef.current.id === classroomId) {
+        const updated: Classroom = {
+          ...currentRef.current,
+          segments_revision: result.segments_revision,
+        };
+        currentRef.current = updated;
+        setCurrent(updated);
+      }
+    },
+    [markSegmentEdited, updateSegments],
+  );
+  const refreshSegmentsForConflict = useCallback(async () => {
+    const active = currentRef.current;
+    if (!active || demoRef.current) return null;
+    const full = await readFullClassroom(active.id);
+    if (currentRef.current?.id !== active.id) return null;
+    segmentsRevisionKnownRef.current = true;
+    const pending = pendingForClassroom(active.id);
+    const mergedSegments = mergePendingSegments(full.segments, pending);
+    updateSegments(() => mergedSegments);
+    const updatedClassroom: Classroom = {
+      ...currentRef.current,
+      title: full.classroom.title,
+      segments_revision: full.classroom.segments_revision ?? 0,
+    };
+    currentRef.current = updatedClassroom;
+    setCurrent(updatedClassroom);
+    applyAnalyses(full.analyses);
+    return {
+      segmentsRevision: updatedClassroom.segments_revision ?? 0,
+      segments: displaySegments(mergedSegments),
+    };
+  }, [applyAnalyses, pendingForClassroom, updateSegments]);
   return {
     settings,
     setSettings,
@@ -2938,6 +3191,11 @@ export function useClassroom() {
     translationPending,
     draftPending,
     refining,
+    unpersistedSegmentIds,
+    getExpectedSegmentsRevisionForEdit,
+    applySegmentEditOptimistic,
+    commitSegmentEditResult,
+    refreshSegmentsForConflict,
     streamCharacters,
     thinkingActive,
     devices,

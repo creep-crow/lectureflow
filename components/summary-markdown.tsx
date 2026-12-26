@@ -116,9 +116,13 @@ function renderInlineNodes(
               key={key}
               type="button"
               className={chipClass}
+              onMouseDown={(e) => {
+                if (e.button === 0) e.preventDefault();
+              }}
               onClick={() => onTimestampClick(node.offsetMs)}
               aria-label={`跳转到 ${node.label}`}
               title={`跳转到课堂原文 ${node.label}`}
+              data-segment-edit-control="true"
             >
               {labelNode}
             </button>

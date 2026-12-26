@@ -68,6 +68,7 @@ export function RecordAudioPlayer({
       className="record-audio-player"
       role="region"
       aria-label="课堂音频播放器"
+      data-segment-edit-control="true"
     >
       {warning && (
         <div className="record-audio-warning" role="status">
@@ -93,6 +94,9 @@ export function RecordAudioPlayer({
           className="record-audio-play-btn"
           aria-label={playing ? "暂停播放" : "开始播放"}
           title={playing ? "暂停 (Space)" : "播放 (Space)"}
+          onMouseDown={(e) => {
+            if (e.button === 0) e.preventDefault();
+          }}
           onClick={onTogglePlay}
         >
           {playing ? (
@@ -108,6 +112,9 @@ export function RecordAudioPlayer({
             className="record-audio-skip-btn"
             aria-label="后退 5 秒"
             title="后退 5 秒 (←)"
+            onMouseDown={(e) => {
+              if (e.button === 0) e.preventDefault();
+            }}
             onClick={() => onSkipSeconds(-5)}
           >
             <RotateCcw size={16} aria-hidden="true" />
@@ -120,6 +127,9 @@ export function RecordAudioPlayer({
             className="record-audio-skip-btn"
             aria-label="前进 5 秒"
             title="前进 5 秒 (→)"
+            onMouseDown={(e) => {
+              if (e.button === 0) e.preventDefault();
+            }}
             onClick={() => onSkipSeconds(5)}
           >
             <RotateCw size={16} aria-hidden="true" />
@@ -165,6 +175,9 @@ export function RecordAudioPlayer({
           className="record-audio-speed-btn"
           aria-label={`播放倍速 ${playbackRate}x，点击切换`}
           title="切换播放倍速"
+          onMouseDown={(e) => {
+            if (e.button === 0) e.preventDefault();
+          }}
           onClick={onCycleSpeed}
         >
           {playbackRate}x
