@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
@@ -10,9 +11,9 @@ import { Readable, Writable, PassThrough } from 'node:stream';
 import { Miniflare, Log, LogLevel } from 'miniflare';
 import ts from 'typescript';
 import { spawn } from 'node:child_process';
-import { inferLegacyMigrations, localD1SqlitePath, prepareDatabase } from './local-db.mjs';
+import { backupLocalD1Database, inferLegacyMigrations, localD1SqlitePath, prepareDatabase, restoreLocalDatabase } from './local-db.mjs';
 import { allowedLocalRequest, loadOrCreateLocalSecret, safeReturn, startLocalServer } from './local-server.mjs';
-import { acquireSetupLock, root, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
+import { acquireSetupLock, root, runNode, runtime, startNode, stopChild, validatePort, waitForBackendExit } from './local-core.mjs';
 import { trackLocalProcess } from './local-process.mjs';
 import { loadLocalWorkerBindings } from './local-worker.mjs';
 import { runStdioBridge } from './mcp-stdio.mjs';
@@ -1134,6 +1135,219 @@ test('prepareDatabase aborts without applying migrations when pre-migration back
       liveDb.close();
     }
   } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('backupLocalD1Database preserves a pre-existing verified backup without clobbering or deleting it', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-backup-noclobber-'));
+  try {
+    const sourceA = path.join(tempDir, 'source-a.sqlite');
+    const sourceB = path.join(tempDir, 'source-b.sqlite');
+    const backupDir = path.join(tempDir, 'backups');
+    const backupPath = path.join(backupDir, 'classrooms-existing.sqlite');
+
+    const dbA = new DatabaseSync(sourceA);
+    try {
+      dbA.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      dbA.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('a', 'first-verified-backup');
+    } finally {
+      dbA.close();
+    }
+
+    const dbB = new DatabaseSync(sourceB);
+    try {
+      dbB.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      dbB.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('b', 'second-db-attempt');
+    } finally {
+      dbB.close();
+    }
+
+    // First backup creates and verifies backupPath.
+    await backupLocalD1Database(sourceA, backupPath);
+
+    // Second backup targeting the same path must fail without deleting or replacing the prior backup.
+    await assert.rejects(() => backupLocalD1Database(sourceB, backupPath), /目标备份文件已存在/);
+
+    const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        verifyDb.prepare('PRAGMA integrity_check').all().map(row => ({ ...row })),
+        [{ integrity_check: 'ok' }],
+      );
+      assert.deepEqual(
+        verifyDb.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'a', value: 'first-verified-backup' }],
+      );
+    } finally {
+      verifyDb.close();
+    }
+
+    // No stray temporary staging files should remain from the failed attempt.
+    assert.deepEqual(await readdir(backupDir), [path.basename(backupPath)]);
+
+    // Missing source DBs fail cleanly without creating empty source or backup files.
+    const missingSource = path.join(tempDir, 'nonexistent.sqlite');
+    const missingBackup = path.join(backupDir, 'missing-backup.sqlite');
+    await assert.rejects(() => backupLocalD1Database(missingSource, missingBackup), /本地数据库文件不存在或为空/);
+    await assert.rejects(() => access(missingSource));
+    await assert.rejects(() => access(missingBackup));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareDatabase uses unique backup destinations when multiple upgrades occur within the same millisecond', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-backup-unique-'));
+  const databaseId = '00000000-0000-4000-8000-000000000000';
+  const originalNow = Date.now;
+  try {
+    const runtimeDir = path.join(tempDir, 'runtime');
+    const persistDirA = path.join(tempDir, 'wrangler-state-a');
+    const persistDirB = path.join(tempDir, 'wrangler-state-b');
+    const sourceConfigPath = path.join(tempDir, 'wrangler.json');
+    await writeFile(
+      sourceConfigPath,
+      JSON.stringify({
+        name: 'lectureflow',
+        compatibility_date: '2026-05-15',
+        d1_databases: [{ binding: 'DB', database_name: 'site-creator-d1', database_id: databaseId }],
+      }),
+    );
+
+    await seedPopulated0009LocalDb(persistDirA, databaseId);
+    await seedPopulated0009LocalDb(persistDirB, databaseId);
+
+    Date.now = () => 1700000000000;
+    const first = await prepareDatabase({ runtimeDir, persistDir: persistDirA, sourceConfigPath });
+    const second = await prepareDatabase({ runtimeDir, persistDir: persistDirB, sourceConfigPath });
+
+    assert.ok(first.backupPath && second.backupPath);
+    assert.notEqual(first.backupPath, second.backupPath);
+    assert.equal(path.dirname(first.backupPath), path.join(runtimeDir, 'backups'));
+    assert.equal(path.dirname(second.backupPath), path.join(runtimeDir, 'backups'));
+
+    const backupFiles = (await readdir(path.join(runtimeDir, 'backups'))).sort();
+    assert.deepEqual(
+      backupFiles,
+      [path.basename(first.backupPath), path.basename(second.backupPath)].sort(),
+    );
+  } finally {
+    Date.now = originalNow;
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('restoreLocalDatabase restores to a fresh path and refuses existing targets or sidecars without destroying uncheckpointed WAL rows', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lectureflow-restore-guard-'));
+  const targetPath = path.join(tempDir, 'target.sqlite');
+  const backupSourcePath = path.join(tempDir, 'backup-source.sqlite');
+  const backupPath = path.join(tempDir, 'backup.sqlite');
+  const freshTargetPath = path.join(tempDir, 'restored', 'fresh.sqlite');
+  const straySidecarTarget = path.join(tempDir, 'stray.sqlite');
+  const strayWalPath = `${straySidecarTarget}-wal`;
+  try {
+    // 1. Create a WAL-mode target DB with a checkpointed base row.
+    const targetDb = new DatabaseSync(targetPath);
+    try {
+      targetDb.exec('PRAGMA journal_mode = WAL;');
+      targetDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      targetDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('base-1', 'checkpointed base row');
+      targetDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } finally {
+      targetDb.close();
+    }
+
+    // 2. Write a second committed row in a child process and exit before checkpointing.
+    runNode([
+      '-e',
+      [
+        'const { DatabaseSync } = require("node:sqlite");',
+        'const db = new DatabaseSync(process.argv[1]);',
+        'db.exec("PRAGMA wal_autocheckpoint = 0;");',
+        'db.prepare("INSERT INTO items (id, value) VALUES (?, ?)").run("wal-2", "uncheckpointed wal row");',
+        'process.exit(0);',
+      ].join(' '),
+      targetPath,
+    ], { capture: true });
+
+    const walBefore = await stat(`${targetPath}-wal`);
+    assert.ok(walBefore.isFile() && walBefore.size > 0, 'expected non-empty -wal sidecar before restore attempt');
+
+    const verifyBefore = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsBefore = verifyBefore.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsBefore, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyBefore.close();
+    }
+
+    // 3. Create a valid, different backup database.
+    const backupSourceDb = new DatabaseSync(backupSourcePath);
+    try {
+      backupSourceDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      backupSourceDb.prepare('INSERT INTO items (id, value) VALUES (?, ?)').run('backup-1', 'valid backup row');
+    } finally {
+      backupSourceDb.close();
+    }
+    await backupLocalD1Database(backupSourcePath, backupPath);
+
+    // 4. Mark target read-only and attempt restore onto the existing target.
+    await chmod(targetPath, 0o444);
+    await assert.rejects(() => restoreLocalDatabase(backupPath, targetPath), /目标路径已存在/);
+
+    // 5. Verify WAL sidecar, both committed target rows, and the backup are all preserved.
+    const walAfter = await stat(`${targetPath}-wal`);
+    assert.ok(walAfter.isFile() && walAfter.size > 0, 'expected -wal sidecar to remain intact after failed restore');
+
+    await chmod(targetPath, 0o644);
+    const verifyAfter = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const rowsAfter = verifyAfter.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row }));
+      assert.deepEqual(rowsAfter, [
+        { id: 'base-1', value: 'checkpointed base row' },
+        { id: 'wal-2', value: 'uncheckpointed wal row' },
+      ]);
+    } finally {
+      verifyAfter.close();
+    }
+
+    const verifyBackup = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        verifyBackup.prepare('PRAGMA integrity_check').all().map(row => ({ ...row })),
+        [{ integrity_check: 'ok' }],
+      );
+      assert.deepEqual(
+        verifyBackup.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'backup-1', value: 'valid backup row' }],
+      );
+    } finally {
+      verifyBackup.close();
+    }
+
+    // 6. Refuse restoring to a path that has an orphaned sidecar without deleting the sidecar.
+    await writeFile(strayWalPath, 'live-wal-marker', 'utf8');
+    await assert.rejects(() => restoreLocalDatabase(backupPath, straySidecarTarget), /目标路径已存在 SQLite 辅助文件/);
+    assert.equal(await readFile(strayWalPath, 'utf8'), 'live-wal-marker');
+    await assert.rejects(() => access(straySidecarTarget));
+
+    // 7. Restoring into a fresh path succeeds and preserves backup contents.
+    await restoreLocalDatabase(backupPath, freshTargetPath);
+    const restoredDb = new DatabaseSync(freshTargetPath, { readOnly: true });
+    try {
+      assert.deepEqual(
+        restoredDb.prepare('SELECT id, value FROM items ORDER BY id').all().map(row => ({ ...row })),
+        [{ id: 'backup-1', value: 'valid backup row' }],
+      );
+    } finally {
+      restoredDb.close();
+    }
+  } finally {
+    await chmod(targetPath, 0o644).catch(() => {});
     await rm(tempDir, { recursive: true, force: true });
   }
 });

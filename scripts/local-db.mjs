@@ -1,11 +1,14 @@
-import { createHash, createHmac } from 'node:crypto';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { parseEnv } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { root, runtime, runNode, log } from './local-core.mjs';
 
 const D1_OBJECT_UNIQUE_KEY = 'miniflare-D1DatabaseObject';
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
 
 export function localD1SqlitePath(persistDir, databaseId) {
   if (!databaseId) throw new Error('本地数据库配置缺少 database_id。');
@@ -16,34 +19,109 @@ export function localD1SqlitePath(persistDir, databaseId) {
   return path.join(persistDir, 'v3', 'd1', D1_OBJECT_UNIQUE_KEY, `${objectId}.sqlite`);
 }
 
+function verifySqliteDatabase(sqlitePath) {
+  const verifyDb = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const rows = verifyDb.prepare('PRAGMA integrity_check').all();
+    if (rows.length !== 1 || rows[0]?.integrity_check !== 'ok') {
+      throw new Error(`升级前备份校验失败：${JSON.stringify(rows)}`);
+    }
+  } finally {
+    verifyDb.close();
+  }
+}
+
+async function assertPathAbsent(filePath, message) {
+  try {
+    await lstat(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error(message);
+}
+
+async function publishNoClobber(tempPath, destPath) {
+  try {
+    await link(tempPath, destPath);
+  } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EXDEV' || error.code === 'ENOTSUP') {
+      await copyFile(tempPath, destPath, fsConstants.COPYFILE_EXCL);
+    } else {
+      throw error;
+    }
+  }
+}
+
 export async function backupLocalD1Database(sourcePath, backupPath) {
-  const sourceStat = await stat(sourcePath);
+  let sourceStat;
+  try {
+    sourceStat = await stat(sourcePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error(`升级前备份失败：本地数据库文件不存在或为空（${sourcePath}）。`);
+    }
+    throw error;
+  }
   if (!sourceStat.isFile() || sourceStat.size === 0) {
     throw new Error(`升级前备份失败：本地数据库文件不存在或为空（${sourcePath}）。`);
   }
+  await assertPathAbsent(backupPath, `升级前备份失败：目标备份文件已存在，已保留现有备份（${backupPath}）。`);
   await mkdir(path.dirname(backupPath), { recursive: true });
-  const { DatabaseSync } = await import('node:sqlite');
-  const escaped = backupPath.replace(/'/g, "''");
-  const sourceDb = new DatabaseSync(sourcePath);
+  const tempPath = `${backupPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    sourceDb.exec(`VACUUM INTO '${escaped}'`);
-  } catch (error) {
-    await rm(backupPath, { force: true }).catch(() => {});
-    throw error;
-  } finally {
-    sourceDb.close();
-  }
-  const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
-  try {
-    const check = verifyDb.prepare('PRAGMA integrity_check').get();
-    if (check?.integrity_check !== 'ok') {
-      throw new Error(`升级前备份校验失败：${check?.integrity_check ?? 'unknown'}`);
+    const sourceDb = new DatabaseSync(sourcePath);
+    try {
+      sourceDb.exec('PRAGMA busy_timeout = 5000;');
+      sourceDb.prepare('VACUUM INTO ?').run(tempPath);
+    } finally {
+      sourceDb.close();
     }
-  } catch (error) {
-    await rm(backupPath, { force: true }).catch(() => {});
-    throw error;
+    const tempStat = await stat(tempPath);
+    if (!tempStat.isFile() || tempStat.size === 0) {
+      throw new Error(`升级前备份失败：生成的备份文件为空（${backupPath}）。`);
+    }
+    verifySqliteDatabase(tempPath);
+    await assertPathAbsent(backupPath, `升级前备份失败：目标备份文件已存在，已保留现有备份（${backupPath}）。`);
+    await publishNoClobber(tempPath, backupPath);
+    return backupPath;
   } finally {
-    verifyDb.close();
+    await rm(tempPath, { force: true }).catch(() => {});
+  }
+}
+
+async function assertRestoreTargetClear(targetPath) {
+  await assertPathAbsent(targetPath, `目标路径已存在数据库文件，请恢复到新的空白路径，已停止恢复：${targetPath}`);
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    await assertPathAbsent(`${targetPath}${suffix}`, `目标路径已存在 SQLite 辅助文件（${suffix}），请恢复到新的空白路径，已停止恢复：${targetPath}${suffix}`);
+  }
+}
+
+export async function restoreLocalDatabase(backupPath, targetPath) {
+  let backupInfo;
+  try {
+    backupInfo = await stat(backupPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error(`未找到本地数据库备份文件：${backupPath}`);
+    }
+    throw error;
+  }
+  if (!backupInfo.isFile() || backupInfo.size === 0) {
+    throw new Error(`本地数据库备份文件无效：${backupPath}`);
+  }
+  verifySqliteDatabase(backupPath);
+  await assertRestoreTargetClear(targetPath);
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  const tempPath = `${targetPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await copyFile(backupPath, tempPath);
+    verifySqliteDatabase(tempPath);
+    await assertRestoreTargetClear(targetPath);
+    await publishNoClobber(tempPath, targetPath);
+    return targetPath;
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => {});
   }
 }
 
@@ -92,8 +170,9 @@ export async function prepareDatabase({
   const lines = ['GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'TRANSLATION_ALLOWED_HOSTS'].filter(name => env[name]?.trim()).map(name => `${name}=${JSON.stringify(env[name])}`);
   await writeFile(path.join(backendDir, '.dev.vars'), lines.join('\n') + '\n', { mode: 0o600 });
   const wranglerArgs = ['--import', pathToFileURL(path.join(root, 'scripts/sites-env.mjs')).href, path.join(root, 'node_modules/wrangler/bin/wrangler.js')];
+  const wranglerEnv = { CI: '1', SITES_RUNTIME_ROOT: runtimeDir };
   const common = ['DB', '--local', '--config', configPath, '--persist-to', persistDir];
-  const execute = (sql) => JSON.parse(runNode([...wranglerArgs, 'd1', 'execute', ...common, '--command', sql, '--json'], { capture: true, env: { CI: '1' } }));
+  const execute = (sql) => JSON.parse(runNode([...wranglerArgs, 'd1', 'execute', ...common, '--command', sql, '--json'], { capture: true, env: wranglerEnv }));
   const columns = {};
   for (const table of ['classrooms', 'segments', 'analyses']) columns[table] = execute(`PRAGMA table_info(${table})`)[0].results.map(row => row.name);
   const indexes = execute("SELECT name FROM sqlite_master WHERE type='index'")[0].results.map(row => row.name);
@@ -106,14 +185,14 @@ export async function prepareDatabase({
   if (pending.length && legacy.length) {
     const backupDir = path.join(runtimeDir, 'backups');
     await mkdir(backupDir, { recursive: true });
-    backupPath = path.join(backupDir, `classrooms-${Date.now()}.sqlite`);
+    backupPath = path.join(backupDir, `classrooms-${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}.sqlite`);
     const sourceSqlitePath = localD1SqlitePath(persistDir, dbBinding.preview_database_id || dbBinding.database_id);
     await backupDb(sourceSqlitePath, backupPath);
     log('升级前已备份本地数据库：' + (path.relative(root, backupPath) || backupPath));
   }
   for (const name of legacy.filter(name => !applied.includes(name))) execute(`INSERT OR IGNORE INTO d1_migrations(name) VALUES ('${name}')`);
   log('检查并应用尚未完成的本地数据库迁移。');
-  runNode([...wranglerArgs, 'd1', 'migrations', 'apply', ...common], { capture: true, env: { CI: '1' } });
+  runNode([...wranglerArgs, 'd1', 'migrations', 'apply', ...common], { capture: true, env: wranglerEnv });
   log('本地数据库已就绪，已有课堂已保留。');
   return { configPath, wranglerArgs, backupPath };
 }
