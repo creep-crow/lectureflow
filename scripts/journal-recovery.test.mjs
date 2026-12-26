@@ -2778,3 +2778,489 @@ test("mergePendingSegments orders earlier quarantined and unmatched segments chr
   );
 });
 
+/** Creates an IDBFactory whose transaction completion can be explicitly paused per op. */
+function createControllableIndexedDB() {
+  const databases = new Map();
+  const pendingFaults = [];
+  const pendingDelays = [];
+  const clone = (val) => structuredClone(val);
+
+  return {
+    failNext(storeName, op, error) {
+      pendingFaults.push({ storeName, op, error });
+    },
+    delayNext(storeName, op, promise) {
+      pendingDelays.push({ storeName, op, promise });
+    },
+    open(name, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction(storeNames) {
+            const scope = Array.isArray(storeNames)
+              ? [...storeNames]
+              : [storeNames];
+            const scopeSet = new Set(scope);
+            const snapshots = new Map();
+            for (const storeName of scope) {
+              const s = state.stores.get(storeName);
+              if (!s) throw new Error(`Missing store ${storeName}`);
+              snapshots.set(
+                storeName,
+                new Map([...s.rows.entries()].map(([k, v]) => [k, clone(v)])),
+              );
+            }
+
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+
+            const rollback = () => {
+              for (const [storeName, snap] of snapshots.entries()) {
+                state.stores.get(storeName).rows = snap;
+              }
+            };
+
+            const finalizeAbort = (err) => {
+              if (settled) return;
+              settled = true;
+              rollback();
+              tx.error = err ?? tx.error ?? new Error("Transaction aborted");
+              queueMicrotask(() => {
+                tx.onerror?.({ target: tx });
+                tx.onabort?.({ target: tx });
+              });
+            };
+
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+
+            const takeFault = (storeName, op) => {
+              const idx = pendingFaults.findIndex(
+                (f) => f.storeName === storeName && f.op === op,
+              );
+              if (idx === -1) return null;
+              return pendingFaults.splice(idx, 1)[0].error;
+            };
+
+            const takeDelay = (storeName, op) => {
+              const idx = pendingDelays.findIndex(
+                (d) => d.storeName === storeName && d.op === op,
+              );
+              if (idx === -1) return null;
+              return pendingDelays.splice(idx, 1)[0].promise;
+            };
+
+            const makeTxRequest = (storeName, op, run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              const delay = takeDelay(storeName, op);
+              const execute = () => {
+                try {
+                  if (settled) return;
+                  const injected = takeFault(storeName, op);
+                  if (injected) throw injected;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } catch (err) {
+                  r.error = err;
+                  r.onerror?.({ target: r });
+                  finalizeAbort(err);
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              };
+              if (delay) {
+                void delay.then(execute);
+              } else {
+                queueMicrotask(execute);
+              }
+              scheduleFinishCheck();
+              return r;
+            };
+
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                finalizeAbort(tx.error ?? new Error("Transaction aborted"));
+              },
+              objectStore(targetName) {
+                if (!scopeSet.has(targetName)) {
+                  throw new Error(`Store ${targetName} not in scope`);
+                }
+                const s = state.stores.get(targetName);
+                return {
+                  put(value) {
+                    const copy = clone(value);
+                    return makeTxRequest(targetName, "put", () => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return makeTxRequest(targetName, "get", () => {
+                      const found = s.rows.get(key);
+                      return found ? clone(found) : undefined;
+                    });
+                  },
+                  delete(key) {
+                    return makeTxRequest(targetName, "delete", () => {
+                      s.rows.delete(key);
+                      return undefined;
+                    });
+                  },
+                  getAll() {
+                    return makeTxRequest(targetName, "getAll", () =>
+                      [...s.rows.values()].map((r) => clone(r)),
+                    );
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(query) {
+                        return makeTxRequest(targetName, "index.getAll", () =>
+                          [...s.rows.values()]
+                            .filter(
+                              (r) =>
+                                query === undefined || r[keyPath] === query,
+                            )
+                            .map((r) => clone(r)),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            scheduleFinishCheck();
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+}
+
+test("Repro D1: fire-and-forget putPending followed immediately by ackPending leaves zero zombie pending entries even when IDB put is delayed", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+
+  let releasePut;
+  const putGate = new Promise((resolve) => {
+    releasePut = resolve;
+  });
+  idb.delayNext("pending", "put", putGate);
+
+  const putPromise = journal.putPending({
+    key: journalKey("cls-d1", "seg-1"),
+    classroomId: "cls-d1",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Hello", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  // Caller does not await putPending before ackPending runs
+  const ackPromise = journal.ackPending("cls-d1", "seg-1", 1);
+
+  await new Promise((r) => setTimeout(r, 15));
+  releasePut();
+
+  await Promise.all([putPromise, ackPromise]);
+  assert.deepEqual(await journal.listAllPending(), []);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-d1"), []);
+
+  // Reopen fresh journal against same IndexedDB to confirm zero zombie rows persisted
+  const reopened = createSegmentJournal(idb);
+  assert.deepEqual(await reopened.listAllPending(), []);
+  reopened.close();
+  journal.close();
+});
+
+test("Repro D2: delayed putPending followed immediately by quarantinePending on 422 moves entry to quarantine and drainSaves returns true", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+
+  let releasePut;
+  const putGate = new Promise((resolve) => {
+    releasePut = resolve;
+  });
+  idb.delayNext("pending", "put", putGate);
+
+  const segment = {
+    id: "seg-422",
+    offset_ms: 1000,
+    english: "Invalid payload",
+    chinese: "",
+  };
+  const queue = new Map([
+    [
+      segment.id,
+      {
+        classroomId: "cls-d2",
+        segment,
+        version: 1,
+        seq: 1,
+      },
+    ],
+  ]);
+
+  // Simulate useClassroom.enqueue fire-and-forget putPending
+  void journal.putPending({
+    key: journalKey("cls-d2", segment.id),
+    classroomId: "cls-d2",
+    segment,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  // Release the delayed put shortly after drainSaves starts
+  setTimeout(() => releasePut(), 15);
+
+  const drained = await drainSaves(
+    () => queue,
+    async () => {
+      const result = await flushSegmentBatch({
+        queue,
+        postBatch: async () => {
+          throw new ApiError(422, "Validation failed");
+        },
+        onAck: async (item) => {
+          await journal.ackPending(
+            item.classroomId,
+            item.segment.id,
+            item.version,
+          );
+          queue.delete(item.segment.id);
+        },
+        onQuarantine: async (item, statusCode, reason) => {
+          const moved = await journal.quarantinePending(
+            {
+              key: journalKey(item.classroomId, item.segment.id),
+              classroomId: item.classroomId,
+              segment: item.segment,
+              status: statusCode,
+              reason,
+              quarantinedAt: 200,
+            },
+            item.version,
+          );
+          if (!moved) return false;
+          queue.delete(item.segment.id);
+          return true;
+        },
+      });
+      return result.ok && result.progressed;
+    },
+    () => false,
+  );
+
+  assert.equal(drained, true);
+  assert.equal(queue.size, 0);
+  assert.deepEqual(await journal.listAllPending(), []);
+  const quarantined = await journal.listQuarantinedForClassroom("cls-d2");
+  assert.equal(quarantined.length, 1);
+  assert.equal(quarantined[0].segment.id, "seg-422");
+  assert.equal(quarantined[0].status, 422);
+  journal.close();
+});
+
+test("SegmentJournal waits for in-flight mutations in listAllPending, listPendingForClassroom, and quarantinePendingForClassroom, isolates rejections, and keeps distinct keys concurrent", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+
+  // 1. listAllPending / listPendingForClassroom / quarantinePendingForClassroom wait for in-flight putPending
+  let releasePutA;
+  const gateA = new Promise((resolve) => {
+    releasePutA = resolve;
+  });
+  idb.delayNext("pending", "put", gateA);
+
+  const putA = journal.putPending({
+    key: journalKey("cls-wait", "seg-a"),
+    classroomId: "cls-wait",
+    segment: { id: "seg-a", offset_ms: 100, english: "Alpha", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  // Distinct key seg-b should commit without waiting on seg-a
+  let segBCommitted = false;
+  const putB = journal
+    .putPending({
+      key: journalKey("cls-wait", "seg-b"),
+      classroomId: "cls-wait",
+      segment: { id: "seg-b", offset_ms: 200, english: "Beta", chinese: "" },
+      version: 1,
+      seq: 2,
+      updatedAt: 100,
+    })
+    .then(() => {
+      segBCommitted = true;
+    });
+
+  await putB;
+  assert.equal(
+    segBCommitted,
+    true,
+    "different segment keys must not serialize against each other",
+  );
+
+  const listAllPromise = journal.listAllPending();
+  const listClassroomPromise = journal.listPendingForClassroom("cls-wait");
+  const quarantineClassroomPromise = journal.quarantinePendingForClassroom(
+    "cls-wait",
+    404,
+    "deleted",
+  );
+
+  setTimeout(() => releasePutA(), 10);
+  const [, listedAll, listedClassroom, moved] = await Promise.all([
+    putA,
+    listAllPromise,
+    listClassroomPromise,
+    quarantineClassroomPromise,
+  ]);
+  assert.deepEqual(
+    listedAll.map((e) => e.segment.id),
+    ["seg-a", "seg-b"],
+  );
+  assert.deepEqual(
+    listedClassroom.map((e) => e.segment.id),
+    ["seg-a", "seg-b"],
+  );
+  assert.deepEqual(
+    moved.map((e) => e.segment.id),
+    ["seg-a", "seg-b"],
+  );
+  assert.deepEqual(await journal.listAllPending(), []);
+
+  // 2. A rejected mutation on a key must not poison later mutations on that same key
+  idb.failNext("pending", "put", new Error("Simulated QuotaExceededError"));
+  await assert.rejects(
+    () =>
+      journal.putPending({
+        key: journalKey("cls-err", "seg-x"),
+        classroomId: "cls-err",
+        segment: { id: "seg-x", offset_ms: 100, english: "Fail", chinese: "" },
+        version: 1,
+        seq: 1,
+        updatedAt: 100,
+      }),
+    /QuotaExceededError/,
+  );
+
+  // Subsequent mutation on the same key succeeds
+  await journal.putPending({
+    key: journalKey("cls-err", "seg-x"),
+    classroomId: "cls-err",
+    segment: { id: "seg-x", offset_ms: 100, english: "Recovered", chinese: "" },
+    version: 2,
+    seq: 1,
+    updatedAt: 200,
+  });
+  const recovered = await journal.listPendingForClassroom("cls-err");
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].segment.english, "Recovered");
+
+  // 3. In-memory fallback serializes all 6 per-key mutators in FIFO order
+  const memJournal = createSegmentJournal(null);
+  const memEntry = {
+    key: journalKey("cls-mem", "seg-m"),
+    classroomId: "cls-mem",
+    segment: { id: "seg-m", offset_ms: 100, english: "Mem", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  };
+  const qEntry = {
+    key: memEntry.key,
+    classroomId: "cls-mem",
+    segment: memEntry.segment,
+    status: 422,
+    reason: "bad",
+    quarantinedAt: 150,
+  };
+  const p1 = memJournal.putPending(memEntry);
+  const p2 = memJournal.quarantinePending(qEntry, 1);
+  const p3 = memJournal.restoreQuarantined({ ...memEntry, version: 2 });
+  const p4 = memJournal.ackPending("cls-mem", "seg-m", 2);
+  const p5 = memJournal.putQuarantined(qEntry);
+  const p6 = memJournal.deleteQuarantined("cls-mem", "seg-m");
+  const [, quarantinedOk, restoredRes] = await Promise.all([
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+  ]);
+  assert.equal(quarantinedOk, true);
+  assert.equal(restoredRes.restored, true);
+  assert.deepEqual(await memJournal.listAllPending(), []);
+  assert.deepEqual(await memJournal.listAllQuarantined(), []);
+
+  journal.close();
+  memJournal.close();
+});
+
+

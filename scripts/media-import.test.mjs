@@ -6384,6 +6384,252 @@ test("two-chunk records import with chunk 1 saved, translation journaled, and ch
   }
 });
 
+test("Repro A: runRecordsMediaImport leaves zero zombie pending entries when version 2 is enqueued while version 1 putPending is delayed", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+
+  // Controllable in-memory IDBFactory that delays pending puts on demand
+  const databases = new Map();
+  const pendingDelays = [];
+  const clone = (val) => structuredClone(val);
+  const controllableIdb = {
+    delayNext(storeName, op, promise) {
+      pendingDelays.push({ storeName, op, promise });
+    },
+    open(name, version = 1) {
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+      };
+      queueMicrotask(() => {
+        let state = databases.get(name);
+        const needsUpgrade = !state || state.version < version;
+        if (!state) {
+          state = { version, stores: new Map() };
+          databases.set(name, state);
+        } else {
+          state.version = version;
+        }
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => state.stores.has(storeName),
+          },
+          createObjectStore(storeName, opts = {}) {
+            const storeState = {
+              keyPath: opts.keyPath,
+              rows: new Map(),
+              indexes: new Map(),
+            };
+            state.stores.set(storeName, storeState);
+            return {
+              createIndex(indexName, keyPath) {
+                storeState.indexes.set(indexName, keyPath);
+              },
+            };
+          },
+          transaction() {
+            let pendingOps = 0;
+            let settled = false;
+            let finishScheduled = false;
+            const scheduleFinishCheck = () => {
+              if (finishScheduled || settled) return;
+              finishScheduled = true;
+              setTimeout(() => {
+                finishScheduled = false;
+                if (settled) return;
+                if (pendingOps === 0) {
+                  settled = true;
+                  tx.oncomplete?.({ target: tx });
+                } else {
+                  scheduleFinishCheck();
+                }
+              }, 0);
+            };
+            const makeTxRequest = (storeName, op, run) => {
+              pendingOps++;
+              const r = {
+                result: undefined,
+                error: null,
+                onsuccess: null,
+                onerror: null,
+              };
+              const idx = pendingDelays.findIndex(
+                (d) => d.storeName === storeName && d.op === op,
+              );
+              const delay =
+                idx === -1 ? null : pendingDelays.splice(idx, 1)[0].promise;
+              const execute = () => {
+                try {
+                  if (settled) return;
+                  r.result = run();
+                  r.onsuccess?.({ target: r });
+                } finally {
+                  pendingOps--;
+                  scheduleFinishCheck();
+                }
+              };
+              if (delay) {
+                void delay.then(execute);
+              } else {
+                queueMicrotask(execute);
+              }
+              scheduleFinishCheck();
+              return r;
+            };
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+              abort() {
+                settled = true;
+              },
+              objectStore(targetName) {
+                const s = state.stores.get(targetName);
+                return {
+                  put(value) {
+                    const copy = clone(value);
+                    return makeTxRequest(targetName, "put", () => {
+                      s.rows.set(copy[s.keyPath], copy);
+                      return copy[s.keyPath];
+                    });
+                  },
+                  get(key) {
+                    return makeTxRequest(targetName, "get", () => {
+                      const found = s.rows.get(key);
+                      return found ? clone(found) : undefined;
+                    });
+                  },
+                  delete(key) {
+                    return makeTxRequest(targetName, "delete", () => {
+                      s.rows.delete(key);
+                      return undefined;
+                    });
+                  },
+                  getAll() {
+                    return makeTxRequest(targetName, "getAll", () =>
+                      [...s.rows.values()].map((r) => clone(r)),
+                    );
+                  },
+                  index(indexName) {
+                    const keyPath = s.indexes.get(indexName);
+                    return {
+                      getAll(query) {
+                        return makeTxRequest(targetName, "index.getAll", () =>
+                          [...s.rows.values()]
+                            .filter(
+                              (r) =>
+                                query === undefined || r[keyPath] === query,
+                            )
+                            .map((r) => clone(r)),
+                        );
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            scheduleFinishCheck();
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (needsUpgrade) {
+          req.onupgradeneeded?.({ target: req });
+        }
+        req.onsuccess?.({ target: req });
+      });
+      return req;
+    },
+  };
+
+  let releaseV1Put;
+  const v1PutGate = new Promise((resolve) => {
+    releaseV1Put = resolve;
+  });
+  let releaseV2Put;
+  const v2PutGate = new Promise((resolve) => {
+    releaseV2Put = resolve;
+  });
+  controllableIdb.delayNext("pending", "put", v1PutGate);
+  controllableIdb.delayNext("pending", "put", v2PutGate);
+
+  const journal = createSegmentJournal(controllableIdb);
+  try {
+    let translateStarted = false;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-repro-a", title: "Repro A" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Rapid translation arrives during v1 write." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        translateStarted = true;
+        // Return translation immediately so v2 is enqueued while v1 putPending is still delayed
+        setTimeout(() => {
+          releaseV1Put();
+          setTimeout(() => releaseV2Put(), 10);
+        }, 5);
+        return new Response(
+          JSON.stringify({ translation: "快速译文在第一版写入期间到达。" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        return new Response(JSON.stringify({ groups: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Repro A",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+    });
+
+    assert.equal(translateStarted, true);
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 1);
+    assert.equal(result.queuedSegments, 0);
+    assert.deepEqual(
+      await journal.listAllPending(),
+      [],
+      "Repro A: completed media import must leave zero zombie pending entries in IndexedDB",
+    );
+
+    const reopened = createSegmentJournal(controllableIdb);
+    assert.deepEqual(await reopened.listAllPending(), []);
+    reopened.close();
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
 test("runRecordsMediaImport preserves retry budget across multi-segment split errors so healthy neighbors recover and bad segments quarantine", async () => {
   const { runRecordsMediaImport, createSegmentJournal } =
     await loadRecordsMediaImport();
