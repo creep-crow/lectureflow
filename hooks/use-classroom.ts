@@ -308,6 +308,8 @@ export function useClassroom() {
     ),
     speakerAssignSeqRef = useRef(0),
     speakerAssignTokenBySegRef = useRef(new Map<string, number>()),
+    confirmedSpeakerBySegRef = useRef(new Map<string, string | null>()),
+    inFlightSpeakerTargetsRef = useRef(new Set<string>()),
     pendingSpeakerAssignmentsRef = useRef(
       new Map<
         string,
@@ -317,7 +319,6 @@ export function useClassroom() {
           targetIds: string[];
           speaker: string | null;
           token: number;
-          previousSpeakers: Map<string, string | null | undefined>;
         }
       >(),
     ),
@@ -3635,6 +3636,18 @@ export function useClassroom() {
     return out;
   }, [segments, speakerLabels]);
 
+  const hasPendingSpeakerForSeg = useCallback(
+    (classroomId: string, segId: string) => {
+      for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
+        if (entry.classroomId === classroomId && entry.targetIds.includes(segId)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
+
   const applySpeakerPatch = useCallback(
     async (params: {
       classroomId: string;
@@ -3642,7 +3655,6 @@ export function useClassroom() {
       targetIds: string[];
       speaker: string | null;
       token: number;
-      previousSpeakers: Map<string, string | null | undefined>;
       retryOnConflict?: boolean;
     }) => {
       const {
@@ -3651,7 +3663,6 @@ export function useClassroom() {
         targetIds,
         speaker,
         token,
-        previousSpeakers,
         retryOnConflict = false,
       } = params;
       const targetIdSet = new Set(targetIds);
@@ -3707,11 +3718,14 @@ export function useClassroom() {
             throw firstErr;
           }
         }
-        if (currentRef.current?.id !== classroomId) return;
         if (typeof res.segments_revision === "number") {
           advanceLocalSegmentsRevision(classroomId, res.segments_revision);
         }
-        const savedSpeaker = res.segment.speaker ?? null;
+        const savedSpeaker = res.segment.speaker?.trim() || null;
+        for (const id of targetIds) {
+          confirmedSpeakerBySegRef.current.set(`${classroomId}:${id}`, savedSpeaker);
+        }
+        if (currentRef.current?.id !== classroomId) return;
         updateSegments((rows) => {
           let changed = false;
           const next = rows.map((row) => {
@@ -3727,16 +3741,17 @@ export function useClassroom() {
           updateSegments((rows) => {
             let changed = false;
             const next = rows.map((row) => {
+              const segKey = `${classroomId}:${row.id}`;
               if (
                 !targetIdSet.has(row.id) ||
                 !isRowCurrent(row.id) ||
-                !previousSpeakers.has(row.id)
+                !confirmedSpeakerBySegRef.current.has(segKey)
               ) {
                 return row;
               }
               const reverted = patchRowSpeaker(
                 row,
-                previousSpeakers.get(row.id),
+                confirmedSpeakerBySegRef.current.get(segKey),
               );
               if (reverted !== row) changed = true;
               return reverted;
@@ -3760,42 +3775,117 @@ export function useClassroom() {
     ],
   );
 
+  const launchSpeakerPatch = useCallback(
+    (params: {
+      classroomId: string;
+      anchorId: string;
+      targetIds: string[];
+      speaker: string | null;
+      token: number;
+      retryOnConflict?: boolean;
+    }) => {
+      for (const id of params.targetIds) {
+        inFlightSpeakerTargetsRef.current.add(`${params.classroomId}:${id}`);
+      }
+      const task = (async () => {
+        try {
+          await applySpeakerPatch(params);
+        } finally {
+          for (const id of params.targetIds) {
+            inFlightSpeakerTargetsRef.current.delete(`${params.classroomId}:${id}`);
+          }
+          for (const id of params.targetIds) {
+            const segKey = `${params.classroomId}:${id}`;
+            if (
+              !inFlightSpeakerTargetsRef.current.has(segKey) &&
+              !hasPendingSpeakerForSeg(params.classroomId, id)
+            ) {
+              confirmedSpeakerBySegRef.current.delete(segKey);
+            }
+          }
+          if (pendingSpeakerAssignmentsRef.current.size > 0) {
+            void flushPendingSpeakerAssignmentsRef.current(params.classroomId);
+          }
+        }
+      })().finally(() => {
+        speakerPatchInFlightRef.current.delete(task);
+      });
+      speakerPatchInFlightRef.current.add(task);
+      return task;
+    },
+    [applySpeakerPatch, hasPendingSpeakerForSeg],
+  );
+
   const flushPendingSpeakerAssignments = useCallback(
     async (classroomId?: string) => {
-      const launched: Promise<void>[] = [];
-      for (const [key, entry] of [...pendingSpeakerAssignmentsRef.current]) {
-        if (classroomId && entry.classroomId !== classroomId) continue;
-        const stillUnpersisted = entry.targetIds.some(
-          (id) =>
-            queue.current.get(id)?.classroomId === entry.classroomId ||
-            quarantinedRef.current.some(
-              (q) => q.classroomId === entry.classroomId && q.segment.id === id,
+      while (true) {
+        const launched: Promise<void>[] = [];
+        for (const [key, entry] of [...pendingSpeakerAssignmentsRef.current]) {
+          if (classroomId && entry.classroomId !== classroomId) continue;
+          const stillUnpersisted = entry.targetIds.some(
+            (id) =>
+              queue.current.get(id)?.classroomId === entry.classroomId ||
+              quarantinedRef.current.some(
+                (q) => q.classroomId === entry.classroomId && q.segment.id === id,
+              ),
+          );
+          if (stillUnpersisted) continue;
+          const hasInFlightTarget = entry.targetIds.some((id) =>
+            inFlightSpeakerTargetsRef.current.has(`${entry.classroomId}:${id}`),
+          );
+          if (hasInFlightTarget) continue;
+          pendingSpeakerAssignmentsRef.current.delete(key);
+          const stillCurrent = entry.targetIds.some(
+            (id) =>
+              speakerAssignTokenBySegRef.current.get(
+                `${entry.classroomId}:${id}`,
+              ) === entry.token,
+          );
+          if (!stillCurrent) {
+            for (const id of entry.targetIds) {
+              const segKey = `${entry.classroomId}:${id}`;
+              if (
+                !inFlightSpeakerTargetsRef.current.has(segKey) &&
+                !hasPendingSpeakerForSeg(entry.classroomId, id)
+              ) {
+                confirmedSpeakerBySegRef.current.delete(segKey);
+              }
+            }
+            continue;
+          }
+          launched.push(
+            launchSpeakerPatch({
+              ...entry,
+              retryOnConflict: true,
+            }),
+          );
+        }
+        const inFlight = [...speakerPatchInFlightRef.current];
+        if (!launched.length && !inFlight.length) break;
+        await Promise.allSettled([...new Set([...launched, ...inFlight])]);
+        const hasRunnablePending = [
+          ...pendingSpeakerAssignmentsRef.current.values(),
+        ].some(
+          (entry) =>
+            (!classroomId || entry.classroomId === classroomId) &&
+            !entry.targetIds.some(
+              (id) =>
+                queue.current.get(id)?.classroomId === entry.classroomId ||
+                quarantinedRef.current.some(
+                  (q) =>
+                    q.classroomId === entry.classroomId && q.segment.id === id,
+                ) ||
+                inFlightSpeakerTargetsRef.current.has(
+                  `${entry.classroomId}:${id}`,
+                ),
             ),
         );
-        if (stillUnpersisted) continue;
-        pendingSpeakerAssignmentsRef.current.delete(key);
-        const stillCurrent = entry.targetIds.some(
-          (id) =>
-            speakerAssignTokenBySegRef.current.get(
-              `${entry.classroomId}:${id}`,
-            ) === entry.token,
-        );
-        if (!stillCurrent) continue;
-        const task = applySpeakerPatch({
-          ...entry,
-          retryOnConflict: true,
-        }).finally(() => {
-          speakerPatchInFlightRef.current.delete(task);
-        });
-        speakerPatchInFlightRef.current.add(task);
-        launched.push(task);
-      }
-      const inFlight = [...speakerPatchInFlightRef.current];
-      if (launched.length || inFlight.length) {
-        await Promise.allSettled([...new Set([...launched, ...inFlight])]);
+        if (!hasRunnablePending && speakerPatchInFlightRef.current.size === 0) {
+          break;
+        }
       }
     },
-    [applySpeakerPatch],
+    [hasPendingSpeakerForSeg, launchSpeakerPatch],
   );
   useEffect(() => {
     flushPendingSpeakerAssignmentsRef.current = flushPendingSpeakerAssignments;
@@ -3821,11 +3911,21 @@ export function useClassroom() {
       for (const id of targetIds) {
         speakerAssignTokenBySegRef.current.set(`${scopeKey}:${id}`, token);
       }
-      const previousSpeakers = new Map<string, string | null | undefined>();
+      if (active && !demo) {
+        for (const row of segmentsRef.current) {
+          if (!targetIdSet.has(row.id)) continue;
+          const segKey = `${active.id}:${row.id}`;
+          if (!confirmedSpeakerBySegRef.current.has(segKey)) {
+            confirmedSpeakerBySegRef.current.set(
+              segKey,
+              row.speaker?.trim() || null,
+            );
+          }
+        }
+      }
       updateSegments((rows) =>
         rows.map((row) => {
           if (!targetIdSet.has(row.id)) return row;
-          previousSpeakers.set(row.id, row.speaker);
           if (normalized) {
             return row.speaker === normalized
               ? row
@@ -3840,57 +3940,56 @@ export function useClassroom() {
 
       if (!active || demo) return;
 
+      for (const [key, existing] of [...pendingSpeakerAssignmentsRef.current]) {
+        if (existing.classroomId !== active.id) continue;
+        if (
+          existing.targetIds.some((id) => targetIdSet.has(id)) &&
+          !existing.targetIds.some(
+            (id) =>
+              speakerAssignTokenBySegRef.current.get(`${active.id}:${id}`) ===
+              existing.token,
+          )
+        ) {
+          pendingSpeakerAssignmentsRef.current.delete(key);
+        }
+      }
+
       const hasUnpersisted = targetIds.some(
         (id) =>
           queue.current.get(id)?.classroomId === active.id ||
           quarantinedRef.current.some(
             (q) => q.classroomId === active.id && q.segment.id === id,
-          ) ||
-          unpersistedSegmentIds.has(id),
+          ),
+      );
+      const hasInFlightTarget = targetIds.some((id) =>
+        inFlightSpeakerTargetsRef.current.has(`${active.id}:${id}`),
       );
       const pendingKey = `${active.id}:${segment.id}`;
-      if (hasUnpersisted) {
-        const existingPending =
-          pendingSpeakerAssignmentsRef.current.get(pendingKey);
-        const mergedPreviousSpeakers = new Map(previousSpeakers);
-        if (existingPending) {
-          for (const [id, prevSpeaker] of existingPending.previousSpeakers) {
-            mergedPreviousSpeakers.set(id, prevSpeaker);
-          }
-        }
+      if (hasUnpersisted || hasInFlightTarget) {
         pendingSpeakerAssignmentsRef.current.set(pendingKey, {
           classroomId: active.id,
           anchorId: segment.id,
           targetIds,
           speaker: normalized,
           token,
-          previousSpeakers: mergedPreviousSpeakers,
         });
-        void flush();
+        if (hasUnpersisted) {
+          void flush();
+        }
         return;
       }
 
       pendingSpeakerAssignmentsRef.current.delete(pendingKey);
-      const task = applySpeakerPatch({
+      const task = launchSpeakerPatch({
         classroomId: active.id,
         anchorId: segment.id,
         targetIds,
         speaker: normalized,
         token,
-        previousSpeakers,
-      }).finally(() => {
-        speakerPatchInFlightRef.current.delete(task);
       });
-      speakerPatchInFlightRef.current.add(task);
       await task;
     },
-    [
-      applySpeakerPatch,
-      demo,
-      flush,
-      unpersistedSegmentIds,
-      updateSegments,
-    ],
+    [demo, flush, launchSpeakerPatch, updateSegments],
   );
 
   const renameSpeakerLabel = useCallback(

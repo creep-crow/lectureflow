@@ -160,6 +160,23 @@ export default function RecordDetail() {
   const segmentsRevisionRef = useRef<number>(0);
   const speakerAssignSeqRef = useRef(0);
   const speakerAssignTokenBySegRef = useRef(new Map<string, number>());
+  const confirmedSpeakerBySegRef = useRef(new Map<string, string | null>());
+  const inFlightSpeakerTargetsRef = useRef(new Set<string>());
+  const pendingSpeakerAssignmentsRef = useRef(
+    new Map<
+      string,
+      {
+        classroomId: string;
+        anchorId: string;
+        targetIds: string[];
+        speaker: string | null;
+        token: number;
+      }
+    >(),
+  );
+  const flushPendingArchiveSpeakerRef = useRef<
+    (classroomId?: string) => Promise<void>
+  >(async () => {});
   const exportAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () => new ClassroomExportController({ initialScopeId: id }),
@@ -523,19 +540,28 @@ export default function RecordDetail() {
     }
     return out;
   }, [rawSegments, speakerLabels]);
-  const handleAssignSpeaker = useCallback(
-    async (segment: Segment, speaker: string | null) => {
-      if (!data) return;
-      const classroomId = data.classroom.id;
-      const normalized = speaker?.trim() || null;
-      const targetIds = new Set<string>([
-        segment.id,
-        ...(segment.translation_group ?? []),
-      ]);
-      const token = ++speakerAssignSeqRef.current;
-      for (const segId of targetIds) {
-        speakerAssignTokenBySegRef.current.set(`${classroomId}:${segId}`, token);
+  const hasPendingArchiveSpeakerForSeg = useCallback(
+    (classroomId: string, segId: string) => {
+      for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
+        if (entry.classroomId === classroomId && entry.targetIds.includes(segId)) {
+          return true;
+        }
       }
+      return false;
+    },
+    [],
+  );
+
+  const runArchiveSpeakerPatch = useCallback(
+    async (entry: {
+      classroomId: string;
+      anchorId: string;
+      targetIds: string[];
+      speaker: string | null;
+      token: number;
+    }) => {
+      const { classroomId, anchorId, targetIds, speaker, token } = entry;
+      const targetIdSet = new Set(targetIds);
       const isRowCurrent = (rowId: string) =>
         speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
         token;
@@ -552,26 +578,17 @@ export default function RecordDetail() {
         delete rest.speaker;
         return rest;
       };
-      const previousSpeakers = new Map<string, string | null | undefined>();
-      setData((prev) => {
-        if (!prev || prev.classroom.id !== classroomId) return prev;
-        return {
-          ...prev,
-          segments: prev.segments.map((row) => {
-            if (!targetIds.has(row.id)) return row;
-            previousSpeakers.set(row.id, row.speaker);
-            return patchRowSpeaker(row, normalized);
-          }),
-        };
-      });
+      for (const segId of targetIds) {
+        inFlightSpeakerTargetsRef.current.add(`${classroomId}:${segId}`);
+      }
       try {
         const resp = await fetch(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(segment.id)}`,
+          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              speaker: normalized,
+              speaker,
               expected_segments_revision: segmentsRevisionRef.current,
             }),
           },
@@ -593,7 +610,13 @@ export default function RecordDetail() {
         }
         const res = body as unknown as SegmentEditPatchResult;
         segmentsRevisionRef.current = res.segments_revision;
-        const savedSpeaker = res.segment.speaker ?? null;
+        const savedSpeaker = res.segment.speaker?.trim() || null;
+        for (const segId of targetIds) {
+          confirmedSpeakerBySegRef.current.set(
+            `${classroomId}:${segId}`,
+            savedSpeaker,
+          );
+        }
         setData((prev) => {
           if (!prev || prev.classroom.id !== classroomId) return prev;
           return {
@@ -603,33 +626,185 @@ export default function RecordDetail() {
               segments_revision: res.segments_revision,
             },
             segments: prev.segments.map((row) => {
-              if (!targetIds.has(row.id) || !isRowCurrent(row.id)) return row;
+              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
               return patchRowSpeaker(row, savedSpeaker);
             }),
           };
         });
       } catch (e) {
+        const rollbackSpeakers = new Map<string, string | null>();
+        for (const segId of targetIds) {
+          const segKey = `${classroomId}:${segId}`;
+          if (confirmedSpeakerBySegRef.current.has(segKey)) {
+            rollbackSpeakers.set(
+              segId,
+              confirmedSpeakerBySegRef.current.get(segKey) ?? null,
+            );
+          }
+        }
         setData((prev) => {
           if (!prev || prev.classroom.id !== classroomId) return prev;
           let changed = false;
           const nextSegments = prev.segments.map((row) => {
             if (
-              !targetIds.has(row.id) ||
+              !targetIdSet.has(row.id) ||
               !isRowCurrent(row.id) ||
-              !previousSpeakers.has(row.id)
+              !rollbackSpeakers.has(row.id)
             ) {
               return row;
             }
-            const reverted = patchRowSpeaker(row, previousSpeakers.get(row.id));
+            const reverted = patchRowSpeaker(row, rollbackSpeakers.get(row.id));
             if (reverted !== row) changed = true;
             return reverted;
           });
           return changed ? { ...prev, segments: nextSegments } : prev;
         });
         setError(toRecoveryError(e));
+      } finally {
+        for (const segId of targetIds) {
+          inFlightSpeakerTargetsRef.current.delete(`${classroomId}:${segId}`);
+        }
+        for (const segId of targetIds) {
+          const segKey = `${classroomId}:${segId}`;
+          if (
+            !inFlightSpeakerTargetsRef.current.has(segKey) &&
+            !hasPendingArchiveSpeakerForSeg(classroomId, segId)
+          ) {
+            confirmedSpeakerBySegRef.current.delete(segKey);
+          }
+        }
+        if (pendingSpeakerAssignmentsRef.current.size > 0) {
+          void flushPendingArchiveSpeakerRef.current(classroomId);
+        }
       }
     },
-    [data],
+    [hasPendingArchiveSpeakerForSeg],
+  );
+
+  const flushPendingArchiveSpeaker = useCallback(
+    async (classroomId?: string) => {
+      const launched: Promise<void>[] = [];
+      for (const [key, entry] of [...pendingSpeakerAssignmentsRef.current]) {
+        if (classroomId && entry.classroomId !== classroomId) continue;
+        const hasInFlightTarget = entry.targetIds.some((segId) =>
+          inFlightSpeakerTargetsRef.current.has(`${entry.classroomId}:${segId}`),
+        );
+        if (hasInFlightTarget) continue;
+        pendingSpeakerAssignmentsRef.current.delete(key);
+        const stillCurrent = entry.targetIds.some(
+          (segId) =>
+            speakerAssignTokenBySegRef.current.get(
+              `${entry.classroomId}:${segId}`,
+            ) === entry.token,
+        );
+        if (!stillCurrent) {
+          for (const segId of entry.targetIds) {
+            const segKey = `${entry.classroomId}:${segId}`;
+            if (
+              !inFlightSpeakerTargetsRef.current.has(segKey) &&
+              !hasPendingArchiveSpeakerForSeg(entry.classroomId, segId)
+            ) {
+              confirmedSpeakerBySegRef.current.delete(segKey);
+            }
+          }
+          continue;
+        }
+        launched.push(runArchiveSpeakerPatch(entry));
+      }
+      if (launched.length) {
+        await Promise.allSettled(launched);
+      }
+    },
+    [hasPendingArchiveSpeakerForSeg, runArchiveSpeakerPatch],
+  );
+  useEffect(() => {
+    flushPendingArchiveSpeakerRef.current = flushPendingArchiveSpeaker;
+  }, [flushPendingArchiveSpeaker]);
+
+  const handleAssignSpeaker = useCallback(
+    async (segment: Segment, speaker: string | null) => {
+      if (!data) return;
+      const classroomId = data.classroom.id;
+      const normalized = speaker?.trim() || null;
+      const targetIds = [
+        ...new Set<string>([segment.id, ...(segment.translation_group ?? [])]),
+      ];
+      const targetIdSet = new Set(targetIds);
+      const token = ++speakerAssignSeqRef.current;
+      for (const segId of targetIds) {
+        speakerAssignTokenBySegRef.current.set(`${classroomId}:${segId}`, token);
+      }
+      for (const row of data.segments) {
+        if (!targetIdSet.has(row.id)) continue;
+        const segKey = `${classroomId}:${row.id}`;
+        if (!confirmedSpeakerBySegRef.current.has(segKey)) {
+          confirmedSpeakerBySegRef.current.set(
+            segKey,
+            row.speaker?.trim() || null,
+          );
+        }
+      }
+      const patchRowSpeaker = (
+        row: Segment,
+        nextSpeaker: string | null | undefined,
+      ): Segment => {
+        const cleaned = nextSpeaker?.trim() || null;
+        if (cleaned) {
+          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
+        }
+        if (row.speaker === undefined) return row;
+        const rest = { ...row };
+        delete rest.speaker;
+        return rest;
+      };
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        return {
+          ...prev,
+          segments: prev.segments.map((row) => {
+            if (!targetIdSet.has(row.id)) return row;
+            return patchRowSpeaker(row, normalized);
+          }),
+        };
+      });
+      for (const [key, existing] of [...pendingSpeakerAssignmentsRef.current]) {
+        if (existing.classroomId !== classroomId) continue;
+        if (
+          existing.targetIds.some((segId) => targetIdSet.has(segId)) &&
+          !existing.targetIds.some(
+            (segId) =>
+              speakerAssignTokenBySegRef.current.get(
+                `${classroomId}:${segId}`,
+              ) === existing.token,
+          )
+        ) {
+          pendingSpeakerAssignmentsRef.current.delete(key);
+        }
+      }
+      const hasInFlightTarget = targetIds.some((segId) =>
+        inFlightSpeakerTargetsRef.current.has(`${classroomId}:${segId}`),
+      );
+      const pendingKey = `${classroomId}:${segment.id}`;
+      if (hasInFlightTarget) {
+        pendingSpeakerAssignmentsRef.current.set(pendingKey, {
+          classroomId,
+          anchorId: segment.id,
+          targetIds,
+          speaker: normalized,
+          token,
+        });
+        return;
+      }
+      pendingSpeakerAssignmentsRef.current.delete(pendingKey);
+      await runArchiveSpeakerPatch({
+        classroomId,
+        anchorId: segment.id,
+        targetIds,
+        speaker: normalized,
+        token,
+      });
+    },
+    [data, runArchiveSpeakerPatch],
   );
   const handleRenameSpeaker = useCallback(
     async (speakerId: string, displayName: string) => {

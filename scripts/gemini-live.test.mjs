@@ -9944,3 +9944,300 @@ test("useClassroom + real SQLite applies speaker assignment made while initial P
   }
 });
 
+test("useClassroom + real SQLite serializes overlapping speaker PATCHes after delayed first PATCH (reassign, clear, both failures, and second failure)", async () => {
+  const env = setupBrowserEnv();
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realSemanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
+  const classroomTypesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const serverStubUrl = asModule(`
+    export class HttpError extends Error {
+      constructor(status, message, code) {
+        super(message);
+        this.status = status;
+        if (code) this.code = code;
+      }
+    }
+    export function db() { return globalThis.__lectureflowSpeakerOrderD1; }
+  `);
+  const storeSource = (await compileTs("../lib/classroom-store.ts"))
+    .replaceAll('"./server"', JSON.stringify(serverStubUrl))
+    .replaceAll("'./server'", JSON.stringify(serverStubUrl))
+    .replaceAll('"./semantic-translation"', JSON.stringify(realSemanticUrl))
+    .replaceAll("'./semantic-translation'", JSON.stringify(realSemanticUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(classroomTypesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(classroomTypesUrl));
+  const storeMod = await import(asModule(storeSource));
+
+  async function runScenario({
+    name,
+    secondSpeaker,
+    failFirstPatch = false,
+    failSecondPatch = false,
+    expectedSpeaker,
+  }) {
+    const controllableLiveUrl = asModule(`
+      let latestCb = null;
+      export function __emitFinal(text) {
+        latestCb?.onFinal?.(text);
+      }
+      export class GeminiLive {
+        constructor(cb) {
+          this.cb = cb;
+          latestCb = cb;
+        }
+        async start() { this.cb.onState?.("live"); }
+        async startWithMic() { this.cb.onState?.("live"); }
+        async stop() { this.cb.onState?.("stopped"); }
+        async cleanup() {}
+        isCaptureActive() { return true; }
+        getActiveDeviceId() { return "default"; }
+        async resumeCapture() { return true; }
+        async rebindMic() { return true; }
+      }
+    `);
+    const controllableLiveMod = await import(controllableLiveUrl);
+
+    const sqlite = new DatabaseSync(":memory:");
+    const journal = JSON.parse(readFileSync("drizzle/meta/_journal.json", "utf8"));
+    for (const entry of journal.entries) {
+      const sql = readFileSync(`drizzle/${entry.tag}.sql`, "utf8");
+      for (const stmt of sql.split("--> statement-breakpoint").map((s) => s.trim()).filter(Boolean)) {
+        sqlite.exec(stmt);
+      }
+    }
+    const d1 = {
+      prepare(query) {
+        return {
+          _sql: query,
+          _params: [],
+          bind(...args) {
+            this._params = args;
+            return this;
+          },
+          async first(col) {
+            const row = sqlite.prepare(this._sql).get(...this._params);
+            if (!row) return null;
+            return col ? row[col] : row;
+          },
+          async all() {
+            return { results: sqlite.prepare(this._sql).all(...this._params) };
+          },
+          async run() {
+            const info = sqlite.prepare(this._sql).run(...this._params);
+            return { success: true, meta: { changes: Number(info.changes ?? 0) } };
+          },
+        };
+      },
+      async batch(stmts) {
+        const results = [];
+        sqlite.exec("BEGIN");
+        try {
+          for (const s of stmts) {
+            const isWrite = /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(s._sql);
+            if (!isWrite && /^\s*(SELECT|WITH)\b/i.test(s._sql)) {
+              results.push({ results: sqlite.prepare(s._sql).all(...s._params) });
+            } else {
+              const info = sqlite.prepare(s._sql).run(...s._params);
+              results.push({ meta: { changes: Number(info.changes ?? 0) } });
+            }
+          }
+          sqlite.exec("COMMIT");
+        } catch (err) {
+          sqlite.exec("ROLLBACK");
+          throw err;
+        }
+        return results;
+      },
+    };
+
+    globalThis.__lectureflowSpeakerOrderD1 = d1;
+    const owner = "local";
+    const created = await storeMod.createClassroom(owner, `Speaker Order: ${name}`);
+
+    let holdFirstPost = true;
+    let releaseFirstPost;
+    const firstPostHeld = new Promise((resolve) => {
+      releaseFirstPost = resolve;
+    });
+    let firstPostArrived;
+    const firstPostStarted = new Promise((resolve) => {
+      firstPostArrived = resolve;
+    });
+
+    let patchCount = 0;
+    let activePatches = 0;
+    let maxConcurrentPatches = 0;
+    const patchPayloads = [];
+    let releaseFirstPatch;
+    const firstPatchHeld = new Promise((resolve) => {
+      releaseFirstPatch = resolve;
+    });
+    let firstPatchArrived;
+    const firstPatchStarted = new Promise((resolve) => {
+      firstPatchArrived = resolve;
+    });
+
+    const mounted = await mountUseClassroom({
+      geminiLiveModuleUrl: controllableLiveUrl,
+      saveQueueModuleUrl: realSaveQueueUrl,
+      apiImpl: async (reqPath, options) => {
+        const method = options?.method ?? "GET";
+        const body = options?.body ? JSON.parse(options.body) : undefined;
+        if (reqPath === "/api/classrooms" && method === "GET") {
+          const list = await storeMod.listClassrooms(owner);
+          return { classrooms: list };
+        }
+        if (reqPath === "/api/classrooms" && method === "POST") {
+          return created;
+        }
+        if (reqPath === `/api/classrooms/${created.id}/segments` && method === "POST") {
+          if (holdFirstPost) {
+            holdFirstPost = false;
+            firstPostArrived();
+            await firstPostHeld;
+          }
+          return storeMod.saveSegments(owner, created.id, body.segments);
+        }
+        const patchMatch = reqPath.match(/^\/api\/classrooms\/([^/]+)\/segments\/([^/]+)$/);
+        if (patchMatch && method === "PATCH") {
+          patchCount += 1;
+          const idx = patchCount;
+          patchPayloads.push(body.speaker);
+          activePatches += 1;
+          maxConcurrentPatches = Math.max(maxConcurrentPatches, activePatches);
+          try {
+            if (idx === 1) {
+              firstPatchArrived();
+              await firstPatchHeld;
+              if (failFirstPatch) {
+                throw Object.assign(new Error("PATCH 1 failed"), { status: 500 });
+              }
+            } else if (idx === 2 && failSecondPatch) {
+              throw Object.assign(new Error("PATCH 2 failed"), { status: 500 });
+            }
+            return await storeMod.updateSegment(owner, patchMatch[1], patchMatch[2], body);
+          } finally {
+            activePatches -= 1;
+          }
+        }
+        return {};
+      },
+      readFullClassroomImpl: async (id) => {
+        const full = await storeMod.readClassroom(owner, id);
+        return {
+          classroom: full.classroom,
+          segments: full.segments,
+          analyses: full.analyses,
+          nextCursor: null,
+        };
+      },
+    });
+
+    try {
+      await tick(10);
+      mounted.flushRender();
+      await mounted.current.start();
+      mounted.flushRender();
+
+      // 1. Emit new segment A without a speaker; hold its first POST
+      controllableLiveMod.__emitFinal(`Utterance for ${name}`);
+      await firstPostStarted;
+      mounted.flushRender();
+      const segA = mounted.current.rawSegments[0];
+      assert.equal(segA.speaker, undefined, `${name}: initial segment has no speaker`);
+
+      // 2. Assign speaker_2 while initial POST is unacknowledged
+      await mounted.current.assignSegmentSpeaker(segA, "speaker_2");
+      mounted.flushRender();
+      assert.equal(mounted.current.rawSegments[0].speaker, "speaker_2");
+
+      // 3. Release POST so deferred PATCH 1 starts, then hold PATCH 1
+      releaseFirstPost();
+      await firstPatchStarted;
+      mounted.flushRender();
+      assert.equal(patchCount, 1, `${name}: deferred PATCH 1 should be in-flight`);
+
+      // 4. While PATCH 1 is held, assign secondSpeaker (speaker_3 or null)
+      await mounted.current.assignSegmentSpeaker(mounted.current.rawSegments[0], secondSpeaker);
+      await tick(15);
+      mounted.flushRender();
+      assert.equal(
+        patchCount,
+        1,
+        `${name}: PATCH 2 must not overlap in-flight PATCH 1 on the wire`,
+      );
+      assert.equal(
+        mounted.current.rawSegments[0].speaker,
+        secondSpeaker ?? undefined,
+        `${name}: UI should optimistically show second edit`,
+      );
+
+      // 5. Deliver PATCH 1, let serialized PATCH 2 run, complete translation & stop
+      releaseFirstPatch();
+      await tick(40);
+      await mounted.current.stop();
+      await tick(30);
+      mounted.flushRender();
+
+      assert.equal(
+        maxConcurrentPatches,
+        1,
+        `${name}: overlapping target PATCHes must be serialized`,
+      );
+      assert.deepEqual(
+        patchPayloads,
+        ["speaker_2", secondSpeaker],
+        `${name}: PATCHes must execute in user-intent order`,
+      );
+      assert.equal(
+        mounted.current.rawSegments[0].speaker,
+        expectedSpeaker,
+        `${name}: final UI speaker must match confirmed persisted value`,
+      );
+
+      const reloaded = await storeMod.readClassroom(owner, created.id);
+      assert.equal(reloaded.segments.length, 1);
+      assert.equal(
+        reloaded.segments[0].speaker,
+        expectedSpeaker,
+        `${name}: reloaded SQLite speaker must match expected persisted value`,
+      );
+    } finally {
+      delete globalThis.__lectureflowSpeakerOrderD1;
+      mounted.unmount();
+      sqlite.close();
+    }
+  }
+
+  try {
+    await runScenario({
+      name: "delayed-patch1-then-reassign-speaker3",
+      secondSpeaker: "speaker_3",
+      expectedSpeaker: "speaker_3",
+    });
+    await runScenario({
+      name: "delayed-patch1-then-clear",
+      secondSpeaker: null,
+      expectedSpeaker: undefined,
+    });
+    await runScenario({
+      name: "delayed-patch1-and-patch2-both-fail",
+      secondSpeaker: "speaker_3",
+      failFirstPatch: true,
+      failSecondPatch: true,
+      expectedSpeaker: undefined,
+    });
+    await runScenario({
+      name: "delayed-patch1-succeeds-patch2-fails",
+      secondSpeaker: "speaker_3",
+      failFirstPatch: false,
+      failSecondPatch: true,
+      expectedSpeaker: "speaker_2",
+    });
+  } finally {
+    env.restore();
+  }
+});
+
