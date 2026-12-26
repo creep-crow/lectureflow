@@ -817,6 +817,7 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueUrl)}`],
       ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalUrl)}`],
       ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncUrl)}`],
+      ['from "@/lib/semantic-translation"', `from ${JSON.stringify(semanticUrl)}`],
       ['from "@/lib/translation-key-pool"', `from ${JSON.stringify(keyPoolUrl)}`],
       ['from "@/lib/translation-request"', `from ${JSON.stringify(translationRequestUrl)}`],
     ]),
