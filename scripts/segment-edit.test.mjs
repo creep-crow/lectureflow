@@ -1154,6 +1154,141 @@ test("useSegmentEditor triggerRetranslate rejects fidelityPassed: false without 
   assert.match(editor.retranslatePrompt?.error?.message ?? "", /忠实度校验/);
 });
 
+test("useSegmentEditor commitEdit blocks PATCH when enabled becomes false or segment is locked by active refinement window, while allowing non-overlapping edits", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  let patchCalls = 0;
+  let optimisticCalls = 0;
+
+  setApiHandler(async (path, init) => {
+    if (String(path).includes("/segments/") && init?.method === "PATCH") {
+      patchCalls += 1;
+      const body = JSON.parse(init.body);
+      const segId = String(path).split("/").at(-1);
+      return {
+        segment: {
+          id: segId,
+          offset_ms: segId === "seg-old" ? 1000 : 2000,
+          english: body.english,
+          chinese: body.chinese,
+          translation_group: [],
+        },
+        segments_revision: 3,
+        cleared_segment_ids: [],
+      };
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-old",
+      offset_ms: 1000,
+      english: "Older sentence.",
+      chinese: "旧句子。",
+      translation_group: [],
+    },
+    {
+      id: "seg-recent",
+      offset_ms: 2000,
+      english: "Classical recent sentence.",
+      chinese: "经典最近句子。",
+      translation_group: [],
+    },
+  ];
+  let enabled = true;
+  let refiningIds = new Set();
+
+  const makeOptions = () => ({
+    classroomId: "cls-lock",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled,
+    canEditSegment: (seg) => !refiningIds.has(seg.id),
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      optimisticCalls += 1;
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        if (!applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          classroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: (_classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  // 1. Open edit on seg-recent while unlocked, then lock seg-recent via refiningIds
+  let editor = render(makeOptions());
+  editor.startEdit(rawSegments[1], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Quantum recent sentence.");
+  refiningIds = new Set(["seg-recent"]);
+  editor = render(makeOptions());
+
+  const blockedByWindow = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(blockedByWindow, false);
+  assert.equal(patchCalls, 0);
+  assert.equal(optimisticCalls, 0);
+  assert.equal(editor.activeEdit?.draft, "Quantum recent sentence.");
+  assert.ok(editor.activeEdit?.error?.message);
+
+  // 2. While seg-recent is still locked by refinement, editing non-overlapping seg-old succeeds
+  editor.cancelEdit();
+  editor = render(makeOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Updated older sentence.");
+  editor = render(makeOptions());
+  const nonOverlapSaved = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(nonOverlapSaved, true);
+  assert.equal(patchCalls, 1);
+  assert.equal(rawSegments[0].english, "Updated older sentence.");
+
+  // 3. Global enabled=false also blocks commitEdit without submitting PATCH
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(makeOptions());
+  editor.updateDraft("Blocked when globally disabled.");
+  enabled = false;
+  editor = render(makeOptions());
+  const blockedByEnabled = await editor.commitEdit();
+  editor = render(makeOptions());
+  assert.equal(blockedByEnabled, false);
+  assert.equal(patchCalls, 1);
+  assert.equal(editor.activeEdit?.draft, "Blocked when globally disabled.");
+  assert.ok(editor.activeEdit?.error?.message);
+});
+
 test("FastTranslator.invalidate suppresses delayed draft resolution, delayed draft error, and allows subsequent re-translation", async () => {
   const retryAfterUrl = await compileTsToDataUrl("../lib/retry-after.ts");
   const fastTranslationUrl = await compileTsToDataUrl(
