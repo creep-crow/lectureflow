@@ -15,8 +15,8 @@ export type DraftContext = {
 };
 export type TranslationSnapshot = Pick<
   Segment,
-  "id" | "chinese" | "translation_group"
-> & { english?: string };
+  "id" | "english" | "chinese" | "translation_group"
+>;
 export type RefinementWindow = {
   fragments: Fragment[];
   expected: TranslationSnapshot[];
@@ -410,7 +410,7 @@ export function snapshotMatches(
     const row = byId.get(prior.id);
     return (
       !!row &&
-      (prior.english === undefined || row.english === prior.english) &&
+      row.english === prior.english &&
       row.chinese === prior.chinese &&
       sameGroup(row.translation_group, prior.translation_group)
     );
@@ -505,6 +505,7 @@ export class FastTranslator {
   private rejectedDrafts = new Map<string, string>();
   private dirtySeq = 0;
   private refineTask?: Promise<boolean>;
+  private refiningIds = new Set<string>();
   private invalidatedDuringRefine = new Set<string>();
   private pinnedEdited = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
@@ -554,6 +555,12 @@ export class FastTranslator {
     if (!changed) return;
     this.scheduleRefinement();
     this.notify();
+  }
+  getRefiningIds(): ReadonlySet<string> {
+    return new Set(this.refiningIds);
+  }
+  hasInvalidatedDuringRefine(ids: readonly string[]): boolean {
+    return ids.some((id) => this.invalidatedDuringRefine.has(id));
   }
   invalidate(ids: readonly string[]): string[] {
     if (this.disposed || !ids.length) return [];
@@ -1039,6 +1046,7 @@ export class FastTranslator {
       if (version !== undefined) dirtyVersions.set(id, version);
     }
     this.invalidatedDuringRefine.clear();
+    this.refiningIds = new Set(ids);
     const task = (async () => {
       try {
         const groups = await this.callbacks.refine(window);
@@ -1053,6 +1061,9 @@ export class FastTranslator {
         }
         const applied = await this.callbacks.onRefined(window, groups);
         if (this.disposed) return false;
+        if (ids.some((id) => this.invalidatedDuringRefine.has(id))) {
+          return false;
+        }
         if (!applied) {
           this.handleStalledRefine(ids, dirtyVersions);
           return false;
@@ -1082,6 +1093,7 @@ export class FastTranslator {
       }
     })().finally(() => {
       this.invalidatedDuringRefine.clear();
+      this.refiningIds.clear();
       this.refineTask = undefined;
       this.scheduleRefinement();
       this.notify();
