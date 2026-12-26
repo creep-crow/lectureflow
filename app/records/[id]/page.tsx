@@ -832,15 +832,16 @@ export default function RecordDetail() {
     if (!target) return;
     triggerRowHighlight(target.id, offsetMs);
   }
+  const { hasAudio: hasRecordAudio, seekToTimelineMs } = audioPlayer;
   const handleTranscriptTimestampClick = useCallback(
     (segment: Segment) => {
       deepLinkRef.current.applied = true;
-      if (audioPlayer.hasAudio) {
-        audioPlayer.seekToTimelineMs(segment.offset_ms, { autoPlay: true });
+      if (hasRecordAudio) {
+        seekToTimelineMs(segment.offset_ms, { autoPlay: true });
       }
       triggerRowHighlight(segment.id, segment.offset_ms);
     },
-    [audioPlayer, triggerRowHighlight],
+    [hasRecordAudio, seekToTimelineMs, triggerRowHighlight],
   );
   function handleSearchChange(nextQuery: string) {
     deepLinkRef.current.applied = true;
@@ -1321,7 +1322,6 @@ export default function RecordDetail() {
             }
             defaultLanguage={translation ? "bilingual" : "en"}
             onDownload={downloadClassroom}
-            onError={(message) => setError({ message })}
           />
           <McpSummaryDialog
             open={mcpOpen}
@@ -1347,7 +1347,7 @@ export default function RecordDetail() {
           {audioPlayer.hasAudio && (
             <RecordAudioPlayer
               playing={audioPlayer.playing}
-              currentTimeMs={audioPlayer.currentAudioMs}
+              playbackTimeStore={audioPlayer.playbackTimeStore}
               durationMs={audioPlayer.durationMs}
               playbackRate={audioPlayer.playbackRate}
               sessionCount={audioPlayer.sessionCount}
