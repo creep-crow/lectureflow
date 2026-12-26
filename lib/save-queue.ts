@@ -52,6 +52,11 @@ function errorStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+export function isSplittableSaveError(error: unknown): boolean {
+  const status = errorStatus(error);
+  return status !== undefined && SPLITTABLE_STATUSES.has(status);
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "保存片段失败。";
 }
@@ -223,7 +228,7 @@ export async function flushSegmentBatch(options: {
         if (status === 404) {
           return quarantineClassroom(error);
         }
-        if (status === undefined || !SPLITTABLE_STATUSES.has(status)) {
+        if (status === undefined || !isSplittableSaveError(error)) {
           return { ok: false, progressed: false, pauseSync: false, error };
         }
 
@@ -293,7 +298,7 @@ export async function flushSegmentBatch(options: {
               }
               if (
                 retryStatus !== undefined &&
-                SPLITTABLE_STATUSES.has(retryStatus)
+                isSplittableSaveError(retryError)
               ) {
                 return quarantineSingle(item, retryStatus, retryError);
               }

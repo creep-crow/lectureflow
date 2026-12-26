@@ -787,6 +787,12 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
     ]),
   );
+  const translationRequestUrl = asModule(
+    await compileTs("../lib/translation-request.ts", [
+      ['from "./translation-client"', `from ${JSON.stringify(translationClientUrl)}`],
+      ['from "./translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
+    ]),
+  );
   const recordsImportUrl = asModule(
     await compileTs("../lib/records-media-import.ts", [
       ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientUrl)}`],
@@ -797,9 +803,8 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueUrl)}`],
       ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalUrl)}`],
       ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncUrl)}`],
-      ['from "@/lib/translation-client"', `from ${JSON.stringify(translationClientUrl)}`],
-      ['from "@/lib/translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
       ['from "@/lib/translation-key-pool"', `from ${JSON.stringify(keyPoolUrl)}`],
+      ['from "@/lib/translation-request"', `from ${JSON.stringify(translationRequestUrl)}`],
     ]),
   );
   return import(recordsImportUrl);
