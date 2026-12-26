@@ -931,8 +931,14 @@ export function useClassroom() {
         );
       }
       if (semantic.current && semanticId.current === classroomId) {
-        semantic.current.invalidate?.([...affected]);
+        const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
+        const invalidated = semantic.current.invalidate?.([...affected]);
+        if (Array.isArray(invalidated)) {
+          return invalidated.includes(anchorId);
+        }
+        return hadAnchorPending;
       }
+      return false;
     },
     [],
   );
@@ -2872,7 +2878,15 @@ export function useClassroom() {
       if (demoRef.current || currentRef.current?.id !== classroomId) {
         return () => {};
       }
-      markSegmentEdited(classroomId, anchorId, clearedIds);
+      const translatorAtApply = semantic.current;
+      const cancelledActiveDraft = markSegmentEdited(
+        classroomId,
+        anchorId,
+        clearedIds,
+      );
+      const editKey = `${classroomId}:${anchorId}`;
+      const editRevisionAtApply =
+        segmentEditRevisionRef.current.get(editKey) ?? 0;
       let patch: SegmentEditOptimisticPatch | null = null;
       updateSegments((rows) => {
         const applied = applyOptimisticSegmentEdit(
@@ -2891,9 +2905,38 @@ export function useClassroom() {
         if (rolledBack || !patch) return;
         rolledBack = true;
         if (demoRef.current || currentRef.current?.id !== classroomId) return;
-        updateSegments((rows) =>
-          revertOptimisticSegmentEdit(rows, currentRef.current?.id, patch),
-        );
+        const appliedPatch = patch;
+        updateSegments((rows) => {
+          const reverted = revertOptimisticSegmentEdit(
+            rows,
+            currentRef.current?.id,
+            appliedPatch,
+          );
+          if (
+            !cancelledActiveDraft ||
+            semantic.current !== translatorAtApply ||
+            semanticId.current !== classroomId ||
+            (segmentEditRevisionRef.current.get(editKey) ?? 0) !==
+              editRevisionAtApply
+          ) {
+            return reverted;
+          }
+          let markedRetryable = false;
+          const next = reverted.map((row) => {
+            if (
+              row.id === anchorId &&
+              row.english === appliedPatch.previousEnglish &&
+              row.chinese === "" &&
+              !row.translationError &&
+              !row.translation_group?.length
+            ) {
+              markedRetryable = true;
+              return { ...row, translationError: true };
+            }
+            return row;
+          });
+          return markedRetryable ? next : reverted;
+        });
       };
     },
     [markSegmentEdited, updateSegments],

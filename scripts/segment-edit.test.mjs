@@ -981,10 +981,12 @@ test("FastTranslator.invalidate suppresses delayed draft resolution, delayed dra
     assert.equal(latestPending.drafts, 2);
 
     // Invalidate both segments while their translations are in flight.
-    translator.invalidate(["s1", "s2"]);
+    const cancelled = translator.invalidate(["s1", "s2", "non-existent"]);
+    assert.deepEqual(cancelled, ["s1", "s2"]);
     assert.equal(latestPending.drafts, 0);
     assert.equal(translator.has("s1"), false);
     assert.equal(translator.has("s2"), false);
+    assert.deepEqual(translator.invalidate(["s1"]), []);
 
     // Delayed draft resolution for s1 and delayed error for s2 must both be ignored.
     d1.resolve("旧翻译");

@@ -532,15 +532,20 @@ export class FastTranslator {
   has(id: string) {
     return this.pending.has(id);
   }
-  invalidate(ids: readonly string[]) {
-    if (this.disposed || !ids.length) return;
+  invalidate(ids: readonly string[]): string[] {
+    if (this.disposed || !ids.length) return [];
     let changed = false;
+    const cancelledDraftIds: string[] = [];
     for (const id of ids) {
       if (this.refineTask) {
         this.invalidatedDuringRefine.add(id);
       }
+      let cancelledDraft = false;
       const item = this.pending.get(id);
       if (item) {
+        if (item.state !== "failed") {
+          cancelledDraft = true;
+        }
         item.attempt++;
         if (item.task) {
           this.tasks.delete(item.task);
@@ -550,10 +555,16 @@ export class FastTranslator {
         changed = true;
       }
       if (this.dirty.delete(id)) changed = true;
-      if (this.rejectedDrafts.delete(id)) changed = true;
+      if (this.rejectedDrafts.delete(id)) {
+        cancelledDraft = true;
+        changed = true;
+      }
       if (this.failedRefines.delete(id)) changed = true;
+      if (cancelledDraft) {
+        cancelledDraftIds.push(id);
+      }
     }
-    if (!changed) return;
+    if (!changed) return cancelledDraftIds;
     if (!this.hasActiveDirty()) {
       this.dirtySince = 0;
     }
@@ -565,6 +576,7 @@ export class FastTranslator {
     this.pump();
     this.scheduleRefinement();
     this.notify();
+    return cancelledDraftIds;
   }
   append(fragment: Fragment) {
     if (this.disposed || this.has(fragment.id)) return;
