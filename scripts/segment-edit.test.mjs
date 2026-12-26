@@ -69,6 +69,7 @@ const bilingualRowUrl = await compileTsToDataUrl(
   [
     ["@/lib/classroom-types", classroomTypesUrl],
     ["@/lib/transcript-search", transcriptSearchUrl],
+    ["@/lib/segment-edit", segmentEditUrl],
   ],
 );
 
@@ -78,6 +79,8 @@ const {
   revertOptimisticSegmentEdit,
   buildRetranslateContext,
   resolveNextEditableTarget,
+  hasActiveTextSelection,
+  computeCaretOffsetFromClick,
 } = await import(segmentEditUrl);
 const { displaySegments } = await import(semanticUrl);
 const { BilingualTranscriptRow } = await import(bilingualRowUrl);
@@ -1016,5 +1019,195 @@ test("app/page.tsx applies active-edit guard to importing into a new classroom",
   assert.match(
     pageSource,
     /params\.destination === "new" \|\|\s*!c\.current \|\|\s*c\.demo \|\|\s*!canAppendImportToCurrent\)\s*&&\s*hasActiveEdit\(\)/,
+  );
+});
+
+function withGlobals(overrides, fn) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    if (value === undefined) {
+      delete globalThis[key];
+    } else {
+      Object.defineProperty(globalThis, key, {
+        value,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, descriptor] of previous.entries()) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  }
+}
+
+test("hasActiveTextSelection handles missing globals, empty selections, and active selections", () => {
+  withGlobals({ window: undefined }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals({ window: {} }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals({ window: { getSelection: () => null } }, () => {
+    assert.equal(hasActiveTextSelection(), false);
+  });
+
+  withGlobals(
+    { window: { getSelection: () => ({ toString: () => "" }) } },
+    () => {
+      assert.equal(hasActiveTextSelection(), false);
+    },
+  );
+
+  withGlobals(
+    { window: { getSelection: () => ({ toString: () => "selected text" }) } },
+    () => {
+      assert.equal(hasActiveTextSelection(), true);
+    },
+  );
+});
+
+test("computeCaretOffsetFromClick falls back cleanly when container or document is unavailable", () => {
+  withGlobals({ document: undefined }, () => {
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, 42), 42);
+    assert.equal(computeCaretOffsetFromClick({}, 10, 20, 15), 15);
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, -5), 0);
+  });
+
+  withGlobals({ document: {} }, () => {
+    assert.equal(computeCaretOffsetFromClick(null, 10, 20, 18), 18);
+  });
+});
+
+test("computeCaretOffsetFromClick resolves offsets via caretPositionFromPoint and TreeWalker", () => {
+  const text1 = { textContent: "Hello " };
+  const text2 = { textContent: "world" };
+  const text3 = { textContent: "!" };
+  const outsideNode = { textContent: "outside" };
+  const nonTextChild = { textContent: "mark" };
+
+  const insideSet = new Set([text1, text2, text3, nonTextChild]);
+  const container = {
+    childNodes: [text1, text2, text3],
+    contains(node) {
+      return node === container || insideSet.has(node);
+    },
+  };
+
+  let lastPoint = null;
+  let nextPos = { offsetNode: text2, offset: 3 };
+  let walkerNodes = [text1, text2, text3];
+
+  withGlobals(
+    {
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        caretPositionFromPoint(x, y) {
+          lastPoint = { x, y };
+          return nextPos;
+        },
+        createTreeWalker(root, whatToShow) {
+          assert.equal(root, container);
+          assert.equal(whatToShow, 4);
+          let idx = 0;
+          return {
+            nextNode() {
+              return idx < walkerNodes.length ? walkerNodes[idx++] : null;
+            },
+          };
+        },
+      },
+    },
+    () => {
+      // "Hello " (6) + 3 inside "world" = 9
+      assert.equal(computeCaretOffsetFromClick(container, 120, 45, 12), 9);
+      assert.deepEqual(lastPoint, { x: 120, y: 45 });
+
+      // Clamping: negative offset clamps to 0, overflow clamps to fallbackLength, float rounds
+      nextPos = { offsetNode: text1, offset: -4 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 0);
+
+      nextPos = { offsetNode: text3, offset: 50 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      nextPos = { offsetNode: text2, offset: 2.6 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 9);
+
+      // Hit node outside container falls back to fallbackLength
+      nextPos = { offsetNode: outsideNode, offset: 2 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      // Null hit position falls back to fallbackLength
+      nextPos = null;
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+
+      // Hit node inside container but not yielded by text TreeWalker falls back
+      nextPos = { offsetNode: nonTextChild, offset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 0, 0, 12), 12);
+    },
+  );
+});
+
+test("computeCaretOffsetFromClick supports caretRangeFromPoint and container childNodes offsets", () => {
+  const child0 = { textContent: "Alpha " };
+  const child1 = { textContent: null };
+  const child2 = { textContent: "Beta" };
+  const outsideNode = { textContent: "external" };
+
+  const insideSet = new Set([child0, child1, child2]);
+  const container = {
+    childNodes: [child0, child1, child2],
+    contains(node) {
+      return node === container || insideSet.has(node);
+    },
+  };
+
+  let nextRange = { startContainer: child2, startOffset: 2 };
+
+  withGlobals(
+    {
+      NodeFilter: { SHOW_TEXT: 4 },
+      document: {
+        caretRangeFromPoint() {
+          return nextRange;
+        },
+        createTreeWalker() {
+          const nodes = [child0, child1, child2];
+          let idx = 0;
+          return {
+            nextNode() {
+              return idx < nodes.length ? nodes[idx++] : null;
+            },
+          };
+        },
+      },
+    },
+    () => {
+      // TreeWalker via caretRangeFromPoint: "Alpha " (6) + null (0) + 2 = 8
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 8);
+
+      // Hit on container itself sums textContent lengths of childNodes[0..offset)
+      nextRange = { startContainer: container, startOffset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 6);
+
+      // Offset exceeding childNodes.length clamps to childNodes.length and fallbackLength
+      nextRange = { startContainer: container, startOffset: 99 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 10);
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 8), 8);
+
+      // Outside container falls back
+      nextRange = { startContainer: outsideNode, startOffset: 1 };
+      assert.equal(computeCaretOffsetFromClick(container, 30, 40, 10), 10);
+    },
   );
 });

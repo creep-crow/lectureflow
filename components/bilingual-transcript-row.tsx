@@ -11,10 +11,12 @@ import {
 import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
 import { formatTime, type Segment } from "@/lib/classroom-types";
 import { splitTextByQuery } from "@/lib/transcript-search";
-import type {
-  ActiveSegmentEdit,
-  EditableSegmentField,
-  SegmentRetranslatePrompt,
+import {
+  computeCaretOffsetFromClick,
+  hasActiveTextSelection,
+  type ActiveSegmentEdit,
+  type EditableSegmentField,
+  type SegmentRetranslatePrompt,
 } from "@/lib/segment-edit";
 
 export type BilingualTranscriptRowProps = {
@@ -43,72 +45,6 @@ export type BilingualTranscriptRowProps = {
   onRetranslate?: () => void;
   onDismissRetranslate?: () => void;
 };
-
-function hasSelectedText(): boolean {
-  if (
-    typeof window === "undefined" ||
-    typeof window.getSelection !== "function"
-  ) {
-    return false;
-  }
-  const selection = window.getSelection();
-  return Boolean(selection && selection.toString().length > 0);
-}
-
-function caretOffsetFromPoint(
-  container: HTMLElement | null,
-  clientX: number,
-  clientY: number,
-  fallbackLength: number,
-): number {
-  const clamp = (value: number) =>
-    Math.max(0, Math.min(fallbackLength, Math.round(value)));
-  if (!container || typeof document === "undefined") {
-    return clamp(fallbackLength);
-  }
-  const doc = document as Document & {
-    caretPositionFromPoint?: (
-      x: number,
-      y: number,
-    ) => { offsetNode: Node; offset: number } | null;
-    caretRangeFromPoint?: (x: number, y: number) => Range | null;
-  };
-  let targetNode: Node | null = null;
-  let targetOffset = 0;
-  if (typeof doc.caretPositionFromPoint === "function") {
-    const pos = doc.caretPositionFromPoint(clientX, clientY);
-    if (pos && container.contains(pos.offsetNode)) {
-      targetNode = pos.offsetNode;
-      targetOffset = pos.offset;
-    }
-  } else if (typeof doc.caretRangeFromPoint === "function") {
-    const range = doc.caretRangeFromPoint(clientX, clientY);
-    if (range && container.contains(range.startContainer)) {
-      targetNode = range.startContainer;
-      targetOffset = range.startOffset;
-    }
-  }
-  if (!targetNode) return clamp(fallbackLength);
-  if (targetNode === container) {
-    let total = 0;
-    const limit = Math.min(targetOffset, container.childNodes.length);
-    for (let i = 0; i < limit; i++) {
-      total += container.childNodes[i].textContent?.length ?? 0;
-    }
-    return clamp(total);
-  }
-  let offset = 0;
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  let node = walker.nextNode();
-  while (node) {
-    if (node === targetNode) {
-      return clamp(offset + targetOffset);
-    }
-    offset += node.textContent?.length ?? 0;
-    node = walker.nextNode();
-  }
-  return clamp(fallbackLength);
-}
 
 function renderHighlightedText(text: string, query?: string) {
   const trimmed = query?.trim();
@@ -282,8 +218,8 @@ export function BilingualTranscriptRow({
     rawText: string,
   ) {
     if (!editable || !onStartEdit) return;
-    if (hasSelectedText()) return;
-    const caret = caretOffsetFromPoint(
+    if (hasActiveTextSelection()) return;
+    const caret = computeCaretOffsetFromClick(
       e.currentTarget,
       e.clientX,
       e.clientY,
