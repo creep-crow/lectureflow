@@ -2249,4 +2249,310 @@ test("Fidelity check propagates units across Chinese percentage and measurement 
   );
 });
 
+test("Fidelity check handles exponent units (acceleration, area, volume), guards trailing exponents, and masks standalone exponent unit tokens symmetrically", () => {
+  const validExponentCases = [
+    // 5 core valid translations from regression set
+    {
+      english: "Gravity accelerates objects at 9.8 m/s².",
+      chinese: "重力使物体以 9.8 米每二次方秒加速。",
+    },
+    {
+      english: "The room has an area of 25 m².",
+      chinese: "这个房间的面积是 25 平方米。",
+    },
+    {
+      english: "The sample volume is 10 cm³.",
+      chinese: "样品体积是 10 立方厘米。",
+    },
+    {
+      english: "Velocity is measured in m·s^-1.",
+      chinese: "速度的单位是 m·s^-1。",
+    },
+    {
+      english: "Velocity is measured in m·s^-1.",
+      chinese: "速度的单位是米每秒。",
+    },
+    // Additional valid forms and SI equivalences
+    {
+      english: "Gravity accelerates objects at 9.8 m/s^2.",
+      chinese: "重力加速度是 9.8 米每二次方秒。",
+    },
+    {
+      english: "Gravity accelerates objects at 9.8 m·s^-2.",
+      chinese: "重力加速度是 9.8 米每二次方秒。",
+    },
+    {
+      english: "Gravity accelerates objects at 9.8 m·s⁻².",
+      chinese: "重力加速度是 9.8 m/s²。",
+    },
+    {
+      english: "Acceleration is 9.8 meters per second squared.",
+      chinese: "加速度是 9.8 米每平方秒。",
+    },
+    {
+      english: "The area is 25 m^2.",
+      chinese: "面积是 25 m²。",
+    },
+    {
+      english: "The park covers 2 km².",
+      chinese: "公园面积为 2 平方公里。",
+    },
+    {
+      english: "The park covers 2 km².",
+      chinese: "公园面积为 2000000 平方米。",
+    },
+    {
+      english: "The chip area is 50 mm².",
+      chinese: "芯片面积为 50 平方毫米。",
+    },
+    {
+      english: "The patch is 1 cm².",
+      chinese: "贴片面积为 100 平方毫米。",
+    },
+    {
+      english: "The volume is 10 cm³.",
+      chinese: "体积是 10 毫升。",
+    },
+    {
+      english: "The volume is 10 cm^3.",
+      chinese: "体积是 10 毫升。",
+    },
+    {
+      english: "The tank holds 2 m³ of water.",
+      chinese: "水箱能装 2000 升水。",
+    },
+    {
+      english: "The droplet volume is 5 mm³.",
+      chinese: "液滴体积是 5 微升。",
+    },
+    {
+      english: "The velocity is 10 m·s^-1.",
+      chinese: "速度是 10 米每秒。",
+    },
+    {
+      english: "The velocity is 10m·s^-1.",
+      chinese: "速度是 10 m·s⁻¹。",
+    },
+    {
+      english: "The area is 25m^2.",
+      chinese: "面积是 25 平方米。",
+    },
+    {
+      english: "Acceleration is measured in m/s^2 and volume in cm^3.",
+      chinese: "加速度的单位是米每二次方秒，体积的单位是立方厘米。",
+    },
+    {
+      english: "Velocity is measured in m·s⁻¹ and acceleration in m·s⁻².",
+      chinese: "速度的单位是米每秒，加速度的单位是米每二次方秒。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒的平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米每秒二次方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是9.8米/秒平方。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每二次方秒，数量是2。",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是25米²，数量是2。",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m^2加5。",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m²加5。",
+    },
+    {
+      english: "Calculate m^3 plus 5.",
+      chinese: "计算m³加5。",
+    },
+    {
+      english: "The scaling is 25 m^2.5.",
+      chinese: "标度是 25 m^2.5。",
+    },
+  ];
+
+  for (let i = 0; i < validExponentCases.length; i++) {
+    const { english, chinese } = validExponentCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `exp-ok-${i}`, text: english }],
+        [{ ids: [`exp-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid exponent unit translation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Corrupted exponent pairs (dropped, added, or altered exponents) must fail with unit_mismatch
+  const corruptedExponentCases = [
+    {
+      english: "Gravity accelerates objects at 9.8 m/s².",
+      chinese: "重力使物体以 9.8 米每秒加速。",
+    },
+    {
+      english: "The room has an area of 25 m².",
+      chinese: "这个房间的面积是 25 米。",
+    },
+    {
+      english: "The cable length is 25 m.",
+      chinese: "电缆长度是 25 m²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度是 10 m/s²。",
+    },
+    {
+      english: "The sample volume is 10 cm³.",
+      chinese: "样品体积是 10 厘米。",
+    },
+    {
+      english: "The sample volume is 10 cm³.",
+      chinese: "样品体积是 10 平方厘米。",
+    },
+    {
+      english: "The cable length is 25 m.",
+      chinese: "电缆长度是 25 m⁴。",
+    },
+    {
+      english: "The pulse lasts 10 s.",
+      chinese: "脉冲持续 10 s²。",
+    },
+    {
+      english: "The speed is 10 m/s.",
+      chinese: "速度是 10 m/s³。",
+    },
+    {
+      english: "The area is 25 m².",
+      chinese: "面积是 25 m^2.5。",
+    },
+    {
+      english: "The area is 25 m².",
+      chinese: "面积是 25 m^2/3。",
+    },
+    {
+      english: "The acceleration is 9.8 m/s².",
+      chinese: "加速度是 9.8 米每秒立方。",
+    },
+  ];
+
+  for (let i = 0; i < corruptedExponentCases.length; i++) {
+    const { english, chinese } = corruptedExponentCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `exp-bad-${i}`, text: english }],
+      [{ ids: [`exp-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Unlisted source powers (e.g. m⁴, s²) must not degrade to base units
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "exp-unlisted-1", text: "The moment scales as 10 m⁴." }],
+      [{ ids: ["exp-unlisted-1"], translation: "惯性矩按 10 米的四次方缩放。" }],
+    ),
+    [],
+    "unlisted m⁴ must not degrade to base unit m and cause false unit_mismatch",
+  );
+  assert.deepEqual(
+    checkTranslationFidelity(
+      [{ id: "exp-unlisted-2", text: "The variance is 4 s²." }],
+      [{ ids: ["exp-unlisted-2"], translation: "方差是 4 秒的平方。" }],
+    ),
+    [],
+    "unlisted s² must not degrade to base unit s and cause false unit_mismatch",
+  );
+
+  // Exponent unit tokens in translation (SI and Chinese spellings) must not mask a dropped standalone number,
+  // algebraic exponents must not be masked as units, and fractional powers must not match integer-exponent prefixes
+  const missingNumericCases = [
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是 25 m^2。",
+      reason: "m^2 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是25米²。",
+      reason: "米² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The area is 25 m^2 and the count is 2.",
+      chinese: "面积是 25 m²。",
+      reason: "m² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每二次方秒。",
+      reason: "米每二次方秒 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每秒²。",
+      reason: "米每秒² in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是9.8米每2次方秒。",
+      reason: "米每2次方秒 in translation must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "The acceleration is 9.8 m/s² and the count is 2.",
+      chinese: "加速度是九点八米每二次方秒。",
+      reason: "Chinese numeral + 米每二次方秒 must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "Acceleration is measured in m/s^2 and the count is 2.",
+      chinese: "加速度的单位是米每二次方秒。",
+      reason: "standalone 米每二次方秒 must not satisfy a dropped standalone 2",
+    },
+    {
+      english: "Calculate m^2 plus 5.",
+      chinese: "计算m加5。",
+      reason: "standalone algebraic m^2 must preserve its exponent expectation",
+    },
+    {
+      english: "Calculate m^3 plus 5.",
+      chinese: "计算m加5。",
+      reason: "standalone algebraic m^3 must preserve its exponent expectation",
+    },
+    {
+      english: "The scaling is 25 m^2.5.",
+      chinese: "标度是 25 m²。",
+      reason: "25 m^2.5 must not be accepted as 25 m²",
+    },
+  ];
+
+  for (let i = 0; i < missingNumericCases.length; i++) {
+    const { english, chinese, reason } = missingNumericCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `exp-mask-${i}`, text: english }],
+      [{ ids: [`exp-mask-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+
 
