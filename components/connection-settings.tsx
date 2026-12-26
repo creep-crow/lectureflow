@@ -711,8 +711,7 @@ export function ConnectionSettings({
               在浏览器本地保留录音与导入音频（用于详情页回放）
             </label>
             <FieldDescription className="settings-help">
-              默认关闭。开启后，实时听讲录音（Opus 压缩）与导入的原始音视频会保存在当前浏览器
-              IndexedDB（lectureflow-audio-store），不会上传远端；可随时在课堂详情页底部播放器点击“删除本地录音”或清除站点数据来清理。
+              默认关闭。开启后，实时听讲录音与导入的音视频会保存在当前浏览器本地存储中，不会上传到远端；可随时在课堂详情页底部播放器点击“删除本地录音”或清除站点数据来清理。
             </FieldDescription>
           </Field>
         )}
