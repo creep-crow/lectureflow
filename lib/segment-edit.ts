@@ -57,6 +57,7 @@ export type RetranslateSettings = {
   translationProtocol: TranslationProtocol;
   translationThinking: boolean;
   translationThinkingControl: boolean;
+  customVocabulary?: string;
 };
 
 export const SEGMENT_ENGLISH_MAX_LENGTH = 12000;
@@ -507,11 +508,17 @@ export type RetranslateApiResponse = {
 export function buildRetranslateContext(
   segments: readonly Segment[],
   segmentId: string,
+  glossary?: string,
 ): { context: string; lookback: string[] } {
   const index = segments.findIndex((seg) => seg.id === segmentId);
   if (index <= 0) {
     return { context: "", lookback: [] };
   }
+  const trimmedGlossary = glossary?.trim() || "";
+  const glossarySize = trimmedGlossary
+    ? JSON.stringify(trimmedGlossary).length
+    : 0;
+  const budget = Math.max(0, RETRANSLATE_CONTEXT_BUDGET - glossarySize);
   const start = Math.max(0, index - 3);
   const contextLines: string[] = [];
   const lookback: string[] = [];
@@ -525,14 +532,14 @@ export function buildRetranslateContext(
       const nextSize =
         candidateContextLines.join("\n").length +
         JSON.stringify(lookback).length;
-      if (nextSize > RETRANSLATE_CONTEXT_BUDGET) continue;
+      if (nextSize > budget) continue;
       contextLines.push(`${english} => ${chinese}`);
     } else {
       const candidateLookback = [...lookback, english];
       const nextSize =
         contextLines.join("\n").length +
         JSON.stringify(candidateLookback).length;
-      if (nextSize > RETRANSLATE_CONTEXT_BUDGET) continue;
+      if (nextSize > budget) continue;
       lookback.push(english);
     }
   }
@@ -557,7 +564,12 @@ export async function requestSegmentRetranslation({
   segmentId: string;
   settings: RetranslateSettings;
 }): Promise<string> {
-  const { context, lookback } = buildRetranslateContext(segments, segmentId);
+  const glossary = settings.customVocabulary?.trim();
+  const { context, lookback } = buildRetranslateContext(
+    segments,
+    segmentId,
+    glossary,
+  );
   const { thinking, thinkingControl } = translationStageOptions(
     "draft",
     settings.translationThinking,
@@ -573,6 +585,7 @@ export async function requestSegmentRetranslation({
       text,
       context,
       ...(lookback.length ? { lookback } : {}),
+      ...(glossary ? { glossary } : {}),
       classroomId,
       model: settings.translationModel,
       baseUrl: settings.translationUrl,

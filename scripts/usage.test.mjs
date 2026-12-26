@@ -1494,6 +1494,7 @@ test("Existing database at migration 0005 upgrades cleanly to 0006 without alter
     "0007_stiff_hellion.sql",
     "0008_fts5_cross_class_search.sql",
     "0009_fts5_grouped_backfill.sql",
+    "0010_segments_manually_edited.sql",
   ]);
 
   // 1. Initialize database at 0005 (matching production main with segments_revision)

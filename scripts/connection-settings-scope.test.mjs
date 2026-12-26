@@ -905,3 +905,170 @@ test("ImportMediaDialog renders saved and queued counts separately on mid-run er
     restore();
   }
 });
+
+test("ConnectionSettings renders custom vocabulary input in live/import scopes, hides & preserves it in summary scope, enforces 1024-char limit, and disables when locked", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+  const settingsWithVocab = {
+    ...baseSettings,
+    customVocabulary: "CUDA, backpropagation = 反向传播",
+  };
+
+  // Live and import scopes render custom vocabulary field with counter and hint
+  for (const scope of ["live", "import"]) {
+    const html = renderToStaticMarkup(
+      React.createElement(ConnectionSettings, {
+        scope,
+        settings: settingsWithVocab,
+        configured: { gemini: false, deepseek: false },
+        missingKeys: null,
+        devices: [],
+        locked: false,
+        onApply: () => {},
+        onClear: () => baseSettings,
+      }),
+    );
+    assert.match(html, /自定义词汇与术语提示/);
+    assert.match(html, /CUDA, backpropagation = 反向传播/);
+    assert.match(html, new RegExp(`${settingsWithVocab.customVocabulary.length} / 1024`));
+  }
+
+  // Summary scope hides custom vocabulary field
+  const summaryHtml = renderToStaticMarkup(
+    React.createElement(ConnectionSettings, {
+      scope: "summary",
+      settings: settingsWithVocab,
+      configured: { gemini: false, deepseek: false },
+      missingKeys: null,
+      devices: [],
+      locked: false,
+      onApply: () => {},
+      onClear: () => baseSettings,
+    }),
+  );
+  assert.doesNotMatch(summaryHtml, /自定义词汇与术语提示/);
+
+  // Interactive test: edit multiline value, clear value, reject >1024 chars, lock when recording, preserve on summary submit
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const rootNode = createRoot(container);
+
+    let applied = null;
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ConnectionSettings, {
+          scope: "live",
+          settings: { ...baseSettings, customVocabulary: "" },
+          configured: { gemini: false, deepseek: false },
+          missingKeys: null,
+          devices: [],
+          locked: false,
+          onApply: (next) => {
+            applied = next;
+          },
+          onClear: () => ({ ...baseSettings, customVocabulary: "" }),
+        }),
+      );
+    });
+
+    const vocabTextarea = findAll(
+      container,
+      (n) =>
+        n.tagName === "TEXTAREA" &&
+        n.getAttribute("id")?.endsWith("-custom-vocabulary"),
+    )[0];
+    assert.ok(vocabTextarea, "Custom vocabulary textarea should render in live scope");
+    assert.equal(vocabTextarea.disabled, false);
+
+    // Multiline entry updates live counter and submits
+    const multilineVocab = "CUDA, backpropagation = 反向传播\neigenvalue = 特征值";
+    await act(async () => {
+      getReactProps(vocabTextarea).onChange({ target: { value: multilineVocab } });
+    });
+    assert.match(container.textContent, new RegExp(`${multilineVocab.length} / 1024`));
+
+    const form = findAll(container, (n) => n.tagName === "FORM")[0];
+    await act(async () => {
+      getReactProps(form).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(applied?.customVocabulary, multilineVocab);
+
+    // Exceeding 1024 chars is blocked with inline error
+    applied = null;
+    await act(async () => {
+      getReactProps(vocabTextarea).onChange({ target: { value: "x".repeat(1025) } });
+    });
+    await act(async () => {
+      getReactProps(form).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(applied, null);
+    assert.match(container.textContent, /1024/);
+
+    // Clearing the field submits empty string
+    await act(async () => {
+      getReactProps(vocabTextarea).onChange({ target: { value: "" } });
+    });
+    await act(async () => {
+      getReactProps(form).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(applied?.customVocabulary, "");
+
+    // Locked recording disables editing
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ConnectionSettings, {
+          scope: "live",
+          settings: settingsWithVocab,
+          configured: { gemini: false, deepseek: false },
+          missingKeys: null,
+          devices: [],
+          locked: true,
+          onApply: () => {},
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+    const lockedTextarea = findAll(
+      container,
+      (n) =>
+        n.tagName === "TEXTAREA" &&
+        n.getAttribute("id")?.endsWith("-custom-vocabulary"),
+    )[0];
+    assert.equal(lockedTextarea.disabled, true);
+
+    // Summary scope preserves existing customVocabulary on submit
+    let summaryApplied = null;
+    await act(async () => {
+      rootNode.render(
+        React.createElement(ConnectionSettings, {
+          scope: "summary",
+          settings: settingsWithVocab,
+          configured: { gemini: false, deepseek: false },
+          missingKeys: null,
+          devices: [],
+          locked: false,
+          onApply: (next) => {
+            summaryApplied = next;
+          },
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+    const summaryForm = findAll(container, (n) => n.tagName === "FORM")[0];
+    await act(async () => {
+      getReactProps(summaryForm).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(
+      summaryApplied?.customVocabulary,
+      settingsWithVocab.customVocabulary,
+    );
+
+    await act(async () => {
+      rootNode.unmount();
+    });
+  } finally {
+    restore();
+  }
+});

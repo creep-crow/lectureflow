@@ -1,6 +1,5 @@
 "use client";
 import {
-  Fragment,
   useCallback,
   useState,
   useEffect,
@@ -34,8 +33,9 @@ import {
   RecordAudioPlayer,
 } from "@/components/record-audio-player";
 import { RecordsShell } from "@/components/records-shell";
-import { SummaryMarkdown } from "@/components/summary-markdown";
+import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import {
   TranscriptSearchBar,
   type TranscriptSearchPanelCount,
@@ -82,7 +82,6 @@ import {
   findTextMatchRanges,
   parseRecordDetailSearchParams,
   resolveInitialDetailMatchIndex,
-  splitTextByQuery,
   type DetailSearchMatch,
   type DetailSearchPanel,
 } from "@/lib/transcript-search";
@@ -832,6 +831,51 @@ export default function RecordDetail() {
     if (!target) return;
     triggerRowHighlight(target.id, offsetMs);
   }
+  const handleTimestampJumpRef = useRef(handleTimestampJump);
+  useEffect(() => {
+    handleTimestampJumpRef.current = handleTimestampJump;
+  });
+  const onSummaryTimestampClick = useCallback((offsetMs: number) => {
+    handleTimestampJumpRef.current(offsetMs);
+  }, []);
+  const registerSummaryTitleRef = useCallback(
+    (analysisId: string, node: HTMLHeadingElement | null) => {
+      if (node) {
+        summaryTitleRefs.current.set(analysisId, node);
+      } else {
+        summaryTitleRefs.current.delete(analysisId);
+      }
+    },
+    [],
+  );
+  const analysisTimestampOffsets = useMemo(() => {
+    const map = new Map<string, Set<number>>();
+    for (const a of analysesList) {
+      map.set(a.id, collectSummaryMarkdownTimestampOffsets(a.content));
+    }
+    return map;
+  }, [analysesList]);
+  const summarySearchMeta = useMemo(() => {
+    const totalCounts = new Map<string, number>();
+    const titleCounts = new Map<string, number>();
+    if (!trimmedSearch) {
+      return { totalCounts, titleCounts };
+    }
+    for (const m of detailSearch.matches) {
+      if (m.panel === "summary") {
+        totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
+      }
+    }
+    for (const a of analysesList) {
+      if (totalCounts.has(a.id)) {
+        titleCounts.set(
+          a.id,
+          findTextMatchRanges(a.title, trimmedSearch).length,
+        );
+      }
+    }
+    return { totalCounts, titleCounts };
+  }, [detailSearch.matches, analysesList, trimmedSearch]);
   const { hasAudio: hasRecordAudio, seekToTimelineMs } = audioPlayer;
   const handleTranscriptTimestampClick = useCallback(
     (segment: Segment) => {
@@ -1193,77 +1237,53 @@ export default function RecordDetail() {
                 />
                 {data.analyses.length ? (
                   data.analyses.map((a) => {
+                    const totalMatchCount =
+                      summarySearchMeta.totalCounts.get(a.id) ?? 0;
+                    const titleMatchCount =
+                      summarySearchMeta.titleCounts.get(a.id) ?? 0;
+                    const contentMatchCount = totalMatchCount - titleMatchCount;
                     const isActiveAnalysis =
                       activeMatch?.panel === "summary" &&
                       activeMatch.analysisId === a.id;
-                    const titleParts = trimmedSearch
-                      ? splitTextByQuery(a.title, trimmedSearch)
-                      : null;
-                    let titleMatchCursor = 0;
-                    const titleMatchCount = titleParts
-                      ? titleParts.filter((p) => p.match).length
-                      : 0;
+                    const activeTitleMatchIndex =
+                      isActiveAnalysis &&
+                      activeMatch.matchIndex < titleMatchCount
+                        ? activeMatch.matchIndex
+                        : null;
                     const activeContentMatchIndex =
                       isActiveAnalysis &&
                       activeMatch.matchIndex >= titleMatchCount
                         ? activeMatch.matchIndex - titleMatchCount
                         : null;
+                    const cardActiveTimestampMs =
+                      activeTimestampMs !== null &&
+                      analysisTimestampOffsets
+                        .get(a.id)
+                        ?.has(activeTimestampMs)
+                        ? activeTimestampMs
+                        : null;
                     return (
-                      <article className="record-analysis" key={a.id}>
-                        <h3
-                          ref={(node) => {
-                            if (node) {
-                              summaryTitleRefs.current.set(a.id, node);
-                            } else {
-                              summaryTitleRefs.current.delete(a.id);
-                            }
-                          }}
-                        >
-                          {titleParts
-                            ? titleParts.map((part, idx) => {
-                                if (!part.match) {
-                                  return (
-                                    <Fragment key={idx}>{part.text}</Fragment>
-                                  );
-                                }
-                                const currentTitleMatchIdx = titleMatchCursor;
-                                titleMatchCursor += 1;
-                                const isActiveTitleMatch =
-                                  isActiveAnalysis &&
-                                  activeMatch.matchIndex ===
-                                    currentTitleMatchIdx;
-                                return (
-                                  <mark
-                                    key={idx}
-                                    className={
-                                      isActiveTitleMatch
-                                        ? "summary-search-mark is-active"
-                                        : "summary-search-mark"
-                                    }
-                                  >
-                                    {part.text}
-                                  </mark>
-                                );
-                              })
-                            : a.title}
-                        </h3>
-                        <p className="record-meta">
-                          AI 助手 ·{" "}
-                          {new Date(a.created_at).toLocaleString("zh-CN")}
-                        </p>
-                        <SummaryMarkdown
-                          content={a.content}
-                          onTimestampClick={handleTimestampJump}
-                          activeTimestampMs={activeTimestampMs}
-                          searchQuery={trimmedSearch}
-                          activeMatchIndex={activeContentMatchIndex}
-                          scrollSeq={
-                            activeContentMatchIndex !== null
-                              ? summaryScrollSeq
-                              : 0
-                          }
-                        />
-                      </article>
+                      <SummaryCard
+                        key={a.id}
+                        analysis={a}
+                        variant="record"
+                        onTimestampClick={onSummaryTimestampClick}
+                        activeTimestampMs={cardActiveTimestampMs}
+                        titleSearchQuery={
+                          titleMatchCount > 0 ? trimmedSearch : ""
+                        }
+                        contentSearchQuery={
+                          contentMatchCount > 0 ? trimmedSearch : ""
+                        }
+                        activeTitleMatchIndex={activeTitleMatchIndex}
+                        activeContentMatchIndex={activeContentMatchIndex}
+                        scrollSeq={
+                          activeContentMatchIndex !== null
+                            ? summaryScrollSeq
+                            : 0
+                        }
+                        onTitleRef={registerSummaryTitleRef}
+                      />
                     );
                   })
                 ) : (
@@ -1339,10 +1359,12 @@ export default function RecordDetail() {
             preload="metadata"
             onTimeUpdate={audioPlayer.audioHandlers.onTimeUpdate}
             onLoadedMetadata={audioPlayer.audioHandlers.onLoadedMetadata}
+            onDurationChange={audioPlayer.audioHandlers.onDurationChange}
             onCanPlay={audioPlayer.audioHandlers.onCanPlay}
             onPlay={audioPlayer.audioHandlers.onPlay}
             onPause={audioPlayer.audioHandlers.onPause}
             onEnded={audioPlayer.audioHandlers.onEnded}
+            onError={audioPlayer.audioHandlers.onError}
           />
           {audioPlayer.hasAudio && (
             <RecordAudioPlayer
@@ -1352,14 +1374,18 @@ export default function RecordDetail() {
               playbackRate={audioPlayer.playbackRate}
               sessionCount={audioPlayer.sessionCount}
               deleting={audioPlayer.deleting}
+              attaching={audioPlayer.attaching}
               warning={audioPlayer.warning}
+              playbackError={audioPlayer.playbackError}
               onDismissWarning={audioPlayer.dismissWarning}
               onTogglePlay={audioPlayer.togglePlay}
+              onRetryPlay={audioPlayer.retryPlay}
               onSeekMs={audioPlayer.seekToAudioMs}
               onSkipSeconds={audioPlayer.skipSeconds}
               onCycleSpeed={audioPlayer.cycleSpeed}
               onDownload={audioPlayer.downloadAudio}
               onDelete={audioPlayer.deleteAudio}
+              onReplaceFile={audioPlayer.attachLocalFile}
             />
           )}
         </div>

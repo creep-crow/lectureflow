@@ -4,7 +4,12 @@ import { applyReloadTranslationErrors } from "./semantic-translation";
 
 export type PersistedSegment = Pick<
   Segment,
-  "id" | "english" | "chinese" | "offset_ms" | "translation_group"
+  | "id"
+  | "english"
+  | "chinese"
+  | "offset_ms"
+  | "translation_group"
+  | "explicit_retry"
 >;
 
 export type PendingJournalEntry = {
@@ -36,7 +41,8 @@ function segmentsEqual(a: PersistedSegment, b: PersistedSegment): boolean {
     a.id !== b.id ||
     a.english !== b.english ||
     a.chinese !== b.chinese ||
-    a.offset_ms !== b.offset_ms
+    a.offset_ms !== b.offset_ms ||
+    Boolean(a.explicit_retry) !== Boolean(b.explicit_retry)
   ) {
     return false;
   }
@@ -127,18 +133,39 @@ export function collectRefinedSegmentIds(
   return refined;
 }
 
+function isAllowedExplicitRetryForManualRow(
+  serverRow: Segment,
+  pending: PersistedSegment,
+): boolean {
+  return (
+    Boolean(pending.explicit_retry) &&
+    !pending.translation_group?.length &&
+    Boolean(pending.chinese.trim()) &&
+    !serverRow.chinese.trim() &&
+    serverRow.english === pending.english
+  );
+}
+
 export function findSupersededPendingEntries(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
 ): PendingJournalEntry[] {
   if (!pendingEntries.length || !serverSegments.length) return [];
   const refinedServerIds = collectRefinedSegmentIds(serverSegments);
-  if (!refinedServerIds.size) return [];
-  return pendingEntries.filter(
-    (entry) =>
-      !entry.segment.translation_group?.length &&
-      refinedServerIds.has(entry.segment.id),
-  );
+  const manuallyEditedById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    if (row.manually_edited) {
+      manuallyEditedById.set(row.id, row);
+    }
+  }
+  if (!refinedServerIds.size && !manuallyEditedById.size) return [];
+  return pendingEntries.filter((entry) => {
+    if (entry.segment.translation_group?.length) return false;
+    if (refinedServerIds.has(entry.segment.id)) return true;
+    const manualRow = manuallyEditedById.get(entry.segment.id);
+    if (!manualRow) return false;
+    return !isAllowedExplicitRetryForManualRow(manualRow, entry.segment);
+  });
 }
 
 export function mergePendingSegments(
@@ -159,11 +186,16 @@ export function mergePendingSegments(
     const pending = byId.get(row.id);
     if (!pending) return row;
     seen.add(row.id);
-    if (
-      !pending.segment.translation_group?.length &&
-      refinedServerIds.has(row.id)
-    ) {
-      return row;
+    if (!pending.segment.translation_group?.length) {
+      if (refinedServerIds.has(row.id)) {
+        return row;
+      }
+      if (
+        row.manually_edited &&
+        !isAllowedExplicitRetryForManualRow(row, pending.segment)
+      ) {
+        return row;
+      }
     }
     const chinese =
       !pending.segment.translation_group?.length &&

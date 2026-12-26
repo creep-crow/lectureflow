@@ -144,6 +144,7 @@ export type Settings = {
   mode: "chunks" | "live";
   chunkModel: string;
   retainLocalAudio: boolean;
+  customVocabulary: string;
 };
 export const initialSettings: Settings = {
   geminiKey: "",
@@ -161,6 +162,7 @@ export const initialSettings: Settings = {
   mode: "live",
   chunkModel: "gemini-3.5-transcribe",
   retainLocalAudio: false,
+  customVocabulary: "",
 };
 export type CaptureAlert = {
   kind: "stalled" | "fallback";
@@ -264,6 +266,7 @@ export function useClassroom() {
     >("idle"),
     recorder = useRef<GeminiFailoverController | null>(null),
     audioRecorderRef = useRef<LiveAudioRecorder | null>(null),
+    audioStopPromiseRef = useRef<Promise<void> | null>(null),
     started = useRef(0),
     offset = useRef(0),
     elapsedRef = useRef(0),
@@ -293,6 +296,13 @@ export function useClassroom() {
     segmentsRevisionKnownRef = useRef(true),
     segmentEditRevisionRef = useRef(new Map<string, number>()),
     draftEnqueueRevisionRef = useRef(new Map<string, number>()),
+    explicitRetrySegmentKeysRef = useRef(new Set<string>()),
+    pendingEditCancelledDraftRef = useRef(
+      new Map<string, { translator: FastTranslator; revision: number }>(),
+    ),
+    pendingEditPinsRef = useRef(
+      new Map<string, { translator: FastTranslator; revision: number }>(),
+    ),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -394,6 +404,27 @@ export function useClassroom() {
         offset.current + Math.max(0, performance.now() - started.current),
       ),
     );
+  }, []);
+  const stopAudioRecorder = useCallback((target: LiveAudioRecorder | null) => {
+    if (!target) {
+      return audioStopPromiseRef.current ?? Promise.resolve();
+    }
+    if (audioRecorderRef.current === target) {
+      audioRecorderRef.current = null;
+    }
+    const prev = audioStopPromiseRef.current;
+    const stopTask = target.stop().catch(() => undefined);
+    const run = (
+      prev
+        ? Promise.allSettled([prev, stopTask]).then(() => undefined)
+        : stopTask
+    ).finally(() => {
+      if (audioStopPromiseRef.current === run) {
+        audioStopPromiseRef.current = null;
+      }
+    });
+    audioStopPromiseRef.current = run;
+    return run;
   }, []);
   const pauseCaptureTimer = useCallback(() => {
     if (capturePausedRef.current) return;
@@ -763,6 +794,7 @@ export function useClassroom() {
         chinese: segment.chinese,
         offset_ms: segment.offset_ms,
         translation_group: segment.translation_group,
+        explicit_retry: segment.explicit_retry,
       });
       const version = ++nextVersionRef.current;
       const existing = queue.current.get(normalized.id);
@@ -823,6 +855,8 @@ export function useClassroom() {
             );
             if (
               typeof res?.segments_revision === "number" &&
+              (typeof res?.saved !== "number" ||
+                res.saved >= batchSegments.length) &&
               isBatchReflectedInSnapshot(classroomId, batchSegments, batchItems)
             ) {
               advanceLocalSegmentsRevision(classroomId, res.segments_revision);
@@ -952,24 +986,76 @@ export function useClassroom() {
     [],
   );
   const markSegmentEdited = useCallback(
-    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+    (
+      classroomId: string,
+      anchorId: string,
+      clearedIds?: readonly string[],
+      options?: { commit?: boolean },
+    ) => {
       const affected = collectAffectedEditIds(anchorId, clearedIds);
+      const translator =
+        semantic.current && semanticId.current === classroomId
+          ? semantic.current
+          : null;
+      const newlyPinnedSet = new Set<string>();
+      if (translator && !options?.commit) {
+        for (const segId of affected) {
+          if (!translator.isPinned?.(segId)) {
+            newlyPinnedSet.add(segId);
+          }
+        }
+      }
+      const nextRevisions = new Map<string, number>();
       for (const segId of affected) {
         const key = `${classroomId}:${segId}`;
-        segmentEditRevisionRef.current.set(
-          key,
-          (segmentEditRevisionRef.current.get(key) ?? 0) + 1,
-        );
+        const nextRev = (segmentEditRevisionRef.current.get(key) ?? 0) + 1;
+        segmentEditRevisionRef.current.set(key, nextRev);
+        nextRevisions.set(segId, nextRev);
+        explicitRetrySegmentKeysRef.current.delete(key);
       }
-      if (semantic.current && semanticId.current === classroomId) {
-        const hadAnchorPending = Boolean(semantic.current.has?.(anchorId));
-        const invalidated = semantic.current.invalidate?.(affected);
-        if (Array.isArray(invalidated)) {
-          return invalidated.includes(anchorId);
+      let cancelledNow = false;
+      if (translator) {
+        const hadAnchorPending = Boolean(translator.has?.(anchorId));
+        const invalidated = translator.invalidate?.(affected);
+        cancelledNow = Array.isArray(invalidated)
+          ? invalidated.includes(anchorId)
+          : hadAnchorPending;
+      }
+      if (options?.commit) {
+        for (const segId of affected) {
+          const key = `${classroomId}:${segId}`;
+          pendingEditPinsRef.current.delete(key);
+          pendingEditCancelledDraftRef.current.delete(key);
         }
-        return hadAnchorPending;
+        return cancelledNow;
       }
-      return false;
+      if (translator) {
+        for (const segId of affected) {
+          const key = `${classroomId}:${segId}`;
+          const nextRev = nextRevisions.get(segId) ?? 0;
+          const prevPin = pendingEditPinsRef.current.get(key);
+          if (newlyPinnedSet.has(segId) || prevPin?.translator === translator) {
+            pendingEditPinsRef.current.set(key, {
+              translator,
+              revision: nextRev,
+            });
+          }
+        }
+        const anchorKey = `${classroomId}:${anchorId}`;
+        const prevCancelled =
+          pendingEditCancelledDraftRef.current.get(anchorKey);
+        const inheritedCancelled =
+          prevCancelled !== undefined &&
+          prevCancelled.translator === translator;
+        if (cancelledNow || inheritedCancelled) {
+          pendingEditCancelledDraftRef.current.set(anchorKey, {
+            translator,
+            revision: nextRevisions.get(anchorId) ?? 0,
+          });
+          return true;
+        }
+      }
+      return cancelledNow;
     },
     [collectAffectedEditIds],
   );
@@ -978,12 +1064,20 @@ export function useClassroom() {
       translator: FastTranslator,
       classroomId: string,
       fragment: { id: string; text: string },
+      options?: { explicitRetry?: boolean },
     ) => {
       const key = `${classroomId}:${fragment.id}`;
       draftEnqueueRevisionRef.current.set(
         key,
         segmentEditRevisionRef.current.get(key) ?? 0,
       );
+      pendingEditCancelledDraftRef.current.delete(key);
+      pendingEditPinsRef.current.delete(key);
+      if (options?.explicitRetry) {
+        explicitRetrySegmentKeysRef.current.add(key);
+      } else {
+        explicitRetrySegmentKeysRef.current.delete(key);
+      }
       translator.append(fragment);
     },
     [],
@@ -1041,7 +1135,12 @@ export function useClassroom() {
             }),
           );
           if (anchor) {
-            enqueue(id, anchor);
+            const explicitRetry =
+              explicitRetrySegmentKeysRef.current.delete(editKey);
+            enqueue(
+              id,
+              explicitRetry ? { ...anchor, explicit_retry: true } : anchor,
+            );
             void flush();
           }
         },
@@ -1168,6 +1267,9 @@ export function useClassroom() {
     semantic.current = null;
     semanticId.current = "";
     draftEnqueueRevisionRef.current.clear();
+    explicitRetrySegmentKeysRef.current.clear();
+    pendingEditCancelledDraftRef.current.clear();
+    pendingEditPinsRef.current.clear();
     keyPool.current?.pool.dispose?.();
     keyPool.current = null;
     pendingRef.current = 0;
@@ -1258,8 +1360,7 @@ export function useClassroom() {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("beforeunload", unload);
       void recorder.current?.cleanup();
-      void audioRecorderRef.current?.stop();
-      audioRecorderRef.current = null;
+      void stopAudioRecorder(audioRecorderRef.current);
       semantic.current?.dispose();
       keyPool.current?.pool.dispose?.();
       keyPool.current = null;
@@ -1275,6 +1376,7 @@ export function useClassroom() {
     report,
     retryPendingNotes,
     setElapsedBoundary,
+    stopAudioRecorder,
     updateSegments,
   ]);
   const isIdleForSegmentSync = useCallback(
@@ -1704,6 +1806,11 @@ export function useClassroom() {
           }
         }
       }
+      while (audioStopPromiseRef.current) {
+        await audioStopPromiseRef.current;
+        if (startRunRef.current !== runId || cancellingConnectRef.current)
+          return;
+      }
       const retainedAudioEndMs = !fresh
         ? await getClassroomAudioStore()
             .getAudioMetadata(id)
@@ -1712,7 +1819,7 @@ export function useClassroom() {
             )
             .catch(() => 0)
         : 0;
-      if (startRunRef.current !== runId) return;
+      if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const translator = semanticFor(id);
       // `elapsedRef.current` holds the previous session's end time for this classroom
       // (or the last segment offset right after loadClassroom / resume refresh).
@@ -1863,10 +1970,7 @@ export function useClassroom() {
             publishLevel(0);
             clearCaptureHealth();
             if (recorder.current === live) recorder.current = null;
-            if (audioRecorderRef.current === liveAudioRecorder) {
-              audioRecorderRef.current = null;
-            }
-            void liveAudioRecorder?.stop();
+            void stopAudioRecorder(liveAudioRecorder);
             void translator.finish();
           }
         },
@@ -1909,6 +2013,7 @@ export function useClassroom() {
           },
           transcribe: async (audio, previousTranscript) => {
             const s = settingsRef.current;
+            const customVocabulary = s.customVocabulary.trim();
             const result = await api<{ text: string }>(
               "/api/gemini/transcribe",
               {
@@ -1919,13 +2024,20 @@ export function useClassroom() {
                   model: s.chunkModel,
                   classroomId: id,
                   ...(previousTranscript ? { previousTranscript } : {}),
+                  ...(customVocabulary ? { customVocabulary } : {}),
                 }),
               },
             );
             return result.text;
           },
         },
-        { preferredMode: settingsRef.current.mode },
+        (() => {
+          const customVocabulary = settingsRef.current.customVocabulary.trim();
+          return {
+            preferredMode: settingsRef.current.mode,
+            ...(customVocabulary ? { liveOptions: { customVocabulary } } : {}),
+          };
+        })(),
       );
       recorder.current = live;
       await live.start(settingsRef.current.deviceId);
@@ -1935,10 +2047,7 @@ export function useClassroom() {
         connectAbortRef.current = null;
       if (startRunRef.current !== runId || cancellingConnectRef.current) {
         await live.cleanup();
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         if (startRunRef.current === runId) {
           setInterim("");
           setElapsedBoundary(previousElapsed);
@@ -1958,10 +2067,7 @@ export function useClassroom() {
     } catch (e) {
       if (startRunRef.current !== runId) return;
       if (cancellingConnectRef.current) {
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -1972,10 +2078,7 @@ export function useClassroom() {
         if (recorder.current === live) recorder.current = null;
       } else {
         await recorder.current?.cleanup();
-        await liveAudioRecorder?.stop();
-        if (audioRecorderRef.current === liveAudioRecorder) {
-          audioRecorderRef.current = null;
-        }
+        await stopAudioRecorder(liveAudioRecorder);
         setInterim("");
         setElapsedBoundary(previousElapsed);
         publishLevel(0);
@@ -2015,7 +2118,7 @@ export function useClassroom() {
     try {
       await Promise.allSettled([
         active?.cleanup() ?? Promise.resolve(),
-        activeAudio?.stop() ?? Promise.resolve(),
+        stopAudioRecorder(activeAudio),
       ]);
     } finally {
       cancellingConnectRef.current = false;
@@ -2029,12 +2132,13 @@ export function useClassroom() {
     const activeAudio = audioRecorderRef.current;
     audioRecorderRef.current = null;
     if (!active) {
-      void activeAudio?.stop();
+      const audioStop = stopAudioRecorder(activeAudio);
       setInterim("");
       setFallbackActive(false);
       setFailoverProbeState("idle");
       clearCaptureHealth();
       updateStatus("idle");
+      await audioStop;
       return;
     }
     updateStatus("stopping");
@@ -2042,7 +2146,7 @@ export function useClassroom() {
       try {
         await Promise.allSettled([
           active.stop(),
-          activeAudio?.stop() ?? Promise.resolve(),
+          stopAudioRecorder(activeAudio),
         ]);
       } finally {
         if (recorder.current === active) recorder.current = null;
@@ -2130,12 +2234,26 @@ export function useClassroom() {
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
             if (s.chinese || s.translation_group?.length) break;
-            appendForTranslation(translator, active.id, {
-              id: s.id,
-              text: s.english,
-            });
+            appendForTranslation(
+              translator,
+              active.id,
+              {
+                id: s.id,
+                text: s.english,
+              },
+              { explicitRetry: true },
+            );
           }
         }
+      } else {
+        const key = `${active.id}:${segment.id}`;
+        draftEnqueueRevisionRef.current.set(
+          key,
+          segmentEditRevisionRef.current.get(key) ?? 0,
+        );
+        pendingEditCancelledDraftRef.current.delete(key);
+        pendingEditPinsRef.current.delete(key);
+        explicitRetrySegmentKeysRef.current.add(key);
       }
       updateSegments((rows) =>
         rows.map((s) =>
@@ -2686,10 +2804,24 @@ export function useClassroom() {
         );
         for (const seg of failedDrafts) {
           if (!translator.has(seg.id)) {
-            appendForTranslation(translator, id, {
-              id: seg.id,
-              text: seg.english,
-            });
+            appendForTranslation(
+              translator,
+              id,
+              {
+                id: seg.id,
+                text: seg.english,
+              },
+              { explicitRetry: true },
+            );
+          } else {
+            const key = `${id}:${seg.id}`;
+            draftEnqueueRevisionRef.current.set(
+              key,
+              segmentEditRevisionRef.current.get(key) ?? 0,
+            );
+            pendingEditCancelledDraftRef.current.delete(key);
+            pendingEditPinsRef.current.delete(key);
+            explicitRetrySegmentKeysRef.current.add(key);
           }
         }
         void translator.finish();
@@ -2862,32 +2994,35 @@ export function useClassroom() {
           const shouldRetainAudio =
             params.retainLocalAudio ?? settingsRef.current.retainLocalAudio;
           const audioStore = shouldRetainAudio ? getClassroomAudioStore() : null;
-          const initialAudioDurationMs = Math.max(
-            0,
-            Math.round((getDurationSeconds() ?? 0) * 1000),
-          );
+          let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
-          const audioRetentionOp: Promise<void> = audioStore
-            ? audioStore
-                .saveMediaBlob({
-                  classroomId,
-                  blob: params.file,
-                  source: "import",
-                  fileName: params.file.name,
-                  mimeType: params.file.type,
-                  durationMs: initialAudioDurationMs,
-                  timelineStartMs: baseOffsetMs,
-                  append: isAppendingToCurrent,
-                })
-                .then((res) => {
-                  if (res.ok) {
-                    retainedSessionIndex = res.sessionIndex ?? 0;
-                  } else if (res.reason === "quota" || res.reason === "limit") {
-                    setAudioStorageWarning(res.message);
-                  }
-                })
-                .catch(() => undefined)
-            : Promise.resolve();
+          let audioRetentionOp: Promise<void> | null = null;
+          const startAudioRetention = () => {
+            if (!audioStore || audioRetentionOp) return;
+            savedAudioDurationMs = Math.max(
+              0,
+              Math.round((getDurationSeconds() ?? 0) * 1000),
+            );
+            audioRetentionOp = audioStore
+              .saveMediaBlob({
+                classroomId,
+                blob: params.file,
+                source: "import",
+                fileName: params.file.name,
+                mimeType: params.file.type,
+                durationMs: savedAudioDurationMs,
+                timelineStartMs: baseOffsetMs,
+                append: isAppendingToCurrent,
+              })
+              .then((res) => {
+                if (res.ok) {
+                  retainedSessionIndex = res.sessionIndex ?? 0;
+                } else if (res.reason === "quota" || res.reason === "limit") {
+                  setAudioStorageWarning(res.message);
+                }
+              })
+              .catch(() => undefined);
+          };
           const translator = semanticFor(classroomId);
 
           return {
@@ -2895,6 +3030,7 @@ export function useClassroom() {
             transcribeConfig: () => ({
               geminiKey: settingsRef.current.geminiKey,
               chunkModel: settingsRef.current.chunkModel,
+              customVocabulary: settingsRef.current.customVocabulary,
             }),
             onChunkTranscript: ({ text, offsetMs, chunkIndex, totalChunks }) => {
               const lastOffset = maxSegmentOffset(segmentsRef.current);
@@ -2907,6 +3043,7 @@ export function useClassroom() {
               );
               const parts = splitFinalizedUtterance(text, nextOffset);
               if (!parts.length) return;
+              startAudioRetention();
               const finalOffset = parts[parts.length - 1].offset_ms;
               setElapsedBoundary(finalOffset);
               updateSegments((rows) => [...rows, ...parts]);
@@ -2976,13 +3113,14 @@ export function useClassroom() {
               });
             },
             cleanup: async () => {
+              if (!audioRetentionOp) return;
               await audioRetentionOp;
               if (audioStore && retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),
                 );
-                if (finalDurationMs > initialAudioDurationMs) {
+                if (finalDurationMs > savedAudioDurationMs) {
                   await audioStore
                     .updateSessionDuration?.(
                       classroomId,
@@ -3032,6 +3170,98 @@ export function useClassroom() {
     if (!segmentsRevisionKnownRef.current) return undefined;
     return currentRef.current?.segments_revision;
   }, []);
+  const purgePendingForEditedSegments = useCallback(
+    (
+      classroomId: string,
+      anchorId: string,
+      clearedIds?: readonly string[],
+    ) => {
+      const affected = new Set<string>([anchorId]);
+      if (clearedIds) {
+        for (const id of clearedIds) affected.add(id);
+      }
+      const anchor = segmentsRef.current.find((row) => row.id === anchorId);
+      if (anchor?.translation_group?.length) {
+        for (const memberId of anchor.translation_group) {
+          affected.add(memberId);
+        }
+      }
+      const journal = getJournal();
+      let removed = false;
+      for (const segId of affected) {
+        const queued = queue.current.get(segId);
+        if (queued && queued.classroomId === classroomId) {
+          queue.current.delete(segId);
+          removed = true;
+          void journal
+            .ackPending(classroomId, segId, queued.version)
+            .catch(() => undefined);
+        }
+      }
+      if (removed) {
+        syncQueueState();
+      }
+    },
+    [getJournal, syncQueueState],
+  );
+  const cancelSegmentEdit = useCallback(
+    (classroomId: string, anchorId: string, clearedIds?: readonly string[]) => {
+      if (demoRef.current || currentRef.current?.id !== classroomId) return;
+      const affected = collectAffectedEditIds(anchorId, clearedIds);
+      const translator =
+        semantic.current && semanticId.current === classroomId
+          ? semantic.current
+          : null;
+      if (translator) {
+        const toRelease: string[] = [];
+        for (const segId of affected) {
+          const key = `${classroomId}:${segId}`;
+          const pin = pendingEditPinsRef.current.get(key);
+          const currentRev = segmentEditRevisionRef.current.get(key) ?? 0;
+          if (
+            pin &&
+            pin.translator === translator &&
+            pin.revision === currentRev
+          ) {
+            pendingEditPinsRef.current.delete(key);
+            toRelease.push(segId);
+          }
+        }
+        if (toRelease.length) {
+          translator.unpin?.(toRelease);
+        }
+      }
+      const editKey = `${classroomId}:${anchorId}`;
+      const cancelled = pendingEditCancelledDraftRef.current.get(editKey);
+      const currentAnchorRev = segmentEditRevisionRef.current.get(editKey) ?? 0;
+      if (
+        !translator ||
+        !cancelled ||
+        cancelled.translator !== translator ||
+        cancelled.revision !== currentAnchorRev
+      ) {
+        return;
+      }
+      pendingEditCancelledDraftRef.current.delete(editKey);
+      updateSegments((rows) => {
+        let markedRetryable = false;
+        const next = rows.map((row) => {
+          if (
+            row.id === anchorId &&
+            row.chinese === "" &&
+            !row.translationError &&
+            !row.translation_group?.length
+          ) {
+            markedRetryable = true;
+            return { ...row, translationError: true };
+          }
+          return row;
+        });
+        return markedRetryable ? next : rows;
+      });
+    },
+    [collectAffectedEditIds, updateSegments],
+  );
   const applySegmentEditOptimistic = useCallback(
     (
       classroomId: string,
@@ -3048,23 +3278,24 @@ export function useClassroom() {
           ? semantic.current
           : null;
       const affectedIds = collectAffectedEditIds(anchorId, clearedIds);
-      const newlyPinnedIds = translatorAtApply
-        ? affectedIds.filter((segId) => !translatorAtApply.isPinned?.(segId))
-        : [];
       const cancelledActiveDraft = markSegmentEdited(
         classroomId,
         anchorId,
         clearedIds,
       );
+      purgePendingForEditedSegments(classroomId, anchorId, clearedIds);
       const editKey = `${classroomId}:${anchorId}`;
       const editRevisionAtApply =
         segmentEditRevisionRef.current.get(editKey) ?? 0;
-      const editRevisionsAtApply = new Map<string, number>();
-      for (const segId of newlyPinnedIds) {
-        editRevisionsAtApply.set(
-          segId,
-          segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ?? 0,
-        );
+      const pinnableRevisionsAtApply = new Map<string, number>();
+      if (translatorAtApply) {
+        for (const segId of affectedIds) {
+          const key = `${classroomId}:${segId}`;
+          const pin = pendingEditPinsRef.current.get(key);
+          if (pin && pin.translator === translatorAtApply) {
+            pinnableRevisionsAtApply.set(segId, pin.revision);
+          }
+        }
       }
       let patch: SegmentEditOptimisticPatch | null = null;
       updateSegments((rows) => {
@@ -3088,31 +3319,44 @@ export function useClassroom() {
           translatorAtApply &&
           semantic.current === translatorAtApply &&
           semanticId.current === classroomId &&
-          newlyPinnedIds.length
+          pinnableRevisionsAtApply.size > 0
         ) {
-          const toRelease = newlyPinnedIds.filter(
-            (segId) =>
-              (segmentEditRevisionRef.current.get(`${classroomId}:${segId}`) ??
-                0) === (editRevisionsAtApply.get(segId) ?? 0),
-          );
+          const toRelease: string[] = [];
+          for (const [segId, revAtApply] of pinnableRevisionsAtApply) {
+            const key = `${classroomId}:${segId}`;
+            const pin = pendingEditPinsRef.current.get(key);
+            if (
+              (segmentEditRevisionRef.current.get(key) ?? 0) === revAtApply &&
+              pin &&
+              pin.translator === translatorAtApply &&
+              pin.revision === revAtApply
+            ) {
+              pendingEditPinsRef.current.delete(key);
+              toRelease.push(segId);
+            }
+          }
           if (toRelease.length) {
             translatorAtApply.unpin?.(toRelease);
           }
         }
         const appliedPatch = patch;
+        const canRecoverCancelledDraft =
+          cancelledActiveDraft &&
+          translatorAtApply !== null &&
+          semantic.current === translatorAtApply &&
+          semanticId.current === classroomId &&
+          (segmentEditRevisionRef.current.get(editKey) ?? 0) ===
+            editRevisionAtApply;
+        if (canRecoverCancelledDraft) {
+          pendingEditCancelledDraftRef.current.delete(editKey);
+        }
         updateSegments((rows) => {
           const reverted = revertOptimisticSegmentEdit(
             rows,
             currentRef.current?.id,
             appliedPatch,
           );
-          if (
-            !cancelledActiveDraft ||
-            semantic.current !== translatorAtApply ||
-            semanticId.current !== classroomId ||
-            (segmentEditRevisionRef.current.get(editKey) ?? 0) !==
-              editRevisionAtApply
-          ) {
+          if (!canRecoverCancelledDraft) {
             return reverted;
           }
           let markedRetryable = false;
@@ -3133,12 +3377,23 @@ export function useClassroom() {
         });
       };
     },
-    [collectAffectedEditIds, markSegmentEdited, updateSegments],
+    [
+      collectAffectedEditIds,
+      markSegmentEdited,
+      purgePendingForEditedSegments,
+      updateSegments,
+    ],
   );
   const commitSegmentEditResult = useCallback(
     (classroomId: string, result: SegmentEditPatchResult) => {
       if (demoRef.current || currentRef.current?.id !== classroomId) return;
       markSegmentEdited(
+        classroomId,
+        result.segment.id,
+        result.cleared_segment_ids,
+        { commit: true },
+      );
+      purgePendingForEditedSegments(
         classroomId,
         result.segment.id,
         result.cleared_segment_ids,
@@ -3166,7 +3421,12 @@ export function useClassroom() {
         advanceLocalSegmentsRevision(classroomId, result.segments_revision);
       }
     },
-    [advanceLocalSegmentsRevision, markSegmentEdited, updateSegments],
+    [
+      advanceLocalSegmentsRevision,
+      markSegmentEdited,
+      purgePendingForEditedSegments,
+      updateSegments,
+    ],
   );
   const refreshSegmentsForConflict = useCallback(
     async (conflictSegmentId?: string) => {
@@ -3291,6 +3551,8 @@ export function useClassroom() {
     refiningSegmentIds,
     unpersistedSegmentIds,
     getExpectedSegmentsRevisionForEdit,
+    markSegmentEdited,
+    cancelSegmentEdit,
     applySegmentEditOptimistic,
     commitSegmentEditResult,
     refreshSegmentsForConflict,
