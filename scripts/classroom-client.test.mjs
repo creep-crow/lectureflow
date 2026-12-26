@@ -3919,7 +3919,10 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     .sort();
   for (const file of migrationFiles) {
     const sql = await readFile(path.join(repoRoot, "drizzle", file), "utf8");
-    sqlite.exec(sql);
+    for (const stmt of sql.split("--> statement-breakpoint")) {
+      const trimmed = stmt.trim();
+      if (trimmed) sqlite.exec(trimmed);
+    }
   }
 
   function createD1Adapter(dbInstance) {
