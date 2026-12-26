@@ -183,19 +183,73 @@ test("resolveNextEditableTarget navigates between English, Chinese, and adjacent
   assert.equal(resolveNextEditableTarget(segments, "s1", "english", -1, true), null);
 });
 
-test("buildRetranslateContext collects up to 3 preceding segments", () => {
+test("buildRetranslateContext separates translated context from untranslated lookback and enforces 11,000-char shared budget", () => {
   const segments = [
     { id: "s1", offset_ms: 0, english: "First", chinese: "第一" },
     { id: "s2", offset_ms: 1000, english: "Second", chinese: "第二" },
-    { id: "s3", offset_ms: 2000, english: "Third", chinese: "第三" },
+    { id: "s3", offset_ms: 2000, english: "Third", chinese: "" },
     { id: "s4", offset_ms: 3000, english: "Fourth", chinese: "第四" },
     { id: "s5", offset_ms: 4000, english: "Fifth", chinese: "第五" },
   ];
   const ctx = buildRetranslateContext(segments, "s5");
-  assert.deepEqual(ctx.lookback, ["Second", "Third", "Fourth"]);
-  assert.match(ctx.context, /Second => 第二/);
-  assert.match(ctx.context, /Fourth => 第四/);
+  assert.deepEqual(ctx.lookback, ["Third"]);
+  assert.equal(ctx.context, "Second => 第二\nFourth => 第四");
   assert.doesNotMatch(ctx.context, /First/);
+  assert.doesNotMatch(ctx.context, /Third/);
+
+  // Three 4,500-character untranslated preceding segments stay within 11,000 chars.
+  const longUntranslated = [
+    { id: "u1", offset_ms: 0, english: "A".repeat(4500), chinese: "" },
+    { id: "u2", offset_ms: 1000, english: "B".repeat(4500), chinese: "" },
+    { id: "u3", offset_ms: 2000, english: "C".repeat(4500), chinese: "" },
+    { id: "u4", offset_ms: 3000, english: "Target", chinese: "目标" },
+  ];
+  const longUntranslatedCtx = buildRetranslateContext(longUntranslated, "u4");
+  assert.equal(longUntranslatedCtx.context, "");
+  assert.deepEqual(longUntranslatedCtx.lookback, [
+    "B".repeat(4500),
+    "C".repeat(4500),
+  ]);
+  assert.ok(
+    longUntranslatedCtx.context.length +
+      JSON.stringify(longUntranslatedCtx.lookback).length <=
+      11000,
+  );
+
+  // Three 4,500-character translated preceding segments stay within 11,000 chars and never enter lookback.
+  const longTranslated = [
+    { id: "t1", offset_ms: 0, english: "A".repeat(4500), chinese: "甲" },
+    { id: "t2", offset_ms: 1000, english: "B".repeat(4500), chinese: "乙" },
+    { id: "t3", offset_ms: 2000, english: "C".repeat(4500), chinese: "丙" },
+    { id: "t4", offset_ms: 3000, english: "Target", chinese: "目标" },
+  ];
+  const longTranslatedCtx = buildRetranslateContext(longTranslated, "t4");
+  assert.deepEqual(longTranslatedCtx.lookback, []);
+  assert.equal(
+    longTranslatedCtx.context,
+    `${"B".repeat(4500)} => 乙\n${"C".repeat(4500)} => 丙`,
+  );
+  assert.ok(
+    longTranslatedCtx.context.length +
+      JSON.stringify(longTranslatedCtx.lookback).length <=
+      11000,
+  );
+
+  // A single preceding segment exceeding 11,000 chars is skipped without overflowing,
+  // while an earlier smaller segment within the 3-segment window still fits.
+  const oversizedPreceding = [
+    { id: "o1", offset_ms: 0, english: "Earlier short", chinese: "较早短句" },
+    { id: "o2", offset_ms: 1000, english: "X".repeat(11500), chinese: "" },
+    { id: "o3", offset_ms: 2000, english: "Target", chinese: "目标" },
+  ];
+  const oversizedCtx = buildRetranslateContext(oversizedPreceding, "o3");
+  assert.deepEqual(oversizedCtx.lookback, []);
+  assert.equal(oversizedCtx.context, "Earlier short => 较早短句");
+  assert.ok(
+    oversizedCtx.context.length +
+      JSON.stringify(oversizedCtx.lookback).length <=
+      11000,
+  );
 });
 
 test("BilingualTranscriptRow renders inline editor, 409 refresh-and-retry banner, and re-translate action", () => {
@@ -409,6 +463,8 @@ async function createUseSegmentEditorHarness() {
 
   const reactShim = await import(reactShimUrl);
   const clientShim = await import(clientShimUrl);
+  const { requestSegmentRetranslation, SEGMENT_CHINESE_MAX_LENGTH } =
+    await import(wiredSegmentEditUrl);
   const { useSegmentEditor: runSegmentEditor } = await import(
     useSegmentEditorUrl,
   );
@@ -472,6 +528,8 @@ async function createUseSegmentEditorHarness() {
   return {
     render,
     setApiHandler: clientShim.__setApiHandler,
+    requestSegmentRetranslation,
+    SEGMENT_CHINESE_MAX_LENGTH,
   };
 }
 
@@ -926,6 +984,174 @@ test("useSegmentEditor delayed rejection during triggerRetranslate after classro
   assert.equal(rollbackCalls, 0);
   assert.deepEqual(rawSegments, classroom2Segments);
   assert.equal(editor.retranslatePrompt, null);
+});
+
+test("requestSegmentRetranslation rejects fidelity-failed, empty, and oversized responses while accepting passing drafts", async () => {
+  const { setApiHandler, requestSegmentRetranslation, SEGMENT_CHINESE_MAX_LENGTH } =
+    await createUseSegmentEditorHarness();
+  const baseParams = {
+    classroomId: "cls-1",
+    text: "Do not skip validation.",
+    segments: [
+      { id: "seg-edit-1", offset_ms: 1000, english: "Do not skip validation.", chinese: "不要跳过校验。" },
+    ],
+    segmentId: "seg-edit-1",
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+  };
+
+  // fidelityPassed: false throws with clear Chinese message.
+  setApiHandler(async () => ({
+    translation: "跳过校验。",
+    fidelityPassed: false,
+    fidelityIssues: [
+      { code: "negation_polarity_loss", detail: "Missing negation" },
+    ],
+  }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /忠实度校验/,
+  );
+
+  // Empty / whitespace-only translation throws.
+  setApiHandler(async () => ({ translation: "   " }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /为空或过长/,
+  );
+
+  // Translation exceeding SEGMENT_CHINESE_MAX_LENGTH throws.
+  setApiHandler(async () => ({
+    translation: "译".repeat(SEGMENT_CHINESE_MAX_LENGTH + 1),
+  }));
+  await assert.rejects(
+    () => requestSegmentRetranslation(baseParams),
+    /为空或过长/,
+  );
+
+  // Passing response with omitted fidelityPassed returns the translation.
+  setApiHandler(async () => ({ translation: "不要跳过校验。" }));
+  const okTranslation = await requestSegmentRetranslation(baseParams);
+  assert.equal(okTranslation, "不要跳过校验。");
+});
+
+test("useSegmentEditor triggerRetranslate rejects fidelityPassed: false without optimistic update or PATCH and populates retranslatePrompt.error", async () => {
+  const { render, setApiHandler } = await createUseSegmentEditorHarness();
+  let patchCalls = 0;
+  let optimisticCalls = 0;
+  setApiHandler(async (path, init) => {
+    if (path === "/api/translate") {
+      return {
+        translation: "跳过校验。",
+        fidelityPassed: false,
+        fidelityIssues: [
+          { code: "negation_polarity_loss", detail: "Missing negation" },
+        ],
+      };
+    }
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      patchCalls += 1;
+      return {
+        segment: {
+          id: "seg-edit-1",
+          offset_ms: 1000,
+          english: body.english,
+          chinese: body.chinese,
+        },
+        cleared_segment_ids: [],
+        segments_revision: 3,
+      };
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+
+  let rawSegments = [
+    {
+      id: "seg-edit-1",
+      offset_ms: 1000,
+      english: "Skip validation.",
+      chinese: "旧的正确译文。",
+      translation_group: [],
+    },
+  ];
+
+  const baseOptions = () => ({
+    classroomId: "cls-1",
+    visibleSegments: displaySegments(rawSegments),
+    showTranslation: true,
+    enabled: true,
+    getExpectedSegmentsRevision: () => 2,
+    settings: {
+      deepseekKey: "",
+      translationKeys: [],
+      translationModel: "",
+      translationUrl: "",
+      translationProtocol: "openai",
+      translationThinking: false,
+      translationThinkingControl: false,
+    },
+    onApplyOptimistic: (classroomId, anchorId, english, chinese, clearedIds) => {
+      optimisticCalls += 1;
+      const applied = applyOptimisticSegmentEdit(
+        rawSegments,
+        classroomId,
+        anchorId,
+        english,
+        chinese,
+        clearedIds,
+      );
+      rawSegments = applied.segments;
+      return () => {
+        if (!applied.patch) return;
+        rawSegments = revertOptimisticSegmentEdit(
+          rawSegments,
+          classroomId,
+          applied.patch,
+        );
+      };
+    },
+    onCommitSuccess: (classroomId, result) => {
+      rawSegments = applyLocalSegmentEdit(
+        rawSegments,
+        result.segment.id,
+        result.segment.english,
+        result.segment.chinese,
+        result.cleared_segment_ids,
+      );
+    },
+    onRefreshOnConflict: async () => null,
+  });
+
+  let editor = render(baseOptions());
+  editor.startEdit(rawSegments[0], "english", 0);
+  editor = render(baseOptions());
+  editor.updateDraft("Do not skip validation.");
+  editor = render(baseOptions());
+  const saved = await editor.commitEdit();
+  assert.equal(saved, true);
+
+  editor = render(baseOptions());
+  assert.equal(editor.retranslatePrompt?.segmentId, "seg-edit-1");
+  const patchCallsAfterEdit = patchCalls;
+  const optimisticCallsAfterEdit = optimisticCalls;
+
+  await editor.triggerRetranslate();
+  editor = render(baseOptions());
+
+  // Fidelity-failed re-translation must not apply optimistically or PATCH D1.
+  assert.equal(optimisticCalls, optimisticCallsAfterEdit);
+  assert.equal(patchCalls, patchCallsAfterEdit);
+  assert.equal(rawSegments[0].chinese, "旧的正确译文。");
+  assert.equal(editor.retranslatePrompt?.running, false);
+  assert.match(editor.retranslatePrompt?.error?.message ?? "", /忠实度校验/);
 });
 
 test("FastTranslator.invalidate suppresses delayed draft resolution, delayed draft error, and allows subsequent re-translation", async () => {
