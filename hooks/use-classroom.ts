@@ -728,8 +728,13 @@ export function useClassroom() {
       classroomId: string,
       serverSegments: Segment[],
       pending: PendingJournalEntry[],
+      retiredSegmentIds?: readonly string[],
     ) => {
-      const superseded = findSupersededPendingEntries(serverSegments, pending);
+      const superseded = findSupersededPendingEntries(
+        serverSegments,
+        pending,
+        retiredSegmentIds,
+      );
       if (!superseded.length) return;
       const journal = getJournal();
       let removed = false;
@@ -765,10 +770,16 @@ export function useClassroom() {
       setCurrent(data.classroom);
       exportController.setScope(data.classroom.id);
       const pending = pendingForClassroom(data.classroom.id);
-      pruneSupersededPending(data.classroom.id, data.segments, pending);
+      pruneSupersededPending(
+        data.classroom.id,
+        data.segments,
+        pending,
+        data.retired_segment_ids,
+      );
       const merged = mergePendingSegments(
         applyReloadTranslationErrors(data.segments),
         pending,
+        data.retired_segment_ids,
       );
       updateSegments(() => merged);
       loadNotesForClassroom(data.classroom);
@@ -1533,8 +1544,17 @@ export function useClassroom() {
           )
             return;
           const pending = pendingForClassroom(id);
-          pruneSupersededPending(id, full.segments, pending);
-          const mergedSegments = mergePendingSegments(full.segments, pending);
+          pruneSupersededPending(
+            id,
+            full.segments,
+            pending,
+            full.retired_segment_ids,
+          );
+          const mergedSegments = mergePendingSegments(
+            full.segments,
+            pending,
+            full.retired_segment_ids,
+          );
           updateSegments(() => mergedSegments);
           applyAnalyses(full.analyses);
           setElapsedBoundary(
@@ -2224,7 +2244,7 @@ export function useClassroom() {
       const active = currentRef.current;
       if (!active || demoRef.current) return;
       const translator = semanticFor(active.id);
-      if (segment.chinese || segment.translation_group?.length) {
+      if (segment.chinese.trim()) {
         translator.retryRefinement(segment.id);
         return;
       }
@@ -2233,7 +2253,7 @@ export function useClassroom() {
         const index = visible.findIndex((s) => s.id === segment.id);
         if (index !== -1) {
           for (const s of visible.slice(index, index + 20)) {
-            if (s.chinese || s.translation_group?.length) break;
+            if (s.chinese.trim()) break;
             appendForTranslation(
               translator,
               active.id,
@@ -2519,7 +2539,12 @@ export function useClassroom() {
           }
           const pending = pendingForClassroom(active.id);
           if (refreshed.segmentsReloaded) {
-            pruneSupersededPending(active.id, refreshed.segments, pending);
+            pruneSupersededPending(
+              active.id,
+              refreshed.segments,
+              pending,
+              refreshed.retired_segment_ids,
+            );
           }
           const pendingIds = new Set(pending.map((item) => item.segment.id));
           const quarantinedEntries: PendingJournalEntry[] =
@@ -2533,10 +2558,11 @@ export function useClassroom() {
                 seq: -1000000 + idx,
                 updatedAt: item.quarantinedAt,
               }));
-          const exportSegments = mergePendingSegments(refreshed.segments, [
-            ...quarantinedEntries,
-            ...pending,
-          ]);
+          const exportSegments = mergePendingSegments(
+            refreshed.segments,
+            [...quarantinedEntries, ...pending],
+            refreshed.retired_segment_ids,
+          );
           if (
             refreshed.changed &&
             isCurrent() &&
@@ -2549,6 +2575,7 @@ export function useClassroom() {
               const syncedSegments = mergePendingSegments(
                 refreshed.segments,
                 pendingForClassroom(active.id),
+                refreshed.retired_segment_ids,
               );
               updateSegments(() => syncedSegments);
               setElapsedBoundary(
@@ -2789,7 +2816,7 @@ export function useClassroom() {
     const saved = await drainAllSaves();
     if (saved && id && currentRef.current?.id === id) {
       const failedDrafts = segmentsRef.current.filter(
-        (s) => !s.chinese && s.translationError,
+        (s) => !s.chinese.trim() && s.translationError && s.english.trim(),
       );
       const failedRefinements = segmentsRef.current
         .filter((s) => s.chinese && s.refinementError)
@@ -3398,6 +3425,17 @@ export function useClassroom() {
         result.segment.id,
         result.cleared_segment_ids,
       );
+      if (
+        result.segment.translation_group?.length === 0 &&
+        result.cleared_segment_ids.length > 0
+      ) {
+        pruneSupersededPending(
+          classroomId,
+          [],
+          pendingForClassroom(classroomId),
+          result.cleared_segment_ids,
+        );
+      }
       updateSegments((rows) =>
         applyLocalSegmentEdit(
           rows,
@@ -3405,6 +3443,7 @@ export function useClassroom() {
           result.segment.english,
           result.segment.chinese,
           result.cleared_segment_ids,
+          result.segment.translation_group,
           result.segment.manually_edited ?? true,
         ),
       );
@@ -3425,6 +3464,8 @@ export function useClassroom() {
     [
       advanceLocalSegmentsRevision,
       markSegmentEdited,
+      pendingForClassroom,
+      pruneSupersededPending,
       purgePendingForEditedSegments,
       updateSegments,
     ],
@@ -3441,8 +3482,17 @@ export function useClassroom() {
       if (fetchedRev < localRev) return null;
       if (idleBeforeFetch && isIdleForSegmentSync()) {
         const pending = pendingForClassroom(active.id);
-        pruneSupersededPending(active.id, full.segments, pending);
-        const mergedSegments = mergePendingSegments(full.segments, pending);
+        pruneSupersededPending(
+          active.id,
+          full.segments,
+          pending,
+          full.retired_segment_ids,
+        );
+        const mergedSegments = mergePendingSegments(
+          full.segments,
+          pending,
+          full.retired_segment_ids,
+        );
         updateSegments(() => mergedSegments);
         segmentsRevisionKnownRef.current = true;
         const updatedClassroom: Classroom = {

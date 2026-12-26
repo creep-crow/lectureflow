@@ -1,8 +1,51 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash, createHmac } from 'node:crypto';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { root, runtime, runNode, log } from './local-core.mjs';
+
+const D1_OBJECT_UNIQUE_KEY = 'miniflare-D1DatabaseObject';
+
+export function localD1SqlitePath(persistDir, databaseId) {
+  if (!databaseId) throw new Error('本地数据库配置缺少 database_id。');
+  const key = createHash('sha256').update(D1_OBJECT_UNIQUE_KEY).digest();
+  const nameHmac = createHmac('sha256', key).update(databaseId).digest().subarray(0, 16);
+  const hmac = createHmac('sha256', key).update(nameHmac).digest().subarray(0, 16);
+  const objectId = Buffer.concat([nameHmac, hmac]).toString('hex');
+  return path.join(persistDir, 'v3', 'd1', D1_OBJECT_UNIQUE_KEY, `${objectId}.sqlite`);
+}
+
+export async function backupLocalD1Database(sourcePath, backupPath) {
+  const sourceStat = await stat(sourcePath);
+  if (!sourceStat.isFile() || sourceStat.size === 0) {
+    throw new Error(`升级前备份失败：本地数据库文件不存在或为空（${sourcePath}）。`);
+  }
+  await mkdir(path.dirname(backupPath), { recursive: true });
+  const { DatabaseSync } = await import('node:sqlite');
+  const escaped = backupPath.replace(/'/g, "''");
+  const sourceDb = new DatabaseSync(sourcePath);
+  try {
+    sourceDb.exec(`VACUUM INTO '${escaped}'`);
+  } catch (error) {
+    await rm(backupPath, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    sourceDb.close();
+  }
+  const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+  try {
+    const check = verifyDb.prepare('PRAGMA integrity_check').get();
+    if (check?.integrity_check !== 'ok') {
+      throw new Error(`升级前备份校验失败：${check?.integrity_check ?? 'unknown'}`);
+    }
+  } catch (error) {
+    await rm(backupPath, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    verifyDb.close();
+  }
+}
 
 export function inferLegacyMigrations(columns, indexes) {
   const required = {
@@ -24,15 +67,21 @@ export function inferLegacyMigrations(columns, indexes) {
   ];
 }
 
-export async function prepareDatabase() {
-  const backendDir = path.join(runtime, 'backend');
+export async function prepareDatabase({
+  runtimeDir = runtime,
+  persistDir = path.join(root, '.wrangler/state'),
+  sourceConfigPath = path.join(root, 'dist/server/wrangler.json'),
+  backupDb = backupLocalD1Database,
+} = {}) {
+  const backendDir = path.join(runtimeDir, 'backend');
   await mkdir(backendDir, { recursive: true });
-  const config = JSON.parse(await readFile(path.join(root, 'dist/server/wrangler.json'), 'utf8'));
-  const generatedDir = path.join(root, 'dist/server');
-  config.main = path.resolve(generatedDir, config.main);
+  const config = JSON.parse(await readFile(sourceConfigPath, 'utf8'));
+  const generatedDir = path.dirname(sourceConfigPath);
+  if (config.main) config.main = path.resolve(generatedDir, config.main);
   if (config.assets?.directory) config.assets.directory = path.resolve(generatedDir, config.assets.directory);
   config.d1_databases = config.d1_databases.map(binding => ({ ...binding, migrations_dir: path.join(root, 'drizzle') }));
-  if (!config.d1_databases.some(binding => binding.binding === 'DB')) throw new Error('构建产物缺少本地数据库 DB。');
+  const dbBinding = config.d1_databases.find(binding => binding.binding === 'DB');
+  if (!dbBinding) throw new Error('构建产物缺少本地数据库 DB。');
   const configPath = path.join(backendDir, 'wrangler.json');
   await writeFile(configPath, JSON.stringify(config, null, 2));
   // Wrangler reads these as hidden local secrets. Keep the original .env intact.
@@ -43,7 +92,7 @@ export async function prepareDatabase() {
   const lines = ['GEMINI_API_KEY', 'DEEPSEEK_API_KEY', 'TRANSLATION_ALLOWED_HOSTS'].filter(name => env[name]?.trim()).map(name => `${name}=${JSON.stringify(env[name])}`);
   await writeFile(path.join(backendDir, '.dev.vars'), lines.join('\n') + '\n', { mode: 0o600 });
   const wranglerArgs = ['--import', pathToFileURL(path.join(root, 'scripts/sites-env.mjs')).href, path.join(root, 'node_modules/wrangler/bin/wrangler.js')];
-  const common = ['DB', '--local', '--config', configPath, '--persist-to', path.join(root, '.wrangler/state')];
+  const common = ['DB', '--local', '--config', configPath, '--persist-to', persistDir];
   const execute = (sql) => JSON.parse(runNode([...wranglerArgs, 'd1', 'execute', ...common, '--command', sql, '--json'], { capture: true, env: { CI: '1' } }));
   const columns = {};
   for (const table of ['classrooms', 'segments', 'analyses']) columns[table] = execute(`PRAGMA table_info(${table})`)[0].results.map(row => row.name);
@@ -53,16 +102,18 @@ export async function prepareDatabase() {
   const applied = execute('SELECT name FROM d1_migrations')[0].results.map(row => row.name);
   const journal = JSON.parse(await readFile(path.join(root, 'drizzle/meta/_journal.json'), 'utf8'));
   const pending = journal.entries.map(entry => entry.tag + '.sql').filter(name => !applied.includes(name));
+  let backupPath = null;
   if (pending.length && legacy.length) {
-    const backupDir = path.join(runtime, 'backups');
+    const backupDir = path.join(runtimeDir, 'backups');
     await mkdir(backupDir, { recursive: true });
-    const backup = path.join(backupDir, `classrooms-${Date.now()}.sql`);
-    runNode([...wranglerArgs, 'd1', 'export', ...common, '--output', backup], { capture: true, env: { CI: '1' } });
-    log('升级前已备份本地数据库：' + path.relative(root, backup));
+    backupPath = path.join(backupDir, `classrooms-${Date.now()}.sqlite`);
+    const sourceSqlitePath = localD1SqlitePath(persistDir, dbBinding.preview_database_id || dbBinding.database_id);
+    await backupDb(sourceSqlitePath, backupPath);
+    log('升级前已备份本地数据库：' + (path.relative(root, backupPath) || backupPath));
   }
   for (const name of legacy.filter(name => !applied.includes(name))) execute(`INSERT OR IGNORE INTO d1_migrations(name) VALUES ('${name}')`);
   log('检查并应用尚未完成的本地数据库迁移。');
   runNode([...wranglerArgs, 'd1', 'migrations', 'apply', ...common], { capture: true, env: { CI: '1' } });
   log('本地数据库已就绪，已有课堂已保留。');
-  return { configPath, wranglerArgs };
+  return { configPath, wranglerArgs, backupPath };
 }

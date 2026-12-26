@@ -51,6 +51,23 @@ export const segments = sqliteTable(
     ),
   ],
 );
+export const retiredSegments = sqliteTable(
+  "retired_segments",
+  {
+    id: text("id").primaryKey(),
+    classroomId: text("classroom_id")
+      .notNull()
+      .references(() => classrooms.id),
+    owner: text("owner").notNull(),
+    anchorId: text("anchor_id").notNull(),
+    retiredAt: text("retired_at")
+      .notNull()
+      .default(sql`(strftime('%Y-%m-%dT%H:%M:%fZ','now'))`),
+  },
+  (t) => [
+    index("idx_retired_segments_owner_classroom").on(t.owner, t.classroomId),
+  ],
+);
 export const analyses = sqliteTable(
   "analyses",
   {

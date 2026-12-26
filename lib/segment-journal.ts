@@ -123,14 +123,24 @@ export function collectRefinedSegmentIds(
   const refined = new Set<string>();
   for (const row of segments) {
     const ids = row.translation_group;
-    if (ids?.length) {
+    if (ids?.length && row.chinese.trim()) {
       refined.add(row.id);
-      if (row.chinese && ids[0] === row.id) {
+      if (ids[0] === row.id) {
         for (const id of ids) refined.add(id);
       }
     }
   }
   return refined;
+}
+
+function referencesRetiredSegment(
+  segment: Pick<PersistedSegment, "id" | "translation_group">,
+  retiredIds: ReadonlySet<string> | null,
+): boolean {
+  if (!retiredIds || retiredIds.size === 0) return false;
+  if (retiredIds.has(segment.id)) return true;
+  const group = segment.translation_group;
+  return Boolean(group?.some((memberId) => retiredIds.has(memberId)));
 }
 
 function isAllowedExplicitRetryForManualRow(
@@ -146,36 +156,81 @@ function isAllowedExplicitRetryForManualRow(
   );
 }
 
+function referencesManuallyEditedGroupMember(
+  segment: Pick<PersistedSegment, "id" | "translation_group">,
+  serverById: ReadonlyMap<string, Segment>,
+): boolean {
+  const group = segment.translation_group;
+  if (!group?.length) return false;
+  if (serverById.get(segment.id)?.manually_edited) return true;
+  return group.some((memberId) =>
+    Boolean(serverById.get(memberId)?.manually_edited),
+  );
+}
+
+function isSupersededPendingEntry(
+  serverRow: Segment | undefined,
+  pending: PersistedSegment,
+  serverById: ReadonlyMap<string, Segment>,
+  refinedServerIds: ReadonlySet<string>,
+  retiredIds: ReadonlySet<string> | null,
+): boolean {
+  if (referencesRetiredSegment(pending, retiredIds)) return true;
+  if (referencesManuallyEditedGroupMember(pending, serverById)) return true;
+  if (!serverRow) return false;
+  if (serverRow.english !== pending.english) return true;
+  if (!pending.translation_group?.length) {
+    if (refinedServerIds.has(serverRow.id)) return true;
+    if (
+      serverRow.manually_edited &&
+      !isAllowedExplicitRetryForManualRow(serverRow, pending)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function findSupersededPendingEntries(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
+  retiredSegmentIds?: Iterable<string>,
 ): PendingJournalEntry[] {
-  if (!pendingEntries.length || !serverSegments.length) return [];
-  const refinedServerIds = collectRefinedSegmentIds(serverSegments);
-  const manuallyEditedById = new Map<string, Segment>();
+  if (!pendingEntries.length) return [];
+  const serverById = new Map<string, Segment>();
   for (const row of serverSegments) {
-    if (row.manually_edited) {
-      manuallyEditedById.set(row.id, row);
-    }
+    serverById.set(row.id, row);
   }
-  if (!refinedServerIds.size && !manuallyEditedById.size) return [];
-  return pendingEntries.filter((entry) => {
-    if (entry.segment.translation_group?.length) return false;
-    if (refinedServerIds.has(entry.segment.id)) return true;
-    const manualRow = manuallyEditedById.get(entry.segment.id);
-    if (!manualRow) return false;
-    return !isAllowedExplicitRetryForManualRow(manualRow, entry.segment);
-  });
+  const refinedServerIds = serverSegments.length
+    ? collectRefinedSegmentIds(serverSegments)
+    : new Set<string>();
+  const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
+  if (!serverById.size && (!retiredIds || !retiredIds.size)) return [];
+  return pendingEntries.filter((entry) =>
+    isSupersededPendingEntry(
+      serverById.get(entry.segment.id),
+      entry.segment,
+      serverById,
+      refinedServerIds,
+      retiredIds,
+    ),
+  );
 }
 
 export function mergePendingSegments(
   serverSegments: Segment[],
   pendingEntries: PendingJournalEntry[],
+  retiredSegmentIds?: Iterable<string>,
 ): Segment[] {
   if (!pendingEntries.length) {
     return applyReloadTranslationErrors(serverSegments);
   }
   const orderedPending = [...pendingEntries].sort((a, b) => a.seq - b.seq);
+  const retiredIds = retiredSegmentIds ? new Set(retiredSegmentIds) : null;
+  const serverById = new Map<string, Segment>();
+  for (const row of serverSegments) {
+    serverById.set(row.id, row);
+  }
   const byId = new Map<string, PendingJournalEntry>();
   for (const entry of orderedPending) {
     byId.set(entry.segment.id, entry);
@@ -186,16 +241,16 @@ export function mergePendingSegments(
     const pending = byId.get(row.id);
     if (!pending) return row;
     seen.add(row.id);
-    if (!pending.segment.translation_group?.length) {
-      if (refinedServerIds.has(row.id)) {
-        return row;
-      }
-      if (
-        row.manually_edited &&
-        !isAllowedExplicitRetryForManualRow(row, pending.segment)
-      ) {
-        return row;
-      }
+    if (
+      isSupersededPendingEntry(
+        row,
+        pending.segment,
+        serverById,
+        refinedServerIds,
+        retiredIds,
+      )
+    ) {
+      return row;
     }
     const chinese =
       !pending.segment.translation_group?.length &&
@@ -215,6 +270,17 @@ export function mergePendingSegments(
   for (const entry of orderedPending) {
     if (seen.has(entry.segment.id)) continue;
     seen.add(entry.segment.id);
+    if (
+      isSupersededPendingEntry(
+        undefined,
+        entry.segment,
+        serverById,
+        refinedServerIds,
+        retiredIds,
+      )
+    ) {
+      continue;
+    }
     unmatched.push(entry);
   }
   if (!unmatched.length) {

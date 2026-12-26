@@ -81,13 +81,13 @@ export function applyReloadTranslationErrors<
   const covered = new Set<string>();
   for (const row of rows) {
     const ids = row.translation_group;
-    if (row.chinese && ids?.length && ids[0] === row.id) {
+    if (ids?.length && ids[0] === row.id) {
       for (const id of ids.slice(1)) covered.add(id);
     }
   }
   return rows.map((row) => ({
     ...row,
-    translationError: !row.chinese && !covered.has(row.id),
+    translationError: !row.chinese.trim() && !covered.has(row.id),
   }));
 }
 
