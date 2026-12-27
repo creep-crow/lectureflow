@@ -22,6 +22,16 @@ export type PendingJournalEntry = {
   updatedAt: number;
 };
 
+export type PendingSpeakerEntry = {
+  key: string;
+  classroomId: string;
+  anchorId: string;
+  targetIds: string[];
+  speaker: string | null;
+  token: number;
+  updatedAt: number;
+};
+
 export type QuarantinedSegment = {
   key: string;
   classroomId: string;
@@ -110,8 +120,9 @@ export function groupOrphanedQuarantined(
 }
 
 const DB_NAME = "lectureflow-segment-journal";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const PENDING_STORE = "pending";
+const PENDING_SPEAKER_STORE = "pending_speaker";
 const QUARANTINE_STORE = "quarantine";
 const CLASSROOM_INDEX = "by_classroom";
 
@@ -266,6 +277,7 @@ export function mergePendingSegments(
       chinese,
       offset_ms: pending.segment.offset_ms,
       translation_group: pending.segment.translation_group,
+      ...(pending.segment.speaker ? { speaker: pending.segment.speaker } : {}),
     };
   });
   const unmatched: PendingJournalEntry[] = [];
@@ -308,6 +320,40 @@ export function mergePendingSegments(
     combined.push({ ...unmatched[uIdx++].segment });
   }
   return applyReloadTranslationErrors(combined);
+}
+
+export function applyPendingSpeakerEdits(
+  segments: Segment[],
+  pendingSpeakers: readonly PendingSpeakerEntry[],
+): Segment[] {
+  if (!segments.length || !pendingSpeakers.length) return segments;
+  const ordered = [...pendingSpeakers].sort(
+    (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+  );
+  const speakerById = new Map<string, string | null>();
+  for (const entry of ordered) {
+    const cleaned = entry.speaker?.trim() || null;
+    speakerById.set(entry.anchorId, cleaned);
+    for (const targetId of entry.targetIds) {
+      speakerById.set(targetId, cleaned);
+    }
+  }
+  let changed = false;
+  const next = segments.map((row) => {
+    if (!speakerById.has(row.id)) return row;
+    const nextSpeaker = speakerById.get(row.id);
+    if (nextSpeaker) {
+      if (row.speaker === nextSpeaker) return row;
+      changed = true;
+      return { ...row, speaker: nextSpeaker };
+    }
+    if (row.speaker === undefined) return row;
+    changed = true;
+    const rest = { ...row };
+    delete rest.speaker;
+    return rest;
+  });
+  return changed ? next : segments;
 }
 
 type TransactionGuard = (fn: () => void) => () => void;
@@ -382,6 +428,16 @@ export interface SegmentJournal {
   ): Promise<RestoreQuarantinedResult>;
   listAllPending(): Promise<PendingJournalEntry[]>;
   listPendingForClassroom(classroomId: string): Promise<PendingJournalEntry[]>;
+  putPendingSpeaker(entry: PendingSpeakerEntry): Promise<void>;
+  ackPendingSpeaker(
+    classroomId: string,
+    anchorId: string,
+    token?: number,
+  ): Promise<void>;
+  listAllPendingSpeakers(): Promise<PendingSpeakerEntry[]>;
+  listPendingSpeakersForClassroom(
+    classroomId: string,
+  ): Promise<PendingSpeakerEntry[]>;
   putQuarantined(entry: QuarantinedSegment): Promise<void>;
   deleteQuarantined(classroomId: string, segmentId: string): Promise<void>;
   listAllQuarantined(): Promise<QuarantinedSegment[]>;
@@ -397,6 +453,7 @@ export function createSegmentJournal(
   idbFactory?: IDBFactory | null,
 ): SegmentJournal {
   const memoryPending = new Map<string, PendingJournalEntry>();
+  const memoryPendingSpeaker = new Map<string, PendingSpeakerEntry>();
   const memoryQuarantine = new Map<string, QuarantinedSegment>();
   const keyChains = new Map<
     string,
@@ -520,6 +577,14 @@ export function createSegmentJournal(
           }
           if (!db.objectStoreNames.contains(QUARANTINE_STORE)) {
             const store = db.createObjectStore(QUARANTINE_STORE, {
+              keyPath: "key",
+            });
+            store.createIndex(CLASSROOM_INDEX, "classroomId", {
+              unique: false,
+            });
+          }
+          if (!db.objectStoreNames.contains(PENDING_SPEAKER_STORE)) {
+            const store = db.createObjectStore(PENDING_SPEAKER_STORE, {
               keyPath: "key",
             });
             store.createIndex(CLASSROOM_INDEX, "classroomId", {
@@ -865,6 +930,126 @@ export function createSegmentJournal(
           [...memoryPending.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.seq - b.seq),
+      );
+    },
+
+    putPendingSpeaker(entry) {
+      const chainKey = `speaker:${entry.key}`;
+      return runSerializedForKey(chainKey, entry.classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          const existingMem = memoryPendingSpeaker.get(entry.key);
+          if (existingMem && entry.token < existingMem.token) {
+            return;
+          }
+          memoryPendingSpeaker.set(entry.key, entry);
+          return;
+        }
+        let written = false;
+        await runReadWriteTransaction(
+          db,
+          PENDING_SPEAKER_STORE,
+          (tx, guard) => {
+            const store = tx.objectStore(PENDING_SPEAKER_STORE);
+            const getReq = store.get(entry.key);
+            getReq.onsuccess = guard(() => {
+              const existing = getReq.result as PendingSpeakerEntry | undefined;
+              if (existing && entry.token < existing.token) {
+                return;
+              }
+              store.put(entry);
+              written = true;
+            });
+          },
+        );
+        if (written) {
+          const existingMem = memoryPendingSpeaker.get(entry.key);
+          if (!existingMem || entry.token >= existingMem.token) {
+            memoryPendingSpeaker.set(entry.key, entry);
+          }
+        }
+      });
+    },
+
+    ackPendingSpeaker(classroomId, anchorId, token) {
+      const key = journalKey(classroomId, anchorId);
+      const chainKey = `speaker:${key}`;
+      return runSerializedForKey(chainKey, classroomId, async () => {
+        const db = await openDb();
+        if (!db) {
+          const existingMem = memoryPendingSpeaker.get(key);
+          if (
+            existingMem &&
+            (token === undefined || existingMem.token === token)
+          ) {
+            memoryPendingSpeaker.delete(key);
+          }
+          return;
+        }
+        await runReadWriteTransaction(
+          db,
+          PENDING_SPEAKER_STORE,
+          (tx, guard) => {
+            const store = tx.objectStore(PENDING_SPEAKER_STORE);
+            const getReq = store.get(key);
+            getReq.onsuccess = guard(() => {
+              const stored = getReq.result as PendingSpeakerEntry | undefined;
+              if (stored && (token === undefined || stored.token === token)) {
+                store.delete(key);
+              }
+            });
+          },
+        );
+        const existingMem = memoryPendingSpeaker.get(key);
+        if (
+          existingMem &&
+          (token === undefined || existingMem.token === token)
+        ) {
+          memoryPendingSpeaker.delete(key);
+        }
+      });
+    },
+
+    async listAllPendingSpeakers() {
+      await waitForInFlight();
+      return withDb(
+        async (db) => {
+          const tx = db.transaction(PENDING_SPEAKER_STORE, "readonly");
+          const rows = (await requestToPromise(
+            tx.objectStore(PENDING_SPEAKER_STORE).getAll(),
+          )) as PendingSpeakerEntry[];
+          await transactionDone(tx);
+          return rows.sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          );
+        },
+        () =>
+          [...memoryPendingSpeaker.values()].sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          ),
+      );
+    },
+
+    async listPendingSpeakersForClassroom(classroomId) {
+      await waitForInFlight(classroomId);
+      return withDb(
+        async (db) => {
+          const tx = db.transaction(PENDING_SPEAKER_STORE, "readonly");
+          const rows = (await requestToPromise(
+            tx
+              .objectStore(PENDING_SPEAKER_STORE)
+              .index(CLASSROOM_INDEX)
+              .getAll(classroomId),
+          )) as PendingSpeakerEntry[];
+          await transactionDone(tx);
+          return rows.sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          );
+        },
+        () =>
+          [...memoryPendingSpeaker.values()]
+            .filter((item) => item.classroomId === classroomId)
+            .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
       );
     },
 

@@ -2603,6 +2603,15 @@ export async function refineTranslations(
     sources.some((r, i) => r.id !== ids[i])
   )
     throw new HttpError(409, "原文尚未同步或已更新，请重试整理。");
+  if (
+    withSpeakers &&
+    expected.some(
+      (e, i) =>
+        e.speaker !== undefined &&
+        (sources[i].speaker?.trim() || null) !== (e.speaker?.trim() || null),
+    )
+  )
+    throw new HttpError(409, "发言人标签已更新，请重新整理译文。");
   const speakerById = new Map(sources.map((r) => [r.id, r.speaker ?? ""]));
   for (const g of groups) {
     const firstSpeaker = speakerById.get(g.ids[0]) ?? "";
@@ -2712,7 +2721,14 @@ export async function refineTranslations(
           english: r.english,
           chinese: r.chinese,
           translation_group: r.translation_group || [],
-          ...(withSpeakers ? { speaker: sources[i].speaker ?? null } : {}),
+          ...(withSpeakers
+            ? {
+                speaker:
+                  r.speaker !== undefined
+                    ? r.speaker?.trim() || null
+                    : (sources[i].speaker ?? null),
+              }
+            : {}),
         })),
       ),
       JSON.stringify(desired),

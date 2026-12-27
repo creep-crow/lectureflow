@@ -37,6 +37,7 @@ const journalUrl = asModule(
   ]),
 );
 const {
+  applyPendingSpeakerEdits,
   collectRefinedSegmentIds,
   createSegmentJournal,
   filterQuarantinedForClassroom,
@@ -4099,5 +4100,145 @@ test("findSupersededPendingEntries and mergePendingSegments reject stale grouped
       },
     ],
   );
+});
+
+test("SegmentJournal upgrades IDB v1 -> v2 with pending_speaker store, enforces monotonic tokens, and preserves in-memory fallback", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  // Seed a v1 database first to verify clean v1 -> v2 upgrade preserves existing stores.
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.open("lectureflow-segment-journal", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const pending = db.createObjectStore("pending", { keyPath: "key" });
+      pending.createIndex("by_classroom", "classroomId", { unique: false });
+      const quarantine = db.createObjectStore("quarantine", { keyPath: "key" });
+      quarantine.createIndex("by_classroom", "classroomId", { unique: false });
+    };
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+
+  const journal = createSegmentJournal(fakeIdb);
+  const entryA1 = {
+    key: journalKey("cls-1", "seg-1"),
+    classroomId: "cls-1",
+    anchorId: "seg-1",
+    targetIds: ["seg-1", "seg-2"],
+    speaker: "speaker_2",
+    token: 2,
+    updatedAt: 2000,
+  };
+  await journal.putPendingSpeaker(entryA1);
+  // Stale lower token must NOT overwrite newer token.
+  await journal.putPendingSpeaker({
+    ...entryA1,
+    speaker: "speaker_1",
+    token: 1,
+    updatedAt: 1000,
+  });
+  const entryB = {
+    key: journalKey("cls-2", "seg-9"),
+    classroomId: "cls-2",
+    anchorId: "seg-9",
+    targetIds: ["seg-9"],
+    speaker: null,
+    token: 3,
+    updatedAt: 3000,
+  };
+  await journal.putPendingSpeaker(entryB);
+
+  const all = await journal.listAllPendingSpeakers();
+  assert.deepEqual(all, [entryA1, entryB]);
+  const cls1Only = await journal.listPendingSpeakersForClassroom("cls-1");
+  assert.deepEqual(cls1Only, [entryA1]);
+
+  // Stale ack with wrong token does not delete entryA1.
+  await journal.ackPendingSpeaker("cls-1", "seg-1", 1);
+  assert.equal((await journal.listPendingSpeakersForClassroom("cls-1")).length, 1);
+
+  // Matching ack deletes entryA1.
+  await journal.ackPendingSpeaker("cls-1", "seg-1", 2);
+  assert.deepEqual(await journal.listPendingSpeakersForClassroom("cls-1"), []);
+
+  // Reopen a fresh journal over the same IDB to verify durability across reload.
+  journal.close();
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await reloaded.listAllPendingSpeakers(), [entryB]);
+  reloaded.close();
+
+  // In-memory fallback (null IDBFactory) supports the same contract.
+  const memJournal = createSegmentJournal(null);
+  await memJournal.putPendingSpeaker(entryA1);
+  await memJournal.putPendingSpeaker({ ...entryA1, speaker: "speaker_1", token: 1 });
+  assert.deepEqual(await memJournal.listAllPendingSpeakers(), [entryA1]);
+  await memJournal.ackPendingSpeaker("cls-1", "seg-1", 1);
+  assert.equal((await memJournal.listAllPendingSpeakers()).length, 1);
+  await memJournal.ackPendingSpeaker("cls-1", "seg-1", 2);
+  assert.deepEqual(await memJournal.listAllPendingSpeakers(), []);
+});
+
+test("mergePendingSegments preserves pending.segment.speaker and applyPendingSpeakerEdits overlays queued speaker edits", () => {
+  const serverSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "Hello",
+      chinese: "你好",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "World",
+      chinese: "世界",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-1", "seg-1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Hello",
+        chinese: "你好",
+        translation_group: [],
+        speaker: "speaker_2",
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 1000,
+    },
+  ];
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged[0].speaker, "speaker_2");
+  assert.equal(merged[1].speaker, "speaker_1");
+
+  const overlaid = applyPendingSpeakerEdits(merged, [
+    {
+      key: journalKey("cls-1", "seg-2"),
+      classroomId: "cls-1",
+      anchorId: "seg-2",
+      targetIds: ["seg-2"],
+      speaker: "speaker_3",
+      token: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-1", "seg-1"),
+      classroomId: "cls-1",
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      speaker: null,
+      token: 2,
+      updatedAt: 2000,
+    },
+  ]);
+  assert.equal(overlaid[0].speaker, undefined);
+  assert.equal("speaker" in overlaid[0], false);
+  assert.equal(overlaid[1].speaker, "speaker_3");
 });
 

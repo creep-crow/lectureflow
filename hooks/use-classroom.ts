@@ -66,6 +66,7 @@ import {
   type QueuedSegmentItem,
 } from "@/lib/save-queue";
 import {
+  applyPendingSpeakerEdits,
   collectRefinedSegmentIds,
   createSegmentJournal,
   filterQuarantinedForClassroom,
@@ -74,6 +75,7 @@ import {
   journalKey,
   mergePendingSegments,
   type PendingJournalEntry,
+  type PendingSpeakerEntry,
   type PersistedSegment,
   type QuarantinedSegment,
   type SegmentJournal,
@@ -310,22 +312,14 @@ export function useClassroom() {
     speakerAssignTokenBySegRef = useRef(new Map<string, number>()),
     confirmedSpeakerBySegRef = useRef(new Map<string, string | null>()),
     inFlightSpeakerTargetsRef = useRef(new Set<string>()),
+    speakerJournalWriteKeysRef = useRef(new Map<string, number>()),
     pendingSpeakerAssignmentsRef = useRef(
-      new Map<
-        string,
-        {
-          classroomId: string;
-          anchorId: string;
-          targetIds: string[];
-          speaker: string | null;
-          token: number;
-        }
-      >(),
+      new Map<string, PendingSpeakerEntry>(),
     ),
-    speakerPatchInFlightRef = useRef(new Set<Promise<void>>()),
+    speakerPatchInFlightRef = useRef(new Set<Promise<boolean>>()),
     flushPendingSpeakerAssignmentsRef = useRef<
-      (classroomId?: string) => Promise<void>
-    >(async () => {}),
+      (classroomId?: string) => Promise<boolean>
+    >(async () => true),
     autoRebindCountRef = useRef(0),
     rebindingRef = useRef(false),
     stopPromiseRef = useRef<Promise<void> | null>(null),
@@ -708,10 +702,12 @@ export function useClassroom() {
   }, []);
   const hydrateJournal = useCallback(async () => {
     const journal = getJournal();
-    const [pendingRows, quarantinedRows] = await Promise.all([
-      journal.listAllPending(),
-      journal.listAllQuarantined(),
-    ]);
+    const [pendingRows, quarantinedRows, pendingSpeakerRows] =
+      await Promise.all([
+        journal.listAllPending(),
+        journal.listAllQuarantined(),
+        journal.listAllPendingSpeakers(),
+      ]);
     for (const entry of pendingRows) {
       if (entry.version > nextVersionRef.current) {
         nextVersionRef.current = entry.version;
@@ -729,9 +725,35 @@ export function useClassroom() {
         });
       }
     }
+    for (const entry of pendingSpeakerRows) {
+      if (entry.token > speakerAssignSeqRef.current) {
+        speakerAssignSeqRef.current = entry.token;
+      }
+      const existing = pendingSpeakerAssignmentsRef.current.get(entry.key);
+      if (!existing || existing.token < entry.token) {
+        pendingSpeakerAssignmentsRef.current.set(entry.key, entry);
+      }
+      const ids = entry.targetIds.includes(entry.anchorId)
+        ? entry.targetIds
+        : [entry.anchorId, ...entry.targetIds];
+      for (const segId of ids) {
+        const segKey = `${entry.classroomId}:${segId}`;
+        const prevToken = speakerAssignTokenBySegRef.current.get(segKey) ?? 0;
+        if (entry.token > prevToken) {
+          speakerAssignTokenBySegRef.current.set(segKey, entry.token);
+        }
+      }
+    }
     syncQueueState();
     syncQuarantinedState(quarantinedRows);
   }, [getJournal, syncQuarantinedState, syncQueueState]);
+  const pendingSpeakersForClassroom = useCallback(
+    (classroomId: string): PendingSpeakerEntry[] =>
+      [...pendingSpeakerAssignmentsRef.current.values()].filter(
+        (item) => item.classroomId === classroomId,
+      ),
+    [],
+  );
   const pendingForClassroom = useCallback(
     (classroomId: string): PendingJournalEntry[] =>
       [...queue.current.values()]
@@ -799,11 +821,32 @@ export function useClassroom() {
         pending,
         data.retired_segment_ids,
       );
-      const merged = mergePendingSegments(
+      const mergedBase = mergePendingSegments(
         applyReloadTranslationErrors(data.segments),
         pending,
         data.retired_segment_ids,
       );
+      const pendingSpeakers = pendingSpeakersForClassroom(data.classroom.id);
+      if (pendingSpeakers.length) {
+        const targetedIds = new Set<string>();
+        for (const entry of pendingSpeakers) {
+          targetedIds.add(entry.anchorId);
+          for (const targetId of entry.targetIds) {
+            targetedIds.add(targetId);
+          }
+        }
+        for (const row of mergedBase) {
+          if (!targetedIds.has(row.id)) continue;
+          const segKey = `${data.classroom.id}:${row.id}`;
+          if (!confirmedSpeakerBySegRef.current.has(segKey)) {
+            confirmedSpeakerBySegRef.current.set(
+              segKey,
+              row.speaker?.trim() || null,
+            );
+          }
+        }
+      }
+      const merged = applyPendingSpeakerEdits(mergedBase, pendingSpeakers);
       updateSegments(() => merged);
       loadNotesForClassroom(data.classroom);
       applyAnalyses(data.analyses);
@@ -815,6 +858,7 @@ export function useClassroom() {
       exportController,
       loadNotesForClassroom,
       pendingForClassroom,
+      pendingSpeakersForClassroom,
       pruneSupersededPending,
       setElapsedBoundary,
       updateSegments,
@@ -1004,8 +1048,13 @@ export function useClassroom() {
       flush,
       () => !!flushing.current,
     );
-    await flushPendingSpeakerAssignmentsRef.current();
-    return ok;
+    const speakersOk = await flushPendingSpeakerAssignmentsRef.current();
+    return (
+      ok &&
+      speakersOk &&
+      pendingSpeakerAssignmentsRef.current.size === 0 &&
+      speakerPatchInFlightRef.current.size === 0
+    );
   }, [flush]);
   const collectAffectedEditIds = useCallback(
     (anchorId: string, clearedIds?: readonly string[]) => {
@@ -1208,13 +1257,31 @@ export function useClassroom() {
             !snapshotMatches(segmentsRef.current, window.expected)
           )
             return false;
-          const res = await api<SegmentWriteResponse>(
-            "/api/classrooms/" + id + "/refine",
-            {
-              method: "POST",
-              body: JSON.stringify({ expected: window.expected, groups }),
-            },
-          );
+          let res: SegmentWriteResponse;
+          try {
+            res = await api<SegmentWriteResponse>(
+              "/api/classrooms/" + id + "/refine",
+              {
+                method: "POST",
+                body: JSON.stringify({ expected: window.expected, groups }),
+              },
+            );
+          } catch (err) {
+            const status = (err as { status?: number } | null | undefined)
+              ?.status;
+            if (
+              status === 409 &&
+              (currentRef.current?.id !== id ||
+                translator?.hasInvalidatedDuringRefine?.(windowIds) ||
+                !snapshotMatches(segmentsRef.current, window.expected))
+            ) {
+              if (currentRef.current?.id === id) {
+                segmentsRevisionKnownRef.current = false;
+              }
+              return false;
+            }
+            throw err;
+          }
           if (
             currentRef.current?.id !== id ||
             translator?.hasInvalidatedDuringRefine?.(windowIds) ||
@@ -1346,13 +1413,20 @@ export function useClassroom() {
           applyClassroomData(data);
         }
         if (queue.current.size) void flush();
+        if (pendingSpeakerAssignmentsRef.current.size > 0) {
+          void flushPendingSpeakerAssignmentsRef.current();
+        }
       } catch (e) {
         if (abort.signal.aborted) return;
         const id = new URL(location.href).searchParams.get("classroom");
         if (id) {
           const pending = pendingForClassroom(id);
+          const pendingSpeakers = pendingSpeakersForClassroom(id);
           if (pending.length) {
-            const merged = mergePendingSegments([], pending);
+            const merged = applyPendingSpeakerEdits(
+              mergePendingSegments([], pending),
+              pendingSpeakers,
+            );
             updateSegments(() => merged);
             setElapsedBoundary(maxSegmentOffset(merged));
           }
@@ -1364,15 +1438,19 @@ export function useClassroom() {
     })();
     const timer = setInterval(() => {
       void flush();
+      void flushPendingSpeakerAssignmentsRef.current();
       void retryPendingNotes();
     }, 4000);
     const handleOnline = () => {
       void flush();
+      void flushPendingSpeakerAssignmentsRef.current();
       void retryPendingNotes();
     };
     const unload = (e: BeforeUnloadEvent) => {
       if (
         queue.current.size ||
+        pendingSpeakerAssignmentsRef.current.size ||
+        speakerPatchInFlightRef.current.size ||
         hasPendingNotes() ||
         recorder.current ||
         importingRef.current ||
@@ -1411,6 +1489,7 @@ export function useClassroom() {
     hasPendingNotes,
     hydrateJournal,
     pendingForClassroom,
+    pendingSpeakersForClassroom,
     report,
     retryPendingNotes,
     setElapsedBoundary,
@@ -1652,6 +1731,8 @@ export function useClassroom() {
       cancellingConnectRef.current ||
       (!options?.ignoreImporting && importingRef.current) ||
       hasActiveClassroomBlockingPendingSaves() ||
+      pendingSpeakerAssignmentsRef.current.size > 0 ||
+      speakerPatchInFlightRef.current.size > 0 ||
       pendingRef.current > 0 ||
       translationPending > 0
     );
@@ -3656,7 +3737,7 @@ export function useClassroom() {
       speaker: string | null;
       token: number;
       retryOnConflict?: boolean;
-    }) => {
+    }): Promise<boolean> => {
       const {
         classroomId,
         anchorId,
@@ -3665,6 +3746,7 @@ export function useClassroom() {
         token,
         retryOnConflict = false,
       } = params;
+      const pendingKey = journalKey(classroomId, anchorId);
       const targetIdSet = new Set(targetIds);
       const isRowCurrent = (rowId: string) =>
         speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
@@ -3681,6 +3763,15 @@ export function useClassroom() {
         const rest = { ...row };
         delete rest.speaker;
         return rest;
+      };
+      const clearPendingIfMatchingToken = async () => {
+        const queued = pendingSpeakerAssignmentsRef.current.get(pendingKey);
+        if (queued && queued.token === token) {
+          pendingSpeakerAssignmentsRef.current.delete(pendingKey);
+        }
+        await getJournal()
+          .ackPendingSpeaker(classroomId, anchorId, token)
+          .catch(() => undefined);
       };
       const sendRequest = (expectedRev: number | undefined) =>
         api<SegmentEditPatchResult>(
@@ -3725,7 +3816,8 @@ export function useClassroom() {
         for (const id of targetIds) {
           confirmedSpeakerBySegRef.current.set(`${classroomId}:${id}`, savedSpeaker);
         }
-        if (currentRef.current?.id !== classroomId) return;
+        await clearPendingIfMatchingToken();
+        if (currentRef.current?.id !== classroomId) return true;
         updateSegments((rows) => {
           let changed = false;
           const next = rows.map((row) => {
@@ -3736,7 +3828,16 @@ export function useClassroom() {
           });
           return changed ? next : rows;
         });
+        return true;
       } catch (e) {
+        const status = (e as { status?: unknown } | null | undefined)?.status;
+        const isTransient =
+          typeof status !== "number" || status === 0 || status >= 500;
+        if (isTransient) {
+          report(e);
+          return false;
+        }
+        await clearPendingIfMatchingToken();
         if (currentRef.current?.id === classroomId) {
           updateSegments((rows) => {
             let changed = false;
@@ -3759,16 +3860,17 @@ export function useClassroom() {
             return changed ? next : rows;
           });
         }
-        const status = (e as { status?: number } | null | undefined)?.status;
         if (status === 409) {
           void refreshSegmentsForConflict(anchorId).catch(() => {});
         }
         report(e);
+        return false;
       }
     },
     [
       advanceLocalSegmentsRevision,
       getExpectedSegmentsRevisionForEdit,
+      getJournal,
       refreshSegmentsForConflict,
       report,
       updateSegments,
@@ -3784,12 +3886,15 @@ export function useClassroom() {
       token: number;
       retryOnConflict?: boolean;
     }) => {
+      const pendingKey = journalKey(params.classroomId, params.anchorId);
       for (const id of params.targetIds) {
         inFlightSpeakerTargetsRef.current.add(`${params.classroomId}:${id}`);
       }
+      let succeeded = false;
       const task = (async () => {
         try {
-          await applySpeakerPatch(params);
+          succeeded = await applySpeakerPatch(params);
+          return succeeded;
         } finally {
           for (const id of params.targetIds) {
             inFlightSpeakerTargetsRef.current.delete(`${params.classroomId}:${id}`);
@@ -3803,7 +3908,14 @@ export function useClassroom() {
               confirmedSpeakerBySegRef.current.delete(segKey);
             }
           }
-          if (pendingSpeakerAssignmentsRef.current.size > 0) {
+          const hasOtherRunnable = [
+            ...pendingSpeakerAssignmentsRef.current.entries(),
+          ].some(
+            ([key, entry]) =>
+              entry.classroomId === params.classroomId &&
+              (succeeded || key !== pendingKey || entry.token !== params.token),
+          );
+          if (hasOtherRunnable) {
             void flushPendingSpeakerAssignmentsRef.current(params.classroomId);
           }
         }
@@ -3817,11 +3929,15 @@ export function useClassroom() {
   );
 
   const flushPendingSpeakerAssignments = useCallback(
-    async (classroomId?: string) => {
+    async (classroomId?: string): Promise<boolean> => {
+      const attemptedTokens = new Map<string, number>();
+      let allSucceeded = true;
       while (true) {
-        const launched: Promise<void>[] = [];
+        const launched: Promise<boolean>[] = [];
         for (const [key, entry] of [...pendingSpeakerAssignmentsRef.current]) {
           if (classroomId && entry.classroomId !== classroomId) continue;
+          if (speakerJournalWriteKeysRef.current.has(key)) continue;
+          if (attemptedTokens.get(key) === entry.token) continue;
           const stillUnpersisted = entry.targetIds.some(
             (id) =>
               queue.current.get(id)?.classroomId === entry.classroomId ||
@@ -3834,7 +3950,6 @@ export function useClassroom() {
             inFlightSpeakerTargetsRef.current.has(`${entry.classroomId}:${id}`),
           );
           if (hasInFlightTarget) continue;
-          pendingSpeakerAssignmentsRef.current.delete(key);
           const stillCurrent = entry.targetIds.some(
             (id) =>
               speakerAssignTokenBySegRef.current.get(
@@ -3842,6 +3957,10 @@ export function useClassroom() {
               ) === entry.token,
           );
           if (!stillCurrent) {
+            pendingSpeakerAssignmentsRef.current.delete(key);
+            void getJournal()
+              .ackPendingSpeaker(entry.classroomId, entry.anchorId, entry.token)
+              .catch(() => undefined);
             for (const id of entry.targetIds) {
               const segKey = `${entry.classroomId}:${id}`;
               if (
@@ -3853,6 +3972,7 @@ export function useClassroom() {
             }
             continue;
           }
+          attemptedTokens.set(key, entry.token);
           launched.push(
             launchSpeakerPatch({
               ...entry,
@@ -3862,12 +3982,21 @@ export function useClassroom() {
         }
         const inFlight = [...speakerPatchInFlightRef.current];
         if (!launched.length && !inFlight.length) break;
-        await Promise.allSettled([...new Set([...launched, ...inFlight])]);
+        const settled = await Promise.allSettled([
+          ...new Set([...launched, ...inFlight]),
+        ]);
+        for (const outcome of settled) {
+          if (outcome.status === "rejected" || outcome.value === false) {
+            allSucceeded = false;
+          }
+        }
         const hasRunnablePending = [
-          ...pendingSpeakerAssignmentsRef.current.values(),
+          ...pendingSpeakerAssignmentsRef.current.entries(),
         ].some(
-          (entry) =>
+          ([key, entry]) =>
             (!classroomId || entry.classroomId === classroomId) &&
+            !speakerJournalWriteKeysRef.current.has(key) &&
+            attemptedTokens.get(key) !== entry.token &&
             !entry.targetIds.some(
               (id) =>
                 queue.current.get(id)?.classroomId === entry.classroomId ||
@@ -3884,8 +4013,12 @@ export function useClassroom() {
           break;
         }
       }
+      const hasRemainingPending = [
+        ...pendingSpeakerAssignmentsRef.current.values(),
+      ].some((entry) => !classroomId || entry.classroomId === classroomId);
+      return allSucceeded && !hasRemainingPending;
     },
-    [hasPendingSpeakerForSeg, launchSpeakerPatch],
+    [getJournal, hasPendingSpeakerForSeg, launchSpeakerPatch],
   );
   useEffect(() => {
     flushPendingSpeakerAssignmentsRef.current = flushPendingSpeakerAssignments;
@@ -3937,6 +4070,9 @@ export function useClassroom() {
           return rest;
         }),
       );
+      if (active && semantic.current && semanticId.current === active.id) {
+        semantic.current.invalidateSpeakers?.(targetIds);
+      }
 
       if (!active || demo) return;
 
@@ -3951,8 +4087,43 @@ export function useClassroom() {
           )
         ) {
           pendingSpeakerAssignmentsRef.current.delete(key);
+          void getJournal()
+            .ackPendingSpeaker(
+              existing.classroomId,
+              existing.anchorId,
+              existing.token,
+            )
+            .catch(() => undefined);
         }
       }
+
+      const pendingKey = journalKey(active.id, segment.id);
+      const pendingEntry: PendingSpeakerEntry = {
+        key: pendingKey,
+        classroomId: active.id,
+        anchorId: segment.id,
+        targetIds,
+        speaker: normalized,
+        token,
+        updatedAt: Date.now(),
+      };
+      pendingSpeakerAssignmentsRef.current.set(pendingKey, pendingEntry);
+      speakerJournalWriteKeysRef.current.set(pendingKey, token);
+      try {
+        await getJournal()
+          .putPendingSpeaker(pendingEntry)
+          .catch(() => undefined);
+      } finally {
+        if (speakerJournalWriteKeysRef.current.get(pendingKey) === token) {
+          speakerJournalWriteKeysRef.current.delete(pendingKey);
+        }
+      }
+
+      const stillCurrent = targetIds.some(
+        (id) =>
+          speakerAssignTokenBySegRef.current.get(`${active.id}:${id}`) === token,
+      );
+      if (!stillCurrent) return;
 
       const hasUnpersisted = targetIds.some(
         (id) =>
@@ -3964,32 +4135,24 @@ export function useClassroom() {
       const hasInFlightTarget = targetIds.some((id) =>
         inFlightSpeakerTargetsRef.current.has(`${active.id}:${id}`),
       );
-      const pendingKey = `${active.id}:${segment.id}`;
       if (hasUnpersisted || hasInFlightTarget) {
-        pendingSpeakerAssignmentsRef.current.set(pendingKey, {
-          classroomId: active.id,
-          anchorId: segment.id,
-          targetIds,
-          speaker: normalized,
-          token,
-        });
         if (hasUnpersisted) {
           void flush();
         }
         return;
       }
 
-      pendingSpeakerAssignmentsRef.current.delete(pendingKey);
       const task = launchSpeakerPatch({
         classroomId: active.id,
         anchorId: segment.id,
         targetIds,
         speaker: normalized,
         token,
+        retryOnConflict: true,
       });
       await task;
     },
-    [demo, flush, launchSpeakerPatch, updateSegments],
+    [demo, flush, getJournal, launchSpeakerPatch, updateSegments],
   );
 
   const renameSpeakerLabel = useCallback(
