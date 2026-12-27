@@ -10,7 +10,15 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
+import {
+  Languages,
+  Loader2,
+  Pause,
+  Pencil,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import {
   formatTime,
   type Segment,
@@ -102,6 +110,13 @@ function InlineSegmentTextarea({
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const initializedRef = useRef(false);
+  const articleElRef = useRef<HTMLElement | null>(null);
+  const exitIntentRef = useRef<"keyboard" | "blur" | null>(null);
+  const fieldRef = useRef<EditableSegmentField>(field);
+
+  useEffect(() => {
+    fieldRef.current = field;
+  }, [field]);
 
   const syncHeight = () => {
     const el = ref.current;
@@ -118,6 +133,7 @@ function InlineSegmentTextarea({
     const el = ref.current;
     if (!el || initializedRef.current) return;
     initializedRef.current = true;
+    articleElRef.current = el.closest("article");
     el.focus({ preventScroll: true });
     const caret = Math.max(
       0,
@@ -131,28 +147,55 @@ function InlineSegmentTextarea({
     syncHeight();
   }, [initialCaretOffset]);
 
+  useEffect(() => {
+    return () => {
+      if (exitIntentRef.current !== "keyboard") return;
+      const article = articleElRef.current;
+      const restoreField = fieldRef.current;
+      if (!article || typeof document === "undefined") return;
+      queueMicrotask(() => {
+        if (!article.isConnected) return;
+        const active = document.activeElement;
+        const focusLostToDocument =
+          !active ||
+          active === document.body ||
+          active === document.documentElement;
+        if (!focusLostToDocument) return;
+        const targetEl =
+          article.querySelector<HTMLElement>(
+            `[data-segment-field="${restoreField}"]`,
+          ) ?? article.querySelector<HTMLElement>(".segment-edit-trigger");
+        targetEl?.focus({ preventScroll: true });
+      });
+    };
+  }, []);
+
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) {
       return;
     }
     if (e.key === "Escape") {
       e.preventDefault();
+      exitIntentRef.current = "keyboard";
       onCancel();
       return;
     }
     if (e.key === "Tab") {
       e.preventDefault();
+      exitIntentRef.current = "keyboard";
       onCommit({ advance: e.shiftKey ? -1 : 1 });
       return;
     }
     if (e.key === "Enter") {
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
+        exitIntentRef.current = "keyboard";
         onCommit();
         return;
       }
       if (!e.shiftKey) {
         e.preventDefault();
+        exitIntentRef.current = "keyboard";
         onCommit({ advance: 1 });
       }
     }
@@ -167,6 +210,7 @@ function InlineSegmentTextarea({
     ) {
       return;
     }
+    exitIntentRef.current = "blur";
     onCommit();
   }
 
@@ -190,6 +234,7 @@ function InlineSegmentTextarea({
       disabled={disabled}
       placeholder={field === "chinese" ? "输入中文译文…" : "输入英文原文…"}
       onChange={(e) => {
+        exitIntentRef.current = null;
         onChange(e.target.value);
       }}
       onKeyDown={handleKeyDown}
@@ -522,6 +567,12 @@ export function BilingualTranscriptRow({
     retranslatePrompt !== null &&
     retranslatePrompt.segmentId === segment.id &&
     !isEditingHere;
+  const timeLabel = formatTime(segment.offset_ms);
+
+  function handleEditTriggerClick() {
+    if (!editable || !onStartEdit || isEditingHere) return;
+    onStartEdit(segment, "english", segment.english.length);
+  }
 
   function handleParagraphClick(
     e: MouseEvent<HTMLParagraphElement>,
@@ -538,6 +589,36 @@ export function BilingualTranscriptRow({
     );
     onStartEdit(segment, field, caret);
   }
+
+  function handleParagraphKeyDown(
+    e: KeyboardEvent<HTMLParagraphElement>,
+    field: EditableSegmentField,
+    rawText: string,
+  ) {
+    if (!editable || !onStartEdit) return;
+    if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+      e.preventDefault();
+      onStartEdit(segment, field, rawText.length);
+    }
+  }
+
+  const editTriggerButton = editable ? (
+    <button
+      type="button"
+      className={
+        isEditingHere
+          ? "icon-btn segment-edit-trigger is-active"
+          : "icon-btn segment-edit-trigger"
+      }
+      aria-label={`编辑 ${timeLabel} 片段`}
+      aria-pressed={isEditingHere ? true : undefined}
+      title="编辑此段转写"
+      data-segment-edit-control="true"
+      onClick={handleEditTriggerClick}
+    >
+      <Pencil size={14} aria-hidden="true" />
+    </button>
+  ) : null;
 
   const editStatusBar = isEditingHere ? (
     <div className="segment-edit-meta" data-segment-edit-control="true">
@@ -617,7 +698,6 @@ export function BilingualTranscriptRow({
   ) : null;
 
   if (variant === "archive") {
-    const timeLabel = formatTime(segment.offset_ms);
     const articleClass = [
       "record-transcript",
       highlighted ? "is-highlighted" : "",
@@ -626,8 +706,93 @@ export function BilingualTranscriptRow({
     ]
       .filter(Boolean)
       .join(" ");
+    const showSpeakerControl =
+      Boolean(segment.speaker?.trim()) || speakerEditable;
+    const archiveEnglishNode =
+      isEditingEnglish && onDraftChange && onCommitEdit && onCancelEdit ? (
+        <InlineSegmentTextarea
+          key={`${segment.id}:english`}
+          value={activeEdit.draft}
+          field="english"
+          variant="archive"
+          initialCaretOffset={activeEdit.initialCaretOffset}
+          disabled={activeEdit.saving}
+          hasError={Boolean(activeEdit.error)}
+          onChange={onDraftChange}
+          onCommit={onCommitEdit}
+          onCancel={onCancelEdit}
+        />
+      ) : (
+        <p
+          lang="en"
+          className={editable ? "segment-editable-text" : undefined}
+          tabIndex={editable ? 0 : undefined}
+          role={editable ? "button" : undefined}
+          aria-label={editable ? "编辑英文原文" : undefined}
+          data-segment-field={editable ? "english" : undefined}
+          title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
+          onClick={
+            editable
+              ? (e) => handleParagraphClick(e, "english", segment.english)
+              : undefined
+          }
+          onKeyDown={
+            editable
+              ? (e) => handleParagraphKeyDown(e, "english", segment.english)
+              : undefined
+          }
+        >
+          {renderHighlightedText(segment.english, searchQuery)}
+        </p>
+      );
+    const archiveChineseNode = showTranslation
+      ? isEditingChinese && onDraftChange && onCommitEdit && onCancelEdit ? (
+          <InlineSegmentTextarea
+            key={`${segment.id}:chinese`}
+            value={activeEdit.draft}
+            field="chinese"
+            variant="archive"
+            initialCaretOffset={activeEdit.initialCaretOffset}
+            disabled={activeEdit.saving}
+            hasError={Boolean(activeEdit.error)}
+            onChange={onDraftChange}
+            onCommit={onCommitEdit}
+            onCancel={onCancelEdit}
+          />
+        ) : (
+          <p
+            className={
+              editable
+                ? "record-chinese segment-editable-text"
+                : "record-chinese"
+            }
+            tabIndex={editable ? 0 : undefined}
+            role={editable ? "button" : undefined}
+            aria-label={editable ? "编辑中文译文" : undefined}
+            data-segment-field={editable ? "chinese" : undefined}
+            title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
+            onClick={
+              editable
+                ? (e) => handleParagraphClick(e, "chinese", segment.chinese)
+                : undefined
+            }
+            onKeyDown={
+              editable
+                ? (e) => handleParagraphKeyDown(e, "chinese", segment.chinese)
+                : undefined
+            }
+          >
+            {segment.chinese.trim()
+              ? renderHighlightedText(segment.chinese, searchQuery)
+              : "这段尚未保存翻译。"}
+          </p>
+        )
+      : null;
     return (
-      <article className={articleClass}>
+      <article
+        className={articleClass}
+        data-editable={editable ? "true" : undefined}
+      >
         <button
           type="button"
           className={
@@ -677,8 +842,8 @@ export function BilingualTranscriptRow({
           ) : null}
           <span>{timeLabel}</span>
         </button>
-        {Boolean(segment.speaker?.trim()) || speakerEditable ? (
-          <div>
+        {showSpeakerControl ? (
+          <div className="segment-row-content">
             <SpeakerBadgeControl
               segment={segment}
               speakerLabels={speakerLabels}
@@ -687,149 +852,20 @@ export function BilingualTranscriptRow({
               onAssignSpeaker={onAssignSpeaker}
               onRenameSpeaker={onRenameSpeaker}
             />
-            {isEditingEnglish &&
-            onDraftChange &&
-            onCommitEdit &&
-            onCancelEdit ? (
-              <InlineSegmentTextarea
-                key={`${segment.id}:english`}
-                value={activeEdit.draft}
-                field="english"
-                variant="archive"
-                initialCaretOffset={activeEdit.initialCaretOffset}
-                disabled={activeEdit.saving}
-                hasError={Boolean(activeEdit.error)}
-                onChange={onDraftChange}
-                onCommit={onCommitEdit}
-                onCancel={onCancelEdit}
-              />
-            ) : (
-              <p
-                lang="en"
-                className={editable ? "segment-editable-text" : undefined}
-                title={editable ? "点击编辑英文原文" : undefined}
-                onClick={
-                  editable
-                    ? (e) => handleParagraphClick(e, "english", segment.english)
-                    : undefined
-                }
-              >
-                {renderHighlightedText(segment.english, searchQuery)}
-              </p>
-            )}
-            {showTranslation &&
-              (isEditingChinese &&
-              onDraftChange &&
-              onCommitEdit &&
-              onCancelEdit ? (
-                <InlineSegmentTextarea
-                  key={`${segment.id}:chinese`}
-                  value={activeEdit.draft}
-                  field="chinese"
-                  variant="archive"
-                  initialCaretOffset={activeEdit.initialCaretOffset}
-                  disabled={activeEdit.saving}
-                  hasError={Boolean(activeEdit.error)}
-                  onChange={onDraftChange}
-                  onCommit={onCommitEdit}
-                  onCancel={onCancelEdit}
-                />
-              ) : (
-                <p
-                  className={
-                    editable
-                      ? "record-chinese segment-editable-text"
-                      : "record-chinese"
-                  }
-                  title={editable ? "点击编辑中文译文" : undefined}
-                  onClick={
-                    editable
-                      ? (e) =>
-                          handleParagraphClick(e, "chinese", segment.chinese)
-                      : undefined
-                  }
-                >
-                  {segment.chinese.trim()
-                    ? renderHighlightedText(segment.chinese, searchQuery)
-                    : "这段尚未保存翻译。"}
-                </p>
-              ))}
+            {archiveEnglishNode}
+            {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
           </div>
         ) : (
-          <div>
-            {isEditingEnglish &&
-            onDraftChange &&
-            onCommitEdit &&
-            onCancelEdit ? (
-              <InlineSegmentTextarea
-                key={`${segment.id}:english`}
-                value={activeEdit.draft}
-                field="english"
-                variant="archive"
-                initialCaretOffset={activeEdit.initialCaretOffset}
-                disabled={activeEdit.saving}
-                hasError={Boolean(activeEdit.error)}
-                onChange={onDraftChange}
-                onCommit={onCommitEdit}
-                onCancel={onCancelEdit}
-              />
-            ) : (
-              <p
-                lang="en"
-                className={editable ? "segment-editable-text" : undefined}
-                title={editable ? "点击编辑英文原文" : undefined}
-                onClick={
-                  editable
-                    ? (e) => handleParagraphClick(e, "english", segment.english)
-                    : undefined
-                }
-              >
-                {renderHighlightedText(segment.english, searchQuery)}
-              </p>
-            )}
-            {showTranslation &&
-              (isEditingChinese &&
-              onDraftChange &&
-              onCommitEdit &&
-              onCancelEdit ? (
-                <InlineSegmentTextarea
-                  key={`${segment.id}:chinese`}
-                  value={activeEdit.draft}
-                  field="chinese"
-                  variant="archive"
-                  initialCaretOffset={activeEdit.initialCaretOffset}
-                  disabled={activeEdit.saving}
-                  hasError={Boolean(activeEdit.error)}
-                  onChange={onDraftChange}
-                  onCommit={onCommitEdit}
-                  onCancel={onCancelEdit}
-                />
-              ) : (
-                <p
-                  className={
-                    editable
-                      ? "record-chinese segment-editable-text"
-                      : "record-chinese"
-                  }
-                  title={editable ? "点击编辑中文译文" : undefined}
-                  onClick={
-                    editable
-                      ? (e) =>
-                          handleParagraphClick(e, "chinese", segment.chinese)
-                      : undefined
-                  }
-                >
-                  {segment.chinese.trim()
-                    ? renderHighlightedText(segment.chinese, searchQuery)
-                    : "这段尚未保存翻译。"}
-                </p>
-              ))}
+          <div className="segment-row-content">
+            {archiveEnglishNode}
+            {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
           </div>
         )}
+        {editTriggerButton}
       </article>
     );
   }
@@ -843,9 +879,12 @@ export function BilingualTranscriptRow({
     .join(" ");
 
   return (
-    <article className={liveArticleClass}>
-      <span className="timestamp">{formatTime(segment.offset_ms)}</span>
-      <div>
+    <article
+      className={liveArticleClass}
+      data-editable={editable ? "true" : undefined}
+    >
+      <span className="timestamp">{timeLabel}</span>
+      <div className="segment-row-content">
         <SpeakerBadgeControl
           segment={segment}
           speakerLabels={speakerLabels}
@@ -873,10 +912,19 @@ export function BilingualTranscriptRow({
               editable ? "english segment-editable-text" : "english"
             }
             lang="en"
-            title={editable ? "点击编辑英文原文" : undefined}
+            tabIndex={editable ? 0 : undefined}
+            role={editable ? "button" : undefined}
+            aria-label={editable ? "编辑英文原文" : undefined}
+            data-segment-field={editable ? "english" : undefined}
+            title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
             onClick={
               editable
                 ? (e) => handleParagraphClick(e, "english", segment.english)
+                : undefined
+            }
+            onKeyDown={
+              editable
+                ? (e) => handleParagraphKeyDown(e, "english", segment.english)
                 : undefined
             }
           >
@@ -906,10 +954,20 @@ export function BilingualTranscriptRow({
                 className={
                   editable ? "chinese segment-editable-text" : "chinese"
                 }
-                title={editable ? "点击编辑中文译文" : undefined}
+                tabIndex={editable ? 0 : undefined}
+                role={editable ? "button" : undefined}
+                aria-label={editable ? "编辑中文译文" : undefined}
+                data-segment-field={editable ? "chinese" : undefined}
+                title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
                 onClick={
                   editable
                     ? (e) => handleParagraphClick(e, "chinese", segment.chinese)
+                    : undefined
+                }
+                onKeyDown={
+                  editable
+                    ? (e) =>
+                        handleParagraphKeyDown(e, "chinese", segment.chinese)
                     : undefined
                 }
               >
@@ -940,10 +998,19 @@ export function BilingualTranscriptRow({
                   ? "chinese pending segment-editable-text"
                   : "chinese pending"
               }
-              title={editable ? "点击输入中文译文" : undefined}
+              tabIndex={editable ? 0 : undefined}
+              role={editable ? "button" : undefined}
+              aria-label={editable ? "输入中文译文" : undefined}
+              data-segment-field={editable ? "chinese" : undefined}
+              title={editable ? "点击或按 Enter 输入中文译文" : undefined}
               onClick={
                 editable
                   ? (e) => handleParagraphClick(e, "chinese", "")
+                  : undefined
+              }
+              onKeyDown={
+                editable
+                  ? (e) => handleParagraphKeyDown(e, "chinese", "")
                   : undefined
               }
             >
@@ -953,6 +1020,7 @@ export function BilingualTranscriptRow({
         {editStatusBar}
         {retranslateBar}
       </div>
+      {editTriggerButton}
     </article>
   );
 }

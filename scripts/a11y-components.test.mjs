@@ -1361,3 +1361,112 @@ test("TranscriptList renders alert and preserves draft when activeEdit targets a
   );
   assert.doesNotMatch(inlineHtml, /segment-edit-orphan-banner/);
 });
+
+test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activatable fields only when editable", async () => {
+  const segment = {
+    id: "seg-1",
+    offset_ms: 65000,
+    english: "Gradient descent minimizes the loss function.",
+    chinese: "梯度下降用于最小化损失函数。",
+  };
+  const pendingSegment = {
+    id: "seg-2",
+    offset_ms: 125000,
+    english: "Backpropagation computes gradients.",
+    chinese: "",
+  };
+
+  // Editable live row
+  const editableLiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(editableLiveHtml, /<article class="transcript-row" data-editable="true">/);
+  assert.match(
+    editableLiveHtml,
+    /<button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*data-segment-edit-control="true"/,
+  );
+  assert.match(editableLiveHtml, /lucide-pencil/);
+  assert.match(
+    editableLiveHtml,
+    /<p[^>]*class="english segment-editable-text"[^>]*lang="en"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑英文原文"/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<p[^>]*class="chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑中文译文"/,
+  );
+
+  // Editable live row with pending translation
+  const editablePendingHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: pendingSegment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(
+    editablePendingHtml,
+    /<p[^>]*class="chinese pending segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="输入中文译文"/,
+  );
+
+  // Editable archive row
+  const editableArchiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "archive",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(editableArchiveHtml, /<article class="record-transcript" data-editable="true">/);
+  assert.match(
+    editableArchiveHtml,
+    /<button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*data-segment-edit-control="true"/,
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<p[^>]*lang="en"[^>]*class="segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑英文原文"/,
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<p[^>]*class="record-chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑中文译文"/,
+  );
+
+  // Non-editable live & archive rows render no edit trigger, interactive role, or focus stop on paragraphs
+  for (const variant of ["live", "archive"]) {
+    const readOnlyHtml = renderToStaticMarkup(
+      React.createElement(BilingualTranscriptRow, {
+        segment,
+        showTranslation: true,
+        variant,
+        editable: false,
+      }),
+    );
+    assert.doesNotMatch(readOnlyHtml, /segment-edit-trigger/);
+    assert.doesNotMatch(readOnlyHtml, /role="button"/);
+    assert.doesNotMatch(readOnlyHtml, /tabindex="0"/);
+    assert.doesNotMatch(readOnlyHtml, /aria-label="编辑英文原文"/);
+    assert.doesNotMatch(readOnlyHtml, /aria-label="编辑中文译文"/);
+  }
+
+  // CSS includes focus-visible rings and touch-device resting cue
+  const cssSource = await readFile(
+    new URL("../app/globals.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(cssSource, /\.segment-edit-trigger:focus-visible\s*\{/);
+  assert.match(cssSource, /\.segment-editable-text:focus-visible\s*\{/);
+  assert.match(
+    cssSource,
+    /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.segment-edit-trigger\s*\{/,
+  );
+});
+
