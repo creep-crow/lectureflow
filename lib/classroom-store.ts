@@ -7,6 +7,7 @@ import {
   type SearchMatchSource,
   type SearchScope,
   type Segment,
+  type SegmentGroupResponse,
   type Analysis,
 } from "./classroom-types";
 import {
@@ -57,12 +58,18 @@ type RawClassroom = Omit<Classroom, "speaker_labels"> & {
 };
 
 const legacyNoSpeakerColumns = new WeakSet<object>();
+const legacyNoSpeakerLabelsRevision = new WeakSet<object>();
 
 function isMissingSpeakerColumnError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? "");
   return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
     msg,
   );
+}
+
+function isMissingSpeakerLabelsRevisionColumnError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /no such column:\s*(?:[a-z_]+\.)?speaker_labels_revision\b/i.test(msg);
 }
 
 async function withSpeakerColumnsFallback<T>(
@@ -83,10 +90,33 @@ async function withSpeakerColumnsFallback<T>(
   }
 }
 
-function classroomSelectColumns(withSpeakers: boolean): string {
-  return withSpeakers
-    ? "id,title,created_at,notes,speaker_labels,revision,segments_revision"
-    : "id,title,created_at,notes,revision,segments_revision";
+async function withSpeakerLabelsRevisionFallback<T>(
+  d1: D1Database,
+  fn: (withSpeakerLabelsRevision: boolean) => Promise<T>,
+): Promise<T> {
+  if (legacyNoSpeakerLabelsRevision.has(d1 as unknown as object)) {
+    return fn(false);
+  }
+  try {
+    return await fn(true);
+  } catch (error) {
+    if (isMissingSpeakerLabelsRevisionColumnError(error)) {
+      legacyNoSpeakerLabelsRevision.add(d1 as unknown as object);
+      return fn(false);
+    }
+    throw error;
+  }
+}
+
+function classroomSelectColumns(
+  withSpeakers: boolean,
+  withSpeakerLabelsRevision = true,
+): string {
+  const cols = ["id", "title", "created_at", "notes"];
+  if (withSpeakers) cols.push("speaker_labels");
+  if (withSpeakerLabelsRevision) cols.push("speaker_labels_revision");
+  cols.push("revision", "segments_revision");
+  return cols.join(",");
 }
 
 function segmentSelectColumns(
@@ -113,6 +143,9 @@ function parseClassroomRow(row: RawClassroom): Classroom {
     created_at: row.created_at,
     notes: row.notes,
     speaker_labels: parseSpeakerLabelsJson(row.speaker_labels),
+    ...(row.speaker_labels_revision !== undefined
+      ? { speaker_labels_revision: row.speaker_labels_revision }
+      : {}),
     revision: row.revision,
     ...(row.segments_revision !== undefined
       ? { segments_revision: row.segments_revision }
@@ -1373,12 +1406,14 @@ export async function listClassrooms(owner: string) {
 export async function classroom(owner: string, id: string) {
   const d1 = db();
   const row = await withSpeakerColumnsFallback(d1, (withSpeakers) =>
-    d1
-      .prepare(
-        `SELECT ${classroomSelectColumns(withSpeakers)} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-      )
-      .bind(id, owner)
-      .first<RawClassroom>(),
+    withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+      d1
+        .prepare(
+          `SELECT ${classroomSelectColumns(withSpeakers, withSpeakerLabelsRevision)} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+        )
+        .bind(id, owner)
+        .first<RawClassroom>(),
+    ),
   );
   if (!row) throw new HttpError(404, "未找到课堂。");
   return parseClassroomRow(row);
@@ -1390,6 +1425,7 @@ export async function createClassroom(owner: string, title: string) {
     created_at: new Date().toISOString(),
     notes: "",
     speaker_labels: {},
+    speaker_labels_revision: 0,
     revision: 0,
     segments_revision: 0,
   };
@@ -1452,6 +1488,21 @@ function estimateSegmentRowBytes(row: RawSegment): number {
   );
 }
 
+function parseTranslationGroup(raw: RawSegment["translation_group"]): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function parseSegmentRow(s: RawSegment): Segment {
   const { speaker } = s;
   const parsed: Segment = {
@@ -1460,10 +1511,7 @@ function parseSegmentRow(s: RawSegment): Segment {
     offset_ms: s.offset_ms,
     english: s.english,
     chinese: s.chinese,
-    translation_group:
-      typeof s.translation_group === "string"
-        ? (JSON.parse(s.translation_group) as string[])
-        : s.translation_group,
+    translation_group: parseTranslationGroup(s.translation_group),
     ...(typeof speaker === "string" && speaker.length > 0 ? { speaker } : {}),
   };
   if (s.manually_edited) {
@@ -1504,8 +1552,12 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-  const classroomCols = classroomSelectColumns(withSpeakers);
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
+    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
+  const classroomCols = classroomSelectColumns(
+    withSpeakers,
+    withSpeakerLabelsRevision,
+  );
   const effectiveLimit =
     Number.isFinite(limit) && limit > 0
       ? Math.min(Math.max(1, Math.trunc(limit)), MAX_CLASSROOM_PAGE_LIMIT)
@@ -1699,7 +1751,8 @@ export async function readClassroom(
     segments,
     nextCursor,
   };
-  });
+  }),
+  );
 }
 export async function readClassroomPoll(
   owner: string,
@@ -1707,34 +1760,45 @@ export async function readClassroomPoll(
   known: {
     revision: number;
     segmentsRevision?: number;
+    speakerLabelsRevision?: number;
     analysisCount: number;
     latestAnalysisId: string;
   },
 ) {
-  const meta = await db()
-    .prepare(
-      `SELECT revision, segments_revision,
-        (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
-        (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
-      FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
-    )
-    .bind(id, owner, ANALYSES_LIMIT, id, owner)
-    .first<{
-      revision: number;
-      segments_revision: number;
-      analysis_count: number;
-      latest_analysis_id: string | null;
-    }>();
-  if (!meta) throw new HttpError(404, "未找到课堂。");
-  if (
-    meta.revision === known.revision &&
-    (known.segmentsRevision === undefined ||
-      meta.segments_revision === known.segmentsRevision) &&
-    meta.analysis_count === known.analysisCount &&
-    (meta.latest_analysis_id ?? "") === known.latestAnalysisId
-  )
-    return { unchanged: true as const };
-  return readClassroom(owner, id, 0, 0);
+  const d1 = db();
+  return withSpeakerLabelsRevisionFallback(
+    d1,
+    async (withSpeakerLabelsRevision) => {
+      const meta = await d1
+        .prepare(
+          `SELECT revision, segments_revision${withSpeakerLabelsRevision ? ", speaker_labels_revision" : ""},
+            (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
+            (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
+          FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
+        )
+        .bind(id, owner, ANALYSES_LIMIT, id, owner)
+        .first<{
+          revision: number;
+          segments_revision: number;
+          speaker_labels_revision?: number;
+          analysis_count: number;
+          latest_analysis_id: string | null;
+        }>();
+      if (!meta) throw new HttpError(404, "未找到课堂。");
+      if (
+        meta.revision === known.revision &&
+        (known.segmentsRevision === undefined ||
+          meta.segments_revision === known.segmentsRevision) &&
+        (known.speakerLabelsRevision === undefined ||
+          !withSpeakerLabelsRevision ||
+          meta.speaker_labels_revision === known.speakerLabelsRevision) &&
+        meta.analysis_count === known.analysisCount &&
+        (meta.latest_analysis_id ?? "") === known.latestAnalysisId
+      )
+        return { unchanged: true as const };
+      return readClassroom(owner, id, 0, 0);
+    },
+  );
 }
 export async function readAnalyses(owner: string, id: string) {
   await classroom(owner, id);
@@ -1779,7 +1843,7 @@ export async function saveSpeakerLabels(
   owner: string,
   id: string,
   speakerLabels: Record<string, string>,
-  revision: number,
+  speakerLabelsRevision: number,
 ) {
   await classroom(owner, id);
   const entries = Object.entries(speakerLabels);
@@ -1795,12 +1859,25 @@ export async function saveSpeakerLabels(
     if (!clean) continue;
     sanitized[key] = clean;
   }
-  const result = await db()
-    .prepare(
-      "UPDATE classrooms SET speaker_labels=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
-    )
-    .bind(JSON.stringify(sanitized), id, owner, revision)
-    .run();
+  const d1 = db();
+  const serialized = JSON.stringify(sanitized);
+  const result = await withSpeakerLabelsRevisionFallback(
+    d1,
+    (withSpeakerLabelsRevision) =>
+      withSpeakerLabelsRevision
+        ? d1
+            .prepare(
+              "UPDATE classrooms SET speaker_labels=?,speaker_labels_revision=speaker_labels_revision+1 WHERE id=? AND owner=? AND speaker_labels_revision=? AND deleted_at IS NULL",
+            )
+            .bind(serialized, id, owner, speakerLabelsRevision)
+            .run()
+        : d1
+            .prepare(
+              "UPDATE classrooms SET speaker_labels=? WHERE id=? AND owner=? AND deleted_at IS NULL",
+            )
+            .bind(serialized, id, owner)
+            .run(),
+  );
   if (!result.meta.changes) {
     throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
   }
@@ -2795,8 +2872,12 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-  const classroomCols = classroomSelectColumns(withSpeakers);
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
+    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
+  const classroomCols = classroomSelectColumns(
+    withSpeakers,
+    withSpeakerLabelsRevision,
+  );
   const classroomStmt = d1
     .prepare(
       `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
@@ -2856,7 +2937,8 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
-  });
+  }),
+  );
 }
 export type UpdateSegmentInput = {
   english?: string;
@@ -2872,6 +2954,163 @@ export type UpdateSegmentResult = {
   cleared_segment_ids: string[];
   segments_revision: number;
 };
+
+function buildSegmentGroupQuery(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  id: string,
+  targetSegmentId: string,
+  withSpeakers: boolean,
+  includeManuallyEdited: boolean,
+) {
+  return d1
+    .prepare(
+      `WITH target AS (
+        SELECT id, translation_anchor_id, translation_group
+        FROM segments
+        WHERE id=? AND classroom_id=? AND owner=?
+      ),
+      anchor AS (
+        SELECT COALESCE(t.translation_anchor_id, t.id) AS anchor_id
+        FROM target AS t
+      ),
+      member_ids(id) AS (
+        SELECT id FROM target
+        UNION
+        SELECT anchor_id FROM anchor WHERE anchor_id IS NOT NULL
+        UNION
+        SELECT s.id
+        FROM segments AS s
+        JOIN anchor AS a ON s.translation_anchor_id = a.anchor_id
+        WHERE s.classroom_id=? AND s.owner=?
+        UNION
+        SELECT je.value
+        FROM target AS t
+        JOIN json_each(
+          CASE
+            WHEN json_valid(t.translation_group) AND json_type(t.translation_group) = 'array'
+            THEN t.translation_group
+            ELSE '[]'
+          END
+        ) AS je
+        UNION
+        SELECT je.value
+        FROM segments AS s
+        JOIN anchor AS a ON s.id = a.anchor_id
+        JOIN json_each(
+          CASE
+            WHEN json_valid(s.translation_group) AND json_type(s.translation_group) = 'array'
+            THEN s.translation_group
+            ELSE '[]'
+          END
+        ) AS je
+        WHERE s.classroom_id=? AND s.owner=?
+      )
+      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)}
+      FROM segments
+      WHERE owner=? AND classroom_id=? AND id IN (SELECT id FROM member_ids)
+      ORDER BY seq`,
+    )
+    .bind(
+      targetSegmentId,
+      id,
+      owner,
+      id,
+      owner,
+      id,
+      owner,
+      owner,
+      id,
+    );
+}
+
+export async function readSegmentGroup(
+  owner: string,
+  id: string,
+  segmentId: string,
+): Promise<SegmentGroupResponse> {
+  const d1 = db();
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+    const classroomStmt = d1
+      .prepare(
+        "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner);
+
+    const batch = await runWithManuallyEditedFallback((includeManuallyEdited) =>
+      d1.batch([
+        classroomStmt,
+        buildSegmentGroupQuery(
+          d1,
+          owner,
+          id,
+          segmentId,
+          withSpeakers,
+          includeManuallyEdited,
+        ),
+      ]),
+    );
+
+    const classroomRow = batch[0].results[0] as
+      | { title: string; segments_revision: number | null }
+      | undefined;
+    if (!classroomRow) {
+      throw new HttpError(404, "未找到课堂。");
+    }
+
+    const segRows = batch[1].results as RawSegment[];
+    if (segRows.length > 0) {
+      return {
+        classroom: {
+          id,
+          title: classroomRow.title,
+          segments_revision: classroomRow.segments_revision ?? 0,
+        },
+        segments: segRows.map(parseSegmentRow),
+      };
+    }
+
+    let retiredRow: { anchor_id: string } | null = null;
+    try {
+      retiredRow = await d1
+        .prepare(
+          "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
+        )
+        .bind(segmentId, id, owner)
+        .first<{ anchor_id: string }>();
+    } catch (error) {
+      if (!isMissingRetiredSegmentsTableError(error)) throw error;
+    }
+
+    if (!retiredRow) {
+      throw new HttpError(404, "未找到该转写片段。");
+    }
+
+    const anchorRows = await runWithManuallyEditedFallback(
+      async (includeManuallyEdited) =>
+        (
+          await buildSegmentGroupQuery(
+            d1,
+            owner,
+            id,
+            retiredRow.anchor_id,
+            withSpeakers,
+            includeManuallyEdited,
+          ).all<RawSegment>()
+        ).results,
+    );
+
+    return {
+      classroom: {
+        id,
+        title: classroomRow.title,
+        segments_revision: classroomRow.segments_revision ?? 0,
+      },
+      segments: anchorRows.map(parseSegmentRow),
+      retired_segment_ids: [segmentId],
+    };
+  });
+}
 
 export async function updateSegment(
   owner: string,

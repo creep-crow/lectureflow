@@ -1485,11 +1485,15 @@ test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision
     );
   }
 
+  const popoverListCssBlock = cssSource.match(/\.speaker-popover-list\s*\{[^}]*\}/);
+  assert.ok(popoverListCssBlock, "Expected .speaker-popover-list CSS rule");
+  assert.match(popoverListCssBlock[0], /padding:\s*[^;]+;/);
+
   // Archive and live speaker save handlers propagate errors after rollback + reporting.
   assert.match(recordsSource, /setError\(toRecoveryError\(e\)\);\s*throw e;\s*\}\s*finally/);
   assert.match(
     recordsSource,
-    /const handleRenameSpeaker = useCallback\([\s\S]*?(?:throw e;|rejectOnError:\s*true)/,
+    /const handleRenameSpeaker = useCallback\([\s\S]*?rejectOnError:\s*true/,
   );
   assert.match(
     hookSource,
@@ -1497,7 +1501,7 @@ test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision
   );
   assert.match(
     hookSource,
-    /const renameSpeakerLabel = useCallback\([\s\S]*?(?:throw e;|rejectOnError:\s*true)/,
+    /const renameSpeakerLabel = useCallback\([\s\S]*?rejectOnError:\s*true/,
   );
 });
 

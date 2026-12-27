@@ -11,6 +11,7 @@ export type Classroom = {
   created_at: string;
   notes: string;
   speaker_labels?: SpeakerLabels;
+  speaker_labels_revision?: number;
   revision: number;
   segments_revision?: number;
   deleted_at?: string | null;
@@ -70,6 +71,15 @@ export type ClassroomPage = {
   segments: Segment[];
   analyses?: Analysis[];
   nextCursor: number | null;
+  retired_segment_ids?: string[];
+};
+export type SegmentGroupResponse = {
+  classroom: {
+    id: string;
+    title: string;
+    segments_revision: number;
+  };
+  segments: Segment[];
   retired_segment_ids?: string[];
 };
 export type SegmentWriteResponse = {
@@ -244,4 +254,280 @@ export function nextDefaultSpeakerId(existingIds: readonly string[]): string {
     if (!used.has(candidate)) return candidate;
   }
   return `speaker_${Date.now().toString(36)}`;
+}
+
+export type SpeakerLabelPatchUpdate = {
+  speaker_labels: SpeakerLabels;
+  speaker_labels_revision?: number;
+};
+
+export function mergeClassroomPreservingSpeakers(
+  local: Classroom,
+  incoming: Classroom,
+  hasPendingSpeakers: boolean,
+  options?: { preserveSegmentsRevision?: boolean },
+): Classroom {
+  const localRev = local.speaker_labels_revision ?? 0;
+  const incomingRev = incoming.speaker_labels_revision ?? 0;
+  const preserveLocalSpeakers = hasPendingSpeakers || localRev > incomingRev;
+  return {
+    ...incoming,
+    ...(options?.preserveSegmentsRevision !== false
+      ? { segments_revision: local.segments_revision ?? 0 }
+      : {}),
+    speaker_labels: preserveLocalSpeakers
+      ? (local.speaker_labels ?? incoming.speaker_labels ?? {})
+      : (incoming.speaker_labels ?? local.speaker_labels ?? {}),
+    speaker_labels_revision: Math.max(localRev, incomingRev),
+  };
+}
+
+export type SpeakerLabelRenameRequest = {
+  classroomId: string;
+  speakerId: string;
+  displayName: string;
+  getClassroom: () => Pick<
+    Classroom,
+    "id" | "speaker_labels" | "speaker_labels_revision"
+  > | null;
+  sendPatch: (
+    classroomId: string,
+    speakerLabels: SpeakerLabels,
+    speakerLabelsRevision: number,
+  ) => Promise<Pick<Classroom, "speaker_labels" | "speaker_labels_revision">>;
+  refreshLatest?: (
+    classroomId: string,
+  ) => Promise<Pick<
+    Classroom,
+    "speaker_labels" | "speaker_labels_revision"
+  > | null>;
+  applyUpdate: (classroomId: string, update: SpeakerLabelPatchUpdate) => void;
+  onError: (error: unknown) => void;
+  rejectOnError?: boolean;
+};
+
+function isConflictStatus(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    (error as { status?: unknown }).status === 409
+  );
+}
+
+type ClassroomSpeakerQueueState = {
+  chain: Promise<void>;
+  confirmedLabels: SpeakerLabels;
+  confirmedRevision: number;
+  pendingByKey: Map<string, { value: string | undefined; token: number }>;
+  latestTokenByKey: Map<string, number>;
+  nextToken: number;
+};
+
+function applySingleSpeakerLabel(
+  base: SpeakerLabels,
+  speakerId: string,
+  value: string | undefined,
+): SpeakerLabels {
+  const next: SpeakerLabels = { ...base };
+  if (value) {
+    next[speakerId] = value;
+  } else {
+    delete next[speakerId];
+  }
+  return next;
+}
+
+function applyPendingSpeakerLabels(
+  confirmed: SpeakerLabels,
+  pendingByKey: ReadonlyMap<
+    string,
+    { value: string | undefined; token: number }
+  >,
+): SpeakerLabels {
+  const next: SpeakerLabels = { ...confirmed };
+  for (const [key, entry] of pendingByKey.entries()) {
+    if (entry.value) {
+      next[key] = entry.value;
+    } else {
+      delete next[key];
+    }
+  }
+  return next;
+}
+
+/**
+ * Serializes per-classroom speaker label PATCH requests so rapid overlapping
+ * renames execute against the latest server-confirmed `speaker_labels` and
+ * `speaker_labels_revision`, never overwrite newer notes/segments revisions,
+ * and revert only the failed `speakerId` key when no newer local edit
+ * superseded it.
+ */
+export class SpeakerLabelRenameQueue {
+  private readonly states = new Map<string, ClassroomSpeakerQueueState>();
+
+  private getOrCreateState(
+    classroomId: string,
+    classroom: Pick<Classroom, "speaker_labels" | "speaker_labels_revision">,
+  ): ClassroomSpeakerQueueState {
+    const existing = this.states.get(classroomId);
+    if (existing) {
+      if (existing.pendingByKey.size === 0) {
+        existing.confirmedLabels = { ...(classroom.speaker_labels ?? {}) };
+      }
+      const incomingRev = classroom.speaker_labels_revision ?? 0;
+      if (incomingRev > existing.confirmedRevision) {
+        existing.confirmedRevision = incomingRev;
+      }
+      return existing;
+    }
+    const created: ClassroomSpeakerQueueState = {
+      chain: Promise.resolve(),
+      confirmedLabels: { ...(classroom.speaker_labels ?? {}) },
+      confirmedRevision: classroom.speaker_labels_revision ?? 0,
+      pendingByKey: new Map(),
+      latestTokenByKey: new Map(),
+      nextToken: 0,
+    };
+    this.states.set(classroomId, created);
+    return created;
+  }
+
+  hasPending(classroomId: string): boolean {
+    const state = this.states.get(classroomId);
+    return Boolean(state && state.pendingByKey.size > 0);
+  }
+
+  syncClassroom(
+    classroom: Pick<
+      Classroom,
+      "id" | "speaker_labels" | "speaker_labels_revision"
+    > | null,
+  ): void {
+    if (!classroom) return;
+    const state = this.states.get(classroom.id);
+    if (!state) return;
+    const incomingRev = classroom.speaker_labels_revision ?? 0;
+    if (incomingRev >= state.confirmedRevision) {
+      state.confirmedRevision = incomingRev;
+      if (state.pendingByKey.size === 0) {
+        state.confirmedLabels = { ...(classroom.speaker_labels ?? {}) };
+      }
+    }
+  }
+
+  enqueue(req: SpeakerLabelRenameRequest): Promise<void> {
+    const initial = req.getClassroom();
+    if (!initial || initial.id !== req.classroomId) {
+      return Promise.resolve();
+    }
+
+    const state = this.getOrCreateState(req.classroomId, initial);
+    const cleaned = req.displayName.trim();
+    const nextValue = cleaned || undefined;
+    const token = ++state.nextToken;
+
+    state.latestTokenByKey.set(req.speakerId, token);
+    state.pendingByKey.set(req.speakerId, { value: nextValue, token });
+
+    req.applyUpdate(req.classroomId, {
+      speaker_labels: applyPendingSpeakerLabels(
+        state.confirmedLabels,
+        state.pendingByKey,
+      ),
+    });
+
+    const task = state.chain.then(async () => {
+      const latestClassroom = req.getClassroom();
+      if (
+        latestClassroom &&
+        latestClassroom.id === req.classroomId &&
+        (latestClassroom.speaker_labels_revision ?? 0) > state.confirmedRevision
+      ) {
+        state.confirmedRevision = latestClassroom.speaker_labels_revision ?? 0;
+      }
+
+      const payloadLabels = applySingleSpeakerLabel(
+        state.confirmedLabels,
+        req.speakerId,
+        nextValue,
+      );
+      const sentRevision = state.confirmedRevision;
+
+      try {
+        const saved = await req.sendPatch(
+          req.classroomId,
+          payloadLabels,
+          sentRevision,
+        );
+        state.confirmedLabels = { ...(saved.speaker_labels ?? payloadLabels) };
+        state.confirmedRevision =
+          saved.speaker_labels_revision ?? sentRevision + 1;
+
+        if (state.pendingByKey.get(req.speakerId)?.token === token) {
+          state.pendingByKey.delete(req.speakerId);
+        }
+
+        req.applyUpdate(req.classroomId, {
+          speaker_labels: applyPendingSpeakerLabels(
+            state.confirmedLabels,
+            state.pendingByKey,
+          ),
+          speaker_labels_revision: state.confirmedRevision,
+        });
+      } catch (error) {
+        const isLatestForKey =
+          state.latestTokenByKey.get(req.speakerId) === token;
+        if (isLatestForKey) {
+          state.pendingByKey.delete(req.speakerId);
+        }
+        if (isConflictStatus(error) && req.refreshLatest) {
+          let refreshed: Pick<
+            Classroom,
+            "speaker_labels" | "speaker_labels_revision"
+          > | null = null;
+          try {
+            refreshed = await req.refreshLatest(req.classroomId);
+          } catch {
+            refreshed = null;
+          }
+          if (refreshed) {
+            const refreshedRev = refreshed.speaker_labels_revision ?? 0;
+            if (refreshedRev >= state.confirmedRevision) {
+              state.confirmedRevision = refreshedRev;
+              state.confirmedLabels = { ...(refreshed.speaker_labels ?? {}) };
+            }
+            req.applyUpdate(req.classroomId, {
+              speaker_labels: applyPendingSpeakerLabels(
+                state.confirmedLabels,
+                state.pendingByKey,
+              ),
+              speaker_labels_revision: state.confirmedRevision,
+            });
+          } else if (isLatestForKey) {
+            req.applyUpdate(req.classroomId, {
+              speaker_labels: applyPendingSpeakerLabels(
+                state.confirmedLabels,
+                state.pendingByKey,
+              ),
+            });
+          }
+        } else if (isLatestForKey) {
+          req.applyUpdate(req.classroomId, {
+            speaker_labels: applyPendingSpeakerLabels(
+              state.confirmedLabels,
+              state.pendingByKey,
+            ),
+          });
+        }
+        req.onError(error);
+        if (req.rejectOnError) {
+          throw error;
+        }
+      }
+    });
+
+    state.chain = task.catch(() => {});
+    return task;
+  }
 }

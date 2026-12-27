@@ -721,18 +721,23 @@ test("classroom-store persists speaker IDs, enforces cross-speaker merge rejecti
     (err) => err.status === 409,
   );
 
-  // Save classroom speaker_labels with sanitization and optimistic concurrency
+  // Save classroom speaker_labels with sanitization and optimistic concurrency on speaker_labels_revision
+  const initialSpeakerLabelsRev = c.speaker_labels_revision ?? 0;
   const updatedClassroom = await store.saveSpeakerLabels(
     "u1",
     c.id,
     { speaker_1: "  Prof.\nLin  ", speaker_2: "Alex" },
-    c.revision,
+    initialSpeakerLabelsRev,
   );
   assert.deepEqual(updatedClassroom.speaker_labels, {
     speaker_1: "Prof. Lin",
     speaker_2: "Alex",
   });
-  assert.equal(updatedClassroom.revision, c.revision + 1);
+  assert.equal(
+    updatedClassroom.speaker_labels_revision,
+    initialSpeakerLabelsRev + 1,
+  );
+  assert.equal(updatedClassroom.revision, c.revision);
 
   await assert.rejects(
     () =>
@@ -740,7 +745,7 @@ test("classroom-store persists speaker IDs, enforces cross-speaker merge rejecti
         "u1",
         c.id,
         { speaker_1: "Stale" },
-        c.revision,
+        initialSpeakerLabelsRev,
       ),
     (err) => err.status === 409,
   );
@@ -1048,6 +1053,789 @@ test("clipboard copy and all 7 export formats include resolved speakers, honor i
   assert.doesNotMatch(legacyTxt, /\[\]/);
   const legacyHtml = client.buildClassroomExport(legacyData, { format: "html" }).content;
   assert.doesNotMatch(legacyHtml, /class="speaker"/);
+});
+
+test("saveNotes and saveSpeakerLabels succeed concurrently from the same initial state without HTTP 409 while still detecting same-domain conflicts", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-decouple";
+    const room = await store.createClassroom(owner, "Concurrent Edits");
+    assert.equal(room.revision, 0);
+    assert.equal(room.speaker_labels_revision, 0);
+
+    // Concurrent writes from the exact same initial classroom state (revision=0, speaker_labels_revision=0)
+    const [afterNotes, afterSpeakers] = await Promise.all([
+      store.saveNotes(owner, room.id, "Live lecture notes v1", room.revision),
+      store.saveSpeakerLabels(
+        owner,
+        room.id,
+        { speaker_1: "Prof. Ada" },
+        room.speaker_labels_revision,
+      ),
+    ]);
+
+    assert.equal(afterNotes.revision, 1);
+    assert.equal(afterSpeakers.speaker_labels_revision, 1);
+
+    const latest = await store.readClassroom(owner, room.id);
+    assert.equal(latest.classroom.notes, "Live lecture notes v1");
+    assert.deepEqual(latest.classroom.speaker_labels, {
+      speaker_1: "Prof. Ada",
+    });
+    assert.equal(latest.classroom.revision, 1);
+    assert.equal(latest.classroom.speaker_labels_revision, 1);
+
+    // Same-domain conflict detection still works independently for notes and speaker labels
+    await assert.rejects(
+      () => store.saveNotes(owner, room.id, "Stale notes", 0),
+      (err) => err?.status === 409,
+    );
+    await assert.rejects(
+      () => store.saveSpeakerLabels(owner, room.id, { speaker_1: "Stale" }, 0),
+      (err) => err?.status === 409,
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("unmigrated 0012 database without speaker_labels_revision reads classrooms and updates speaker_labels cleanly via schema fallback", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite, "0012_retired_segments.sql");
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-legacy-0012";
+    const room = await store.createClassroom(owner, "Pre-0013 Classroom");
+    await store.saveSegments(owner, room.id, [
+      {
+        id: "seg-1",
+        offset_ms: 500,
+        english: "Hello from 0012.",
+        chinese: "来自 0012 的问候。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+
+    // Reading classroom and transcript for summary works without crashing and retains speaker_labels + speaker
+    const loaded = await store.readClassroom(owner, room.id);
+    assert.equal(loaded.classroom.id, room.id);
+    assert.deepEqual(loaded.classroom.speaker_labels, {});
+    assert.equal(loaded.classroom.speaker_labels_revision, undefined);
+    assert.equal(loaded.segments[0].speaker, "speaker_1");
+
+    const forSummary = await store.readClassroomTranscriptForSummary(
+      owner,
+      room.id,
+    );
+    assert.equal(forSummary.classroom.id, room.id);
+    assert.equal(forSummary.segments[0].speaker, "speaker_1");
+
+    // Updating speaker_labels on an unmigrated 0012 DB succeeds without incrementing notes revision
+    const updated = await store.saveSpeakerLabels(
+      owner,
+      room.id,
+      { speaker_1: "Dr. Chen" },
+      0,
+    );
+    assert.deepEqual(updated.speaker_labels, { speaker_1: "Dr. Chen" });
+    assert.equal(updated.revision, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SpeakerLabelRenameQueue serializes overlapping renames across live and archive state without rewinding revision or segments_revision", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-queue";
+    const room = await store.createClassroom(owner, "Rapid Renames");
+    const segId = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Testing overlapping speaker renames.",
+        chinese: "测试重叠发言人重命名。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+
+    let localClassroom = (await store.readClassroom(owner, room.id)).classroom;
+    const queue = new types.SpeakerLabelRenameQueue();
+    const sentRevisions = [];
+    const errors = [];
+
+    // Defer the first PATCH so the second rename overlaps before the first resolves
+    let releaseFirstPatch;
+    let patchCount = 0;
+    const sendPatch = async (id, speakerLabels, speakerLabelsRevision) => {
+      sentRevisions.push(speakerLabelsRevision);
+      patchCount++;
+      if (patchCount === 1) {
+        await new Promise((resolve) => {
+          releaseFirstPatch = resolve;
+        });
+      }
+      return store.saveSpeakerLabels(
+        owner,
+        id,
+        speakerLabels,
+        speakerLabelsRevision,
+      );
+    };
+
+    const applyUpdate = (id, update) => {
+      if (localClassroom.id !== id) return;
+      localClassroom = {
+        ...localClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    const p1 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Prof. Lin",
+      getClassroom: () => localClassroom,
+      sendPatch,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    // Immediately fire second rename before first PATCH finishes
+    const p2 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_2",
+      displayName: "TA Alex",
+      getClassroom: () => localClassroom,
+      sendPatch,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    // Both optimistic labels should already be visible locally
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_1: "Prof. Lin",
+      speaker_2: "TA Alex",
+    });
+
+    // Concurrently save notes and update segment while PATCH #1 is in flight
+    const savedNotes = await store.saveNotes(
+      owner,
+      room.id,
+      "Concurrent notes during rename",
+      localClassroom.revision,
+    );
+    localClassroom = {
+      ...localClassroom,
+      notes: savedNotes.notes,
+      revision: savedNotes.revision,
+    };
+    const segPatch = await store.updateSegment(owner, room.id, segId, {
+      english: "Updated segment text.",
+      chinese: "更新后的片段译文。",
+      expected_segments_revision: localClassroom.segments_revision,
+    });
+    localClassroom = {
+      ...localClassroom,
+      segments_revision: segPatch.segments_revision,
+    };
+
+    // Release first PATCH and wait for both queued renames to settle
+    releaseFirstPatch();
+    await Promise.all([p1, p2]);
+
+    assert.equal(errors.length, 0);
+    assert.deepEqual(sentRevisions, [0, 1]);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_1: "Prof. Lin",
+      speaker_2: "TA Alex",
+    });
+    assert.equal(localClassroom.speaker_labels_revision, 2);
+    // Neither revision, segments_revision, nor notes were rewound
+    assert.equal(localClassroom.revision, 1);
+    assert.equal(localClassroom.segments_revision, segPatch.segments_revision);
+    assert.equal(localClassroom.notes, "Concurrent notes during rename");
+
+    const fromDb = await store.readClassroom(owner, room.id);
+    assert.deepEqual(fromDb.classroom.speaker_labels, {
+      speaker_1: "Prof. Lin",
+      speaker_2: "TA Alex",
+    });
+    assert.equal(fromDb.classroom.speaker_labels_revision, 2);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("failed speaker rename rolls back only the failed speakerId key, preserves concurrent notes/segments revisions, and respects newer local edits", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-rollback";
+    const room = await store.createClassroom(owner, "Targeted Rollback");
+    const segId = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segId,
+        offset_ms: 1000,
+        english: "Original transcript line.",
+        chinese: "原始转写行。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+    await store.saveSpeakerLabels(owner, room.id, { speaker_1: "Prof. Original" }, 0);
+
+    let localClassroom = (await store.readClassroom(owner, room.id)).classroom;
+    const queue = new types.SpeakerLabelRenameQueue();
+    const errors = [];
+
+    const applyUpdate = (id, update) => {
+      if (localClassroom.id !== id) return;
+      localClassroom = {
+        ...localClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    // Case 1: Single failed rename while concurrent notes + segment saves complete
+    let rejectRename;
+    const failedTask = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Transient Bad Name",
+      getClassroom: () => localClassroom,
+      sendPatch: () =>
+        new Promise((_, reject) => {
+          rejectRename = reject;
+        }),
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    // While rename is in flight, notes and segment updates complete
+    const notesRes = await store.saveNotes(
+      owner,
+      room.id,
+      "Important live notes",
+      localClassroom.revision,
+    );
+    localClassroom = {
+      ...localClassroom,
+      notes: notesRes.notes,
+      revision: notesRes.revision,
+    };
+
+    const segRes1 = await store.updateSegment(owner, room.id, segId, {
+      english: "Edited line v1.",
+      chinese: "编辑后的转写行 v1。",
+      expected_segments_revision: localClassroom.segments_revision,
+    });
+    localClassroom = {
+      ...localClassroom,
+      segments_revision: segRes1.segments_revision,
+    };
+
+    // Now fail the speaker rename
+    rejectRename(new Error("Simulated 500 server error"));
+    await failedTask;
+
+    assert.equal(errors.length, 1);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_1: "Prof. Original",
+    });
+    assert.equal(localClassroom.notes, "Important live notes");
+    assert.equal(localClassroom.revision, 1);
+    assert.equal(localClassroom.segments_revision, segRes1.segments_revision);
+
+    // Subsequent updateSegment and saveNotes succeed because revisions were not rewound
+    const segRes2 = await store.updateSegment(owner, room.id, segId, {
+      english: "Edited line v2.",
+      chinese: "编辑后的转写行 v2。",
+      expected_segments_revision: localClassroom.segments_revision,
+    });
+    assert.equal(segRes2.segments_revision, segRes1.segments_revision + 1);
+    const notesRes2 = await store.saveNotes(
+      owner,
+      room.id,
+      "Important live notes v2",
+      localClassroom.revision,
+    );
+    assert.equal(notesRes2.revision, 2);
+    localClassroom = {
+      ...localClassroom,
+      notes: notesRes2.notes,
+      revision: notesRes2.revision,
+      segments_revision: segRes2.segments_revision,
+    };
+
+    // Case 2: Superseded key is NOT rolled back when an earlier rename for the same speakerId fails
+    let failFirst;
+    const supersededTask1 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Draft 1",
+      getClassroom: () => localClassroom,
+      sendPatch: () =>
+        new Promise((_, reject) => {
+          failFirst = reject;
+        }),
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    const supersededTask2 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Final Prof",
+      getClassroom: () => localClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    failFirst(new Error("First attempt failed"));
+    await supersededTask1;
+    // Must NOT revert to "Prof. Original" because "Final Prof" superseded it
+    assert.equal(localClassroom.speaker_labels.speaker_1, "Final Prof");
+
+    await supersededTask2;
+    assert.equal(localClassroom.speaker_labels.speaker_1, "Final Prof");
+    assert.equal(localClassroom.speaker_labels_revision, 2);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("live and archive speaker rename handlers do not call syncNotesFromServer or overwrite classroom with stale snapshot", async () => {
+  const [liveSrc, archiveSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  const liveRenameStart = liveSrc.indexOf("const renameSpeakerLabel = useCallback(");
+  const liveRenameEnd = liveSrc.indexOf("return {", liveRenameStart);
+  assert.ok(liveRenameStart > 0 && liveRenameEnd > liveRenameStart);
+  const liveRenameBlock = liveSrc.slice(liveRenameStart, liveRenameEnd);
+  assert.doesNotMatch(liveRenameBlock, /syncNotesFromServer/);
+  assert.match(liveRenameBlock, /speaker_labels_revision/);
+
+  const archiveRenameStart = archiveSrc.indexOf(
+    "const handleRenameSpeaker = useCallback(",
+  );
+  const archiveRenameEnd = archiveSrc.indexOf(
+    "const handleApplySegmentOptimistic",
+    archiveRenameStart,
+  );
+  assert.ok(archiveRenameStart > 0 && archiveRenameEnd > archiveRenameStart);
+  const archiveRenameBlock = archiveSrc.slice(
+    archiveRenameStart,
+    archiveRenameEnd,
+  );
+  assert.doesNotMatch(archiveRenameBlock, /syncNotesFromServer/);
+  assert.doesNotMatch(archiveRenameBlock, /revisionRef\.current\s*=/);
+  assert.match(archiveRenameBlock, /speaker_labels_revision/);
+});
+
+test("readClassroomPoll detects speaker_labels_revision changes and falls back cleanly on unmigrated 0012 DBs", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-poll-speakers";
+    const room = await store.createClassroom(owner, "Poll Speaker Labels");
+    const initial = await store.readClassroom(owner, room.id, 0, 0);
+
+    const unchangedBefore = await store.readClassroomPoll(owner, room.id, {
+      revision: initial.classroom.revision,
+      segmentsRevision: initial.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: initial.classroom.speaker_labels_revision ?? 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(unchangedBefore, { unchanged: true });
+
+    // Another tab renames a speaker, bumping only speaker_labels_revision (notes revision stays 0)
+    await store.saveSpeakerLabels(owner, room.id, { speaker_1: "Dr. Lin" }, 0);
+
+    const changedPoll = await store.readClassroomPoll(owner, room.id, {
+      revision: initial.classroom.revision,
+      segmentsRevision: initial.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.equal("unchanged" in changedPoll, false);
+    assert.equal(changedPoll.classroom.speaker_labels_revision, 1);
+    assert.deepEqual(changedPoll.classroom.speaker_labels, {
+      speaker_1: "Dr. Lin",
+    });
+
+    // Once client updates known.speakerLabelsRevision to 1, poll returns unchanged again
+    const unchangedAfter = await store.readClassroomPoll(owner, room.id, {
+      revision: changedPoll.classroom.revision,
+      segmentsRevision: changedPoll.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: changedPoll.classroom.speaker_labels_revision ?? 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(unchangedAfter, { unchanged: true });
+  } finally {
+    sqlite.close();
+  }
+
+  // Unmigrated 0012 DB without speaker_labels_revision column must not crash in readClassroomPoll
+  const legacySqlite = new DatabaseSync(":memory:");
+  await applyMigrations(legacySqlite, "0012");
+  activeDb = createD1Adapter(legacySqlite);
+  try {
+    const owner = "u-poll-legacy";
+    const room = await store.createClassroom(owner, "Legacy Poll");
+    const poll = await store.readClassroomPoll(owner, room.id, {
+      revision: room.revision,
+      segmentsRevision: room.segments_revision ?? 0,
+      speakerLabelsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(poll, { unchanged: true });
+  } finally {
+    legacySqlite.close();
+  }
+});
+
+test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing latest speaker_labels and revision so retries and queued edits succeed", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-409-recover";
+    const room = await store.createClassroom(owner, "Cross-Tab 409 Recovery");
+    let tabAClassroom = (await store.readClassroom(owner, room.id)).classroom;
+
+    // Tab B renames speaker_2 on the server, bumping speaker_labels_revision 0 -> 1
+    const tabBSaved = await store.saveSpeakerLabels(
+      owner,
+      room.id,
+      { speaker_2: "Prof. Lee" },
+      0,
+    );
+    assert.equal(tabBSaved.speaker_labels_revision, 1);
+
+    const queue = new types.SpeakerLabelRenameQueue();
+    const errors = [];
+    let refreshCount = 0;
+
+    const applyUpdate = (id, update) => {
+      if (tabAClassroom.id !== id) return;
+      tabAClassroom = {
+        ...tabAClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    const refreshLatest = async (id) => {
+      refreshCount++;
+      const fresh = await store.readClassroom(owner, id, 0, 0);
+      return fresh.classroom;
+    };
+
+    // Tab A attempts to rename speaker_1 with stale revision 0 -> gets 409 -> refreshes to rev 1
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].status, 409);
+    assert.equal(refreshCount, 1);
+    assert.equal(tabAClassroom.speaker_labels_revision, 1);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_2: "Prof. Lee",
+    });
+
+    // Immediate retry from Tab A now uses refreshed revision 1 and preserves Tab B's label
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    assert.equal(errors.length, 1);
+    assert.equal(tabAClassroom.speaker_labels_revision, 2);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_1: "Alice",
+      speaker_2: "Prof. Lee",
+    });
+
+    // Another tab bumps revision 2 -> 3; Tab A queues two overlapping renames where first hits 409
+    await store.saveSpeakerLabels(
+      owner,
+      room.id,
+      { speaker_1: "Alice", speaker_2: "Prof. Lee", speaker_3: "Guest" },
+      2,
+    );
+    const p1 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice v2",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+    const p2 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_4",
+      displayName: "TA Kim",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+    await Promise.all([p1, p2]);
+
+    // p1 hit 409 and refreshed to rev 3; p2 automatically succeeded against rev 3 -> rev 4
+    assert.equal(errors.length, 2);
+    assert.equal(tabAClassroom.speaker_labels_revision, 4);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_1: "Alice",
+      speaker_2: "Prof. Lee",
+      speaker_3: "Guest",
+      speaker_4: "TA Kim",
+    });
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SpeakerLabelRenameQueue propagates rejection to callers when rejectOnError is true without deadlocking subsequent queued renames", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "user-queue-reject";
+    const room = await store.createClassroom(owner, "Queue Reject Room");
+    let localClassroom = (await store.readClassroom(owner, room.id)).classroom;
+    const queue = new types.SpeakerLabelRenameQueue();
+    const reportedErrors = [];
+
+    const applyUpdate = (id, update) => {
+      if (localClassroom.id !== id) return;
+      localClassroom = {
+        ...localClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    const serverError = Object.assign(new Error("Internal Server Error"), {
+      status: 500,
+    });
+    const failedPromise = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Dr. Chen",
+      getClassroom: () => localClassroom,
+      sendPatch: async () => {
+        throw serverError;
+      },
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+
+    const retryPromise = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_2",
+      displayName: "TA Wang",
+      getClassroom: () => localClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+
+    await assert.rejects(failedPromise, (err) => err === serverError);
+    await retryPromise;
+
+    assert.equal(reportedErrors.length, 1);
+    assert.equal(reportedErrors[0], serverError);
+    assert.equal(localClassroom.speaker_labels_revision, 1);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_2: "TA Wang",
+    });
+    assert.equal(queue.hasPending(room.id), false);
+
+    // Follow-up retry for speaker_1 after failure also succeeds
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Dr. Chen",
+      getClassroom: () => localClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+    assert.equal(localClassroom.speaker_labels_revision, 2);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_1: "Dr. Chen",
+      speaker_2: "TA Wang",
+    });
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("onConflictLoaded preserves in-flight optimistic speaker renames and records page keeps setData updaters pure", async () => {
+  const { types } = await loadModules();
+  const localClassroom = {
+    id: "room-1",
+    title: "Lecture 1",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Local draft",
+    revision: 1,
+    segments_revision: 5,
+    speaker_labels: { speaker_1: "Optimistic Prof" },
+    speaker_labels_revision: 1,
+  };
+  const serverLatest = {
+    id: "room-1",
+    title: "Lecture 1",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Server notes from conflict",
+    revision: 2,
+    segments_revision: 3,
+    speaker_labels: { speaker_1: "Old Server Prof" },
+    speaker_labels_revision: 1,
+  };
+
+  // When a speaker rename is in flight (hasPending = true), optimistic speaker_labels must be preserved
+  const mergedWhilePending = types.mergeClassroomPreservingSpeakers(
+    localClassroom,
+    serverLatest,
+    true,
+  );
+  assert.deepEqual(mergedWhilePending.speaker_labels, {
+    speaker_1: "Optimistic Prof",
+  });
+  assert.equal(mergedWhilePending.notes, "Server notes from conflict");
+  assert.equal(mergedWhilePending.revision, 2);
+  assert.equal(mergedWhilePending.segments_revision, 5);
+
+  // When idle (hasPending = false) and server has newer revision, server speaker_labels are adopted
+  const mergedWhenIdle = types.mergeClassroomPreservingSpeakers(
+    localClassroom,
+    { ...serverLatest, speaker_labels_revision: 2 },
+    false,
+  );
+  assert.deepEqual(mergedWhenIdle.speaker_labels, {
+    speaker_1: "Old Server Prof",
+  });
+  assert.equal(mergedWhenIdle.speaker_labels_revision, 2);
+
+  // Structural verification of hooks/use-classroom.ts and app/records/[id]/page.tsx
+  const [liveSrc, archiveSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  // Both onConflictLoaded handlers must check hasPending and merge speakers safely
+  const liveConflictStart = liveSrc.indexOf("onConflictLoaded:");
+  const liveConflictBlock = liveSrc.slice(
+    liveConflictStart,
+    liveSrc.indexOf("});", liveConflictStart),
+  );
+  assert.match(liveConflictBlock, /hasPending/);
+  assert.match(liveConflictBlock, /mergeClassroomPreservingSpeakers/);
+
+  const archiveNotesStart = archiveSrc.indexOf("const notes = useNotesAutosave({");
+  const archiveNotesEnd = archiveSrc.indexOf("const {", archiveNotesStart);
+  const archiveNotesBlock = archiveSrc.slice(archiveNotesStart, archiveNotesEnd);
+  const archiveConflictBlock = archiveNotesBlock.slice(
+    archiveNotesBlock.indexOf("onConflictLoaded:"),
+  );
+  assert.match(archiveConflictBlock, /hasPending/);
+  assert.match(archiveConflictBlock, /mergeClassroomPreservingSpeakers/);
+
+  // No ref mutations or syncClassroom side effects inside setData((prev) => ...) updaters
+  for (const snippet of [
+    archiveNotesBlock,
+    archiveSrc.slice(
+      archiveSrc.indexOf("onRenamed={(updated) => {"),
+      archiveSrc.indexOf("<h1>{data.classroom.title}</h1>"),
+    ),
+  ]) {
+    const updaterMatches = snippet.match(/setData\(\(prev\)\s*=>\s*\{[\s\S]*?\}\);/g) ?? [];
+    assert.ok(updaterMatches.length > 0, "expected setData updater blocks");
+    for (const updater of updaterMatches) {
+      assert.doesNotMatch(updater, /speakerLabelsRevisionRef\.current\s*=/);
+      assert.doesNotMatch(updater, /syncClassroom\(/);
+    }
+  }
+
+  // Live polling must pass speakerLabelsRevision and handle speaker_labels_revision updates
+  const pollStart = liveSrc.indexOf("return startClassroomPolling({");
+  const pollEnd = liveSrc.indexOf("function hasActiveClassroomBlockingPendingSaves", pollStart);
+  const pollBlock = liveSrc.slice(pollStart, pollEnd);
+  assert.match(pollBlock, /speakerLabelsRevision:/);
+  assert.match(pollBlock, /speaker_labels_revision/);
 });
 
 test("speaker ID contract is unified around lib/classroom-types.ts with no duplicate speaker regex", async () => {

@@ -5226,6 +5226,7 @@ details summary {
   flex-direction: column;
   gap: 3px;
   max-height: 168px;
+  padding: 3px;
   overflow-y: auto;
 }
 .speaker-popover-option {
