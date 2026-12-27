@@ -8,14 +8,13 @@ import {
   readSummaryTemplatePreferences,
   resolveActiveTemplateSelection,
   saveSummaryTemplatePreferences,
+  SUMMARY_TEMPLATES_CHANGED_EVENT,
   SUMMARY_TEMPLATES_STORAGE_KEY,
   validateCustomTemplateDraft,
   type CustomSummaryTemplate,
   type CustomSummaryTemplateInput,
   type SummaryTemplatePreferences,
 } from "@/lib/summary-templates";
-
-const SUMMARY_TEMPLATES_CHANGED_EVENT = "lectureflow:summary-templates-changed";
 
 function readBrowserPreferences(): SummaryTemplatePreferences {
   if (typeof localStorage === "undefined") {
@@ -24,12 +23,39 @@ function readBrowserPreferences(): SummaryTemplatePreferences {
   return readSummaryTemplatePreferences(localStorage);
 }
 
-function persistBrowserPreferences(next: SummaryTemplatePreferences): void {
-  if (typeof localStorage === "undefined") return;
+function formatStorageWriteError(err: unknown): string {
+  const errObj = err as { name?: unknown; code?: unknown; message?: unknown } | null;
+  const name = typeof errObj?.name === "string" ? errObj.name : "";
+  const code = typeof errObj?.code === "number" ? errObj.code : null;
+  const message = typeof errObj?.message === "string" ? errObj.message : "";
+  if (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    code === 22 ||
+    code === 1014 ||
+    /quota/i.test(message)
+  ) {
+    return "浏览器本地存储空间已满，无法保存模板更改。请清理浏览器存储空间或删除部分旧模板后重试。";
+  }
+  return "无法写入浏览器本地存储（可能处于隐私模式或存储受限），模板更改未保存。";
+}
+
+function persistBrowserPreferences(
+  next: SummaryTemplatePreferences,
+): { ok: true } | { ok: false; error: string } {
+  if (typeof localStorage === "undefined") {
+    return {
+      ok: false,
+      error: "当前浏览器环境不支持本地存储，模板更改未保存。",
+    };
+  }
   try {
     saveSummaryTemplatePreferences(localStorage, next);
-  } catch {
-    // Ignore storage quota / privacy mode write failures.
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatStorageWriteError(err),
+    };
   }
   if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
     try {
@@ -38,6 +64,7 @@ function persistBrowserPreferences(next: SummaryTemplatePreferences): void {
       // Ignore synthetic test window environments without dispatchEvent.
     }
   }
+  return { ok: true };
 }
 
 export function useSummaryTemplates() {
@@ -68,25 +95,45 @@ export function useSummaryTemplates() {
     };
   }, []);
 
-  const selectTemplate = useCallback((templateId: string) => {
-    const current = readBrowserPreferences();
-    const next: SummaryTemplatePreferences = {
-      ...current,
-      selectedTemplateId: templateId,
-    };
-    persistBrowserPreferences(next);
-    setPrefs(readBrowserPreferences());
-  }, []);
+  const selectTemplate = useCallback(
+    (templateId: string): { ok: true } | { ok: false; error: string } => {
+      const current = readBrowserPreferences();
+      const next: SummaryTemplatePreferences = {
+        ...current,
+        selectedTemplateId: templateId,
+      };
+      const persisted = persistBrowserPreferences(next);
+      if (persisted.ok) {
+        setPrefs(readBrowserPreferences());
+        return { ok: true };
+      }
+      setPrefs(next);
+      return persisted;
+    },
+    [],
+  );
 
   const saveCustomTemplate = useCallback(
     (
       draft: CustomSummaryTemplateInput,
       editingId?: string | null,
-    ): { ok: true; template: CustomSummaryTemplate } | { ok: false; error: string } => {
+    ):
+      | { ok: true; template: CustomSummaryTemplate }
+      | { ok: false; error: string } => {
       const current = readBrowserPreferences();
-      const isEditing = Boolean(
-        editingId && current.customTemplates.some((item) => item.id === editingId),
+      const exists = Boolean(
+        editingId &&
+          current.customTemplates.some((item) => item.id === editingId),
       );
+      if (editingId && !exists) {
+        setPrefs(current);
+        return {
+          ok: false,
+          error:
+            "该自定义模板已在其他标签页中被删除，无法保存修改。请关闭弹窗或新建模板。",
+        };
+      }
+      const isEditing = Boolean(editingId && exists);
       const validated = validateCustomTemplateDraft(
         draft,
         current.customTemplates.length,
@@ -110,29 +157,39 @@ export function useSummaryTemplates() {
         selectedTemplateId: id,
         customTemplates,
       };
-      persistBrowserPreferences(next);
+      const persisted = persistBrowserPreferences(next);
+      if (!persisted.ok) {
+        return persisted;
+      }
       setPrefs(next);
       return { ok: true, template: saved };
     },
     [],
   );
 
-  const deleteCustomTemplate = useCallback((templateId: string) => {
-    const current = readBrowserPreferences();
-    const customTemplates = current.customTemplates.filter(
-      (item) => item.id !== templateId,
-    );
-    const selectedTemplateId =
-      current.selectedTemplateId === templateId
-        ? defaultSummaryTemplatePreferences().selectedTemplateId
-        : current.selectedTemplateId;
-    const next: SummaryTemplatePreferences = {
-      selectedTemplateId,
-      customTemplates,
-    };
-    persistBrowserPreferences(next);
-    setPrefs(next);
-  }, []);
+  const deleteCustomTemplate = useCallback(
+    (templateId: string): { ok: true } | { ok: false; error: string } => {
+      const current = readBrowserPreferences();
+      const customTemplates = current.customTemplates.filter(
+        (item) => item.id !== templateId,
+      );
+      const selectedTemplateId =
+        current.selectedTemplateId === templateId
+          ? defaultSummaryTemplatePreferences().selectedTemplateId
+          : current.selectedTemplateId;
+      const next: SummaryTemplatePreferences = {
+        selectedTemplateId,
+        customTemplates,
+      };
+      const persisted = persistBrowserPreferences(next);
+      if (!persisted.ok) {
+        return persisted;
+      }
+      setPrefs(next);
+      return { ok: true };
+    },
+    [],
+  );
 
   const selectedTemplate = useMemo(
     () => findSelectedSummaryTemplate(prefs),

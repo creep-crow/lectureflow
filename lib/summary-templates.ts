@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const SUMMARY_TEMPLATES_STORAGE_KEY = "lectureflow.summary-templates.v1";
+export const SUMMARY_TEMPLATES_CHANGED_EVENT =
+  "lectureflow:summary-templates-changed";
 export const DEFAULT_SUMMARY_TEMPLATE_ID = "default-lecture" as const;
 
 export const MAX_CUSTOM_TEMPLATES = 12;
@@ -182,7 +184,7 @@ const SINGLE_LINE_CONTROL_RE = /[\r\n\u0000-\u001f\u007f]/;
 const MULTILINE_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 function normalizeSingleLineText(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
+  return value.replace(/[ \u00a0\u3000]+/g, " ").trim();
 }
 
 function normalizeMultiLineText(value: string): string {
@@ -221,15 +223,15 @@ export const builtInSummaryTemplateIdSchema = z.enum(
 const singleLineField = (maxLength: number, label: string) =>
   z
     .string()
-    .transform((value) => value.trim())
+    .refine(
+      (value) => !SINGLE_LINE_CONTROL_RE.test(value),
+      `${label}不能包含换行或控制字符。`,
+    )
+    .transform((value) => normalizeSingleLineText(value))
     .refine((value) => value.length > 0, `${label}不能为空。`)
     .refine(
       (value) => value.length <= maxLength,
       `${label}不能超过 ${maxLength} 个字符。`,
-    )
-    .refine(
-      (value) => !SINGLE_LINE_CONTROL_RE.test(value),
-      `${label}不能包含换行或控制字符。`,
     );
 
 const optionalMultiLineField = (maxLength: number, label: string) =>
@@ -452,6 +454,12 @@ export function resolveActiveTemplateSelection(
     };
   }
   return { templateId: DEFAULT_SUMMARY_TEMPLATE_ID };
+}
+
+export function readActiveSummaryTemplateSelection(
+  storage: StorageAccess,
+): SummaryTemplateSelection {
+  return resolveActiveTemplateSelection(readSummaryTemplatePreferences(storage));
 }
 
 export function findSelectedSummaryTemplate(

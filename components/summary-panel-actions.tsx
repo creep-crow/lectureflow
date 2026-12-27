@@ -227,7 +227,11 @@ export function SummaryActionControls({
 
   const handleDeleteTemplate = () => {
     if (!editingId) return;
-    templates.deleteCustomTemplate(editingId);
+    const result = templates.deleteCustomTemplate(editingId);
+    if (!result.ok) {
+      setEditorError(result.error);
+      return;
+    }
     setEditorOpen(false);
     setEditorError(null);
   };
