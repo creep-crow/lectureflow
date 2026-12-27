@@ -900,11 +900,18 @@ export function useClassroom() {
             }
           },
           onAck: async (item) => {
-            await journal.ackPending(
-              item.classroomId,
-              item.segment.id,
-              item.version,
-            );
+            try {
+              await journal.ackPending(
+                item.classroomId,
+                item.segment.id,
+                item.version,
+              );
+            } catch (error) {
+              console.warn(
+                "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                error,
+              );
+            }
             if (queue.current.get(item.segment.id)?.version === item.version) {
               queue.current.delete(item.segment.id);
             }
