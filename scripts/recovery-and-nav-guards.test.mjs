@@ -775,6 +775,7 @@ async function loadRecordsMediaImportForGuardTest() {
   const demuxerUrl = asModule(await compileTs("../lib/media-demuxer.ts"));
   const decodeEngineUrl = asModule(
     await compileTs("../lib/media-decode-engine.ts", [
+      ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "./media-demuxer"', `from ${JSON.stringify(demuxerUrl)}`],
       ['from "./media-stream-processor"', `from ${JSON.stringify(streamProcessorUrl)}`],
     ]),

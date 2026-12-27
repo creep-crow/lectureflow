@@ -56,6 +56,10 @@ const streamProcessorUrl = asModule(
 const demuxerUrl = asModule(await compile("../lib/media-demuxer.ts"));
 const decodeEngineUrl = asModule(
   (await compile("../lib/media-decode-engine.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace('from "./media-demuxer"', "from " + JSON.stringify(demuxerUrl))
     .replace(
       'from "./media-stream-processor"',

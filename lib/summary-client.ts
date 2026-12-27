@@ -1,3 +1,4 @@
+import { createAbortError, isAbortError } from "./abortable-sleep";
 import {
   API_TIMEOUT_MESSAGE,
   ApiError,
@@ -47,26 +48,17 @@ export function hasConfiguredSummaryKey(
   }
 }
 
-function createAbortError(): Error {
-  const err = new Error("已取消生成课堂总结。");
-  err.name = "AbortError";
-  return err;
-}
+const SUMMARY_ABORT_MESSAGE = "已取消生成课堂总结。";
 
 function createSummaryAbortError(
   signal: AbortSignal | null | undefined,
 ): Error {
   return isTimeoutAbortSignal(signal)
     ? new ApiError(0, API_TIMEOUT_MESSAGE)
-    : createAbortError();
+    : createAbortError(SUMMARY_ABORT_MESSAGE);
 }
 
-export function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === "AbortError" || error.name === "CanceledError")
-  );
-}
+export { isAbortError };
 
 export interface SummarizeClassroomOptions {
   classroomId: string;
@@ -134,7 +126,7 @@ export async function summarizeClassroom({
           throw new ApiError(0, API_TIMEOUT_MESSAGE);
         }
         if (isAbortError(error)) {
-          throw createAbortError();
+          throw createAbortError(SUMMARY_ABORT_MESSAGE);
         }
       }
       if (data?.analysis) return data.analysis;
@@ -165,7 +157,7 @@ export async function summarizeClassroom({
         throw new ApiError(0, API_TIMEOUT_MESSAGE);
       }
       if (isAbortError(error)) {
-        throw createAbortError();
+        throw createAbortError(SUMMARY_ABORT_MESSAGE);
       }
       throw new ApiError(502, "生成课堂总结中断，请重试。");
     }

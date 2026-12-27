@@ -907,6 +907,10 @@ async function mountUseClassroom({
   const realDemuxerUrl = asModule(await compileTs("../lib/media-demuxer.ts"));
   const realDecodeEngineUrl = asModule(
     (await compileTs("../lib/media-decode-engine.ts"))
+      .replace(
+        'from "./abortable-sleep"',
+        `from ${JSON.stringify(abortableSleepUrl)}`,
+      )
       .replace('from "./media-demuxer"', `from ${JSON.stringify(realDemuxerUrl)}`)
       .replace(
         'from "./media-stream-processor"',

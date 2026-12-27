@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./abortable-sleep";
 import {
   formatTime,
   type Classroom,
@@ -201,13 +202,7 @@ export function extractSummaryTitleAndContent(
   };
 }
 
-function throwIfAborted(signal?: AbortSignal) {
-  if (signal?.aborted) {
-    const err = new Error("已取消生成课堂总结。");
-    err.name = "AbortError";
-    throw err;
-  }
-}
+const SUMMARY_ABORT_MESSAGE = "已取消生成课堂总结。";
 
 export interface GenerateSummaryOptions {
   classroom: Pick<Classroom, "id" | "title" | "notes">;
@@ -253,7 +248,7 @@ export async function generateClassroomSummary(
     fetchFn = translationFetch,
   } = options;
 
-  throwIfAborted(signal);
+  throwIfAborted(signal, SUMMARY_ABORT_MESSAGE);
 
   const entries = formatTranscriptEntries(segments);
   const fullTranscript = entries.map((e) => e.text).join("\n\n");
@@ -269,7 +264,7 @@ export async function generateClassroomSummary(
     chunkIndex?: number,
     chunkTotal?: number,
   ): Promise<string> => {
-    throwIfAborted(signal);
+    throwIfAborted(signal, SUMMARY_ABORT_MESSAGE);
     progress?.({
       type: "progress",
       characters: 0,
@@ -308,7 +303,7 @@ export async function generateClassroomSummary(
       signal,
       transport,
     );
-    throwIfAborted(signal);
+    throwIfAborted(signal, SUMMARY_ABORT_MESSAGE);
     const { text, usage } = completionResult(data);
     totalUsage = mergeTokenUsage(totalUsage, usage);
     return text.trim();
@@ -330,7 +325,7 @@ export async function generateClassroomSummary(
   const chunks = chunkTranscriptEntries(entries, chunkTargetChars);
   const chunkSummaries: string[] = [];
   for (let i = 0; i < chunks.length; i++) {
-    throwIfAborted(signal);
+    throwIfAborted(signal, SUMMARY_ABORT_MESSAGE);
     const chunkSummary = await callLlm(
       CHUNK_SUMMARY_SYSTEM_PROMPT,
       buildChunkUserPrompt(classroom.title, chunks[i], i + 1, chunks.length),
@@ -341,7 +336,7 @@ export async function generateClassroomSummary(
     chunkSummaries.push(chunkSummary);
   }
 
-  throwIfAborted(signal);
+  throwIfAborted(signal, SUMMARY_ABORT_MESSAGE);
   const raw = await callLlm(
     SYNTHESIS_SYSTEM_PROMPT,
     buildSynthesisUserPrompt(classroom.title, chunkSummaries, safeNotes),

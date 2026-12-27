@@ -1,4 +1,4 @@
-import { sleepOrThrowAbort } from "./abortable-sleep";
+import { createAbortError, sleepOrThrowAbort } from "./abortable-sleep";
 import {
   formatSpeakerDisplayName,
   formatTime,
@@ -185,12 +185,6 @@ export function isTimeoutAbortSignal(
     (signal?.reason as { name?: unknown } | null | undefined)?.name ===
       "TimeoutError"
   );
-}
-
-function createAbortError(): Error {
-  const err = new Error("请求已取消。");
-  err.name = "AbortError";
-  return err;
 }
 
 export function createCallerAbortError(
@@ -508,7 +502,7 @@ export async function readFullClassroom(
         }
         const delay = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
         try {
-          await sleepOrThrowAbort(delay, signal, createAbortError);
+          await sleepOrThrowAbort(delay, signal);
         } catch (abortErr) {
           const partial = makePartial();
           if (partial && abortErr instanceof Error) {

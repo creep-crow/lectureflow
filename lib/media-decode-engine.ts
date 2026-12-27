@@ -1,3 +1,4 @@
+import { createAbortError, isAbortError } from "./abortable-sleep";
 import {
   demuxWavMonoFloat32Stream,
   openStreamingPacketDemuxer,
@@ -81,20 +82,7 @@ export type StreamingDecodeOptions = {
   EncodedAudioChunkCtor?: EncodedAudioChunkCtorLike;
 };
 
-function createAbortErr(): Error {
-  const err = new Error("已取消导入。");
-  err.name = "AbortError";
-  return err;
-}
-
-function isAbortErrorLike(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    "name" in err &&
-    (err as { name?: unknown }).name === "AbortError"
-  );
-}
+const IMPORT_ABORT_MESSAGE = "已取消导入。";
 
 function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
@@ -138,7 +126,7 @@ export async function* runStreamingDecode(
     formatDuration,
   } = options;
 
-  if (signal?.aborted) throw createAbortErr();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   const chunker = new BoundedPcmChunker({
     sampleRate: targetSampleRate,
@@ -171,15 +159,15 @@ export async function* runStreamingDecode(
         wavHeader,
         signal,
       )) {
-        if (signal?.aborted) throw createAbortErr();
+        if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
         const resampled = resampler.process(monoFrame);
         const ready = chunker.pushFloat32(resampled);
         for (const chunk of ready) {
-          if (signal?.aborted) throw createAbortErr();
+          if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
           yield chunk;
         }
       }
-      if (signal?.aborted) throw createAbortErr();
+      if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
       const tailResampled = resampler.flush();
       for (const chunk of chunker.pushFloat32(tailResampled)) {
         yield chunk;
@@ -362,7 +350,7 @@ export async function* runStreamingDecode(
     const packetStream = demuxer.packets(signal);
 
     for await (const packet of packetStream) {
-      if (signal?.aborted) throw createAbortErr();
+      if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
       if (decodeError) throw decodeError;
 
       const encoded = new ChunkCtor({
@@ -382,7 +370,7 @@ export async function* runStreamingDecode(
           typeof decoder.decodeQueueSize === "number" &&
           decoder.decodeQueueSize >= MAX_QUEUE_PACKETS
         ) {
-          if (signal?.aborted) throw createAbortErr();
+          if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
           if (decodeError) throw decodeError;
           if (decoder.state === "closed") break;
           await waitForQueueProgress();
@@ -394,21 +382,21 @@ export async function* runStreamingDecode(
 
       if (decodeError) throw decodeError;
       while (readyChunks.length > 0) {
-        if (signal?.aborted) throw createAbortErr();
+        if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
         const nextChunk = readyChunks.shift()!;
         emittedAnyChunk = true;
         yield nextChunk;
       }
     }
 
-    if (signal?.aborted) throw createAbortErr();
+    if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
     if (decodeError) throw decodeError;
 
     if (decoder.state !== "closed") {
       await decoder.flush();
     }
     if (decodeError) throw decodeError;
-    if (signal?.aborted) throw createAbortErr();
+    if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
     while (readyChunks.length > 0) {
       const nextChunk = readyChunks.shift()!;
@@ -435,7 +423,7 @@ export async function* runStreamingDecode(
     }
   } catch (err) {
     if (signal?.aborted) {
-      throw createAbortErr();
+      throw createAbortError(IMPORT_ABORT_MESSAGE);
     }
     const effectiveError = decodeError ?? err;
     if (
@@ -448,7 +436,7 @@ export async function* runStreamingDecode(
         getErrorMessage(effectiveError, "WebCodecs decode failed."),
       );
     }
-    if (emittedAnyChunk && isAbortErrorLike(effectiveError)) {
+    if (emittedAnyChunk && isAbortError(effectiveError)) {
       throw new Error(
         getErrorMessage(effectiveError, "WebCodecs decode failed."),
       );

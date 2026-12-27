@@ -19,9 +19,14 @@ async function compileTs(relPath) {
   }).outputText;
 }
 
-const { sleepWithAbort, sleepUntilAbort, sleepOrThrowAbort } = await import(
-  asModule(await compileTs("../lib/abortable-sleep.ts"))
-);
+const {
+  createAbortError,
+  isAbortError,
+  throwIfAborted,
+  sleepWithAbort,
+  sleepUntilAbort,
+  sleepOrThrowAbort,
+} = await import(asModule(await compileTs("../lib/abortable-sleep.ts")));
 
 function createTrackedSignal() {
   const listeners = new Set();
@@ -242,4 +247,103 @@ test("sleepOrThrowAbort rejects with custom AbortError on mid-wait abort and res
   timers.fire(1);
   assert.equal(await completedSleep, undefined);
   assert.equal(completing.listenerCount, 0);
+});
+
+test("createAbortError creates standard AbortError with default and custom localized messages", () => {
+  const defaultErr = createAbortError();
+  assert.ok(defaultErr instanceof Error);
+  assert.equal(defaultErr.name, "AbortError");
+  assert.equal(defaultErr.message, "请求已取消。");
+
+  const importErr = createAbortError("已取消导入。");
+  assert.ok(importErr instanceof Error);
+  assert.equal(importErr.name, "AbortError");
+  assert.equal(importErr.message, "已取消导入。");
+
+  const summaryErr = createAbortError("已取消生成课堂总结。");
+  assert.ok(summaryErr instanceof Error);
+  assert.equal(summaryErr.name, "AbortError");
+  assert.equal(summaryErr.message, "已取消生成课堂总结。");
+});
+
+test("isAbortError matches AbortError and CanceledError across Errors, DOMExceptions, and plain objects", () => {
+  assert.equal(isAbortError(createAbortError()), true);
+
+  const canceled = new Error("canceled");
+  canceled.name = "CanceledError";
+  assert.equal(isAbortError(canceled), true);
+
+  assert.equal(isAbortError({ name: "AbortError" }), true);
+  assert.equal(isAbortError({ name: "CanceledError" }), true);
+  assert.equal(
+    isAbortError(new DOMException("The operation was aborted.", "AbortError")),
+    true,
+  );
+  const nullProto = Object.create(null);
+  nullProto.name = "AbortError";
+  assert.equal(isAbortError(nullProto), true);
+
+  const timeoutErr = new Error("timed out");
+  timeoutErr.name = "TimeoutError";
+  assert.equal(isAbortError(timeoutErr), false);
+  assert.equal(isAbortError(new Error("boom")), false);
+  assert.equal(isAbortError({ name: "OtherError" }), false);
+  assert.equal(isAbortError({}), false);
+  assert.equal(isAbortError(null), false);
+  assert.equal(isAbortError(undefined), false);
+  assert.equal(isAbortError("AbortError"), false);
+  assert.equal(isAbortError(42), false);
+});
+
+test("throwIfAborted is a no-op when not aborted and throws AbortError when aborted", () => {
+  assert.doesNotThrow(() => throwIfAborted(undefined));
+  assert.doesNotThrow(() => throwIfAborted(null));
+
+  const controller = new AbortController();
+  assert.doesNotThrow(() => throwIfAborted(controller.signal));
+
+  controller.abort();
+  assert.throws(
+    () => throwIfAborted(controller.signal),
+    (err) =>
+      err instanceof Error &&
+      err.name === "AbortError" &&
+      err.message === "请求已取消。",
+  );
+  assert.throws(
+    () => throwIfAborted(controller.signal, "已取消生成课堂总结。"),
+    (err) =>
+      err instanceof Error &&
+      err.name === "AbortError" &&
+      err.message === "已取消生成课堂总结。",
+  );
+});
+
+test("sleepOrThrowAbort defaults to createAbortError when factory callback is omitted", async (t) => {
+  const timers = withMockTimers(t);
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => sleepOrThrowAbort(100, preAborted.signal),
+    (err) =>
+      err instanceof Error &&
+      err.name === "AbortError" &&
+      err.message === "请求已取消。",
+  );
+  assert.equal(timers.scheduled.length, 0);
+
+  const midWait = createTrackedSignal();
+  const pending = sleepOrThrowAbort(200, midWait.signal);
+  assert.equal(timers.scheduled.length, 1);
+  midWait.abort();
+  await assert.rejects(
+    () => pending,
+    (err) =>
+      err instanceof Error &&
+      err.name === "AbortError" &&
+      err.message === "请求已取消。",
+  );
+  assert.deepEqual(timers.cleared, [timers.scheduled[0].id]);
+  assert.equal(midWait.listenerCount, 0);
 });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { throwIfAborted } from "@/lib/abortable-sleep";
 import {
   body,
   handle,
@@ -66,11 +67,7 @@ export const POST = (
         progress,
         signal,
       });
-      if (signal?.aborted) {
-        const err = new Error("已取消生成课堂总结。");
-        err.name = "AbortError";
-        throw err;
-      }
+      throwIfAborted(signal, "已取消生成课堂总结。");
       if (!generated.content.trim()) {
         throw new HttpError(
           502,

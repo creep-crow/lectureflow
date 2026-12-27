@@ -1,3 +1,4 @@
+import { createAbortError } from "./abortable-sleep";
 import {
   WebCodecsUnsupportedError,
   runStreamingDecode,
@@ -39,9 +40,7 @@ let pendingCredits = 0;
 
 function waitForPullCredit(signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
-    const err = new Error("已取消导入。");
-    err.name = "AbortError";
-    return Promise.reject(err);
+    return Promise.reject(createAbortError("已取消导入。"));
   }
   if (pendingCredits > 0) {
     pendingCredits--;
@@ -50,9 +49,7 @@ function waitForPullCredit(signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       waitingForNext = null;
-      const err = new Error("已取消导入。");
-      err.name = "AbortError";
-      reject(err);
+      reject(createAbortError("已取消导入。"));
     };
     waitingForNext = () => {
       signal.removeEventListener("abort", onAbort);

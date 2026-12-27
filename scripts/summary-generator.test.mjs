@@ -35,6 +35,7 @@ const serverStubUrl = asModule(`
   export async function upstream(r) { if (!r.ok) throw new HttpError(502, "upstream"); }
 `);
 
+const abortableSleepUrl = asModule(await compileTs("lib/abortable-sleep.ts"));
 const classroomTypesUrl = asModule(await compileTs("lib/classroom-types.ts"));
 const semanticTranslationUrl = asModule(
   (await compileTs("lib/semantic-translation.ts")).replace(
@@ -68,6 +69,10 @@ const translationProviderUrl = asModule(
 const summaryGeneratorUrl = asModule(
   (await compileTs("lib/summary-generator.ts"))
     .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
+    .replace(
       'from "./classroom-types"',
       "from " + JSON.stringify(classroomTypesUrl),
     )
@@ -93,7 +98,6 @@ const summaryGeneratorUrl = asModule(
     ),
 );
 
-const abortableSleepUrl = asModule(await compileTs("lib/abortable-sleep.ts"));
 const classroomPollingUrl = asModule(
   await compileTs("lib/classroom-polling.ts"),
 );
@@ -124,6 +128,10 @@ const connectionPreferencesUrl = asModule(
 );
 const summaryClientUrl = asModule(
   (await compileTs("lib/summary-client.ts"))
+    .replace(
+      'from "./abortable-sleep"',
+      "from " + JSON.stringify(abortableSleepUrl),
+    )
     .replace(
       'from "./classroom-client"',
       "from " + JSON.stringify(classroomClientUrl),

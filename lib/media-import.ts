@@ -1,4 +1,8 @@
-import { sleepOrThrowAbort } from "./abortable-sleep";
+import {
+  createAbortError,
+  isAbortError,
+  sleepOrThrowAbort,
+} from "./abortable-sleep";
 import { api } from "./classroom-client";
 import {
   formatPreviousTranscript,
@@ -40,6 +44,7 @@ export {
   StreamingResampler,
   WebCodecsUnsupportedError,
   estimateChunkCount,
+  isAbortError,
   probeMediaDuration,
   type AudioDecoderCtorLike,
   type EncodedAudioChunkCtorLike,
@@ -206,20 +211,7 @@ export function float32ToInt16Pcm(samples: Float32Array): Uint8Array {
   return float32ToInt16PcmBytes(samples);
 }
 
-function createAbortError(message = "已取消导入。"): Error {
-  const err = new Error(message);
-  err.name = "AbortError";
-  return err;
-}
-
-export function isAbortError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    (error as { name?: unknown }).name === "AbortError"
-  );
-}
+const IMPORT_ABORT_MESSAGE = "已取消导入。";
 
 export function isMediaMemoryError(error: unknown): boolean {
   if (error instanceof RangeError) return true;
@@ -311,7 +303,7 @@ async function decodeAndRenderWithWebAudio(
     disableHtmlAudioFallback,
   } = options;
 
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   const validation = validateMediaFile(file);
   if (!validation.ok) {
@@ -322,7 +314,7 @@ async function decodeAndRenderWithWebAudio(
   const probed =
     options.probed ??
     (await probeMediaDuration(file, { signal, disableHtmlAudioFallback }));
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   const hasReliableDuration =
     probed.durationSeconds !== undefined &&
@@ -422,7 +414,7 @@ async function decodeAndRenderWithWebAudio(
                 signal,
               })
           : null;
-      if (signal?.aborted) throw createAbortError();
+      if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
       if (bounds?.exceeded === "duration") {
         throw formatDurationLimitError(maxDurationSeconds, bounds.durationSeconds);
       }
@@ -443,7 +435,7 @@ async function decodeAndRenderWithWebAudio(
     rawBuffer = await file.arrayBuffer();
     if (signal?.aborted) {
       rawBuffer = null;
-      throw createAbortError();
+      throw createAbortError(IMPORT_ABORT_MESSAGE);
     }
 
     // Pass rawBuffer directly without duplicating via rawBuffer.slice(0).
@@ -471,7 +463,7 @@ async function decodeAndRenderWithWebAudio(
 
   if (signal?.aborted) {
     decoded = null;
-    throw createAbortError();
+    throw createAbortError(IMPORT_ABORT_MESSAGE);
   }
 
   const durationSeconds = decoded.duration;
@@ -515,7 +507,7 @@ async function decodeAndRenderWithWebAudio(
     throw new Error("音频重采样至 16 kHz 单声道时失败，请重试或换用较小文件。");
   }
 
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   return {
     mono: rendered.getChannelData(0),
@@ -633,7 +625,7 @@ async function* streamChunksFromWorker(
   },
 ): AsyncGenerator<MediaPcmChunk> {
   const { signal } = options;
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   let worker: Worker;
   try {
@@ -689,7 +681,7 @@ async function* streamChunksFromWorker(
 
   const onAbort = () => {
     terminateWorker();
-    pushError(createAbortError());
+    pushError(createAbortError(IMPORT_ABORT_MESSAGE));
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -714,7 +706,7 @@ async function* streamChunksFromWorker(
       return Promise.reject(err);
     }
     if (signal?.aborted) {
-      return Promise.reject(createAbortError());
+      return Promise.reject(createAbortError(IMPORT_ABORT_MESSAGE));
     }
     return new Promise<WorkerOutMsg>((resolve, reject) => {
       nextResolve = resolve;
@@ -735,7 +727,7 @@ async function* streamChunksFromWorker(
     });
 
     while (true) {
-      if (signal?.aborted) throw createAbortError();
+      if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
       worker.postMessage({ type: "next" });
       const msg = await pullNextMessage();
       if (msg.type === "chunk") {
@@ -789,7 +781,7 @@ async function* streamChunksViaWebAudioFallback(
   let startSample = 0;
   let index = 0;
   while (startSample < totalSamples) {
-    if (options.signal?.aborted) throw createAbortError();
+    if (options.signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
     const endSample = Math.min(totalSamples, startSample + windowSamples);
     if (index > 0 && endSample - startSample <= overlapSamples) {
       break;
@@ -830,7 +822,7 @@ export async function openMediaChunkStream(
     disableHtmlAudioFallback,
   } = options;
 
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   const validation = validateMediaFile(file);
   if (!validation.ok) {
@@ -842,7 +834,7 @@ export async function openMediaChunkStream(
     signal,
     disableHtmlAudioFallback,
   });
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted) throw createAbortError(IMPORT_ABORT_MESSAGE);
 
   let resolvedDurationSeconds =
     probed.durationSeconds !== undefined &&
@@ -1160,7 +1152,9 @@ export async function transcribeMediaChunks(
     retryAfterMaxMs = 15000,
     jitterRatio = 0.25,
     sleep = (ms, sleepSignal) =>
-      sleepOrThrowAbort(ms, sleepSignal, createAbortError),
+      sleepOrThrowAbort(ms, sleepSignal, () =>
+        createAbortError(IMPORT_ABORT_MESSAGE),
+      ),
     random = Math.random,
     now = Date.now,
   } = options;
