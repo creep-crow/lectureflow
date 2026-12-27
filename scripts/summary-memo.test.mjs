@@ -278,7 +278,14 @@ const summaryCardUrl = await compileModule(
 );
 
 const { collectSummaryMarkdownTimestampOffsets } = await import(markdownLibUrl);
-const { buildDetailSearchMatches, findTextMatchRanges } = await import(searchLibUrl);
+const {
+  buildDetailSearchMatches,
+  buildNotesDetailMatches,
+  buildSummaryDetailMatches,
+  buildTranscriptDetailMatches,
+  combineDetailSearchMatches,
+  findTextMatchRanges,
+} = await import(searchLibUrl);
 const { SummaryMarkdown } = await import(instrumentedSummaryMdUrl);
 const { SummaryCard } = await import(summaryCardUrl);
 
@@ -720,6 +727,295 @@ test("SummaryMarkdown delegates timestamp clicks and left-click mousedown from b
       });
     });
     assert.equal(textPrevented, false, "mousedown on non-timestamp content must not preventDefault");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+});
+
+test("split detail search builders + combineDetailSearchMatches match buildDetailSearchMatches exactly", () => {
+  const segments = [
+    {
+      id: "seg-1",
+      classroom_id: "cls-split",
+      offset_ms: 0,
+      english: "Attention mechanisms weight tokens dynamically.",
+      chinese: "注意力机制会动态分配权重。",
+      created_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: "seg-2",
+      classroom_id: "cls-split",
+      offset_ms: 5000,
+      english: "Feed-forward layers follow normalization.",
+      chinese: "归一化之后是前馈网络层。",
+      created_at: "2026-01-01T00:00:05Z",
+    },
+    {
+      id: "seg-3",
+      classroom_id: "cls-split",
+      offset_ms: 10000,
+      english: "Scaled dot-product attention is fast.",
+      chinese: "缩放点积注意力计算很快。",
+      created_at: "2026-01-01T00:00:10Z",
+    },
+  ];
+  const analyses = makeAnalyses(8);
+  const notes = "Review attention formula and compare attention heads.";
+
+  const cases = [
+    { label: "empty query", segments, analyses, notes, query: "" },
+    { label: "whitespace query", segments, analyses, notes, query: "   \t\n " },
+    { label: "all three panels", segments, analyses, notes, query: "attention" },
+    { label: "padded query", segments, analyses, notes, query: "  attention  " },
+    { label: "transcript + notes only", segments, analyses, notes: "Check normalization.", query: "normalization" },
+    { label: "summary only", segments, analyses, notes, query: "共享时间点" },
+    { label: "notes only", segments, analyses, notes, query: "formula" },
+    { label: "no matches", segments, analyses, notes, query: "nonexistent-keyword" },
+  ];
+
+  for (const tc of cases) {
+    const combined = combineDetailSearchMatches({
+      transcript: buildTranscriptDetailMatches(tc.segments, tc.query),
+      summary: buildSummaryDetailMatches(tc.analyses, tc.query),
+      notes: buildNotesDetailMatches(tc.notes, tc.query),
+    });
+    const baseline = buildDetailSearchMatches({
+      segments: tc.segments,
+      analyses: tc.analyses,
+      notes: tc.notes,
+      query: tc.query,
+    });
+    assert.deepEqual(combined, baseline, `parity mismatch for case: ${tc.label}`);
+  }
+
+  const empty = combineDetailSearchMatches({ transcript: [], summary: [], notes: [] });
+  assert.deepEqual(empty, {
+    matches: [],
+    counts: { transcript: 0, summary: 0, notes: 0 },
+    firstIndexByPanel: { transcript: -1, summary: -1, notes: -1 },
+  });
+});
+
+test("notes.draft edits with split detail search memos skip transcript scan, summary markdown parse, and summarySearchMeta", async () => {
+  const segments = Array.from({ length: 40 }, (_, i) => ({
+    id: `seg-${i}`,
+    classroom_id: "cls-split-memo",
+    offset_ms: i * 1000,
+    english: i % 10 === 0 ? `Segment ${i} discusses attention heads.` : `Segment ${i} routine lecture text.`,
+    chinese: `第 ${i} 段字幕`,
+    created_at: "2026-01-01T00:00:00Z",
+  }));
+  const analyses = makeAnalyses(10);
+  globalThis.__summaryRenderSpy.reset();
+
+  const memoRuns = {
+    transcript: 0,
+    summary: 0,
+    notes: 0,
+    combine: 0,
+    summaryMeta: 0,
+  };
+
+  let api = null;
+  let latestState = null;
+
+  function SimulatedSplitRecordDetail() {
+    const [searchQuery, setSearchQuery] = useState("attention");
+    const [matchIndex, setMatchIndex] = useState(0);
+    const [notesDraft, setNotesDraft] = useState(
+      "First attention note, second attention note, third attention note.",
+    );
+
+    const trimmedSearch = searchQuery.trim();
+    const transcriptSearchMatches = useMemo(() => {
+      memoRuns.transcript += 1;
+      return buildTranscriptDetailMatches(segments, trimmedSearch);
+    }, [trimmedSearch]);
+    const summarySearchMatches = useMemo(() => {
+      memoRuns.summary += 1;
+      return buildSummaryDetailMatches(analyses, trimmedSearch);
+    }, [trimmedSearch]);
+    const notesSearchMatches = useMemo(() => {
+      memoRuns.notes += 1;
+      return buildNotesDetailMatches(notesDraft, trimmedSearch);
+    }, [notesDraft, trimmedSearch]);
+    const detailSearch = useMemo(() => {
+      memoRuns.combine += 1;
+      return combineDetailSearchMatches({
+        transcript: transcriptSearchMatches,
+        summary: summarySearchMatches,
+        notes: notesSearchMatches,
+      });
+    }, [transcriptSearchMatches, summarySearchMatches, notesSearchMatches]);
+
+    const clampedMatchIndex = detailSearch.matches.length
+      ? Math.min(matchIndex, detailSearch.matches.length - 1)
+      : 0;
+    const activeMatch = detailSearch.matches[clampedMatchIndex] ?? null;
+
+    const summarySearchMeta = useMemo(() => {
+      memoRuns.summaryMeta += 1;
+      const totalCounts = new Map();
+      const titleCounts = new Map();
+      if (!trimmedSearch) return { totalCounts, titleCounts };
+      for (const m of summarySearchMatches) {
+        totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
+      }
+      for (const a of analyses) {
+        if (totalCounts.has(a.id)) {
+          titleCounts.set(a.id, findTextMatchRanges(a.title, trimmedSearch).length);
+        }
+      }
+      return { totalCounts, titleCounts };
+    }, [summarySearchMatches, trimmedSearch]);
+
+    const onTimestampClick = useCallback(() => {}, []);
+
+    latestState = { detailSearch, clampedMatchIndex, activeMatch, summarySearchMeta, notesDraft };
+
+    useEffect(() => {
+      api = { setSearchQuery, setMatchIndex, setNotesDraft };
+    }, []);
+
+    return h(
+      "div",
+      null,
+      analyses.map((a) => {
+        const totalMatchCount = summarySearchMeta.totalCounts.get(a.id) ?? 0;
+        const titleMatchCount = summarySearchMeta.titleCounts.get(a.id) ?? 0;
+        const contentMatchCount = totalMatchCount - titleMatchCount;
+        const isActiveAnalysis =
+          activeMatch?.panel === "summary" && activeMatch.analysisId === a.id;
+        return h(SummaryCard, {
+          key: a.id,
+          analysis: a,
+          variant: "record",
+          onTimestampClick,
+          activeTimestampMs: null,
+          titleSearchQuery: titleMatchCount > 0 ? trimmedSearch : "",
+          contentSearchQuery: contentMatchCount > 0 ? trimmedSearch : "",
+          activeTitleMatchIndex:
+            isActiveAnalysis && activeMatch.matchIndex < titleMatchCount
+              ? activeMatch.matchIndex
+              : null,
+          activeContentMatchIndex:
+            isActiveAnalysis && activeMatch.matchIndex >= titleMatchCount
+              ? activeMatch.matchIndex - titleMatchCount
+              : null,
+          scrollSeq: 0,
+        });
+      }),
+    );
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(h(SimulatedSplitRecordDetail));
+    });
+    assert.deepEqual(memoRuns, {
+      transcript: 1,
+      summary: 1,
+      notes: 1,
+      combine: 1,
+      summaryMeta: 1,
+    });
+
+    // Point activeMatch at the last notes match
+    const lastIndex = latestState.detailSearch.matches.length - 1;
+    assert.equal(latestState.detailSearch.matches[lastIndex].panel, "notes");
+    await act(async () => {
+      api.setMatchIndex(lastIndex);
+    });
+
+    const beforeEdits = { ...memoRuns };
+    const rendersBeforeEdits = globalThis.__summaryRenderSpy.totalRenders;
+    const expectedTranscriptFirst = latestState.detailSearch.firstIndexByPanel.transcript;
+    const expectedSummaryFirst = latestState.detailSearch.firstIndexByPanel.summary;
+
+    const noteEdits = [
+      "First attention note, second attention note, third attention note! ",
+      "First attention note, second attention note.",
+      "Only one attention note left.",
+      "No matching keywords remain in notes.",
+      "Added attention back.",
+    ];
+
+    for (let i = 0; i < noteEdits.length; i++) {
+      const nextDraft = noteEdits[i];
+      const rendersBeforeStep = globalThis.__summaryRenderSpy.totalRenders;
+      await act(async () => {
+        api.setNotesDraft(nextDraft);
+      });
+      const expected = buildDetailSearchMatches({
+        segments,
+        analyses,
+        notes: nextDraft,
+        query: "attention",
+      });
+      assert.deepEqual(latestState.detailSearch, expected);
+      assert.equal(latestState.detailSearch.firstIndexByPanel.transcript, expectedTranscriptFirst);
+      assert.equal(latestState.detailSearch.firstIndexByPanel.summary, expectedSummaryFirst);
+      assert.ok(
+        latestState.clampedMatchIndex >= 0 &&
+          latestState.clampedMatchIndex < latestState.detailSearch.matches.length,
+        "clampedMatchIndex must remain within bounds as notes matches shrink",
+      );
+      const stepRenders = globalThis.__summaryRenderSpy.totalRenders - rendersBeforeStep;
+      // Edits 0..2 keep activeMatch in notes (0 summary renders);
+      // Edit 3 drops notes matches to 0 so activeMatch clamps to the last summary match (+1 render);
+      // Edit 4 restores a notes match so that summary card becomes inactive again (+1 render).
+      const expectedStepRenders = i >= 3 ? 1 : 0;
+      assert.equal(
+        stepRenders,
+        expectedStepRenders,
+        `unexpected SummaryMarkdown re-render count on notes edit #${i}`,
+      );
+    }
+
+    assert.equal(
+      memoRuns.transcript,
+      beforeEdits.transcript,
+      "notes.draft edits must not rerun transcript search",
+    );
+    assert.equal(
+      memoRuns.summary,
+      beforeEdits.summary,
+      "notes.draft edits must not rerun summary markdown search",
+    );
+    assert.equal(
+      memoRuns.summaryMeta,
+      beforeEdits.summaryMeta,
+      "notes.draft edits must not rerun summarySearchMeta",
+    );
+    assert.equal(
+      memoRuns.notes - beforeEdits.notes,
+      noteEdits.length,
+      "notes.draft edits must rerun only notes search once per edit",
+    );
+    assert.equal(
+      memoRuns.combine - beforeEdits.combine,
+      noteEdits.length,
+      "combineDetailSearchMatches should run once per notes edit",
+    );
+    assert.equal(
+      globalThis.__summaryRenderSpy.totalRenders - rendersBeforeEdits,
+      2,
+      "only the single summary card gaining and releasing active highlight should re-render",
+    );
+
+    // Changing searchQuery must recompute all three panels and summarySearchMeta
+    await act(async () => {
+      api.setSearchQuery("共享时间点");
+    });
+    assert.equal(memoRuns.transcript, beforeEdits.transcript + 1);
+    assert.equal(memoRuns.summary, beforeEdits.summary + 1);
+    assert.equal(memoRuns.summaryMeta, beforeEdits.summaryMeta + 1);
   } finally {
     await act(async () => {
       root.unmount();

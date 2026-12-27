@@ -79,6 +79,10 @@ import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import {
   buildDetailSearchMatches,
+  buildNotesDetailMatches,
+  buildSummaryDetailMatches,
+  buildTranscriptDetailMatches,
+  combineDetailSearchMatches,
   findNearestDisplaySegmentByTimestamp,
   findTextMatchRanges,
   parseRecordDetailSearchParams,
@@ -1178,15 +1182,26 @@ export default function RecordDetail() {
   });
   const analysesList = useMemo(() => data?.analyses ?? [], [data?.analyses]);
   const trimmedSearch = searchQuery.trim();
+  const transcriptSearchMatches = useMemo(
+    () => buildTranscriptDetailMatches(visibleSegments, trimmedSearch),
+    [visibleSegments, trimmedSearch],
+  );
+  const summarySearchMatches = useMemo(
+    () => buildSummaryDetailMatches(analysesList, trimmedSearch),
+    [analysesList, trimmedSearch],
+  );
+  const notesSearchMatches = useMemo(
+    () => buildNotesDetailMatches(notes.draft, trimmedSearch),
+    [notes.draft, trimmedSearch],
+  );
   const detailSearch = useMemo(
     () =>
-      buildDetailSearchMatches({
-        segments: visibleSegments,
-        analyses: analysesList,
-        notes: notes.draft,
-        query: trimmedSearch,
+      combineDetailSearchMatches({
+        transcript: transcriptSearchMatches,
+        summary: summarySearchMatches,
+        notes: notesSearchMatches,
       }),
-    [visibleSegments, analysesList, notes.draft, trimmedSearch],
+    [transcriptSearchMatches, summarySearchMatches, notesSearchMatches],
   );
   const clampedMatchIndex = detailSearch.matches.length
     ? Math.min(matchIndex, detailSearch.matches.length - 1)
@@ -1260,10 +1275,8 @@ export default function RecordDetail() {
     if (!trimmedSearch) {
       return { totalCounts, titleCounts };
     }
-    for (const m of detailSearch.matches) {
-      if (m.panel === "summary") {
-        totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
-      }
+    for (const m of summarySearchMatches) {
+      totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
     }
     for (const a of analysesList) {
       if (totalCounts.has(a.id)) {
@@ -1274,7 +1287,7 @@ export default function RecordDetail() {
       }
     }
     return { totalCounts, titleCounts };
-  }, [detailSearch.matches, analysesList, trimmedSearch]);
+  }, [summarySearchMatches, analysesList, trimmedSearch]);
   const { hasAudio: hasRecordAudio, seekToTimelineMs } = audioPlayer;
   const handleTranscriptTimestampClick = useCallback(
     (segment: Segment) => {
