@@ -1,4 +1,8 @@
-import { requestToPromise, transactionDone } from "./idb-helpers";
+import {
+  isClosedConnectionError,
+  requestToPromise,
+  transactionDone,
+} from "./idb-helpers";
 import {
   retainedAudioTimelineEndMs,
   type AudioTimelineSegment,
@@ -117,17 +121,6 @@ export function isQuotaExceededError(error: unknown): boolean {
     return true;
   }
   return /quota|storage.*full|exceeded.*storage/i.test(message);
-}
-
-function isClosedConnectionError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const err = error as { name?: unknown; code?: unknown; message?: unknown };
-  const name = typeof err.name === "string" ? err.name : "";
-  const message = typeof err.message === "string" ? err.message : "";
-  if (name === "InvalidStateError" || err.code === 11) {
-    return true;
-  }
-  return /database connection is closing|connection.*closed/i.test(message);
 }
 
 function toWriteFailure(error: unknown): AudioWriteResult {
