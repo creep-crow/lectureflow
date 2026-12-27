@@ -852,6 +852,45 @@ try {
     stalePatch.status === 409,
     "PATCH segment returns 409 on stale expected_segments_revision",
   );
+  check(
+    (
+      await request(
+        `/api/classrooms/${id}/segments/${patchTarget.id}`,
+        null,
+        false,
+      )
+    ).status === 401,
+    "anonymous GET targeted segment group denied",
+  );
+  const expectedGroupLen = Math.max(
+    1,
+    Array.isArray(patchTarget.translation_group)
+      ? patchTarget.translation_group.length
+      : 0,
+  );
+  const targetedSeg = await request(
+    `/api/classrooms/${id}/segments/${patchTarget.id}`,
+  );
+  check(
+    targetedSeg.status === 200 &&
+      targetedSeg.data?.classroom?.id === id &&
+      typeof targetedSeg.data?.classroom?.title === "string" &&
+      targetedSeg.data?.classroom?.segments_revision === patchRev + 1 &&
+      Array.isArray(targetedSeg.data?.segments) &&
+      targetedSeg.data.segments.length === expectedGroupLen &&
+      targetedSeg.data.segments[0].id === patchTarget.id &&
+      targetedSeg.data.segments[0].english ===
+        "Corrected inline eigenvector formula.",
+    `GET targeted segment group returns classroom metadata and conflicted segment (got status=${targetedSeg.status} len=${targetedSeg.data?.segments?.length})`,
+  );
+  check(
+    (
+      await request(
+        `/api/classrooms/${id}/segments/${crypto.randomUUID()}`,
+      )
+    ).status === 404,
+    "GET missing segment returns 404",
+  );
   const ftsEdited = await request(
     `/api/classrooms?manage=1&view=active&q=${encodeURIComponent("eigenvector")}&scope=transcript`,
   );

@@ -6760,3 +6760,186 @@ test("0009 legacy DB without retired_segments keeps ordinary reads/writes workin
     sqlite.close();
   }
 });
+
+test("readSegmentGroup resolves standalone, anchor, follower, and retired segments in 2 SQL statements with schema fallbacks and auth/deleted checks", async () => {
+  const executed = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql) => executed.push(sql),
+    (batch) => batches.push(batch),
+  );
+  const owner = "owner-seg-group";
+  const otherOwner = "owner-other";
+  const room = await store.createClassroom(owner, "Targeted Conflict Lecture");
+
+  const sStandalone = crypto.randomUUID();
+  const sAnchor = crypto.randomUUID();
+  const sFollower1 = crypto.randomUUID();
+  const sFollower2 = crypto.randomUUID();
+  const sUnrelated = crypto.randomUUID();
+
+  await store.saveSegments(owner, room.id, [
+    {
+      id: sStandalone,
+      offset_ms: 1000,
+      english: "Standalone line.",
+      chinese: "独立句子。",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: sAnchor,
+      offset_ms: 2000,
+      english: "First half of sentence",
+      chinese: "完整合并译文。",
+      translation_group: [sAnchor, sFollower1, sFollower2],
+      speaker: "speaker_2",
+    },
+    {
+      id: sFollower1,
+      offset_ms: 3000,
+      english: "middle part",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_2",
+    },
+    {
+      id: sFollower2,
+      offset_ms: 4000,
+      english: "and ending.",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_2",
+    },
+    {
+      id: sUnrelated,
+      offset_ms: 5000,
+      english: "Unrelated line.",
+      chinese: "无关句子。",
+      translation_group: [],
+    },
+  ]);
+
+  // 1. Standalone segment read executes 1 batch of 2 SQL statements and returns only that segment
+  executed.length = 0;
+  batches.length = 0;
+  const standaloneRes = await store.readSegmentGroup(
+    owner,
+    room.id,
+    sStandalone,
+  );
+  assert.equal(batches.length, 1, "expected 1 D1 batch");
+  assert.equal(executed.length, 2, "expected exactly 2 SQL statements");
+  assert.equal(standaloneRes.classroom.id, room.id);
+  assert.equal(standaloneRes.classroom.title, "Targeted Conflict Lecture");
+  assert.equal(standaloneRes.classroom.segments_revision, 1);
+  assert.deepEqual(
+    standaloneRes.segments.map((s) => s.id),
+    [sStandalone],
+  );
+  assert.equal(standaloneRes.segments[0].speaker, "speaker_1");
+
+  // Verify EXPLAIN QUERY PLAN does not full-scan segments
+  const groupSql = executed[1];
+  const planLines = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + groupSql)
+    .all()
+    .map((r) => r.detail);
+  for (const line of planLines) {
+    assert.ok(
+      !/\bSCAN\s+segments\b/i.test(line),
+      `readSegmentGroup must not full-scan segments: ${planLines.join(" | ")}`,
+    );
+  }
+
+  // 2. Follower lookup resolves anchor + all group members in seq order in 2 SQL statements
+  executed.length = 0;
+  batches.length = 0;
+  const followerRes = await store.readSegmentGroup(owner, room.id, sFollower2);
+  assert.equal(batches.length, 1);
+  assert.equal(executed.length, 2);
+  assert.deepEqual(
+    followerRes.segments.map((s) => s.id),
+    [sAnchor, sFollower1, sFollower2],
+  );
+
+  // 3. Anchor lookup also returns full group
+  const anchorRes = await store.readSegmentGroup(owner, room.id, sAnchor);
+  assert.deepEqual(
+    anchorRes.segments.map((s) => s.id),
+    [sAnchor, sFollower1, sFollower2],
+  );
+
+  // 4. Retired follower (after group dissolution via updateSegment with empty chinese) resolves surviving anchor
+  await store.updateSegment(owner, room.id, sAnchor, {
+    english: "Edited single sentence.",
+    chinese: "",
+  });
+  const retiredRes = await store.readSegmentGroup(owner, room.id, sFollower1);
+  assert.deepEqual(
+    retiredRes.segments.map((s) => s.id),
+    [sAnchor],
+  );
+  assert.equal(retiredRes.segments[0].english, "Edited single sentence.");
+  assert.equal(retiredRes.segments[0].manually_edited, true);
+  assert.deepEqual(retiredRes.retired_segment_ids, [sFollower1]);
+
+  // 5. Cross-owner, missing segment, and soft-deleted classroom return 404
+  await assert.rejects(
+    () => store.readSegmentGroup(otherOwner, room.id, sStandalone),
+    (err) => err?.status === 404,
+  );
+  await assert.rejects(
+    () => store.readSegmentGroup(owner, room.id, crypto.randomUUID()),
+    (err) => err?.status === 404,
+  );
+  await store.deleteClassroom(owner, room.id, 0);
+  await assert.rejects(
+    () => store.readSegmentGroup(owner, room.id, sStandalone),
+    (err) => err?.status === 404,
+  );
+
+  sqlite.close();
+
+  // 6. Legacy 0009 DB (no manually_edited, speaker, or retired_segments) falls back cleanly
+  const files = await migrationFiles();
+  const upTo0009 = files.filter((f) => f.name < "0010_");
+  const legacySqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0009) await execMigration(legacySqlite, file.fullPath);
+  const prevDb = activeDb;
+  activeDb = createD1Adapter(legacySqlite);
+  try {
+    const legacyRoom = await store.createClassroom(owner, "Legacy 0009 Room");
+    const l1 = crypto.randomUUID();
+    const l2 = crypto.randomUUID();
+    await store.saveSegments(owner, legacyRoom.id, [
+      {
+        id: l1,
+        offset_ms: 1000,
+        english: "Legacy part one",
+        chinese: "旧版合并译文",
+        translation_group: [l1, l2],
+      },
+      {
+        id: l2,
+        offset_ms: 2000,
+        english: "part two.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    const legacyRes = await store.readSegmentGroup(owner, legacyRoom.id, l2);
+    assert.equal(legacyRes.classroom.title, "Legacy 0009 Room");
+    assert.deepEqual(
+      legacyRes.segments.map((s) => s.id),
+      [l1, l2],
+    );
+    await assert.rejects(
+      () => store.readSegmentGroup(owner, legacyRoom.id, crypto.randomUUID()),
+      (err) => err?.status === 404,
+    );
+  } finally {
+    activeDb = prevDb;
+    legacySqlite.close();
+  }
+});

@@ -6,6 +6,7 @@ import type {
   SearchMatchSource,
   SearchScope,
   Segment,
+  SegmentGroupResponse,
   Analysis,
 } from "./classroom-types";
 import {
@@ -2872,6 +2873,163 @@ export type UpdateSegmentResult = {
   cleared_segment_ids: string[];
   segments_revision: number;
 };
+
+function buildSegmentGroupQuery(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  id: string,
+  targetSegmentId: string,
+  withSpeakers: boolean,
+  includeManuallyEdited: boolean,
+) {
+  return d1
+    .prepare(
+      `WITH target AS (
+        SELECT id, translation_anchor_id, translation_group
+        FROM segments
+        WHERE id=? AND classroom_id=? AND owner=?
+      ),
+      anchor AS (
+        SELECT COALESCE(t.translation_anchor_id, t.id) AS anchor_id
+        FROM target AS t
+      ),
+      member_ids(id) AS (
+        SELECT id FROM target
+        UNION
+        SELECT anchor_id FROM anchor WHERE anchor_id IS NOT NULL
+        UNION
+        SELECT s.id
+        FROM segments AS s
+        JOIN anchor AS a ON s.translation_anchor_id = a.anchor_id
+        WHERE s.classroom_id=? AND s.owner=?
+        UNION
+        SELECT je.value
+        FROM target AS t
+        JOIN json_each(
+          CASE
+            WHEN json_valid(t.translation_group) AND json_type(t.translation_group) = 'array'
+            THEN t.translation_group
+            ELSE '[]'
+          END
+        ) AS je
+        UNION
+        SELECT je.value
+        FROM segments AS s
+        JOIN anchor AS a ON s.id = a.anchor_id
+        JOIN json_each(
+          CASE
+            WHEN json_valid(s.translation_group) AND json_type(s.translation_group) = 'array'
+            THEN s.translation_group
+            ELSE '[]'
+          END
+        ) AS je
+        WHERE s.classroom_id=? AND s.owner=?
+      )
+      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)}
+      FROM segments
+      WHERE owner=? AND classroom_id=? AND id IN (SELECT id FROM member_ids)
+      ORDER BY seq`,
+    )
+    .bind(
+      targetSegmentId,
+      id,
+      owner,
+      id,
+      owner,
+      id,
+      owner,
+      owner,
+      id,
+    );
+}
+
+export async function readSegmentGroup(
+  owner: string,
+  id: string,
+  segmentId: string,
+): Promise<SegmentGroupResponse> {
+  const d1 = db();
+  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+    const classroomStmt = d1
+      .prepare(
+        "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner);
+
+    const batch = await runWithManuallyEditedFallback((includeManuallyEdited) =>
+      d1.batch([
+        classroomStmt,
+        buildSegmentGroupQuery(
+          d1,
+          owner,
+          id,
+          segmentId,
+          withSpeakers,
+          includeManuallyEdited,
+        ),
+      ]),
+    );
+
+    const classroomRow = batch[0].results[0] as
+      | { title: string; segments_revision: number | null }
+      | undefined;
+    if (!classroomRow) {
+      throw new HttpError(404, "未找到课堂。");
+    }
+
+    const segRows = batch[1].results as RawSegment[];
+    if (segRows.length > 0) {
+      return {
+        classroom: {
+          id,
+          title: classroomRow.title,
+          segments_revision: classroomRow.segments_revision ?? 0,
+        },
+        segments: segRows.map(parseSegmentRow),
+      };
+    }
+
+    let retiredRow: { anchor_id: string } | null = null;
+    try {
+      retiredRow = await d1
+        .prepare(
+          "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
+        )
+        .bind(segmentId, id, owner)
+        .first<{ anchor_id: string }>();
+    } catch (error) {
+      if (!isMissingRetiredSegmentsTableError(error)) throw error;
+    }
+
+    if (!retiredRow) {
+      throw new HttpError(404, "未找到该转写片段。");
+    }
+
+    const anchorRows = await runWithManuallyEditedFallback(
+      async (includeManuallyEdited) =>
+        (
+          await buildSegmentGroupQuery(
+            d1,
+            owner,
+            id,
+            retiredRow.anchor_id,
+            withSpeakers,
+            includeManuallyEdited,
+          ).all<RawSegment>()
+        ).results,
+    );
+
+    return {
+      classroom: {
+        id,
+        title: classroomRow.title,
+        segments_revision: classroomRow.segments_revision ?? 0,
+      },
+      segments: anchorRows.map(parseSegmentRow),
+      retired_segment_ids: [segmentId],
+    };
+  });
+}
 
 export async function updateSegment(
   owner: string,
