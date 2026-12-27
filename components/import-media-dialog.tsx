@@ -45,6 +45,7 @@ export type ImportMediaDialogProps = {
   createNewDisabledReason?: string;
   missingConnectionKeys?: MissingConnectionKeys | null;
   defaultRetainLocalAudio?: boolean;
+  audioWarning?: string | null;
   onOpenSettings?: () => void;
   resolvePreviewChinese?: (segmentId: string) => string | undefined;
   onRunImport: (params: {
@@ -327,6 +328,7 @@ export function ImportMediaDialog({
   createNewDisabledReason,
   missingConnectionKeys = null,
   defaultRetainLocalAudio = false,
+  audioWarning = null,
   onOpenSettings,
   resolvePreviewChinese,
   onRunImport,
@@ -527,6 +529,7 @@ export function ImportMediaDialog({
   const percent = computeProgressPercent(progress);
   const statusText = progressStatusCopy(progress, isCancelling);
   const warningNotice = progressWarningNotice(progress);
+  const trimmedAudioWarning = audioWarning?.trim() ?? "";
   const partialRecovery = resolvePartialRecovery(progress, lastResult);
   const showProgress = progress.phase !== "idle";
   const showStatusMetrics =
@@ -906,6 +909,15 @@ export function ImportMediaDialog({
                   <AlertCircle size={16} aria-hidden="true" />
                   <div className="import-alert-copy">
                     <span>{warningNotice}</span>
+                  </div>
+                </div>
+              )}
+
+              {trimmedAudioWarning && (
+                <div className="import-alert is-warning" role="status">
+                  <AlertCircle size={16} aria-hidden="true" />
+                  <div className="import-alert-copy">
+                    <span>{trimmedAudioWarning}</span>
                   </div>
                 </div>
               )}

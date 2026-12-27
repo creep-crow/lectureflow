@@ -18,6 +18,7 @@ import {
   saveAnalysis,
 } from "@/lib/classroom-store";
 import { generateClassroomSummary } from "@/lib/summary-generator";
+import { summaryTemplateRequestFields } from "@/lib/summary-templates";
 import { scheduleProviderUsage } from "@/lib/usage-store";
 
 const summarizeSchema = z
@@ -25,8 +26,13 @@ const summarizeSchema = z
     requestId: identifier.optional(),
     model: modelId.default(TRANSLATION_MODEL),
     ...translationFields,
+    ...summaryTemplateRequestFields,
   })
-  .strict();
+  .strict()
+  .refine(
+    (value) => !(value.templateId && value.customTemplate),
+    "不能同时指定内置模板和自定义模板。",
+  );
 
 export const POST = (
   req: Request,
@@ -63,6 +69,10 @@ export const POST = (
         stream: input.stream,
         thinking: input.thinking,
         thinkingControl: input.thinkingControl,
+        ...(input.templateId ? { templateId: input.templateId } : {}),
+        ...(input.customTemplate
+          ? { customTemplate: input.customTemplate }
+          : {}),
         progress,
         signal,
       });

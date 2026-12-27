@@ -9,6 +9,7 @@ import {
   type CaptureHealthEvent,
 } from "./mic-capture";
 import { sleepUntilAbort } from "./abortable-sleep";
+import { SPEAKER_ID_RE } from "./classroom-types";
 import { parseRetryAfterMs } from "./retry-after";
 
 export type ChunkTranscriptTurn = {
@@ -658,9 +659,12 @@ export class GeminiChunks {
         const previousTranscript = this.lastTranscript
           ? formatPreviousTranscript(this.lastTranscript)
           : undefined;
+        const validRecentSpeakers = this.recentSpeakers.filter((item) =>
+          SPEAKER_ID_RE.test(item.speaker),
+        );
         const previousSpeakers =
-          this.recentSpeakers.length > 0
-            ? this.recentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
+          validRecentSpeakers.length > 0
+            ? validRecentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
             : undefined;
         let result: TranscribeChunkResponse | undefined;
         let error: unknown;
@@ -751,6 +755,7 @@ export class GeminiChunks {
         }
         if (result === undefined) {
           this.lastTranscript = "";
+          this.recentSpeakers = [];
           this.callbacks.onError(
             (error instanceof Error ? error.message : "转写失败") +
               " 已跳过该片段，继续处理后续音频。",
@@ -790,7 +795,7 @@ export class GeminiChunks {
             this.lastTranscript =
               rawText || rawTurns.map((t) => t.text).join(" ");
             for (const turn of emittedTurns) {
-              if (turn.speaker) {
+              if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
                 this.recentSpeakers.push({
                   speaker: turn.speaker,
                   text: turn.text.slice(0, MAX_PREVIOUS_SPEAKER_TEXT),

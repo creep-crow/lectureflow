@@ -46,6 +46,15 @@ const DEFAULT_SAVE_MAX_ATTEMPTS = 4;
 const DEFAULT_SAVE_BASE_DELAY_MS = 500;
 const DEFAULT_SAVE_MAX_DELAY_MS = 4000;
 const DEFAULT_SAVE_FLUSH_INTERVAL_MS = 4000;
+const AUDIO_SAVE_FAILURE_FALLBACK_MESSAGE =
+  "本地音频保存失败，转写与笔记不受影响。";
+
+function formatAudioRetentionFailure(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  return AUDIO_SAVE_FAILURE_FALLBACK_MESSAGE;
+}
 
 export type RecordsImportSaveRetryOptions = {
   maxAttempts?: number;
@@ -119,29 +128,41 @@ export async function runRecordsMediaImport(
       let savedAudioDurationMs = 0;
       let retainedSessionIndex: number | null = null;
       let audioRetentionOp: Promise<void> | null = null;
+      let audioWarningEmitted = false;
+      const emitAudioWarning = (message: string) => {
+        if (audioWarningEmitted) return;
+        audioWarningEmitted = true;
+        params.onAudioWarning?.(
+          message.trim() || AUDIO_SAVE_FAILURE_FALLBACK_MESSAGE,
+        );
+      };
       const startAudioRetention = () => {
         if (!audioStore || audioRetentionOp) return;
         savedAudioDurationMs = Math.max(
           0,
           Math.round((getDurationSeconds() ?? 0) * 1000),
         );
-        audioRetentionOp = audioStore
-          .saveMediaBlob({
-            classroomId,
-            blob: file,
-            source: "import",
-            fileName: file.name,
-            mimeType: file.type,
-            durationMs: savedAudioDurationMs,
-          })
+        audioRetentionOp = Promise.resolve()
+          .then(() =>
+            audioStore.saveMediaBlob({
+              classroomId,
+              blob: file,
+              source: "import",
+              fileName: file.name,
+              mimeType: file.type,
+              durationMs: savedAudioDurationMs,
+            }),
+          )
           .then((res) => {
             if (res.ok) {
               retainedSessionIndex = res.sessionIndex ?? 0;
-            } else if (res.reason === "quota" || res.reason === "limit") {
-              params.onAudioWarning?.(res.message);
+            } else {
+              emitAudioWarning(res.message);
             }
           })
-          .catch(() => undefined);
+          .catch((err) => {
+            emitAudioWarning(formatAudioRetentionFailure(err));
+          });
       };
       const activeJournal = params.journal ?? createSegmentJournal();
       const ownsJournal = !params.journal;
@@ -442,6 +463,59 @@ export async function runRecordsMediaImport(
                   unpersistedSegmentIds.delete(item.segment.id);
                 }
                 acknowledgedIds.add(item.segment.id);
+              },
+              onAckBatch: async (items) => {
+                if (!items.length) return;
+                const persistedItems = (
+                  items as readonly QueuedRecordsSegment[]
+                ).filter((queued) => queued.persisted !== false);
+                if (
+                  persistedItems.length > 0 &&
+                  !(ownsJournal && journalClosed)
+                ) {
+                  if (typeof activeJournal.ackPendingBatch === "function") {
+                    await trackJournalOp(
+                      activeJournal
+                        .ackPendingBatch(
+                          persistedItems[0].classroomId,
+                          persistedItems.map((item) => ({
+                            segmentId: item.segment.id,
+                            version: item.version,
+                          })),
+                        )
+                        .catch(() => undefined),
+                    );
+                  } else {
+                    for (const item of persistedItems) {
+                      if (ownsJournal && journalClosed) break;
+                      await trackJournalOp(
+                        activeJournal
+                          .ackPending(
+                            item.classroomId,
+                            item.segment.id,
+                            item.version,
+                          )
+                          .catch(() => undefined),
+                      );
+                    }
+                  }
+                }
+                for (const item of items) {
+                  if (
+                    saveQueue.get(item.segment.id)?.version === item.version
+                  ) {
+                    saveQueue.delete(item.segment.id);
+                  }
+                  if (
+                    latestVersionById.get(item.segment.id) === item.version
+                  ) {
+                    recoverablePendingIds.delete(item.segment.id);
+                    inFlightSaveIds.delete(item.segment.id);
+                    unpersistedTranslationIds.delete(item.segment.id);
+                    unpersistedSegmentIds.delete(item.segment.id);
+                  }
+                  acknowledgedIds.add(item.segment.id);
+                }
               },
               onQuarantine: async (item, statusCode, reason) => {
                 const current = saveQueue.get(item.segment.id);
@@ -785,19 +859,31 @@ export async function runRecordsMediaImport(
               ? [waitForLocalAcks(), audioRetentionOp]
               : [waitForLocalAcks()],
           );
-          if (audioRetentionOp && audioStore && retainedSessionIndex !== null) {
-            const finalDurationMs = Math.max(
-              0,
-              Math.round((getDurationSeconds() ?? 0) * 1000),
-            );
-            if (finalDurationMs > savedAudioDurationMs) {
-              await audioStore
-                .updateSessionDuration?.(
-                  classroomId,
-                  retainedSessionIndex,
-                  finalDurationMs,
-                )
-                ?.catch(() => undefined);
+          if (audioRetentionOp && audioStore) {
+            const finalCounts = getCounts({ includeInFlight: false });
+            if (
+              finalCounts.savedSegments === 0 &&
+              finalCounts.queuedSegments === 0
+            ) {
+              try {
+                await audioStore.deleteClassroomAudio(classroomId);
+              } catch {
+                // Never mask the primary import error with cleanup failures.
+              }
+            } else if (retainedSessionIndex !== null) {
+              const finalDurationMs = Math.max(
+                0,
+                Math.round((getDurationSeconds() ?? 0) * 1000),
+              );
+              if (finalDurationMs > savedAudioDurationMs) {
+                await audioStore
+                  .updateSessionDuration?.(
+                    classroomId,
+                    retainedSessionIndex,
+                    finalDurationMs,
+                  )
+                  ?.catch(() => undefined);
+              }
             }
           }
           if (ownsJournal) {

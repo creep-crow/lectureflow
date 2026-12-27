@@ -354,3 +354,141 @@ test("isSplittableSaveError matches only splittable 4xx statuses", () => {
     assert.equal(isSplittableSaveError(value), false);
   }
 });
+
+test("flushSegmentBatch calls onAckBatch once per slice with non-deferred items, skips onAck, and preserves onAckPhase", async () => {
+  const queue = new Map();
+  for (let i = 0; i < 51; i++) {
+    const id = `seg-${String(i).padStart(2, "0")}`;
+    queue.set(id, {
+      classroomId: "cls-batch",
+      segment: {
+        id,
+        offset_ms: i * 1000,
+        english: `Sentence ${i}`,
+        chinese: `译文 ${i}`,
+        // seg-49 depends on seg-50, which falls outside the 50-item batch slice
+        ...(i === 49 ? { translation_group: ["seg-49", "seg-50"] } : {}),
+      },
+      version: 1,
+      seq: i + 1,
+    });
+  }
+
+  let onAckCalls = 0;
+  const batchCalls = [];
+  let ackPhasePromise = null;
+
+  const result = await flushSegmentBatch({
+    queue,
+    postBatch: async () => {},
+    onAck: () => {
+      onAckCalls++;
+      throw new Error("onAck must not be called when onAckBatch is provided");
+    },
+    onAckBatch: async (items) => {
+      batchCalls.push(items.map((item) => item.segment.id));
+      for (const item of items) {
+        if (queue.get(item.segment.id)?.version === item.version) {
+          queue.delete(item.segment.id);
+        }
+      }
+    },
+    onAckPhase: (p) => {
+      ackPhasePromise = p;
+    },
+    onQuarantine: () => true,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.progressed, true);
+  assert.equal(onAckCalls, 0);
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].length, 49);
+  assert.equal(batchCalls[0].includes("seg-49"), false);
+  assert.equal(batchCalls[0].includes("seg-50"), false);
+  assert.ok(ackPhasePromise instanceof Promise);
+  await ackPhasePromise;
+  assert.equal(queue.has("seg-49"), true);
+  assert.equal(queue.has("seg-50"), true);
+  assert.equal(queue.size, 2);
+
+  // When every item in the slice is deferred, onAckBatch must not be called and progressed must be false
+  const allDeferredQueue = new Map([
+    [
+      "d1",
+      {
+        classroomId: "cls-deferred",
+        segment: {
+          id: "d1",
+          offset_ms: 1000,
+          english: "A",
+          chinese: "甲",
+          translation_group: ["d1", "d2"],
+        },
+        version: 1,
+        seq: 1,
+      },
+    ],
+    [
+      "d2",
+      {
+        classroomId: "cls-deferred",
+        segment: { id: "d2", offset_ms: 2000, english: "B", chinese: "" },
+        version: 1,
+        seq: 2,
+      },
+    ],
+  ]);
+  let deferredBatchCalls = 0;
+  const deferredRes = await flushSegmentBatch({
+    queue: allDeferredQueue,
+    maxBatchSize: 1,
+    postBatch: async () => {},
+    onAck: () => {
+      throw new Error("should not call onAck");
+    },
+    onAckBatch: () => {
+      deferredBatchCalls++;
+    },
+    onQuarantine: () => true,
+  });
+  assert.equal(deferredRes.ok, true);
+  assert.equal(deferredRes.progressed, false);
+  assert.equal(deferredBatchCalls, 0);
+
+  // Omitting onAckBatch falls back to sequential onAck
+  const fallbackQueue = new Map([
+    [
+      "f1",
+      {
+        classroomId: "cls-fallback",
+        segment: { id: "f1", offset_ms: 1000, english: "F1", chinese: "" },
+        version: 1,
+        seq: 1,
+      },
+    ],
+    [
+      "f2",
+      {
+        classroomId: "cls-fallback",
+        segment: { id: "f2", offset_ms: 2000, english: "F2", chinese: "" },
+        version: 1,
+        seq: 2,
+      },
+    ],
+  ]);
+  const fallbackAcked = [];
+  const fallbackRes = await flushSegmentBatch({
+    queue: fallbackQueue,
+    postBatch: async () => {},
+    onAck: (item) => {
+      fallbackAcked.push(item.segment.id);
+      fallbackQueue.delete(item.segment.id);
+    },
+    onQuarantine: () => true,
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.progressed, true);
+  assert.deepEqual(fallbackAcked, ["f1", "f2"]);
+});
+
