@@ -773,10 +773,7 @@ async function mountUseClassroom({
     export function snapshotMatches() { return true; }
   `);
 
-  const typesStubUrl = asModule(`
-    export const LIVE_MODEL = "gemini-3.5-transcribe-live";
-    export const TRANSLATION_MODEL = "deepseek-chat";
-  `);
+  const typesStubUrl = asModule(await compileTs("../lib/classroom-types.ts"));
 
   const abortableSleepUrl = asModule(
     await compileTs("../lib/abortable-sleep.ts"),

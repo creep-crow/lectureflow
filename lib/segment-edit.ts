@@ -544,7 +544,7 @@ export function patchSegmentSpeaker(
 export function saveClassroomSpeakerLabels(
   classroomId: string,
   speakerLabels: SpeakerLabels,
-  revision: number,
+  speakerLabelsRevision: number,
 ): Promise<Classroom> {
   return api<Classroom>(
     `/api/classrooms/${encodeURIComponent(classroomId)}/speakers`,
@@ -552,7 +552,7 @@ export function saveClassroomSpeakerLabels(
       method: "PATCH",
       body: JSON.stringify({
         speaker_labels: speakerLabels,
-        revision,
+        speaker_labels_revision: speakerLabelsRevision,
       }),
     },
   );

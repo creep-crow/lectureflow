@@ -860,6 +860,49 @@ try {
       ftsEdited.data?.classrooms?.some((c) => c.id === id),
     "cross-class FTS5 search immediately reflects PATCH segment edit",
   );
+  const beforeSpeakerTest = await request("/api/classrooms/" + id);
+  const baseNotesRev = beforeSpeakerTest.data.classroom.revision;
+  const baseSpeakerRev =
+    beforeSpeakerTest.data.classroom.speaker_labels_revision ?? 0;
+  const [concurrentNotesResp, concurrentSpeakersResp] = await Promise.all([
+    request(
+      "/api/classrooms/" + id,
+      { notes: "Notes concurrent with speaker rename", revision: baseNotesRev },
+      true,
+      "PATCH",
+    ),
+    request(
+      "/api/classrooms/" + id + "/speakers",
+      {
+        speaker_labels: { speaker_1: "Prof. Euler" },
+        speaker_labels_revision: baseSpeakerRev,
+      },
+      true,
+      "PATCH",
+    ),
+  ]);
+  check(
+    concurrentNotesResp.status === 200 &&
+      concurrentNotesResp.data.revision === baseNotesRev + 1 &&
+      concurrentSpeakersResp.status === 200 &&
+      concurrentSpeakersResp.data.speaker_labels_revision ===
+        baseSpeakerRev + 1 &&
+      concurrentSpeakersResp.data.speaker_labels?.speaker_1 === "Prof. Euler",
+    "concurrent notes PATCH and speaker_labels PATCH both succeed with HTTP 200",
+  );
+  const staleSpeakersResp = await request(
+    "/api/classrooms/" + id + "/speakers",
+    {
+      speaker_labels: { speaker_1: "Stale Speaker" },
+      speaker_labels_revision: baseSpeakerRev,
+    },
+    true,
+    "PATCH",
+  );
+  check(
+    staleSpeakersResp.status === 409,
+    "stale speaker_labels_revision returns HTTP 409",
+  );
   console.log(JSON.stringify({ checks, fixtureClassroom: id }));
 } catch (error) {
   testFailed = true;

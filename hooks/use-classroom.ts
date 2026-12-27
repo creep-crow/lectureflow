@@ -23,6 +23,7 @@ import {
   type ExportDeliveryHandler,
 } from "@/lib/export-recovery";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import { SpeakerLabelRenameQueue } from "@/lib/classroom-types";
 import {
   localJournal,
   type JournalStorageState,
@@ -577,15 +578,29 @@ export function useClassroom() {
     },
     [],
   );
+  const speakerLabelQueueRef = useRef<SpeakerLabelRenameQueue | null>(null);
   const notesAutosave = useNotesAutosave({
     onSaved: (saved) => {
       if (currentRef.current?.id === saved.id) {
+        const active = currentRef.current;
+        const preserveLocalSpeakers =
+          Boolean(speakerLabelQueueRef.current?.hasPending(saved.id)) ||
+          (active.speaker_labels_revision ?? 0) >
+            (saved.speaker_labels_revision ?? 0);
         const merged: Classroom = {
           ...saved,
-          segments_revision: currentRef.current.segments_revision ?? 0,
+          segments_revision: active.segments_revision ?? 0,
+          speaker_labels: preserveLocalSpeakers
+            ? (active.speaker_labels ?? saved.speaker_labels ?? {})
+            : (saved.speaker_labels ?? active.speaker_labels ?? {}),
+          speaker_labels_revision: Math.max(
+            active.speaker_labels_revision ?? 0,
+            saved.speaker_labels_revision ?? 0,
+          ),
         };
         currentRef.current = merged;
         setCurrent(merged);
+        speakerLabelQueueRef.current?.syncClassroom(merged);
       }
     },
     onConflictLoaded: (latest) => {
@@ -596,6 +611,7 @@ export function useClassroom() {
         };
         currentRef.current = merged;
         setCurrent(merged);
+        speakerLabelQueueRef.current?.syncClassroom(merged);
         applyAnalyses(latest.analyses);
       }
     },
@@ -3995,7 +4011,6 @@ export function useClassroom() {
   const renameSpeakerLabel = useCallback(
     async (speakerId: string, displayName: string) => {
       const active = currentRef.current;
-      const previousClassroom = active;
       const cleaned = displayName.trim();
       if (!active && demo) {
         setDemoSpeakerLabels((prev) => {
@@ -4009,16 +4024,17 @@ export function useClassroom() {
         });
         return;
       }
-      const nextLabels: SpeakerLabels = {
-        ...(active?.speaker_labels ?? {}),
-      };
-      if (cleaned) {
-        nextLabels[speakerId] = cleaned;
-      } else {
-        delete nextLabels[speakerId];
-      }
+      if (!active) return;
 
-      if (active) {
+      if (demo) {
+        const nextLabels: SpeakerLabels = {
+          ...(active.speaker_labels ?? {}),
+        };
+        if (cleaned) {
+          nextLabels[speakerId] = cleaned;
+        } else {
+          delete nextLabels[speakerId];
+        }
         const optimistic: Classroom = {
           ...active,
           speaker_labels: nextLabels,
@@ -4028,47 +4044,66 @@ export function useClassroom() {
         setClassrooms((rows) =>
           rows.map((row) => (row.id === active.id ? optimistic : row)),
         );
+        return;
       }
 
-      if (!active || demo) return;
-
-      try {
-        const saved = await api<Classroom>(
-          `/api/classrooms/${encodeURIComponent(active.id)}/speakers`,
-          {
-            method: "PATCH",
-            body: JSON.stringify({
-              speaker_labels: nextLabels,
-              revision: active.revision,
-            }),
-          },
-        );
-        if (currentRef.current?.id !== active.id) return;
-        const mergedClassroom: Classroom = {
-          ...saved,
-          segments_revision:
-            currentRef.current?.segments_revision ?? saved.segments_revision ?? 0,
-        };
-        currentRef.current = mergedClassroom;
-        setCurrent(mergedClassroom);
-        setClassrooms((rows) =>
-          rows.map((row) => (row.id === active.id ? mergedClassroom : row)),
-        );
-        syncNotesFromServer(mergedClassroom);
-      } catch (e) {
-        if (previousClassroom && currentRef.current?.id === active.id) {
-          currentRef.current = previousClassroom;
-          setCurrent(previousClassroom);
+      const classroomId = active.id;
+      const queue =
+        speakerLabelQueueRef.current ??
+        (speakerLabelQueueRef.current = new SpeakerLabelRenameQueue());
+      await queue.enqueue({
+        classroomId,
+        speakerId,
+        displayName,
+        getClassroom: () =>
+          currentRef.current?.id === classroomId ? currentRef.current : null,
+        sendPatch: (id, speakerLabelsPayload, speakerLabelsRevision) =>
+          api<Classroom>(
+            `/api/classrooms/${encodeURIComponent(id)}/speakers`,
+            {
+              method: "PATCH",
+              body: JSON.stringify({
+                speaker_labels: speakerLabelsPayload,
+                speaker_labels_revision: speakerLabelsRevision,
+              }),
+            },
+          ),
+        applyUpdate: (id, update) => {
+          if (currentRef.current?.id === id) {
+            const latest = currentRef.current;
+            const nextClassroom: Classroom = {
+              ...latest,
+              speaker_labels: update.speaker_labels,
+              ...(update.speaker_labels_revision !== undefined
+                ? { speaker_labels_revision: update.speaker_labels_revision }
+                : {}),
+            };
+            currentRef.current = nextClassroom;
+            setCurrent(nextClassroom);
+          }
           setClassrooms((rows) =>
             rows.map((row) =>
-              row.id === active.id ? previousClassroom : row,
+              row.id === id
+                ? {
+                    ...row,
+                    speaker_labels: update.speaker_labels,
+                    ...(update.speaker_labels_revision !== undefined
+                      ? {
+                          speaker_labels_revision:
+                            update.speaker_labels_revision,
+                        }
+                      : {}),
+                  }
+                : row,
             ),
           );
-        }
-        report(e);
-      }
+        },
+        onError: (e) => {
+          report(e);
+        },
+      });
     },
-    [demo, report, syncNotesFromServer],
+    [demo, report],
   );
   return {
     settings,
