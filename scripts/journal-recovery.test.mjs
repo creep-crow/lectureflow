@@ -4375,3 +4375,938 @@ test("ackPendingBatch deletes only matching versions in memory-only fallback whe
   memJournal.close();
 });
 
+function createClosableFakeIndexedDB() {
+  const inner = createFakeIndexedDB();
+  const handles = [];
+  const openBehaviors = [];
+  let openCount = 0;
+
+  const makeClosedError = (kind = "dom") => {
+    if (kind === "code11") {
+      return { name: "Error", code: 11, message: "Invalid state" };
+    }
+    if (kind === "message") {
+      return new Error("The database connection is closing.");
+    }
+    const err = new Error(
+      "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+    );
+    err.name = "InvalidStateError";
+    return err;
+  };
+
+  return {
+    inner,
+    handles,
+    get openCount() {
+      return openCount;
+    },
+    get latestHandle() {
+      return handles[handles.length - 1] ?? null;
+    },
+    failNext(storeName, op, error) {
+      inner.failNext(storeName, op, error);
+    },
+    queueOpenBehavior(behavior) {
+      openBehaviors.push(behavior);
+    },
+    simulateBrowserClose(handle = handles[handles.length - 1]) {
+      handle.closedByBrowser = true;
+      handle.closedError = makeClosedError("dom");
+      handle.db.onclose?.({ target: handle.db });
+    },
+    simulateVersionChange(handle = handles[handles.length - 1]) {
+      handle.closedByBrowser = true;
+      handle.closedError = makeClosedError("dom");
+      handle.db.onversionchange?.({ target: handle.db });
+    },
+    simulateSilentClose(handle = handles[handles.length - 1], kind = "dom") {
+      handle.closedByBrowser = true;
+      handle.closedError = makeClosedError(kind);
+    },
+    open(name, version = 1) {
+      openCount += 1;
+      const behavior = openBehaviors.shift() ?? { type: "normal" };
+      if (behavior.type === "blocked") {
+        const req = {
+          result: null,
+          error: null,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          req.onblocked?.({ target: req });
+        });
+        return req;
+      }
+      if (behavior.type === "error") {
+        const req = {
+          result: null,
+          error: behavior.error ?? new Error("Open failed"),
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          req.onerror?.({ target: req });
+        });
+        return req;
+      }
+      if (behavior.type === "deferred") {
+        const req = {
+          result: null,
+          error: null,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        const rawReq = inner.open(name, version);
+        const rawDbReady = new Promise((resolve) => {
+          rawReq.onupgradeneeded = (evt) => {
+            req.result = rawReq.result;
+            req.onupgradeneeded?.(evt);
+          };
+          rawReq.onsuccess = () => resolve(rawReq.result);
+        });
+        behavior.onRequest({
+          async resolveSuccess() {
+            const rawDb = await rawDbReady;
+            const handle = {
+              closedByBrowser: false,
+              closedError: null,
+              closeCalls: 0,
+              db: null,
+            };
+            const wrappedDb = {
+              objectStoreNames: rawDb.objectStoreNames,
+              createObjectStore: (...args) => rawDb.createObjectStore(...args),
+              onclose: null,
+              onversionchange: null,
+              transaction(...args) {
+                if (handle.closedByBrowser || handle.closeCalls > 0) {
+                  throw handle.closedError ?? makeClosedError("dom");
+                }
+                return rawDb.transaction(...args);
+              },
+              close() {
+                handle.closeCalls += 1;
+                rawDb.close();
+              },
+            };
+            handle.db = wrappedDb;
+            handles.push(handle);
+            req.result = wrappedDb;
+            req.onsuccess?.({ target: req });
+            return handle;
+          },
+          fireBlocked() {
+            req.onblocked?.({ target: req });
+          },
+        });
+        return req;
+      }
+
+      const rawReq = inner.open(name, version);
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      rawReq.onupgradeneeded = (evt) => {
+        req.result = rawReq.result;
+        req.onupgradeneeded?.(evt);
+      };
+      rawReq.onsuccess = (evt) => {
+        const rawDb = rawReq.result;
+        const handle = {
+          closedByBrowser: behavior.type === "preclosed",
+          closedError:
+            behavior.type === "preclosed" ? makeClosedError("dom") : null,
+          closeCalls: 0,
+          db: null,
+        };
+        const wrappedDb = {
+          objectStoreNames: rawDb.objectStoreNames,
+          createObjectStore: (...args) => rawDb.createObjectStore(...args),
+          onclose: null,
+          onversionchange: null,
+          transaction(...args) {
+            if (handle.closedByBrowser || handle.closeCalls > 0) {
+              throw handle.closedError ?? makeClosedError("dom");
+            }
+            return rawDb.transaction(...args);
+          },
+          close() {
+            handle.closeCalls += 1;
+            rawDb.close();
+          },
+        };
+        handle.db = wrappedDb;
+        handles.push(handle);
+        req.result = wrappedDb;
+        req.onsuccess?.(evt);
+      };
+      rawReq.onerror = (evt) => {
+        req.error = rawReq.error;
+        req.onerror?.(evt);
+      };
+      return req;
+    },
+  };
+}
+
+test("SegmentJournal attaches db.onclose and db.onversionchange to invalidate dbPromise and transparently reopen", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+
+  const key1 = journalKey("cls-rc", "seg-1");
+  await journal.putPending({
+    key: key1,
+    classroomId: "cls-rc",
+    segment: { id: "seg-1", offset_ms: 1000, english: "First", chinese: "一" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  const handle1 = fakeIdb.latestHandle;
+  assert.equal(fakeIdb.openCount, 1);
+  assert.equal(typeof handle1.db.onclose, "function");
+  assert.equal(typeof handle1.db.onversionchange, "function");
+
+  // Browser closes the connection and fires onclose
+  fakeIdb.simulateBrowserClose(handle1);
+  const afterClose = await journal.listPendingForClassroom("cls-rc");
+  assert.equal(fakeIdb.openCount, 2);
+  assert.equal(afterClose.length, 1);
+  assert.equal(afterClose[0].segment.chinese, "一");
+
+  // Version change closes the handle and invalidates dbPromise
+  const handle2 = fakeIdb.latestHandle;
+  fakeIdb.simulateVersionChange(handle2);
+  assert.equal(handle2.closeCalls, 1);
+
+  const key2 = journalKey("cls-rc", "seg-2");
+  await journal.putPending({
+    key: key2,
+    classroomId: "cls-rc",
+    segment: { id: "seg-2", offset_ms: 2000, english: "Second", chinese: "二" },
+    version: 1,
+    seq: 2,
+    updatedAt: 200,
+  });
+  assert.equal(fakeIdb.openCount, 3);
+  assert.equal(await journal.isDurable(), true);
+  assert.equal((await journal.listPendingForClassroom("cls-rc")).length, 2);
+  journal.close();
+});
+
+test("SegmentJournal retries once on InvalidStateError across read methods and all 7 write methods", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+
+  const seg1 = { id: "seg-1", offset_ms: 1000, english: "Alpha", chinese: "甲" };
+  const seg2 = { id: "seg-2", offset_ms: 2000, english: "Beta", chinese: "乙" };
+  const seg3 = { id: "seg-3", offset_ms: 3000, english: "Gamma", chinese: "丙" };
+  const key1 = journalKey("cls-rw", "seg-1");
+  const key2 = journalKey("cls-rw", "seg-2");
+  const key3 = journalKey("cls-rw", "seg-3");
+
+  // Initial open
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // 1. putPending recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.putPending({
+    key: key1,
+    classroomId: "cls-rw",
+    segment: seg1,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  assert.equal(fakeIdb.openCount, 2);
+
+  // Read: listAllPending recovers from error code 11
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "code11");
+  const allPending = await journal.listAllPending();
+  assert.equal(fakeIdb.openCount, 3);
+  assert.equal(allPending.length, 1);
+
+  // Read: listPendingForClassroom recovers from closing-connection message
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "message");
+  const clsPending = await journal.listPendingForClassroom("cls-rw");
+  assert.equal(fakeIdb.openCount, 4);
+  assert.equal(clsPending.length, 1);
+
+  // 2. ackPending recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.ackPending("cls-rw", "seg-1", 1);
+  assert.equal(fakeIdb.openCount, 5);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-rw"), []);
+
+  // Seed seg-1 and seg-2 for quarantine tests
+  await journal.putPending({
+    key: key1,
+    classroomId: "cls-rw",
+    segment: seg1,
+    version: 2,
+    seq: 2,
+    updatedAt: 200,
+  });
+  await journal.putPending({
+    key: key2,
+    classroomId: "cls-rw",
+    segment: seg2,
+    version: 1,
+    seq: 3,
+    updatedAt: 300,
+  });
+
+  // 3. quarantinePending recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  const movedOne = await journal.quarantinePending(
+    {
+      key: key1,
+      classroomId: "cls-rw",
+      segment: seg1,
+      status: 422,
+      reason: "Validation failed",
+      quarantinedAt: 400,
+    },
+    2,
+  );
+  assert.equal(movedOne, true);
+  assert.equal(fakeIdb.openCount, 6);
+
+  // 4. quarantinePendingForClassroom recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "code11");
+  const movedClass = await journal.quarantinePendingForClassroom(
+    "cls-rw",
+    404,
+    "Classroom missing",
+  );
+  assert.equal(movedClass.length, 1);
+  assert.equal(movedClass[0].segment.id, "seg-2");
+  assert.equal(fakeIdb.openCount, 7);
+
+  // Read: listAllQuarantined & listQuarantinedForClassroom recover
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "message");
+  assert.equal((await journal.listAllQuarantined()).length, 2);
+  assert.equal(fakeIdb.openCount, 8);
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  assert.equal((await journal.listQuarantinedForClassroom("cls-rw")).length, 2);
+  assert.equal(fakeIdb.openCount, 9);
+
+  // 5. restoreQuarantined recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  const restored = await journal.restoreQuarantined({
+    key: key1,
+    classroomId: "cls-rw",
+    segment: seg1,
+    version: 3,
+    seq: 4,
+    updatedAt: 500,
+  });
+  assert.equal(restored.restored, true);
+  assert.equal(fakeIdb.openCount, 10);
+
+  // 6. putQuarantined recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "code11");
+  await journal.putQuarantined({
+    key: key3,
+    classroomId: "cls-rw",
+    segment: seg3,
+    status: 400,
+    reason: "Bad segment",
+    quarantinedAt: 600,
+  });
+  assert.equal(fakeIdb.openCount, 11);
+  assert.equal((await journal.listQuarantinedForClassroom("cls-rw")).length, 2);
+
+  // 7. deleteQuarantined recovers from silent InvalidStateError
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "message");
+  await journal.deleteQuarantined("cls-rw", "seg-3");
+  assert.equal(fakeIdb.openCount, 12);
+  assert.equal((await journal.listQuarantinedForClassroom("cls-rw")).length, 1);
+  assert.equal(await journal.isDurable(), true);
+  journal.close();
+
+  // Reload confirms all retried writes persisted durably
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom("cls-rw")).map((r) => r.segment.id),
+    ["seg-1"],
+  );
+  assert.deepEqual(
+    (await reloaded.listQuarantinedForClassroom("cls-rw")).map(
+      (r) => r.segment.id,
+    ),
+    ["seg-2"],
+  );
+  reloaded.close();
+});
+
+test("SegmentJournal closes late handles and does not reopen when journal.close() runs during openDb or retry", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let deferredControl = null;
+  fakeIdb.queueOpenBehavior({
+    type: "deferred",
+    onRequest(control) {
+      deferredControl = control;
+    },
+  });
+
+  const journal = createSegmentJournal(fakeIdb);
+  const durablePromise = journal.isDurable();
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Close while openDb is still in flight
+  journal.close();
+  const lateHandle = await deferredControl.resolveSuccess();
+  assert.equal(await durablePromise, false);
+  assert.equal(lateHandle.closeCalls, 1);
+
+  // Subsequent operations must not open a new IndexedDB handle
+  await journal.putPending({
+    key: journalKey("cls-closed", "seg-1"),
+    classroomId: "cls-closed",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Late", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Also verify late onsuccess after onblocked closes the late handle
+  const fakeIdb2 = createClosableFakeIndexedDB();
+  let blockedControl = null;
+  fakeIdb2.queueOpenBehavior({
+    type: "deferred",
+    onRequest(control) {
+      blockedControl = control;
+    },
+  });
+  const journal2 = createSegmentJournal(fakeIdb2);
+  const blockedCheck = journal2.isDurable();
+  blockedControl.fireBlocked();
+  assert.equal(await blockedCheck, false);
+  const lateAfterBlocked = await blockedControl.resolveSuccess();
+  assert.equal(lateAfterBlocked.closeCalls, 1);
+  // Once unblocked, a later call can open normally
+  assert.equal(await journal2.isDurable(), true);
+  assert.equal(fakeIdb2.openCount, 2);
+  journal2.close();
+});
+
+test("flushSegmentBatch and drainSaves complete without duplicate POSTs on reconnect and when ackPending fails permanently", async () => {
+  // Verify hooks/use-classroom.ts guards journal.ackPending inside onAck before dequeuing
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  const onAckMatch = hookSource.match(
+    /onAck:\s*async\s*\(item\)\s*=>\s*\{[\s\S]*?syncQueueState\(\);\s*\}/,
+  );
+  assert.ok(onAckMatch, "Expected onAck handler in hooks/use-classroom.ts");
+  assert.match(
+    onAckMatch[0],
+    /try\s*\{\s*await journal\.ackPending\(/,
+    "onAck must wrap journal.ackPending in try/catch",
+  );
+  assert.match(
+    onAckMatch[0],
+    /catch\s*\([^)]*\)\s*\{[\s\S]*?console\.warn\([\s\S]*?\}\s*if\s*\(queue\.current\.get\(item\.segment\.id\)\?\.version === item\.version\)\s*\{\s*queue\.current\.delete\(item\.segment\.id\);/,
+    "onAck must still delete saved item from queue.current after ackPending failure",
+  );
+
+  // Scenario 1: Handle closes mid-session, single reconnect retry succeeds
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const seg1 = { id: "seg-1", offset_ms: 1000, english: "Hello", chinese: "你好" };
+  const key1 = journalKey("cls-flush", "seg-1");
+  await journal.putPending({
+    key: key1,
+    classroomId: "cls-flush",
+    segment: seg1,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+
+  const queue1 = new Map([
+    ["seg-1", { classroomId: "cls-flush", segment: seg1, version: 1, seq: 1 }],
+  ]);
+  let postCount1 = 0;
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+
+  const drained1 = await drainSaves(
+    () => queue1,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue: queue1,
+        postBatch: async () => {
+          postCount1 += 1;
+        },
+        onAck: async (item) => {
+          try {
+            await journal.ackPending(
+              item.classroomId,
+              item.segment.id,
+              item.version,
+            );
+          } catch {
+            // Guarded like hooks/use-classroom.ts
+          }
+          if (queue1.get(item.segment.id)?.version === item.version) {
+            queue1.delete(item.segment.id);
+          }
+        },
+      });
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(drained1, true);
+  assert.equal(postCount1, 1);
+  assert.equal(queue1.size, 0);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-flush"), []);
+  journal.close();
+
+  // Scenario 2: Reconnect fails permanently (reopen returns pre-closed handle) ->
+  // ackPending rejects after 1 retry, guarded onAck still dequeues without duplicate POSTs,
+  // and leftover pending entry reconciles safely via mergePendingSegments on reload.
+  const fakeIdb2 = createClosableFakeIndexedDB();
+  const journal2 = createSegmentJournal(fakeIdb2);
+  await journal2.putPending({
+    key: key1,
+    classroomId: "cls-flush",
+    segment: seg1,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  fakeIdb2.simulateSilentClose(fakeIdb2.latestHandle, "dom");
+  fakeIdb2.queueOpenBehavior({ type: "preclosed" });
+
+  const queue2 = new Map([
+    ["seg-1", { classroomId: "cls-flush", segment: seg1, version: 1, seq: 1 }],
+  ]);
+  let postCount2 = 0;
+  let ackErrorCount = 0;
+
+  const drained2 = await drainSaves(
+    () => queue2,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue: queue2,
+        postBatch: async () => {
+          postCount2 += 1;
+        },
+        onAck: async (item) => {
+          try {
+            await journal2.ackPending(
+              item.classroomId,
+              item.segment.id,
+              item.version,
+            );
+          } catch {
+            ackErrorCount += 1;
+          }
+          if (queue2.get(item.segment.id)?.version === item.version) {
+            queue2.delete(item.segment.id);
+          }
+        },
+      });
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(drained2, true);
+  assert.equal(postCount2, 1);
+  assert.equal(ackErrorCount, 1);
+  assert.equal(queue2.size, 0);
+  // Opened initial handle + 1 retry handle (no infinite retry loop)
+  assert.equal(fakeIdb2.openCount, 2);
+  journal2.close();
+
+  // Reload reconciles leftover pending entry cleanly with server state
+  const reloaded2 = createSegmentJournal(fakeIdb2);
+  const leftover = await reloaded2.listPendingForClassroom("cls-flush");
+  assert.equal(leftover.length, 1);
+  const merged = mergePendingSegments([seg1], leftover);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, "seg-1");
+  assert.equal(merged[0].chinese, "你好");
+  reloaded2.close();
+});
+
+test("SegmentJournal preserves QuotaExceededError rejection and atomic rollback without retrying or disabling IndexedDB", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+
+  const seg = {
+    id: "seg-quota",
+    offset_ms: 1500,
+    english: "Quota sentence",
+    chinese: "配额句",
+  };
+  const key = journalKey("cls-quota", "seg-quota");
+  await journal.putQuarantined({
+    key,
+    classroomId: "cls-quota",
+    segment: seg,
+    status: 422,
+    reason: "Validation error",
+    quarantinedAt: 100,
+  });
+
+  const openBefore = fakeIdb.openCount;
+  const txBefore = fakeIdb.inner.transactions.length;
+  const quotaErr = new Error("QuotaExceededError: disk full");
+  quotaErr.name = "QuotaExceededError";
+  fakeIdb.failNext("pending", "put", quotaErr);
+
+  await assert.rejects(
+    () =>
+      journal.restoreQuarantined({
+        key,
+        classroomId: "cls-quota",
+        segment: seg,
+        version: 2,
+        seq: 2,
+        updatedAt: 200,
+      }),
+    /QuotaExceededError/,
+  );
+
+  // Must NOT reopen or retry on non-close errors, and transaction must roll back
+  assert.equal(fakeIdb.openCount, openBefore);
+  const txs = fakeIdb.inner.transactions.slice(txBefore);
+  assert.equal(txs.length, 1);
+  assert.equal(txs[0].status, "aborted");
+  assert.equal(await journal.isDurable(), true);
+  assert.equal((await journal.listQuarantinedForClassroom("cls-quota")).length, 1);
+  assert.equal((await journal.listPendingForClassroom("cls-quota")).length, 0);
+  journal.close();
+});
+
+test("ackPendingBatch retries once on InvalidStateError, honors closed guard, preserves lastClosedErr, and does not retry QuotaExceededError", async () => {
+  // 1. Single reconnect retry on silent InvalidStateError
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const seg1 = { id: "seg-b1", offset_ms: 1000, english: "B1", chinese: "一" };
+  const seg2 = { id: "seg-b2", offset_ms: 2000, english: "B2", chinese: "二" };
+  await journal.putPending({
+    key: journalKey("cls-batch-rc", seg1.id),
+    classroomId: "cls-batch-rc",
+    segment: seg1,
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await journal.putPending({
+    key: journalKey("cls-batch-rc", seg2.id),
+    classroomId: "cls-batch-rc",
+    segment: seg2,
+    version: 1,
+    seq: 2,
+    updatedAt: 200,
+  });
+  assert.equal(fakeIdb.openCount, 1);
+
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.ackPendingBatch("cls-batch-rc", [
+    { segmentId: seg1.id, version: 1 },
+    { segmentId: seg2.id, version: 1 },
+  ]);
+  assert.equal(fakeIdb.openCount, 2);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-batch-rc"), []);
+
+  // 2. lastClosedErr semantics: when retry open is blocked/errored, throws InvalidStateError instead of silently falling back
+  await journal.putPending({
+    key: journalKey("cls-batch-rc", seg1.id),
+    classroomId: "cls-batch-rc",
+    segment: seg1,
+    version: 2,
+    seq: 3,
+    updatedAt: 300,
+  });
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "blocked" });
+  await assert.rejects(
+    () =>
+      journal.ackPendingBatch("cls-batch-rc", [
+        { segmentId: seg1.id, version: 2 },
+      ]),
+    (err) => err?.name === "InvalidStateError",
+  );
+  assert.equal(fakeIdb.openCount, 3);
+
+  // 3. Non-close error (QuotaExceededError) rejects without retrying or reopening
+  // First reopen cleanly to get a fresh handle
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 4);
+  const quotaErr = new Error("QuotaExceededError: disk full");
+  quotaErr.name = "QuotaExceededError";
+  fakeIdb.failNext("pending", "delete", quotaErr);
+  await assert.rejects(
+    () =>
+      journal.ackPendingBatch("cls-batch-rc", [
+        { segmentId: seg1.id, version: 2 },
+      ]),
+    /QuotaExceededError/,
+  );
+  assert.equal(fakeIdb.openCount, 4);
+
+  // 4. closed guard: after journal.close(), ackPendingBatch does not reopen IndexedDB
+  const openBeforeClose = fakeIdb.openCount;
+  journal.close();
+  await journal.ackPendingBatch("cls-batch-rc", [
+    { segmentId: seg1.id, version: 2 },
+  ]);
+  assert.equal(fakeIdb.openCount, openBeforeClose);
+});
+
+test("ackPendingBatch honors custom ackPending override for both destructured and shallow-wrapped calls", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+  const destructuredCalls = [];
+  const origAckPending = journal.ackPending;
+  journal.ackPending = async (classroomId, segmentId, version) => {
+    destructuredCalls.push({ classroomId, segmentId, version });
+    return origAckPending(classroomId, segmentId, version);
+  };
+
+  const { ackPendingBatch } = journal;
+  await ackPendingBatch("cls-override", [
+    { segmentId: "seg-1", version: 1 },
+    { segmentId: "seg-2", version: 2 },
+  ]);
+  assert.deepEqual(destructuredCalls, [
+    { classroomId: "cls-override", segmentId: "seg-1", version: 1 },
+    { classroomId: "cls-override", segmentId: "seg-2", version: 2 },
+  ]);
+
+  const journal2 = createSegmentJournal(idb);
+  const wrappedCalls = [];
+  const wrapped = {
+    ...journal2,
+    ackPending: async (classroomId, segmentId, version) => {
+      wrappedCalls.push({ classroomId, segmentId, version });
+      return journal2.ackPending(classroomId, segmentId, version);
+    },
+  };
+  await wrapped.ackPendingBatch("cls-wrap", [
+    { segmentId: "seg-3", version: 1 },
+  ]);
+  assert.deepEqual(wrappedCalls, [
+    { classroomId: "cls-wrap", segmentId: "seg-3", version: 1 },
+  ]);
+
+  journal.close();
+  journal2.close();
+});
+
+test("hooks/use-classroom.ts onAckBatch guards ackPendingBatch and fallback ackPending so permanent errors never cause duplicate POSTs", async () => {
+  // Verify hooks/use-classroom.ts guards both ackPendingBatch and per-item fallback ackPending inside onAckBatch
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  const onAckBatchMatch = hookSource.match(
+    /onAckBatch:\s*async\s*\(items\)\s*=>\s*\{[\s\S]*?syncQueueState\(\);\s*\}/,
+  );
+  assert.ok(
+    onAckBatchMatch,
+    "Expected onAckBatch handler in hooks/use-classroom.ts",
+  );
+  assert.match(
+    onAckBatchMatch[0],
+    /if\s*\(typeof journal\.ackPendingBatch === "function"\)\s*\{\s*try\s*\{\s*await journal\.ackPendingBatch\(/,
+    "onAckBatch must wrap journal.ackPendingBatch in try/catch",
+  );
+  assert.match(
+    onAckBatchMatch[0],
+    /else\s*\{\s*for\s*\(const item of items\)\s*\{\s*try\s*\{\s*await journal\.ackPending\(/,
+    "onAckBatch fallback loop must wrap each journal.ackPending in try/catch",
+  );
+  assert.match(
+    onAckBatchMatch[0],
+    /console\.warn\([\s\S]*?for\s*\(const item of items\)\s*\{\s*if\s*\(\s*queue\.current\.get\(item\.segment\.id\)\?\.version === item\.version\s*\)\s*\{\s*queue\.current\.delete\(item\.segment\.id\);/,
+    "onAckBatch must still dequeue saved items and syncQueueState after journal ack errors",
+  );
+
+  // Scenario 1: ackPendingBatch fails permanently (reopen returns preclosed handle) ->
+  // guarded onAckBatch still dequeues all items, syncs once, and never re-POSTs.
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const segs = [
+    { id: "seg-1", offset_ms: 1000, english: "One", chinese: "一" },
+    { id: "seg-2", offset_ms: 2000, english: "Two", chinese: "二" },
+    { id: "seg-3", offset_ms: 3000, english: "Three", chinese: "三" },
+  ];
+  const queue = new Map();
+  for (let i = 0; i < segs.length; i++) {
+    queue.set(segs[i].id, {
+      classroomId: "cls-batch-perm",
+      segment: segs[i],
+      version: 1,
+      seq: i + 1,
+    });
+    await journal.putPending({
+      key: journalKey("cls-batch-perm", segs[i].id),
+      classroomId: "cls-batch-perm",
+      segment: segs[i],
+      version: 1,
+      seq: i + 1,
+      updatedAt: 100 + i,
+    });
+  }
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "preclosed" });
+
+  let postCount = 0;
+  let ackErrorCount = 0;
+  let syncCalls = 0;
+
+  const drained = await drainSaves(
+    () => queue,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue,
+        postBatch: async () => {
+          postCount += 1;
+        },
+        onAck: () => {
+          throw new Error("should use onAckBatch");
+        },
+        onAckBatch: async (items) => {
+          try {
+            await journal.ackPendingBatch(
+              items[0].classroomId,
+              items.map((item) => ({
+                segmentId: item.segment.id,
+                version: item.version,
+              })),
+            );
+          } catch {
+            ackErrorCount += 1;
+          }
+          for (const item of items) {
+            if (queue.get(item.segment.id)?.version === item.version) {
+              queue.delete(item.segment.id);
+            }
+          }
+          syncCalls += 1;
+        },
+      });
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(drained, true);
+  assert.equal(postCount, 1);
+  assert.equal(ackErrorCount, 1);
+  assert.equal(syncCalls, 1);
+  assert.equal(queue.size, 0);
+  assert.equal(fakeIdb.openCount, 2);
+  journal.close();
+
+  // Reload reconciles leftover pending entries cleanly with server state
+  const reloaded = createSegmentJournal(fakeIdb);
+  const leftover = await reloaded.listPendingForClassroom("cls-batch-perm");
+  assert.equal(leftover.length, 3);
+  const merged = mergePendingSegments(segs, leftover);
+  assert.equal(merged.length, 3);
+  reloaded.close();
+
+  // Scenario 2: Fallback loop partial failure (custom mock without ackPendingBatch;
+  // item 1 fails, items 2 and 3 still succeed, all 3 dequeue, zero duplicate POSTs).
+  const fallbackQueue = new Map(
+    segs.map((seg, i) => [
+      seg.id,
+      { classroomId: "cls-fallback", segment: seg, version: 1, seq: i + 1 },
+    ]),
+  );
+  const attemptedIds = [];
+  const ackedIds = [];
+  let fallbackErrors = 0;
+  let fallbackPosts = 0;
+  let fallbackSyncs = 0;
+  const partialMockJournal = {
+    ackPending: async (_classroomId, segmentId) => {
+      attemptedIds.push(segmentId);
+      if (segmentId === "seg-1") {
+        throw new Error("Simulated single-item IDB error");
+      }
+      ackedIds.push(segmentId);
+    },
+  };
+
+  const fallbackDrained = await drainSaves(
+    () => fallbackQueue,
+    async () => {
+      const res = await flushSegmentBatch({
+        queue: fallbackQueue,
+        postBatch: async () => {
+          fallbackPosts += 1;
+        },
+        onAck: () => {
+          throw new Error("should use onAckBatch");
+        },
+        onAckBatch: async (items) => {
+          if (typeof partialMockJournal.ackPendingBatch === "function") {
+            await partialMockJournal.ackPendingBatch(
+              items[0].classroomId,
+              items.map((item) => ({
+                segmentId: item.segment.id,
+                version: item.version,
+              })),
+            );
+          } else {
+            for (const item of items) {
+              try {
+                await partialMockJournal.ackPending(
+                  item.classroomId,
+                  item.segment.id,
+                  item.version,
+                );
+              } catch {
+                fallbackErrors += 1;
+              }
+            }
+          }
+          for (const item of items) {
+            if (fallbackQueue.get(item.segment.id)?.version === item.version) {
+              fallbackQueue.delete(item.segment.id);
+            }
+          }
+          fallbackSyncs += 1;
+        },
+      });
+      return res.ok;
+    },
+    () => false,
+  );
+
+  assert.equal(fallbackDrained, true);
+  assert.equal(fallbackPosts, 1);
+  assert.equal(fallbackErrors, 1);
+  assert.equal(fallbackSyncs, 1);
+  assert.equal(fallbackQueue.size, 0);
+  assert.deepEqual(attemptedIds, ["seg-1", "seg-2", "seg-3"]);
+  assert.deepEqual(ackedIds, ["seg-2", "seg-3"]);
+});
+

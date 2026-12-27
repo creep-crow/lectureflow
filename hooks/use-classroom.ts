@@ -900,11 +900,18 @@ export function useClassroom() {
             }
           },
           onAck: async (item) => {
-            await journal.ackPending(
-              item.classroomId,
-              item.segment.id,
-              item.version,
-            );
+            try {
+              await journal.ackPending(
+                item.classroomId,
+                item.segment.id,
+                item.version,
+              );
+            } catch (error) {
+              console.warn(
+                "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                error,
+              );
+            }
             if (queue.current.get(item.segment.id)?.version === item.version) {
               queue.current.delete(item.segment.id);
             }
@@ -913,20 +920,34 @@ export function useClassroom() {
           onAckBatch: async (items) => {
             if (!items.length) return;
             if (typeof journal.ackPendingBatch === "function") {
-              await journal.ackPendingBatch(
-                items[0].classroomId,
-                items.map((item) => ({
-                  segmentId: item.segment.id,
-                  version: item.version,
-                })),
-              );
+              try {
+                await journal.ackPendingBatch(
+                  items[0].classroomId,
+                  items.map((item) => ({
+                    segmentId: item.segment.id,
+                    version: item.version,
+                  })),
+                );
+              } catch (error) {
+                console.warn(
+                  "[use-classroom] Failed to acknowledge persisted segments in local journal:",
+                  error,
+                );
+              }
             } else {
               for (const item of items) {
-                await journal.ackPending(
-                  item.classroomId,
-                  item.segment.id,
-                  item.version,
-                );
+                try {
+                  await journal.ackPending(
+                    item.classroomId,
+                    item.segment.id,
+                    item.version,
+                  );
+                } catch (error) {
+                  console.warn(
+                    "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                    error,
+                  );
+                }
               }
             }
             for (const item of items) {
@@ -3097,31 +3118,47 @@ export function useClassroom() {
           let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
           let audioRetentionOp: Promise<void> | null = null;
+          let audioWarningEmitted = false;
+          const emitAudioWarning = (message: string) => {
+            if (audioWarningEmitted) return;
+            audioWarningEmitted = true;
+            setAudioStorageWarning(
+              message.trim() || "本地音频保存失败，转写与笔记不受影响。",
+            );
+          };
           const startAudioRetention = () => {
             if (!audioStore || audioRetentionOp) return;
             savedAudioDurationMs = Math.max(
               0,
               Math.round((getDurationSeconds() ?? 0) * 1000),
             );
-            audioRetentionOp = audioStore
-              .saveMediaBlob({
-                classroomId,
-                blob: params.file,
-                source: "import",
-                fileName: params.file.name,
-                mimeType: params.file.type,
-                durationMs: savedAudioDurationMs,
-                timelineStartMs: baseOffsetMs,
-                append: isAppendingToCurrent,
-              })
+            audioRetentionOp = Promise.resolve()
+              .then(() =>
+                audioStore.saveMediaBlob({
+                  classroomId,
+                  blob: params.file,
+                  source: "import",
+                  fileName: params.file.name,
+                  mimeType: params.file.type,
+                  durationMs: savedAudioDurationMs,
+                  timelineStartMs: baseOffsetMs,
+                  append: isAppendingToCurrent,
+                }),
+              )
               .then((res) => {
                 if (res.ok) {
                   retainedSessionIndex = res.sessionIndex ?? 0;
-                } else if (res.reason === "quota" || res.reason === "limit") {
-                  setAudioStorageWarning(res.message);
+                } else {
+                  emitAudioWarning(res.message);
                 }
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                const message =
+                  err instanceof Error && err.message.trim()
+                    ? err.message.trim()
+                    : "本地音频保存失败，转写与笔记不受影响。";
+                emitAudioWarning(message);
+              });
           };
           const translator = semanticFor(classroomId);
 
