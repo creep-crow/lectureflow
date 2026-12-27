@@ -2526,6 +2526,10 @@ test("Draft re-enqueue during outage preserves chronological order, elapsedBound
         /from\s+["']\.\/semantic-translation["']/g,
         `from ${JSON.stringify(semanticUrl)}`,
       ],
+      [
+        /from\s+["']\.\/classroom-types["']/g,
+        `from ${JSON.stringify(typesUrl)}`,
+      ],
     ]),
   );
   const { createClassroom, readClassroom, saveSegments } =

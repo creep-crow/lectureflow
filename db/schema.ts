@@ -1,5 +1,22 @@
 import { desc, sql } from "drizzle-orm";
-import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+import {
+  sqliteTable,
+  text,
+  integer,
+  index,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+export const folders = sqliteTable(
+  "folders",
+  {
+    id: text("id").primaryKey(),
+    owner: text("owner").notNull(),
+    name: text("name").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("idx_folders_owner_name").on(t.owner, t.name)],
+);
 export const classrooms = sqliteTable(
   "classrooms",
   {
@@ -12,12 +29,21 @@ export const classrooms = sqliteTable(
     speakerLabelsRevision: integer("speaker_labels_revision")
       .notNull()
       .default(0),
+    folderId: text("folder_id").references(() => folders.id, {
+      onDelete: "set null",
+    }),
+    tags: text("tags").notNull().default("[]"),
     revision: integer("revision").notNull().default(0),
     segmentsRevision: integer("segments_revision").notNull().default(0),
     deletedAt: text("deleted_at"),
   },
   (t) => [
     index("idx_classrooms_owner_created").on(t.owner, t.createdAt),
+    index("idx_classrooms_owner_folder_created").on(
+      t.owner,
+      t.folderId,
+      t.createdAt,
+    ),
     index("idx_classrooms_owner_active_created")
       .on(t.owner, desc(t.createdAt), desc(t.id))
       .where(sql`${t.deletedAt} IS NULL`),

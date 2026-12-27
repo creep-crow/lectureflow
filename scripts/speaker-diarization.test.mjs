@@ -182,6 +182,7 @@ async function loadModules() {
     "./server": serverUrl,
     "./classroom-types": typesUrl,
     "./semantic-translation": semanticUrl,
+    "./classroom-types": typesUrl,
   });
 
   const zodUrl = import.meta.resolve("zod");

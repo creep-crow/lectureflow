@@ -12596,6 +12596,9 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
     export const Download = icon("Download");
     export const RefreshCw = icon("RefreshCw");
     export const FileUp = icon("FileUp");
+    export const Folder = icon("Folder");
+    export const FolderPlus = icon("FolderPlus");
+    export const Tag = icon("Tag");
     export const X = icon("X");
   `);
 
@@ -12615,15 +12618,16 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
     const R = globalThis.__recReact.React;
     export const Fragment = R.Fragment;
     export function useState(init) {
+      const states = globalThis.__recReact.states;
       const idx = globalThis.__recReact.nextState();
-      if (!(idx in globalThis.__recReact.states)) {
-        globalThis.__recReact.states[idx] = typeof init === "function" ? init() : init;
+      if (!(idx in states)) {
+        states[idx] = typeof init === "function" ? init() : init;
       }
       const setState = (next) => {
-        const prev = globalThis.__recReact.states[idx];
-        globalThis.__recReact.states[idx] = typeof next === "function" ? next(prev) : next;
+        const prev = states[idx];
+        states[idx] = typeof next === "function" ? next(prev) : next;
       };
-      return [globalThis.__recReact.states[idx], setState];
+      return [states[idx], setState];
     }
     export function useRef(init) {
       const idx = globalThis.__recReact.nextRef();

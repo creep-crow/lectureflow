@@ -984,6 +984,8 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
     export function SelectTrigger({ children }) { return React.createElement("div", null, children); }
     export function SelectValue() { return null; }
     export function SelectContent({ children }) { return React.createElement("div", null, children); }
+    export function SelectGroup({ children }) { return React.createElement("div", null, children); }
+    export function SelectLabel({ children }) { return React.createElement("div", null, children); }
     export function SelectItem({ children }) { return React.createElement("div", null, children); }
   `);
   const appShellShimUrl = asModule(`
