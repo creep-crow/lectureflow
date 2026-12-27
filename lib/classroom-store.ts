@@ -1453,6 +1453,21 @@ function estimateSegmentRowBytes(row: RawSegment): number {
   );
 }
 
+function parseTranslationGroup(raw: RawSegment["translation_group"]): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function parseSegmentRow(s: RawSegment): Segment {
   const { speaker } = s;
   const parsed: Segment = {
@@ -1461,10 +1476,7 @@ function parseSegmentRow(s: RawSegment): Segment {
     offset_ms: s.offset_ms,
     english: s.english,
     chinese: s.chinese,
-    translation_group:
-      typeof s.translation_group === "string"
-        ? (JSON.parse(s.translation_group) as string[])
-        : s.translation_group,
+    translation_group: parseTranslationGroup(s.translation_group),
     ...(typeof speaker === "string" && speaker.length > 0 ? { speaker } : {}),
   };
   if (s.manually_edited) {

@@ -3577,6 +3577,12 @@ export function useClassroom() {
           const localRev = currentRef.current.segments_revision ?? 0;
           const fetchedRev = targeted.classroom.segments_revision ?? 0;
           if (fetchedRev < localRev) return null;
+          pruneSupersededPending(
+            active.id,
+            targeted.segments,
+            pendingForClassroom(active.id),
+            targeted.retired_segment_ids,
+          );
           let reconciledSegments: Segment[] = segmentsRef.current;
           updateSegments((rows) => {
             reconciledSegments = reconcileConflictSegment(

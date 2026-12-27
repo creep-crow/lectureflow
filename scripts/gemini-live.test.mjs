@@ -10367,3 +10367,297 @@ test("useClassroom background polling passes polled prefetchedMeta to readFullCl
   }
 });
 
+test("useClassroom targeted refreshSegmentsForConflict prunes pending queue and journal entries for retired_segment_ids while keeping unrelated live pending segments", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realSemanticUrl = asModule(
+    await compileTs("../lib/semantic-translation.ts"),
+  );
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSegmentJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realRetryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realFastTranslationUrl = asModule(
+    (await compileTs("../lib/fast-translation.ts"))
+      .replaceAll('from "./retry-after"', `from ${JSON.stringify(realRetryAfterUrl)}`)
+      .replaceAll(
+        'from "./semantic-translation"',
+        `from ${JSON.stringify(realSemanticUrl)}`,
+      ),
+  );
+  const realSegmentEditUrl = asModule(
+    (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll(
+        'from "./classroom-client"',
+        `from ${JSON.stringify(asModule("export async function api() { throw new Error('unused'); }"))}`,
+      )
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(asModule("export function translationKeys() { return []; }"))}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(asModule("export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }"))}`,
+      ),
+  );
+
+  const pendingInJournal = new Map();
+  const ackedPendingCalls = [];
+  globalThis.__TEST_TARGETED_RETIRED_PENDING__ = pendingInJournal;
+  globalThis.__TEST_TARGETED_RETIRED_ACKS__ = ackedPendingCalls;
+
+  const spyJournalUrl = asModule(`
+    export * from ${JSON.stringify(realSegmentJournalUrl)};
+    export function createSegmentJournal() {
+      return {
+        async putPending(entry) {
+          globalThis.__TEST_TARGETED_RETIRED_PENDING__.set(entry.key, entry);
+        },
+        async ackPending(classroomId, segmentId, version) {
+          globalThis.__TEST_TARGETED_RETIRED_ACKS__.push({ classroomId, segmentId, version });
+          const key = classroomId + ":" + segmentId;
+          const existing = globalThis.__TEST_TARGETED_RETIRED_PENDING__.get(key);
+          if (existing && existing.version === version) {
+            globalThis.__TEST_TARGETED_RETIRED_PENDING__.delete(key);
+          }
+        },
+        async quarantinePending() { return false; },
+        async quarantinePendingForClassroom() { return []; },
+        async restoreQuarantined() { return { restored: false }; },
+        async listAllPending() { return [...globalThis.__TEST_TARGETED_RETIRED_PENDING__.values()]; },
+        async listPendingForClassroom(classroomId) {
+          return [...globalThis.__TEST_TARGETED_RETIRED_PENDING__.values()].filter(
+            (e) => e.classroomId === classroomId,
+          );
+        },
+        async putQuarantined() {},
+        async deleteQuarantined() {},
+        async listAllQuarantined() { return []; },
+        async listQuarantinedForClassroom() { return []; },
+        async isDurable() { return true; },
+        close() {},
+      };
+    }
+  `);
+
+  const liveStubUrl = asModule(`
+    let latestCallbacks = null;
+    export function __emitFinal(text, speechAt) {
+      latestCallbacks?.onFinal?.(text, speechAt);
+    }
+    export class GeminiLive {
+      constructor(callbacks) {
+        latestCallbacks = callbacks;
+      }
+      async start() {
+        latestCallbacks?.onState?.("live");
+      }
+      getActiveDeviceId() {
+        return "";
+      }
+      async stop() {
+        latestCallbacks?.onState?.("stopped");
+      }
+      async cleanup() {
+        latestCallbacks?.onState?.("stopped");
+      }
+    }
+  `);
+  const liveStub = await import(liveStubUrl);
+
+  const classroom = {
+    id: "cls-live-retired-prune",
+    title: "Live Retired Prune Lecture",
+    notes: "",
+    created_at: "2026-01-01T00:00:00.000Z",
+    revision: 1,
+    segments_revision: 1,
+  };
+
+  let segAnchorId = null;
+  let segFollower1Id = null;
+  let segFollower2Id = null;
+  let fullClassroomFetchCount = 0;
+
+  const h = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: spyJournalUrl,
+    semanticTranslationModuleUrl: realSemanticUrl,
+    fastTranslationModuleUrl: realFastTranslationUrl,
+    segmentEditModuleUrl: realSegmentEditUrl,
+    geminiLiveModuleUrl: liveStubUrl,
+    translationApiImpl: async () => new Promise(() => {}),
+    apiImpl: async (path, options) => {
+      if (path === "/api/classrooms" && options?.method === "POST") {
+        return classroom;
+      }
+      if (path === "/api/classrooms") {
+        return { classrooms: [classroom] };
+      }
+      if (path === "/api/gemini/token") {
+        return { token: "tok-retired-prune", model: "gemini-live-test" };
+      }
+      if (
+        path === `/api/classrooms/${classroom.id}/segments` &&
+        options?.method === "POST"
+      ) {
+        // Hold segment saves in-flight so all emitted segments stay pending in queue & journal
+        return new Promise(() => {});
+      }
+      if (
+        segFollower1Id &&
+        path ===
+          `/api/classrooms/${classroom.id}/segments/${encodeURIComponent(segFollower1Id)}` &&
+        (!options?.method || options.method === "GET")
+      ) {
+        return {
+          classroom: {
+            id: classroom.id,
+            title: classroom.title,
+            segments_revision: 3,
+          },
+          segments: [
+            {
+              id: segAnchorId,
+              offset_ms: 1000,
+              english: "Merged surviving anchor.",
+              chinese: "已合并的存活锚点。",
+              translation_group: [],
+              manually_edited: true,
+            },
+          ],
+          retired_segment_ids: [segFollower1Id],
+        };
+      }
+      if (
+        segFollower2Id &&
+        path ===
+          `/api/classrooms/${classroom.id}/segments/${encodeURIComponent(segFollower2Id)}` &&
+        (!options?.method || options.method === "GET")
+      ) {
+        // Anchor was also deleted/retired -> segments: [] with retired_segment_ids
+        return {
+          classroom: {
+            id: classroom.id,
+            title: classroom.title,
+            segments_revision: 4,
+          },
+          segments: [],
+          retired_segment_ids: [segFollower2Id],
+        };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => {
+      fullClassroomFetchCount += 1;
+      throw new Error(
+        "live refreshSegmentsForConflict must not call readFullClassroom",
+      );
+    },
+  });
+
+  try {
+    await tick();
+    await h.current.newClassroom("Live Retired Prune Lecture");
+    await tick();
+    h.current.setSettings({
+      ...h.current.settings,
+      geminiKey: "test-gemini-key",
+    });
+    await tick();
+    await h.current.start();
+    await tick();
+
+    liveStub.__emitFinal("Anchor line.", 1000);
+    liveStub.__emitFinal("Retired follower one.", 2000);
+    liveStub.__emitFinal("Unrelated live line.", 3000);
+    await tick(40);
+    h.flushRender();
+
+    assert.equal(h.current.rawSegments.length, 3);
+    assert.equal(h.current.unsaved, 3);
+    assert.equal(pendingInJournal.size, 3);
+
+    const [segAnchor, segFollower1, segUnrelated] = h.current.rawSegments;
+    segAnchorId = segAnchor.id;
+    segFollower1Id = segFollower1.id;
+
+    // 1. Targeted conflict refresh returns surviving anchor + retired_segment_ids: [segFollower1Id]
+    const res1 = await h.current.refreshSegmentsForConflict(segFollower1Id);
+    await tick(20);
+    h.flushRender();
+
+    assert.ok(res1, "expected targeted conflict refresh result");
+    assert.equal(fullClassroomFetchCount, 0);
+    assert.ok(
+      !h.current.rawSegments.some((s) => s.id === segFollower1Id),
+      "retired follower must be removed from rawSegments",
+    );
+    assert.ok(
+      ackedPendingCalls.some((c) => c.segmentId === segFollower1Id),
+      "retired follower must be acked in SegmentJournal",
+    );
+    assert.ok(
+      !pendingInJournal.has(`${classroom.id}:${segFollower1Id}`),
+      "retired follower must be removed from pending journal map",
+    );
+    assert.ok(
+      pendingInJournal.has(`${classroom.id}:${segUnrelated.id}`),
+      "unrelated live pending segment must remain in pending journal",
+    );
+    assert.equal(
+      h.current.unsaved,
+      1,
+      "only the unrelated live pending segment should remain unsaved",
+    );
+
+    // 2. Targeted conflict refresh when anchor is also gone (segments: [] + retired_segment_ids)
+    liveStub.__emitFinal("Retired follower two.", 4000);
+    await tick(40);
+    h.flushRender();
+
+    const segFollower2 = h.current.rawSegments.find(
+      (s) => s.english === "Retired follower two.",
+    );
+    assert.ok(segFollower2, "expected second follower segment");
+    segFollower2Id = segFollower2.id;
+    assert.equal(h.current.unsaved, 2);
+    assert.ok(pendingInJournal.has(`${classroom.id}:${segFollower2Id}`));
+
+    const res2 = await h.current.refreshSegmentsForConflict(segFollower2Id);
+    await tick(20);
+    h.flushRender();
+
+    assert.ok(res2, "expected targeted conflict refresh result for empty segments");
+    assert.equal(fullClassroomFetchCount, 0);
+    assert.ok(
+      !h.current.rawSegments.some((s) => s.id === segFollower2Id),
+      "retired follower with missing anchor must be removed from rawSegments",
+    );
+    assert.ok(
+      ackedPendingCalls.some((c) => c.segmentId === segFollower2Id),
+      "retired follower with missing anchor must be acked in SegmentJournal",
+    );
+    assert.ok(
+      !pendingInJournal.has(`${classroom.id}:${segFollower2Id}`),
+      "retired follower with missing anchor must be removed from pending journal",
+    );
+    assert.ok(
+      pendingInJournal.has(`${classroom.id}:${segUnrelated.id}`),
+      "unrelated live pending segment must still remain pending",
+    );
+    assert.equal(h.current.unsaved, 1);
+  } finally {
+    delete globalThis.__TEST_TARGETED_RETIRED_PENDING__;
+    delete globalThis.__TEST_TARGETED_RETIRED_ACKS__;
+    h.unmount();
+    env.restore();
+  }
+});
+
