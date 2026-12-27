@@ -2,6 +2,7 @@ export type TranslationProgress = {
   type: "progress";
   characters: number;
   thinking: boolean;
+  delta?: string;
   stage?: "single" | "chunk" | "synthesize";
   chunkIndex?: number;
   chunkTotal?: number;
@@ -116,6 +117,9 @@ export async function readJsonResultStream<T>(
           type: "progress",
           characters: event.characters,
           thinking: Boolean(event.thinking),
+          ...(typeof event.delta === "string" && event.delta.length > 0
+            ? { delta: event.delta }
+            : {}),
           ...(stage ? { stage } : {}),
           ...(typeof event.chunkIndex === "number" &&
           Number.isFinite(event.chunkIndex)
@@ -135,46 +139,54 @@ export async function readJsonResultStream<T>(
 export async function readCompletionStream(
   response: Response,
   progress?: (event: TranslationProgress) => void,
+  signal?: AbortSignal,
 ) {
   let content = "",
     finish: string | null = null,
     usage: Record<string, unknown> | undefined,
     done = false;
-  await readEventStream(response, (raw) => {
-    if (raw === "[DONE]") {
-      done = true;
-      return;
-    }
-    if (done) return;
-    const event = JSON.parse(raw);
-    if (event.error) throw new Error("翻译接口返回了流式错误。");
-    if (
-      event.usage &&
-      typeof event.usage === "object" &&
-      !Array.isArray(event.usage)
-    ) {
-      usage = event.usage as Record<string, unknown>;
-    }
-    const choice =
-      event.choices?.find((item: { index?: number }) => item.index === 0) ||
-      event.choices?.[0];
-    if (!choice) return;
-    if (
-      typeof choice.delta?.reasoning_content === "string" &&
-      choice.delta.reasoning_content
-    )
-      progress?.({ type: "progress", characters: 0, thinking: true });
-    if (typeof choice.delta?.content === "string") {
-      content += choice.delta.content;
-      if (content.length > 256000) throw new Error("流式翻译内容过大。");
-      progress?.({
-        type: "progress",
-        characters: choice.delta.content.length,
-        thinking: false,
-      });
-    }
-    if (typeof choice.finish_reason === "string") finish = choice.finish_reason;
-  });
+  await readEventStream(
+    response,
+    (raw) => {
+      if (raw === "[DONE]") {
+        done = true;
+        return;
+      }
+      if (done) return;
+      const event = JSON.parse(raw);
+      if (event.error) throw new Error("翻译接口返回了流式错误。");
+      if (
+        event.usage &&
+        typeof event.usage === "object" &&
+        !Array.isArray(event.usage)
+      ) {
+        usage = event.usage as Record<string, unknown>;
+      }
+      const choice =
+        event.choices?.find((item: { index?: number }) => item.index === 0) ||
+        event.choices?.[0];
+      if (!choice) return;
+      if (
+        typeof choice.delta?.reasoning_content === "string" &&
+        choice.delta.reasoning_content
+      )
+        progress?.({ type: "progress", characters: 0, thinking: true });
+      if (typeof choice.delta?.content === "string") {
+        content += choice.delta.content;
+        if (content.length > 256000) throw new Error("流式翻译内容过大。");
+        progress?.({
+          type: "progress",
+          characters: choice.delta.content.length,
+          thinking: false,
+          ...(choice.delta.content.length > 0
+            ? { delta: choice.delta.content }
+            : {}),
+        });
+      }
+      if (typeof choice.finish_reason === "string") finish = choice.finish_reason;
+    },
+    signal,
+  );
   if (!finish || !content.trim())
     throw new Error("流式翻译提前结束或没有完整内容。");
   return {

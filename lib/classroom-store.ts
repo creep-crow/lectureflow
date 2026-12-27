@@ -7,6 +7,7 @@ import type {
   SearchScope,
   Segment,
   Analysis,
+  ChatMessage,
 } from "./classroom-types";
 import {
   joinEnglishFragments,
@@ -3367,4 +3368,157 @@ export async function saveAnalysis(
   if (result.content !== content || result.title !== title)
     throw new HttpError(409, "该 request_id 已用于其他内容。");
   return result;
+}
+
+const DEFAULT_CHAT_HISTORY_LIMIT = 200;
+
+export async function listChatMessages(
+  owner: string,
+  classroomId: string,
+  limit = DEFAULT_CHAT_HISTORY_LIMIT,
+): Promise<ChatMessage[]> {
+  await classroom(owner, classroomId);
+  const d1 = db();
+  const boundedLimit = Math.max(1, Math.min(limit, 500));
+  const result = await d1
+    .prepare(
+      `SELECT seq, id, classroom_id, role, content, model, created_at
+       FROM (
+         SELECT seq, id, classroom_id, role, content, model, created_at
+         FROM chat_messages
+         WHERE owner=? AND classroom_id=?
+         ORDER BY seq DESC
+         LIMIT ?
+       )
+       ORDER BY seq ASC`,
+    )
+    .bind(owner, classroomId, boundedLimit)
+    .all<ChatMessage>();
+  return result.results ?? [];
+}
+
+export async function readClassroomContextForChat(
+  owner: string,
+  classroomId: string,
+  historyLimit = DEFAULT_CHAT_HISTORY_LIMIT,
+): Promise<{
+  classroom: Classroom;
+  segments: Segment[];
+  latestAnalysis: Analysis | null;
+  history: ChatMessage[];
+}> {
+  const { classroom: c, segments } = await readClassroomTranscriptForSummary(
+    owner,
+    classroomId,
+  );
+  const d1 = db();
+  const boundedLimit = Math.max(1, Math.min(historyLimit, 500));
+  const [analysisResult, historyResult] = await d1.batch([
+    d1
+      .prepare(
+        `SELECT id, classroom_id, title, content, created_at
+         FROM analyses
+         WHERE owner=? AND classroom_id=?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .bind(owner, classroomId),
+    d1
+      .prepare(
+        `SELECT seq, id, classroom_id, role, content, model, created_at
+         FROM (
+           SELECT seq, id, classroom_id, role, content, model, created_at
+           FROM chat_messages
+           WHERE owner=? AND classroom_id=?
+           ORDER BY seq DESC
+           LIMIT ?
+         )
+         ORDER BY seq ASC`,
+      )
+      .bind(owner, classroomId, boundedLimit),
+  ]);
+  const latestAnalysis =
+    (analysisResult.results[0] as Analysis | undefined) ?? null;
+  const history = (historyResult.results as ChatMessage[] | undefined) ?? [];
+  return {
+    classroom: c,
+    segments,
+    latestAnalysis,
+    history,
+  };
+}
+
+export interface SaveChatTurnInput {
+  userMessageId: string;
+  userContent: string;
+  userCreatedAt: string;
+  assistantMessageId: string;
+  assistantContent: string;
+  assistantCreatedAt: string;
+  model: string;
+}
+
+export async function saveChatTurn(
+  owner: string,
+  classroomId: string,
+  turn: SaveChatTurnInput,
+): Promise<{ userMessage: ChatMessage; assistantMessage: ChatMessage }> {
+  await classroom(owner, classroomId);
+  const d1 = db();
+  await d1.batch([
+    d1
+      .prepare(
+        `INSERT INTO chat_messages (id, classroom_id, owner, role, content, model, created_at)
+         VALUES (?, ?, ?, 'user', ?, NULL, ?)`,
+      )
+      .bind(
+        turn.userMessageId,
+        classroomId,
+        owner,
+        turn.userContent,
+        turn.userCreatedAt,
+      ),
+    d1
+      .prepare(
+        `INSERT INTO chat_messages (id, classroom_id, owner, role, content, model, created_at)
+         VALUES (?, ?, ?, 'assistant', ?, ?, ?)`,
+      )
+      .bind(
+        turn.assistantMessageId,
+        classroomId,
+        owner,
+        turn.assistantContent,
+        turn.model,
+        turn.assistantCreatedAt,
+      ),
+  ]);
+  const saved = await d1
+    .prepare(
+      `SELECT seq, id, classroom_id, role, content, model, created_at
+       FROM chat_messages
+       WHERE owner=? AND classroom_id=? AND id IN (?, ?)
+       ORDER BY seq ASC`,
+    )
+    .bind(owner, classroomId, turn.userMessageId, turn.assistantMessageId)
+    .all<ChatMessage>();
+  const rows = saved.results ?? [];
+  const userMessage = rows.find((m) => m.id === turn.userMessageId);
+  const assistantMessage = rows.find((m) => m.id === turn.assistantMessageId);
+  if (!userMessage || !assistantMessage) {
+    throw new HttpError(500, "保存对话记录失败，请重试。");
+  }
+  return { userMessage, assistantMessage };
+}
+
+export async function clearChatMessages(
+  owner: string,
+  classroomId: string,
+): Promise<{ deleted: number }> {
+  await classroom(owner, classroomId);
+  const d1 = db();
+  const res = await d1
+    .prepare("DELETE FROM chat_messages WHERE owner=? AND classroom_id=?")
+    .bind(owner, classroomId)
+    .run();
+  return { deleted: Number(res.meta?.changes ?? 0) };
 }

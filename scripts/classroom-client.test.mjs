@@ -923,12 +923,24 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       ),
     )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll(
+      '"@/components/lecture-chat-panel"',
+      JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-classroom-chat"',
+      JSON.stringify(
+        asModule(
+          "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+        ),
+      ),
+    )
     .replaceAll(
       '"@/hooks/use-segment-editor"',
       JSON.stringify(
@@ -1669,12 +1681,24 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
       ),
     )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll(
+      '"@/components/lecture-chat-panel"',
+      JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(realNotesHookUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-classroom-chat"',
+      JSON.stringify(
+        asModule(
+          "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+        ),
+      ),
+    )
     .replaceAll(
       '"@/hooks/use-segment-editor"',
       JSON.stringify(
@@ -2107,12 +2131,24 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
       ),
     )
     .replaceAll('"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsShimUrl))
+    .replaceAll(
+      '"@/components/lecture-chat-panel"',
+      JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-classroom-chat"',
+      JSON.stringify(
+        asModule(
+          "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+        ),
+      ),
+    )
     .replaceAll(
       '"@/hooks/use-segment-editor"',
       JSON.stringify(
@@ -4452,6 +4488,10 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
       JSON.stringify(summaryPanelActionsShimUrl),
     )
     .replaceAll(
+      '"@/components/lecture-chat-panel"',
+      JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
+    .replaceAll(
       '"@/components/transcript-search-bar"',
       JSON.stringify(transcriptSearchBarShimUrl),
     )
@@ -4465,6 +4505,14 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     .replaceAll(
       '"@/hooks/use-classroom-summary"',
       JSON.stringify(classroomSummaryHookShimUrl),
+    )
+    .replaceAll(
+      '"@/hooks/use-classroom-chat"',
+      JSON.stringify(
+        asModule(
+          "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+        ),
+      ),
     )
     .replaceAll(
       '"@/hooks/use-segment-editor"',
