@@ -23,7 +23,10 @@ import {
   type ExportDeliveryHandler,
 } from "@/lib/export-recovery";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
-import { SpeakerLabelRenameQueue } from "@/lib/classroom-types";
+import {
+  mergeClassroomPreservingSpeakers,
+  SpeakerLabelRenameQueue,
+} from "@/lib/classroom-types";
 import {
   localJournal,
   type JournalStorageState,
@@ -583,35 +586,37 @@ export function useClassroom() {
     onSaved: (saved) => {
       if (currentRef.current?.id === saved.id) {
         const active = currentRef.current;
-        const preserveLocalSpeakers =
-          Boolean(speakerLabelQueueRef.current?.hasPending(saved.id)) ||
-          (active.speaker_labels_revision ?? 0) >
-            (saved.speaker_labels_revision ?? 0);
-        const merged: Classroom = {
-          ...saved,
-          segments_revision: active.segments_revision ?? 0,
-          speaker_labels: preserveLocalSpeakers
-            ? (active.speaker_labels ?? saved.speaker_labels ?? {})
-            : (saved.speaker_labels ?? active.speaker_labels ?? {}),
-          speaker_labels_revision: Math.max(
-            active.speaker_labels_revision ?? 0,
-            saved.speaker_labels_revision ?? 0,
-          ),
-        };
+        const hasPendingSpeakers = Boolean(
+          speakerLabelQueueRef.current?.hasPending(saved.id),
+        );
+        const merged = mergeClassroomPreservingSpeakers(
+          active,
+          saved,
+          hasPendingSpeakers,
+        );
         currentRef.current = merged;
         setCurrent(merged);
-        speakerLabelQueueRef.current?.syncClassroom(merged);
+        if (!hasPendingSpeakers) {
+          speakerLabelQueueRef.current?.syncClassroom(saved);
+        }
       }
     },
     onConflictLoaded: (latest) => {
       if (currentRef.current?.id === latest.classroom.id) {
-        const merged: Classroom = {
-          ...latest.classroom,
-          segments_revision: currentRef.current.segments_revision ?? 0,
-        };
+        const active = currentRef.current;
+        const hasPendingSpeakers = Boolean(
+          speakerLabelQueueRef.current?.hasPending(latest.classroom.id),
+        );
+        const merged = mergeClassroomPreservingSpeakers(
+          active,
+          latest.classroom,
+          hasPendingSpeakers,
+        );
         currentRef.current = merged;
         setCurrent(merged);
-        speakerLabelQueueRef.current?.syncClassroom(merged);
+        if (!hasPendingSpeakers) {
+          speakerLabelQueueRef.current?.syncClassroom(latest.classroom);
+        }
         applyAnalyses(latest.analyses);
       }
     },
@@ -1540,6 +1545,8 @@ export function useClassroom() {
             ? {
                 revision: currentRef.current.revision,
                 segmentsRevision: currentRef.current.segments_revision ?? 0,
+                speakerLabelsRevision:
+                  currentRef.current.speaker_labels_revision ?? 0,
                 analysisCount: analysesRef.current.length,
                 latestAnalysisId: analysesRef.current[0]?.id ?? "",
               }
@@ -1566,17 +1573,59 @@ export function useClassroom() {
           currentRef.current?.segments_revision,
           data.classroom.segments_revision ?? 0,
         );
-        if (
+        const hasPendingSpeakers = Boolean(
+          speakerLabelQueueRef.current?.hasPending(id),
+        );
+        const notesChanged =
           !hasPendingNotes() &&
-          hasNewerRevision(currentRef.current?.revision, data.classroom.revision)
-        ) {
-          const merged: Classroom = {
-            ...data.classroom,
-            segments_revision: currentRef.current.segments_revision ?? 0,
-          };
+          hasNewerRevision(currentRef.current?.revision, data.classroom.revision);
+        const speakerLabelsChanged = hasNewerRevision(
+          currentRef.current?.speaker_labels_revision,
+          data.classroom.speaker_labels_revision ?? 0,
+        );
+        if (notesChanged) {
+          const merged = mergeClassroomPreservingSpeakers(
+            currentRef.current,
+            data.classroom,
+            hasPendingSpeakers,
+          );
           syncNotesFromServer(merged);
           setCurrent(merged);
           currentRef.current = merged;
+          if (!hasPendingSpeakers) {
+            speakerLabelQueueRef.current?.syncClassroom(data.classroom);
+          }
+        } else if (speakerLabelsChanged) {
+          const merged: Classroom = {
+            ...currentRef.current,
+            speaker_labels: hasPendingSpeakers
+              ? (currentRef.current.speaker_labels ??
+                data.classroom.speaker_labels ??
+                {})
+              : (data.classroom.speaker_labels ??
+                currentRef.current.speaker_labels ??
+                {}),
+            speaker_labels_revision: Math.max(
+              currentRef.current.speaker_labels_revision ?? 0,
+              data.classroom.speaker_labels_revision ?? 0,
+            ),
+          };
+          setCurrent(merged);
+          currentRef.current = merged;
+          setClassrooms((rows) =>
+            rows.map((row) =>
+              row.id === id
+                ? {
+                    ...row,
+                    speaker_labels: merged.speaker_labels,
+                    speaker_labels_revision: merged.speaker_labels_revision,
+                  }
+                : row,
+            ),
+          );
+          if (!hasPendingSpeakers) {
+            speakerLabelQueueRef.current?.syncClassroom(data.classroom);
+          }
         }
         if (segmentsChanged && isIdleForSegmentSync()) {
           const full = await readFullClassroom(id, requestSignal);
@@ -1607,6 +1656,9 @@ export function useClassroom() {
               Math.max(elapsedRef.current, maxSegmentOffset(mergedSegments)),
             ),
           );
+          const hasPendingSpeakersAfterFull = Boolean(
+            speakerLabelQueueRef.current?.hasPending(id),
+          );
           if (
             !hasPendingNotes() &&
             hasNewerRevision(
@@ -1614,16 +1666,43 @@ export function useClassroom() {
               full.classroom.revision,
             )
           ) {
-            syncNotesFromServer(full.classroom);
-            setCurrent(full.classroom);
-            currentRef.current = full.classroom;
+            const mergedFull = mergeClassroomPreservingSpeakers(
+              currentRef.current,
+              full.classroom,
+              hasPendingSpeakersAfterFull,
+              { preserveSegmentsRevision: false },
+            );
+            syncNotesFromServer(mergedFull);
+            setCurrent(mergedFull);
+            currentRef.current = mergedFull;
+            if (!hasPendingSpeakersAfterFull) {
+              speakerLabelQueueRef.current?.syncClassroom(full.classroom);
+            }
           } else {
+            const preserveLocalSpeakers =
+              hasPendingSpeakersAfterFull ||
+              (currentRef.current.speaker_labels_revision ?? 0) >
+                (full.classroom.speaker_labels_revision ?? 0);
             const merged: Classroom = {
               ...currentRef.current,
               segments_revision: full.classroom.segments_revision ?? 0,
+              speaker_labels: preserveLocalSpeakers
+                ? (currentRef.current.speaker_labels ??
+                  full.classroom.speaker_labels ??
+                  {})
+                : (full.classroom.speaker_labels ??
+                  currentRef.current.speaker_labels ??
+                  {}),
+              speaker_labels_revision: Math.max(
+                currentRef.current.speaker_labels_revision ?? 0,
+                full.classroom.speaker_labels_revision ?? 0,
+              ),
             };
             setCurrent(merged);
             currentRef.current = merged;
+            if (!hasPendingSpeakersAfterFull) {
+              speakerLabelQueueRef.current?.syncClassroom(full.classroom);
+            }
           }
         }
       },
@@ -4068,6 +4147,12 @@ export function useClassroom() {
               }),
             },
           ),
+        refreshLatest: async (id) => {
+          const fresh = await api<ClassroomData>(
+            `/api/classrooms/${encodeURIComponent(id)}?segments=0`,
+          );
+          return fresh.classroom;
+        },
         applyUpdate: (id, update) => {
           if (currentRef.current?.id === id) {
             const latest = currentRef.current;

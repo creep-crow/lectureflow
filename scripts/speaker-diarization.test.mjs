@@ -1417,3 +1417,294 @@ test("live and archive speaker rename handlers do not call syncNotesFromServer o
   assert.match(archiveRenameBlock, /speaker_labels_revision/);
 });
 
+test("readClassroomPoll detects speaker_labels_revision changes and falls back cleanly on unmigrated 0012 DBs", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-poll-speakers";
+    const room = await store.createClassroom(owner, "Poll Speaker Labels");
+    const initial = await store.readClassroom(owner, room.id, 0, 0);
+
+    const unchangedBefore = await store.readClassroomPoll(owner, room.id, {
+      revision: initial.classroom.revision,
+      segmentsRevision: initial.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: initial.classroom.speaker_labels_revision ?? 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(unchangedBefore, { unchanged: true });
+
+    // Another tab renames a speaker, bumping only speaker_labels_revision (notes revision stays 0)
+    await store.saveSpeakerLabels(owner, room.id, { speaker_1: "Dr. Lin" }, 0);
+
+    const changedPoll = await store.readClassroomPoll(owner, room.id, {
+      revision: initial.classroom.revision,
+      segmentsRevision: initial.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.equal("unchanged" in changedPoll, false);
+    assert.equal(changedPoll.classroom.speaker_labels_revision, 1);
+    assert.deepEqual(changedPoll.classroom.speaker_labels, {
+      speaker_1: "Dr. Lin",
+    });
+
+    // Once client updates known.speakerLabelsRevision to 1, poll returns unchanged again
+    const unchangedAfter = await store.readClassroomPoll(owner, room.id, {
+      revision: changedPoll.classroom.revision,
+      segmentsRevision: changedPoll.classroom.segments_revision ?? 0,
+      speakerLabelsRevision: changedPoll.classroom.speaker_labels_revision ?? 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(unchangedAfter, { unchanged: true });
+  } finally {
+    sqlite.close();
+  }
+
+  // Unmigrated 0012 DB without speaker_labels_revision column must not crash in readClassroomPoll
+  const legacySqlite = new DatabaseSync(":memory:");
+  await applyMigrations(legacySqlite, "0012");
+  activeDb = createD1Adapter(legacySqlite);
+  try {
+    const owner = "u-poll-legacy";
+    const room = await store.createClassroom(owner, "Legacy Poll");
+    const poll = await store.readClassroomPoll(owner, room.id, {
+      revision: room.revision,
+      segmentsRevision: room.segments_revision ?? 0,
+      speakerLabelsRevision: 0,
+      analysisCount: 0,
+      latestAnalysisId: "",
+    });
+    assert.deepEqual(poll, { unchanged: true });
+  } finally {
+    legacySqlite.close();
+  }
+});
+
+test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing latest speaker_labels and revision so retries and queued edits succeed", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-409-recover";
+    const room = await store.createClassroom(owner, "Cross-Tab 409 Recovery");
+    let tabAClassroom = (await store.readClassroom(owner, room.id)).classroom;
+
+    // Tab B renames speaker_2 on the server, bumping speaker_labels_revision 0 -> 1
+    const tabBSaved = await store.saveSpeakerLabels(
+      owner,
+      room.id,
+      { speaker_2: "Prof. Lee" },
+      0,
+    );
+    assert.equal(tabBSaved.speaker_labels_revision, 1);
+
+    const queue = new types.SpeakerLabelRenameQueue();
+    const errors = [];
+    let refreshCount = 0;
+
+    const applyUpdate = (id, update) => {
+      if (tabAClassroom.id !== id) return;
+      tabAClassroom = {
+        ...tabAClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    const refreshLatest = async (id) => {
+      refreshCount++;
+      const fresh = await store.readClassroom(owner, id, 0, 0);
+      return fresh.classroom;
+    };
+
+    // Tab A attempts to rename speaker_1 with stale revision 0 -> gets 409 -> refreshes to rev 1
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].status, 409);
+    assert.equal(refreshCount, 1);
+    assert.equal(tabAClassroom.speaker_labels_revision, 1);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_2: "Prof. Lee",
+    });
+
+    // Immediate retry from Tab A now uses refreshed revision 1 and preserves Tab B's label
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+
+    assert.equal(errors.length, 1);
+    assert.equal(tabAClassroom.speaker_labels_revision, 2);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_1: "Alice",
+      speaker_2: "Prof. Lee",
+    });
+
+    // Another tab bumps revision 2 -> 3; Tab A queues two overlapping renames where first hits 409
+    await store.saveSpeakerLabels(
+      owner,
+      room.id,
+      { speaker_1: "Alice", speaker_2: "Prof. Lee", speaker_3: "Guest" },
+      2,
+    );
+    const p1 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Alice v2",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+    const p2 = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_4",
+      displayName: "TA Kim",
+      getClassroom: () => tabAClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      refreshLatest,
+      applyUpdate,
+      onError: (e) => errors.push(e),
+    });
+    await Promise.all([p1, p2]);
+
+    // p1 hit 409 and refreshed to rev 3; p2 automatically succeeded against rev 3 -> rev 4
+    assert.equal(errors.length, 2);
+    assert.equal(tabAClassroom.speaker_labels_revision, 4);
+    assert.deepEqual(tabAClassroom.speaker_labels, {
+      speaker_1: "Alice",
+      speaker_2: "Prof. Lee",
+      speaker_3: "Guest",
+      speaker_4: "TA Kim",
+    });
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("onConflictLoaded preserves in-flight optimistic speaker renames and records page keeps setData updaters pure", async () => {
+  const { types } = await loadModules();
+  const localClassroom = {
+    id: "room-1",
+    title: "Lecture 1",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Local draft",
+    revision: 1,
+    segments_revision: 5,
+    speaker_labels: { speaker_1: "Optimistic Prof" },
+    speaker_labels_revision: 1,
+  };
+  const serverLatest = {
+    id: "room-1",
+    title: "Lecture 1",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Server notes from conflict",
+    revision: 2,
+    segments_revision: 3,
+    speaker_labels: { speaker_1: "Old Server Prof" },
+    speaker_labels_revision: 1,
+  };
+
+  // When a speaker rename is in flight (hasPending = true), optimistic speaker_labels must be preserved
+  const mergedWhilePending = types.mergeClassroomPreservingSpeakers(
+    localClassroom,
+    serverLatest,
+    true,
+  );
+  assert.deepEqual(mergedWhilePending.speaker_labels, {
+    speaker_1: "Optimistic Prof",
+  });
+  assert.equal(mergedWhilePending.notes, "Server notes from conflict");
+  assert.equal(mergedWhilePending.revision, 2);
+  assert.equal(mergedWhilePending.segments_revision, 5);
+
+  // When idle (hasPending = false) and server has newer revision, server speaker_labels are adopted
+  const mergedWhenIdle = types.mergeClassroomPreservingSpeakers(
+    localClassroom,
+    { ...serverLatest, speaker_labels_revision: 2 },
+    false,
+  );
+  assert.deepEqual(mergedWhenIdle.speaker_labels, {
+    speaker_1: "Old Server Prof",
+  });
+  assert.equal(mergedWhenIdle.speaker_labels_revision, 2);
+
+  // Structural verification of hooks/use-classroom.ts and app/records/[id]/page.tsx
+  const [liveSrc, archiveSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  // Both onConflictLoaded handlers must check hasPending and merge speakers safely
+  const liveConflictStart = liveSrc.indexOf("onConflictLoaded:");
+  const liveConflictBlock = liveSrc.slice(
+    liveConflictStart,
+    liveSrc.indexOf("});", liveConflictStart),
+  );
+  assert.match(liveConflictBlock, /hasPending/);
+  assert.match(liveConflictBlock, /mergeClassroomPreservingSpeakers/);
+
+  const archiveNotesStart = archiveSrc.indexOf("const notes = useNotesAutosave({");
+  const archiveNotesEnd = archiveSrc.indexOf("const {", archiveNotesStart);
+  const archiveNotesBlock = archiveSrc.slice(archiveNotesStart, archiveNotesEnd);
+  const archiveConflictBlock = archiveNotesBlock.slice(
+    archiveNotesBlock.indexOf("onConflictLoaded:"),
+  );
+  assert.match(archiveConflictBlock, /hasPending/);
+  assert.match(archiveConflictBlock, /mergeClassroomPreservingSpeakers/);
+
+  // No ref mutations or syncClassroom side effects inside setData((prev) => ...) updaters
+  for (const snippet of [
+    archiveNotesBlock,
+    archiveSrc.slice(
+      archiveSrc.indexOf("onRenamed={(updated) => {"),
+      archiveSrc.indexOf("<h1>{data.classroom.title}</h1>"),
+    ),
+  ]) {
+    const updaterMatches = snippet.match(/setData\(\(prev\)\s*=>\s*\{[\s\S]*?\}\);/g) ?? [];
+    assert.ok(updaterMatches.length > 0, "expected setData updater blocks");
+    for (const updater of updaterMatches) {
+      assert.doesNotMatch(updater, /speakerLabelsRevisionRef\.current\s*=/);
+      assert.doesNotMatch(updater, /syncClassroom\(/);
+    }
+  }
+
+  // Live polling must pass speakerLabelsRevision and handle speaker_labels_revision updates
+  const pollStart = liveSrc.indexOf("return startClassroomPolling({");
+  const pollEnd = liveSrc.indexOf("function hasActiveClassroomBlockingPendingSaves", pollStart);
+  const pollBlock = liveSrc.slice(pollStart, pollEnd);
+  assert.match(pollBlock, /speakerLabelsRevision:/);
+  assert.match(pollBlock, /speaker_labels_revision/);
+});
+

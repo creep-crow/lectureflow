@@ -903,6 +903,28 @@ try {
     staleSpeakersResp.status === 409,
     "stale speaker_labels_revision returns HTTP 409",
   );
+  const latestAfterSpeaker = await request("/api/classrooms/" + id + "?segments=0");
+  const latestClassroom = latestAfterSpeaker.data.classroom;
+  const latestAnalyses = latestAfterSpeaker.data.analyses ?? [];
+  const staleSpeakerPoll = await request(
+    `/api/classrooms/${id}?segments=0&knownRevision=${latestClassroom.revision}&knownSegmentsRevision=${latestClassroom.segments_revision ?? 0}&knownSpeakerLabelsRevision=${baseSpeakerRev}&knownAnalysisCount=${latestAnalyses.length}&knownLatestAnalysisId=${encodeURIComponent(latestAnalyses[0]?.id ?? "")}`,
+  );
+  check(
+    staleSpeakerPoll.status === 200 &&
+      staleSpeakerPoll.data.unchanged !== true &&
+      staleSpeakerPoll.data.classroom?.speaker_labels_revision ===
+        baseSpeakerRev + 1 &&
+      staleSpeakerPoll.data.classroom?.speaker_labels?.speaker_1 ===
+        "Prof. Euler",
+    "poll with stale knownSpeakerLabelsRevision returns updated classroom",
+  );
+  const freshSpeakerPoll = await request(
+    `/api/classrooms/${id}?segments=0&knownRevision=${latestClassroom.revision}&knownSegmentsRevision=${latestClassroom.segments_revision ?? 0}&knownSpeakerLabelsRevision=${baseSpeakerRev + 1}&knownAnalysisCount=${latestAnalyses.length}&knownLatestAnalysisId=${encodeURIComponent(latestAnalyses[0]?.id ?? "")}`,
+  );
+  check(
+    freshSpeakerPoll.status === 200 && freshSpeakerPoll.data.unchanged === true,
+    "poll with current knownSpeakerLabelsRevision returns unchanged",
+  );
   console.log(JSON.stringify({ checks, fixtureClassroom: id }));
 } catch (error) {
   testFailed = true;

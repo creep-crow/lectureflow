@@ -41,7 +41,10 @@ import {
   type TranscriptSearchPanelCount,
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
-import { SpeakerLabelRenameQueue } from "@/lib/classroom-types";
+import {
+  mergeClassroomPreservingSpeakers,
+  SpeakerLabelRenameQueue,
+} from "@/lib/classroom-types";
 import { useRecordAudioPlayer } from "@/hooks/use-record-audio-player";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
@@ -221,50 +224,52 @@ export default function RecordDetail() {
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       revisionRef.current = saved.revision;
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(saved.id),
+      );
+      speakerLabelsRevisionRef.current = Math.max(
+        speakerLabelsRevisionRef.current,
+        saved.speaker_labels_revision ?? 0,
+      );
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(saved);
+      }
       setData((prev) => {
-        if (!prev) return prev;
-        const preserveLocalSpeakers =
-          Boolean(speakerLabelQueueRef.current?.hasPending(saved.id)) ||
-          (prev.classroom.speaker_labels_revision ?? 0) >
-            (saved.speaker_labels_revision ?? 0);
-        const nextSpeakerLabelsRevision = Math.max(
-          prev.classroom.speaker_labels_revision ?? 0,
-          saved.speaker_labels_revision ?? 0,
-        );
-        speakerLabelsRevisionRef.current = nextSpeakerLabelsRevision;
-        const nextClassroom: Classroom = {
-          ...saved,
-          segments_revision: prev.classroom.segments_revision ?? 0,
-          speaker_labels: preserveLocalSpeakers
-            ? (prev.classroom.speaker_labels ?? saved.speaker_labels ?? {})
-            : (saved.speaker_labels ?? prev.classroom.speaker_labels ?? {}),
-          speaker_labels_revision: nextSpeakerLabelsRevision,
-        };
-        speakerLabelQueueRef.current?.syncClassroom(nextClassroom);
+        if (!prev || prev.classroom.id !== saved.id) return prev;
         return {
           ...prev,
-          classroom: nextClassroom,
+          classroom: mergeClassroomPreservingSpeakers(
+            prev.classroom,
+            saved,
+            hasPendingSpeakers,
+          ),
         };
       });
     },
     onConflictLoaded: (latest) => {
       revisionRef.current = latest.classroom.revision;
-      speakerLabelsRevisionRef.current =
-        latest.classroom.speaker_labels_revision ??
-        speakerLabelsRevisionRef.current;
-      speakerLabelQueueRef.current?.syncClassroom(latest.classroom);
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              classroom: {
-                ...latest.classroom,
-                segments_revision: prev.classroom.segments_revision ?? 0,
-              },
-              analyses: latest.analyses,
-            }
-          : prev,
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(latest.classroom.id),
       );
+      speakerLabelsRevisionRef.current = Math.max(
+        speakerLabelsRevisionRef.current,
+        latest.classroom.speaker_labels_revision ?? 0,
+      );
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(latest.classroom);
+      }
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== latest.classroom.id) return prev;
+        return {
+          ...prev,
+          classroom: mergeClassroomPreservingSpeakers(
+            prev.classroom,
+            latest.classroom,
+            hasPendingSpeakers,
+          ),
+          analyses: latest.analyses,
+        };
+      });
     },
   });
   const {
@@ -880,6 +885,16 @@ export default function RecordDetail() {
           }
           return body as unknown as Classroom;
         },
+        refreshLatest: async (id) => {
+          const resp = await fetch(
+            `/api/classrooms/${encodeURIComponent(id)}?segments=0`,
+          );
+          if (!resp.ok) return null;
+          const body = (await resp
+            .json()
+            .catch(() => null)) as ClassroomData | null;
+          return body?.classroom ?? null;
+        },
         applyUpdate: (id, update) => {
           if (update.speaker_labels_revision !== undefined) {
             speakerLabelsRevisionRef.current = update.speaker_labels_revision;
@@ -1485,37 +1500,26 @@ export default function RecordDetail() {
                 onBeforeRename={prepareRename}
                 onRenamed={(updated) => {
                   revisionRef.current = updated.revision;
+                  const hasPendingSpeakers = Boolean(
+                    speakerLabelQueueRef.current?.hasPending(updated.id),
+                  );
+                  speakerLabelsRevisionRef.current = Math.max(
+                    speakerLabelsRevisionRef.current,
+                    updated.speaker_labels_revision ?? 0,
+                  );
+                  if (!hasPendingSpeakers) {
+                    speakerLabelQueueRef.current?.syncClassroom(updated);
+                  }
                   notes.syncFromServer(updated);
                   setData((prev) => {
                     if (!prev || prev.classroom.id !== updated.id) return prev;
-                    const preserveLocalSpeakers =
-                      Boolean(
-                        speakerLabelQueueRef.current?.hasPending(updated.id),
-                      ) ||
-                      (prev.classroom.speaker_labels_revision ?? 0) >
-                        (updated.speaker_labels_revision ?? 0);
-                    const nextSpeakerLabelsRevision = Math.max(
-                      prev.classroom.speaker_labels_revision ?? 0,
-                      updated.speaker_labels_revision ?? 0,
-                    );
-                    speakerLabelsRevisionRef.current =
-                      nextSpeakerLabelsRevision;
-                    const nextClassroom: Classroom = {
-                      ...updated,
-                      segments_revision: prev.classroom.segments_revision ?? 0,
-                      speaker_labels: preserveLocalSpeakers
-                        ? (prev.classroom.speaker_labels ??
-                          updated.speaker_labels ??
-                          {})
-                        : (updated.speaker_labels ??
-                          prev.classroom.speaker_labels ??
-                          {}),
-                      speaker_labels_revision: nextSpeakerLabelsRevision,
-                    };
-                    speakerLabelQueueRef.current?.syncClassroom(nextClassroom);
                     return {
                       ...prev,
-                      classroom: nextClassroom,
+                      classroom: mergeClassroomPreservingSpeakers(
+                        prev.classroom,
+                        updated,
+                        hasPendingSpeakers,
+                      ),
                     };
                   });
                 }}

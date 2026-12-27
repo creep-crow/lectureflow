@@ -1747,34 +1747,45 @@ export async function readClassroomPoll(
   known: {
     revision: number;
     segmentsRevision?: number;
+    speakerLabelsRevision?: number;
     analysisCount: number;
     latestAnalysisId: string;
   },
 ) {
-  const meta = await db()
-    .prepare(
-      `SELECT revision, segments_revision,
-        (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
-        (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
-      FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
-    )
-    .bind(id, owner, ANALYSES_LIMIT, id, owner)
-    .first<{
-      revision: number;
-      segments_revision: number;
-      analysis_count: number;
-      latest_analysis_id: string | null;
-    }>();
-  if (!meta) throw new HttpError(404, "未找到课堂。");
-  if (
-    meta.revision === known.revision &&
-    (known.segmentsRevision === undefined ||
-      meta.segments_revision === known.segmentsRevision) &&
-    meta.analysis_count === known.analysisCount &&
-    (meta.latest_analysis_id ?? "") === known.latestAnalysisId
-  )
-    return { unchanged: true as const };
-  return readClassroom(owner, id, 0, 0);
+  const d1 = db();
+  return withSpeakerLabelsRevisionFallback(
+    d1,
+    async (withSpeakerLabelsRevision) => {
+      const meta = await d1
+        .prepare(
+          `SELECT revision, segments_revision${withSpeakerLabelsRevision ? ", speaker_labels_revision" : ""},
+            (SELECT COUNT(*) FROM (SELECT 1 FROM analyses WHERE classroom_id=? AND owner=? LIMIT ?)) AS analysis_count,
+            (SELECT id FROM analyses WHERE classroom_id=c.id AND owner=c.owner ORDER BY created_at DESC, rowid DESC LIMIT 1) AS latest_analysis_id
+          FROM classrooms AS c WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`,
+        )
+        .bind(id, owner, ANALYSES_LIMIT, id, owner)
+        .first<{
+          revision: number;
+          segments_revision: number;
+          speaker_labels_revision?: number;
+          analysis_count: number;
+          latest_analysis_id: string | null;
+        }>();
+      if (!meta) throw new HttpError(404, "未找到课堂。");
+      if (
+        meta.revision === known.revision &&
+        (known.segmentsRevision === undefined ||
+          meta.segments_revision === known.segmentsRevision) &&
+        (known.speakerLabelsRevision === undefined ||
+          !withSpeakerLabelsRevision ||
+          meta.speaker_labels_revision === known.speakerLabelsRevision) &&
+        meta.analysis_count === known.analysisCount &&
+        (meta.latest_analysis_id ?? "") === known.latestAnalysisId
+      )
+        return { unchanged: true as const };
+      return readClassroom(owner, id, 0, 0);
+    },
+  );
 }
 export async function readAnalyses(owner: string, id: string) {
   await classroom(owner, id);
