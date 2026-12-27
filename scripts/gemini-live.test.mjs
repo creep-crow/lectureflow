@@ -730,12 +730,17 @@ async function mountUseClassroom({
       }
       return [...byClassroom.entries()].map(([classroomId, items]) => ({ classroomId, items }));
     }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending() {},
         async ackPending() {},
         async listAllPending() { return []; },
         async listPendingForClassroom() { return []; },
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async putQuarantined() {},
         async deleteQuarantined() {},
         async listAllQuarantined() { return []; },
@@ -5694,6 +5699,7 @@ test("useClassroom.importMedia guards append when translation is pending, preser
     export function findSupersededPendingEntries() { return []; }
     export function groupOrphanedQuarantined() { return []; }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     export function createSegmentJournal() {
       const pending = [
         {
@@ -5713,6 +5719,10 @@ test("useClassroom.importMedia guards append when translation is pending, preser
       return {
         async putPending() {},
         async ackPending() {},
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async quarantinePending() { return false; },
         async quarantinePendingForClassroom() { return []; },
         async restoreQuarantined() { return { restored: false }; },
@@ -6053,6 +6063,7 @@ test("useClassroom reconciles paused backup blockingUnsaved policy with synchron
       return q.filter((item) => item.classroomId === id);
     }
     export function groupOrphanedQuarantined() { return []; }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     export function createSegmentJournal() {
       const pending = new Map([
         [
@@ -6074,6 +6085,10 @@ test("useClassroom reconciles paused backup blockingUnsaved policy with synchron
       ]);
       return {
         async putPending(entry) { pending.set(entry.key, entry); },
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           const k = classroomId + ":" + segmentId;
           const cur = pending.get(k);
@@ -6341,11 +6356,16 @@ test("useClassroom importMedia({destination:'new'}) aborts previous classroom in
       return q.filter((item) => item.classroomId === id);
     }
     export function groupOrphanedQuarantined() { return []; }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     const pending = new Map([["cls-X:seg-x1", ${JSON.stringify(pendingEntryX)}]]);
     const quarantined = new Map();
     export function createSegmentJournal() {
       return {
         async putPending(entry) { pending.set(entry.classroomId + ":" + entry.segment.id, entry); },
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           const k = classroomId + ":" + segmentId;
           const cur = pending.get(k);
@@ -7411,11 +7431,16 @@ test("useClassroom purges pending queue/journal on manual edit and invalidates s
     export function groupOrphanedQuarantined() { return []; }
     export function findSupersededPendingEntries() { return []; }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending(entry) {
           globalThis.__TEST_JOURNAL_PENDING__.set(entry.key, entry);
         },
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           globalThis.__TEST_JOURNAL_ACKS__.push({ classroomId, segmentId, version });
           const key = classroomId + ":" + segmentId;
@@ -8765,10 +8790,15 @@ test("useClassroom pauses classroom when a current non-superseded segment fails 
       return q.filter((item) => item.classroomId === id);
     }
     export function groupOrphanedQuarantined() { return []; }
+    export function applyPendingSpeakerEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending() {},
         async ackPending() {},
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async quarantinePending() { return false; },
         async quarantinePendingForClassroom() { return []; },
         async restoreQuarantined() { return { restored: false }; },
@@ -9717,9 +9747,9 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
     mounted.flushRender();
     assert.equal(mounted.current.rawSegments.length, 2);
 
-    // 4. Reject the held PATCH with 500 -> B must remain, A's text edit must remain, only A's speaker rolls back
-    heldPatches[0].reject(Object.assign(new Error("Internal Server Error"), { status: 500 }));
-    await assert.rejects(() => patchPromise1, /Internal Server Error/);
+    // 4. Reject the held PATCH with terminal 400 -> B must remain, A's text edit must remain, only A's speaker rolls back, and promise rejects
+    heldPatches[0].reject(Object.assign(new Error("Bad Request"), { status: 400 }));
+    await assert.rejects(patchPromise1, /Bad Request/);
     mounted.flushRender();
 
     assert.equal(
@@ -9745,8 +9775,8 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
       "speaker_3",
     );
 
-    heldPatches[1].reject(Object.assign(new Error("Late failure"), { status: 500 }));
-    await assert.rejects(() => stalePatch, /Late failure/);
+    heldPatches[1].reject(Object.assign(new Error("Late failure"), { status: 400 }));
+    await assert.rejects(stalePatch, /Late failure/);
     mounted.flushRender();
     assert.equal(
       mounted.current.rawSegments.find((s) => s.id === segA.id).speaker,
@@ -10139,10 +10169,10 @@ test("useClassroom + real SQLite serializes overlapping speaker PATCHes after de
               firstPatchArrived();
               await firstPatchHeld;
               if (failFirstPatch) {
-                throw Object.assign(new Error("PATCH 1 failed"), { status: 500 });
+                throw Object.assign(new Error("PATCH 1 failed"), { status: 400 });
               }
             } else if (idx === 2 && failSecondPatch) {
-              throw Object.assign(new Error("PATCH 2 failed"), { status: 500 });
+              throw Object.assign(new Error("PATCH 2 failed"), { status: 400 });
             }
             return await storeMod.updateSegment(owner, patchMatch[1], patchMatch[2], body);
           } finally {
@@ -10268,6 +10298,183 @@ test("useClassroom + real SQLite serializes overlapping speaker PATCHes after de
   }
 });
 
+test("useClassroom keeps speaker edits queued on 5xx, blocks unload/switch, returns false from drainAllSaves, retries on recovery, and retries 409 via retryOnConflict", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSemanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
+  const realJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll('from "./semantic-translation"', `from ${JSON.stringify(realSemanticUrl)}`),
+  );
+  const realJournalMod = await import(realJournalUrl);
+  const sharedJournal = realJournalMod.createSegmentJournal(null);
+  globalThis.__SPEAKER_RETRY_TEST_JOURNAL__ = sharedJournal;
+  const wrappedJournalUrl = asModule(`
+    export * from ${JSON.stringify(realJournalUrl)};
+    export function createSegmentJournal() {
+      return globalThis.__SPEAKER_RETRY_TEST_JOURNAL__;
+    }
+  `);
+
+  const classroomA = {
+    id: "cls-spk-retry-a",
+    title: "Retry Class A",
+    created_at: "2026-01-01T00:00:00Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+  const classroomB = {
+    id: "cls-spk-retry-b",
+    title: "Retry Class B",
+    created_at: "2026-01-01T00:00:01Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 0,
+    speaker_labels: {},
+  };
+  const seg1 = {
+    id: "seg-retry-1",
+    offset_ms: 1000,
+    english: "Persisted segment.",
+    chinese: "已持久化片段。",
+    translation_group: [],
+    speaker: "speaker_1",
+  };
+
+  let patchMode = "503";
+  let patchCalls = [];
+  let serverRev = 1;
+  let serverSpeaker = seg1.speaker;
+
+  const mounted = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: wrappedJournalUrl,
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      const body = options?.body ? JSON.parse(options.body) : undefined;
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroomA, classroomB] };
+      }
+      if (reqPath === `/api/classrooms/${classroomA.id}/segments/${seg1.id}` && method === "PATCH") {
+        patchCalls.push({ body });
+        if (patchMode === "503") {
+          throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+        }
+        if (patchMode === "400") {
+          throw Object.assign(new Error("Invalid speaker"), { status: 400 });
+        }
+        if (patchMode === "conflict-once" && body.expected_segments_revision !== undefined) {
+          throw Object.assign(new Error("Conflict"), { status: 409 });
+        }
+        serverRev += 1;
+        serverSpeaker = body.speaker ?? undefined;
+        return {
+          segment: { ...seg1, speaker: serverSpeaker },
+          segments_revision: serverRev,
+        };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async (id) => ({
+      classroom: id === classroomA.id ? { ...classroomA, segments_revision: serverRev } : classroomB,
+      segments: id === classroomA.id ? [{ ...seg1, speaker: serverSpeaker }] : [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  try {
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(await mounted.current.loadClassroom(classroomA.id), true);
+    mounted.flushRender();
+
+    // 1. Transient 503 keeps UI speaker_2, keeps entry in SegmentJournal, blocks classroom switch & beforeunload, and makes drainPendingSaves return false.
+    patchMode = "503";
+    await mounted.current.assignSegmentSpeaker(mounted.current.rawSegments[0], "speaker_2");
+    mounted.flushRender();
+
+    assert.equal(
+      mounted.current.rawSegments[0].speaker,
+      "speaker_2",
+      "transient 503 must NOT revert optimistic speaker UI",
+    );
+    assert.equal(
+      (await sharedJournal.listPendingSpeakersForClassroom(classroomA.id)).length,
+      1,
+      "transient 503 must keep entry in SegmentJournal",
+    );
+    assert.equal(
+      await mounted.current.loadClassroom(classroomB.id),
+      false,
+      "classroom switch must be blocked while speaker edit is pending",
+    );
+    assert.equal(
+      await mounted.current.drainPendingSaves(),
+      false,
+      "drainPendingSaves must return false while speaker edit fails with 503",
+    );
+
+    // 2. When network recovers, drainPendingSaves retries and succeeds, clearing SegmentJournal and unblocking classroom switch.
+    patchMode = "ok";
+    assert.equal(await mounted.current.drainPendingSaves(), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.rawSegments[0].speaker, "speaker_2");
+    assert.deepEqual(
+      await sharedJournal.listPendingSpeakersForClassroom(classroomA.id),
+      [],
+      "successful speaker PATCH must ack entry in SegmentJournal",
+    );
+
+    // 3. Direct assignSegmentSpeaker on persisted segment during concurrent revision bump succeeds via retryOnConflict: true without reverting UI.
+    patchCalls = [];
+    patchMode = "conflict-once";
+    await mounted.current.assignSegmentSpeaker(mounted.current.rawSegments[0], "speaker_3");
+    mounted.flushRender();
+    assert.equal(patchCalls.length, 2, "expected initial 409 + retryOnConflict retry without expected_segments_revision");
+    assert.equal(patchCalls[0].body.expected_segments_revision !== undefined, true);
+    assert.equal(patchCalls[1].body.expected_segments_revision, undefined);
+    assert.equal(mounted.current.rawSegments[0].speaker, "speaker_3");
+    assert.deepEqual(
+      await sharedJournal.listPendingSpeakersForClassroom(classroomA.id),
+      [],
+    );
+    assert.equal(
+      await mounted.current.loadClassroom(classroomB.id),
+      true,
+      "classroom switch should succeed once speaker edits are persisted",
+    );
+
+    // 4. Terminal 4xx rejects assignSegmentSpeaker (for SpeakerBadgeControl inline error), reverts UI, and clears SegmentJournal.
+    assert.equal(await mounted.current.loadClassroom(classroomA.id), true);
+    mounted.flushRender();
+    patchMode = "400";
+    await assert.rejects(
+      () => mounted.current.assignSegmentSpeaker(mounted.current.rawSegments[0], "speaker_4"),
+      /Invalid speaker/,
+    );
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.rawSegments[0].speaker,
+      "speaker_3",
+      "terminal 400 must revert optimistic speaker UI to confirmed speaker",
+    );
+    assert.deepEqual(
+      await sharedJournal.listPendingSpeakersForClassroom(classroomA.id),
+      [],
+      "terminal 400 must clear pending speaker entry from SegmentJournal",
+    );
+  } finally {
+    delete globalThis.__SPEAKER_RETRY_TEST_JOURNAL__;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom background polling passes polled prefetchedMeta to readFullClassroom on stale segments_revision", async () => {
   const env = setupBrowserEnv();
   const initialClassroom = {
@@ -10387,6 +10594,123 @@ test("useClassroom background polling passes polled prefetchedMeta to readFullCl
   }
 });
 
+test("useClassroom scopes speaker transition blocker to the active classroom so unrelated pending speaker edits do not deadlock switching", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSemanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
+  const realJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll('from "./semantic-translation"', `from ${JSON.stringify(realSemanticUrl)}`),
+  );
+  const realJournalMod = await import(realJournalUrl);
+  const sharedJournal = realJournalMod.createSegmentJournal(null);
+  // Pre-seed a pending speaker edit for classroom A that will keep failing with 503.
+  await sharedJournal.putPendingSpeaker({
+    key: realJournalMod.journalKey("cls-scope-a", "seg-a-1"),
+    classroomId: "cls-scope-a",
+    anchorId: "seg-a-1",
+    targetIds: ["seg-a-1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 1000,
+  });
+  globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__ = sharedJournal;
+  const wrappedJournalUrl = asModule(`
+    export * from ${JSON.stringify(realJournalUrl)};
+    export function createSegmentJournal() {
+      return globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__;
+    }
+  `);
+
+  const classroomA = {
+    id: "cls-scope-a",
+    title: "Scope Class A",
+    created_at: "2026-01-01T00:00:00Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+  const classroomB = {
+    id: "cls-scope-b",
+    title: "Scope Class B",
+    created_at: "2026-01-01T00:00:01Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+  const classroomC = {
+    id: "cls-scope-c",
+    title: "Scope Class C",
+    created_at: "2026-01-01T00:00:02Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+
+  const mounted = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: wrappedJournalUrl,
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroomB, classroomC, classroomA] };
+      }
+      if (reqPath.startsWith(`/api/classrooms/${classroomA.id}/segments/`) && method === "PATCH") {
+        throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+      }
+      return {};
+    },
+    readFullClassroomImpl: async (id) => ({
+      classroom:
+        id === classroomA.id
+          ? classroomA
+          : id === classroomB.id
+            ? classroomB
+            : classroomC,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  try {
+    await tick(20);
+    mounted.flushRender();
+    // Pending speaker edit for classroom A is still queued (503).
+    assert.equal((await sharedJournal.listPendingSpeakersForClassroom(classroomA.id)).length, 1);
+
+    // Switching to classroom B and then away from classroom B to classroom C must NOT be blocked by classroom A's pending speaker edit.
+    assert.equal(await mounted.current.loadClassroom(classroomB.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomB.id);
+
+    assert.equal(await mounted.current.loadClassroom(classroomC.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomC.id);
+
+    // Switching INTO classroom A succeeds (active classroom is C which has no pending speaker edits),
+    // and once classroom A IS active, leaving classroom A IS blocked because classroom A has a pending speaker edit.
+    assert.equal(await mounted.current.loadClassroom(classroomA.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomA.id);
+
+    assert.equal(
+      await mounted.current.loadClassroom(classroomB.id),
+      false,
+      "leaving active classroom A must still be blocked while classroom A has pending speaker edits",
+    );
+  } finally {
+    delete globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
 test("useClassroom targeted refreshSegmentsForConflict prunes pending queue and journal entries for retired_segment_ids while keeping unrelated live pending segments", async () => {
   const env = setupBrowserEnv();
   const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
@@ -10460,6 +10784,10 @@ test("useClassroom targeted refreshSegmentsForConflict prunes pending queue and 
         async deleteQuarantined() {},
         async listAllQuarantined() { return []; },
         async listQuarantinedForClassroom() { return []; },
+        async putPendingSpeaker() {},
+        async ackPendingSpeaker() {},
+        async listAllPendingSpeakers() { return []; },
+        async listPendingSpeakersForClassroom() { return []; },
         async isDurable() { return true; },
         close() {},
       };

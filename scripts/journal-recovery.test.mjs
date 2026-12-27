@@ -37,6 +37,7 @@ const journalUrl = asModule(
   ]),
 );
 const {
+  applyPendingSpeakerEdits,
   collectRefinedSegmentIds,
   createSegmentJournal,
   filterQuarantinedForClassroom,
@@ -4105,6 +4106,146 @@ test("findSupersededPendingEntries and mergePendingSegments reject stale grouped
   );
 });
 
+test("SegmentJournal upgrades IDB v1 -> v2 with pending_speaker store, enforces monotonic tokens, and preserves in-memory fallback", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  // Seed a v1 database first to verify clean v1 -> v2 upgrade preserves existing stores.
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.open("lectureflow-segment-journal", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const pending = db.createObjectStore("pending", { keyPath: "key" });
+      pending.createIndex("by_classroom", "classroomId", { unique: false });
+      const quarantine = db.createObjectStore("quarantine", { keyPath: "key" });
+      quarantine.createIndex("by_classroom", "classroomId", { unique: false });
+    };
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+
+  const journal = createSegmentJournal(fakeIdb);
+  const entryA1 = {
+    key: journalKey("cls-1", "seg-1"),
+    classroomId: "cls-1",
+    anchorId: "seg-1",
+    targetIds: ["seg-1", "seg-2"],
+    speaker: "speaker_2",
+    token: 2,
+    updatedAt: 2000,
+  };
+  await journal.putPendingSpeaker(entryA1);
+  // Stale lower token must NOT overwrite newer token.
+  await journal.putPendingSpeaker({
+    ...entryA1,
+    speaker: "speaker_1",
+    token: 1,
+    updatedAt: 1000,
+  });
+  const entryB = {
+    key: journalKey("cls-2", "seg-9"),
+    classroomId: "cls-2",
+    anchorId: "seg-9",
+    targetIds: ["seg-9"],
+    speaker: null,
+    token: 3,
+    updatedAt: 3000,
+  };
+  await journal.putPendingSpeaker(entryB);
+
+  const all = await journal.listAllPendingSpeakers();
+  assert.deepEqual(all, [entryA1, entryB]);
+  const cls1Only = await journal.listPendingSpeakersForClassroom("cls-1");
+  assert.deepEqual(cls1Only, [entryA1]);
+
+  // Stale ack with wrong token does not delete entryA1.
+  await journal.ackPendingSpeaker("cls-1", "seg-1", 1);
+  assert.equal((await journal.listPendingSpeakersForClassroom("cls-1")).length, 1);
+
+  // Matching ack deletes entryA1.
+  await journal.ackPendingSpeaker("cls-1", "seg-1", 2);
+  assert.deepEqual(await journal.listPendingSpeakersForClassroom("cls-1"), []);
+
+  // Reopen a fresh journal over the same IDB to verify durability across reload.
+  journal.close();
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await reloaded.listAllPendingSpeakers(), [entryB]);
+  reloaded.close();
+
+  // In-memory fallback (null IDBFactory) supports the same contract.
+  const memJournal = createSegmentJournal(null);
+  await memJournal.putPendingSpeaker(entryA1);
+  await memJournal.putPendingSpeaker({ ...entryA1, speaker: "speaker_1", token: 1 });
+  assert.deepEqual(await memJournal.listAllPendingSpeakers(), [entryA1]);
+  await memJournal.ackPendingSpeaker("cls-1", "seg-1", 1);
+  assert.equal((await memJournal.listAllPendingSpeakers()).length, 1);
+  await memJournal.ackPendingSpeaker("cls-1", "seg-1", 2);
+  assert.deepEqual(await memJournal.listAllPendingSpeakers(), []);
+});
+
+test("mergePendingSegments preserves pending.segment.speaker and applyPendingSpeakerEdits overlays queued speaker edits", () => {
+  const serverSegments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "Hello",
+      chinese: "你好",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "World",
+      chinese: "世界",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+  ];
+  const pendingEntries = [
+    {
+      key: journalKey("cls-1", "seg-1"),
+      classroomId: "cls-1",
+      segment: {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Hello",
+        chinese: "你好",
+        translation_group: [],
+        speaker: "speaker_2",
+      },
+      version: 1,
+      seq: 1,
+      updatedAt: 1000,
+    },
+  ];
+  const merged = mergePendingSegments(serverSegments, pendingEntries);
+  assert.equal(merged[0].speaker, "speaker_2");
+  assert.equal(merged[1].speaker, "speaker_1");
+
+  const overlaid = applyPendingSpeakerEdits(merged, [
+    {
+      key: journalKey("cls-1", "seg-2"),
+      classroomId: "cls-1",
+      anchorId: "seg-2",
+      targetIds: ["seg-2"],
+      speaker: "speaker_3",
+      token: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-1", "seg-1"),
+      classroomId: "cls-1",
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      speaker: null,
+      token: 2,
+      updatedAt: 2000,
+    },
+  ]);
+  assert.equal(overlaid[0].speaker, undefined);
+  assert.equal("speaker" in overlaid[0], false);
+  assert.equal(overlaid[1].speaker, "speaker_3");
+});
+
 test("ackPendingBatch + onAckBatch clears a 50-segment slice in 1 IndexedDB readwrite transaction and 1 syncQueueState call", async () => {
   const baseIdb = createControllableIndexedDB();
   let pendingReadWriteTxCount = 0;
@@ -5003,6 +5144,157 @@ test("SegmentJournal preserves QuotaExceededError rejection and atomic rollback 
   assert.equal((await journal.listQuarantinedForClassroom("cls-quota")).length, 1);
   assert.equal((await journal.listPendingForClassroom("cls-quota")).length, 0);
   journal.close();
+});
+
+test("SegmentJournal reconnects closed IDB handle on putPendingSpeaker and ackPendingSpeaker", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const entry = {
+    key: journalKey("cls-spk-reconnect", "seg-1"),
+    classroomId: "cls-spk-reconnect",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 1000,
+  };
+  await journal.putPendingSpeaker(entry);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Close the active IDB handle without firing onclose (simulating silent browser close)
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+
+  const updated = { ...entry, speaker: "speaker_3", token: 2, updatedAt: 2000 };
+  await journal.putPendingSpeaker(updated);
+  assert.equal(fakeIdb.openCount, 2);
+  assert.deepEqual(
+    await journal.listPendingSpeakersForClassroom("cls-spk-reconnect"),
+    [updated],
+  );
+
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.ackPendingSpeaker("cls-spk-reconnect", "seg-1", 2);
+  assert.equal(fakeIdb.openCount, 3);
+  assert.deepEqual(
+    await journal.listPendingSpeakersForClassroom("cls-spk-reconnect"),
+    [],
+  );
+
+  // After journal.close(), putPendingSpeaker / ackPendingSpeaker must not reopen IDB.
+  journal.close();
+  const opensAfterClose = fakeIdb.openCount;
+  await journal.putPendingSpeaker({ ...entry, token: 3, updatedAt: 3000 });
+  await journal.ackPendingSpeaker("cls-spk-reconnect", "seg-1", 3);
+  assert.equal(fakeIdb.openCount, opensAfterClose);
+});
+
+test("SegmentJournal IDB v1 -> v2 upgrade preserves pre-existing pending and quarantine records and coordinates two tabs via db.onversionchange", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const v1Pending = {
+    key: journalKey("cls-v1", "seg-p1"),
+    classroomId: "cls-v1",
+    segment: {
+      id: "seg-p1",
+      offset_ms: 1000,
+      english: "Pre-upgrade pending sentence",
+      chinese: "升级前待同步句",
+      speaker: "speaker_1",
+    },
+    version: 2,
+    seq: 10,
+    updatedAt: 1000,
+  };
+  const v1Quarantine = {
+    key: journalKey("cls-v1", "seg-q1"),
+    classroomId: "cls-v1",
+    segment: {
+      id: "seg-q1",
+      offset_ms: 2000,
+      english: "Pre-upgrade quarantined sentence",
+      chinese: "升级前隔离句",
+    },
+    status: 422,
+    reason: "Validation error",
+    quarantinedAt: 1500,
+    sourceVersion: 1,
+  };
+
+  // 1. Seed a genuine v1 database containing both pending and quarantine records.
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.inner.open("lectureflow-segment-journal", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const pending = db.createObjectStore("pending", { keyPath: "key" });
+      pending.createIndex("by_classroom", "classroomId", { unique: false });
+      const quarantine = db.createObjectStore("quarantine", { keyPath: "key" });
+      quarantine.createIndex("by_classroom", "classroomId", { unique: false });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(["pending", "quarantine"], "readwrite");
+      tx.objectStore("pending").put(v1Pending);
+      tx.objectStore("quarantine").put(v1Quarantine);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  // 2. Tab 1 opens the DB (triggering v1 -> v2 upgrade) and verifies all v1 records survived intact.
+  const tab1 = createSegmentJournal(fakeIdb);
+  const tab2 = createSegmentJournal(fakeIdb);
+
+  assert.deepEqual(await tab1.listAllPending(), [v1Pending]);
+  assert.deepEqual(await tab1.listPendingForClassroom("cls-v1"), [v1Pending]);
+  assert.deepEqual(await tab1.listAllQuarantined(), [v1Quarantine]);
+  assert.deepEqual(await tab1.listQuarantinedForClassroom("cls-v1"), [v1Quarantine]);
+  const tab1InitialHandle = fakeIdb.latestHandle;
+  assert.equal(fakeIdb.openCount, 1);
+
+  // 3. Simulate concurrent second tab opening while versionchange fires on Tab 1's handle (#144 onversionchange).
+  fakeIdb.simulateVersionChange(tab1InitialHandle);
+  assert.ok(
+    tab1InitialHandle.closeCalls >= 1,
+    "Tab 1 db.onversionchange must close its old handle so concurrent tab upgrades are not blocked",
+  );
+
+  // Both Tab 2 (fresh open) and Tab 1 (auto-reconnecting after versionchange) operate cleanly over v2.
+  const spkEntryTab2 = {
+    key: journalKey("cls-v1", "seg-p1"),
+    classroomId: "cls-v1",
+    anchorId: "seg-p1",
+    targetIds: ["seg-p1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 2000,
+  };
+  const spkEntryTab1 = {
+    key: journalKey("cls-v2", "seg-p2"),
+    classroomId: "cls-v2",
+    anchorId: "seg-p2",
+    targetIds: ["seg-p2"],
+    speaker: "speaker_3",
+    token: 2,
+    updatedAt: 2500,
+  };
+
+  await Promise.all([
+    tab2.putPendingSpeaker(spkEntryTab2),
+    tab1.putPendingSpeaker(spkEntryTab1),
+  ]);
+
+  // All v1 pending & quarantine records remain intact alongside v2 pending_speaker records across both tabs.
+  assert.deepEqual(await tab2.listAllPending(), [v1Pending]);
+  assert.deepEqual(await tab2.listAllQuarantined(), [v1Quarantine]);
+  assert.deepEqual(await tab1.listAllPendingSpeakers(), [spkEntryTab2, spkEntryTab1]);
+  assert.deepEqual(await tab2.listAllPendingSpeakers(), [spkEntryTab2, spkEntryTab1]);
+  assert.equal(fakeIdb.openCount, 3, "Tab 1 initial + Tab 2 open + Tab 1 reconnect after versionchange");
+
+  tab1.close();
+  tab2.close();
 });
 
 test("ackPendingBatch retries once on InvalidStateError, honors closed guard, preserves lastClosedErr, and does not retry QuotaExceededError", async () => {

@@ -873,6 +873,7 @@ function referenceRefinementWindow(rows, dirty) {
       english: r.english,
       chinese: r.chinese,
       translation_group: r.translation_group || [],
+      speaker: r.speaker?.trim() || null,
     })),
     drafts: selected
       .filter((r) => r.chinese)
@@ -893,7 +894,9 @@ function referenceSnapshotMatches(rows, expected) {
       row.english === prior.english &&
       row.chinese === prior.chinese &&
       JSON.stringify(row.translation_group || []) ===
-        JSON.stringify(prior.translation_group || [])
+        JSON.stringify(prior.translation_group || []) &&
+      (prior.speaker === undefined ||
+        (row.speaker?.trim() || null) === (prior.speaker?.trim() || null))
     );
   });
 }
@@ -3740,6 +3743,238 @@ test("FastTranslator.polish preserves dirty and rejectedDrafts when invalidate f
     assert.equal(rows[0].chinese, "初译:s1");
     assert.equal(rows[1].chinese, "精修#2:s2");
     assert.deepEqual([...translator.getRefiningIds()], []);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("snapshotMatches detects speaker changes and allows legacy snapshots without speaker", () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "First clause",
+      chinese: "第一分句",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "s2",
+      english: "second clause.",
+      chinese: "第二分句。",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+  ];
+  const win = refinementWindow(rows, new Set(["s1", "s2"]));
+  assert.ok(win);
+  assert.deepEqual(
+    win.expected.map((e) => e.speaker),
+    ["speaker_1", "speaker_1"],
+  );
+  assert.equal(snapshotMatches(rows, win.expected), true);
+
+  // Reassigning speaker on s2 invalidates snapshotMatches and prevents cross-speaker applyRefinement.
+  const reassigned = [rows[0], { ...rows[1], speaker: "speaker_2" }];
+  assert.equal(snapshotMatches(reassigned, win.expected), false);
+  const unchanged = applyRefinement(reassigned, win.expected, [
+    { ids: ["s1", "s2"], translation: "合并译文。" },
+  ]);
+  assert.equal(unchanged, reassigned);
+
+  // Clearing speaker (speaker_1 -> undefined) also fails snapshotMatches.
+  const cleared = [rows[0], { ...rows[1], speaker: undefined }];
+  assert.equal(snapshotMatches(cleared, win.expected), false);
+
+  // Assigning speaker onto previously unassigned segment (null -> speaker_1) fails snapshotMatches.
+  const unassigned = [
+    { ...rows[0], speaker: undefined },
+    { ...rows[1], speaker: undefined },
+  ];
+  const unassignedWin = refinementWindow(unassigned, new Set(["s1", "s2"]));
+  assert.deepEqual(
+    unassignedWin.expected.map((e) => e.speaker),
+    [null, null],
+  );
+  assert.equal(snapshotMatches(rows, unassignedWin.expected), false);
+
+  // Legacy expected objects omitting `speaker` remain compatible.
+  const legacyExpected = win.expected.map(
+    ({ id, english, chinese, translation_group }) => ({
+      id,
+      english,
+      chinese,
+      translation_group,
+    }),
+  );
+  assert.equal(snapshotMatches(reassigned, legacyExpected), true);
+});
+
+test("FastTranslator.invalidateSpeakers cancels active refinement without pinning in pinnedEdited and re-schedules against new speaker boundaries", async () => {
+  const rows = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "Because classical",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "theory breaks down.",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+  ];
+
+  const refineWindows = [];
+  const errors = [];
+  let refineStartedResolve;
+  const refineStarted = new Promise((r) => {
+    refineStartedResolve = r;
+  });
+  let releaseFirstRefine;
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (fragment) => `初译:${fragment.id}`,
+      refine: async (window) => {
+        refineWindows.push(window);
+        if (refineWindows.length === 1) {
+          refineStartedResolve();
+          await new Promise((r) => {
+            releaseFirstRefine = r;
+          });
+          // Stale LLM response that tried to merge s1 + s2 before s2 changed speaker.
+          return [{ ids: ["s1", "s2"], translation: "不应落库的跨发言人译文。" }];
+        }
+        return window.fragments.map((f) => ({
+          ids: [f.id],
+          translation: `精修(${f.speaker ?? "none"}):${f.id}`,
+        }));
+      },
+      onDraft: (fragment, translation) => {
+        const idx = rows.findIndex((r) => r.id === fragment.id);
+        if (idx >= 0) rows[idx] = { ...rows[idx], chinese: translation };
+      },
+      onRefined: async (window, groups) => {
+        if (!snapshotMatches(rows, window.expected)) return false;
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Because classical", speaker: "speaker_1" });
+    translator.append({ id: "s2", text: "theory breaks down.", speaker: "speaker_1" });
+
+    await refineStarted;
+    assert.deepEqual(
+      refineWindows[0].fragments.map((f) => f.id),
+      ["s1", "s2"],
+    );
+
+    // User reassigns s2 to speaker_2 while first refinement is in flight.
+    rows[1] = { ...rows[1], speaker: "speaker_2" };
+    translator.invalidateSpeakers(["s2"]);
+
+    // Must NOT pin s2 in pinnedEdited!
+    assert.equal(translator.isPinned("s1"), false);
+    assert.equal(translator.isPinned("s2"), false);
+
+    releaseFirstRefine();
+    await translator.finish();
+
+    // Zero refinement errors, zero quarantines, and BOTH s1 and s2 refined cleanly within their separate speaker boundaries.
+    assert.deepEqual(errors, []);
+    assert.equal(rows[0].chinese, "精修(speaker_1):s1");
+    assert.deepEqual(rows[0].translation_group, ["s1"]);
+    assert.equal(rows[1].chinese, "精修(speaker_2):s2");
+    assert.deepEqual(rows[1].translation_group, ["s2"]);
+    // Verify no cross-speaker group was ever applied.
+    assert.equal(rows[0].speaker, "speaker_1");
+    assert.equal(rows[1].speaker, "speaker_2");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator.polish discards stale speaker-race refinements without stalling even across >3 speaker changes", async () => {
+  const rows = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "Because classical",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "theory breaks down.",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+  ];
+  const errors = [];
+  let refineCalls = 0;
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (fragment) => `初译:${fragment.id}`,
+      refine: async (window) => {
+        refineCalls++;
+        // Simulate 4 consecutive speaker changes during refinement without calling invalidateSpeakers.
+        if (refineCalls <= 4) {
+          rows[1] = { ...rows[1], speaker: `speaker_${refineCalls + 1}` };
+        }
+        return window.fragments.map((f) => ({
+          ids: [f.id],
+          translation: `精修#${refineCalls}:${f.id}`,
+        }));
+      },
+      onDraft: (fragment, translation) => {
+        const idx = rows.findIndex((r) => r.id === fragment.id);
+        if (idx >= 0) rows[idx] = { ...rows[idx], chinese: translation };
+      },
+      onRefined: async (window, groups) => {
+        if (!snapshotMatches(rows, window.expected)) return false;
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Because classical", speaker: "speaker_1" });
+    translator.append({ id: "s2", text: "theory breaks down.", speaker: "speaker_1" });
+    await translator.finish();
+
+    // Must not hit MAX_STALLED_REFINES (3) quarantine/error!
+    assert.deepEqual(errors, []);
+    assert.ok(rows[0].chinese.startsWith("精修#"));
+    assert.ok(rows[1].chinese.startsWith("精修#"));
   } finally {
     translator.dispose();
   }
