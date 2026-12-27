@@ -431,6 +431,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     function icon(name) {
       return (props) => React.createElement("svg", { "data-icon": name, ...props });
     }
+    export const AlertCircle = icon("alert-circle");
     export const AlertTriangle = icon("alert-triangle");
     export const Bookmark = icon("bookmark");
     export const Languages = icon("languages");
@@ -480,12 +481,19 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     `export function hasActiveTextSelection() { return false; }
 export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }`,
   );
+  const popoverStubUrl = asModule(
+    `export function Popover({ children }) { return children; }
+export function PopoverTrigger({ children }) { return children; }
+export function PopoverContent() { return null; }
+export function PopoverAnchor({ children }) { return children; }`,
+  );
   const rowUrl = asModule(
     await compileTs(
       "../components/bilingual-transcript-row.tsx",
       [
         ['from "react"', `from ${JSON.stringify(reactUrl)}`],
         ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/components/ui/popover"', `from ${JSON.stringify(popoverStubUrl)}`],
         ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
         ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
         ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
@@ -1984,6 +1992,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     function icon(name) {
       return (props) => React.createElement("svg", { "data-icon": name, ...props });
     }
+    export const AlertCircle = icon("alert-circle");
     export const AlertTriangle = icon("alert-triangle");
     export const Bookmark = icon("bookmark");
     export const Languages = icon("languages");
@@ -2020,12 +2029,19 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     `export function hasActiveTextSelection() { return false; }
 export function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }`,
   );
+  const popoverStubUrl = asModule(
+    `export function Popover({ children }) { return children; }
+export function PopoverTrigger({ children }) { return children; }
+export function PopoverContent() { return null; }
+export function PopoverAnchor({ children }) { return children; }`,
+  );
   const rowUrl = asModule(
     await compileTs(
       "../components/bilingual-transcript-row.tsx",
       [
         ['from "react"', `from ${JSON.stringify(reactUrl)}`],
         ['from "lucide-react"', `from ${JSON.stringify(lucideUrl)}`],
+        ['from "@/components/ui/popover"', `from ${JSON.stringify(popoverStubUrl)}`],
         ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesUrl)}`],
         ['from "@/lib/transcript-search"', `from ${JSON.stringify(searchUrl)}`],
         ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],

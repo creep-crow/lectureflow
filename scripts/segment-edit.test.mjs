@@ -64,9 +64,19 @@ const segmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
   ['"./translation-config"', JSON.stringify(stubConfigUrl)],
 ]);
 
+const popoverStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    `export function Popover({ children }) { return children; }
+export function PopoverTrigger({ children }) { return children; }
+export function PopoverContent() { return null; }
+export function PopoverAnchor({ children }) { return children; }`,
+  ).toString("base64");
+
 const bilingualRowUrl = await compileTsToDataUrl(
   "../components/bilingual-transcript-row.tsx",
   [
+    ["@/components/ui/popover", popoverStubUrl],
     ["@/lib/classroom-types", classroomTypesUrl],
     ["@/lib/transcript-search", transcriptSearchUrl],
     ["@/lib/segment-edit", segmentEditUrl],

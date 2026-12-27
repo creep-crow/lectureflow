@@ -4009,6 +4009,7 @@ export function useClassroom() {
           void refreshSegmentsForConflict(anchorId).catch(() => {});
         }
         report(e);
+        throw e;
       }
     },
     [
@@ -4708,6 +4709,7 @@ export function useClassroom() {
         onError: (e) => {
           report(e);
         },
+        rejectOnError: true,
       });
     },
     [demo, report],
