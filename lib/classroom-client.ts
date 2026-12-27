@@ -440,6 +440,11 @@ function normalizeClassroomPageSize(pageSize?: number): number {
   if (pageSize >= MAX_CLASSROOM_PAGE_SIZE) return MAX_CLASSROOM_PAGE_SIZE;
   return Math.trunc(pageSize);
 }
+export type PrefetchedClassroomMeta = {
+  classroom: Classroom;
+  analyses: Analysis[];
+  retired_segment_ids?: string[];
+};
 export type ReadFullClassroomOptions = {
   onProgress?: (
     partial: ClassroomData,
@@ -449,6 +454,7 @@ export type ReadFullClassroomOptions = {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
+  prefetchedMeta?: PrefetchedClassroomMeta;
 };
 function isRetryableClassroomError(error: unknown, signal?: AbortSignal) {
   if (signal?.aborted) return false;
@@ -469,14 +475,17 @@ export async function readFullClassroom(
     retryBaseDelayMs,
     options.retryMaxDelayMs ?? 3000,
   );
-  let classroom: ClassroomData["classroom"] | undefined,
-    analyses: ClassroomData["analyses"] | undefined,
-    retiredSegmentIds: string[] | undefined,
+  const prefetchedMeta = options.prefetchedMeta;
+  let classroom: ClassroomData["classroom"] | undefined =
+      prefetchedMeta?.classroom,
+    analyses: ClassroomData["analyses"] | undefined = prefetchedMeta?.analyses,
+    retiredSegmentIds: string[] | undefined =
+      prefetchedMeta?.retired_segment_ids,
     cursor: number | null = 0,
     pagesLoaded = 0;
   const segments: ClassroomData["segments"] = [];
   const makePartial = (): ClassroomData | undefined =>
-    classroom && analyses
+    pagesLoaded > 0 && classroom && analyses
       ? {
           classroom,
           segments: segments.slice(),
@@ -489,7 +498,8 @@ export async function readFullClassroom(
       : undefined;
   do {
     const currentCursor: number = cursor;
-    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}&limit=${pageSize}${currentCursor > 0 ? "&meta=0" : ""}`;
+    const omitMeta = currentCursor > 0 || Boolean(prefetchedMeta);
+    const path = `/api/classrooms/${encodeURIComponent(id)}?cursor=${currentCursor}&limit=${pageSize}${omitMeta ? "&meta=0" : ""}`;
     let page: ClassroomPage | undefined;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -584,7 +594,11 @@ export async function refreshClassroomIfStale({
     path: string,
     reqSignal?: AbortSignal,
   ) => Promise<ClassroomPollResponse>;
-  readFullFn?: (id: string, reqSignal?: AbortSignal) => Promise<ClassroomData>;
+  readFullFn?: (
+    id: string,
+    reqSignal?: AbortSignal,
+    options?: ReadFullClassroomOptions,
+  ) => Promise<ClassroomData>;
 }): Promise<{
   changed: boolean;
   segmentsReloaded: boolean;
@@ -596,6 +610,9 @@ export async function refreshClassroomIfStale({
   const path = buildClassroomPollPath(classroom.id, {
     revision: classroom.revision,
     segmentsRevision: classroom.segments_revision ?? 0,
+    ...(classroom.speaker_labels_revision !== undefined
+      ? { speakerLabelsRevision: classroom.speaker_labels_revision }
+      : {}),
     analysisCount: analyses.length,
     latestAnalysisId: analyses[0]?.id ?? "",
   });
@@ -615,7 +632,14 @@ export async function refreshClassroomIfStale({
       polled.classroom.segments_revision ?? 0,
     )
   ) {
-    const full = await readFullFn(classroom.id, signal);
+    const prefetchedMeta: PrefetchedClassroomMeta = {
+      classroom: polled.classroom,
+      analyses: polled.analyses,
+      ...(polled.retired_segment_ids !== undefined
+        ? { retired_segment_ids: polled.retired_segment_ids }
+        : {}),
+    };
+    const full = await readFullFn(classroom.id, signal, { prefetchedMeta });
     return {
       changed: true,
       segmentsReloaded: true,

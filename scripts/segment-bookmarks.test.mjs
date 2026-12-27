@@ -518,6 +518,74 @@ test("segmentSelectColumns defaults withBookmarked=false so pre-migration 2-arg 
   }
 });
 
+test("readSegmentGroup preserves bookmarked flag post-0014 and falls back cleanly on pre-0014 databases", async () => {
+  const { createClassroom, saveSegments, updateSegment, readSegmentGroup } =
+    mods.storeMod;
+
+  // 1. Post-0014 database: readSegmentGroup returns bookmarked=true for bookmarked anchor & follower
+  const sqlitePost = await setupDb();
+  try {
+    const c = await createClassroom("user-rsg", "Systems Lecture");
+    await saveSegments("user-rsg", c.id, [
+      {
+        id: "rsg-a",
+        offset_ms: 1000,
+        english: "Anchor part",
+        chinese: "锚点与从属合并译文。",
+        translation_group: ["rsg-a", "rsg-b"],
+      },
+      {
+        id: "rsg-b",
+        offset_ms: 3000,
+        english: "follower part.",
+        chinese: "",
+      },
+      {
+        id: "rsg-c",
+        offset_ms: 5000,
+        english: "Unbookmarked standalone.",
+        chinese: "未收藏独立句。",
+      },
+    ]);
+
+    await updateSegment("user-rsg", c.id, "rsg-a", { bookmarked: true });
+
+    const group = await readSegmentGroup("user-rsg", c.id, "rsg-b");
+    assert.equal(group.segments.length, 2);
+    assert.equal(group.segments[0].id, "rsg-a");
+    assert.equal(group.segments[0].bookmarked, true);
+    assert.equal(group.segments[1].id, "rsg-b");
+    assert.equal(group.segments[1].bookmarked, true);
+
+    const standalone = await readSegmentGroup("user-rsg", c.id, "rsg-c");
+    assert.equal(standalone.segments.length, 1);
+    assert.equal(standalone.segments[0].bookmarked, undefined);
+  } finally {
+    sqlitePost.close();
+  }
+
+  // 2. Pre-0014 database (up to 0013_speaker_labels_revision): readSegmentGroup falls back cleanly
+  const sqlitePre = await setupDb("0013_speaker_labels_revision.sql");
+  try {
+    const c = await createClassroom("user-rsg-pre", "Pre-0014 Lecture");
+    await saveSegments("user-rsg-pre", c.id, [
+      {
+        id: "rsg-pre-1",
+        offset_ms: 2000,
+        english: "Before bookmark column.",
+        chinese: "尚未迁移书签列。",
+      },
+    ]);
+
+    const group = await readSegmentGroup("user-rsg-pre", c.id, "rsg-pre-1");
+    assert.equal(group.segments.length, 1);
+    assert.equal(group.segments[0].id, "rsg-pre-1");
+    assert.equal(group.segments[0].bookmarked, undefined);
+  } finally {
+    sqlitePre.close();
+  }
+});
+
 test("activateDetailMatch exits bookmarksOnly for unbookmarked matches and keeps callback refs stable for React.memo", async () => {
   const recordPageSrc = await readFile(
     path.join(root, "app/records/[id]/page.tsx"),

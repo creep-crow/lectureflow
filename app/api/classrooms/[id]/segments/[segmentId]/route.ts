@@ -1,8 +1,20 @@
 import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
-import { updateSegment } from "@/lib/classroom-store";
+import { readSegmentGroup, updateSegment } from "@/lib/classroom-store";
 
 import { SPEAKER_ID_RE } from "@/lib/classroom-types";
+
+export const GET = (
+  req: Request,
+  ctx: { params: Promise<{ id: string; segmentId: string }> },
+) =>
+  handle(async () => {
+    const owner = user(req);
+    const params = await ctx.params;
+    const id = identifier.parse(params.id);
+    const segmentId = identifier.parse(params.segmentId);
+    return json(await readSegmentGroup(owner, id, segmentId));
+  });
 
 const patchSegmentSchema = z
   .object({
