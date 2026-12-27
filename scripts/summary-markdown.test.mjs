@@ -446,6 +446,38 @@ test("parseRecordListSearchParams, buildRecordListUrl, and buildRecordDetailHref
     { view: "active", scope: "all", search: "", offset: 0 },
   );
 
+  const folderUuid = "11111111-2222-3333-4444-555555555555";
+  const parsedWithFilters = parseRecordListSearchParams(
+    `?folderId=${folderUuid}&tag=%20%23midterm%20&q=gradient`,
+  );
+  assert.deepEqual(parsedWithFilters, {
+    view: "active",
+    scope: "all",
+    search: "gradient",
+    offset: 0,
+    folderId: folderUuid,
+    tag: "midterm",
+  });
+  assert.equal(
+    buildRecordListUrl(parsedWithFilters),
+    `/records?folderId=${folderUuid}&tag=midterm&q=gradient`,
+  );
+  assert.deepEqual(
+    parseRecordListSearchParams("?folderId=unfiled&tag=week-1"),
+    {
+      view: "active",
+      scope: "all",
+      search: "",
+      offset: 0,
+      folderId: "unfiled",
+      tag: "week-1",
+    },
+  );
+  assert.deepEqual(
+    parseRecordListSearchParams("?folderId=not-a-uuid"),
+    { view: "active", scope: "all", search: "", offset: 0 },
+  );
+
   const summaryHref = buildRecordDetailHref("cls-1", {
     search: "attention",
     offsetMs: null,

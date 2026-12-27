@@ -3,12 +3,23 @@ export type TranscriptTurn = {
   text: string;
   speaker?: string;
 };
+export type Folder = {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  classroom_count: number;
+};
+export const UNFILED_FOLDER_ID = "unfiled";
 export type Classroom = {
   id: string;
   title: string;
   created_at: string;
   notes: string;
   speaker_labels?: SpeakerLabels;
+  folder_id?: string | null;
+  folder_name?: string | null;
+  tags?: string[];
   revision: number;
   segments_revision?: number;
   deleted_at?: string | null;
@@ -87,6 +98,62 @@ export const formatTime = (ms: number) => {
 export const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 export const MAX_SPEAKER_LABEL_LENGTH = 60;
 export const MAX_SPEAKER_LABELS_COUNT = 50;
+export const MAX_FOLDER_NAME_LENGTH = 80;
+export const MAX_CLASSROOM_TAG_LENGTH = 32;
+export const MAX_CLASSROOM_TAGS_COUNT = 12;
+
+export function sanitizeFolderName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_FOLDER_NAME_LENGTH);
+}
+
+export function sanitizeClassroomTag(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^#+/, "")
+    .trim()
+    .slice(0, MAX_CLASSROOM_TAG_LENGTH);
+}
+
+export function sanitizeClassroomTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (result.length >= MAX_CLASSROOM_TAGS_COUNT) break;
+    const clean = sanitizeClassroomTag(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+  }
+  return result;
+}
+
+export function parseClassroomTagsJson(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return sanitizeClassroomTags(raw);
+  }
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    return sanitizeClassroomTags(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function parseClassroomTagsInput(raw: string): string[] {
+  if (!raw.trim()) return [];
+  return sanitizeClassroomTags(raw.split(/[,，\n]+/));
+}
 
 export function normalizeSpeakerId(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;

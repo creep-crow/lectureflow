@@ -6760,3 +6760,269 @@ test("0009 legacy DB without retired_segments keeps ordinary reads/writes workin
     sqlite.close();
   }
 });
+
+test("Drizzle migration 0013 creates folders table, adds folder_id/tags to classrooms, and enforces ON DELETE SET NULL", async () => {
+  const files = await migrationFiles();
+  const pre0013 = files.filter((f) => f.name < "0013_");
+  const mig0013 = files.find((f) => f.name.startsWith("0013_"));
+  assert.ok(mig0013, "Expected 0013 migration file");
+
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of pre0013) await execMigration(sqlite, file.fullPath);
+
+  const owner = "owner-mig-13";
+  const existingId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+    )
+    .run(existingId, owner, "Pre-0013 Lecture", now);
+
+  await execMigration(sqlite, mig0013.fullPath);
+
+  // Existing classroom loads with NULL folder_id and default '[]' tags
+  const existingRow = sqlite
+    .prepare("SELECT id, folder_id, tags FROM classrooms WHERE id=?")
+    .get(existingId);
+  assert.equal(existingRow.folder_id, null);
+  assert.equal(existingRow.tags, "[]");
+
+  // Verify index on (owner, folder_id, created_at) exists
+  const indexes = sqlite
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='classrooms'",
+    )
+    .all()
+    .map((r) => r.name);
+  assert.ok(indexes.includes("idx_classrooms_owner_folder_created"));
+
+  // Verify ON DELETE SET NULL with foreign keys enabled
+  sqlite.exec("PRAGMA foreign_keys = ON");
+  const folderId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO folders(id,owner,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+    )
+    .run(folderId, owner, "CS 229", now, now);
+  sqlite
+    .prepare("UPDATE classrooms SET folder_id=? WHERE id=?")
+    .run(folderId, existingId);
+  sqlite.prepare("DELETE FROM folders WHERE id=?").run(folderId);
+
+  const afterDelete = sqlite
+    .prepare("SELECT id, folder_id FROM classrooms WHERE id=?")
+    .get(existingId);
+  assert.equal(afterDelete.id, existingId);
+  assert.equal(afterDelete.folder_id, null);
+
+  sqlite.close();
+});
+
+test("Course folders CRUD, owner isolation, active counts, and orphaned lectures moving to unfiled", async () => {
+  const prevDb = activeDb;
+  const sqlite = await createMigratedDb();
+  try {
+    const ownerA = "owner-folder-a";
+    const ownerB = "owner-folder-b";
+
+    const f1 = await store.createFolder(ownerA, "  CS 229   Machine Learning ");
+    assert.equal(f1.name, "CS 229 Machine Learning");
+    assert.equal(f1.classroom_count, 0);
+
+    // Duplicate name for same owner -> 409
+    await assert.rejects(
+      () => store.createFolder(ownerA, "CS 229 Machine Learning"),
+      (err) => err?.status === 409,
+    );
+
+    // Same name for a different owner is allowed
+    const fOther = await store.createFolder(ownerB, "CS 229 Machine Learning");
+    assert.equal(fOther.name, "CS 229 Machine Learning");
+
+    // Cross-owner folder assignment is rejected with 404
+    await assert.rejects(
+      () =>
+        store.createClassroom(ownerA, "Lecture 1", { folder_id: fOther.id }),
+      (err) => err?.status === 404,
+    );
+
+    const c1 = await store.createClassroom(ownerA, "Linear Regression", {
+      folder_id: f1.id,
+      tags: ["midterm", " #Week-1 ", "MIDTERM", "  "],
+    });
+    assert.equal(c1.folder_id, f1.id);
+    assert.equal(c1.folder_name, "CS 229 Machine Learning");
+    assert.deepEqual(c1.tags, ["midterm", "Week-1"]);
+
+    const c2 = await store.createClassroom(ownerA, "Trashed Lecture", {
+      folder_id: f1.id,
+      tags: ["midterm"],
+    });
+    await store.deleteClassroom(ownerA, c2.id, c2.revision);
+
+    const cUnfiled = await store.createClassroom(ownerA, "Orientation");
+    assert.equal(cUnfiled.folder_id, null);
+    assert.equal(cUnfiled.folder_name, null);
+    assert.deepEqual(cUnfiled.tags, []);
+
+    // Active counts exclude trashed lectures
+    const listed = await store.listFolders(ownerA);
+    assert.equal(listed.folders.length, 1);
+    assert.equal(listed.folders[0].classroom_count, 1);
+    assert.equal(listed.unfiled_count, 1);
+
+    // Rename folder updates folder_name automatically on lectures
+    const renamedFolder = await store.renameFolder(
+      ownerA,
+      f1.id,
+      "CS 229 Fall",
+    );
+    assert.equal(renamedFolder.name, "CS 229 Fall");
+    assert.equal(renamedFolder.classroom_count, 1);
+    const liveList = await store.listClassrooms(ownerA);
+    const liveC1 = liveList.find((x) => x.id === c1.id);
+    assert.equal(liveC1.folder_name, "CS 229 Fall");
+    assert.deepEqual(liveC1.tags, ["midterm", "Week-1"]);
+
+    // Cross-owner rename/delete rejected
+    await assert.rejects(
+      () => store.renameFolder(ownerB, f1.id, "Hijacked"),
+      (err) => err?.status === 404,
+    );
+    await assert.rejects(
+      () => store.deleteFolder(ownerB, f1.id),
+      (err) => err?.status === 404,
+    );
+
+    // Deleting folder moves lectures to unfiled without deleting them
+    const deleted = await store.deleteFolder(ownerA, f1.id);
+    assert.deepEqual(deleted, { deleted: true, id: f1.id });
+    const afterDeleteC1 = await store.classroom(ownerA, c1.id);
+    assert.equal(afterDeleteC1.folder_id, null);
+    assert.equal(afterDeleteC1.folder_name, null);
+    assert.deepEqual(afterDeleteC1.tags, ["midterm", "Week-1"]);
+
+    const listedAfter = await store.listFolders(ownerA);
+    assert.equal(listedAfter.folders.length, 0);
+    assert.equal(listedAfter.unfiled_count, 2);
+  } finally {
+    activeDb = prevDb;
+    sqlite.close();
+  }
+});
+
+test("managedClassrooms combines folderId (including unfiled), tag, view, scope, and FTS/LIKE search with bounded tag sanitization", async () => {
+  const prevDb = activeDb;
+  const sqlite = await createMigratedDb();
+  try {
+    const owner = "owner-filter-1";
+    const fMl = await store.createFolder(owner, "Machine Learning");
+    const fAlgo = await store.createFolder(owner, "Algorithms");
+
+    const c1 = await store.createClassroom(owner, "Gradient Descent Basics", {
+      folder_id: fMl.id,
+      tags: ["midterm", "optimization"],
+    });
+    const c2 = await store.createClassroom(owner, "Support Vector Machines", {
+      folder_id: fMl.id,
+      tags: ["final"],
+    });
+    const c3 = await store.createClassroom(owner, "Dynamic Programming", {
+      folder_id: fAlgo.id,
+      tags: ["Midterm", "dp"],
+    });
+    const c4 = await store.createClassroom(owner, "Gradient Boosting Notes", {
+      tags: ["midterm"],
+    });
+
+    // Update c2 via renameClassroom with bounded tags (>12 tags and >32 chars) and optimistic revision check
+    const manyTags = Array.from({ length: 20 }, (_, i) => `tag-${i}-${"x".repeat(40)}`);
+    const updatedC2 = await store.renameClassroom(
+      owner,
+      c2.id,
+      "Support Vector Machines",
+      c2.revision,
+      { folder_id: fMl.id, tags: manyTags },
+    );
+    assert.equal(updatedC2.revision, 1);
+    assert.equal(updatedC2.tags.length, 12);
+    assert.ok(updatedC2.tags.every((t) => t.length <= 32));
+
+    // Stale revision fails with 409
+    await assert.rejects(
+      () =>
+        store.renameClassroom(owner, c2.id, "Stale", 0, {
+          folder_id: null,
+          tags: [],
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // 1. Non-search filter: folderId + tag
+    const mlMidterm = await store.managedClassrooms(owner, false, "", 0, "all", {
+      folderId: fMl.id,
+      tag: "midterm",
+    });
+    assert.equal(mlMidterm.total, 1);
+    assert.equal(mlMidterm.classrooms[0].id, c1.id);
+    assert.equal(mlMidterm.classrooms[0].folder_name, "Machine Learning");
+    const folderSummary = await store.listFolders(owner);
+    assert.ok(folderSummary.available_tags.includes("midterm"));
+
+    // 2. Non-search filter: unfiled sentinel
+    const unfiled = await store.managedClassrooms(owner, false, "", 0, "all", {
+      folderId: "unfiled",
+    });
+    assert.equal(unfiled.total, 1);
+    assert.equal(unfiled.classrooms[0].id, c4.id);
+
+    // 3. FTS5 search (>=3 chars) + folderId + tag
+    const ftsFiltered = await store.managedClassrooms(
+      owner,
+      false,
+      "Gradient",
+      0,
+      "all",
+      { folderId: fMl.id, tag: "MIDTERM" },
+    );
+    assert.equal(ftsFiltered.total, 1);
+    assert.equal(ftsFiltered.classrooms[0].id, c1.id);
+
+    const ftsUnfiled = await store.managedClassrooms(
+      owner,
+      false,
+      "Gradient",
+      0,
+      "all",
+      { folderId: "unfiled", tag: "midterm" },
+    );
+    assert.equal(ftsUnfiled.total, 1);
+    assert.equal(ftsUnfiled.classrooms[0].id, c4.id);
+
+    // 4. LIKE search (<3 chars) + folderId + tag
+    const likeFiltered = await store.managedClassrooms(
+      owner,
+      false,
+      "Gr",
+      0,
+      "all",
+      { folderId: fMl.id, tag: "midterm" },
+    );
+    assert.equal(likeFiltered.total, 1);
+    assert.equal(likeFiltered.classrooms[0].id, c1.id);
+
+    // 5. Case-insensitive tag match across folders
+    const allMidterm = await store.managedClassrooms(owner, false, "", 0, "all", {
+      tag: "midterm",
+    });
+    assert.equal(allMidterm.total, 3);
+    assert.deepEqual(
+      new Set(allMidterm.classrooms.map((c) => c.id)),
+      new Set([c1.id, c3.id, c4.id]),
+    );
+  } finally {
+    activeDb = prevDb;
+    sqlite.close();
+  }
+});

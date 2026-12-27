@@ -11,6 +11,9 @@ import {
   Download,
   RefreshCw,
   FileUp,
+  Folder as FolderIcon,
+  FolderPlus,
+  Tag,
   X,
 } from "lucide-react";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
@@ -34,7 +37,13 @@ import {
 } from "@/lib/classroom-client";
 import {
   formatTime,
+  MAX_CLASSROOM_TAGS_COUNT,
+  MAX_CLASSROOM_TAG_LENGTH,
+  MAX_FOLDER_NAME_LENGTH,
+  parseClassroomTagsInput,
+  UNFILED_FOLDER_ID,
   type ClassroomRecord,
+  type Folder,
   type SearchMatchSource,
   type SearchScope,
 } from "@/lib/classroom-types";
@@ -65,6 +74,11 @@ type Page = {
   classrooms: ClassroomRecord[];
   total: number;
   nextOffset: number | null;
+};
+type FoldersResponse = {
+  folders: Folder[];
+  unfiled_count: number;
+  available_tags?: string[];
 };
 const SCOPE_OPTIONS: { value: SearchScope; label: string }[] = [
   { value: "all", label: "全部" },
@@ -121,6 +135,12 @@ export default function RecordsPage() {
     }),
     [view, setView] = useState<RecordListView>("active"),
     [scope, setScope] = useState<SearchScope>("all"),
+    [folderId, setFolderId] = useState(""),
+    [tag, setTag] = useState(""),
+    [folders, setFolders] = useState<Folder[]>([]),
+    [unfiledCount, setUnfiledCount] = useState(0),
+    [availableTags, setAvailableTags] = useState<string[]>([]),
+    [foldersRefresh, setFoldersRefresh] = useState(0),
     [query, setQuery] = useState(""),
     [search, setSearch] = useState(""),
     [offset, setOffset] = useState(0),
@@ -131,6 +151,13 @@ export default function RecordsPage() {
     [action, setAction] = useState(false),
     [edit, setEdit] = useState<ClassroomRecord | null>(null),
     [title, setTitle] = useState(""),
+    [editFolderId, setEditFolderId] = useState(""),
+    [editTagsInput, setEditTagsInput] = useState(""),
+    [folderCreateOpen, setFolderCreateOpen] = useState(false),
+    [newFolderName, setNewFolderName] = useState(""),
+    [folderRenameTarget, setFolderRenameTarget] = useState<Folder | null>(null),
+    [renameFolderName, setRenameFolderName] = useState(""),
+    [folderDeleteTarget, setFolderDeleteTarget] = useState<Folder | null>(null),
     [remove, setRemove] = useState<ClassroomRecord | null>(null),
     [exportData, setExportData] = useState<ClassroomExportData | null>(null),
     [notice, setNotice] = useState(""),
@@ -166,14 +193,34 @@ export default function RecordsPage() {
     }
     setSettingsOpen(true);
   }
-  const currentListUrl = buildRecordListUrl({ view, scope, search, offset });
+  const currentListUrl = buildRecordListUrl({
+    view,
+    scope,
+    search,
+    offset,
+    folderId,
+    tag,
+  });
   function reload() {
     setLoading(true);
     setRefresh((v) => v + 1);
   }
+  function reloadAll() {
+    setFoldersRefresh((v) => v + 1);
+    reload();
+  }
   function clearSearch() {
     setQuery("");
     setSearch("");
+    setOffset(0);
+    reload();
+  }
+  function clearAllFilters() {
+    setQuery("");
+    setSearch("");
+    setScope("all");
+    setFolderId("");
+    setTag("");
     setOffset(0);
     reload();
   }
@@ -184,6 +231,8 @@ export default function RecordsPage() {
       if (!active) return;
       setView(next.view);
       setScope(next.scope);
+      setFolderId(next.folderId ?? "");
+      setTag(next.tag ?? "");
       setQuery(next.search);
       setSearch(next.search);
       setOffset(next.offset);
@@ -206,6 +255,8 @@ export default function RecordsPage() {
       const next = parseRecordListSearchParams(window.location?.search ?? "");
       setView(next.view);
       setScope(next.scope);
+      setFolderId(next.folderId ?? "");
+      setTag(next.tag ?? "");
       setQuery(next.search);
       setSearch(next.search);
       setOffset(next.offset);
@@ -215,14 +266,36 @@ export default function RecordsPage() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+  useEffect(() => {
+    if (!urlHydrated) return;
+    const abort = new AbortController();
+    void api<FoldersResponse>("/api/folders", { signal: abort.signal })
+      .then((data) => {
+        if (!abort.signal.aborted) {
+          setFolders(data.folders);
+          setUnfiledCount(data.unfiled_count);
+          setAvailableTags(data.available_tags ?? []);
+        }
+      })
+      .catch(() => {});
+    return () => abort.abort();
+  }, [urlHydrated, foldersRefresh]);
   const activeQueryScope: SearchScope = search ? scope : "all";
   useEffect(() => {
     if (!urlHydrated) return;
     const abort = new AbortController();
-    void api<Page>(
-      `/api/classrooms?manage=1&view=${view}&offset=${offset}&q=${encodeURIComponent(search)}&scope=${activeQueryScope}`,
-      { signal: abort.signal },
-    )
+    const params = new URLSearchParams({
+      manage: "1",
+      view,
+      offset: String(offset),
+      q: search,
+      scope: activeQueryScope,
+    });
+    if (folderId) params.set("folderId", folderId);
+    if (tag) params.set("tag", tag);
+    void api<Page>(`/api/classrooms?${params.toString()}`, {
+      signal: abort.signal,
+    })
       .then((data) => {
         if (!abort.signal.aborted) {
           setPage(data);
@@ -238,7 +311,7 @@ export default function RecordsPage() {
         if (!abort.signal.aborted) setLoading(false);
       });
     return () => abort.abort();
-  }, [urlHydrated, view, activeQueryScope, offset, search, refresh]);
+  }, [urlHydrated, view, activeQueryScope, folderId, tag, offset, search, refresh]);
   async function mutate(
     task: () => Promise<unknown>,
     message: string,
@@ -254,9 +327,12 @@ export default function RecordsPage() {
       await task();
       setEdit(null);
       setRemove(null);
+      setFolderCreateOpen(false);
+      setFolderRenameTarget(null);
+      setFolderDeleteTarget(null);
       setDialogError(null);
       setNotice(message);
-      reload();
+      reloadAll();
     } catch (e) {
       const err = toRecoveryError(e);
       if (options?.inDialog) {
@@ -305,7 +381,7 @@ export default function RecordsPage() {
         );
         setNotice("课堂已移入回收站，可随时恢复。");
       }
-      reload();
+      reloadAll();
     } catch (e) {
       setDialogError(toRecoveryError(e));
     } finally {
@@ -387,7 +463,7 @@ export default function RecordsPage() {
           <button
             type="button"
             className="outline-btn"
-            onClick={() => void reload()}
+            onClick={() => void reloadAll()}
             disabled={loading || action}
           >
             <RefreshCw size={16} aria-hidden="true" />
@@ -459,6 +535,174 @@ export default function RecordsPage() {
           </button>
         </form>
       </div>
+      {(() => {
+        const selectedFolder = folders.find((f) => f.id === folderId) ?? null;
+        const tagMap = new Map<string, string>();
+        for (const item of availableTags) {
+          tagMap.set(item.toLowerCase(), item);
+        }
+        for (const row of page.classrooms) {
+          for (const item of row.tags ?? []) {
+            if (!tagMap.has(item.toLowerCase())) {
+              tagMap.set(item.toLowerCase(), item);
+            }
+          }
+        }
+        if (tag && !tagMap.has(tag.toLowerCase())) {
+          tagMap.set(tag.toLowerCase(), tag);
+        }
+        const tagChoices = [...tagMap.values()].sort((a, b) =>
+          a.localeCompare(b, undefined, { sensitivity: "base" }),
+        );
+        return (
+          <>
+            <div className="records-folder-bar">
+              <div
+                className="record-folder-chips"
+                role="group"
+                aria-label="课程文件夹筛选"
+              >
+                <button
+                  type="button"
+                  className="record-folder-chip"
+                  aria-pressed={folderId === ""}
+                  onClick={() => {
+                    if (folderId === "") return;
+                    setFolderId("");
+                    setOffset(0);
+                    reload();
+                  }}
+                >
+                  <FolderIcon size={14} aria-hidden="true" />
+                  全部课程
+                </button>
+                {folders.map((folder) => (
+                  <button
+                    key={folder.id}
+                    type="button"
+                    className="record-folder-chip"
+                    aria-pressed={folderId === folder.id}
+                    onClick={() => {
+                      if (folderId === folder.id) return;
+                      setFolderId(folder.id);
+                      setOffset(0);
+                      reload();
+                    }}
+                  >
+                    <FolderIcon size={14} aria-hidden="true" />
+                    <span>{folder.name}</span>
+                    <span className="record-folder-count">
+                      {folder.classroom_count}
+                    </span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="record-folder-chip"
+                  aria-pressed={folderId === UNFILED_FOLDER_ID}
+                  onClick={() => {
+                    if (folderId === UNFILED_FOLDER_ID) return;
+                    setFolderId(UNFILED_FOLDER_ID);
+                    setOffset(0);
+                    reload();
+                  }}
+                >
+                  <span>未归类</span>
+                  <span className="record-folder-count">{unfiledCount}</span>
+                </button>
+              </div>
+              <div className="records-folder-actions">
+                {selectedFolder && (
+                  <>
+                    <button
+                      type="button"
+                      className="outline-btn record-folder-action-btn"
+                      disabled={action}
+                      onClick={() => {
+                        setDialogError(null);
+                        setFolderRenameTarget(selectedFolder);
+                        setRenameFolderName(selectedFolder.name);
+                      }}
+                    >
+                      <Pencil size={14} aria-hidden="true" />
+                      重命名课程
+                    </button>
+                    <button
+                      type="button"
+                      className="outline-btn record-folder-action-btn delete-record"
+                      disabled={action}
+                      onClick={() => {
+                        setDialogError(null);
+                        setFolderDeleteTarget(selectedFolder);
+                      }}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      删除课程
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="outline-btn record-folder-action-btn"
+                  disabled={action}
+                  onClick={() => {
+                    setDialogError(null);
+                    setNewFolderName("");
+                    setFolderCreateOpen(true);
+                  }}
+                >
+                  <FolderPlus size={14} aria-hidden="true" />
+                  新建课程
+                </button>
+              </div>
+            </div>
+            {tagChoices.length > 0 && (
+              <div
+                className="records-tag-bar"
+                role="group"
+                aria-label="标签筛选"
+              >
+                <span className="records-tag-label">
+                  <Tag size={13} aria-hidden="true" />
+                  标签
+                </span>
+                <button
+                  type="button"
+                  className="record-tag-chip"
+                  aria-pressed={tag === ""}
+                  onClick={() => {
+                    if (tag === "") return;
+                    setTag("");
+                    setOffset(0);
+                    reload();
+                  }}
+                >
+                  全部标签
+                </button>
+                {tagChoices.map((item) => {
+                  const active =
+                    tag.toLowerCase() === item.toLowerCase();
+                  return (
+                    <button
+                      key={item}
+                      type="button"
+                      className="record-tag-chip"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setTag(active ? "" : item);
+                        setOffset(0);
+                        reload();
+                      }}
+                    >
+                      #{item}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        );
+      })()}
       <div className="records-subbar">
         <div
           className="record-scope-chips"
@@ -529,26 +773,26 @@ export default function RecordsPage() {
         <div className="records-empty">
           <BookOpen size={32} aria-hidden="true" />
           <h2>
-            {search
+            {search || folderId || tag
               ? "没有找到匹配的课堂"
               : view === "trash"
                 ? "回收站为空"
                 : "还没有课堂记录"}
           </h2>
           <p>
-            {search
-              ? "试试其他中英文关键词或切换搜索范围。"
+            {search || folderId || tag
+              ? "试试调整课程文件夹、标签筛选，或更换中英文关键词。"
               : view === "trash"
                 ? "移入回收站的课堂会出现在这里。"
                 : "开始听讲后，课堂原文和翻译会自动保存。"}
           </p>
-          {search ? (
+          {search || folderId || tag ? (
             <button
               type="button"
               className="outline-btn"
-              onClick={clearSearch}
+              onClick={clearAllFilters}
             >
-              清空搜索
+              清空筛选
             </button>
           ) : view === "active" ? (
             <Link className="primary-btn" href="/">
@@ -598,6 +842,38 @@ export default function RecordsPage() {
                     </span>
                   )}
                 </div>
+                {(row.folder_name || (row.tags && row.tags.length > 0)) && (
+                  <div className="record-badges">
+                    {row.folder_id && row.folder_name && (
+                      <button
+                        type="button"
+                        className="record-folder-badge"
+                        onClick={() => {
+                          setFolderId(row.folder_id ?? "");
+                          setOffset(0);
+                          reload();
+                        }}
+                      >
+                        <FolderIcon size={12} aria-hidden="true" />
+                        {row.folder_name}
+                      </button>
+                    )}
+                    {(row.tags ?? []).map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        className="record-tag-badge"
+                        onClick={() => {
+                          setTag(item);
+                          setOffset(0);
+                          reload();
+                        }}
+                      >
+                        #{item}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {search && row.matches && row.matches.length > 0 ? (
                   <div className="record-snippets">
                     {row.matches.map((snippet, idx) => {
@@ -685,12 +961,14 @@ export default function RecordsPage() {
                     </Link>
                     <button
                       className="icon-btn"
-                      aria-label={`重命名 ${row.title}`}
+                      aria-label={`编辑 ${row.title}`}
                       disabled={action}
                       onClick={() => {
                         setDialogError(null);
                         setEdit(row);
                         setTitle(row.title);
+                        setEditFolderId(row.folder_id ?? "");
+                        setEditTagsInput((row.tags ?? []).join(", "));
                       }}
                     >
                       <Pencil size={17} aria-hidden="true" />
@@ -766,9 +1044,9 @@ export default function RecordsPage() {
         }}
       >
         <DialogContent>
-          <DialogTitle>重命名课堂</DialogTitle>
+          <DialogTitle>编辑课堂</DialogTitle>
           <DialogDescription>
-            名称会同步显示在课堂和 Agent 的记录列表中。
+            修改课堂名称、所属课程文件夹和标签，保存后将同步更新列表与实时切换器。
           </DialogDescription>
           <RecoveryBanner
             error={dialogError}
@@ -779,7 +1057,8 @@ export default function RecordsPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (edit)
+              if (edit) {
+                const parsedTags = parseClassroomTagsInput(editTagsInput);
                 void mutate(
                   () =>
                     api(`/api/classrooms/${edit.id}`, {
@@ -787,11 +1066,14 @@ export default function RecordsPage() {
                       body: JSON.stringify({
                         title: title.trim(),
                         revision: edit.revision,
+                        folder_id: editFolderId || null,
+                        tags: parsedTags,
                       }),
                     }),
-                  "课堂名称已更新。",
+                  "课堂信息已更新。",
                   { inDialog: true },
                 );
+              }
             }}
           >
             <label className="field">
@@ -805,13 +1087,240 @@ export default function RecordsPage() {
                 disabled={action}
               />
             </label>
+            <label className="field">
+              所属课程
+              <select
+                className="field-select"
+                value={editFolderId}
+                onChange={(e) => setEditFolderId(e.target.value)}
+                disabled={action}
+              >
+                <option value="">未归类</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>
+                    {folder.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              标签（逗号分隔，最多 {MAX_CLASSROOM_TAGS_COUNT} 个，每个不超过{" "}
+              {MAX_CLASSROOM_TAG_LENGTH} 字）
+              <input
+                placeholder="例如：midterm, week-3, review"
+                value={editTagsInput}
+                onChange={(e) => setEditTagsInput(e.target.value)}
+                disabled={action}
+              />
+            </label>
+            {parseClassroomTagsInput(editTagsInput).length > 0 && (
+              <div className="record-edit-tag-preview" aria-label="标签预览">
+                {parseClassroomTagsInput(editTagsInput).map((item) => (
+                  <span key={item} className="record-tag-badge is-static">
+                    #{item}
+                    <button
+                      type="button"
+                      className="record-tag-remove"
+                      aria-label={`移除标签 ${item}`}
+                      disabled={action}
+                      onClick={() => {
+                        const remaining = parseClassroomTagsInput(
+                          editTagsInput,
+                        ).filter(
+                          (t) => t.toLowerCase() !== item.toLowerCase(),
+                        );
+                        setEditTagsInput(remaining.join(", "));
+                      }}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
             <button
               className="primary-btn create-btn"
               disabled={!title.trim() || action}
             >
-              保存名称
+              保存修改
             </button>
           </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={folderCreateOpen}
+        onOpenChange={(open) => {
+          if (!open && !action) {
+            setFolderCreateOpen(false);
+            setDialogError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>新建课程文件夹</DialogTitle>
+          <DialogDescription>
+            按课程归类整学期的课堂记录，方便复习与切换。
+          </DialogDescription>
+          <RecoveryBanner
+            error={dialogError}
+            className="dialog-error-banner"
+            reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+            onDismiss={() => setDialogError(null)}
+          />
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void mutate(
+                () =>
+                  api<Folder>("/api/folders", {
+                    method: "POST",
+                    body: JSON.stringify({ name: newFolderName.trim() }),
+                  }).then((created) => {
+                    setFolderId(created.id);
+                    setOffset(0);
+                    setNewFolderName("");
+                  }),
+                "课程文件夹已创建。",
+                { inDialog: true },
+              );
+            }}
+          >
+            <label className="field">
+              课程名称
+              <input
+                autoFocus
+                required
+                maxLength={MAX_FOLDER_NAME_LENGTH}
+                placeholder="例如：CS 229 Machine Learning"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                disabled={action}
+              />
+            </label>
+            <button
+              className="primary-btn create-btn"
+              disabled={!newFolderName.trim() || action}
+            >
+              创建课程
+            </button>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={!!folderRenameTarget}
+        onOpenChange={(open) => {
+          if (!open && !action) {
+            setFolderRenameTarget(null);
+            setDialogError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>重命名课程文件夹</DialogTitle>
+          <DialogDescription>
+            重命名后，该课程下的所有课堂都会自动显示新名称。
+          </DialogDescription>
+          <RecoveryBanner
+            error={dialogError}
+            className="dialog-error-banner"
+            reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+            onDismiss={() => setDialogError(null)}
+          />
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (folderRenameTarget) {
+                void mutate(
+                  () =>
+                    api<Folder>(`/api/folders/${folderRenameTarget.id}`, {
+                      method: "PUT",
+                      body: JSON.stringify({ name: renameFolderName.trim() }),
+                    }),
+                  "课程名称已更新。",
+                  { inDialog: true },
+                );
+              }
+            }}
+          >
+            <label className="field">
+              课程名称
+              <input
+                autoFocus
+                required
+                maxLength={MAX_FOLDER_NAME_LENGTH}
+                value={renameFolderName}
+                onChange={(e) => setRenameFolderName(e.target.value)}
+                disabled={action}
+              />
+            </label>
+            <button
+              className="primary-btn create-btn"
+              disabled={!renameFolderName.trim() || action}
+            >
+              保存课程名称
+            </button>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={!!folderDeleteTarget}
+        onOpenChange={(open) => {
+          if (!open && !action) {
+            setFolderDeleteTarget(null);
+            setDialogError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>删除课程文件夹？</DialogTitle>
+          <DialogDescription>
+            删除「{folderDeleteTarget?.name}
+            」不会删除其中的任何课堂。该课程下的课堂会自动移动到「未归类」视图中保留。
+          </DialogDescription>
+          <RecoveryBanner
+            error={dialogError}
+            className="dialog-error-banner"
+            reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+            onDismiss={() => setDialogError(null)}
+          />
+          <div className="record-dialog-actions">
+            <button
+              type="button"
+              className="outline-btn"
+              disabled={action}
+              onClick={() => {
+                setFolderDeleteTarget(null);
+                setDialogError(null);
+              }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="primary-btn danger-btn"
+              disabled={action}
+              onClick={() => {
+                if (folderDeleteTarget) {
+                  const deletingId = folderDeleteTarget.id;
+                  void mutate(
+                    () =>
+                      api(`/api/folders/${deletingId}`, {
+                        method: "DELETE",
+                      }).then(() => {
+                        if (folderId === deletingId) {
+                          setFolderId("");
+                          setOffset(0);
+                        }
+                      }),
+                    "课程文件夹已删除，原课堂已移至未归类。",
+                    { inDialog: true },
+                  );
+                }
+              }}
+            >
+              {action ? "处理中…" : "确认删除"}
+            </button>
+          </div>
         </DialogContent>
       </Dialog>
       <Dialog

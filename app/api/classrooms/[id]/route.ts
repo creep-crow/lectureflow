@@ -17,10 +17,17 @@ export const PUT = (req: Request, ctx: Context) =>
       .object({
         title: z.string().trim().min(1).max(160),
         revision: z.number().int().nonnegative(),
+        folder_id: identifier.nullable().optional(),
+        tags: z.array(z.string().max(64)).max(50).optional(),
       })
       .strict()
       .parse(await body(req));
-    return json(await renameClassroom(owner, id, data.title, data.revision));
+    return json(
+      await renameClassroom(owner, id, data.title, data.revision, {
+        ...(data.folder_id !== undefined ? { folder_id: data.folder_id } : {}),
+        ...(data.tags !== undefined ? { tags: data.tags } : {}),
+      }),
+    );
   });
 export const DELETE = (req: Request, ctx: Context) =>
   handle(async () => {

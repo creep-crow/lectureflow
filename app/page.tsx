@@ -33,7 +33,9 @@ import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -78,9 +80,10 @@ import {
 } from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
-import type { Segment } from "@/lib/classroom-types";
+import type { Classroom, Folder, Segment } from "@/lib/classroom-types";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import {
+  api,
   downloadClassroom,
   isAuthRecoveryError,
   isCompleteDurableBackupOptions,
@@ -116,6 +119,8 @@ export default function Home() {
       markBackupExported?: () => void;
     }>({ sessionKey: null, data: null }),
     [newOpen, setNewOpen] = useState(false),
+    [folders, setFolders] = useState<Folder[]>([]),
+    [newFolderId, setNewFolderId] = useState(""),
     [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
@@ -644,11 +649,41 @@ export default function Home() {
       });
     }
   }
+  const groupedClassrooms = useMemo(() => {
+    const byFolder = new Map<
+      string,
+      { id: string; name: string; items: Classroom[] }
+    >();
+    const unfiled: Classroom[] = [];
+    for (const item of c.classrooms) {
+      if (item.folder_id && item.folder_name) {
+        const existing = byFolder.get(item.folder_id);
+        if (existing) {
+          existing.items.push(item);
+        } else {
+          byFolder.set(item.folder_id, {
+            id: item.folder_id,
+            name: item.folder_name,
+            items: [item],
+          });
+        }
+      } else {
+        unfiled.push(item);
+      }
+    }
+    const groups = [...byFolder.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    );
+    return { groups, unfiled };
+  }, [c.classrooms]);
   function openNewClassroom() {
     if (hasActiveEdit()) {
       c.setError(segmentEditGuardMessage);
       return;
     }
+    void api<{ folders: Folder[] }>("/api/folders")
+      .then((res) => setFolders(res.folders))
+      .catch(() => {});
     setNewOpen(true);
   }
   async function create() {
@@ -668,9 +703,10 @@ export default function Home() {
       return;
     }
     try {
-      await c.newClassroom(title.trim());
+      await c.newClassroom(title.trim(), newFolderId || null);
       setNewOpen(false);
       setTitle("");
+      setNewFolderId("");
     } catch (e) {
       if (c.hasPendingNotes()) {
         revealNotesPanel();
@@ -1039,11 +1075,26 @@ export default function Home() {
                         Introduction to Machine Learning · 演示
                       </SelectItem>
                     )}
-                    {c.classrooms.map((x) => (
-                      <SelectItem key={x.id} value={x.id}>
-                        {x.title}
-                      </SelectItem>
+                    {groupedClassrooms.groups.map((group) => (
+                      <SelectGroup key={group.id}>
+                        <SelectLabel>{group.name}</SelectLabel>
+                        {group.items.map((x) => (
+                          <SelectItem key={x.id} value={x.id}>
+                            {x.title}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                     ))}
+                    {groupedClassrooms.unfiled.length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>未归类</SelectLabel>
+                        {groupedClassrooms.unfiled.map((x) => (
+                          <SelectItem key={x.id} value={x.id}>
+                            {x.title}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
                   </SelectContent>
                 </Select>
               ) : (
@@ -1914,6 +1965,23 @@ export default function Home() {
                 onChange={(e) => setTitle(e.target.value)}
               />
             </label>
+            {folders.length > 0 && (
+              <label className="field">
+                所属课程（可选）
+                <select
+                  className="field-select"
+                  value={newFolderId}
+                  onChange={(e) => setNewFolderId(e.target.value)}
+                >
+                  <option value="">未归类</option>
+                  {folders.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {folder.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <button
               className="primary-btn create-btn"
               disabled={!title.trim() || locked}

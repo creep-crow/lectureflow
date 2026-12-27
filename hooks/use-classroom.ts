@@ -1734,14 +1734,17 @@ export function useClassroom() {
     },
     [syncNotesFromServer],
   );
-  async function newClassroom(title: string) {
+  async function newClassroom(title: string, folderId?: string | null) {
     if (hasClassroomTransitionBlocker())
       throw new Error("请先停止听讲或等待导入与同步完成。");
     if (!(await flushNotes()))
       throw new Error("当前课堂笔记尚未保存，请先重试保存或放弃更改后再新建课堂。");
     const row = await api<Classroom>("/api/classrooms", {
       method: "POST",
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({
+        title,
+        ...(folderId ? { folder_id: folderId } : {}),
+      }),
     });
     setClassrooms((c) => [row, ...c]);
     while (hasPendingNotes()) {
