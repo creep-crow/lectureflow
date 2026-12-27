@@ -168,11 +168,9 @@ type AudioContextCtorLike = new () => {
 };
 
 function resolveAudioContextCtor(): AudioContextCtorLike | null {
-  const scope = globalThis as typeof globalThis & {
-    AudioContext?: AudioContextCtorLike;
-    webkitAudioContext?: AudioContextCtorLike;
-  };
-  return scope.AudioContext ?? scope.webkitAudioContext ?? null;
+  return typeof globalThis.AudioContext === "function"
+    ? globalThis.AudioContext
+    : null;
 }
 
 function readBufferedEndMs(el: HTMLAudioElement): number {

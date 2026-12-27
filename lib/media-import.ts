@@ -335,27 +335,16 @@ async function decodeAndRenderWithWebAudio(
 
   const globalAudio = globalThis as unknown as {
     AudioContext?: new () => AudioContextLike;
-    webkitAudioContext?: new () => AudioContextLike;
     OfflineAudioContext?: new (
-      numberOfChannels: number,
-      length: number,
-      sampleRate: number,
-    ) => OfflineAudioContextLike;
-    webkitOfflineAudioContext?: new (
       numberOfChannels: number,
       length: number,
       sampleRate: number,
     ) => OfflineAudioContextLike;
   };
 
-  const AudioCtx =
-    options.AudioContextCtor ??
-    globalAudio.AudioContext ??
-    globalAudio.webkitAudioContext;
+  const AudioCtx = options.AudioContextCtor ?? globalAudio.AudioContext;
   const OfflineAudioCtx =
-    options.OfflineAudioContextCtor ??
-    globalAudio.OfflineAudioContext ??
-    globalAudio.webkitOfflineAudioContext;
+    options.OfflineAudioContextCtor ?? globalAudio.OfflineAudioContext;
 
   if (!AudioCtx || !OfflineAudioCtx) {
     throw new Error(
