@@ -116,10 +116,10 @@ async function loadClassroomStore() {
   storeJs = storeJs
     .replaceAll('"./server"', JSON.stringify(serverUrl))
     .replaceAll("'./server'", JSON.stringify(serverUrl))
-    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
-    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
     .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))
-    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl));
+    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl))
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
 
   return import(
     "data:text/javascript;base64," + Buffer.from(storeJs).toString("base64")

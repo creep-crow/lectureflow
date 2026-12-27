@@ -124,9 +124,11 @@ export default function RecordsPage() {
   const router = useRouter();
   const importAbortRef = useRef<AbortController | null>(null);
   const lastImportSignalRef = useRef<AbortSignal | null>(null);
+  const importAudioWarningRef = useRef("");
   const importingRef = useRef(false);
   const mountedRef = useRef(true);
   const [importing, setImporting] = useState(false);
+  const [importAudioWarning, setImportAudioWarning] = useState("");
   const [urlHydrated, setUrlHydrated] = useState(false);
   const [page, setPage] = useState<Page>({
       classrooms: [],
@@ -184,6 +186,8 @@ export default function RecordsPage() {
       setImportSettings(initialSettings);
     }
     setExportData(null);
+    importAudioWarningRef.current = "";
+    setImportAudioWarning("");
     setImportOpen(true);
   }
   function openSettingsDialog() {
@@ -1404,13 +1408,20 @@ export default function RecordsPage() {
       </Dialog>
       <ImportMediaDialog
         open={importOpen}
-        onOpenChange={setImportOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            importAudioWarningRef.current = "";
+            setImportAudioWarning("");
+          }
+          setImportOpen(nextOpen);
+        }}
         canAppendCurrent={false}
         missingConnectionKeys={resolveMissingConnectionKeys(
           importSettings,
           configured,
         )}
         defaultRetainLocalAudio={importSettings.retainLocalAudio}
+        audioWarning={importAudioWarning}
         onOpenSettings={openSettingsDialog}
         onRunImport={async ({
           file,
@@ -1421,6 +1432,8 @@ export default function RecordsPage() {
           const abort = new AbortController();
           importAbortRef.current = abort;
           lastImportSignalRef.current = abort.signal;
+          importAudioWarningRef.current = "";
+          setImportAudioWarning("");
           importingRef.current = true;
           setImporting(true);
           let createdClassroomId: string | null = null;
@@ -1431,6 +1444,15 @@ export default function RecordsPage() {
               settings: importSettings,
               retainLocalAudio,
               signal: abort.signal,
+              onAudioWarning: (message) => {
+                if (importAbortRef.current !== abort) return;
+                const trimmed = message.trim();
+                if (!trimmed || importAudioWarningRef.current) return;
+                importAudioWarningRef.current = trimmed;
+                if (mountedRef.current) {
+                  setImportAudioWarning(trimmed);
+                }
+              },
               onProgress: (event) => {
                 if (event.classroomId) {
                   createdClassroomId = event.classroomId;
@@ -1469,7 +1491,11 @@ export default function RecordsPage() {
             return;
           }
           reload();
-          if (result.phase === "completed" && result.classroomId) {
+          if (
+            result.phase === "completed" &&
+            result.classroomId &&
+            !importAudioWarningRef.current
+          ) {
             setImportOpen(false);
             router.push(`/?classroom=${encodeURIComponent(result.classroomId)}`);
           }

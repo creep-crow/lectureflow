@@ -186,6 +186,7 @@ async function loadModules() {
       .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl)),
   );
 
+  const classroomTypesUrl = asDataUrl(await compileTs("lib/classroom-types.ts"));
   const geminiLiveUrl = asDataUrl(
     (await compileTs("lib/gemini-live.ts"))
       .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
@@ -194,6 +195,7 @@ async function loadModules() {
   const geminiChunksUrl = asDataUrl(
     (await compileTs("lib/gemini-chunks.ts"))
       .replaceAll('"./abortable-sleep"', JSON.stringify(abortableSleepUrl))
+      .replaceAll('"./classroom-types"', JSON.stringify(classroomTypesUrl))
       .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
       .replaceAll('"./retry-after"', JSON.stringify(retryAfterUrl)),
   );
@@ -214,14 +216,13 @@ async function loadModules() {
     }
     export function db() { return globalThis.__ENDURANCE_TEST_DB__(); }
   `);
-  const classroomTypesUrl = asDataUrl(await compileTs("lib/classroom-types.ts"));
   const storeCode = (await compileTs("lib/classroom-store.ts"))
     .replaceAll('"./server"', JSON.stringify(serverStubUrl))
     .replaceAll("'./server'", JSON.stringify(serverStubUrl))
-    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
-    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
     .replaceAll('"./classroom-types"', JSON.stringify(classroomTypesUrl))
-    .replaceAll("'./classroom-types'", JSON.stringify(classroomTypesUrl));
+    .replaceAll("'./classroom-types'", JSON.stringify(classroomTypesUrl))
+    .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
 
   const [
     { GeminiLive },

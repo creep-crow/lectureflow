@@ -108,8 +108,11 @@ import {
   type SegmentEditPatchResult,
 } from "@/lib/segment-edit";
 import {
+  EMPTY_SPEAKER_LABELS,
   LIVE_MODEL,
   TRANSLATION_MODEL,
+  deserializeAvailableSpeakers,
+  serializeAvailableSpeakers,
   type Classroom,
   type ClassroomData,
   type Segment,
@@ -259,7 +262,9 @@ export function useClassroom() {
     [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
     [audioStorageWarning, setAudioStorageWarning] = useState(""),
     [importing, setImporting] = useState(false),
-    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>({});
+    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>(
+      EMPTY_SPEAKER_LABELS,
+    );
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -900,13 +905,62 @@ export function useClassroom() {
             }
           },
           onAck: async (item) => {
-            await journal.ackPending(
-              item.classroomId,
-              item.segment.id,
-              item.version,
-            );
+            try {
+              await journal.ackPending(
+                item.classroomId,
+                item.segment.id,
+                item.version,
+              );
+            } catch (error) {
+              console.warn(
+                "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                error,
+              );
+            }
             if (queue.current.get(item.segment.id)?.version === item.version) {
               queue.current.delete(item.segment.id);
+            }
+            syncQueueState();
+          },
+          onAckBatch: async (items) => {
+            if (!items.length) return;
+            if (typeof journal.ackPendingBatch === "function") {
+              try {
+                await journal.ackPendingBatch(
+                  items[0].classroomId,
+                  items.map((item) => ({
+                    segmentId: item.segment.id,
+                    version: item.version,
+                  })),
+                );
+              } catch (error) {
+                console.warn(
+                  "[use-classroom] Failed to acknowledge persisted segments in local journal:",
+                  error,
+                );
+              }
+            } else {
+              for (const item of items) {
+                try {
+                  await journal.ackPending(
+                    item.classroomId,
+                    item.segment.id,
+                    item.version,
+                  );
+                } catch (error) {
+                  console.warn(
+                    "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                    error,
+                  );
+                }
+              }
+            }
+            for (const item of items) {
+              if (
+                queue.current.get(item.segment.id)?.version === item.version
+              ) {
+                queue.current.delete(item.segment.id);
+              }
             }
             syncQueueState();
           },
@@ -3072,31 +3126,47 @@ export function useClassroom() {
           let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
           let audioRetentionOp: Promise<void> | null = null;
+          let audioWarningEmitted = false;
+          const emitAudioWarning = (message: string) => {
+            if (audioWarningEmitted) return;
+            audioWarningEmitted = true;
+            setAudioStorageWarning(
+              message.trim() || "本地音频保存失败，转写与笔记不受影响。",
+            );
+          };
           const startAudioRetention = () => {
             if (!audioStore || audioRetentionOp) return;
             savedAudioDurationMs = Math.max(
               0,
               Math.round((getDurationSeconds() ?? 0) * 1000),
             );
-            audioRetentionOp = audioStore
-              .saveMediaBlob({
-                classroomId,
-                blob: params.file,
-                source: "import",
-                fileName: params.file.name,
-                mimeType: params.file.type,
-                durationMs: savedAudioDurationMs,
-                timelineStartMs: baseOffsetMs,
-                append: isAppendingToCurrent,
-              })
+            audioRetentionOp = Promise.resolve()
+              .then(() =>
+                audioStore.saveMediaBlob({
+                  classroomId,
+                  blob: params.file,
+                  source: "import",
+                  fileName: params.file.name,
+                  mimeType: params.file.type,
+                  durationMs: savedAudioDurationMs,
+                  timelineStartMs: baseOffsetMs,
+                  append: isAppendingToCurrent,
+                }),
+              )
               .then((res) => {
                 if (res.ok) {
                   retainedSessionIndex = res.sessionIndex ?? 0;
-                } else if (res.reason === "quota" || res.reason === "limit") {
-                  setAudioStorageWarning(res.message);
+                } else {
+                  emitAudioWarning(res.message);
                 }
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                const message =
+                  err instanceof Error && err.message.trim()
+                    ? err.message.trim()
+                    : "本地音频保存失败，转写与笔记不受影响。";
+                emitAudioWarning(message);
+              });
           };
           const translator = semanticFor(classroomId);
 
@@ -3615,29 +3685,24 @@ export function useClassroom() {
       updateSegments,
     ],
   );
+  const hasCurrentClassroom = Boolean(current);
+  const currentSpeakerLabels = current?.speaker_labels;
   const speakerLabels: SpeakerLabels = useMemo(
-    () => (demo && !current ? demoSpeakerLabels : (current?.speaker_labels ?? {})),
-    [demo, current, demoSpeakerLabels],
+    () =>
+      demo && !hasCurrentClassroom
+        ? demoSpeakerLabels
+        : (currentSpeakerLabels ?? EMPTY_SPEAKER_LABELS),
+    [demo, hasCurrentClassroom, demoSpeakerLabels, currentSpeakerLabels],
   );
 
-  const availableSpeakers = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const seg of segments) {
-      const id = seg.speaker?.trim();
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    for (const id of Object.keys(speakerLabels)) {
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    return out;
-  }, [segments, speakerLabels]);
+  const availableSpeakersKey = useMemo(
+    () => serializeAvailableSpeakers(segments, speakerLabels),
+    [segments, speakerLabels],
+  );
+  const availableSpeakers = useMemo(
+    () => deserializeAvailableSpeakers(availableSpeakersKey),
+    [availableSpeakersKey],
+  );
 
   const hasPendingSpeakerForSeg = useCallback(
     (classroomId: string, segId: string) => {

@@ -39,9 +39,13 @@ const liveImports = {
   ...micImport,
   'from "./provider-usage"': "from " + JSON.stringify(providerUsageUrl),
 };
+const classroomTypesUrl = asModule(
+  await compileTsModule("../lib/classroom-types.ts"),
+);
 const chunksImports = {
   ...micImport,
   'from "./abortable-sleep"': "from " + JSON.stringify(abortableSleepUrl),
+  'from "./classroom-types"': "from " + JSON.stringify(classroomTypesUrl),
   'from "./retry-after"': "from " + JSON.stringify(retryAfterUrl),
 };
 

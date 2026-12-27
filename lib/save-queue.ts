@@ -84,6 +84,7 @@ export async function flushSegmentBatch(options: {
     items: readonly QueuedSegmentItem[],
   ) => Promise<void>;
   onAck: (item: QueuedSegmentItem) => Promise<void> | void;
+  onAckBatch?: (items: readonly QueuedSegmentItem[]) => Promise<void> | void;
   onAckPhase?: (ackPromise: Promise<void>) => void;
   onQuarantine: (
     item: QueuedSegmentItem,
@@ -100,6 +101,7 @@ export async function flushSegmentBatch(options: {
     queue,
     postBatch,
     onAck,
+    onAckBatch,
     onAckPhase,
     onQuarantine,
     isEligible = () => true,
@@ -227,10 +229,15 @@ export async function flushSegmentBatch(options: {
       const { deferred, payload } = buildPayload(slice);
       try {
         await postBatch(classroomId, payload, slice);
+        const ackable = slice.filter((item) => !deferred.has(item.segment.id));
         let progressed = false;
         const ackTask = (async () => {
-          for (const item of slice) {
-            if (!deferred.has(item.segment.id)) {
+          if (ackable.length === 0) return;
+          if (onAckBatch) {
+            await onAckBatch(ackable);
+            progressed = true;
+          } else {
+            for (const item of ackable) {
               await onAck(item);
               progressed = true;
             }
@@ -316,7 +323,11 @@ export async function flushSegmentBatch(options: {
             try {
               await postBatch(classroomId, [stripped], [item]);
               const ackTask = (async () => {
-                await onAck(item);
+                if (onAckBatch) {
+                  await onAckBatch([item]);
+                } else {
+                  await onAck(item);
+                }
               })();
               onAckPhase?.(ackTask);
               await ackTask;

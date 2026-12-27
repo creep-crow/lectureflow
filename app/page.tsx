@@ -1659,7 +1659,9 @@ export default function Home() {
                       progress={summary.progress}
                       error={summary.error}
                       missingKeyPrompt={summary.missingKeyPrompt}
-                      onGenerate={() => void summary.start()}
+                      onGenerate={(template) =>
+                        void summary.start(undefined, template)
+                      }
                       onStop={summary.stop}
                       onOpenSettings={openSummarySettings}
                       onOpenMcp={() => openMcp(true)}
@@ -1724,7 +1726,9 @@ export default function Home() {
                       progress={summary.progress}
                       error={summary.error}
                       missingKeyPrompt={summary.missingKeyPrompt}
-                      onGenerate={() => void summary.start()}
+                      onGenerate={(template) =>
+                        void summary.start(undefined, template)
+                      }
                       onStop={summary.stop}
                       onOpenSettings={openSummarySettings}
                       onOpenMcp={() => openMcp(true)}

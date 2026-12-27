@@ -1,5 +1,6 @@
 import { db, HttpError } from "./server";
 import {
+  SPEAKER_ID_RE,
   UNFILED_FOLDER_ID,
   parseClassroomTagsJson,
   sanitizeClassroomTag,
@@ -23,7 +24,6 @@ import type { TranslationSnapshot } from "./fast-translation";
 
 const MAX_SNIPPETS_PER_CLASSROOM = 3;
 const MAX_SNIPPET_LENGTH = 140;
-const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const MAX_SPEAKER_LABEL_LENGTH = 60;
 const MAX_SPEAKER_LABELS_COUNT = 50;
 const MAX_TAG_SCAN_CLASSROOMS = 2000;

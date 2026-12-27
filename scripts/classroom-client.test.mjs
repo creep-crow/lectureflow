@@ -3030,6 +3030,29 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
 
   // 5. CSV: RFC 4180 escaping for commas, quotes, and newlines + partial notice row
   assert.equal(escapeCsvField('a, "b"\nc'), '"a, ""b""\nc"');
+  assert.equal(escapeCsvField("=1+1"), "'=1+1");
+  assert.equal(escapeCsvField("+1+1"), "'+1+1");
+  assert.equal(escapeCsvField("-1+1"), "'-1+1");
+  assert.equal(escapeCsvField("@SUM(1,1)"), "\"'@SUM(1,1)\"");
+  assert.equal(escapeCsvField("\t=2+2"), "'\t=2+2");
+  assert.equal(escapeCsvField("  =2+2"), "'  =2+2");
+  assert.equal(escapeCsvField("\r=2+2"), "\"'\r=2+2\"");
+  assert.equal(escapeCsvField("\n=2+2"), "\"'\n=2+2\"");
+  assert.equal(escapeCsvField("\tplain"), "'\tplain");
+  assert.equal(escapeCsvField("\rplain"), "\"'\rplain\"");
+  assert.equal(
+    escapeCsvField("+1+1, note with comma"),
+    "\"'+1+1, note with comma\"",
+  );
+  assert.equal(
+    escapeCsvField('=HYPERLINK("https://evil.test","click")'),
+    "\"'=HYPERLINK(\"\"https://evil.test\"\",\"\"click\"\")\"",
+  );
+  assert.equal(escapeCsvField(0), "0");
+  assert.equal(escapeCsvField(12000), "12000");
+  assert.equal(escapeCsvField("  plain text"), "  plain text");
+  assert.equal(escapeCsvField(null), "");
+  assert.equal(escapeCsvField(undefined), "");
   const csv = buildClassroomExport(sampleData, {
     format: "csv",
     partial: true,
@@ -3039,6 +3062,122 @@ test("buildClassroomExport serializes Markdown, TXT, SRT, VTT, CSV, JSON, and HT
   assert.match(csv.content, /\nnotice,.*尚未完整读取/);
   assert.match(csv.content, /"Today we'll analyze ""quicksort"" & mergesort\."/);
   assert.match(csv.content, /"Focus on O\(n log n\), ""pivot"", & <in-place>\nLine 2"/);
+
+  // 5b. CSV formula injection neutralization across all exported sections
+  const parseCsvCells = (csvText) => {
+    const rows = [];
+    let row = [];
+    let field = "";
+    let inQuotes = false;
+    for (let i = 0; i < csvText.length; i += 1) {
+      const ch = csvText[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (csvText[i + 1] === '"') {
+            field += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ",") {
+        row.push(field);
+        field = "";
+      } else if (ch === "\n") {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = "";
+      } else if (ch === "\r" && csvText[i + 1] === "\n") {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = "";
+        i += 1;
+      } else {
+        field += ch;
+      }
+    }
+    row.push(field);
+    rows.push(row);
+    return rows;
+  };
+
+  const formulaData = {
+    classroom: {
+      title: "Formula Injection Test",
+      notes: "+1+1, note with comma",
+      speaker_labels: { spk_1: "@SUM(1,1)" },
+    },
+    segments: [
+      {
+        id: "f1",
+        offset_ms: 12000,
+        speaker: "spk_1",
+        english: "=1+1",
+        chinese: "-1+1",
+      },
+      {
+        id: "f2",
+        offset_ms: 25000,
+        speaker: "spk_1",
+        english: '  =HYPERLINK("https://evil.test","click")',
+        chinese: "\t=2+2",
+      },
+    ],
+    analyses: [
+      {
+        title: "=SUM(1,2)",
+        content: "\t=2+2",
+      },
+    ],
+  };
+
+  const formulaCsv = buildClassroomExport(formulaData, {
+    format: "csv",
+    sections: { transcript: true, notes: true, summaries: true },
+    language: "bilingual",
+    includeTimestamps: true,
+    includeSpeakers: true,
+  });
+  const parsedFormulaRows = parseCsvCells(formulaCsv.content);
+  assert.deepEqual(parsedFormulaRows[0], [
+    "section",
+    "timestamp",
+    "offset_ms",
+    "speaker",
+    "english",
+    "chinese",
+    "title",
+    "content",
+  ]);
+  for (const row of parsedFormulaRows) {
+    for (const cell of row) {
+      assert.doesNotMatch(
+        cell,
+        /^[\t\r ]*[=+\-@]|^[\t\r]/,
+        `CSV cell must neutralize formula prefix: ${JSON.stringify(cell)}`,
+      );
+    }
+  }
+  // Verify numeric offset_ms stays unprefixed and formula payloads are preserved with leading '
+  assert.equal(parsedFormulaRows[1][2], "12000");
+  assert.equal(parsedFormulaRows[1][3], "'@SUM(1,1)");
+  assert.equal(parsedFormulaRows[1][4], "'=1+1");
+  assert.equal(parsedFormulaRows[1][5], "'-1+1");
+  assert.equal(parsedFormulaRows[2][2], "25000");
+  assert.equal(
+    parsedFormulaRows[2][4],
+    '\'  =HYPERLINK("https://evil.test","click")',
+  );
+  assert.equal(parsedFormulaRows[2][5], "'\t=2+2");
+  assert.equal(parsedFormulaRows[3][7], "'+1+1, note with comma");
+  assert.equal(parsedFormulaRows[4][6], "'=SUM(1,2)");
+  assert.equal(parsedFormulaRows[4][7], "'\t=2+2");
 
   // 6. JSON: deterministic structure, section & language filtering
   const jsonResult = buildClassroomExport(sampleData, {
@@ -4074,6 +4213,8 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
   const storeCode = (await compileTs("../lib/classroom-store.ts"))
     .replaceAll('"./server"', JSON.stringify(storeServerStubUrl))
     .replaceAll("'./server'", JSON.stringify(storeServerStubUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl))
     .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
     .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))

@@ -1,4 +1,6 @@
 export type SpeakerLabels = Record<string, string>;
+export const EMPTY_SPEAKER_LABELS: SpeakerLabels = Object.freeze({});
+export const EMPTY_AVAILABLE_SPEAKERS: readonly string[] = Object.freeze([]);
 export type TranscriptTurn = {
   text: string;
   speaker?: string;
@@ -309,6 +311,37 @@ export function collectClassroomSpeakers(
     }
   }
   return ordered;
+}
+
+export function serializeAvailableSpeakers(
+  segments: readonly Pick<Segment, "speaker">[] | undefined,
+  speakerLabels: SpeakerLabels,
+): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  if (segments) {
+    for (const seg of segments) {
+      const id = seg.speaker?.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  for (const id of Object.keys(speakerLabels)) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out.length === 0 ? "" : JSON.stringify(out);
+}
+
+export function deserializeAvailableSpeakers(
+  serialized: string,
+): readonly string[] {
+  if (!serialized) return EMPTY_AVAILABLE_SPEAKERS;
+  return Object.freeze(JSON.parse(serialized) as string[]);
 }
 
 export function nextDefaultSpeakerId(existingIds: readonly string[]): string {
