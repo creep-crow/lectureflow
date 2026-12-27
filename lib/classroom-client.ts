@@ -610,6 +610,9 @@ export async function refreshClassroomIfStale({
   const path = buildClassroomPollPath(classroom.id, {
     revision: classroom.revision,
     segmentsRevision: classroom.segments_revision ?? 0,
+    ...(classroom.speaker_labels_revision !== undefined
+      ? { speakerLabelsRevision: classroom.speaker_labels_revision }
+      : {}),
     analysisCount: analyses.length,
     latestAnalysisId: analyses[0]?.id ?? "",
   });

@@ -5,6 +5,7 @@ export type ClassroomPollResponse = ClassroomData | { unchanged: true };
 export type ClassroomPollState = {
   revision: number;
   segmentsRevision?: number;
+  speakerLabelsRevision?: number;
   analysisCount: number;
   latestAnalysisId: string;
 };
@@ -88,6 +89,12 @@ export function buildClassroomPollPath(
     params.set("knownRevision", String(known.revision));
     if (known.segmentsRevision !== undefined) {
       params.set("knownSegmentsRevision", String(known.segmentsRevision));
+    }
+    if (known.speakerLabelsRevision !== undefined) {
+      params.set(
+        "knownSpeakerLabelsRevision",
+        String(known.speakerLabelsRevision),
+      );
     }
     params.set("knownAnalysisCount", String(known.analysisCount));
     params.set("knownLatestAnalysisId", known.latestAnalysisId);
