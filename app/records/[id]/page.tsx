@@ -82,6 +82,10 @@ import { reauthenticateInline } from "@/lib/reauth";
 import { displaySegments } from "@/lib/semantic-translation";
 import {
   buildDetailSearchMatches,
+  buildNotesDetailMatches,
+  buildSummaryDetailMatches,
+  buildTranscriptDetailMatches,
+  combineDetailSearchMatches,
   findNearestDisplaySegmentByTimestamp,
   findTextMatchRanges,
   parseRecordDetailSearchParams,
@@ -89,12 +93,15 @@ import {
   type DetailSearchMatch,
   type DetailSearchPanel,
 } from "@/lib/transcript-search";
-import type {
-  Classroom,
-  ClassroomData,
-  SearchMatchSource,
-  Segment,
-  SpeakerLabels,
+import {
+  EMPTY_SPEAKER_LABELS,
+  deserializeAvailableSpeakers,
+  serializeAvailableSpeakers,
+  type Classroom,
+  type ClassroomData,
+  type SearchMatchSource,
+  type Segment,
+  type SpeakerLabels,
 } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
@@ -534,27 +541,17 @@ export default function RecordDetail() {
     [rawSegments],
   );
   const speakerLabels: SpeakerLabels = useMemo(
-    () => data?.classroom.speaker_labels ?? {},
+    () => data?.classroom.speaker_labels ?? EMPTY_SPEAKER_LABELS,
     [data?.classroom.speaker_labels],
   );
-  const availableSpeakers = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const seg of rawSegments ?? []) {
-      const spk = seg.speaker?.trim();
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    for (const spk of Object.keys(speakerLabels)) {
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    return out;
-  }, [rawSegments, speakerLabels]);
+  const availableSpeakersKey = useMemo(
+    () => serializeAvailableSpeakers(rawSegments, speakerLabels),
+    [rawSegments, speakerLabels],
+  );
+  const availableSpeakers = useMemo(
+    () => deserializeAvailableSpeakers(availableSpeakersKey),
+    [availableSpeakersKey],
+  );
   const hasPendingArchiveSpeakerForSeg = useCallback(
     (classroomId: string, segId: string) => {
       for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
@@ -1193,15 +1190,26 @@ export default function RecordDetail() {
   });
   const analysesList = useMemo(() => data?.analyses ?? [], [data?.analyses]);
   const trimmedSearch = searchQuery.trim();
+  const transcriptSearchMatches = useMemo(
+    () => buildTranscriptDetailMatches(visibleSegments, trimmedSearch),
+    [visibleSegments, trimmedSearch],
+  );
+  const summarySearchMatches = useMemo(
+    () => buildSummaryDetailMatches(analysesList, trimmedSearch),
+    [analysesList, trimmedSearch],
+  );
+  const notesSearchMatches = useMemo(
+    () => buildNotesDetailMatches(notes.draft, trimmedSearch),
+    [notes.draft, trimmedSearch],
+  );
   const detailSearch = useMemo(
     () =>
-      buildDetailSearchMatches({
-        segments: visibleSegments,
-        analyses: analysesList,
-        notes: notes.draft,
-        query: trimmedSearch,
+      combineDetailSearchMatches({
+        transcript: transcriptSearchMatches,
+        summary: summarySearchMatches,
+        notes: notesSearchMatches,
       }),
-    [visibleSegments, analysesList, notes.draft, trimmedSearch],
+    [transcriptSearchMatches, summarySearchMatches, notesSearchMatches],
   );
   const clampedMatchIndex = detailSearch.matches.length
     ? Math.min(matchIndex, detailSearch.matches.length - 1)
@@ -1275,10 +1283,8 @@ export default function RecordDetail() {
     if (!trimmedSearch) {
       return { totalCounts, titleCounts };
     }
-    for (const m of detailSearch.matches) {
-      if (m.panel === "summary") {
-        totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
-      }
+    for (const m of summarySearchMatches) {
+      totalCounts.set(m.analysisId, (totalCounts.get(m.analysisId) ?? 0) + 1);
     }
     for (const a of analysesList) {
       if (totalCounts.has(a.id)) {
@@ -1289,7 +1295,7 @@ export default function RecordDetail() {
       }
     }
     return { totalCounts, titleCounts };
-  }, [detailSearch.matches, analysesList, trimmedSearch]);
+  }, [summarySearchMatches, analysesList, trimmedSearch]);
   const { hasAudio: hasRecordAudio, seekToTimelineMs } = audioPlayer;
   const handleTranscriptTimestampClick = useCallback(
     (segment: Segment) => {
@@ -1649,7 +1655,9 @@ export default function RecordDetail() {
                   progress={summary.progress}
                   error={summary.error}
                   missingKeyPrompt={summary.missingKeyPrompt}
-                  onGenerate={() => void summary.start()}
+                  onGenerate={(template) =>
+                    void summary.start(undefined, template)
+                  }
                   onStop={summary.stop}
                   onOpenSettings={() => openSettingsDialog(true)}
                   onOpenMcp={() => setMcpOpen(true)}

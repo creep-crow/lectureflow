@@ -209,6 +209,9 @@ const translationProviderUrl = asModule(
       "from " + JSON.stringify(providerUsageUrl),
     ),
 );
+const summaryTemplatesUrl = asModule(
+  await compileTs("lib/summary-templates.ts"),
+);
 const summaryGeneratorUrl = asModule(
   (await compileTs("lib/summary-generator.ts"))
     .replace(
@@ -234,6 +237,10 @@ const summaryGeneratorUrl = asModule(
     .replace(
       'from "./translation-stream"',
       "from " + JSON.stringify(translationStreamUrl),
+    )
+    .replace(
+      'from "./summary-templates"',
+      "from " + JSON.stringify(summaryTemplatesUrl),
     ),
 );
 const lectureChatUrl = asModule(

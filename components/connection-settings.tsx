@@ -120,7 +120,7 @@ export function ConnectionSettings({
   const dialogTitle = scope === "live" ? "连接课堂模型" : "连接设置";
   const dialogDescription =
     scope === "summary"
-      ? "配置当前浏览器用于课堂总结的模型服务参数"
+      ? "配置当前浏览器用于课堂总结与片段重译的模型服务参数及术语提示。"
       : scope === "import"
         ? "Gemini 负责音视频转写，所选模型服务负责中文翻译与课堂总结。"
         : "Gemini 负责实时转写，所选模型服务同时负责实时翻译与内置课堂总结。";
@@ -404,10 +404,7 @@ export function ConnectionSettings({
           }
 
           const customVocabulary = draft.customVocabulary ?? "";
-          if (
-            scope !== "summary" &&
-            customVocabulary.length > MAX_CUSTOM_VOCABULARY_LENGTH
-          ) {
+          if (customVocabulary.length > MAX_CUSTOM_VOCABULARY_LENGTH) {
             nextErrors.customVocabulary = `自定义词汇提示不能超过 ${MAX_CUSTOM_VOCABULARY_LENGTH} 个字符。`;
           }
 
@@ -451,10 +448,7 @@ export function ConnectionSettings({
               {
                 ...draft,
                 ...preservedLiveFields,
-                customVocabulary:
-                  scope !== "summary"
-                    ? customVocabulary
-                    : (settings.customVocabulary ?? ""),
+                customVocabulary,
                 geminiKey: showGeminiKeyField ? geminiKey : settings.geminiKey,
                 translationUrl,
                 translationModel: draft.translationModel.trim(),
@@ -718,48 +712,46 @@ export function ConnectionSettings({
             </select>
           </Field>
         )}
-        {scope !== "summary" && (
-          <Field
-            className="field"
-            data-invalid={Boolean(fieldErrors.customVocabulary) || undefined}
-          >
-            <div className="field-header">
-              <FieldLabel htmlFor={customVocabId}>
-                自定义词汇与术语提示（可选）
-              </FieldLabel>
-              <span className="vocab-counter" aria-live="polite">
-                {(draft.customVocabulary ?? "").length} /{" "}
-                {MAX_CUSTOM_VOCABULARY_LENGTH}
-              </span>
-            </div>
-            <textarea
-              ref={customVocabInputRef}
-              id={customVocabId}
-              rows={3}
-              maxLength={MAX_CUSTOM_VOCABULARY_LENGTH}
-              className="vocab-input"
-              disabled={locked}
-              aria-invalid={Boolean(fieldErrors.customVocabulary) || undefined}
-              aria-describedby={joinDescribedBy(
-                customVocabHelpId,
-                fieldErrors.customVocabulary ? customVocabErrorId : undefined,
-              )}
-              placeholder="例如：CUDA, backpropagation = 反向传播&#10;eigenvalue = 特征值, Transformer"
-              value={draft.customVocabulary ?? ""}
-              onChange={(e) => {
-                clearFieldError("customVocabulary");
-                setDraft({ ...draft, customVocabulary: e.target.value });
-              }}
-            />
-            <FieldDescription id={customVocabHelpId} className="settings-help">
-              可按行或逗号列出课程缩写、专有名词及期望译法（如 CUDA,
-              backpropagation = 反向传播），将仅作为只读术语参考用于实时转写、导入转写与中文翻译；留空则不发送。
-            </FieldDescription>
-            <FieldError id={customVocabErrorId} className="form-error">
-              {fieldErrors.customVocabulary}
-            </FieldError>
-          </Field>
-        )}
+        <Field
+          className="field"
+          data-invalid={Boolean(fieldErrors.customVocabulary) || undefined}
+        >
+          <div className="field-header">
+            <FieldLabel htmlFor={customVocabId}>
+              自定义词汇与术语提示（可选）
+            </FieldLabel>
+            <span className="vocab-counter" aria-live="polite">
+              {(draft.customVocabulary ?? "").length} /{" "}
+              {MAX_CUSTOM_VOCABULARY_LENGTH}
+            </span>
+          </div>
+          <textarea
+            ref={customVocabInputRef}
+            id={customVocabId}
+            rows={3}
+            maxLength={MAX_CUSTOM_VOCABULARY_LENGTH}
+            className="vocab-input"
+            disabled={locked}
+            aria-invalid={Boolean(fieldErrors.customVocabulary) || undefined}
+            aria-describedby={joinDescribedBy(
+              customVocabHelpId,
+              fieldErrors.customVocabulary ? customVocabErrorId : undefined,
+            )}
+            placeholder="例如：CUDA, backpropagation = 反向传播&#10;eigenvalue = 特征值, Transformer"
+            value={draft.customVocabulary ?? ""}
+            onChange={(e) => {
+              clearFieldError("customVocabulary");
+              setDraft({ ...draft, customVocabulary: e.target.value });
+            }}
+          />
+          <FieldDescription id={customVocabHelpId} className="settings-help">
+            可按行或逗号列出课程缩写、专有名词及期望译法（如 CUDA,
+            backpropagation = 反向传播），将仅作为只读术语参考用于实时转写、导入转写与中文翻译；留空则不发送。
+          </FieldDescription>
+          <FieldError id={customVocabErrorId} className="form-error">
+            {fieldErrors.customVocabulary}
+          </FieldError>
+        </Field>
         {scope !== "summary" && (
           <Field className="field">
             <label className="settings-toggle">

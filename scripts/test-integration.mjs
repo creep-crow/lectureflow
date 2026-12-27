@@ -860,6 +860,41 @@ try {
       ftsEdited.data?.classrooms?.some((c) => c.id === id),
     "cross-class FTS5 search immediately reflects PATCH segment edit",
   );
+  check(
+    (
+      await request(`/api/classrooms/${id}/summarize`, {
+        templateId: "unknown-preset-id",
+      })
+    ).status === 400,
+    "summarize rejects unknown templateId with 400",
+  );
+  check(
+    (
+      await request(`/api/classrooms/${id}/summarize`, {
+        customTemplate: {
+          name: "Oversized template",
+          sections: Array.from({ length: 8 }, (_, idx) => ({
+            title: `Section ${idx + 1}`,
+            instruction: "x".repeat(300),
+          })),
+          guidance: "y".repeat(600),
+        },
+      })
+    ).status === 400,
+    "summarize rejects oversized customTemplate with 400",
+  );
+  check(
+    (
+      await request(`/api/classrooms/${id}/summarize`, {
+        templateId: "stem-derivation",
+        customTemplate: {
+          name: "Conflict template",
+          sections: [{ title: "Only one", instruction: "Conflict test" }],
+        },
+      })
+    ).status === 400,
+    "summarize rejects conflicting templateId and customTemplate with 400",
+  );
   console.log(JSON.stringify({ checks, fixtureClassroom: id }));
 } catch (error) {
   testFailed = true;
