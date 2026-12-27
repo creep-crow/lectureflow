@@ -922,6 +922,48 @@ export function useClassroom() {
             }
             syncQueueState();
           },
+          onAckBatch: async (items) => {
+            if (!items.length) return;
+            if (typeof journal.ackPendingBatch === "function") {
+              try {
+                await journal.ackPendingBatch(
+                  items[0].classroomId,
+                  items.map((item) => ({
+                    segmentId: item.segment.id,
+                    version: item.version,
+                  })),
+                );
+              } catch (error) {
+                console.warn(
+                  "[use-classroom] Failed to acknowledge persisted segments in local journal:",
+                  error,
+                );
+              }
+            } else {
+              for (const item of items) {
+                try {
+                  await journal.ackPending(
+                    item.classroomId,
+                    item.segment.id,
+                    item.version,
+                  );
+                } catch (error) {
+                  console.warn(
+                    "[use-classroom] Failed to acknowledge persisted segment in local journal:",
+                    error,
+                  );
+                }
+              }
+            }
+            for (const item of items) {
+              if (
+                queue.current.get(item.segment.id)?.version === item.version
+              ) {
+                queue.current.delete(item.segment.id);
+              }
+            }
+            syncQueueState();
+          },
           onQuarantine: async (item, statusCode, reason) => {
             if (queue.current.get(item.segment.id)?.version !== item.version) {
               return "superseded";
