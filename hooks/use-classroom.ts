@@ -3069,31 +3069,47 @@ export function useClassroom() {
           let savedAudioDurationMs = 0;
           let retainedSessionIndex: number | null = null;
           let audioRetentionOp: Promise<void> | null = null;
+          let audioWarningEmitted = false;
+          const emitAudioWarning = (message: string) => {
+            if (audioWarningEmitted) return;
+            audioWarningEmitted = true;
+            setAudioStorageWarning(
+              message.trim() || "本地音频保存失败，转写与笔记不受影响。",
+            );
+          };
           const startAudioRetention = () => {
             if (!audioStore || audioRetentionOp) return;
             savedAudioDurationMs = Math.max(
               0,
               Math.round((getDurationSeconds() ?? 0) * 1000),
             );
-            audioRetentionOp = audioStore
-              .saveMediaBlob({
-                classroomId,
-                blob: params.file,
-                source: "import",
-                fileName: params.file.name,
-                mimeType: params.file.type,
-                durationMs: savedAudioDurationMs,
-                timelineStartMs: baseOffsetMs,
-                append: isAppendingToCurrent,
-              })
+            audioRetentionOp = Promise.resolve()
+              .then(() =>
+                audioStore.saveMediaBlob({
+                  classroomId,
+                  blob: params.file,
+                  source: "import",
+                  fileName: params.file.name,
+                  mimeType: params.file.type,
+                  durationMs: savedAudioDurationMs,
+                  timelineStartMs: baseOffsetMs,
+                  append: isAppendingToCurrent,
+                }),
+              )
               .then((res) => {
                 if (res.ok) {
                   retainedSessionIndex = res.sessionIndex ?? 0;
-                } else if (res.reason === "quota" || res.reason === "limit") {
-                  setAudioStorageWarning(res.message);
+                } else {
+                  emitAudioWarning(res.message);
                 }
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                const message =
+                  err instanceof Error && err.message.trim()
+                    ? err.message.trim()
+                    : "本地音频保存失败，转写与笔记不受影响。";
+                emitAudioWarning(message);
+              });
           };
           const translator = semanticFor(classroomId);
 
