@@ -108,8 +108,11 @@ import {
   type SegmentEditPatchResult,
 } from "@/lib/segment-edit";
 import {
+  EMPTY_SPEAKER_LABELS,
   LIVE_MODEL,
   TRANSLATION_MODEL,
+  deserializeAvailableSpeakers,
+  serializeAvailableSpeakers,
   type Classroom,
   type ClassroomData,
   type Segment,
@@ -259,7 +262,9 @@ export function useClassroom() {
     [captureAlert, setCaptureAlert] = useState<CaptureAlert | null>(null),
     [audioStorageWarning, setAudioStorageWarning] = useState(""),
     [importing, setImporting] = useState(false),
-    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>({});
+    [demoSpeakerLabels, setDemoSpeakerLabels] = useState<SpeakerLabels>(
+      EMPTY_SPEAKER_LABELS,
+    );
   const currentRef = useRef<Classroom | null>(null),
     settingsRef = useRef(settings),
     segmentsRef = useRef<Segment[]>([]),
@@ -3612,29 +3617,24 @@ export function useClassroom() {
       updateSegments,
     ],
   );
+  const hasCurrentClassroom = Boolean(current);
+  const currentSpeakerLabels = current?.speaker_labels;
   const speakerLabels: SpeakerLabels = useMemo(
-    () => (demo && !current ? demoSpeakerLabels : (current?.speaker_labels ?? {})),
-    [demo, current, demoSpeakerLabels],
+    () =>
+      demo && !hasCurrentClassroom
+        ? demoSpeakerLabels
+        : (currentSpeakerLabels ?? EMPTY_SPEAKER_LABELS),
+    [demo, hasCurrentClassroom, demoSpeakerLabels, currentSpeakerLabels],
   );
 
-  const availableSpeakers = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const seg of segments) {
-      const id = seg.speaker?.trim();
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    for (const id of Object.keys(speakerLabels)) {
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-      }
-    }
-    return out;
-  }, [segments, speakerLabels]);
+  const availableSpeakersKey = useMemo(
+    () => serializeAvailableSpeakers(segments, speakerLabels),
+    [segments, speakerLabels],
+  );
+  const availableSpeakers = useMemo(
+    () => deserializeAvailableSpeakers(availableSpeakersKey),
+    [availableSpeakersKey],
+  );
 
   const hasPendingSpeakerForSeg = useCallback(
     (classroomId: string, segId: string) => {

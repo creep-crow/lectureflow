@@ -773,9 +773,18 @@ async function mountUseClassroom({
     export function snapshotMatches() { return true; }
   `);
 
+  const realClassroomTypesUrl = asModule(
+    await compileTs("../lib/classroom-types.ts"),
+  );
   const typesStubUrl = asModule(`
     export const LIVE_MODEL = "gemini-3.5-transcribe-live";
     export const TRANSLATION_MODEL = "deepseek-chat";
+    export {
+      EMPTY_SPEAKER_LABELS,
+      EMPTY_AVAILABLE_SPEAKERS,
+      serializeAvailableSpeakers,
+      deserializeAvailableSpeakers,
+    } from ${JSON.stringify(realClassroomTypesUrl)};
   `);
 
   const abortableSleepUrl = asModule(
