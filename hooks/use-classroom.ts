@@ -4486,6 +4486,7 @@ export function useClassroom() {
         onError: (e) => {
           report(e);
         },
+        rejectOnError: true,
       });
     },
     [demo, report],

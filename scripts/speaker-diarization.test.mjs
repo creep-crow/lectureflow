@@ -1819,6 +1819,91 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
   }
 });
 
+test("SpeakerLabelRenameQueue propagates rejection to callers when rejectOnError is true without deadlocking subsequent queued renames", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "user-queue-reject";
+    const room = await store.createClassroom(owner, "Queue Reject Room");
+    let localClassroom = (await store.readClassroom(owner, room.id)).classroom;
+    const queue = new types.SpeakerLabelRenameQueue();
+    const reportedErrors = [];
+
+    const applyUpdate = (id, update) => {
+      if (localClassroom.id !== id) return;
+      localClassroom = {
+        ...localClassroom,
+        speaker_labels: update.speaker_labels,
+        ...(update.speaker_labels_revision !== undefined
+          ? { speaker_labels_revision: update.speaker_labels_revision }
+          : {}),
+      };
+    };
+
+    const serverError = Object.assign(new Error("Internal Server Error"), {
+      status: 500,
+    });
+    const failedPromise = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Dr. Chen",
+      getClassroom: () => localClassroom,
+      sendPatch: async () => {
+        throw serverError;
+      },
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+
+    const retryPromise = queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_2",
+      displayName: "TA Wang",
+      getClassroom: () => localClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+
+    await assert.rejects(failedPromise, (err) => err === serverError);
+    await retryPromise;
+
+    assert.equal(reportedErrors.length, 1);
+    assert.equal(reportedErrors[0], serverError);
+    assert.equal(localClassroom.speaker_labels_revision, 1);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_2: "TA Wang",
+    });
+    assert.equal(queue.hasPending(room.id), false);
+
+    // Follow-up retry for speaker_1 after failure also succeeds
+    await queue.enqueue({
+      classroomId: room.id,
+      speakerId: "speaker_1",
+      displayName: "Dr. Chen",
+      getClassroom: () => localClassroom,
+      sendPatch: (id, labels, rev) =>
+        store.saveSpeakerLabels(owner, id, labels, rev),
+      applyUpdate,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+    assert.equal(localClassroom.speaker_labels_revision, 2);
+    assert.deepEqual(localClassroom.speaker_labels, {
+      speaker_1: "Dr. Chen",
+      speaker_2: "TA Wang",
+    });
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("onConflictLoaded preserves in-flight optimistic speaker renames and records page keeps setData updaters pure", async () => {
   const { types } = await loadModules();
   const localClassroom = {
