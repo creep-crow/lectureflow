@@ -620,13 +620,10 @@ h1 > span {
 }
 .transcript-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr) minmax(28px, auto);
   gap: 15px;
-  padding: 17px 0;
-}
-.transcript-row[data-editable="true"] {
-  grid-template-columns: 44px minmax(0, 1fr) 28px;
   column-gap: 12px;
+  padding: 17px 0;
 }
 .timestamp {
   font-size: 10px;
@@ -1414,10 +1411,7 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   }
   .transcript-row {
     gap: 5px;
-    grid-template-columns: 36px 1fr;
-  }
-  .transcript-row[data-editable="true"] {
-    grid-template-columns: 36px minmax(0, 1fr) 28px;
+    grid-template-columns: 36px minmax(0, 1fr) minmax(28px, auto);
     column-gap: 6px;
   }
   .english {
@@ -3320,15 +3314,12 @@ details summary {
 }
 .record-transcript {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
+  grid-template-columns: 74px minmax(0, 1fr) minmax(28px, auto);
   gap: 14px;
   padding: 18px 12px;
   border-bottom: 1px solid #edf0ed;
   border-left: 3px solid transparent;
   transition: background-color 0.25s ease, border-color 0.25s ease;
-}
-.record-transcript[data-editable="true"] {
-  grid-template-columns: 74px minmax(0, 1fr) 28px;
 }
 .record-transcript.is-highlighted,
 .record-transcript.is-audio-active {
@@ -3816,20 +3807,20 @@ details summary {
     grid-template-columns: 1fr;
     gap: 5px;
   }
-  .record-transcript[data-editable="true"] {
+  .record-transcript[data-has-actions="true"] {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
   }
-  .record-transcript[data-editable="true"] .record-timestamp-btn {
+  .record-transcript[data-has-actions="true"] .record-timestamp-btn {
     justify-self: start;
   }
-  .record-transcript[data-editable="true"] .segment-edit-trigger {
+  .record-transcript[data-has-actions="true"] .segment-row-actions {
     grid-column: 2;
     grid-row: 1;
     justify-self: end;
     margin-top: 0;
   }
-  .record-transcript[data-editable="true"] .segment-row-content {
+  .record-transcript[data-has-actions="true"] .segment-row-content {
     grid-column: 1 / -1;
   }
   .records-nav {
@@ -4634,9 +4625,16 @@ details summary {
 .segment-row-content {
   min-width: 0;
 }
-.segment-edit-trigger {
+.segment-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
   align-self: start;
   justify-self: end;
+  flex-shrink: 0;
+}
+.segment-edit-trigger {
   width: 28px;
   height: 28px;
   padding: 0;

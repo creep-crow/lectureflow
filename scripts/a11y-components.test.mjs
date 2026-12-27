@@ -1362,7 +1362,7 @@ test("TranscriptList renders alert and preserves draft when activeEdit targets a
   assert.doesNotMatch(inlineHtml, /segment-edit-orphan-banner/);
 });
 
-test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activatable fields only when editable", async () => {
+test("BilingualTranscriptRow renders focusable edit triggers inside .segment-row-actions and uses aria-describedby instead of static aria-label", async () => {
   const segment = {
     id: "seg-1",
     offset_ms: 65000,
@@ -1376,7 +1376,7 @@ test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activa
     chinese: "",
   };
 
-  // Editable live row
+  // Editable live row (idle: pencil button does NOT carry data-segment-edit-control)
   const editableLiveHtml = renderToStaticMarkup(
     React.createElement(BilingualTranscriptRow, {
       segment,
@@ -1386,19 +1386,60 @@ test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activa
       onStartEdit: () => {},
     }),
   );
-  assert.match(editableLiveHtml, /<article class="transcript-row" data-editable="true">/);
   assert.match(
     editableLiveHtml,
-    /<button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*data-segment-edit-control="true"/,
+    /<article class="transcript-row" data-editable="true" data-has-actions="true">/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<div class="segment-row-actions"><button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*>/,
+  );
+  assert.doesNotMatch(
+    editableLiveHtml,
+    /class="icon-btn segment-edit-trigger"[^>]*data-segment-edit-control="true"/,
   );
   assert.match(editableLiveHtml, /lucide-pencil/);
   assert.match(
     editableLiveHtml,
-    /<p[^>]*class="english segment-editable-text"[^>]*lang="en"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑英文原文"/,
+    /<p[^>]*class="english segment-editable-text"[^>]*lang="en"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
   );
   assert.match(
     editableLiveHtml,
-    /<p[^>]*class="chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑中文译文"/,
+    /<p[^>]*class="chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<span id="segment-edit-hint-seg-1" class="sr-only">按 Enter 或空格编辑<\/span>/,
+  );
+  assert.doesNotMatch(editableLiveHtml, /aria-label="编辑英文原文"/);
+  assert.doesNotMatch(editableLiveHtml, /aria-label="编辑中文译文"/);
+
+  // Active editing row DOES scope data-segment-edit-control="true" onto its own pencil button
+  const editingLiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: {
+        segmentId: "seg-1",
+        field: "english",
+        draft: segment.english,
+        initialCaretOffset: 0,
+        originalEnglish: segment.english,
+        originalChinese: segment.chinese,
+        saving: false,
+        error: null,
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {},
+    }),
+  );
+  assert.match(
+    editingLiveHtml,
+    /class="icon-btn segment-edit-trigger is-active"[^>]*data-segment-edit-control="true"/,
   );
 
   // Editable live row with pending translation
@@ -1413,8 +1454,9 @@ test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activa
   );
   assert.match(
     editablePendingHtml,
-    /<p[^>]*class="chinese pending segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="输入中文译文"/,
+    /<p[^>]*class="chinese pending segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-2"/,
   );
+  assert.doesNotMatch(editablePendingHtml, /aria-label="输入中文译文"/);
 
   // Editable archive row
   const editableArchiveHtml = renderToStaticMarkup(
@@ -1426,21 +1468,26 @@ test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activa
       onStartEdit: () => {},
     }),
   );
-  assert.match(editableArchiveHtml, /<article class="record-transcript" data-editable="true">/);
   assert.match(
     editableArchiveHtml,
-    /<button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*data-segment-edit-control="true"/,
+    /<article class="record-transcript" data-editable="true" data-has-actions="true">/,
   );
   assert.match(
     editableArchiveHtml,
-    /<p[^>]*lang="en"[^>]*class="segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑英文原文"/,
+    /<div class="segment-row-actions"><button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*>/,
   );
   assert.match(
     editableArchiveHtml,
-    /<p[^>]*class="record-chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-label="编辑中文译文"/,
+    /<p[^>]*lang="en"[^>]*class="segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
   );
+  assert.match(
+    editableArchiveHtml,
+    /<p[^>]*class="record-chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.doesNotMatch(editableArchiveHtml, /aria-label="编辑英文原文"/);
+  assert.doesNotMatch(editableArchiveHtml, /aria-label="编辑中文译文"/);
 
-  // Non-editable live & archive rows render no edit trigger, interactive role, or focus stop on paragraphs
+  // Non-editable live & archive rows render no edit trigger, actions wrapper, interactive role, or focus stop on paragraphs
   for (const variant of ["live", "archive"]) {
     const readOnlyHtml = renderToStaticMarkup(
       React.createElement(BilingualTranscriptRow, {
@@ -1451,22 +1498,511 @@ test("BilingualTranscriptRow renders focusable edit triggers and keyboard-activa
       }),
     );
     assert.doesNotMatch(readOnlyHtml, /segment-edit-trigger/);
+    assert.doesNotMatch(readOnlyHtml, /segment-row-actions/);
     assert.doesNotMatch(readOnlyHtml, /role="button"/);
     assert.doesNotMatch(readOnlyHtml, /tabindex="0"/);
+    assert.doesNotMatch(readOnlyHtml, /aria-describedby=/);
     assert.doesNotMatch(readOnlyHtml, /aria-label="编辑英文原文"/);
     assert.doesNotMatch(readOnlyHtml, /aria-label="编辑中文译文"/);
   }
 
-  // CSS includes focus-visible rings and touch-device resting cue
+  // CSS includes .segment-row-actions, reserved minmax(28px, auto) track, focus-visible rings, and touch-device resting cue
   const cssSource = await readFile(
     new URL("../app/globals.css", import.meta.url),
     "utf8",
   );
+  assert.match(cssSource, /\.segment-row-actions\s*\{/);
+  assert.match(cssSource, /grid-template-columns:\s*44px minmax\(0, 1fr\) minmax\(28px, auto\)/);
+  assert.match(cssSource, /grid-template-columns:\s*74px minmax\(0, 1fr\) minmax\(28px, auto\)/);
   assert.match(cssSource, /\.segment-edit-trigger:focus-visible\s*\{/);
   assert.match(cssSource, /\.segment-editable-text:focus-visible\s*\{/);
   assert.match(
     cssSource,
     /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.segment-edit-trigger\s*\{/,
   );
+});
+
+async function createInlineTextareaHarness() {
+  const reactShimSource = `
+    import React from ${JSON.stringify(reactUrl)};
+    let _hooks;
+    export const Fragment = React.Fragment;
+    export default React;
+    export function __setHooks(h) { _hooks = h; }
+    export function useState(init) { return _hooks.useState(init); }
+    export function useRef(init) { return _hooks.useRef(init); }
+    export function useEffect(fn, deps) { _hooks.useEffect(fn, deps); }
+    export function useLayoutEffect(fn, deps) { _hooks.useLayoutEffect(fn, deps); }
+  `;
+  const reactShimUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(reactShimSource).toString("base64");
+
+  let source = await readFile(
+    new URL("../components/bilingual-transcript-row.tsx", import.meta.url),
+    "utf8",
+  );
+  source = source.replace(/^"use client";\s*/m, "");
+  source = source.replaceAll('"react"', JSON.stringify(reactShimUrl));
+  source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  source = source.replaceAll("@/lib/classroom-types", classroomTypesDataUrl);
+  source = source.replaceAll("@/lib/transcript-search", transcriptSearchDataUrl);
+  source = source.replaceAll("@/lib/segment-edit", segmentEditStubUrl);
+
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const wrapped = `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
+  const modUrl =
+    "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64");
+
+  const reactShim = await import(reactShimUrl);
+  const { BilingualTranscriptRow: RowComponent } = await import(modUrl);
+
+  function mountInlineTextarea(initialProps, textareaNode) {
+    const refs = [];
+    const states = [];
+    const effectDeps = [];
+    const effectCleanups = [];
+    let refIdx = 0;
+    let stateIdx = 0;
+    let effectIdx = 0;
+    let pendingEffects = [];
+
+    reactShim.__setHooks({
+      useState(init) {
+        const i = stateIdx++;
+        if (!(i in states)) {
+          states[i] = typeof init === "function" ? init() : init;
+        }
+        return [
+          states[i],
+          (next) => {
+            states[i] = typeof next === "function" ? next(states[i]) : next;
+          },
+        ];
+      },
+      useRef(init) {
+        const i = refIdx++;
+        if (!(i in refs)) {
+          refs[i] = { current: i === 0 ? textareaNode : init };
+        }
+        return refs[i];
+      },
+      useEffect(fn, deps) {
+        const i = effectIdx++;
+        const prev = effectDeps[i];
+        const changed =
+          !prev ||
+          !deps ||
+          deps.length !== prev.length ||
+          deps.some((d, idx) => !Object.is(d, prev[idx]));
+        if (changed) {
+          effectDeps[i] = deps;
+          pendingEffects.push({ i, fn });
+        }
+      },
+      useLayoutEffect(fn, deps) {
+        const i = effectIdx++;
+        const prev = effectDeps[i];
+        const changed =
+          !prev ||
+          !deps ||
+          deps.length !== prev.length ||
+          deps.some((d, idx) => !Object.is(d, prev[idx]));
+        if (changed) {
+          effectDeps[i] = deps;
+          pendingEffects.push({ i, fn });
+        }
+      },
+    });
+
+    function findInlineTextareaElement(node) {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.type === "function" && node.type.name === "InlineSegmentTextarea") {
+        return node;
+      }
+      const children = node.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findInlineTextareaElement(child);
+          if (found) return found;
+        }
+      } else if (children) {
+        return findInlineTextareaElement(children);
+      }
+      return null;
+    }
+
+    let lastRenderedTextarea = null;
+
+    function render(props) {
+      const rowTree = RowComponent(props);
+      const inlineEl = findInlineTextareaElement(rowTree);
+      assert.ok(inlineEl, "Expected InlineSegmentTextarea in rendered row tree");
+      refIdx = 0;
+      stateIdx = 0;
+      effectIdx = 0;
+      pendingEffects = [];
+      lastRenderedTextarea = inlineEl.type(inlineEl.props);
+      for (const { i, fn } of pendingEffects) {
+        if (typeof effectCleanups[i] === "function") {
+          effectCleanups[i]();
+        }
+        effectCleanups[i] = fn() ?? null;
+      }
+      return lastRenderedTextarea;
+    }
+
+    function unmount() {
+      for (let i = 0; i < effectCleanups.length; i++) {
+        if (typeof effectCleanups[i] === "function") {
+          effectCleanups[i]();
+          effectCleanups[i] = null;
+        }
+      }
+    }
+
+    render(initialProps);
+    return {
+      render,
+      unmount,
+      get textareaProps() {
+        return lastRenderedTextarea.props;
+      },
+    };
+  }
+
+  return { RowComponent, mountInlineTextarea };
+}
+
+test("BilingualTranscriptRow runtime interactions: Enter/Space activation, keyboard focus restoration, async save blank click, and cross-row pencil blur commit", async () => {
+  const { RowComponent, mountInlineTextarea } =
+    await createInlineTextareaHarness();
+
+  const seg1 = {
+    id: "seg-1",
+    offset_ms: 65000,
+    english: "Gradient descent minimizes the loss function.",
+    chinese: "梯度下降用于最小化损失函数。",
+  };
+  const segPending = {
+    id: "seg-2",
+    offset_ms: 125000,
+    english: "Backpropagation computes gradients.",
+    chinese: "",
+  };
+
+  function collectElements(node, predicate, out = []) {
+    if (!node || typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    const children = node.props?.children;
+    if (Array.isArray(children)) {
+      for (const child of children) collectElements(child, predicate, out);
+    } else if (children) {
+      collectElements(children, predicate, out);
+    }
+    return out;
+  }
+
+  // 1. Enter and Space on editable paragraphs open editing at rawText.length and call preventDefault
+  const started = [];
+  const liveTree = RowComponent({
+    segment: seg1,
+    showTranslation: true,
+    variant: "live",
+    editable: true,
+    onStartEdit: (seg, field, caret) =>
+      started.push({ id: seg.id, field, caret }),
+  });
+  const editableParagraphs = collectElements(
+    liveTree,
+    (n) => n.type === "p" && n.props?.role === "button",
+  );
+  assert.equal(editableParagraphs.length, 2);
+
+  let prevented = 0;
+  editableParagraphs[0].props.onKeyDown({
+    key: "Enter",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  editableParagraphs[1].props.onKeyDown({
+    key: " ",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  assert.equal(prevented, 2);
+  assert.deepEqual(started, [
+    { id: "seg-1", field: "english", caret: seg1.english.length },
+    { id: "seg-1", field: "chinese", caret: seg1.chinese.length },
+  ]);
+
+  // Pending translation paragraph activates with Space at offset 0
+  const pendingTree = RowComponent({
+    segment: segPending,
+    showTranslation: true,
+    variant: "live",
+    editable: true,
+    onStartEdit: (seg, field, caret) =>
+      started.push({ id: seg.id, field, caret }),
+  });
+  const pendingParagraph = collectElements(
+    pendingTree,
+    (n) => n.type === "p" && n.props?.["data-segment-field"] === "chinese",
+  )[0];
+  assert.ok(pendingParagraph);
+  pendingParagraph.props.onKeyDown({
+    key: "Spacebar",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  assert.equal(prevented, 3);
+  assert.deepEqual(started[2], { id: "seg-2", field: "chinese", caret: 0 });
+
+  // Fake DOM environment for InlineSegmentTextarea focus restoration, pointerdown, and blur tests
+  class FakeHTMLElement {
+    constructor(attrs = {}) {
+      this.attrs = attrs;
+      this.focused = 0;
+      this.style = {};
+      this.scrollHeight = 32;
+      this.value = "";
+    }
+    focus() {
+      this.focused += 1;
+      fakeDoc.activeElement = this;
+    }
+    setSelectionRange() {}
+    closest(selector) {
+      if (selector === "article") return this.article ?? null;
+      if (selector === "[data-segment-edit-control]") {
+        return this.attrs["data-segment-edit-control"] ? this : null;
+      }
+      return null;
+    }
+  }
+
+  const listeners = new Map();
+  const bodyEl = new FakeHTMLElement();
+  const fakeDoc = {
+    body: bodyEl,
+    documentElement: new FakeHTMLElement(),
+    activeElement: bodyEl,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        fn(event);
+      }
+    },
+  };
+
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeHTMLElement;
+
+  try {
+    // 2. Keyboard Escape restores focus back to the edited paragraph via microtask
+    const englishTarget = new FakeHTMLElement();
+    const article1 = {
+      isConnected: true,
+      querySelector(sel) {
+        if (sel === '[data-segment-field="english"]') return englishTarget;
+        return null;
+      },
+    };
+    const textarea1 = new FakeHTMLElement();
+    textarea1.article = article1;
+    textarea1.value = seg1.english;
+
+    let cancelled = 0;
+    const baseProps = {
+      segment: seg1,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: {
+        segmentId: seg1.id,
+        field: "english",
+        draft: seg1.english,
+        initialCaretOffset: seg1.english.length,
+        originalEnglish: seg1.english,
+        originalChinese: seg1.chinese,
+        saving: false,
+        error: null,
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {
+        cancelled += 1;
+      },
+    };
+
+    const mounted1 = mountInlineTextarea(baseProps, textarea1);
+    assert.equal(fakeDoc.activeElement, textarea1);
+
+    // IME composition keydown does not trigger cancel
+    mounted1.textareaProps.onKeyDown({
+      key: "Escape",
+      keyCode: 229,
+      nativeEvent: { isComposing: true },
+      preventDefault: () => {},
+    });
+    assert.equal(cancelled, 0);
+
+    // Real Escape triggers cancel and restores focus after unmount microtask
+    mounted1.textareaProps.onKeyDown({
+      key: "Escape",
+      keyCode: 27,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {},
+    });
+    assert.equal(cancelled, 1);
+    fakeDoc.activeElement = bodyEl;
+    mounted1.unmount();
+    await Promise.resolve();
+    assert.equal(englishTarget.focused, 1);
+    assert.equal(fakeDoc.activeElement, englishTarget);
+
+    // 3. Clicking blank background during async save (disabled=true) prevents focus theft on unmount
+    const englishTarget2 = new FakeHTMLElement();
+    const article2 = {
+      isConnected: true,
+      querySelector(sel) {
+        if (sel === '[data-segment-field="english"]') return englishTarget2;
+        return null;
+      },
+    };
+    const textarea2 = new FakeHTMLElement();
+    textarea2.article = article2;
+    textarea2.value = "Updated draft";
+
+    let commits = 0;
+    const mounted2 = mountInlineTextarea(
+      {
+        ...baseProps,
+        activeEdit: {
+          ...baseProps.activeEdit,
+          draft: "Updated draft",
+          saving: false,
+        },
+        onCommitEdit: () => {
+          commits += 1;
+        },
+      },
+      textarea2,
+    );
+    mounted2.textareaProps.onKeyDown({
+      key: "Enter",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      keyCode: 13,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {},
+    });
+    assert.equal(commits, 1);
+
+    // Transition to saving=true (disabled textarea)
+    mounted2.render({
+      ...baseProps,
+      activeEdit: {
+        ...baseProps.activeEdit,
+        draft: "Updated draft",
+        saving: true,
+      },
+      onCommitEdit: () => {
+        commits += 1;
+      },
+    });
+
+    // User clicks blank background while PATCH is still in flight
+    fakeDoc.activeElement = bodyEl;
+    fakeDoc.dispatch("pointerdown", { target: bodyEl });
+
+    // Async save finishes and unmounts textarea -> must NOT steal focus back
+    mounted2.unmount();
+    await Promise.resolve();
+    assert.equal(englishTarget2.focused, 0);
+    assert.equal(fakeDoc.activeElement, bodyEl);
+
+    // 4. Cross-row pencil button blur commits dirty draft instead of discarding it
+    const seg2IdleTree = RowComponent({
+      segment: segPending,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: baseProps.activeEdit, // seg-1 is editing, NOT seg-2
+      onStartEdit: () => {},
+    });
+    const seg2Pencil = collectElements(
+      seg2IdleTree,
+      (n) =>
+        n.type === "button" &&
+        String(n.props?.className ?? "").includes("segment-edit-trigger"),
+    )[0];
+    assert.ok(seg2Pencil);
+    assert.equal(seg2Pencil.props["data-segment-edit-control"], undefined);
+
+    const seg1ActiveTree = RowComponent({
+      ...baseProps,
+      onStartEdit: () => {},
+    });
+    const seg1Pencil = collectElements(
+      seg1ActiveTree,
+      (n) =>
+        n.type === "button" &&
+        String(n.props?.className ?? "").includes("segment-edit-trigger"),
+    )[0];
+    assert.ok(seg1Pencil);
+    assert.equal(seg1Pencil.props["data-segment-edit-control"], "true");
+
+    let blurCommits = 0;
+    const textarea3 = new FakeHTMLElement();
+    textarea3.article = article1;
+    const mounted3 = mountInlineTextarea(
+      {
+        ...baseProps,
+        onCommitEdit: () => {
+          blurCommits += 1;
+        },
+      },
+      textarea3,
+    );
+
+    // Blurring to seg-1's OWN pencil button skips commit
+    const ownPencilDom = new FakeHTMLElement({
+      "data-segment-edit-control": seg1Pencil.props["data-segment-edit-control"],
+    });
+    mounted3.textareaProps.onBlur({ relatedTarget: ownPencilDom });
+    assert.equal(blurCommits, 0);
+
+    // Blurring to seg-2's pencil button DOES commit seg-1's dirty draft
+    const otherPencilDom = new FakeHTMLElement({
+      "data-segment-edit-control": seg2Pencil.props["data-segment-edit-control"],
+    });
+    mounted3.textareaProps.onBlur({ relatedTarget: otherPencilDom });
+    assert.equal(blurCommits, 1);
+
+    mounted3.unmount();
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+  }
 });
 

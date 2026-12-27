@@ -148,6 +148,27 @@ function InlineSegmentTextarea({
   }, [initialCaretOffset]);
 
   useEffect(() => {
+    if (hasError) {
+      exitIntentRef.current = null;
+    }
+  }, [hasError]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const clearKeyboardExitIntent = (event: Event) => {
+      if (exitIntentRef.current !== "keyboard") return;
+      if (!disabled && event.target === ref.current) return;
+      exitIntentRef.current = null;
+    };
+    document.addEventListener("pointerdown", clearKeyboardExitIntent, true);
+    document.addEventListener("mousedown", clearKeyboardExitIntent, true);
+    return () => {
+      document.removeEventListener("pointerdown", clearKeyboardExitIntent, true);
+      document.removeEventListener("mousedown", clearKeyboardExitIntent, true);
+    };
+  }, [disabled]);
+
+  useEffect(() => {
     return () => {
       if (exitIntentRef.current !== "keyboard") return;
       const article = articleElRef.current;
@@ -568,6 +589,12 @@ export function BilingualTranscriptRow({
     retranslatePrompt.segmentId === segment.id &&
     !isEditingHere;
   const timeLabel = formatTime(segment.offset_ms);
+  const editHintId = editable ? `segment-edit-hint-${segment.id}` : undefined;
+  const editHintNode = editHintId ? (
+    <span id={editHintId} className="sr-only">
+      按 Enter 或空格编辑
+    </span>
+  ) : null;
 
   function handleEditTriggerClick() {
     if (!editable || !onStartEdit || isEditingHere) return;
@@ -613,11 +640,14 @@ export function BilingualTranscriptRow({
       aria-label={`编辑 ${timeLabel} 片段`}
       aria-pressed={isEditingHere ? true : undefined}
       title="编辑此段转写"
-      data-segment-edit-control="true"
+      data-segment-edit-control={isEditingHere ? "true" : undefined}
       onClick={handleEditTriggerClick}
     >
       <Pencil size={14} aria-hidden="true" />
     </button>
+  ) : null;
+  const rowActions = editTriggerButton ? (
+    <div className="segment-row-actions">{editTriggerButton}</div>
   ) : null;
 
   const editStatusBar = isEditingHere ? (
@@ -728,7 +758,7 @@ export function BilingualTranscriptRow({
           className={editable ? "segment-editable-text" : undefined}
           tabIndex={editable ? 0 : undefined}
           role={editable ? "button" : undefined}
-          aria-label={editable ? "编辑英文原文" : undefined}
+          aria-describedby={editHintId}
           data-segment-field={editable ? "english" : undefined}
           title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
           onClick={
@@ -768,7 +798,7 @@ export function BilingualTranscriptRow({
             }
             tabIndex={editable ? 0 : undefined}
             role={editable ? "button" : undefined}
-            aria-label={editable ? "编辑中文译文" : undefined}
+            aria-describedby={editHintId}
             data-segment-field={editable ? "chinese" : undefined}
             title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
             onClick={
@@ -792,6 +822,7 @@ export function BilingualTranscriptRow({
       <article
         className={articleClass}
         data-editable={editable ? "true" : undefined}
+        data-has-actions={rowActions ? "true" : undefined}
       >
         <button
           type="button"
@@ -856,6 +887,7 @@ export function BilingualTranscriptRow({
             {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
+            {editHintNode}
           </div>
         ) : (
           <div className="segment-row-content">
@@ -863,9 +895,10 @@ export function BilingualTranscriptRow({
             {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
+            {editHintNode}
           </div>
         )}
-        {editTriggerButton}
+        {rowActions}
       </article>
     );
   }
@@ -882,6 +915,7 @@ export function BilingualTranscriptRow({
     <article
       className={liveArticleClass}
       data-editable={editable ? "true" : undefined}
+      data-has-actions={rowActions ? "true" : undefined}
     >
       <span className="timestamp">{timeLabel}</span>
       <div className="segment-row-content">
@@ -914,7 +948,7 @@ export function BilingualTranscriptRow({
             lang="en"
             tabIndex={editable ? 0 : undefined}
             role={editable ? "button" : undefined}
-            aria-label={editable ? "编辑英文原文" : undefined}
+            aria-describedby={editHintId}
             data-segment-field={editable ? "english" : undefined}
             title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
             onClick={
@@ -956,7 +990,7 @@ export function BilingualTranscriptRow({
                 }
                 tabIndex={editable ? 0 : undefined}
                 role={editable ? "button" : undefined}
-                aria-label={editable ? "编辑中文译文" : undefined}
+                aria-describedby={editHintId}
                 data-segment-field={editable ? "chinese" : undefined}
                 title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
                 onClick={
@@ -1000,7 +1034,7 @@ export function BilingualTranscriptRow({
               }
               tabIndex={editable ? 0 : undefined}
               role={editable ? "button" : undefined}
-              aria-label={editable ? "输入中文译文" : undefined}
+              aria-describedby={editHintId}
               data-segment-field={editable ? "chinese" : undefined}
               title={editable ? "点击或按 Enter 输入中文译文" : undefined}
               onClick={
@@ -1019,8 +1053,9 @@ export function BilingualTranscriptRow({
           ))}
         {editStatusBar}
         {retranslateBar}
+        {editHintNode}
       </div>
-      {editTriggerButton}
+      {rowActions}
     </article>
   );
 }
