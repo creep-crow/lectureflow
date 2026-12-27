@@ -229,7 +229,10 @@ export function useSegmentEditor(
       field: EditableSegmentField,
       caretOffset: number | null,
     ) => {
-      if (!isSegmentEditable(segment)) return;
+      if (!enabledRef.current || !classroomIdRef.current) return;
+      if (canEditSegmentRef.current && !canEditSegmentRef.current(segment)) {
+        return;
+      }
       const current = activeEditRef.current;
       if (current?.saving) return;
       if (
@@ -249,7 +252,7 @@ export function useSegmentEditor(
       }
       openEditorFor(segment, field, caretOffset);
     },
-    [isSegmentEditable, openEditorFor],
+    [openEditorFor],
   );
 
   const updateDraft = useCallback((nextDraft: string) => {

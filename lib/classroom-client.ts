@@ -779,10 +779,13 @@ export function sanitizeExportFilename(
   return `${base}${suffix}.${ext}`;
 }
 
+const CSV_FORMULA_PREFIX_RE = /^(?:[\t\r]|\s*[=+\-@])/;
+
 export function escapeCsvField(
   value: string | number | null | undefined,
 ): string {
-  const str = value == null ? "" : String(value);
+  const raw = value == null ? "" : String(value);
+  const str = CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

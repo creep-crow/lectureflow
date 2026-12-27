@@ -564,7 +564,7 @@ test("BilingualTranscriptRow wraps row actions in .segment-row-actions and globa
 
   assert.match(
     rowSrc,
-    /<div className="segment-row-actions">\{bookmarkButton\}<\/div>/,
+    /<div className="segment-row-actions">\s*\{bookmarkButton\}\s*\{editTriggerButton\}\s*<\/div>/,
   );
   assert.match(rowSrc, /className="segment-row-content"/);
   assert.match(rowSrc, /hasRowActions \? "has-row-actions" : ""/);

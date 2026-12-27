@@ -1,5 +1,6 @@
 import { sleepOrThrowAbort } from "./abortable-sleep";
 import { api } from "./classroom-client";
+import { SPEAKER_ID_RE } from "./classroom-types";
 import {
   formatPreviousTranscript,
   trimOverlap,
@@ -1205,8 +1206,13 @@ export async function transcribeMediaChunks(
       const previousTranscript = lastTranscript
         ? formatPreviousTranscript(lastTranscript)
         : undefined;
+      const validRecentSpeakers = recentSpeakers.filter((item) =>
+        SPEAKER_ID_RE.test(item.speaker),
+      );
       const previousSpeakers =
-        recentSpeakers.length > 0 ? recentSpeakers.slice(-6) : undefined;
+        validRecentSpeakers.length > 0
+          ? validRecentSpeakers.slice(-6)
+          : undefined;
 
       let rawResult: TranscribeChunkResponse | undefined;
       let lastError: unknown;
@@ -1320,7 +1326,7 @@ export async function transcribeMediaChunks(
           lastTranscript = fullRaw;
           overlapAnchor = fullRaw;
           for (const turn of dedupedTurns) {
-            if (turn.speaker) {
+            if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
               recentSpeakers.push({
                 speaker: turn.speaker,
                 text: turn.text.slice(0, 180),
