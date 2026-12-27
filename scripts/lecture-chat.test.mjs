@@ -193,8 +193,19 @@ const translationStreamResponseUrl = asModule(
       "from " + JSON.stringify(executionContextUrl),
     ),
 );
+const dnsStubUrl = asModule(`
+  export async function lookup() {
+    return [{ address: "93.184.216.34", family: 4 }];
+  }
+`);
+const translationProviderSource = await compileTs("lib/translation-provider.ts");
+assert.match(
+  translationProviderSource,
+  /import\("node:dns\/promises"\)/,
+  "expected lib/translation-provider.ts to dynamically import node:dns/promises",
+);
 const translationProviderUrl = asModule(
-  (await compileTs("lib/translation-provider.ts"))
+  translationProviderSource
     .replace('from "./server"', "from " + JSON.stringify(serverStubUrl))
     .replace(
       'from "./translation-stream"',
@@ -207,6 +218,10 @@ const translationProviderUrl = asModule(
     .replace(
       'from "./provider-usage"',
       "from " + JSON.stringify(providerUsageUrl),
+    )
+    .replaceAll(
+      'import("node:dns/promises")',
+      "import(" + JSON.stringify(dnsStubUrl) + ")",
     ),
 );
 const summaryTemplatesUrl = asModule(
