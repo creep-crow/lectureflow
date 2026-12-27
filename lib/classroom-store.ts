@@ -1,12 +1,13 @@
 import { db, HttpError } from "./server";
-import type {
-  Classroom,
-  ClassroomRecord,
-  SearchMatchSnippet,
-  SearchMatchSource,
-  SearchScope,
-  Segment,
-  Analysis,
+import {
+  SPEAKER_ID_RE,
+  type Classroom,
+  type ClassroomRecord,
+  type SearchMatchSnippet,
+  type SearchMatchSource,
+  type SearchScope,
+  type Segment,
+  type Analysis,
 } from "./classroom-types";
 import {
   joinEnglishFragments,
@@ -17,7 +18,6 @@ import type { TranslationSnapshot } from "./fast-translation";
 
 const MAX_SNIPPETS_PER_CLASSROOM = 3;
 const MAX_SNIPPET_LENGTH = 140;
-const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const MAX_SPEAKER_LABEL_LENGTH = 60;
 const MAX_SPEAKER_LABELS_COUNT = 50;
 
