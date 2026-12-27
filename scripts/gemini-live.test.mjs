@@ -9468,7 +9468,13 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
       }
     }
   `);
-  const resilienceUrl = asModule(await compileTs("../lib/gemini-resilience.ts"));
+  const classroomTypesUrl = asModule(await compileTs("../lib/classroom-types.ts"));
+  const resilienceUrl = asModule(
+    (await compileTs("../lib/gemini-resilience.ts")).replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(classroomTypesUrl),
+    ),
+  );
   const usageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
   const usageStoreUrl = asModule(`export function scheduleProviderUsage() {}`);
 
@@ -9476,6 +9482,7 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
     (await compileTs("../app/api/gemini/transcribe/route.ts"))
       .replace('from "zod"', "from " + JSON.stringify(zodUrl))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverStubUrl))
+      .replace('from "@/lib/classroom-types"', "from " + JSON.stringify(classroomTypesUrl))
       .replace('from "@/lib/gemini-resilience"', "from " + JSON.stringify(resilienceUrl))
       .replace('from "@/lib/provider-usage"', "from " + JSON.stringify(usageUrl))
       .replace('from "@/lib/usage-store"', "from " + JSON.stringify(usageStoreUrl)),

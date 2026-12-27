@@ -101,7 +101,9 @@ async function loadModules() {
   const semanticUrl = transpileToDataUrl(semanticSrc);
 
   const resilienceSrc = await readFile(path.join(root, "lib/gemini-resilience.ts"), "utf8");
-  const resilienceUrl = transpileToDataUrl(resilienceSrc);
+  const resilienceUrl = transpileToDataUrl(resilienceSrc, {
+    "./classroom-types": typesUrl,
+  });
 
   const abortSrc = await readFile(path.join(root, "lib/abortable-sleep.ts"), "utf8");
   const abortUrl = transpileToDataUrl(abortSrc);
@@ -176,6 +178,7 @@ async function loadModules() {
   const storeSrc = await readFile(path.join(root, "lib/classroom-store.ts"), "utf8");
   const storeUrl = transpileToDataUrl(storeSrc, {
     "./server": serverUrl,
+    "./classroom-types": typesUrl,
     "./semantic-translation": semanticUrl,
   });
 

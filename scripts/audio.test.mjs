@@ -99,7 +99,13 @@ const serverUrl = asModule(
     )
     .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
 );
-const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
+const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
+const resilienceUrl = asModule(
+  (await compile("../lib/gemini-resilience.ts")).replace(
+    'from "./classroom-types"',
+    "from " + JSON.stringify(classroomTypesUrl),
+  ),
+);
 const { handle, json, upstream, user } = await import(serverUrl);
 const usageStoreStubUrl = asModule(
   "export async function recordProviderUsage() { return false; } export function scheduleProviderUsage() {}",
@@ -108,6 +114,10 @@ const { POST: transcribePost } = await import(
   asModule(
     (await compile("../app/api/gemini/transcribe/route.ts"))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverUrl))
+      .replace(
+        'from "@/lib/classroom-types"',
+        "from " + JSON.stringify(classroomTypesUrl),
+      )
       .replace(
         'from "@/lib/gemini-resilience"',
         "from " + JSON.stringify(resilienceUrl),
@@ -123,7 +133,6 @@ const { POST: transcribePost } = await import(
       .replace('from "zod"', "from " + JSON.stringify(zodUrl)),
   )
 );
-const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
 const classroomPollingUrl = asModule(
   await compile("../lib/classroom-polling.ts"),
 );

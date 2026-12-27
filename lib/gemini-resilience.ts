@@ -1,3 +1,5 @@
+import { normalizeSpeakerId, type TranscriptTurn } from "./classroom-types";
+
 export type TranscribeCandidate = {
   finishReason?: string;
   finishMessage?: string;
@@ -116,36 +118,7 @@ export function parseTranscribeResponse(
   return { ok: true, text: transcript.trim() };
 }
 
-export type DiarizedTranscriptTurn = {
-  text: string;
-  speaker?: string;
-};
-
-const DIARIZED_SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
-
-function canonicalizeDiarizedSpeaker(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const numbered = /^(?:speaker[\s_-]*|s)(\d{1,3})$/i.exec(trimmed);
-  if (numbered) {
-    const num = Number.parseInt(numbered[1], 10);
-    if (Number.isFinite(num) && num >= 1 && num <= 99) {
-      return `speaker_${num}`;
-    }
-  }
-  const bareNum = /^(\d{1,2})$/.exec(trimmed);
-  if (bareNum) {
-    const num = Number.parseInt(bareNum[1], 10);
-    if (Number.isFinite(num) && num >= 1 && num <= 99) {
-      return `speaker_${num}`;
-    }
-  }
-  if (DIARIZED_SPEAKER_ID_RE.test(trimmed)) {
-    return trimmed;
-  }
-  return undefined;
-}
+export type DiarizedTranscriptTurn = TranscriptTurn;
 
 function mergeAdjacentSameSpeakerTurns(
   turns: DiarizedTranscriptTurn[],
@@ -192,7 +165,7 @@ function tryParseJsonTurns(raw: string): DiarizedTranscriptTurn[] | null {
     if (typeof rec.text !== "string") continue;
     const text = rec.text.replace(/\s+/g, " ").trim();
     if (!text) continue;
-    const speaker = canonicalizeDiarizedSpeaker(rec.speaker);
+    const speaker = normalizeSpeakerId(rec.speaker);
     turns.push(speaker ? { speaker, text } : { text });
   }
   return mergeAdjacentSameSpeakerTurns(turns);

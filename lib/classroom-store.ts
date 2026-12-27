@@ -1,12 +1,16 @@
 import { db, HttpError } from "./server";
-import type {
-  Classroom,
-  ClassroomRecord,
-  SearchMatchSnippet,
-  SearchMatchSource,
-  SearchScope,
-  Segment,
-  Analysis,
+import {
+  MAX_SPEAKER_LABELS_COUNT,
+  SPEAKER_ID_RE,
+  parseSpeakerLabelsJson,
+  sanitizeSpeakerDisplayName,
+  type Classroom,
+  type ClassroomRecord,
+  type SearchMatchSnippet,
+  type SearchMatchSource,
+  type SearchScope,
+  type Segment,
+  type Analysis,
 } from "./classroom-types";
 import {
   joinEnglishFragments,
@@ -17,40 +21,6 @@ import type { TranslationSnapshot } from "./fast-translation";
 
 const MAX_SNIPPETS_PER_CLASSROOM = 3;
 const MAX_SNIPPET_LENGTH = 140;
-const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
-const MAX_SPEAKER_LABEL_LENGTH = 60;
-const MAX_SPEAKER_LABELS_COUNT = 50;
-
-function sanitizeSpeakerDisplayName(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_SPEAKER_LABEL_LENGTH);
-}
-
-function parseSpeakerLabelsJson(raw: unknown): Record<string, string> {
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const out: Record<string, string> = {};
-    let count = 0;
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (count >= MAX_SPEAKER_LABELS_COUNT) break;
-      if (!SPEAKER_ID_RE.test(k)) continue;
-      const clean = sanitizeSpeakerDisplayName(v);
-      if (!clean) continue;
-      out[k] = clean;
-      count++;
-    }
-    return out;
-  }
-  if (typeof raw !== "string" || !raw.trim()) return {};
-  try {
-    return parseSpeakerLabelsJson(JSON.parse(raw));
-  } catch {
-    return {};
-  }
-}
 
 type RawClassroom = Omit<Classroom, "speaker_labels"> & {
   speaker_labels?: string | Record<string, string> | null;

@@ -12,7 +12,10 @@ import {
 } from "react";
 import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
 import {
+  formatSpeakerDisplayName,
   formatTime,
+  getSpeakerColorIndex,
+  nextDefaultSpeakerId,
   type Segment,
   type SpeakerLabels,
 } from "@/lib/classroom-types";
@@ -198,37 +201,6 @@ function InlineSegmentTextarea({
   );
 }
 
-function resolveSpeakerDisplayName(
-  speakerId: string,
-  labels?: SpeakerLabels,
-): string {
-  const custom = labels?.[speakerId]?.trim();
-  if (custom) return custom;
-  const match = /^speaker[_-]?(\d+)$/i.exec(speakerId.trim());
-  if (match) return `Speaker ${match[1]}`;
-  return speakerId.trim();
-}
-
-function resolveSpeakerColorIndex(speakerId: string): number {
-  const match = /^speaker[_-]?(\d+)$/i.exec(speakerId.trim());
-  if (match) {
-    const n = Number.parseInt(match[1], 10);
-    if (Number.isFinite(n) && n >= 1) return (n - 1) % 6;
-  }
-  let hash = 0;
-  for (let i = 0; i < speakerId.length; i++) {
-    hash = (hash * 31 + speakerId.charCodeAt(i)) | 0;
-  }
-  return Math.abs(hash) % 6;
-}
-
-function allocateNextSpeakerId(existing: readonly string[]): string {
-  const used = new Set(existing);
-  let n = 1;
-  while (used.has(`speaker_${n}`)) n++;
-  return `speaker_${n}`;
-}
-
 function SpeakerBadgeControl({
   segment,
   speakerLabels,
@@ -257,10 +229,10 @@ function SpeakerBadgeControl({
 
   const currentSpeaker = segment.speaker?.trim() || null;
   const displayName = currentSpeaker
-    ? resolveSpeakerDisplayName(currentSpeaker, speakerLabels)
+    ? formatSpeakerDisplayName(currentSpeaker, speakerLabels)
     : "";
   const colorIdx = currentSpeaker
-    ? resolveSpeakerColorIndex(currentSpeaker)
+    ? getSpeakerColorIndex(currentSpeaker)
     : 0;
   const canEdit = Boolean(
     speakerEditable && (onAssignSpeaker || onRenameSpeaker),
@@ -308,7 +280,7 @@ function SpeakerBadgeControl({
       if (next && currentSpeaker) {
         setRenameDraft(
           speakerLabels?.[currentSpeaker] ??
-            resolveSpeakerDisplayName(currentSpeaker, speakerLabels),
+            formatSpeakerDisplayName(currentSpeaker, speakerLabels),
         );
       }
       return next;
@@ -327,7 +299,7 @@ function SpeakerBadgeControl({
   }
 
   async function handleAddSpeaker() {
-    const nextId = allocateNextSpeakerId(speakerOptions);
+    const nextId = nextDefaultSpeakerId(speakerOptions);
     await handleAssign(nextId);
   }
 
@@ -393,7 +365,7 @@ function SpeakerBadgeControl({
               <div className="speaker-popover-list">
                 {speakerOptions.map((speakerId) => {
                   const selected = speakerId === currentSpeaker;
-                  const label = resolveSpeakerDisplayName(
+                  const label = formatSpeakerDisplayName(
                     speakerId,
                     speakerLabels,
                   );
@@ -409,7 +381,7 @@ function SpeakerBadgeControl({
                       onClick={() => void handleAssign(speakerId)}
                     >
                       <span
-                        className={`speaker-dot is-speaker-${resolveSpeakerColorIndex(speakerId)}`}
+                        className={`speaker-dot is-speaker-${getSpeakerColorIndex(speakerId)}`}
                         aria-hidden="true"
                       />
                       <span className="speaker-option-label">{label}</span>

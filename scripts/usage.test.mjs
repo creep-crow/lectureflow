@@ -32,7 +32,12 @@ const streamUrl = asModule(await compileTs("lib/translation-stream.ts"));
 const usageUrl = asModule(await compileTs("lib/provider-usage.ts"));
 const executionContextUrl = asModule(await compileTs("lib/execution-context.ts"));
 const classroomTypesUrl = asModule(await compileTs("lib/classroom-types.ts"));
-const geminiResilienceUrl = asModule(await compileTs("lib/gemini-resilience.ts"));
+const geminiResilienceUrl = asModule(
+  (await compileTs("lib/gemini-resilience.ts")).replace(
+    'from "./classroom-types"',
+    "from " + JSON.stringify(classroomTypesUrl),
+  ),
+);
 const semanticTranslationUrl = asModule(
   await compileTs("lib/semantic-translation.ts"),
 );
