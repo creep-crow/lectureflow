@@ -181,29 +181,6 @@ export function getSpeakerColorIndex(speakerId: string | null | undefined): numb
   return hash % 6;
 }
 
-export function collectClassroomSpeakers(
-  segments: readonly Pick<Segment, "speaker">[],
-  speakerLabels?: SpeakerLabels | null,
-): string[] {
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const seg of segments) {
-    if (seg.speaker && SPEAKER_ID_RE.test(seg.speaker) && !seen.has(seg.speaker)) {
-      seen.add(seg.speaker);
-      ordered.push(seg.speaker);
-    }
-  }
-  if (speakerLabels) {
-    for (const id of Object.keys(speakerLabels)) {
-      if (SPEAKER_ID_RE.test(id) && !seen.has(id)) {
-        seen.add(id);
-        ordered.push(id);
-      }
-    }
-  }
-  return ordered;
-}
-
 export function nextDefaultSpeakerId(existingIds: readonly string[]): string {
   const used = new Set(existingIds);
   for (let i = 1; i <= 99; i++) {
