@@ -99,6 +99,13 @@
       "when": 1798500000000,
       "tag": "0013_speaker_labels_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798600000000,
+      "tag": "0014_segment_bookmarks",
+      "breakpoints": true
     }
   ]
 }

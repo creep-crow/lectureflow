@@ -58,6 +58,7 @@ type RawClassroom = Omit<Classroom, "speaker_labels"> & {
 };
 
 const legacyNoSpeakerColumns = new WeakSet<object>();
+const legacyNoBookmarkedColumn = new WeakSet<object>();
 const legacyNoSpeakerLabelsRevision = new WeakSet<object>();
 
 function isMissingSpeakerColumnError(error: unknown): boolean {
@@ -65,6 +66,11 @@ function isMissingSpeakerColumnError(error: unknown): boolean {
   return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
     msg,
   );
+}
+
+function isMissingBookmarkedColumnError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /no such column:\s*(?:[a-z_]+\.)?bookmarked\b/i.test(msg);
 }
 
 function isMissingSpeakerLabelsRevisionColumnError(error: unknown): boolean {
@@ -84,6 +90,24 @@ async function withSpeakerColumnsFallback<T>(
   } catch (error) {
     if (isMissingSpeakerColumnError(error)) {
       legacyNoSpeakerColumns.add(d1 as unknown as object);
+      return fn(false);
+    }
+    throw error;
+  }
+}
+
+async function withBookmarkedColumnFallback<T>(
+  d1: D1Database,
+  fn: (withBookmarked: boolean) => Promise<T>,
+): Promise<T> {
+  if (legacyNoBookmarkedColumn.has(d1 as unknown as object)) {
+    return fn(false);
+  }
+  try {
+    return await fn(true);
+  } catch (error) {
+    if (isMissingBookmarkedColumnError(error)) {
+      legacyNoBookmarkedColumn.add(d1 as unknown as object);
       return fn(false);
     }
     throw error;
@@ -122,6 +146,7 @@ function classroomSelectColumns(
 function segmentSelectColumns(
   withSpeakers: boolean,
   includeManuallyEdited = false,
+  withBookmarked = false,
 ): string {
   const cols = [
     "seq",
@@ -133,6 +158,7 @@ function segmentSelectColumns(
   ];
   if (withSpeakers) cols.push("speaker");
   if (includeManuallyEdited) cols.push("manually_edited");
+  if (withBookmarked) cols.push("bookmarked");
   return cols.join(",");
 }
 
@@ -1444,11 +1470,12 @@ export async function createClassroom(owner: string, title: string) {
 }
 type RawSegment = Omit<
   Segment,
-  "translation_group" | "speaker" | "manually_edited"
+  "translation_group" | "speaker" | "manually_edited" | "bookmarked"
 > & {
   translation_group: string | string[];
   speaker?: string | null;
   manually_edited?: number | boolean | null;
+  bookmarked?: number | boolean | null;
 };
 const ANALYSES_LIMIT = 100;
 const MAX_TRANSLATION_GROUP_SIZE = 20;
@@ -1517,6 +1544,9 @@ function parseSegmentRow(s: RawSegment): Segment {
   if (s.manually_edited) {
     parsed.manually_edited = true;
   }
+  if (s.bookmarked) {
+    parsed.bookmarked = true;
+  }
   return parsed;
 }
 
@@ -1552,8 +1582,9 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
-    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
+  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+      withBookmarkedColumnFallback(d1, async (withBookmarked) => {
   const classroomCols = classroomSelectColumns(
     withSpeakers,
     withSpeakerLabelsRevision,
@@ -1627,7 +1658,7 @@ export async function readClassroom(
       const buildSegmentsStmt = (includeManuallyEdited: boolean) =>
         d1
           .prepare(
-            `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+            `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
           )
           .bind(owner, id, currentCursor, chunkLimit + 1);
       let segRows: RawSegment[];
@@ -1715,7 +1746,7 @@ export async function readClassroom(
         (includeManuallyEdited) => {
           const extraStmt = d1
             .prepare(
-              `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+              `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
             )
             .bind(owner, id, lastSeq, remainder.length + 1);
           return d1.batch([existsStmt, extraStmt]);
@@ -1751,7 +1782,8 @@ export async function readClassroom(
     segments,
     nextCursor,
   };
-  }),
+      }),
+    ),
   );
 }
 export async function readClassroomPoll(
@@ -2888,8 +2920,9 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
-    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
+  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+      withBookmarkedColumnFallback(d1, async (withBookmarked) => {
   const classroomCols = classroomSelectColumns(
     withSpeakers,
     withSpeakerLabelsRevision,
@@ -2905,7 +2938,7 @@ export async function readClassroomTranscriptForSummary(
   ) =>
     d1
       .prepare(
-        `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+        `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
       )
       .bind(owner, id, cursor, SAFE_SEGMENT_QUERY_LIMIT + 1);
   const firstBatch = await runWithManuallyEditedFallback(
@@ -2953,13 +2986,15 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
-  }),
+      }),
+    ),
   );
 }
 export type UpdateSegmentInput = {
   english?: string;
   chinese?: string;
   speaker?: string | null;
+  bookmarked?: boolean;
   expected_segments_revision?: number;
   expected_english?: string;
   expected_chinese?: string;
@@ -2978,6 +3013,7 @@ function buildSegmentGroupQuery(
   targetSegmentId: string,
   withSpeakers: boolean,
   includeManuallyEdited: boolean,
+  withBookmarked = false,
 ) {
   return d1
     .prepare(
@@ -3022,7 +3058,7 @@ function buildSegmentGroupQuery(
         ) AS je
         WHERE s.classroom_id=? AND s.owner=?
       )
-      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)}
+      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)}
       FROM segments
       WHERE owner=? AND classroom_id=? AND id IN (SELECT id FROM member_ids)
       ORDER BY seq`,
@@ -3046,86 +3082,91 @@ export async function readSegmentGroup(
   segmentId: string,
 ): Promise<SegmentGroupResponse> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-    const classroomStmt = d1
-      .prepare(
-        "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
-      )
-      .bind(id, owner);
+  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+      const classroomStmt = d1
+        .prepare(
+          "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
 
-    const batch = await runWithManuallyEditedFallback((includeManuallyEdited) =>
-      d1.batch([
-        classroomStmt,
-        buildSegmentGroupQuery(
-          d1,
-          owner,
-          id,
-          segmentId,
-          withSpeakers,
-          includeManuallyEdited,
-        ),
-      ]),
-    );
+      const batch = await runWithManuallyEditedFallback(
+        (includeManuallyEdited) =>
+          d1.batch([
+            classroomStmt,
+            buildSegmentGroupQuery(
+              d1,
+              owner,
+              id,
+              segmentId,
+              withSpeakers,
+              includeManuallyEdited,
+              withBookmarked,
+            ),
+          ]),
+      );
 
-    const classroomRow = batch[0].results[0] as
-      | { title: string; segments_revision: number | null }
-      | undefined;
-    if (!classroomRow) {
-      throw new HttpError(404, "未找到课堂。");
-    }
+      const classroomRow = batch[0].results[0] as
+        | { title: string; segments_revision: number | null }
+        | undefined;
+      if (!classroomRow) {
+        throw new HttpError(404, "未找到课堂。");
+      }
 
-    const segRows = batch[1].results as RawSegment[];
-    if (segRows.length > 0) {
+      const segRows = batch[1].results as RawSegment[];
+      if (segRows.length > 0) {
+        return {
+          classroom: {
+            id,
+            title: classroomRow.title,
+            segments_revision: classroomRow.segments_revision ?? 0,
+          },
+          segments: segRows.map(parseSegmentRow),
+        };
+      }
+
+      let retiredRow: { anchor_id: string } | null = null;
+      try {
+        retiredRow = await d1
+          .prepare(
+            "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
+          )
+          .bind(segmentId, id, owner)
+          .first<{ anchor_id: string }>();
+      } catch (error) {
+        if (!isMissingRetiredSegmentsTableError(error)) throw error;
+      }
+
+      if (!retiredRow) {
+        throw new HttpError(404, "未找到该转写片段。");
+      }
+
+      const anchorRows = await runWithManuallyEditedFallback(
+        async (includeManuallyEdited) =>
+          (
+            await buildSegmentGroupQuery(
+              d1,
+              owner,
+              id,
+              retiredRow.anchor_id,
+              withSpeakers,
+              includeManuallyEdited,
+              withBookmarked,
+            ).all<RawSegment>()
+          ).results,
+      );
+
       return {
         classroom: {
           id,
           title: classroomRow.title,
           segments_revision: classroomRow.segments_revision ?? 0,
         },
-        segments: segRows.map(parseSegmentRow),
+        segments: anchorRows.map(parseSegmentRow),
+        retired_segment_ids: [segmentId],
       };
-    }
-
-    let retiredRow: { anchor_id: string } | null = null;
-    try {
-      retiredRow = await d1
-        .prepare(
-          "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
-        )
-        .bind(segmentId, id, owner)
-        .first<{ anchor_id: string }>();
-    } catch (error) {
-      if (!isMissingRetiredSegmentsTableError(error)) throw error;
-    }
-
-    if (!retiredRow) {
-      throw new HttpError(404, "未找到该转写片段。");
-    }
-
-    const anchorRows = await runWithManuallyEditedFallback(
-      async (includeManuallyEdited) =>
-        (
-          await buildSegmentGroupQuery(
-            d1,
-            owner,
-            id,
-            retiredRow.anchor_id,
-            withSpeakers,
-            includeManuallyEdited,
-          ).all<RawSegment>()
-        ).results,
-    );
-
-    return {
-      classroom: {
-        id,
-        title: classroomRow.title,
-        segments_revision: classroomRow.segments_revision ?? 0,
-      },
-      segments: anchorRows.map(parseSegmentRow),
-      retired_segment_ids: [segmentId],
-    };
-  });
+    }),
+  );
 }
 
 export async function updateSegment(
@@ -3137,7 +3178,8 @@ export async function updateSegment(
   const updatingText =
     input.english !== undefined || input.chinese !== undefined;
   const updatingSpeaker = input.speaker !== undefined;
-  if (!updatingText && !updatingSpeaker) {
+  const updatingBookmark = input.bookmarked !== undefined;
+  if (!updatingText && !updatingSpeaker && !updatingBookmark) {
     throw new HttpError(400, "缺少要更新的字段。");
   }
   if (updatingText && (input.english === undefined || input.chinese === undefined)) {
@@ -3146,35 +3188,46 @@ export async function updateSegment(
   const nextSpeaker = updatingSpeaker
     ? normalizeSpeakerInput(input.speaker)
     : undefined;
+  const nextBookmarked = updatingBookmark ? Boolean(input.bookmarked) : undefined;
 
   const c = await classroom(owner, id);
   const d1 = db();
   const withSpeakers = !legacyNoSpeakerColumns.has(d1 as unknown as object);
-  const target = await runWithManuallyEditedFallback((includeManuallyEdited) => {
-    const cols = [
-      "seq",
-      "id",
-      "offset_ms",
-      "english",
-      "chinese",
-      "translation_group",
-      "translation_anchor_id",
-    ];
-    if (withSpeakers) cols.push("speaker");
-    if (includeManuallyEdited) cols.push("manually_edited");
-    return d1
-      .prepare(
-        `SELECT ${cols.join(",")}
+  const target = await withBookmarkedColumnFallback(d1, (withBookmarked) =>
+    runWithManuallyEditedFallback((includeManuallyEdited) => {
+      const cols = [
+        "seq",
+        "id",
+        "offset_ms",
+        "english",
+        "chinese",
+        "translation_group",
+        "translation_anchor_id",
+      ];
+      if (withSpeakers) cols.push("speaker");
+      if (includeManuallyEdited) cols.push("manually_edited");
+      if (withBookmarked) cols.push("bookmarked");
+      return d1
+        .prepare(
+          `SELECT ${cols.join(",")}
       FROM segments
       WHERE id=? AND classroom_id=? AND owner=?`,
-      )
-      .bind(segmentId, id, owner)
-      .first<
-        RawSegment & {
-          translation_anchor_id: string | null;
-        }
-      >();
-  });
+        )
+        .bind(segmentId, id, owner)
+        .first<
+          RawSegment & {
+            translation_anchor_id: string | null;
+          }
+        >();
+    }),
+  );
+  const withBookmarked = !legacyNoBookmarkedColumn.has(d1 as unknown as object);
+  if (updatingBookmark && !withBookmarked) {
+    throw new HttpError(
+      503,
+      "数据库尚未完成迁移，暂无法收藏片段。请完成数据库升级后重试。",
+    );
+  }
   if (!target) {
     throw new HttpError(404, "未找到该转写片段。");
   }
@@ -3208,8 +3261,8 @@ export async function updateSegment(
       : [];
   const followerIds = groupIds.length > 1 ? groupIds.slice(1) : [];
 
-  // Speaker-only update: update speaker on anchor and all followers without altering text or FTS.
-  if (!updatingText && updatingSpeaker) {
+  // Metadata-only update (speaker and/or bookmarked): update anchor and all followers without altering text or FTS.
+  if (!updatingText && (updatingSpeaker || updatingBookmark)) {
     const targetIds = [target.id, ...followerIds];
     const expectedRevParam =
       input.expected_segments_revision !== undefined
@@ -3219,7 +3272,17 @@ export async function updateSegment(
       typeof target.translation_group === "string"
         ? target.translation_group
         : JSON.stringify(target.translation_group ?? []);
-    const speakerStmt = d1
+    const setClauses: string[] = [];
+    const setParams: unknown[] = [];
+    if (updatingSpeaker) {
+      setClauses.push("speaker=?");
+      setParams.push(nextSpeaker ?? null);
+    }
+    if (updatingBookmark) {
+      setClauses.push("bookmarked=?");
+      setParams.push(nextBookmarked ? 1 : 0);
+    }
+    const metaStmt = d1
       .prepare(
         `WITH permitted AS MATERIALIZED (
           SELECT 1
@@ -3232,7 +3295,7 @@ export async function updateSegment(
             AND a.translation_group=?
         )
         UPDATE segments
-        SET speaker=?
+        SET ${setClauses.join(", ")}
         WHERE id IN (SELECT value FROM json_each(?))
           AND +classroom_id=? AND +owner=?
           AND EXISTS (SELECT 1 FROM permitted)`,
@@ -3244,7 +3307,7 @@ export async function updateSegment(
         expectedRevParam,
         expectedRevParam,
         currentGroupJson,
-        nextSpeaker ?? null,
+        ...setParams,
         JSON.stringify(targetIds),
         id,
         owner,
@@ -3254,7 +3317,19 @@ export async function updateSegment(
         "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>=1",
       )
       .bind(id, owner);
-    const [updateResult] = await d1.batch([speakerStmt, bumpRevStmt]);
+    let updateResult;
+    try {
+      [updateResult] = await d1.batch([metaStmt, bumpRevStmt]);
+    } catch (error) {
+      if (isMissingBookmarkedColumnError(error)) {
+        legacyNoBookmarkedColumn.add(d1 as unknown as object);
+        throw new HttpError(
+          503,
+          "数据库尚未完成迁移，暂无法收藏片段。请完成数据库升级后重试。",
+        );
+      }
+      throw error;
+    }
     if (updateResult.meta.changes < 1) {
       throw new HttpError(
         409,
@@ -3262,6 +3337,12 @@ export async function updateSegment(
       );
     }
     const updatedClassroom = await classroom(owner, id);
+    const resolvedSpeaker = updatingSpeaker
+      ? nextSpeaker
+      : parsedTarget.speaker;
+    const resolvedBookmarked = updatingBookmark
+      ? nextBookmarked
+      : parsedTarget.bookmarked;
     return {
       segment: {
         seq: parsedTarget.seq,
@@ -3270,7 +3351,9 @@ export async function updateSegment(
         english: parsedTarget.english,
         chinese: parsedTarget.chinese,
         translation_group: parsedTarget.translation_group,
-        ...(nextSpeaker ? { speaker: nextSpeaker } : {}),
+        ...(resolvedSpeaker ? { speaker: resolvedSpeaker } : {}),
+        ...(resolvedBookmarked ? { bookmarked: true } : {}),
+        ...(parsedTarget.manually_edited ? { manually_edited: true } : {}),
       },
       cleared_segment_ids: [],
       segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,
@@ -3347,6 +3430,10 @@ export async function updateSegment(
   const resolvedSpeaker = updatingSpeaker
     ? (nextSpeaker ?? null)
     : (target.speaker ?? null);
+  const updateBookmarkFlag = updatingBookmark ? 1 : 0;
+  const resolvedBookmarked = updatingBookmark
+    ? Boolean(nextBookmarked)
+    : Boolean(parsedTarget.bookmarked);
   const hasGroup =
     (parsedTarget.translation_group?.length ?? 0) > 0 ||
     target.translation_anchor_id !== null;
@@ -3361,6 +3448,8 @@ export async function updateSegment(
           update_chinese: 1,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         },
       ]
     : [
@@ -3371,6 +3460,8 @@ export async function updateSegment(
           update_chinese: 1,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         },
         ...normalizedFollowers.map((fid) => ({
           id: fid,
@@ -3379,6 +3470,8 @@ export async function updateSegment(
           update_chinese: 0,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         })),
       ];
 
@@ -3404,7 +3497,9 @@ export async function updateSegment(
           json_extract(value,'$.chinese') AS chinese,
           json_extract(value,'$.update_chinese') AS update_chinese,
           json_extract(value,'$.update_speaker') AS update_speaker,
-          json_extract(value,'$.speaker') AS speaker
+          json_extract(value,'$.speaker') AS speaker,
+          json_extract(value,'$.update_bookmarked') AS update_bookmarked,
+          json_extract(value,'$.bookmarked') AS bookmarked
         FROM json_each(?)
       ),
       expected_members AS (
@@ -3440,6 +3535,10 @@ export async function updateSegment(
         chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${
           withSpeakers
             ? ",\n        speaker=CASE WHEN d.update_speaker=1 THEN d.speaker ELSE segments.speaker END"
+            : ""
+        }${
+          withBookmarked
+            ? ",\n        bookmarked=CASE WHEN d.update_bookmarked=1 THEN d.bookmarked ELSE segments.bookmarked END"
             : ""
         }${
           dissolveGroup
@@ -3584,6 +3683,7 @@ export async function updateSegment(
       chinese: nextChinese,
       translation_group: dissolveGroup ? [] : parsedTarget.translation_group,
       ...(resolvedSpeaker ? { speaker: resolvedSpeaker } : {}),
+      ...(resolvedBookmarked ? { bookmarked: true } : {}),
       ...(updatingText || parsedTarget.manually_edited
         ? { manually_edited: true }
         : {}),

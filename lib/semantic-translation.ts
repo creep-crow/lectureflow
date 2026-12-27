@@ -2383,6 +2383,7 @@ type GroupedCacheEntry = {
   members: object[];
   englishParts: string[];
   speaker: string;
+  bookmarked: boolean;
   result: object;
 };
 
@@ -2396,6 +2397,7 @@ export function displaySegments<
     chinese: string;
     translation_group?: string[];
     speaker?: string | null;
+    bookmarked?: boolean;
   },
 >(rows: T[]): T[] {
   const byId = new Map<string, T>();
@@ -2450,11 +2452,13 @@ export function displaySegments<
       result.push(row);
       continue;
     }
+    const anyBookmarked = members.some((m) => Boolean(m.bookmarked));
     const cached = groupedRowCache.get(row);
     if (
       cached &&
       cached.members.length === members.length &&
-      cached.speaker === anchorSpeaker
+      cached.speaker === anchorSpeaker &&
+      cached.bookmarked === anyBookmarked
     ) {
       let unchanged = true;
       for (let k = 0; k < members.length; k++) {
@@ -2476,10 +2480,16 @@ export function displaySegments<
       ...row,
       english: joinEnglishFragments(englishParts),
     };
+    if (anyBookmarked) {
+      grouped.bookmarked = true;
+    } else if ("bookmarked" in grouped) {
+      delete grouped.bookmarked;
+    }
     groupedRowCache.set(row, {
       members,
       englishParts,
       speaker: anchorSpeaker,
+      bookmarked: anyBookmarked,
       result: grouped,
     });
     result.push(grouped);

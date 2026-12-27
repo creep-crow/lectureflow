@@ -50,6 +50,8 @@ export const TranscriptRow = memo(function TranscriptRow({
   speakerEditable = false,
   onAssignSpeaker,
   onRenameSpeaker,
+  bookmarkable = false,
+  onToggleBookmark,
 }: {
   segment: Segment;
   showTranslation: boolean;
@@ -86,6 +88,11 @@ export const TranscriptRow = memo(function TranscriptRow({
     speakerId: string,
     label: string,
   ) => void | Promise<void>;
+  bookmarkable?: boolean;
+  onToggleBookmark?: (
+    segment: Segment,
+    bookmarked: boolean,
+  ) => void | Promise<void>;
 }) {
   return (
     <BilingualTranscriptRow
@@ -114,6 +121,8 @@ export const TranscriptRow = memo(function TranscriptRow({
       speakerEditable={speakerEditable}
       onAssignSpeaker={onAssignSpeaker}
       onRenameSpeaker={onRenameSpeaker}
+      bookmarkable={bookmarkable}
+      onToggleBookmark={onToggleBookmark}
     />
   );
 });
@@ -146,6 +155,8 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
   speakerEditable,
   onAssignSpeaker,
   onRenameSpeaker,
+  bookmarkable,
+  onToggleBookmark,
 }: {
   segment: Segment;
   measureKey: string;
@@ -184,6 +195,11 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
     speakerId: string,
     label: string,
   ) => void | Promise<void>;
+  bookmarkable?: boolean;
+  onToggleBookmark?: (
+    segment: Segment,
+    bookmarked: boolean,
+  ) => void | Promise<void>;
 }) {
   const refCallback = useCallback(
     (node: HTMLDivElement | null) => {
@@ -219,6 +235,8 @@ const MeasuredTranscriptRow = memo(function MeasuredTranscriptRow({
         speakerEditable={speakerEditable}
         onAssignSpeaker={onAssignSpeaker}
         onRenameSpeaker={onRenameSpeaker}
+        bookmarkable={bookmarkable}
+        onToggleBookmark={onToggleBookmark}
       />
     </div>
   );
@@ -251,6 +269,8 @@ export const TranscriptList = memo(function TranscriptList({
   speakerEditable = false,
   onAssignSpeaker,
   onRenameSpeaker,
+  bookmarkable = false,
+  onToggleBookmark,
 }: {
   segments: Segment[];
   showTranslation: boolean;
@@ -278,6 +298,11 @@ export const TranscriptList = memo(function TranscriptList({
   onRenameSpeaker?: (
     speakerId: string,
     label: string,
+  ) => void | Promise<void>;
+  bookmarkable?: boolean;
+  onToggleBookmark?: (
+    segment: Segment,
+    bookmarked: boolean,
   ) => void | Promise<void>;
 }) {
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
@@ -474,12 +499,31 @@ export const TranscriptList = memo(function TranscriptList({
     consumedScrollSeqRef.current = scrollTarget.seq;
   }, [scrollTarget, segments, scrollContainerRef]);
 
+  const totalHeight = offsets[offsets.length - 1] ?? 0;
+  useEffect(() => {
+    const el = scrollContainerRef?.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, totalHeight - el.clientHeight);
+    if (el.scrollTop > maxScroll + 1) {
+      el.scrollTop = maxScroll;
+      setViewport((prev) =>
+        prev.scrollTop === maxScroll
+          ? prev
+          : { scrollTop: maxScroll, height: el.clientHeight },
+      );
+    }
+  }, [totalHeight, segments.length, scrollContainerRef]);
+
+  const effectiveScrollTop = Math.min(
+    viewport.scrollTop,
+    Math.max(0, totalHeight - viewport.height),
+  );
   const range = useMemo(
     () =>
       computeVirtualRange({
         count: segments.length,
         offsets,
-        scrollTop: viewport.scrollTop,
+        scrollTop: effectiveScrollTop,
         viewportHeight: viewport.height,
         overscan,
         fallbackCount,
@@ -487,7 +531,7 @@ export const TranscriptList = memo(function TranscriptList({
     [
       segments.length,
       offsets,
-      viewport.scrollTop,
+      effectiveScrollTop,
       viewport.height,
       overscan,
       fallbackCount,
@@ -538,6 +582,8 @@ export const TranscriptList = memo(function TranscriptList({
         speakerEditable={speakerEditable}
         onAssignSpeaker={onAssignSpeaker}
         onRenameSpeaker={onRenameSpeaker}
+        bookmarkable={bookmarkable}
+        onToggleBookmark={onToggleBookmark}
       />,
     );
   }

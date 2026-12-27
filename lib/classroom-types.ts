@@ -48,6 +48,7 @@ export type Segment = {
   translation_group?: string[];
   /** Optional bounded speaker identifier (e.g. "speaker_1"). */
   speaker?: string | null;
+  bookmarked?: boolean;
   manually_edited?: boolean;
   /** True only for user-initiated translation retries replacing an empty manually edited translation. */
   explicit_retry?: boolean;
