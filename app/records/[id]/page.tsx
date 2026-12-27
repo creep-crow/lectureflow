@@ -13,6 +13,7 @@ import {
   Bookmark,
   Download,
   Loader2,
+  MessageSquare,
   Mic,
   BookOpen,
   Sparkles,
@@ -36,6 +37,7 @@ import {
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { LectureChatPanel } from "@/components/lecture-chat-panel";
 import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import {
   TranscriptSearchBar,
@@ -47,6 +49,7 @@ import {
   SpeakerLabelRenameQueue,
 } from "@/lib/classroom-types";
 import { useRecordAudioPlayer } from "@/hooks/use-record-audio-player";
+import { useClassroomChat } from "@/hooks/use-classroom-chat";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
@@ -309,6 +312,18 @@ export default function RecordDetail() {
           : prev,
       );
     },
+  });
+  const chatDisabledReason = !data
+    ? "课堂加载完成后即可提问。"
+    : data.segments.length === 0
+      ? "这堂课还没有已保存的转写内容，暂时无法进行 AI 问答。"
+      : null;
+  const chat = useClassroomChat({
+    classroomId: data?.classroom.id,
+    canChat: chatDisabledReason === null,
+    settings,
+    configured,
+    onBeforeSend: () => notes.flush(),
   });
   const triggerRowHighlight = useCallback(
     (segmentId: string, timestampMs: number | null) => {
@@ -2128,6 +2143,36 @@ export default function RecordDetail() {
                     </p>
                   </div>
                 )}
+              </section>
+              <section className="record-detail-panel record-chat-panel">
+                <div className="record-summary-heading">
+                  <h2>
+                    <MessageSquare size={18} aria-hidden="true" />
+                    AI 问答
+                  </h2>
+                  <span className="ai-label">带时间戳引用</span>
+                </div>
+                <LectureChatPanel
+                  classroomId={data?.classroom.id ?? null}
+                  layout="record"
+                  messages={chat.messages}
+                  loadingHistory={chat.loadingHistory}
+                  sending={chat.sending}
+                  clearing={chat.clearing}
+                  pendingQuestion={chat.pendingQuestion}
+                  streamingContent={chat.streamingContent}
+                  thinking={chat.thinking}
+                  disabled={chatDisabledReason !== null}
+                  disabledReason={chatDisabledReason}
+                  error={chat.error}
+                  missingKeyPrompt={chat.missingKeyPrompt}
+                  activeTimestampMs={activeTimestampMs}
+                  onSend={(question) => chat.send(question)}
+                  onStop={chat.stop}
+                  onClear={() => void chat.clear()}
+                  onTimestampClick={onSummaryTimestampClick}
+                  onOpenSettings={() => openSettingsDialog(true)}
+                />
               </section>
               <section
                 className={

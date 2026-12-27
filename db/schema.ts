@@ -121,6 +121,29 @@ export const analyses = sqliteTable(
     ),
   ],
 );
+export const chatMessages = sqliteTable(
+  "chat_messages",
+  {
+    seq: integer("seq").primaryKey({ autoIncrement: true }),
+    id: text("id").notNull().unique(),
+    classroomId: text("classroom_id")
+      .notNull()
+      .references(() => classrooms.id),
+    owner: text("owner").notNull(),
+    role: text("role").notNull(),
+    content: text("content").notNull(),
+    model: text("model"),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_chat_messages_classroom_seq").on(t.classroomId, t.seq),
+    index("idx_chat_messages_owner_classroom_seq").on(
+      t.owner,
+      t.classroomId,
+      t.seq,
+    ),
+  ],
+);
 export const providerUsage = sqliteTable(
   "provider_usage",
   {

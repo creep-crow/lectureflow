@@ -71,6 +71,16 @@ export type Analysis = {
   content: string;
   created_at: string;
 };
+export type ChatMessageRole = "user" | "assistant";
+export type ChatMessage = {
+  seq?: number;
+  id: string;
+  classroom_id: string;
+  role: ChatMessageRole;
+  content: string;
+  model?: string | null;
+  created_at: string;
+};
 export type ClassroomData = {
   classroom: Classroom;
   segments: Segment[];

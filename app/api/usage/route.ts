@@ -21,6 +21,7 @@ const usageIngestSchema = z
         "translate_draft",
         "translate_refine",
         "summarize",
+        "chat",
         "gemini_transcribe",
         "gemini_live",
       ])

@@ -803,9 +803,21 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/summary-card"', JSON.stringify(summaryCardUrl)],
         ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        [
+          '"@/components/lecture-chat-panel"',
+          JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+        ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        [
+          '"@/hooks/use-classroom-chat"',
+          JSON.stringify(
+            asModule(
+              "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+            ),
+          ),
+        ],
         [
           '"@/hooks/use-segment-editor"',
           JSON.stringify(
@@ -1221,8 +1233,20 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ['"@/components/summary-card"', JSON.stringify(summaryCardLiveUrl)],
         ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownUrl)],
         ['"@/components/summary-panel-actions"', JSON.stringify(summaryPanelActionsUrl)],
+        [
+          '"@/components/lecture-chat-panel"',
+          JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+        ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        [
+          '"@/hooks/use-classroom-chat"',
+          JSON.stringify(
+            asModule(
+              "export function useClassroomChat() { return { messages: [], loadingHistory: false, sending: false, clearing: false, pendingQuestion: null, streamingContent: '', thinking: false, error: null, missingKeyPrompt: false, hasKey: false, send: async () => false, stop() {}, clear: async () => {}, clearError() {} }; }",
+            ),
+          ),
+        ],
         [
           '"@/hooks/use-segment-editor"',
           JSON.stringify(

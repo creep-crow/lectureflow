@@ -754,6 +754,7 @@ h1 > span {
   background: #f3f5f0;
   padding: 4px;
   height: 36px;
+  flex-shrink: 0;
 }
 .study-tablist button {
   font-size: 11px;
@@ -5940,6 +5941,249 @@ details summary {
     grid-column: 1 / -1;
     grid-row: 2;
   }
+}
+
+/* Lecture AI Chat Panel */
+.assistant-tabs [role="tabpanel"].assistant-chat-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden;
+  padding-bottom: 12px;
+}
+.assistant-tabs [role="tabpanel"].assistant-chat-tab[hidden] {
+  display: none;
+}
+.lecture-chat-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+.lecture-chat-panel.is-sidebar {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  padding-top: 10px;
+}
+.lecture-chat-panel.is-record {
+  margin-top: 8px;
+}
+.lecture-chat-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.lecture-chat-disclosure {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+}
+.lecture-chat-clear-btn {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+  gap: 4px;
+}
+.lecture-chat-messages {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
+}
+.lecture-chat-panel.is-record .lecture-chat-messages {
+  max-height: 440px;
+}
+.lecture-chat-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.lecture-chat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 2px 6px;
+}
+.lecture-chat-empty-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: #f0f4e9;
+  color: #6b8853;
+  display: grid;
+  place-items: center;
+}
+.lecture-chat-empty h3 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0;
+  color: var(--text-primary);
+}
+.lecture-chat-empty p {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-muted);
+  margin: 0;
+}
+.lecture-chat-empty code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eff4ef;
+  color: var(--primary);
+  margin: 0 2px;
+}
+.lecture-chat-starters {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  margin-top: 4px;
+}
+.lecture-chat-starter-btn {
+  text-align: left;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #dfe6df;
+  background: #f9fbf9;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.lecture-chat-starter-btn:hover:not(:disabled) {
+  border-color: #9cb9a9;
+  background: #f1f7f3;
+  color: var(--primary);
+}
+.lecture-chat-starter-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.lecture-chat-bubble {
+  border-radius: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e3e9e4;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lecture-chat-bubble.is-user {
+  background: #f3f7f4;
+  border-color: #d6e4dc;
+}
+.lecture-chat-bubble.is-streaming {
+  border-color: #b7d2c4;
+}
+.lecture-chat-bubble-role {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.lecture-chat-bubble.is-user .lecture-chat-bubble-role {
+  color: var(--primary);
+}
+.lecture-chat-stream-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  color: var(--primary);
+}
+.lecture-chat-user-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.lecture-chat-stream-placeholder {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+.lecture-chat-markdown {
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.lecture-chat-markdown > :first-child {
+  margin-top: 0;
+}
+.lecture-chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+.lecture-chat-panel > .summary-helper-text,
+.lecture-chat-panel > .summary-inline-alert {
+  flex-shrink: 0;
+}
+.lecture-chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #e6ece7;
+  flex-shrink: 0;
+}
+.lecture-chat-composer textarea {
+  width: 100%;
+  min-height: 58px;
+  max-height: 140px;
+  resize: vertical;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #d5dfd8;
+  background: #ffffff;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  font-family: inherit;
+}
+.lecture-chat-composer textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(1, 58, 41, 0.12);
+}
+.lecture-chat-composer textarea:disabled {
+  background: #f5f7f6;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+.lecture-chat-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.lecture-chat-send-btn {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
+  gap: 6px;
 }
 
 

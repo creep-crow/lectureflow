@@ -55,7 +55,9 @@ import { QuarantineRecoveryDrawer } from "@/components/quarantine-recovery-drawe
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
+import { LectureChatPanel } from "@/components/lecture-chat-panel";
 import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
+import { useClassroomChat } from "@/hooks/use-classroom-chat";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import {
@@ -328,6 +330,22 @@ export default function Home() {
     configured,
     onBeforeGenerate: () => c.flushNotes(),
     onAnalysisSaved: c.prependAnalysis,
+  });
+  const chatDisabledReason = c.demo
+    ? "示例课堂不支持内置 AI 问答，请新建或选择课堂。"
+    : !c.current
+      ? "请先新建或选择课堂。"
+      : c.rawSegments.length === 0
+        ? "暂无已保存的转写内容，录制并保存转写后即可提问。"
+        : savedSegmentCount === 0
+          ? "转写内容正在同步，保存完成后即可提问。"
+          : null;
+  const chat = useClassroomChat({
+    classroomId: c.demo ? null : c.current?.id,
+    canChat: chatDisabledReason === null,
+    settings: c.settings,
+    configured,
+    onBeforeSend: () => c.flushNotes(),
   });
   const segmentEditGuardMessage =
     "有未保存的转写片段编辑，请先保存或按 Esc 取消后再切换课堂或离开当前页面。";
@@ -1696,6 +1714,26 @@ export default function Home() {
                     </>
                   ) : null}
                 </TabsTrigger>
+                <TabsTrigger value="chat">
+                  AI 问答
+                  {chat.sending ? (
+                    <>
+                      <span
+                        className="unsaved-dot summary-tab-dot is-generating"
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（正在回答）</span>
+                    </>
+                  ) : chat.error ? (
+                    <>
+                      <span
+                        className="unsaved-dot summary-tab-dot is-error"
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">（问答失败）</span>
+                    </>
+                  ) : null}
+                </TabsTrigger>
                 <TabsTrigger value="notes">
                   我的笔记
                   {c.dirty ||
@@ -1795,6 +1833,30 @@ export default function Home() {
                     <small>Gemini 转写 · 所选模型翻译 · 内置 AI 总结</small>
                   </div>
                 )}
+              </TabsContent>
+              <TabsContent value="chat" className="assistant-chat-tab">
+                <LectureChatPanel
+                  classroomId={c.demo ? null : (c.current?.id ?? null)}
+                  layout="sidebar"
+                  messages={chat.messages}
+                  loadingHistory={chat.loadingHistory}
+                  sending={chat.sending}
+                  clearing={chat.clearing}
+                  pendingQuestion={chat.pendingQuestion}
+                  streamingContent={chat.streamingContent}
+                  thinking={chat.thinking}
+                  disabled={chatDisabledReason !== null}
+                  disabledReason={chatDisabledReason}
+                  error={chat.error}
+                  missingKeyPrompt={chat.missingKeyPrompt}
+                  activeTimestampMs={activeTimestampMs}
+                  onSend={(question) => chat.send(question)}
+                  onStop={chat.stop}
+                  onClear={() => void chat.clear()}
+                  onTimestampClick={onSummaryTimestampClick}
+                  onOpenSettings={openSummarySettings}
+                  onOpenNotes={revealNotesPanel}
+                />
               </TabsContent>
               <TabsContent value="notes">
                 {c.current && !c.demo ? (

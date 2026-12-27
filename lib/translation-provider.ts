@@ -30,6 +30,7 @@ export interface TranslationTransportOptions {
   allowedHosts?: string | readonly string[] | null;
   dnsLookup?: DnsLookupFn;
   workersRuntime?: boolean;
+  includeDelta?: boolean;
 }
 
 const nativeFetch = globalThis.fetch;
@@ -339,10 +340,17 @@ export async function translationFetch(
     if ((payload as { stream?: boolean })?.stream) {
       if (!response.headers.get("content-type")?.includes("text/event-stream"))
         throw new Error("Expected SSE");
-      return await readCompletionStream(response, progress);
+      return await readCompletionStream(response, progress, combinedSignal, {
+        includeDelta: transport?.includeDelta,
+      });
     }
     return await response.json();
   } catch {
+    if (signal?.aborted) {
+      const abortErr = new Error("请求已取消。");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
     throw new HttpError(
       502,
       "翻译接口未返回完整有效内容，请检查流式开关、模型和网址。",
