@@ -27,6 +27,10 @@ import {
   type PlaybackSpeed,
 } from "@/lib/audio-timeline";
 import type { Segment } from "@/lib/classroom-types";
+import {
+  scanContainerDecodedBounds,
+  type SliceableMediaFile,
+} from "@/lib/media-demuxer";
 
 export type PlaybackTimeStore = {
   subscribe: (listener: () => void) => () => void;
@@ -201,6 +205,21 @@ function readClampedCurrentTimeMs(el: HTMLAudioElement): number {
   return 0;
 }
 
+function toSliceableMediaFile(blob: Blob): SliceableMediaFile {
+  const named = blob as Blob & { name?: unknown };
+  return {
+    name: typeof named.name === "string" ? named.name : "",
+    size: blob.size,
+    type: blob.type,
+    ...(typeof blob.slice === "function"
+      ? {
+          slice: (start?: number, end?: number, contentType?: string) =>
+            blob.slice(start, end, contentType),
+        }
+      : {}),
+  };
+}
+
 export async function measureMediaBlobDurationMs(
   blob: Blob,
   timeoutMs = 4000,
@@ -224,6 +243,7 @@ export async function measureMediaBlobDurationMs(
     let decodeFallbackStarted = false;
     let observedPlayableMs = 0;
     let seekTimer: ReturnType<typeof setTimeout> | null = null;
+    const demuxAbortController = new AbortController();
 
     const clearSeekTimer = () => {
       if (seekTimer !== null) {
@@ -237,6 +257,7 @@ export async function measureMediaBlobDurationMs(
       settled = true;
       clearTimeout(timer);
       clearSeekTimer();
+      demuxAbortController.abort();
       el.removeEventListener("loadedmetadata", onLoaded);
       el.removeEventListener("error", onError);
       el.removeEventListener("durationchange", onDurationChange);
@@ -270,25 +291,46 @@ export async function measureMediaBlobDurationMs(
       return true;
     };
 
+    const runContainerDurationFallback = async (): Promise<boolean> => {
+      if (settled || typeof blob.slice !== "function") return false;
+      try {
+        const bounds = await scanContainerDecodedBounds(
+          toSliceableMediaFile(blob),
+          { signal: demuxAbortController.signal },
+        );
+        if (settled) return true;
+        if (
+          bounds &&
+          Number.isFinite(bounds.durationSeconds) &&
+          bounds.durationSeconds > 0
+        ) {
+          const ms = Math.round(bounds.durationSeconds * 1000);
+          if (ms > 0) {
+            finish({ status: "ok", durationMs: ms });
+            return true;
+          }
+        }
+      } catch {
+        // Treat container scan errors as unresolved duration below.
+      }
+      return false;
+    };
+
     const runDecodeAudioFallback = async () => {
       if (settled || decodeFallbackStarted) return;
       decodeFallbackStarted = true;
       clearSeekTimer();
 
-      const fallbackPlayableMs = Math.max(
-        observedPlayableMs,
-        readClampedCurrentTimeMs(el),
-        readBufferedEndMs(el),
-      );
       const AudioCtx = resolveAudioContextCtor();
       if (
         !AudioCtx ||
         blob.size > MAX_DECODE_AUDIO_FALLBACK_BYTES ||
         typeof blob.arrayBuffer !== "function"
       ) {
-        if (fallbackPlayableMs > 0) {
-          finish({ status: "ok", durationMs: fallbackPlayableMs });
-        } else {
+        if (await runContainerDurationFallback()) {
+          return;
+        }
+        if (!settled) {
           finish({ status: "unknown_duration" });
         }
         return;
@@ -315,11 +357,7 @@ export async function measureMediaBlobDurationMs(
         finish({ status: "zero_duration", durationMs: 0 });
       } catch {
         if (settled) return;
-        if (fallbackPlayableMs > 0) {
-          finish({ status: "ok", durationMs: fallbackPlayableMs });
-        } else {
-          finish({ status: "decode_error" });
-        }
+        finish({ status: "decode_error" });
       } finally {
         if (audioCtx) {
           try {
@@ -758,6 +796,31 @@ export function useRecordAudioPlayer({
     const el = audioRef.current;
     if (!el || !audioDataRef.current) return;
     if (playbackErrorRef.current?.fatal) return;
+    if (el.error) {
+      const mediaErr = classifyMediaError(el.error.code);
+      if (mediaErr.fatal) {
+        setStructuredPlaybackError(mediaErr);
+        return;
+      }
+      const sessionIndex = currentSessionIndexRef.current;
+      const baseMs =
+        timelineIndexRef.current.sessionBaseAudioMs.get(sessionIndex) ?? 0;
+      const savedOffsetMs = Math.max(0, currentAudioMsRef.current - baseMs);
+      const elementOffsetMs =
+        Number.isFinite(el.currentTime) && el.currentTime > 0
+          ? Math.round(el.currentTime * 1000)
+          : 0;
+      const sessionOffsetMs =
+        savedOffsetMs > 0 ? savedOffsetMs : elementOffsetMs;
+      setStructuredPlaybackError(null);
+      pendingSeekRef.current = {
+        sessionIndex,
+        sessionOffsetMs,
+        autoPlay: true,
+      };
+      el.load();
+      return;
+    }
     setStructuredPlaybackError(null);
     attemptPlay(el);
   }, [audioRef, attemptPlay, setStructuredPlaybackError]);
