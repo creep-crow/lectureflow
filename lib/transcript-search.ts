@@ -298,24 +298,30 @@ export function parseRecordDetailSearchParams(
 
 export type DetailSearchPanel = "transcript" | "summary" | "notes";
 
+export type TranscriptDetailSearchMatch = {
+  panel: "transcript";
+  segmentIndex: number;
+  segmentId: string;
+};
+
+export type SummaryDetailSearchMatch = {
+  panel: "summary";
+  analysisId: string;
+  /** Match index within the analysis (title matches first, then content matches). */
+  matchIndex: number;
+};
+
+export type NotesDetailSearchMatch = {
+  panel: "notes";
+  start: number;
+  end: number;
+  matchIndex: number;
+};
+
 export type DetailSearchMatch =
-  | {
-      panel: "transcript";
-      segmentIndex: number;
-      segmentId: string;
-    }
-  | {
-      panel: "summary";
-      analysisId: string;
-      /** Match index within the analysis (title matches first, then content matches). */
-      matchIndex: number;
-    }
-  | {
-      panel: "notes";
-      start: number;
-      end: number;
-      matchIndex: number;
-    };
+  | TranscriptDetailSearchMatch
+  | SummaryDetailSearchMatch
+  | NotesDetailSearchMatch;
 
 export type DetailSearchResult = {
   matches: DetailSearchMatch[];
@@ -336,6 +342,102 @@ export function countSummaryMarkdownMatches(
   return total;
 }
 
+export function buildTranscriptDetailMatches(
+  segments: readonly Segment[],
+  query: string,
+): TranscriptDetailSearchMatch[] {
+  const needle = query.trim();
+  if (!needle) return [];
+  const segmentIndices = findMatchingSegmentIndices(segments, needle);
+  const matches: TranscriptDetailSearchMatch[] = [];
+  for (const segIdx of segmentIndices) {
+    const seg = segments[segIdx];
+    if (seg) {
+      matches.push({
+        panel: "transcript",
+        segmentIndex: segIdx,
+        segmentId: seg.id,
+      });
+    }
+  }
+  return matches;
+}
+
+export function buildSummaryDetailMatches(
+  analyses: readonly Pick<Analysis, "id" | "title" | "content">[],
+  query: string,
+): SummaryDetailSearchMatch[] {
+  const needle = query.trim();
+  if (!needle) return [];
+  const matches: SummaryDetailSearchMatch[] = [];
+  for (const analysis of analyses) {
+    const titleMatches = findTextMatchRanges(analysis.title, needle).length;
+    const contentMatches = countSummaryMarkdownMatches(
+      analysis.content,
+      needle,
+    );
+    const totalForAnalysis = titleMatches + contentMatches;
+    for (let i = 0; i < totalForAnalysis; i++) {
+      matches.push({
+        panel: "summary",
+        analysisId: analysis.id,
+        matchIndex: i,
+      });
+    }
+  }
+  return matches;
+}
+
+export function buildNotesDetailMatches(
+  notes: string,
+  query: string,
+): NotesDetailSearchMatch[] {
+  const needle = query.trim();
+  if (!needle) return [];
+  const noteRanges = findTextMatchRanges(notes, needle);
+  const matches: NotesDetailSearchMatch[] = [];
+  for (let i = 0; i < noteRanges.length; i++) {
+    matches.push({
+      panel: "notes",
+      start: noteRanges[i].start,
+      end: noteRanges[i].end,
+      matchIndex: i,
+    });
+  }
+  return matches;
+}
+
+export function combineDetailSearchMatches(params: {
+  transcript: readonly TranscriptDetailSearchMatch[];
+  summary: readonly SummaryDetailSearchMatch[];
+  notes: readonly NotesDetailSearchMatch[];
+}): DetailSearchResult {
+  const transcriptCount = params.transcript.length;
+  const summaryCount = params.summary.length;
+  const notesCount = params.notes.length;
+
+  const counts: Record<DetailSearchPanel, number> = {
+    transcript: transcriptCount,
+    summary: summaryCount,
+    notes: notesCount,
+  };
+  const firstIndexByPanel: Record<DetailSearchPanel, number> = {
+    transcript: transcriptCount > 0 ? 0 : -1,
+    summary: summaryCount > 0 ? transcriptCount : -1,
+    notes: notesCount > 0 ? transcriptCount + summaryCount : -1,
+  };
+
+  if (transcriptCount === 0 && summaryCount === 0 && notesCount === 0) {
+    return { matches: [], counts, firstIndexByPanel };
+  }
+
+  return {
+    matches: [...params.transcript, ...params.summary, ...params.notes],
+    counts,
+    firstIndexByPanel,
+  };
+}
+
 export function buildDetailSearchMatches(params: {
   segments: readonly Segment[];
   analyses: readonly Pick<Analysis, "id" | "title" | "content">[];
@@ -343,75 +445,19 @@ export function buildDetailSearchMatches(params: {
   query: string;
 }): DetailSearchResult {
   const needle = params.query.trim();
-  const counts: Record<DetailSearchPanel, number> = {
-    transcript: 0,
-    summary: 0,
-    notes: 0,
-  };
-  const firstIndexByPanel: Record<DetailSearchPanel, number> = {
-    transcript: -1,
-    summary: -1,
-    notes: -1,
-  };
   if (!needle) {
-    return { matches: [], counts, firstIndexByPanel };
+    return combineDetailSearchMatches({
+      transcript: [],
+      summary: [],
+      notes: [],
+    });
   }
 
-  const matches: DetailSearchMatch[] = [];
-
-  const segmentIndices = findMatchingSegmentIndices(params.segments, needle);
-  if (segmentIndices.length > 0) {
-    firstIndexByPanel.transcript = matches.length;
-    counts.transcript = segmentIndices.length;
-    for (const segIdx of segmentIndices) {
-      const seg = params.segments[segIdx];
-      if (seg) {
-        matches.push({
-          panel: "transcript",
-          segmentIndex: segIdx,
-          segmentId: seg.id,
-        });
-      }
-    }
-  }
-
-  for (const analysis of params.analyses) {
-    const titleMatches = findTextMatchRanges(analysis.title, needle).length;
-    const contentMatches = countSummaryMarkdownMatches(
-      analysis.content,
-      needle,
-    );
-    const totalForAnalysis = titleMatches + contentMatches;
-    if (totalForAnalysis > 0) {
-      if (firstIndexByPanel.summary === -1) {
-        firstIndexByPanel.summary = matches.length;
-      }
-      counts.summary += totalForAnalysis;
-      for (let i = 0; i < totalForAnalysis; i++) {
-        matches.push({
-          panel: "summary",
-          analysisId: analysis.id,
-          matchIndex: i,
-        });
-      }
-    }
-  }
-
-  const noteRanges = findTextMatchRanges(params.notes, needle);
-  if (noteRanges.length > 0) {
-    firstIndexByPanel.notes = matches.length;
-    counts.notes = noteRanges.length;
-    for (let i = 0; i < noteRanges.length; i++) {
-      matches.push({
-        panel: "notes",
-        start: noteRanges[i].start,
-        end: noteRanges[i].end,
-        matchIndex: i,
-      });
-    }
-  }
-
-  return { matches, counts, firstIndexByPanel };
+  return combineDetailSearchMatches({
+    transcript: buildTranscriptDetailMatches(params.segments, needle),
+    summary: buildSummaryDetailMatches(params.analyses, needle),
+    notes: buildNotesDetailMatches(params.notes, needle),
+  });
 }
 
 export function sourceToDetailPanel(
