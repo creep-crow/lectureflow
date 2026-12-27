@@ -754,6 +754,7 @@ h1 > span {
   background: #f3f5f0;
   padding: 4px;
   height: 36px;
+  flex-shrink: 0;
 }
 .study-tablist button {
   font-size: 11px;
@@ -5335,6 +5336,8 @@ details summary {
 .assistant-tabs [role="tabpanel"].assistant-chat-tab {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow: hidden;
   padding-bottom: 12px;
 }
@@ -5348,7 +5351,8 @@ details summary {
   min-height: 0;
 }
 .lecture-chat-panel.is-sidebar {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   height: 100%;
   padding-top: 10px;
 }
@@ -5360,6 +5364,7 @@ details summary {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 .lecture-chat-disclosure {
   font-size: 11px;
@@ -5376,8 +5381,8 @@ details summary {
   gap: 4px;
 }
 .lecture-chat-messages {
-  flex: 1;
-  min-height: 180px;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -5522,12 +5527,17 @@ details summary {
 .lecture-chat-markdown > :last-child {
   margin-bottom: 0;
 }
+.lecture-chat-panel > .summary-helper-text,
+.lecture-chat-panel > .summary-inline-alert {
+  flex-shrink: 0;
+}
 .lecture-chat-composer {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid #e6ece7;
+  flex-shrink: 0;
 }
 .lecture-chat-composer textarea {
   width: 100%;
