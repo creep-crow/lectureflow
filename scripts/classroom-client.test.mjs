@@ -4169,6 +4169,8 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
   const storeCode = (await compileTs("../lib/classroom-store.ts"))
     .replaceAll('"./server"', JSON.stringify(storeServerStubUrl))
     .replaceAll("'./server'", JSON.stringify(storeServerStubUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl))
     .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
   const store = await import(asModule(storeCode));
