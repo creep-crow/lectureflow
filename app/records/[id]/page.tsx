@@ -90,12 +90,15 @@ import {
   type DetailSearchMatch,
   type DetailSearchPanel,
 } from "@/lib/transcript-search";
-import type {
-  Classroom,
-  ClassroomData,
-  SearchMatchSource,
-  Segment,
-  SpeakerLabels,
+import {
+  EMPTY_SPEAKER_LABELS,
+  deserializeAvailableSpeakers,
+  serializeAvailableSpeakers,
+  type Classroom,
+  type ClassroomData,
+  type SearchMatchSource,
+  type Segment,
+  type SpeakerLabels,
 } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
@@ -523,27 +526,17 @@ export default function RecordDetail() {
     [rawSegments],
   );
   const speakerLabels: SpeakerLabels = useMemo(
-    () => data?.classroom.speaker_labels ?? {},
+    () => data?.classroom.speaker_labels ?? EMPTY_SPEAKER_LABELS,
     [data?.classroom.speaker_labels],
   );
-  const availableSpeakers = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const seg of rawSegments ?? []) {
-      const spk = seg.speaker?.trim();
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    for (const spk of Object.keys(speakerLabels)) {
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    return out;
-  }, [rawSegments, speakerLabels]);
+  const availableSpeakersKey = useMemo(
+    () => serializeAvailableSpeakers(rawSegments, speakerLabels),
+    [rawSegments, speakerLabels],
+  );
+  const availableSpeakers = useMemo(
+    () => deserializeAvailableSpeakers(availableSpeakersKey),
+    [availableSpeakersKey],
+  );
   const hasPendingArchiveSpeakerForSeg = useCallback(
     (classroomId: string, segId: string) => {
       for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
