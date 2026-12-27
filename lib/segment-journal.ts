@@ -418,6 +418,10 @@ export interface SegmentJournal {
     segmentId: string,
     version: number,
   ): Promise<void>;
+  ackPendingBatch?(
+    classroomId: string,
+    items: readonly { segmentId: string; version: number }[],
+  ): Promise<void>;
   quarantinePending(
     entry: QuarantinedSegment,
     expectedVersion: number,
@@ -749,7 +753,41 @@ export function createSegmentJournal(
     return fallback();
   };
 
-  return {
+  const ackPendingImpl = (
+    classroomId: string,
+    segmentId: string,
+    version: number,
+  ): Promise<void> => {
+    const key = journalKey(classroomId, segmentId);
+    return runSerializedForKey(key, classroomId, async () => {
+      await withDbWrite(
+        async (db) => {
+          await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+            const store = tx.objectStore(PENDING_STORE);
+            const getReq = store.get(key);
+            getReq.onsuccess = guard(() => {
+              const stored = getReq.result as PendingJournalEntry | undefined;
+              if (stored && stored.version === version) {
+                store.delete(key);
+              }
+            });
+          });
+          const existingMem = memoryPending.get(key);
+          if (existingMem && existingMem.version === version) {
+            memoryPending.delete(key);
+          }
+        },
+        () => {
+          const existingMem = memoryPending.get(key);
+          if (existingMem && existingMem.version === version) {
+            memoryPending.delete(key);
+          }
+        },
+      );
+    });
+  };
+
+  const journal: SegmentJournal = {
     putPending(entry) {
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
         await withDbWrite(
@@ -794,30 +832,53 @@ export function createSegmentJournal(
       });
     },
 
-    ackPending(classroomId, segmentId, version) {
-      const key = journalKey(classroomId, segmentId);
-      return runSerializedForKey(key, classroomId, async () => {
+    ackPending: ackPendingImpl,
+
+    ackPendingBatch(this: SegmentJournal | undefined, classroomId, items) {
+      if (!items.length) {
+        return Promise.resolve();
+      }
+      const target = this ?? journal;
+      if (target.ackPending !== ackPendingImpl) {
+        return (async () => {
+          for (const item of items) {
+            await target.ackPending(classroomId, item.segmentId, item.version);
+          }
+        })();
+      }
+      return runSerializedForClassroom(classroomId, async () => {
         await withDbWrite(
           async (db) => {
             await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
               const store = tx.objectStore(PENDING_STORE);
-              const getReq = store.get(key);
-              getReq.onsuccess = guard(() => {
-                const stored = getReq.result as PendingJournalEntry | undefined;
-                if (stored && stored.version === version) {
-                  store.delete(key);
-                }
-              });
+              for (const item of items) {
+                const key = journalKey(classroomId, item.segmentId);
+                const getReq = store.get(key);
+                getReq.onsuccess = guard(() => {
+                  const stored = getReq.result as
+                    | PendingJournalEntry
+                    | undefined;
+                  if (stored && stored.version === item.version) {
+                    store.delete(key);
+                  }
+                });
+              }
             });
-            const existingMem = memoryPending.get(key);
-            if (existingMem && existingMem.version === version) {
-              memoryPending.delete(key);
+            for (const item of items) {
+              const key = journalKey(classroomId, item.segmentId);
+              const existingMem = memoryPending.get(key);
+              if (existingMem && existingMem.version === item.version) {
+                memoryPending.delete(key);
+              }
             }
           },
           () => {
-            const existingMem = memoryPending.get(key);
-            if (existingMem && existingMem.version === version) {
-              memoryPending.delete(key);
+            for (const item of items) {
+              const key = journalKey(classroomId, item.segmentId);
+              const existingMem = memoryPending.get(key);
+              if (existingMem && existingMem.version === item.version) {
+                memoryPending.delete(key);
+              }
             }
           },
         );
@@ -1308,4 +1369,6 @@ export function createSegmentJournal(
         .catch(() => undefined);
     },
   };
+
+  return journal;
 }

@@ -9,6 +9,12 @@ import {
   summarizeClassroom,
   type SummarySettingsInput,
 } from "@/lib/summary-client";
+import {
+  readActiveSummaryTemplateSelection,
+  SUMMARY_TEMPLATES_CHANGED_EVENT,
+  SUMMARY_TEMPLATES_STORAGE_KEY,
+  type SummaryTemplateSelection,
+} from "@/lib/summary-templates";
 
 export type SummaryProgressState = {
   characters: number;
@@ -88,6 +94,9 @@ export function useClassroomSummary({
 
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
+  const pendingTemplateRef = useRef<SummaryTemplateSelection | undefined>(
+    undefined,
+  );
   const onBeforeGenerateRef = useRef(onBeforeGenerate);
   const onAnalysisSavedRef = useRef(onAnalysisSaved);
 
@@ -115,6 +124,7 @@ export function useClassroomSummary({
   useEffect(() => {
     return () => {
       runIdRef.current += 1;
+      pendingTemplateRef.current = undefined;
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
@@ -132,15 +142,54 @@ export function useClassroomSummary({
     };
   }, [normalizedId]);
 
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return;
+    }
+    const syncPendingTemplate = () => {
+      if (pendingTemplateRef.current === undefined) return;
+      pendingTemplateRef.current =
+        typeof localStorage !== "undefined"
+          ? readActiveSummaryTemplateSelection(localStorage)
+          : undefined;
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === SUMMARY_TEMPLATES_STORAGE_KEY) {
+        syncPendingTemplate();
+      }
+    };
+    window.addEventListener(
+      SUMMARY_TEMPLATES_CHANGED_EVENT,
+      syncPendingTemplate,
+    );
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(
+        SUMMARY_TEMPLATES_CHANGED_EVENT,
+        syncPendingTemplate,
+      );
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
   const start = useCallback(
-    async (settingsOverride?: SummarySettingsInput) => {
+    async (
+      settingsOverride?: SummarySettingsInput,
+      templateSelection?: SummaryTemplateSelection,
+    ) => {
       const effectiveSettings = settingsOverride ?? settings;
+      const effectiveTemplate =
+        templateSelection ?? pendingTemplateRef.current;
       const effectiveHasKey = hasConfiguredSummaryKey(
         effectiveSettings,
         configured,
       );
       if (!normalizedId || !canGenerate || active.generating) return;
       if (!effectiveHasKey) {
+        pendingTemplateRef.current = effectiveTemplate;
         setState({
           classroomId: normalizedId,
           generating: false,
@@ -150,6 +199,7 @@ export function useClassroomSummary({
         });
         return;
       }
+      pendingTemplateRef.current = undefined;
 
     setState({
       classroomId: normalizedId,
@@ -203,6 +253,11 @@ export function useClassroomSummary({
       const analysis = await summarizeClassroom({
         classroomId: normalizedId,
         settings: effectiveSettings,
+        ...(effectiveTemplate?.customTemplate
+          ? { customTemplate: effectiveTemplate.customTemplate }
+          : effectiveTemplate?.templateId
+            ? { templateId: effectiveTemplate.templateId }
+            : {}),
         signal: controller.signal,
         onProgress: (event) => {
           if (controller.signal.aborted || runId !== runIdRef.current) return;
@@ -265,11 +320,13 @@ export function useClassroomSummary({
       setState((prev) =>
         prev.classroomId === normalizedId ? { ...prev, error: null } : prev,
       ),
-    clearMissingKeyPrompt: () =>
+    clearMissingKeyPrompt: () => {
+      pendingTemplateRef.current = undefined;
       setState((prev) =>
         prev.classroomId === normalizedId
           ? { ...prev, missingKeyPrompt: false }
           : prev,
-      ),
+      );
+    },
   };
 }

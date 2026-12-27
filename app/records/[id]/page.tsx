@@ -41,6 +41,10 @@ import {
   type TranscriptSearchPanelCount,
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import {
+  mergeClassroomPreservingSpeakers,
+  SpeakerLabelRenameQueue,
+} from "@/lib/classroom-types";
 import { useRecordAudioPlayer } from "@/hooks/use-record-audio-player";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
@@ -90,12 +94,15 @@ import {
   type DetailSearchMatch,
   type DetailSearchPanel,
 } from "@/lib/transcript-search";
-import type {
-  Classroom,
-  ClassroomData,
-  SearchMatchSource,
-  Segment,
-  SpeakerLabels,
+import {
+  EMPTY_SPEAKER_LABELS,
+  deserializeAvailableSpeakers,
+  serializeAvailableSpeakers,
+  type Classroom,
+  type ClassroomData,
+  type SearchMatchSource,
+  type Segment,
+  type SpeakerLabels,
 } from "@/lib/classroom-types";
 export default function RecordDetail() {
   const { id } = useParams<{ id: string }>();
@@ -162,6 +169,8 @@ export default function RecordDetail() {
   const notesLoadedIdRef = useRef<string | null>(null);
   const revisionRef = useRef<number>(0);
   const segmentsRevisionRef = useRef<number>(0);
+  const speakerLabelsRevisionRef = useRef<number>(0);
+  const speakerLabelQueueRef = useRef<SpeakerLabelRenameQueue | null>(null);
   const speakerAssignSeqRef = useRef(0);
   const speakerAssignTokenBySegRef = useRef(new Map<string, number>());
   const confirmedSpeakerBySegRef = useRef(new Map<string, string | null>());
@@ -222,38 +231,57 @@ export default function RecordDetail() {
   const notes = useNotesAutosave({
     onSaved: (saved) => {
       revisionRef.current = saved.revision;
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              classroom: {
-                ...saved,
-                segments_revision: prev.classroom.segments_revision ?? 0,
-              },
-            }
-          : prev,
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(saved.id),
       );
+      speakerLabelsRevisionRef.current = Math.max(
+        speakerLabelsRevisionRef.current,
+        saved.speaker_labels_revision ?? 0,
+      );
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(saved);
+      }
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== saved.id) return prev;
+        return {
+          ...prev,
+          classroom: mergeClassroomPreservingSpeakers(
+            prev.classroom,
+            saved,
+            hasPendingSpeakers,
+          ),
+        };
+      });
     },
     onConflictLoaded: (latest) => {
       revisionRef.current = latest.classroom.revision;
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              classroom: {
-                ...latest.classroom,
-                segments_revision: prev.classroom.segments_revision ?? 0,
-              },
-              analyses: latest.analyses,
-            }
-          : prev,
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(latest.classroom.id),
       );
+      speakerLabelsRevisionRef.current = Math.max(
+        speakerLabelsRevisionRef.current,
+        latest.classroom.speaker_labels_revision ?? 0,
+      );
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(latest.classroom);
+      }
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== latest.classroom.id) return prev;
+        return {
+          ...prev,
+          classroom: mergeClassroomPreservingSpeakers(
+            prev.classroom,
+            latest.classroom,
+            hasPendingSpeakers,
+          ),
+          analyses: latest.analyses,
+        };
+      });
     },
   });
   const {
     loadClassroom: loadNotesForClassroom,
     hasPendingWork,
-    syncFromServer: syncNotesFromServer,
   } = notes;
   const summaryDisabledReason = !data
     ? "课堂加载完成后即可生成总结。"
@@ -440,6 +468,9 @@ export default function RecordDetail() {
           notesLoadedIdRef.current = id;
           revisionRef.current = partial.classroom.revision;
           segmentsRevisionRef.current = partial.classroom.segments_revision ?? 0;
+          speakerLabelsRevisionRef.current =
+            partial.classroom.speaker_labels_revision ?? 0;
+          speakerLabelQueueRef.current?.syncClassroom(partial.classroom);
           loadNotesForClassroom(partial.classroom);
         }
         setData((prev) => {
@@ -467,6 +498,9 @@ export default function RecordDetail() {
           if (notesLoadedIdRef.current !== id) {
             notesLoadedIdRef.current = id;
             revisionRef.current = result.classroom.revision;
+            speakerLabelsRevisionRef.current =
+              result.classroom.speaker_labels_revision ?? 0;
+            speakerLabelQueueRef.current?.syncClassroom(result.classroom);
             loadNotesForClassroom(result.classroom);
           }
           segmentsRevisionRef.current = result.classroom.segments_revision ?? 0;
@@ -523,27 +557,17 @@ export default function RecordDetail() {
     [rawSegments],
   );
   const speakerLabels: SpeakerLabels = useMemo(
-    () => data?.classroom.speaker_labels ?? {},
+    () => data?.classroom.speaker_labels ?? EMPTY_SPEAKER_LABELS,
     [data?.classroom.speaker_labels],
   );
-  const availableSpeakers = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const seg of rawSegments ?? []) {
-      const spk = seg.speaker?.trim();
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    for (const spk of Object.keys(speakerLabels)) {
-      if (spk && !seen.has(spk)) {
-        seen.add(spk);
-        out.push(spk);
-      }
-    }
-    return out;
-  }, [rawSegments, speakerLabels]);
+  const availableSpeakersKey = useMemo(
+    () => serializeAvailableSpeakers(rawSegments, speakerLabels),
+    [rawSegments, speakerLabels],
+  );
+  const availableSpeakers = useMemo(
+    () => deserializeAvailableSpeakers(availableSpeakersKey),
+    [availableSpeakersKey],
+  );
   const hasPendingArchiveSpeakerForSeg = useCallback(
     (classroomId: string, segId: string) => {
       for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
@@ -814,77 +838,88 @@ export default function RecordDetail() {
     async (speakerId: string, displayName: string) => {
       if (!data) return;
       const classroomId = data.classroom.id;
-      const previousClassroom = data.classroom;
-      const nextLabels: SpeakerLabels = {
-        ...(data.classroom.speaker_labels ?? {}),
-      };
-      const cleaned = displayName.trim();
-      if (cleaned) {
-        nextLabels[speakerId] = cleaned;
-      } else {
-        delete nextLabels[speakerId];
-      }
-      setData((prev) =>
-        prev && prev.classroom.id === classroomId
-          ? {
-              ...prev,
-              classroom: { ...prev.classroom, speaker_labels: nextLabels },
-            }
-          : prev,
-      );
-      try {
-        const resp = await fetch(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/speakers`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              speaker_labels: nextLabels,
-              revision: revisionRef.current,
-            }),
-          },
-        );
-        const body = (await resp.json().catch(() => ({}))) as Record<
-          string,
-          unknown
-        >;
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(
-              typeof body.error === "string"
-                ? body.error
-                : "保存发言人名称失败。",
-            ),
+      const initialClassroom = data.classroom;
+      const queue =
+        speakerLabelQueueRef.current ??
+        (speakerLabelQueueRef.current = new SpeakerLabelRenameQueue());
+      await queue.enqueue({
+        classroomId,
+        speakerId,
+        displayName,
+        getClassroom: () => ({
+          id: classroomId,
+          speaker_labels: initialClassroom.speaker_labels,
+          speaker_labels_revision: speakerLabelsRevisionRef.current,
+        }),
+        sendPatch: async (id, speakerLabelsPayload, speakerLabelsRevision) => {
+          const resp = await fetch(
+            `/api/classrooms/${encodeURIComponent(id)}/speakers`,
             {
-              status: resp.status,
-              code: typeof body.code === "string" ? body.code : undefined,
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                speaker_labels: speakerLabelsPayload,
+                speaker_labels_revision: speakerLabelsRevision,
+              }),
             },
           );
-        }
-        const saved = body as unknown as Classroom;
-        revisionRef.current = saved.revision;
-        syncNotesFromServer(saved);
-        setData((prev) =>
-          prev && prev.classroom.id === classroomId
-            ? {
-                ...prev,
-                classroom: {
-                  ...saved,
-                  segments_revision: prev.classroom.segments_revision ?? 0,
-                },
-              }
-            : prev,
-        );
-      } catch (e) {
-        setData((prev) =>
-          prev && prev.classroom.id === classroomId
-            ? { ...prev, classroom: previousClassroom }
-            : prev,
-        );
-        setError(toRecoveryError(e));
-      }
+          const body = (await resp.json().catch(() => ({}))) as Record<
+            string,
+            unknown
+          >;
+          if (!resp.ok) {
+            throw Object.assign(
+              new Error(
+                typeof body.error === "string"
+                  ? body.error
+                  : "保存发言人名称失败。",
+              ),
+              {
+                status: resp.status,
+                code: typeof body.code === "string" ? body.code : undefined,
+              },
+            );
+          }
+          return body as unknown as Classroom;
+        },
+        refreshLatest: async (id) => {
+          const resp = await fetch(
+            `/api/classrooms/${encodeURIComponent(id)}?segments=0`,
+          );
+          if (!resp.ok) return null;
+          const body = (await resp
+            .json()
+            .catch(() => null)) as ClassroomData | null;
+          return body?.classroom ?? null;
+        },
+        applyUpdate: (id, update) => {
+          if (update.speaker_labels_revision !== undefined) {
+            speakerLabelsRevisionRef.current = update.speaker_labels_revision;
+          }
+          setData((prev) =>
+            prev && prev.classroom.id === id
+              ? {
+                  ...prev,
+                  classroom: {
+                    ...prev.classroom,
+                    speaker_labels: update.speaker_labels,
+                    ...(update.speaker_labels_revision !== undefined
+                      ? {
+                          speaker_labels_revision:
+                            update.speaker_labels_revision,
+                        }
+                      : {}),
+                  },
+                }
+              : prev,
+          );
+        },
+        onError: (e) => {
+          setError(toRecoveryError(e));
+        },
+      });
     },
-    [data, syncNotesFromServer],
+    [data],
   );
   const handleApplySegmentOptimistic = useCallback(
     (
@@ -1471,19 +1506,28 @@ export default function RecordDetail() {
                 onBeforeRename={prepareRename}
                 onRenamed={(updated) => {
                   revisionRef.current = updated.revision;
-                  notes.syncFromServer(updated);
-                  setData((prev) =>
-                    prev && prev.classroom.id === updated.id
-                      ? {
-                          ...prev,
-                          classroom: {
-                            ...updated,
-                            segments_revision:
-                              prev.classroom.segments_revision ?? 0,
-                          },
-                        }
-                      : prev,
+                  const hasPendingSpeakers = Boolean(
+                    speakerLabelQueueRef.current?.hasPending(updated.id),
                   );
+                  speakerLabelsRevisionRef.current = Math.max(
+                    speakerLabelsRevisionRef.current,
+                    updated.speaker_labels_revision ?? 0,
+                  );
+                  if (!hasPendingSpeakers) {
+                    speakerLabelQueueRef.current?.syncClassroom(updated);
+                  }
+                  notes.syncFromServer(updated);
+                  setData((prev) => {
+                    if (!prev || prev.classroom.id !== updated.id) return prev;
+                    return {
+                      ...prev,
+                      classroom: mergeClassroomPreservingSpeakers(
+                        prev.classroom,
+                        updated,
+                        hasPendingSpeakers,
+                      ),
+                    };
+                  });
                 }}
               >
                 <h1>{data.classroom.title}</h1>
@@ -1647,7 +1691,9 @@ export default function RecordDetail() {
                   progress={summary.progress}
                   error={summary.error}
                   missingKeyPrompt={summary.missingKeyPrompt}
-                  onGenerate={() => void summary.start()}
+                  onGenerate={(template) =>
+                    void summary.start(undefined, template)
+                  }
                   onStop={summary.stop}
                   onOpenSettings={() => openSettingsDialog(true)}
                   onOpenMcp={() => setMcpOpen(true)}
