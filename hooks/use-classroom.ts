@@ -3764,6 +3764,7 @@ export function useClassroom() {
           void refreshSegmentsForConflict(anchorId).catch(() => {});
         }
         report(e);
+        throw e;
       }
     },
     [
@@ -4066,6 +4067,7 @@ export function useClassroom() {
           );
         }
         report(e);
+        throw e;
       }
     },
     [demo, report, syncNotesFromServer],

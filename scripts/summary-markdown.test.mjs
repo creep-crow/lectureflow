@@ -54,9 +54,18 @@ const segmentEditStubUrl =
   Buffer.from(
     "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
   ).toString("base64");
+const popoverStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    `export function Popover({ children }) { return children; }
+export function PopoverTrigger({ children }) { return children; }
+export function PopoverContent() { return null; }
+export function PopoverAnchor({ children }) { return children; }`,
+  ).toString("base64");
 const bilingualRowUrl = await compileModule(
   "../components/bilingual-transcript-row.tsx",
   [
+    ["@/components/ui/popover", popoverStubUrl],
     ["@/lib/classroom-types", classroomTypesUrl],
     ["@/lib/transcript-search", searchLibUrl],
     ["@/lib/segment-edit", segmentEditStubUrl],

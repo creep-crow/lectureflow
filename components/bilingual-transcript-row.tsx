@@ -10,7 +10,20 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
+import {
+  AlertCircle,
+  Languages,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   formatTime,
   type Segment,
@@ -229,6 +242,32 @@ function allocateNextSpeakerId(existing: readonly string[]): string {
   return `speaker_${n}`;
 }
 
+function resolveSpeakerSaveError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (
+    error &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof (error as { message?: unknown }).message === "string" &&
+    (error as { message: string }).message.trim()
+  ) {
+    return (error as { message: string }).message.trim();
+  }
+  return "保存失败，请重试";
+}
+
+type SpeakerPopoverRetryAction =
+  | { kind: "assign"; speakerId: string | null }
+  | { kind: "add"; speakerId: string }
+  | { kind: "rename"; speakerId: string };
+
+type SpeakerPopoverError = {
+  message: string;
+  retryAction: SpeakerPopoverRetryAction;
+};
+
 function SpeakerBadgeControl({
   segment,
   speakerLabels,
@@ -253,7 +292,12 @@ function SpeakerBadgeControl({
   const [open, setOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const [errorState, setErrorState] = useState<SpeakerPopoverError | null>(
+    null,
+  );
+  const [focusRenameSeq, setFocusRenameSeq] = useState(0);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const pendingFocusRenameRef = useRef(false);
 
   const currentSpeaker = segment.speaker?.trim() || null;
   const displayName = currentSpeaker
@@ -267,31 +311,26 @@ function SpeakerBadgeControl({
   );
 
   useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: globalThis.MouseEvent) => {
-      if (
-        wrapRef.current &&
-        event.target instanceof Node &&
-        !wrapRef.current.contains(event.target)
-      ) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+    if (!open || busy || !pendingFocusRenameRef.current) return;
+    const input = renameInputRef.current;
+    if (!input) return;
+    pendingFocusRenameRef.current = false;
+    input.focus();
+    input.select();
+  }, [open, busy, currentSpeaker, focusRenameSeq]);
 
   if (!currentSpeaker && !canEdit) {
     return null;
+  }
+
+  if (!canEdit) {
+    return (
+      <div className="speaker-control-wrap" data-segment-edit-control="true">
+        <span className={`speaker-badge is-speaker-${colorIdx}`}>
+          {displayName}
+        </span>
+      </div>
+    );
   }
 
   const speakerOptions = Array.from(
@@ -301,89 +340,129 @@ function SpeakerBadgeControl({
     ]),
   );
 
-  function toggleOpen() {
-    if (!canEdit) return;
-    setOpen((prev) => {
-      const next = !prev;
-      if (next && currentSpeaker) {
+  function handleOpenChange(nextOpen: boolean) {
+    if (nextOpen) {
+      setErrorState(null);
+      pendingFocusRenameRef.current = false;
+      if (currentSpeaker) {
         setRenameDraft(
           speakerLabels?.[currentSpeaker] ??
             resolveSpeakerDisplayName(currentSpeaker, speakerLabels),
         );
+      } else {
+        setRenameDraft("");
       }
-      return next;
-    });
+      setOpen(true);
+      return;
+    }
+    pendingFocusRenameRef.current = false;
+    setErrorState(null);
+    setOpen(false);
   }
 
   async function handleAssign(speakerId: string | null) {
     if (!onAssignSpeaker || busy) return;
     setBusy(true);
+    setErrorState(null);
     try {
       await onAssignSpeaker(segment, speakerId);
       setOpen(false);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "assign", speakerId },
+      });
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleAddSpeaker() {
-    const nextId = allocateNextSpeakerId(speakerOptions);
-    await handleAssign(nextId);
+  async function handleAddSpeaker(targetSpeakerId?: string) {
+    if (!onAssignSpeaker || busy) return;
+    const nextId = targetSpeakerId ?? allocateNextSpeakerId(speakerOptions);
+    setBusy(true);
+    setErrorState(null);
+    try {
+      await onAssignSpeaker(segment, nextId);
+      setRenameDraft(
+        speakerLabels?.[nextId] ??
+          resolveSpeakerDisplayName(nextId, speakerLabels),
+      );
+      pendingFocusRenameRef.current = true;
+      setFocusRenameSeq((prev) => prev + 1);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "add", speakerId: nextId },
+      });
+    } finally {
+      setBusy(false);
+    }
   }
 
-  async function handleRenameSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function handleRenameSubmit(e?: FormEvent<HTMLFormElement>) {
+    e?.preventDefault();
     if (!currentSpeaker || !onRenameSpeaker || busy) return;
     setBusy(true);
+    setErrorState(null);
     try {
       await onRenameSpeaker(currentSpeaker, renameDraft.trim());
       setOpen(false);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "rename", speakerId: currentSpeaker },
+      });
     } finally {
       setBusy(false);
     }
   }
 
-  return (
-    <div
-      ref={wrapRef}
-      className="speaker-control-wrap"
-      data-segment-edit-control="true"
-    >
-      {currentSpeaker ? (
-        canEdit ? (
-          <button
-            type="button"
-            className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            title="点击更改本段发言人或全局重命名"
-            onClick={toggleOpen}
-          >
-            {displayName}
-          </button>
-        ) : (
-          <span className={`speaker-badge is-speaker-${colorIdx}`}>
-            {displayName}
-          </span>
-        )
-      ) : (
-        <button
-          type="button"
-          className="speaker-add-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          title="为本段指定发言人"
-          onClick={toggleOpen}
-        >
-          <span aria-hidden="true">+</span>
-          <span>发言人</span>
-        </button>
-      )}
+  async function handleRetry() {
+    if (!errorState || busy) return;
+    const { retryAction } = errorState;
+    if (retryAction.kind === "assign") {
+      await handleAssign(retryAction.speakerId);
+      return;
+    }
+    if (retryAction.kind === "add") {
+      await handleAddSpeaker(retryAction.speakerId);
+      return;
+    }
+    await handleRenameSubmit();
+  }
 
-      {open && canEdit && (
-        <div
+  return (
+    <div className="speaker-control-wrap" data-segment-edit-control="true">
+      <Popover open={open} onOpenChange={handleOpenChange}>
+        <PopoverTrigger asChild>
+          {currentSpeaker ? (
+            <button
+              type="button"
+              className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
+              title="点击更改本段发言人或全局重命名"
+            >
+              {displayName}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="speaker-add-trigger"
+              title="为本段指定发言人"
+            >
+              <span aria-hidden="true">+</span>
+              <span>发言人</span>
+            </button>
+          )}
+        </PopoverTrigger>
+
+        <PopoverContent
+          side="bottom"
+          align="start"
+          sideOffset={6}
+          collisionPadding={8}
+          avoidCollisions={true}
           className="speaker-popover"
-          role="dialog"
           aria-label="发言人设置"
           data-segment-edit-control="true"
         >
@@ -462,6 +541,7 @@ function SpeakerBadgeControl({
               </label>
               <div className="speaker-rename-row">
                 <input
+                  ref={renameInputRef}
                   id={`speaker-rename-${segment.id}`}
                   type="text"
                   className="speaker-rename-input"
@@ -481,8 +561,34 @@ function SpeakerBadgeControl({
               </div>
             </form>
           )}
-        </div>
-      )}
+
+          {errorState && (
+            <div className="speaker-popover-error" role="alert">
+              <div className="speaker-popover-error-main">
+                <AlertCircle
+                  size={14}
+                  aria-hidden="true"
+                  className="speaker-popover-error-icon"
+                />
+                <span
+                  className="speaker-popover-error-text"
+                  title={errorState.message}
+                >
+                  {errorState.message}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="speaker-popover-retry-btn"
+                disabled={busy}
+                onClick={() => void handleRetry()}
+              >
+                重试
+              </button>
+            </div>
+          )}
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }

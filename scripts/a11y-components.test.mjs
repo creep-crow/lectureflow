@@ -7,12 +7,14 @@ import ts from "typescript";
 
 const reactUrl = import.meta.resolve("react");
 const lucideUrl = import.meta.resolve("lucide-react");
+const radixUrl = import.meta.resolve("radix-ui");
 
 async function compileTsxToDataUrl(relativePath, extraReplacements = []) {
   let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
   source = source.replace(/^"use client";\s*/m, "");
   source = source.replaceAll('"react"', JSON.stringify(reactUrl));
   source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  source = source.replaceAll('"radix-ui"', JSON.stringify(radixUrl));
   for (const [pattern, replacement] of extraReplacements) {
     source = source.replaceAll(pattern, replacement);
   }
@@ -23,7 +25,10 @@ async function compileTsxToDataUrl(relativePath, extraReplacements = []) {
       jsx: ts.JsxEmit.React,
     },
   }).outputText;
-  const wrapped = `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
+  const hasReactBinding = /\bimport\s+(?:\*\s+as\s+)?React\b/.test(compiled);
+  const wrapped = hasReactBinding
+    ? compiled
+    : `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
   return (
     "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64")
   );
@@ -83,9 +88,19 @@ const segmentEditStubUrl =
   Buffer.from(
     "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
   ).toString("base64");
+const cnStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function cn(...inputs) { return inputs.filter(Boolean).join(' '); }",
+  ).toString("base64");
+const popoverDataUrl = await compileTsxToDataUrl(
+  "../components/ui/popover.tsx",
+  [["@/lib/utils", cnStubUrl]],
+);
 const bilingualRowDataUrl = await compileTsxToDataUrl(
   "../components/bilingual-transcript-row.tsx",
   [
+    ["@/components/ui/popover", popoverDataUrl],
     ["@/lib/classroom-types", classroomTypesDataUrl],
     ["@/lib/transcript-search", transcriptSearchDataUrl],
     ["@/lib/segment-edit", segmentEditStubUrl],
@@ -1361,3 +1376,121 @@ test("TranscriptList renders alert and preserves draft when activeEdit targets a
   );
   assert.doesNotMatch(inlineHtml, /segment-edit-orphan-banner/);
 });
+
+test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision config, focus outlines, and inline error recovery", async () => {
+  const attributedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: {
+        id: "seg-speaker-1",
+        offset_ms: 102000,
+        english: "Is it because the non-linearity makes MSE non-convex?",
+        chinese: "是因为非线性会导致均方误差变成非凸函数吗？",
+        speaker: "speaker_2",
+      },
+      showTranslation: true,
+      variant: "archive",
+      speakerEditable: true,
+      speakerLabels: { speaker_1: "Prof. Lin" },
+      availableSpeakers: ["speaker_1", "speaker_2"],
+      onAssignSpeaker: async () => {},
+      onRenameSpeaker: async () => {},
+    }),
+  );
+  assert.match(attributedHtml, /data-slot="popover-trigger"/);
+  assert.match(attributedHtml, /aria-haspopup="dialog"/);
+  assert.match(attributedHtml, /aria-expanded="false"/);
+  assert.match(attributedHtml, /class="speaker-badge is-speaker-1 is-interactive"/);
+  assert.match(attributedHtml, />Speaker 2<\/button>/);
+
+  const unattributedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: {
+        id: "seg-speaker-2",
+        offset_ms: 110000,
+        english: "Unattributed sentence.",
+        chinese: "未分配发言人的句子。",
+      },
+      showTranslation: true,
+      variant: "live",
+      speakerEditable: true,
+      onAssignSpeaker: async () => {},
+      onRenameSpeaker: async () => {},
+    }),
+  );
+  assert.match(unattributedHtml, /class="speaker-add-trigger"/);
+  assert.match(unattributedHtml, /aria-haspopup="dialog"/);
+  assert.match(unattributedHtml, /aria-expanded="false"/);
+
+  const [rowSource, popoverSource, cssSource, recordsSource, hookSource] =
+    await Promise.all([
+      readFile(
+        new URL("../components/bilingual-transcript-row.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(
+        new URL("../components/ui/popover.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+      readFile(
+        new URL("../app/records/[id]/page.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(
+        new URL("../hooks/use-classroom.ts", import.meta.url),
+        "utf8",
+      ),
+    ]);
+
+  // Shared Radix Popover wrapper portals content.
+  assert.match(popoverSource, /Popover as PopoverPrimitive/);
+  assert.match(popoverSource, /<PopoverPrimitive\.Portal>/);
+
+  // SpeakerBadgeControl configures collision-aware portaled PopoverContent with blur guard.
+  assert.match(rowSource, /<PopoverContent[\s\S]*?side="bottom"/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?align="start"/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?sideOffset=\{6\}/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?collisionPadding=\{8\}/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?avoidCollisions=\{true\}/);
+  assert.match(
+    rowSource,
+    /<PopoverContent[\s\S]*?data-segment-edit-control="true"/,
+  );
+  assert.doesNotMatch(rowSource, /document\.addEventListener\("mousedown"/);
+  assert.match(rowSource, /className="speaker-popover-error" role="alert"/);
+  assert.match(rowSource, /className="speaker-popover-retry-btn"/);
+
+  // CSS removes inline absolute positioning from .speaker-popover and adds focus-visible rings.
+  const popoverCssBlock = cssSource.match(/\.speaker-popover\s*\{[^}]*\}/);
+  assert.ok(popoverCssBlock, "Expected .speaker-popover CSS rule");
+  assert.doesNotMatch(popoverCssBlock[0], /position:\s*absolute/);
+  assert.doesNotMatch(popoverCssBlock[0], /top:\s*calc/);
+  for (const selector of [
+    ".speaker-add-trigger:focus-visible",
+    ".speaker-popover-option:focus-visible",
+    ".speaker-popover-action-btn:focus-visible",
+    ".speaker-rename-submit:focus-visible",
+    ".speaker-popover-retry-btn:focus-visible",
+  ]) {
+    assert.ok(
+      cssSource.includes(selector),
+      `Expected ${selector} outline rule in app/globals.css`,
+    );
+  }
+
+  // Archive and live speaker save handlers propagate errors after rollback + reporting.
+  assert.match(recordsSource, /setError\(toRecoveryError\(e\)\);\s*throw e;\s*\}\s*finally/);
+  assert.match(
+    recordsSource,
+    /setError\(toRecoveryError\(e\)\);\s*throw e;\s*\}\s*\},\s*\[data,\s*syncNotesFromServer\]/,
+  );
+  assert.match(
+    hookSource,
+    /report\(e\);\s*throw e;\s*\}\s*\},\s*\[\s*advanceLocalSegmentsRevision/,
+  );
+  assert.match(
+    hookSource,
+    /report\(e\);\s*throw e;\s*\}\s*\},\s*\[demo,\s*report,\s*syncNotesFromServer\]/,
+  );
+});
+
