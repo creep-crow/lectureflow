@@ -3,6 +3,7 @@ import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AudioLines,
+  Bookmark,
   Mic,
   Settings2,
   Download,
@@ -33,7 +34,9 @@ import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -80,9 +83,10 @@ import {
 } from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
-import type { Segment } from "@/lib/classroom-types";
+import type { Classroom, Folder, Segment } from "@/lib/classroom-types";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import {
+  api,
   downloadClassroom,
   isAuthRecoveryError,
   isCompleteDurableBackupOptions,
@@ -118,6 +122,8 @@ export default function Home() {
       markBackupExported?: () => void;
     }>({ sessionKey: null, data: null }),
     [newOpen, setNewOpen] = useState(false),
+    [folders, setFolders] = useState<Folder[]>([]),
+    [newFolderId, setNewFolderId] = useState(""),
     [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
     [translation, setTranslation] = useState(true),
@@ -601,6 +607,31 @@ export default function Home() {
   useEffect(() => {
     handleTimestampJumpRef.current = handleTimestampJump;
   });
+  const bookmarkedSegments = useMemo(
+    () => c.segments.filter((seg) => Boolean(seg.bookmarked)),
+    [c.segments],
+  );
+  const latestSegment =
+    c.segments.length > 0 ? c.segments[c.segments.length - 1] : null;
+  const segmentsRef = useRef(c.segments);
+  useEffect(() => {
+    segmentsRef.current = c.segments;
+  }, [c.segments]);
+  const { getCurrentElapsedMs } = c;
+  const getCurrentNotesTimestampMs = useCallback((): number | null => {
+    const elapsed = getCurrentElapsedMs();
+    if (elapsed > 0) return elapsed;
+    const currentSegments = segmentsRef.current;
+    return currentSegments.length > 0
+      ? currentSegments[currentSegments.length - 1].offset_ms
+      : 0;
+  }, [getCurrentElapsedMs]);
+  const handleNotesBookmarkClick = useCallback(
+    (segment: { id: string; offset_ms: number }) => {
+      handleTimestampJumpRef.current(segment.offset_ms);
+    },
+    [],
+  );
   const onSummaryTimestampClick = useCallback((offsetMs: number) => {
     handleTimestampJumpRef.current(offsetMs);
   }, []);
@@ -662,11 +693,41 @@ export default function Home() {
       });
     }
   }
+  const groupedClassrooms = useMemo(() => {
+    const byFolder = new Map<
+      string,
+      { id: string; name: string; items: Classroom[] }
+    >();
+    const unfiled: Classroom[] = [];
+    for (const item of c.classrooms) {
+      if (item.folder_id && item.folder_name) {
+        const existing = byFolder.get(item.folder_id);
+        if (existing) {
+          existing.items.push(item);
+        } else {
+          byFolder.set(item.folder_id, {
+            id: item.folder_id,
+            name: item.folder_name,
+            items: [item],
+          });
+        }
+      } else {
+        unfiled.push(item);
+      }
+    }
+    const groups = [...byFolder.values()].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    );
+    return { groups, unfiled };
+  }, [c.classrooms]);
   function openNewClassroom() {
     if (hasActiveEdit()) {
       c.setError(segmentEditGuardMessage);
       return;
     }
+    void api<{ folders: Folder[] }>("/api/folders")
+      .then((res) => setFolders(res.folders))
+      .catch(() => {});
     setNewOpen(true);
   }
   async function create() {
@@ -686,9 +747,10 @@ export default function Home() {
       return;
     }
     try {
-      await c.newClassroom(title.trim());
+      await c.newClassroom(title.trim(), newFolderId || null);
       setNewOpen(false);
       setTitle("");
+      setNewFolderId("");
     } catch (e) {
       if (c.hasPendingNotes()) {
         revealNotesPanel();
@@ -1057,11 +1119,26 @@ export default function Home() {
                         Introduction to Machine Learning · 演示
                       </SelectItem>
                     )}
-                    {c.classrooms.map((x) => (
-                      <SelectItem key={x.id} value={x.id}>
-                        {x.title}
-                      </SelectItem>
+                    {groupedClassrooms.groups.map((group) => (
+                      <SelectGroup key={group.id}>
+                        <SelectLabel>{group.name}</SelectLabel>
+                        {group.items.map((x) => (
+                          <SelectItem key={x.id} value={x.id}>
+                            {x.title}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                     ))}
+                    {groupedClassrooms.unfiled.length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>未归类</SelectLabel>
+                        {groupedClassrooms.unfiled.map((x) => (
+                          <SelectItem key={x.id} value={x.id}>
+                            {x.title}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
                   </SelectContent>
                 </Select>
               ) : (
@@ -1229,6 +1306,35 @@ export default function Home() {
                       }[c.status]}
               </LiveStatusRegion>
               <div className="transcript-toolbar-actions">
+                {latestSegment && (Boolean(c.current) || c.demo) && (
+                  <button
+                    type="button"
+                    className={
+                      latestSegment.bookmarked
+                        ? "toolbar-inline-btn quick-bookmark-btn is-bookmarked"
+                        : "toolbar-inline-btn quick-bookmark-btn"
+                    }
+                    aria-pressed={Boolean(latestSegment.bookmarked)}
+                    title={
+                      latestSegment.bookmarked
+                        ? "取消收藏最新转写片段"
+                        : "一键收藏最新转写片段"
+                    }
+                    onClick={() =>
+                      void c.toggleSegmentBookmark(
+                        latestSegment,
+                        !latestSegment.bookmarked,
+                      )
+                    }
+                  >
+                    <Bookmark
+                      size={12}
+                      aria-hidden="true"
+                      fill={latestSegment.bookmarked ? "currentColor" : "none"}
+                    />
+                    {latestSegment.bookmarked ? "已收藏最新" : "收藏最新"}
+                  </button>
+                )}
                 {geminiKeyRecovery && !c.captureAlert && (
                   <button
                     type="button"
@@ -1285,6 +1391,8 @@ export default function Home() {
                       speakerEditable={Boolean(c.current) || c.demo}
                       onAssignSpeaker={c.assignSegmentSpeaker}
                       onRenameSpeaker={c.renameSpeakerLabel}
+                      bookmarkable={Boolean(c.current) || c.demo}
+                      onToggleBookmark={c.toggleSegmentBookmark}
                     />
                   ) : (
                     <div className="empty-class">
@@ -1765,6 +1873,9 @@ export default function Home() {
                     onDiscard={c.discardNotes}
                     onExport={() => void c.exportClassroom()}
                     exporting={c.exporting}
+                    getCurrentTimestampMs={getCurrentNotesTimestampMs}
+                    bookmarkedSegments={bookmarkedSegments}
+                    onBookmarkClick={handleNotesBookmarkClick}
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (
@@ -1980,6 +2091,23 @@ export default function Home() {
                 onChange={(e) => setTitle(e.target.value)}
               />
             </label>
+            {folders.length > 0 && (
+              <label className="field">
+                所属课程（可选）
+                <select
+                  className="field-select"
+                  value={newFolderId}
+                  onChange={(e) => setNewFolderId(e.target.value)}
+                >
+                  <option value="">未归类</option>
+                  {folders.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {folder.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <button
               className="primary-btn create-btn"
               disabled={!title.trim() || locked}

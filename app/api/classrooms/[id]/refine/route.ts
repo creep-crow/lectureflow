@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
 import { refineTranslations } from "@/lib/classroom-store";
+import { SPEAKER_ID_RE } from "@/lib/classroom-types";
 const schema = z
   .object({
     expected: z
@@ -11,6 +12,7 @@ const schema = z
             english: z.string().max(12000),
             chinese: z.string().max(16000),
             translation_group: z.array(identifier).max(20).default([]),
+            speaker: z.string().regex(SPEAKER_ID_RE).nullable().optional(),
           })
           .strict(),
       )

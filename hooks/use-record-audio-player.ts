@@ -1095,6 +1095,11 @@ export function useRecordAudioPlayer({
     ],
   );
 
+  const getCurrentTimelineMs = useCallback((): number | null => {
+    if (!hasAudio) return null;
+    return activeTimelineMsRef.current ?? currentAudioMsRef.current;
+  }, [hasAudio]);
+
   return {
     audioLoaded,
     hasAudio,
@@ -1105,6 +1110,7 @@ export function useRecordAudioPlayer({
     durationMs,
     playbackRate,
     activeAudioSegmentId: hasAudio ? activeAudioSegmentId : null,
+    getCurrentTimelineMs,
     deleting,
     attaching,
     warning,

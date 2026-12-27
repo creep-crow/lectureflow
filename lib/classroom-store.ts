@@ -1,8 +1,14 @@
 import { db, HttpError } from "./server";
 import {
   SPEAKER_ID_RE,
+  UNFILED_FOLDER_ID,
+  parseClassroomTagsJson,
+  sanitizeClassroomTag,
+  sanitizeClassroomTags,
+  sanitizeFolderName,
   type Classroom,
   type ClassroomRecord,
+  type Folder,
   type SearchMatchSnippet,
   type SearchMatchSource,
   type SearchScope,
@@ -22,6 +28,14 @@ const MAX_SNIPPETS_PER_CLASSROOM = 3;
 const MAX_SNIPPET_LENGTH = 140;
 const MAX_SPEAKER_LABEL_LENGTH = 60;
 const MAX_SPEAKER_LABELS_COUNT = 50;
+const MAX_TAG_SCAN_CLASSROOMS = 2000;
+const FOLDER_MIGRATION_REQUIRED_MESSAGE =
+  "数据库尚未完成课程文件夹与标签迁移，请先执行最新数据库迁移后再使用该功能。";
+
+function isUniqueConstraintError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /UNIQUE constraint failed/i.test(msg);
+}
 
 function sanitizeSpeakerDisplayName(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -54,11 +68,28 @@ function parseSpeakerLabelsJson(raw: unknown): Record<string, string> {
   }
 }
 
-type RawClassroom = Omit<Classroom, "speaker_labels"> & {
+type RawClassroom = Omit<Classroom, "speaker_labels" | "tags"> & {
   speaker_labels?: string | Record<string, string> | null;
+  folder_id?: string | null;
+  folder_name?: string | null;
+  tags?: string | string[] | null;
+};
+
+type RawClassroomRecord = Omit<ClassroomRecord, "speaker_labels" | "tags"> & {
+  speaker_labels?: string | Record<string, string> | null;
+  folder_id?: string | null;
+  folder_name?: string | null;
+  tags?: string | string[] | null;
+};
+
+export type ClassroomFilterOptions = {
+  folderId?: string;
+  tag?: string;
 };
 
 const legacyNoSpeakerColumns = new WeakSet<object>();
+const legacyNoFolderSchema = new WeakSet<object>();
+const legacyNoBookmarkedColumn = new WeakSet<object>();
 const legacyNoSpeakerLabelsRevision = new WeakSet<object>();
 
 function isMissingSpeakerColumnError(error: unknown): boolean {
@@ -66,6 +97,20 @@ function isMissingSpeakerColumnError(error: unknown): boolean {
   return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
     msg,
   );
+}
+
+function isMissingFolderSchemaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return (
+    /no such table:\s*(?:main\.)?folders\b/i.test(msg) ||
+    /no such column:\s*(?:[a-z_]+\.)?(?:folder_id|tags)\b/i.test(msg) ||
+    /has no column named\s+(?:folder_id|tags)\b/i.test(msg)
+  );
+}
+
+function isMissingBookmarkedColumnError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /no such column:\s*(?:[a-z_]+\.)?bookmarked\b/i.test(msg);
 }
 
 function isMissingSpeakerLabelsRevisionColumnError(error: unknown): boolean {
@@ -91,6 +136,42 @@ async function withSpeakerColumnsFallback<T>(
   }
 }
 
+async function withFolderSchemaFallback<T>(
+  d1: D1Database,
+  fn: (withFolders: boolean) => Promise<T>,
+): Promise<T> {
+  if (legacyNoFolderSchema.has(d1 as unknown as object)) {
+    return fn(false);
+  }
+  try {
+    return await fn(true);
+  } catch (error) {
+    if (isMissingFolderSchemaError(error)) {
+      legacyNoFolderSchema.add(d1 as unknown as object);
+      return fn(false);
+    }
+    throw error;
+  }
+}
+
+async function withBookmarkedColumnFallback<T>(
+  d1: D1Database,
+  fn: (withBookmarked: boolean) => Promise<T>,
+): Promise<T> {
+  if (legacyNoBookmarkedColumn.has(d1 as unknown as object)) {
+    return fn(false);
+  }
+  try {
+    return await fn(true);
+  } catch (error) {
+    if (isMissingBookmarkedColumnError(error)) {
+      legacyNoBookmarkedColumn.add(d1 as unknown as object);
+      return fn(false);
+    }
+    throw error;
+  }
+}
+
 async function withSpeakerLabelsRevisionFallback<T>(
   d1: D1Database,
   fn: (withSpeakerLabelsRevision: boolean) => Promise<T>,
@@ -109,20 +190,40 @@ async function withSpeakerLabelsRevisionFallback<T>(
   }
 }
 
-function classroomSelectColumns(
-  withSpeakers: boolean,
-  withSpeakerLabelsRevision = true,
-): string {
-  const cols = ["id", "title", "created_at", "notes"];
-  if (withSpeakers) cols.push("speaker_labels");
-  if (withSpeakerLabelsRevision) cols.push("speaker_labels_revision");
-  cols.push("revision", "segments_revision");
+export type ClassroomSelectColumnsOptions = {
+  withSpeakers: boolean;
+  withSpeakerLabelsRevision?: boolean;
+  withFolders?: boolean;
+  alias?: string;
+};
+
+export function classroomSelectColumns({
+  withSpeakers,
+  withSpeakerLabelsRevision = false,
+  withFolders = false,
+  alias = "",
+}: ClassroomSelectColumnsOptions): string {
+  const p = alias ? `${alias}.` : "";
+  const cols = [
+    `${p}id`,
+    `${p}title`,
+    `${p}created_at`,
+    `${p}notes`,
+    ...(withSpeakers ? [`${p}speaker_labels`] : []),
+    ...(withSpeakerLabelsRevision ? [`${p}speaker_labels_revision`] : []),
+    ...(withFolders
+      ? [`${p}folder_id`, "f.name AS folder_name", `${p}tags`]
+      : []),
+    `${p}revision`,
+    `${p}segments_revision`,
+  ];
   return cols.join(",");
 }
 
 function segmentSelectColumns(
   withSpeakers: boolean,
   includeManuallyEdited = false,
+  withBookmarked = false,
 ): string {
   const cols = [
     "seq",
@@ -134,6 +235,7 @@ function segmentSelectColumns(
   ];
   if (withSpeakers) cols.push("speaker");
   if (includeManuallyEdited) cols.push("manually_edited");
+  if (withBookmarked) cols.push("bookmarked");
   return cols.join(",");
 }
 
@@ -147,12 +249,69 @@ function parseClassroomRow(row: RawClassroom): Classroom {
     ...(row.speaker_labels_revision !== undefined
       ? { speaker_labels_revision: row.speaker_labels_revision }
       : {}),
+    folder_id: row.folder_id ?? null,
+    folder_name: row.folder_name ?? null,
+    tags: parseClassroomTagsJson(row.tags),
     revision: row.revision,
     ...(row.segments_revision !== undefined
       ? { segments_revision: row.segments_revision }
       : {}),
     ...(row.deleted_at !== undefined ? { deleted_at: row.deleted_at } : {}),
   };
+}
+
+function parseClassroomRecordRow(row: RawClassroomRecord): ClassroomRecord {
+  const { speaker_labels: _sl, tags, folder_id, folder_name, ...rest } = row;
+  void _sl;
+  return {
+    ...(rest as Omit<ClassroomRecord, "tags" | "folder_id" | "folder_name">),
+    folder_id: folder_id ?? null,
+    folder_name: folder_name ?? null,
+    tags: parseClassroomTagsJson(tags),
+  };
+}
+
+function buildClassroomFilterSql(
+  alias: string,
+  filters: ClassroomFilterOptions,
+  withFolders: boolean,
+): { sql: string; params: string[] } {
+  const folderId = (filters.folderId ?? "").trim();
+  const cleanTag = sanitizeClassroomTag(filters.tag ?? "");
+  if (!withFolders) {
+    if ((folderId && folderId !== UNFILED_FOLDER_ID) || cleanTag) {
+      return { sql: " AND 1=0", params: [] };
+    }
+    return { sql: "", params: [] };
+  }
+  let sql = "";
+  const params: string[] = [];
+  if (folderId === UNFILED_FOLDER_ID) {
+    sql += ` AND ${alias}.folder_id IS NULL`;
+  } else if (folderId) {
+    sql += ` AND ${alias}.folder_id = ?`;
+    params.push(folderId);
+  }
+  if (cleanTag) {
+    sql += ` AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${alias}.tags) AND json_type(${alias}.tags)='array' THEN ${alias}.tags ELSE '[]' END) WHERE LOWER(value) = LOWER(?))`;
+    params.push(cleanTag);
+  }
+  return { sql, params };
+}
+
+function extractSortedUniqueTags(
+  rows: readonly { tags: string | null }[],
+): string[] {
+  const byLower = new Map<string, string>();
+  for (const row of rows) {
+    for (const tag of parseClassroomTagsJson(row.tags)) {
+      const key = tag.toLowerCase();
+      if (!byLower.has(key)) byLower.set(key, tag);
+    }
+  }
+  return [...byLower.values()].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: "base" }),
+  );
 }
 
 function normalizeSpeakerInput(raw: unknown): string | null {
@@ -917,134 +1076,148 @@ async function searchClassroomsFts(
   query: string,
   offset: number,
   scope: SearchScope,
+  filters: ClassroomFilterOptions = {},
 ) {
-  const ftsPhrase = escapeFtsPhrase(query);
-  const sources = scopeToSources(scope);
-  const sourcePlaceholders = sources.map(() => "?").join(",");
-  const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
-  const orderDate = trash ? "c.deleted_at" : "c.created_at";
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    const ftsPhrase = escapeFtsPhrase(query);
+    const sources = scopeToSources(scope);
+    const sourcePlaceholders = sources.map(() => "?").join(",");
+    const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
+    const orderDate = trash ? "c.deleted_at" : "c.created_at";
+    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
+    const folderColsRanked = withFolders
+      ? ",c.folder_id,f.name AS folder_name,c.tags"
+      : "";
+    const folderColsSelect = withFolders ? ",folder_id,folder_name,tags" : "";
+    const folderJoin = withFolders
+      ? "LEFT JOIN folders AS f ON f.id = c.folder_id AND f.owner = c.owner"
+      : "";
 
-  const countStmt = d1
-    .prepare(
-      `SELECT COUNT(DISTINCT c.id) AS n
-      FROM classroom_search_fts
-      JOIN classrooms AS c
-        ON c.id = classroom_search_fts.classroom_id AND c.owner = classroom_search_fts.owner
-      WHERE classroom_search_fts MATCH ?
-        AND classroom_search_fts.owner = ?
-        AND ${deletedCond}
-        AND classroom_search_fts.source_type IN (${sourcePlaceholders})`,
-    )
-    .bind(ftsPhrase, owner, ...sources);
-
-  const pageStmt = d1
-    .prepare(
-      `WITH fts_hits AS MATERIALIZED (
-        SELECT
-          classroom_id,
-          owner,
-          source_type,
-          bm25(classroom_search_fts) AS score
-        FROM classroom_search_fts
-        WHERE classroom_search_fts MATCH ?
-          AND owner = ?
-          AND source_type IN (${sourcePlaceholders})
-      ),
-      ranked AS (
-        SELECT
-          c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,
-          (length(c.notes)>0) AS has_notes,
-          COUNT(*) AS match_count,
-          SUM(
-            fts_hits.score * CASE fts_hits.source_type
-              WHEN 'title' THEN 3.0
-              WHEN 'notes' THEN 1.5
-              WHEN 'summary' THEN 1.3
-              ELSE 1.0
-            END
-          ) AS rank_score
-        FROM fts_hits
-        JOIN classrooms AS c
-          ON c.id = fts_hits.classroom_id AND c.owner = fts_hits.owner
-        WHERE ${deletedCond}
-        GROUP BY c.id
-        ORDER BY rank_score ASC, ${orderDate} DESC, c.id DESC
-        LIMIT 30 OFFSET ?
-      )
-      SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,match_count,
-        (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
-        (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
-        (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
-      FROM ranked`,
-    )
-    .bind(ftsPhrase, owner, ...sources, offset);
-
-  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
-  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
-  const rawClassrooms = rowsResult.results as ClassroomRecord[];
-  if (!rawClassrooms.length) {
-    return {
-      classrooms: rawClassrooms,
-      total,
-      nextOffset: null,
-    };
-  }
-
-  const ids = rawClassrooms.map((c) => c.id);
-  const idPlaceholders = ids.map(() => "?").join(",");
-  const snippetRows = (
-    await d1
+    const countStmt = d1
       .prepare(
-        `WITH matched AS MATERIALIZED (
+        `SELECT COUNT(DISTINCT c.id) AS n
+        FROM classroom_search_fts
+        JOIN classrooms AS c
+          ON c.id = classroom_search_fts.classroom_id AND c.owner = classroom_search_fts.owner
+        WHERE classroom_search_fts MATCH ?
+          AND classroom_search_fts.owner = ?
+          AND ${deletedCond}
+          AND classroom_search_fts.source_type IN (${sourcePlaceholders})${extraFilter.sql}`,
+      )
+      .bind(ftsPhrase, owner, ...sources, ...extraFilter.params);
+
+    const pageStmt = d1
+      .prepare(
+        `WITH fts_hits AS MATERIALIZED (
           SELECT
             classroom_id,
+            owner,
             source_type,
-            offset_ms,
-            content,
             bm25(classroom_search_fts) AS score
           FROM classroom_search_fts
           WHERE classroom_search_fts MATCH ?
             AND owner = ?
-            AND classroom_id IN (${idPlaceholders})
             AND source_type IN (${sourcePlaceholders})
         ),
-        numbered AS (
+        ranked AS (
           SELECT
-            classroom_id,
-            source_type,
-            offset_ms,
-            content,
-            ROW_NUMBER() OVER (
-              PARTITION BY classroom_id
-              ORDER BY
-                CASE source_type
-                  WHEN 'english' THEN 1
-                  WHEN 'chinese' THEN 2
-                  WHEN 'notes' THEN 3
-                  WHEN 'summary' THEN 4
-                  ELSE 5
-                END ASC,
-                score ASC,
-                COALESCE(offset_ms, 0) ASC
-            ) AS rn
-          FROM matched
+            c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsRanked},
+            (length(c.notes)>0) AS has_notes,
+            COUNT(*) AS match_count,
+            SUM(
+              fts_hits.score * CASE fts_hits.source_type
+                WHEN 'title' THEN 3.0
+                WHEN 'notes' THEN 1.5
+                WHEN 'summary' THEN 1.3
+                ELSE 1.0
+              END
+            ) AS rank_score
+          FROM fts_hits
+          JOIN classrooms AS c
+            ON c.id = fts_hits.classroom_id AND c.owner = fts_hits.owner
+          ${folderJoin}
+          WHERE ${deletedCond}${extraFilter.sql}
+          GROUP BY c.id
+          ORDER BY rank_score ASC, ${orderDate} DESC, c.id DESC
+          LIMIT 30 OFFSET ?
         )
-        SELECT classroom_id,source_type,offset_ms,content
-        FROM numbered
-        WHERE rn <= ?
-        ORDER BY classroom_id, rn`,
+        SELECT id,title,created_at,revision,segments_revision,deleted_at${folderColsSelect},has_notes,match_count,
+          (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
+          (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
+          (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
+        FROM ranked`,
       )
-      .bind(ftsPhrase, owner, ...ids, ...sources, MAX_SNIPPETS_PER_CLASSROOM)
-      .all<SnippetRow>()
-  ).results;
+      .bind(ftsPhrase, owner, ...sources, ...extraFilter.params, offset);
 
-  const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
-  return {
-    classrooms,
-    total,
-    nextOffset:
-      offset + classrooms.length < total ? offset + classrooms.length : null,
-  };
+    const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+    const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+    const rawClassrooms = (rowsResult.results as RawClassroomRecord[]).map(
+      parseClassroomRecordRow,
+    );
+    if (!rawClassrooms.length) {
+      return {
+        classrooms: rawClassrooms,
+        total,
+        nextOffset: null,
+      };
+    }
+
+    const ids = rawClassrooms.map((c) => c.id);
+    const idPlaceholders = ids.map(() => "?").join(",");
+    const snippetRows = (
+      await d1
+        .prepare(
+          `WITH matched AS MATERIALIZED (
+            SELECT
+              classroom_id,
+              source_type,
+              offset_ms,
+              content,
+              bm25(classroom_search_fts) AS score
+            FROM classroom_search_fts
+            WHERE classroom_search_fts MATCH ?
+              AND owner = ?
+              AND classroom_id IN (${idPlaceholders})
+              AND source_type IN (${sourcePlaceholders})
+          ),
+          numbered AS (
+            SELECT
+              classroom_id,
+              source_type,
+              offset_ms,
+              content,
+              ROW_NUMBER() OVER (
+                PARTITION BY classroom_id
+                ORDER BY
+                  CASE source_type
+                    WHEN 'english' THEN 1
+                    WHEN 'chinese' THEN 2
+                    WHEN 'notes' THEN 3
+                    WHEN 'summary' THEN 4
+                    ELSE 5
+                  END ASC,
+                  score ASC,
+                  COALESCE(offset_ms, 0) ASC
+              ) AS rn
+            FROM matched
+          )
+          SELECT classroom_id,source_type,offset_ms,content
+          FROM numbered
+          WHERE rn <= ?
+          ORDER BY classroom_id, rn`,
+        )
+        .bind(ftsPhrase, owner, ...ids, ...sources, MAX_SNIPPETS_PER_CLASSROOM)
+        .all<SnippetRow>()
+    ).results;
+
+    const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
+    return {
+      classrooms,
+      total,
+      nextOffset:
+        offset + classrooms.length < total ? offset + classrooms.length : null,
+    };
+  });
 }
 
 async function searchClassroomsLike(
@@ -1054,254 +1227,270 @@ async function searchClassroomsLike(
   query: string,
   offset: number,
   scope: SearchScope,
+  filters: ClassroomFilterOptions = {},
 ) {
-  const pattern = escapeLikePattern(query);
-  const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
-  const orderDate = trash ? "c.deleted_at" : "c.created_at";
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    const pattern = escapeLikePattern(query);
+    const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
+    const orderDate = trash ? "c.deleted_at" : "c.created_at";
+    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
+    const folderColsRanked = withFolders
+      ? ",c.folder_id,f.name AS folder_name,c.tags"
+      : "";
+    const folderColsSelect = withFolders
+      ? ",r.folder_id,r.folder_name,r.tags"
+      : "";
+    const folderJoin = withFolders
+      ? "LEFT JOIN folders AS f ON f.id = c.folder_id AND f.owner = c.owner"
+      : "";
 
-  const branches: string[] = [];
-  const branchParams: (string | number)[] = [];
+    const branches: string[] = [];
+    const branchParams: (string | number)[] = [];
 
-  if (scope === "all") {
-    branches.push(
-      `SELECT c.id AS classroom_id, 'title' AS source_type, NULL AS offset_ms, c.title AS content, 3.0 AS weight, 5 AS source_order
-      FROM classrooms AS c
-      WHERE c.owner=? AND ${deletedCond} AND c.title LIKE ? ESCAPE '\\'`,
-    );
-    branchParams.push(owner, pattern);
-  }
-  if (scope === "all" || scope === "notes") {
-    branches.push(
-      `SELECT c.id AS classroom_id, 'notes' AS source_type, NULL AS offset_ms, c.notes AS content, 1.5 AS weight, 3 AS source_order
-      FROM classrooms AS c
-      WHERE c.owner=? AND ${deletedCond} AND length(trim(c.notes))>0 AND c.notes LIKE ? ESCAPE '\\'`,
-    );
-    branchParams.push(owner, pattern);
-  }
-  if (scope === "all" || scope === "transcript") {
-    branches.push(
-      `SELECT s.classroom_id AS classroom_id, 'english' AS source_type, s.offset_ms AS offset_ms, s.english AS content, 1.0 AS weight, 1 AS source_order
-      FROM segments AS s
-      JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
-      WHERE s.owner=? AND ${deletedCond} AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0 AND s.english LIKE ? ESCAPE '\\'`,
-    );
-    branchParams.push(owner, pattern);
-
-    const compactPattern = escapeLikePattern(query.replace(/ /g, ""));
-    const candidateGroups = (
-      await d1
-        .prepare(
-          `SELECT
-            s.classroom_id,
-            COALESCE(MIN(CASE WHEN s.id = s.translation_anchor_id THEN s.offset_ms END), MIN(s.offset_ms)) AS offset_ms,
-            json_group_array(s.english ORDER BY s.seq) AS parts_json
-          FROM segments AS s
-          JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
-          WHERE s.owner=? AND ${deletedCond} AND s.translation_anchor_id IS NOT NULL AND length(trim(s.english))>0
-          GROUP BY s.classroom_id, s.translation_anchor_id
-          HAVING replace(group_concat(s.english, '' ORDER BY s.seq), ' ', '') LIKE ? ESCAPE '\\'`,
-        )
-        .bind(owner, compactPattern)
-        .all<{
-          classroom_id: string;
-          offset_ms: number;
-          parts_json: string;
-        }>()
-    ).results;
-    const lowerQuery = query.toLowerCase();
-    const groupedEnglishHits: {
-      classroom_id: string;
-      offset_ms: number;
-      content: string;
-    }[] = [];
-    for (const group of candidateGroups) {
-      let parts: string[];
-      try {
-        parts = JSON.parse(group.parts_json) as string[];
-      } catch {
-        continue;
-      }
-      const content = joinEnglishFragments(parts);
-      if (content.toLowerCase().includes(lowerQuery)) {
-        groupedEnglishHits.push({
-          classroom_id: group.classroom_id,
-          offset_ms: Number(group.offset_ms),
-          content,
-        });
-      }
-    }
-    if (groupedEnglishHits.length > 0) {
+    if (scope === "all") {
       branches.push(
-        `SELECT
-          json_extract(value, '$.classroom_id') AS classroom_id,
-          'english' AS source_type,
-          json_extract(value, '$.offset_ms') AS offset_ms,
-          json_extract(value, '$.content') AS content,
-          1.0 AS weight,
-          1 AS source_order
-        FROM json_each(?)`,
+        `SELECT c.id AS classroom_id, 'title' AS source_type, NULL AS offset_ms, c.title AS content, 3.0 AS weight, 5 AS source_order
+        FROM classrooms AS c
+        WHERE c.owner=? AND ${deletedCond}${extraFilter.sql} AND c.title LIKE ? ESCAPE '\\'`,
       );
-      branchParams.push(JSON.stringify(groupedEnglishHits));
+      branchParams.push(owner, ...extraFilter.params, pattern);
     }
+    if (scope === "all" || scope === "notes") {
+      branches.push(
+        `SELECT c.id AS classroom_id, 'notes' AS source_type, NULL AS offset_ms, c.notes AS content, 1.5 AS weight, 3 AS source_order
+        FROM classrooms AS c
+        WHERE c.owner=? AND ${deletedCond}${extraFilter.sql} AND length(trim(c.notes))>0 AND c.notes LIKE ? ESCAPE '\\'`,
+      );
+      branchParams.push(owner, ...extraFilter.params, pattern);
+    }
+    if (scope === "all" || scope === "transcript") {
+      branches.push(
+        `SELECT s.classroom_id AS classroom_id, 'english' AS source_type, s.offset_ms AS offset_ms, s.english AS content, 1.0 AS weight, 1 AS source_order
+        FROM segments AS s
+        JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+        WHERE s.owner=? AND ${deletedCond}${extraFilter.sql} AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0 AND s.english LIKE ? ESCAPE '\\'`,
+      );
+      branchParams.push(owner, ...extraFilter.params, pattern);
 
-    branches.push(
-      `SELECT s.classroom_id AS classroom_id, 'chinese' AS source_type, s.offset_ms AS offset_ms, s.chinese AS content, 1.0 AS weight, 2 AS source_order
-      FROM segments AS s
-      JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
-      WHERE s.owner=? AND ${deletedCond} AND (s.translation_anchor_id IS NULL OR s.translation_anchor_id = s.id) AND length(trim(s.chinese))>0 AND s.chinese LIKE ? ESCAPE '\\'`,
-    );
-    branchParams.push(owner, pattern);
-  }
-  if (scope === "all" || scope === "summary") {
-    branches.push(
-      `SELECT a.classroom_id AS classroom_id, 'summary' AS source_type, NULL AS offset_ms,
-        CASE
-          WHEN length(trim(a.title))>0 AND length(trim(a.content))>0 THEN a.title || char(10) || a.content
-          WHEN length(trim(a.content))>0 THEN a.content
-          ELSE a.title
-        END AS content,
-        1.3 AS weight, 4 AS source_order
-      FROM analyses AS a
-      JOIN classrooms AS c ON c.id=a.classroom_id AND c.owner=a.owner
-      WHERE a.owner=? AND ${deletedCond} AND (a.title LIKE ? ESCAPE '\\' OR a.content LIKE ? ESCAPE '\\')`,
-    );
-    branchParams.push(owner, pattern, pattern);
-  }
-
-  const hitsCte = branches.join("\nUNION ALL\n");
-  const rankedOrderDate = trash ? "r.deleted_at" : "r.created_at";
-
-  const searchStmt = d1
-    .prepare(
-      `WITH hits AS MATERIALIZED (
-        ${hitsCte}
-      ),
-      agg AS MATERIALIZED (
-        SELECT classroom_id, COUNT(*) AS match_count, SUM(weight) AS rank_score
-        FROM hits
-        GROUP BY classroom_id
-      ),
-      total_count AS (
-        SELECT COUNT(*) AS total FROM agg
-      ),
-      ranked AS MATERIALIZED (
-        SELECT
-          c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at,
-          (length(c.notes)>0) AS has_notes,
-          agg.match_count,
-          agg.rank_score
-        FROM agg
-        JOIN classrooms AS c ON c.id=agg.classroom_id AND c.owner=?
-        ORDER BY agg.rank_score DESC, ${orderDate} DESC, c.id DESC
-        LIMIT 30 OFFSET ?
-      ),
-      numbered_snippets AS (
-        SELECT
-          h.classroom_id,
-          h.source_type,
-          h.offset_ms,
-          h.content,
-          ROW_NUMBER() OVER (
-            PARTITION BY h.classroom_id
-            ORDER BY h.source_order ASC, COALESCE(h.offset_ms, 0) ASC
-          ) AS rn
-        FROM hits AS h
-        WHERE h.classroom_id IN (SELECT id FROM ranked)
-      ),
-      snippets_by_classroom AS (
-        SELECT
-          classroom_id,
-          json_group_array(
-            json_object(
-              'source_type', source_type,
-              'offset_ms', offset_ms,
-              'content', content
-            ) ORDER BY rn ASC
-          ) AS snippets_json
-        FROM numbered_snippets
-        WHERE rn <= ?
-        GROUP BY classroom_id
-      )
-      SELECT
-        tc.total AS total_count,
-        r.id,
-        r.title,
-        r.created_at,
-        r.revision,
-        r.segments_revision,
-        r.deleted_at,
-        r.has_notes,
-        r.match_count,
-        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM segments WHERE owner=r.owner AND classroom_id=r.id) END AS segment_count,
-        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM analyses WHERE owner=r.owner AND classroom_id=r.id) END AS analysis_count,
-        CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT substr(english,1,220) FROM segments WHERE owner=r.owner AND classroom_id=r.id ORDER BY seq LIMIT 1) END AS excerpt,
-        s.snippets_json
-      FROM total_count AS tc
-      LEFT JOIN ranked AS r ON 1=1
-      LEFT JOIN snippets_by_classroom AS s ON s.classroom_id = r.id
-      ORDER BY r.rank_score DESC, ${rankedOrderDate} DESC, r.id DESC`,
-    )
-    .bind(...branchParams, owner, offset, MAX_SNIPPETS_PER_CLASSROOM);
-
-  const [rowsResult] = await d1.batch([searchStmt]);
-  type LikeSearchRow = Omit<ClassroomRecord, "id"> & {
-    id: string | null;
-    total_count: number;
-    snippets_json: string | null;
-  };
-  const rows = rowsResult.results as LikeSearchRow[];
-  const total = Number(rows[0]?.total_count ?? 0);
-  if (!rows.length || rows[0].id === null) {
-    return {
-      classrooms: [] as ClassroomRecord[],
-      total,
-      nextOffset: null,
-    };
-  }
-
-  const rawClassrooms: ClassroomRecord[] = [];
-  const snippetRows: SnippetRow[] = [];
-  for (const row of rows) {
-    if (row.id === null) continue;
-    const {
-      total_count: _totalCount,
-      snippets_json: snippetsJson,
-      ...classroomFields
-    } = row;
-    void _totalCount;
-    rawClassrooms.push({
-      ...classroomFields,
-      id: row.id,
-    } as ClassroomRecord);
-    if (snippetsJson) {
-      let parsed: Array<{
-        source_type: SearchMatchSource;
-        offset_ms: number | null;
+      const compactPattern = escapeLikePattern(query.replace(/ /g, ""));
+      const candidateGroups = (
+        await d1
+          .prepare(
+            `SELECT
+              s.classroom_id,
+              COALESCE(MIN(CASE WHEN s.id = s.translation_anchor_id THEN s.offset_ms END), MIN(s.offset_ms)) AS offset_ms,
+              json_group_array(s.english ORDER BY s.seq) AS parts_json
+            FROM segments AS s
+            JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+            WHERE s.owner=? AND ${deletedCond}${extraFilter.sql} AND s.translation_anchor_id IS NOT NULL AND length(trim(s.english))>0
+            GROUP BY s.classroom_id, s.translation_anchor_id
+            HAVING replace(group_concat(s.english, '' ORDER BY s.seq), ' ', '') LIKE ? ESCAPE '\\'`,
+          )
+          .bind(owner, ...extraFilter.params, compactPattern)
+          .all<{
+            classroom_id: string;
+            offset_ms: number;
+            parts_json: string;
+          }>()
+      ).results;
+      const lowerQuery = query.toLowerCase();
+      const groupedEnglishHits: {
+        classroom_id: string;
+        offset_ms: number;
         content: string;
-      }>;
-      try {
-        parsed = JSON.parse(snippetsJson) as typeof parsed;
-      } catch {
-        continue;
+      }[] = [];
+      for (const group of candidateGroups) {
+        let parts: string[];
+        try {
+          parts = JSON.parse(group.parts_json) as string[];
+        } catch {
+          continue;
+        }
+        const content = joinEnglishFragments(parts);
+        if (content.toLowerCase().includes(lowerQuery)) {
+          groupedEnglishHits.push({
+            classroom_id: group.classroom_id,
+            offset_ms: Number(group.offset_ms),
+            content,
+          });
+        }
       }
-      for (const snippet of parsed) {
-        snippetRows.push({
-          classroom_id: row.id,
-          source_type: snippet.source_type,
-          offset_ms: snippet.offset_ms,
-          content: snippet.content,
-        });
+      if (groupedEnglishHits.length > 0) {
+        branches.push(
+          `SELECT
+            json_extract(value, '$.classroom_id') AS classroom_id,
+            'english' AS source_type,
+            json_extract(value, '$.offset_ms') AS offset_ms,
+            json_extract(value, '$.content') AS content,
+            1.0 AS weight,
+            1 AS source_order
+          FROM json_each(?)`,
+        );
+        branchParams.push(JSON.stringify(groupedEnglishHits));
+      }
+
+      branches.push(
+        `SELECT s.classroom_id AS classroom_id, 'chinese' AS source_type, s.offset_ms AS offset_ms, s.chinese AS content, 1.0 AS weight, 2 AS source_order
+        FROM segments AS s
+        JOIN classrooms AS c ON c.id=s.classroom_id AND c.owner=s.owner
+        WHERE s.owner=? AND ${deletedCond}${extraFilter.sql} AND (s.translation_anchor_id IS NULL OR s.translation_anchor_id = s.id) AND length(trim(s.chinese))>0 AND s.chinese LIKE ? ESCAPE '\\'`,
+      );
+      branchParams.push(owner, ...extraFilter.params, pattern);
+    }
+    if (scope === "all" || scope === "summary") {
+      branches.push(
+        `SELECT a.classroom_id AS classroom_id, 'summary' AS source_type, NULL AS offset_ms,
+          CASE
+            WHEN length(trim(a.title))>0 AND length(trim(a.content))>0 THEN a.title || char(10) || a.content
+            WHEN length(trim(a.content))>0 THEN a.content
+            ELSE a.title
+          END AS content,
+          1.3 AS weight, 4 AS source_order
+        FROM analyses AS a
+        JOIN classrooms AS c ON c.id=a.classroom_id AND c.owner=a.owner
+        WHERE a.owner=? AND ${deletedCond}${extraFilter.sql} AND (a.title LIKE ? ESCAPE '\\' OR a.content LIKE ? ESCAPE '\\')`,
+      );
+      branchParams.push(owner, ...extraFilter.params, pattern, pattern);
+    }
+
+    const hitsCte = branches.join("\nUNION ALL\n");
+    const rankedOrderDate = trash ? "r.deleted_at" : "r.created_at";
+
+    const searchStmt = d1
+      .prepare(
+        `WITH hits AS MATERIALIZED (
+          ${hitsCte}
+        ),
+        agg AS MATERIALIZED (
+          SELECT classroom_id, COUNT(*) AS match_count, SUM(weight) AS rank_score
+          FROM hits
+          GROUP BY classroom_id
+        ),
+        total_count AS (
+          SELECT COUNT(*) AS total FROM agg
+        ),
+        ranked AS MATERIALIZED (
+          SELECT
+            c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsRanked},
+            (length(c.notes)>0) AS has_notes,
+            agg.match_count,
+            agg.rank_score
+          FROM agg
+          JOIN classrooms AS c ON c.id=agg.classroom_id AND c.owner=?
+          ${folderJoin}
+          ORDER BY agg.rank_score DESC, ${orderDate} DESC, c.id DESC
+          LIMIT 30 OFFSET ?
+        ),
+        numbered_snippets AS (
+          SELECT
+            h.classroom_id,
+            h.source_type,
+            h.offset_ms,
+            h.content,
+            ROW_NUMBER() OVER (
+              PARTITION BY h.classroom_id
+              ORDER BY h.source_order ASC, COALESCE(h.offset_ms, 0) ASC
+            ) AS rn
+          FROM hits AS h
+          WHERE h.classroom_id IN (SELECT id FROM ranked)
+        ),
+        snippets_by_classroom AS (
+          SELECT
+            classroom_id,
+            json_group_array(
+              json_object(
+                'source_type', source_type,
+                'offset_ms', offset_ms,
+                'content', content
+              ) ORDER BY rn ASC
+            ) AS snippets_json
+          FROM numbered_snippets
+          WHERE rn <= ?
+          GROUP BY classroom_id
+        )
+        SELECT
+          tc.total AS total_count,
+          r.id,
+          r.title,
+          r.created_at,
+          r.revision,
+          r.segments_revision,
+          r.deleted_at${folderColsSelect},
+          r.has_notes,
+          r.match_count,
+          CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM segments WHERE owner=r.owner AND classroom_id=r.id) END AS segment_count,
+          CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM analyses WHERE owner=r.owner AND classroom_id=r.id) END AS analysis_count,
+          CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT substr(english,1,220) FROM segments WHERE owner=r.owner AND classroom_id=r.id ORDER BY seq LIMIT 1) END AS excerpt,
+          s.snippets_json
+        FROM total_count AS tc
+        LEFT JOIN ranked AS r ON 1=1
+        LEFT JOIN snippets_by_classroom AS s ON s.classroom_id = r.id
+        ORDER BY r.rank_score DESC, ${rankedOrderDate} DESC, r.id DESC`,
+      )
+      .bind(...branchParams, owner, offset, MAX_SNIPPETS_PER_CLASSROOM);
+
+    const [rowsResult] = await d1.batch([searchStmt]);
+    type LikeSearchRow = Omit<RawClassroomRecord, "id"> & {
+      id: string | null;
+      total_count: number;
+      snippets_json: string | null;
+    };
+    const rows = rowsResult.results as LikeSearchRow[];
+    const total = Number(rows[0]?.total_count ?? 0);
+    if (!rows.length || rows[0].id === null) {
+      return {
+        classrooms: [] as ClassroomRecord[],
+        total,
+        nextOffset: null,
+      };
+    }
+
+    const rawClassrooms: ClassroomRecord[] = [];
+    const snippetRows: SnippetRow[] = [];
+    for (const row of rows) {
+      if (row.id === null) continue;
+      const {
+        total_count: _totalCount,
+        snippets_json: snippetsJson,
+        ...classroomFields
+      } = row;
+      void _totalCount;
+      rawClassrooms.push(
+        parseClassroomRecordRow({
+          ...classroomFields,
+          id: row.id,
+        } as RawClassroomRecord),
+      );
+      if (snippetsJson) {
+        let parsed: Array<{
+          source_type: SearchMatchSource;
+          offset_ms: number | null;
+          content: string;
+        }>;
+        try {
+          parsed = JSON.parse(snippetsJson) as typeof parsed;
+        } catch {
+          continue;
+        }
+        for (const snippet of parsed) {
+          snippetRows.push({
+            classroom_id: row.id,
+            source_type: snippet.source_type,
+            offset_ms: snippet.offset_ms,
+            content: snippet.content,
+          });
+        }
       }
     }
-  }
 
-  const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
-  return {
-    classrooms,
-    total,
-    nextOffset:
-      offset + classrooms.length < total ? offset + classrooms.length : null,
-  };
+    const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
+    return {
+      classrooms,
+      total,
+      nextOffset:
+        offset + classrooms.length < total ? offset + classrooms.length : null,
+    };
+  });
 }
 
 export async function managedClassrooms(
@@ -1310,6 +1499,7 @@ export async function managedClassrooms(
   query: string,
   offset: number,
   scope: SearchScope = "all",
+  filters: ClassroomFilterOptions = {},
 ) {
   const trimmedQuery = query.trim();
   const d1 = db();
@@ -1323,6 +1513,7 @@ export async function managedClassrooms(
           trimmedQuery,
           offset,
           scope,
+          filters,
         );
       } catch (error) {
         if (!isMissingFtsTableError(error)) throw error;
@@ -1335,58 +1526,329 @@ export async function managedClassrooms(
       trimmedQuery,
       offset,
       scope,
+      filters,
     );
   }
-  const filter = `owner=? AND deleted_at IS ${trash ? "NOT " : ""}NULL`;
-  const countStmt = d1
-    .prepare(`SELECT COUNT(*) AS n FROM classrooms WHERE ${filter}`)
-    .bind(owner);
-  const pageStmt = d1
-    .prepare(
-      `WITH page AS (
-        SELECT id,owner,title,created_at,revision,segments_revision,deleted_at,(length(notes)>0) AS has_notes
-        FROM classrooms
-        WHERE ${filter}
-        ORDER BY ${trash ? "deleted_at" : "created_at"} DESC,id DESC
-        LIMIT 30 OFFSET ?
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
+    const filter = `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL${extraFilter.sql}`;
+    const folderColsPage = withFolders ? ",c.folder_id,c.tags" : "";
+    const folderColsSelect = withFolders
+      ? ",folder_id,(SELECT name FROM folders WHERE id=page.folder_id AND owner=page.owner) AS folder_name,tags"
+      : "";
+    const countStmt = d1
+      .prepare(`SELECT COUNT(*) AS n FROM classrooms AS c WHERE ${filter}`)
+      .bind(owner, ...extraFilter.params);
+    const pageStmt = d1
+      .prepare(
+        `WITH page AS (
+          SELECT c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsPage},(length(c.notes)>0) AS has_notes
+          FROM classrooms AS c
+          WHERE ${filter}
+          ORDER BY ${trash ? "c.deleted_at" : "c.created_at"} DESC,c.id DESC
+          LIMIT 30 OFFSET ?
+        )
+        SELECT id,title,created_at,revision,segments_revision,deleted_at${folderColsSelect},has_notes,
+          (SELECT COUNT(*) FROM segments WHERE owner=page.owner AND classroom_id=page.id) AS segment_count,
+          (SELECT COUNT(*) FROM analyses WHERE owner=page.owner AND classroom_id=page.id) AS analysis_count,
+          (SELECT substr(english,1,220) FROM segments WHERE owner=page.owner AND classroom_id=page.id ORDER BY seq LIMIT 1) AS excerpt
+        FROM page`,
       )
-      SELECT id,title,created_at,revision,segments_revision,deleted_at,has_notes,
-        (SELECT COUNT(*) FROM segments WHERE owner=page.owner AND classroom_id=page.id) AS segment_count,
-        (SELECT COUNT(*) FROM analyses WHERE owner=page.owner AND classroom_id=page.id) AS analysis_count,
-        (SELECT substr(english,1,220) FROM segments WHERE owner=page.owner AND classroom_id=page.id ORDER BY seq LIMIT 1) AS excerpt
-      FROM page`,
-    )
-    .bind(owner, offset);
-  const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
-  const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
-  const classrooms = rowsResult.results as ClassroomRecord[];
-  return {
-    classrooms,
-    total,
-    nextOffset:
-      offset + classrooms.length < total ? offset + classrooms.length : null,
-  };
+      .bind(owner, ...extraFilter.params, offset);
+    const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+    const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+    const classrooms = (rowsResult.results as RawClassroomRecord[]).map(
+      parseClassroomRecordRow,
+    );
+    return {
+      classrooms,
+      total,
+      nextOffset:
+        offset + classrooms.length < total ? offset + classrooms.length : null,
+    };
+  });
 }
+
+async function resolveOwnedFolder(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  folderId: string | null | undefined,
+): Promise<{ id: string; name: string } | null> {
+  if (!folderId) return null;
+  const row = await d1
+    .prepare("SELECT id, name FROM folders WHERE id=? AND owner=?")
+    .bind(folderId, owner)
+    .first<{ id: string; name: string }>();
+  if (!row) {
+    throw new HttpError(404, "未找到课程文件夹。");
+  }
+  return row;
+}
+
+export async function listFolders(owner: string): Promise<{
+  folders: Folder[];
+  unfiled_count: number;
+  available_tags: string[];
+}> {
+  const d1 = db();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      const countRow = await d1
+        .prepare(
+          "SELECT COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL",
+        )
+        .bind(owner)
+        .first<{ n: number }>();
+      return {
+        folders: [],
+        unfiled_count: Number(countRow?.n ?? 0),
+        available_tags: [],
+      };
+    }
+    const foldersStmt = d1
+      .prepare(
+        `SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          f.updated_at,
+          (SELECT COUNT(*) FROM classrooms AS c WHERE c.owner=f.owner AND c.folder_id=f.id AND c.deleted_at IS NULL) AS classroom_count
+        FROM folders AS f
+        WHERE f.owner=?
+        ORDER BY f.name COLLATE NOCASE ASC, f.created_at ASC`,
+      )
+      .bind(owner);
+    const unfiledStmt = d1
+      .prepare(
+        "SELECT COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL AND folder_id IS NULL",
+      )
+      .bind(owner);
+    const tagsStmt = d1
+      .prepare(
+        "SELECT tags FROM classrooms WHERE owner=? AND deleted_at IS NULL AND tags <> '[]' ORDER BY created_at DESC LIMIT ?",
+      )
+      .bind(owner, MAX_TAG_SCAN_CLASSROOMS);
+    const [foldersResult, unfiledResult, tagsResult] = await d1.batch([
+      foldersStmt,
+      unfiledStmt,
+      tagsStmt,
+    ]);
+    const folders = (foldersResult.results as Folder[]).map((f) => ({
+      id: f.id,
+      name: f.name,
+      created_at: f.created_at,
+      updated_at: f.updated_at,
+      classroom_count: Number(f.classroom_count ?? 0),
+    }));
+    const unfiledCount = Number(
+      (unfiledResult.results[0] as { n: number } | undefined)?.n ?? 0,
+    );
+    const availableTags = extractSortedUniqueTags(
+      tagsResult.results as { tags: string | null }[],
+    );
+    return {
+      folders,
+      unfiled_count: unfiledCount,
+      available_tags: availableTags,
+    };
+  });
+}
+
+export async function createFolder(owner: string, rawName: string): Promise<Folder> {
+  const name = sanitizeFolderName(rawName);
+  if (!name) {
+    throw new HttpError(400, "课程文件夹名称不能为空。");
+  }
+  const d1 = db();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+    }
+    const now = new Date().toISOString();
+    const folder: Folder = {
+      id: crypto.randomUUID(),
+      name,
+      created_at: now,
+      updated_at: now,
+      classroom_count: 0,
+    };
+    try {
+      await d1
+        .prepare(
+          "INSERT INTO folders(id,owner,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+        )
+        .bind(folder.id, owner, folder.name, folder.created_at, folder.updated_at)
+        .run();
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new HttpError(409, "已存在同名课程文件夹。");
+      }
+      throw error;
+    }
+    return folder;
+  });
+}
+
+export async function renameFolder(
+  owner: string,
+  id: string,
+  rawName: string,
+): Promise<Folder> {
+  const name = sanitizeFolderName(rawName);
+  if (!name) {
+    throw new HttpError(400, "课程文件夹名称不能为空。");
+  }
+  const d1 = db();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+    }
+    const existing = await d1
+      .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner)
+      .first<{ id: string }>();
+    if (!existing) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    const updatedAt = new Date().toISOString();
+    try {
+      await d1
+        .prepare("UPDATE folders SET name=?, updated_at=? WHERE id=? AND owner=?")
+        .bind(name, updatedAt, id, owner)
+        .run();
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new HttpError(409, "已存在同名课程文件夹。");
+      }
+      throw error;
+    }
+    const updated = await d1
+      .prepare(
+        `SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          f.updated_at,
+          (SELECT COUNT(*) FROM classrooms AS c WHERE c.owner=f.owner AND c.folder_id=f.id AND c.deleted_at IS NULL) AS classroom_count
+        FROM folders AS f
+        WHERE f.id=? AND f.owner=?`,
+      )
+      .bind(id, owner)
+      .first<Folder>();
+    if (!updated) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    return {
+      id: updated.id,
+      name: updated.name,
+      created_at: updated.created_at,
+      updated_at: updated.updated_at,
+      classroom_count: Number(updated.classroom_count ?? 0),
+    };
+  });
+}
+
+export async function deleteFolder(
+  owner: string,
+  id: string,
+): Promise<{ deleted: true; id: string }> {
+  const d1 = db();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+    }
+    const existing = await d1
+      .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner)
+      .first<{ id: string }>();
+    if (!existing) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    // Explicitly clear folder_id alongside ON DELETE SET NULL so orphaned lectures
+    // always move to unfiled even when foreign_keys pragma is disabled.
+    const clearStmt = d1
+      .prepare("UPDATE classrooms SET folder_id=NULL WHERE owner=? AND folder_id=?")
+      .bind(owner, id);
+    const deleteStmt = d1
+      .prepare("DELETE FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner);
+    const [, deleteResult] = await d1.batch([clearStmt, deleteStmt]);
+    if (!deleteResult.meta.changes) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    return { deleted: true, id };
+  });
+}
+
 export async function renameClassroom(
   owner: string,
   id: string,
   title: string,
   revision: number,
+  options?: { folder_id?: string | null; tags?: string[] },
 ) {
   await classroom(owner, id);
   const d1 = db();
-  const updateStmt = d1
-    .prepare(
-      "UPDATE classrooms SET title=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
-    )
-    .bind(title, id, owner, revision);
-  const [result] = await batchWithFtsFallback(
-    d1,
-    [updateStmt],
-    buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
-  );
-  if (!result.meta.changes)
-    throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  const hasFolderUpdate =
+    options !== undefined &&
+    "folder_id" in options &&
+    options.folder_id !== undefined;
+  const hasTagsUpdate =
+    options !== undefined && "tags" in options && options.tags !== undefined;
+  const nextFolderId = hasFolderUpdate ? (options.folder_id ?? null) : undefined;
+  const sanitizedTags = hasTagsUpdate
+    ? sanitizeClassroomTags(options.tags)
+    : undefined;
+  await withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      if (
+        (hasFolderUpdate && nextFolderId !== null) ||
+        (hasTagsUpdate && (sanitizedTags?.length ?? 0) > 0)
+      ) {
+        throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+      }
+      const updateStmt = d1
+        .prepare(
+          "UPDATE classrooms SET title=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
+        )
+        .bind(title, id, owner, revision);
+      const [result] = await batchWithFtsFallback(
+        d1,
+        [updateStmt],
+        buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+      );
+      if (!result.meta.changes)
+        throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+      return;
+    }
+    if (hasFolderUpdate && nextFolderId !== null) {
+      await resolveOwnedFolder(d1, owner, nextFolderId);
+    }
+    const setClauses = ["title=?"];
+    const params: (string | number | null)[] = [title];
+    if (hasFolderUpdate) {
+      setClauses.push("folder_id=?");
+      params.push(nextFolderId ?? null);
+    }
+    if (hasTagsUpdate) {
+      setClauses.push("tags=?");
+      params.push(JSON.stringify(sanitizedTags ?? []));
+    }
+    setClauses.push("revision=revision+1");
+    params.push(id, owner, revision);
+    const updateStmt = d1
+      .prepare(
+        `UPDATE classrooms SET ${setClauses.join(",")} WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?`,
+      )
+      .bind(...params);
+    const [result] = await batchWithFtsFallback(
+      d1,
+      [updateStmt],
+      buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+    );
+    if (!result.meta.changes)
+      throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  });
   return classroom(owner, id);
 }
 export async function deleteClassroom(
@@ -1416,61 +1878,149 @@ export async function restoreClassroom(owner: string, id: string) {
   return classroom(owner, id);
 }
 export async function listClassrooms(owner: string) {
-  return (
-    await db()
-      .prepare(
-        "SELECT id,title,created_at,revision,segments_revision FROM classrooms WHERE owner=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
-      )
-      .bind(owner)
-      .all()
-  ).results;
+  const d1 = db();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    const rows = (
+      await d1
+        .prepare(
+          withFolders
+            ? `SELECT c.id,c.title,c.created_at,c.folder_id,f.name AS folder_name,c.tags,c.revision,c.segments_revision
+              FROM classrooms AS c
+              LEFT JOIN folders AS f ON f.id = c.folder_id AND f.owner = c.owner
+              WHERE c.owner=? AND c.deleted_at IS NULL
+              ORDER BY c.created_at DESC
+              LIMIT 100`
+            : "SELECT id,title,created_at,revision,segments_revision FROM classrooms WHERE owner=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
+        )
+        .bind(owner)
+        .all<
+          Pick<
+            RawClassroom,
+            | "id"
+            | "title"
+            | "created_at"
+            | "folder_id"
+            | "folder_name"
+            | "tags"
+            | "revision"
+            | "segments_revision"
+          >
+        >()
+    ).results;
+    return rows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      created_at: row.created_at,
+      folder_id: row.folder_id ?? null,
+      folder_name: row.folder_name ?? null,
+      tags: parseClassroomTagsJson(row.tags),
+      revision: row.revision,
+      segments_revision: row.segments_revision,
+    }));
+  });
 }
 export async function classroom(owner: string, id: string) {
   const d1 = db();
-  const row = await withSpeakerColumnsFallback(d1, (withSpeakers) =>
-    withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
-      d1
-        .prepare(
-          `SELECT ${classroomSelectColumns(withSpeakers, withSpeakerLabelsRevision)} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-        )
-        .bind(id, owner)
-        .first<RawClassroom>(),
+  const row = await withFolderSchemaFallback(d1, (withFolders) =>
+    withSpeakerColumnsFallback(d1, (withSpeakers) =>
+      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+        d1
+          .prepare(
+            withFolders
+              ? `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+              : `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+          )
+          .bind(id, owner)
+          .first<RawClassroom>(),
+      ),
     ),
   );
   if (!row) throw new HttpError(404, "未找到课堂。");
   return parseClassroomRow(row);
 }
-export async function createClassroom(owner: string, title: string) {
-  const row: Classroom = {
-    id: crypto.randomUUID(),
-    title,
-    created_at: new Date().toISOString(),
-    notes: "",
-    speaker_labels: {},
-    speaker_labels_revision: 0,
-    revision: 0,
-    segments_revision: 0,
-  };
+export async function createClassroom(
+  owner: string,
+  title: string,
+  options?: { folder_id?: string | null; tags?: string[] },
+) {
   const d1 = db();
-  const insertStmt = d1
-    .prepare(
-      "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
-    )
-    .bind(row.id, owner, title, row.created_at);
-  await batchWithFtsFallback(
-    d1,
-    [insertStmt],
-    buildCreateClassroomFtsStmts(d1, owner, row.id, title),
-  );
-  return row;
+  const requestedFolderId = options?.folder_id ?? null;
+  const sanitizedTags = sanitizeClassroomTags(options?.tags);
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      if (requestedFolderId !== null || sanitizedTags.length > 0) {
+        throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+      }
+      const insertStmt = d1
+        .prepare(
+          "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+        )
+        .bind(id, owner, title, createdAt);
+      await batchWithFtsFallback(
+        d1,
+        [insertStmt],
+        buildCreateClassroomFtsStmts(d1, owner, id, title),
+      );
+      return {
+        id,
+        title,
+        created_at: createdAt,
+        notes: "",
+        speaker_labels: {},
+        speaker_labels_revision: 0,
+        folder_id: null,
+        folder_name: null,
+        tags: [],
+        revision: 0,
+        segments_revision: 0,
+      };
+    }
+    const ownedFolder = requestedFolderId
+      ? await resolveOwnedFolder(d1, owner, requestedFolderId)
+      : null;
+    const row: Classroom = {
+      id,
+      title,
+      created_at: createdAt,
+      notes: "",
+      speaker_labels: {},
+      speaker_labels_revision: 0,
+      folder_id: ownedFolder?.id ?? null,
+      folder_name: ownedFolder?.name ?? null,
+      tags: sanitizedTags,
+      revision: 0,
+      segments_revision: 0,
+    };
+    const insertStmt = d1
+      .prepare(
+        "INSERT INTO classrooms(id,owner,title,created_at,folder_id,tags) VALUES (?,?,?,?,?,?)",
+      )
+      .bind(
+        row.id,
+        owner,
+        title,
+        row.created_at,
+        row.folder_id,
+        JSON.stringify(sanitizedTags),
+      );
+    await batchWithFtsFallback(
+      d1,
+      [insertStmt],
+      buildCreateClassroomFtsStmts(d1, owner, row.id, title),
+    );
+    return row;
+  });
 }
 type RawSegment = Omit<
   Segment,
-  "translation_group" | "speaker" | "manually_edited"
+  "translation_group" | "speaker" | "manually_edited" | "bookmarked"
 > & {
   translation_group: string | string[];
   speaker?: string | null;
   manually_edited?: number | boolean | null;
+  bookmarked?: number | boolean | null;
 };
 const ANALYSES_LIMIT = 100;
 const MAX_TRANSLATION_GROUP_SIZE = 20;
@@ -1539,6 +2089,9 @@ function parseSegmentRow(s: RawSegment): Segment {
   if (s.manually_edited) {
     parsed.manually_edited = true;
   }
+  if (s.bookmarked) {
+    parsed.bookmarked = true;
+  }
   return parsed;
 }
 
@@ -1574,12 +2127,22 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
-    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
-  const classroomCols = classroomSelectColumns(
+  return withFolderSchemaFallback(d1, (withFolders) =>
+    withSpeakerColumnsFallback(d1, (withSpeakers) =>
+      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+        withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+  const classroomCols = classroomSelectColumns({
     withSpeakers,
     withSpeakerLabelsRevision,
-  );
+    withFolders,
+    alias: withFolders ? "c" : "",
+  });
+  const classroomFrom = withFolders
+    ? "FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL"
+    : "FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL";
+  const retiredSubquery = withFolders
+    ? "(SELECT json_group_array(id) FROM retired_segments WHERE owner=c.owner AND classroom_id=c.id) AS retired_segment_ids"
+    : "(SELECT json_group_array(id) FROM retired_segments WHERE owner=classrooms.owner AND classroom_id=classrooms.id) AS retired_segment_ids";
   const effectiveLimit =
     Number.isFinite(limit) && limit > 0
       ? Math.min(Math.max(1, Math.trunc(limit)), MAX_CLASSROOM_PAGE_LIMIT)
@@ -1594,14 +2157,10 @@ export async function readClassroom(
   if (effectiveLimit === 0) {
     if (includeMeta) {
       const classroomStmtWithRetired = d1
-        .prepare(
-          `SELECT ${classroomCols},(SELECT json_group_array(id) FROM retired_segments WHERE owner=classrooms.owner AND classroom_id=classrooms.id) AS retired_segment_ids FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-        )
+        .prepare(`SELECT ${classroomCols},${retiredSubquery} ${classroomFrom}`)
         .bind(id, owner);
       const classroomStmtLegacy = d1
-        .prepare(
-          `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-        )
+        .prepare(`SELECT ${classroomCols} ${classroomFrom}`)
         .bind(id, owner);
       const analysesStmt = d1
         .prepare(
@@ -1649,21 +2208,17 @@ export async function readClassroom(
       const buildSegmentsStmt = (includeManuallyEdited: boolean) =>
         d1
           .prepare(
-            `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+            `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
           )
           .bind(owner, id, currentCursor, chunkLimit + 1);
       let segRows: RawSegment[];
 
       if (firstChunk && includeMeta) {
         const classroomStmtWithRetired = d1
-          .prepare(
-            `SELECT ${classroomCols},(SELECT json_group_array(id) FROM retired_segments WHERE owner=classrooms.owner AND classroom_id=classrooms.id) AS retired_segment_ids FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-          )
+          .prepare(`SELECT ${classroomCols},${retiredSubquery} ${classroomFrom}`)
           .bind(id, owner);
         const classroomStmtLegacy = d1
-          .prepare(
-            `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-          )
+          .prepare(`SELECT ${classroomCols} ${classroomFrom}`)
           .bind(id, owner);
         const analysesStmt = d1
           .prepare(
@@ -1737,7 +2292,7 @@ export async function readClassroom(
         (includeManuallyEdited) => {
           const extraStmt = d1
             .prepare(
-              `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+              `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
             )
             .bind(owner, id, lastSeq, remainder.length + 1);
           return d1.batch([existsStmt, extraStmt]);
@@ -1773,7 +2328,9 @@ export async function readClassroom(
     segments,
     nextCursor,
   };
-  }),
+        }),
+      ),
+    ),
   );
 }
 export async function readClassroomPoll(
@@ -2702,6 +3259,15 @@ export async function refineTranslations(
     sources.some((r, i) => r.id !== ids[i])
   )
     throw new HttpError(409, "原文尚未同步或已更新，请重试整理。");
+  if (
+    withSpeakers &&
+    expected.some(
+      (e, i) =>
+        e.speaker !== undefined &&
+        (sources[i].speaker?.trim() || null) !== (e.speaker?.trim() || null),
+    )
+  )
+    throw new HttpError(409, "发言人标签已更新，请重新整理译文。");
   const speakerById = new Map(sources.map((r) => [r.id, r.speaker ?? ""]));
   for (const g of groups) {
     const firstSpeaker = speakerById.get(g.ids[0]) ?? "";
@@ -2811,7 +3377,14 @@ export async function refineTranslations(
           english: r.english,
           chinese: r.chinese,
           translation_group: r.translation_group || [],
-          ...(withSpeakers ? { speaker: sources[i].speaker ?? null } : {}),
+          ...(withSpeakers
+            ? {
+                speaker:
+                  r.speaker !== undefined
+                    ? r.speaker?.trim() || null
+                    : (sources[i].speaker ?? null),
+              }
+            : {}),
         })),
       ),
       JSON.stringify(desired),
@@ -2894,15 +3467,21 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) =>
-    withSpeakerLabelsRevisionFallback(d1, async (withSpeakerLabelsRevision) => {
-  const classroomCols = classroomSelectColumns(
+  return withFolderSchemaFallback(d1, (withFolders) =>
+    withSpeakerColumnsFallback(d1, (withSpeakers) =>
+      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
+        withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+  const classroomCols = classroomSelectColumns({
     withSpeakers,
     withSpeakerLabelsRevision,
-  );
+    withFolders,
+    alias: withFolders ? "c" : "",
+  });
   const classroomStmt = d1
     .prepare(
-      `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+      withFolders
+        ? `SELECT ${classroomCols} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+        : `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
     )
     .bind(id, owner);
   const buildSummarySegmentsStmt = (
@@ -2911,7 +3490,7 @@ export async function readClassroomTranscriptForSummary(
   ) =>
     d1
       .prepare(
-        `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
+        `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
       )
       .bind(owner, id, cursor, SAFE_SEGMENT_QUERY_LIMIT + 1);
   const firstBatch = await runWithManuallyEditedFallback(
@@ -2959,13 +3538,16 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
-  }),
+        }),
+      ),
+    ),
   );
 }
 export type UpdateSegmentInput = {
   english?: string;
   chinese?: string;
   speaker?: string | null;
+  bookmarked?: boolean;
   expected_segments_revision?: number;
   expected_english?: string;
   expected_chinese?: string;
@@ -2984,6 +3566,7 @@ function buildSegmentGroupQuery(
   targetSegmentId: string,
   withSpeakers: boolean,
   includeManuallyEdited: boolean,
+  withBookmarked = false,
 ) {
   return d1
     .prepare(
@@ -3028,7 +3611,7 @@ function buildSegmentGroupQuery(
         ) AS je
         WHERE s.classroom_id=? AND s.owner=?
       )
-      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited)}
+      SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)}
       FROM segments
       WHERE owner=? AND classroom_id=? AND id IN (SELECT id FROM member_ids)
       ORDER BY seq`,
@@ -3052,86 +3635,91 @@ export async function readSegmentGroup(
   segmentId: string,
 ): Promise<SegmentGroupResponse> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-    const classroomStmt = d1
-      .prepare(
-        "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
-      )
-      .bind(id, owner);
+  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+      const classroomStmt = d1
+        .prepare(
+          "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+        )
+        .bind(id, owner);
 
-    const batch = await runWithManuallyEditedFallback((includeManuallyEdited) =>
-      d1.batch([
-        classroomStmt,
-        buildSegmentGroupQuery(
-          d1,
-          owner,
-          id,
-          segmentId,
-          withSpeakers,
-          includeManuallyEdited,
-        ),
-      ]),
-    );
+      const batch = await runWithManuallyEditedFallback(
+        (includeManuallyEdited) =>
+          d1.batch([
+            classroomStmt,
+            buildSegmentGroupQuery(
+              d1,
+              owner,
+              id,
+              segmentId,
+              withSpeakers,
+              includeManuallyEdited,
+              withBookmarked,
+            ),
+          ]),
+      );
 
-    const classroomRow = batch[0].results[0] as
-      | { title: string; segments_revision: number | null }
-      | undefined;
-    if (!classroomRow) {
-      throw new HttpError(404, "未找到课堂。");
-    }
+      const classroomRow = batch[0].results[0] as
+        | { title: string; segments_revision: number | null }
+        | undefined;
+      if (!classroomRow) {
+        throw new HttpError(404, "未找到课堂。");
+      }
 
-    const segRows = batch[1].results as RawSegment[];
-    if (segRows.length > 0) {
+      const segRows = batch[1].results as RawSegment[];
+      if (segRows.length > 0) {
+        return {
+          classroom: {
+            id,
+            title: classroomRow.title,
+            segments_revision: classroomRow.segments_revision ?? 0,
+          },
+          segments: segRows.map(parseSegmentRow),
+        };
+      }
+
+      let retiredRow: { anchor_id: string } | null = null;
+      try {
+        retiredRow = await d1
+          .prepare(
+            "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
+          )
+          .bind(segmentId, id, owner)
+          .first<{ anchor_id: string }>();
+      } catch (error) {
+        if (!isMissingRetiredSegmentsTableError(error)) throw error;
+      }
+
+      if (!retiredRow) {
+        throw new HttpError(404, "未找到该转写片段。");
+      }
+
+      const anchorRows = await runWithManuallyEditedFallback(
+        async (includeManuallyEdited) =>
+          (
+            await buildSegmentGroupQuery(
+              d1,
+              owner,
+              id,
+              retiredRow.anchor_id,
+              withSpeakers,
+              includeManuallyEdited,
+              withBookmarked,
+            ).all<RawSegment>()
+          ).results,
+      );
+
       return {
         classroom: {
           id,
           title: classroomRow.title,
           segments_revision: classroomRow.segments_revision ?? 0,
         },
-        segments: segRows.map(parseSegmentRow),
+        segments: anchorRows.map(parseSegmentRow),
+        retired_segment_ids: [segmentId],
       };
-    }
-
-    let retiredRow: { anchor_id: string } | null = null;
-    try {
-      retiredRow = await d1
-        .prepare(
-          "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
-        )
-        .bind(segmentId, id, owner)
-        .first<{ anchor_id: string }>();
-    } catch (error) {
-      if (!isMissingRetiredSegmentsTableError(error)) throw error;
-    }
-
-    if (!retiredRow) {
-      throw new HttpError(404, "未找到该转写片段。");
-    }
-
-    const anchorRows = await runWithManuallyEditedFallback(
-      async (includeManuallyEdited) =>
-        (
-          await buildSegmentGroupQuery(
-            d1,
-            owner,
-            id,
-            retiredRow.anchor_id,
-            withSpeakers,
-            includeManuallyEdited,
-          ).all<RawSegment>()
-        ).results,
-    );
-
-    return {
-      classroom: {
-        id,
-        title: classroomRow.title,
-        segments_revision: classroomRow.segments_revision ?? 0,
-      },
-      segments: anchorRows.map(parseSegmentRow),
-      retired_segment_ids: [segmentId],
-    };
-  });
+    }),
+  );
 }
 
 export async function updateSegment(
@@ -3143,7 +3731,8 @@ export async function updateSegment(
   const updatingText =
     input.english !== undefined || input.chinese !== undefined;
   const updatingSpeaker = input.speaker !== undefined;
-  if (!updatingText && !updatingSpeaker) {
+  const updatingBookmark = input.bookmarked !== undefined;
+  if (!updatingText && !updatingSpeaker && !updatingBookmark) {
     throw new HttpError(400, "缺少要更新的字段。");
   }
   if (updatingText && (input.english === undefined || input.chinese === undefined)) {
@@ -3152,35 +3741,46 @@ export async function updateSegment(
   const nextSpeaker = updatingSpeaker
     ? normalizeSpeakerInput(input.speaker)
     : undefined;
+  const nextBookmarked = updatingBookmark ? Boolean(input.bookmarked) : undefined;
 
   const c = await classroom(owner, id);
   const d1 = db();
   const withSpeakers = !legacyNoSpeakerColumns.has(d1 as unknown as object);
-  const target = await runWithManuallyEditedFallback((includeManuallyEdited) => {
-    const cols = [
-      "seq",
-      "id",
-      "offset_ms",
-      "english",
-      "chinese",
-      "translation_group",
-      "translation_anchor_id",
-    ];
-    if (withSpeakers) cols.push("speaker");
-    if (includeManuallyEdited) cols.push("manually_edited");
-    return d1
-      .prepare(
-        `SELECT ${cols.join(",")}
+  const target = await withBookmarkedColumnFallback(d1, (withBookmarked) =>
+    runWithManuallyEditedFallback((includeManuallyEdited) => {
+      const cols = [
+        "seq",
+        "id",
+        "offset_ms",
+        "english",
+        "chinese",
+        "translation_group",
+        "translation_anchor_id",
+      ];
+      if (withSpeakers) cols.push("speaker");
+      if (includeManuallyEdited) cols.push("manually_edited");
+      if (withBookmarked) cols.push("bookmarked");
+      return d1
+        .prepare(
+          `SELECT ${cols.join(",")}
       FROM segments
       WHERE id=? AND classroom_id=? AND owner=?`,
-      )
-      .bind(segmentId, id, owner)
-      .first<
-        RawSegment & {
-          translation_anchor_id: string | null;
-        }
-      >();
-  });
+        )
+        .bind(segmentId, id, owner)
+        .first<
+          RawSegment & {
+            translation_anchor_id: string | null;
+          }
+        >();
+    }),
+  );
+  const withBookmarked = !legacyNoBookmarkedColumn.has(d1 as unknown as object);
+  if (updatingBookmark && !withBookmarked) {
+    throw new HttpError(
+      503,
+      "数据库尚未完成迁移，暂无法收藏片段。请完成数据库升级后重试。",
+    );
+  }
   if (!target) {
     throw new HttpError(404, "未找到该转写片段。");
   }
@@ -3214,8 +3814,8 @@ export async function updateSegment(
       : [];
   const followerIds = groupIds.length > 1 ? groupIds.slice(1) : [];
 
-  // Speaker-only update: update speaker on anchor and all followers without altering text or FTS.
-  if (!updatingText && updatingSpeaker) {
+  // Metadata-only update (speaker and/or bookmarked): update anchor and all followers without altering text or FTS.
+  if (!updatingText && (updatingSpeaker || updatingBookmark)) {
     const targetIds = [target.id, ...followerIds];
     const expectedRevParam =
       input.expected_segments_revision !== undefined
@@ -3225,7 +3825,17 @@ export async function updateSegment(
       typeof target.translation_group === "string"
         ? target.translation_group
         : JSON.stringify(target.translation_group ?? []);
-    const speakerStmt = d1
+    const setClauses: string[] = [];
+    const setParams: unknown[] = [];
+    if (updatingSpeaker) {
+      setClauses.push("speaker=?");
+      setParams.push(nextSpeaker ?? null);
+    }
+    if (updatingBookmark) {
+      setClauses.push("bookmarked=?");
+      setParams.push(nextBookmarked ? 1 : 0);
+    }
+    const metaStmt = d1
       .prepare(
         `WITH permitted AS MATERIALIZED (
           SELECT 1
@@ -3238,7 +3848,7 @@ export async function updateSegment(
             AND a.translation_group=?
         )
         UPDATE segments
-        SET speaker=?
+        SET ${setClauses.join(", ")}
         WHERE id IN (SELECT value FROM json_each(?))
           AND +classroom_id=? AND +owner=?
           AND EXISTS (SELECT 1 FROM permitted)`,
@@ -3250,7 +3860,7 @@ export async function updateSegment(
         expectedRevParam,
         expectedRevParam,
         currentGroupJson,
-        nextSpeaker ?? null,
+        ...setParams,
         JSON.stringify(targetIds),
         id,
         owner,
@@ -3260,7 +3870,19 @@ export async function updateSegment(
         "UPDATE classrooms SET segments_revision=segments_revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND changes()>=1",
       )
       .bind(id, owner);
-    const [updateResult] = await d1.batch([speakerStmt, bumpRevStmt]);
+    let updateResult;
+    try {
+      [updateResult] = await d1.batch([metaStmt, bumpRevStmt]);
+    } catch (error) {
+      if (isMissingBookmarkedColumnError(error)) {
+        legacyNoBookmarkedColumn.add(d1 as unknown as object);
+        throw new HttpError(
+          503,
+          "数据库尚未完成迁移，暂无法收藏片段。请完成数据库升级后重试。",
+        );
+      }
+      throw error;
+    }
     if (updateResult.meta.changes < 1) {
       throw new HttpError(
         409,
@@ -3268,6 +3890,12 @@ export async function updateSegment(
       );
     }
     const updatedClassroom = await classroom(owner, id);
+    const resolvedSpeaker = updatingSpeaker
+      ? nextSpeaker
+      : parsedTarget.speaker;
+    const resolvedBookmarked = updatingBookmark
+      ? nextBookmarked
+      : parsedTarget.bookmarked;
     return {
       segment: {
         seq: parsedTarget.seq,
@@ -3276,7 +3904,9 @@ export async function updateSegment(
         english: parsedTarget.english,
         chinese: parsedTarget.chinese,
         translation_group: parsedTarget.translation_group,
-        ...(nextSpeaker ? { speaker: nextSpeaker } : {}),
+        ...(resolvedSpeaker ? { speaker: resolvedSpeaker } : {}),
+        ...(resolvedBookmarked ? { bookmarked: true } : {}),
+        ...(parsedTarget.manually_edited ? { manually_edited: true } : {}),
       },
       cleared_segment_ids: [],
       segments_revision: updatedClassroom.segments_revision ?? currentRev + 1,
@@ -3353,6 +3983,10 @@ export async function updateSegment(
   const resolvedSpeaker = updatingSpeaker
     ? (nextSpeaker ?? null)
     : (target.speaker ?? null);
+  const updateBookmarkFlag = updatingBookmark ? 1 : 0;
+  const resolvedBookmarked = updatingBookmark
+    ? Boolean(nextBookmarked)
+    : Boolean(parsedTarget.bookmarked);
   const hasGroup =
     (parsedTarget.translation_group?.length ?? 0) > 0 ||
     target.translation_anchor_id !== null;
@@ -3367,6 +4001,8 @@ export async function updateSegment(
           update_chinese: 1,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         },
       ]
     : [
@@ -3377,6 +4013,8 @@ export async function updateSegment(
           update_chinese: 1,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         },
         ...normalizedFollowers.map((fid) => ({
           id: fid,
@@ -3385,6 +4023,8 @@ export async function updateSegment(
           update_chinese: 0,
           update_speaker: updateSpeakerFlag,
           speaker: resolvedSpeaker,
+          update_bookmarked: updateBookmarkFlag,
+          bookmarked: resolvedBookmarked ? 1 : 0,
         })),
       ];
 
@@ -3410,7 +4050,9 @@ export async function updateSegment(
           json_extract(value,'$.chinese') AS chinese,
           json_extract(value,'$.update_chinese') AS update_chinese,
           json_extract(value,'$.update_speaker') AS update_speaker,
-          json_extract(value,'$.speaker') AS speaker
+          json_extract(value,'$.speaker') AS speaker,
+          json_extract(value,'$.update_bookmarked') AS update_bookmarked,
+          json_extract(value,'$.bookmarked') AS bookmarked
         FROM json_each(?)
       ),
       expected_members AS (
@@ -3446,6 +4088,10 @@ export async function updateSegment(
         chinese=CASE WHEN d.update_chinese=1 THEN d.chinese ELSE segments.chinese END${
           withSpeakers
             ? ",\n        speaker=CASE WHEN d.update_speaker=1 THEN d.speaker ELSE segments.speaker END"
+            : ""
+        }${
+          withBookmarked
+            ? ",\n        bookmarked=CASE WHEN d.update_bookmarked=1 THEN d.bookmarked ELSE segments.bookmarked END"
             : ""
         }${
           dissolveGroup
@@ -3590,6 +4236,7 @@ export async function updateSegment(
       chinese: nextChinese,
       translation_group: dissolveGroup ? [] : parsedTarget.translation_group,
       ...(resolvedSpeaker ? { speaker: resolvedSpeaker } : {}),
+      ...(resolvedBookmarked ? { bookmarked: true } : {}),
       ...(updatingText || parsedTarget.manually_edited
         ? { manually_edited: true }
         : {}),

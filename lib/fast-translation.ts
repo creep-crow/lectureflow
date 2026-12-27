@@ -16,13 +16,20 @@ export type DraftContext = {
 export type TranslationSnapshot = Pick<
   Segment,
   "id" | "english" | "chinese" | "translation_group"
->;
+> & {
+  speaker?: string | null;
+};
 export type RefinementWindow = {
   fragments: Fragment[];
   expected: TranslationSnapshot[];
   drafts: { id: string; ids: string[]; translation: string }[];
   context: CompletedTranslation[];
 };
+
+function normalizeSnapshotSpeaker(speaker?: string | null): string | null {
+  const trimmed = speaker?.trim();
+  return trimmed ? trimmed : null;
+}
 
 function sameGroup(a?: string[], b?: string[]) {
   const left = a || [];
@@ -387,6 +394,7 @@ export function refinementWindow(
         english: r.english,
         chinese: r.chinese,
         translation_group: r.translation_group || [],
+        speaker: normalizeSnapshotSpeaker(r.speaker),
       })),
       drafts: selected
         .filter((r) => Boolean(r.chinese || rejectedDrafts?.has(r.id)))
@@ -418,7 +426,32 @@ export function snapshotMatches(
       !!row &&
       row.english === prior.english &&
       row.chinese === prior.chinese &&
-      sameGroup(row.translation_group, prior.translation_group)
+      sameGroup(row.translation_group, prior.translation_group) &&
+      (prior.speaker === undefined ||
+        normalizeSnapshotSpeaker(row.speaker) ===
+          normalizeSnapshotSpeaker(prior.speaker))
+    );
+  });
+}
+
+function snapshotSpeakerChanged(
+  rows: Segment[],
+  expected: TranslationSnapshot[],
+): boolean {
+  if (!expected.length) return false;
+  const needed = new Set(expected.map((prior) => prior.id));
+  const byId = new Map<string, Segment>();
+  for (let i = rows.length - 1; i >= 0 && byId.size < needed.size; i--) {
+    const row = rows[i];
+    if (needed.has(row.id) && !byId.has(row.id)) byId.set(row.id, row);
+  }
+  return expected.some((prior) => {
+    if (prior.speaker === undefined) return false;
+    const row = byId.get(prior.id);
+    return (
+      !!row &&
+      normalizeSnapshotSpeaker(row.speaker) !==
+        normalizeSnapshotSpeaker(prior.speaker)
     );
   });
 }
@@ -567,6 +600,21 @@ export class FastTranslator {
   }
   hasInvalidatedDuringRefine(ids: readonly string[]): boolean {
     return ids.some((id) => this.invalidatedDuringRefine.has(id));
+  }
+  invalidateSpeakers(ids: readonly string[]): void {
+    if (this.disposed || !ids.length) return;
+    let affectedActiveRefine = false;
+    if (this.refineTask) {
+      for (const id of ids) {
+        this.invalidatedDuringRefine.add(id);
+        if (this.refiningIds.has(id)) {
+          affectedActiveRefine = true;
+        }
+      }
+    }
+    if (affectedActiveRefine) {
+      this.stalledRefines = 0;
+    }
   }
   invalidate(ids: readonly string[]): string[] {
     if (this.disposed || !ids.length) return [];
@@ -1062,6 +1110,10 @@ export class FastTranslator {
         }
         validateGroups(window.fragments, groups, true);
         if (!snapshotMatches(this.callbacks.snapshot(), window.expected)) {
+          if (snapshotSpeakerChanged(this.callbacks.snapshot(), window.expected)) {
+            this.stalledRefines = 0;
+            return false;
+          }
           this.handleStalledRefine(ids, dirtyVersions);
           return false;
         }
@@ -1071,6 +1123,10 @@ export class FastTranslator {
           return false;
         }
         if (!applied) {
+          if (snapshotSpeakerChanged(this.callbacks.snapshot(), window.expected)) {
+            this.stalledRefines = 0;
+            return false;
+          }
           this.handleStalledRefine(ids, dirtyVersions);
           return false;
         }

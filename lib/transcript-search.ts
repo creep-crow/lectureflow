@@ -166,7 +166,31 @@ export type RecordListUrlState = {
   scope: SearchScope;
   search: string;
   offset: number;
+  folderId?: string;
+  tag?: string;
 };
+
+const FOLDER_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeUrlFolderId(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (trimmed === "unfiled") return "unfiled";
+  if (FOLDER_ID_UUID_RE.test(trimmed)) return trimmed;
+  return "";
+}
+
+function normalizeUrlTag(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^#+/, "")
+    .trim()
+    .slice(0, 32);
+}
 
 /**
  * Strictly validates a `returnTo` query parameter as a same-origin path
@@ -215,13 +239,26 @@ export function parseRecordListSearchParams(
       offset = Math.floor(parsed);
     }
   }
-  return { view, scope, search: query, offset };
+  const folderId = normalizeUrlFolderId(params.get("folderId"));
+  const tag = normalizeUrlTag(params.get("tag"));
+  return {
+    view,
+    scope,
+    search: query,
+    offset,
+    ...(folderId ? { folderId } : {}),
+    ...(tag ? { tag } : {}),
+  };
 }
 
 export function buildRecordListUrl(state: RecordListUrlState): string {
   const params = new URLSearchParams();
   if (state.view === "trash") params.set("view", "trash");
   if (state.scope !== "all") params.set("scope", state.scope);
+  const folderId = normalizeUrlFolderId(state.folderId);
+  if (folderId) params.set("folderId", folderId);
+  const tag = normalizeUrlTag(state.tag);
+  if (tag) params.set("tag", tag);
   const trimmed = state.search.trim().slice(0, 160);
   if (trimmed) params.set("q", trimmed);
   if (state.offset > 0 && Number.isFinite(state.offset)) {
