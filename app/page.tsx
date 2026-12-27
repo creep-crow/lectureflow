@@ -3,6 +3,7 @@ import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AudioLines,
+  Bookmark,
   Mic,
   Settings2,
   Download,
@@ -583,6 +584,25 @@ export default function Home() {
   useEffect(() => {
     handleTimestampJumpRef.current = handleTimestampJump;
   });
+  const bookmarkedSegments = useMemo(
+    () => c.segments.filter((seg) => Boolean(seg.bookmarked)),
+    [c.segments],
+  );
+  const latestSegment =
+    c.segments.length > 0 ? c.segments[c.segments.length - 1] : null;
+  const getCurrentNotesTimestampMs = useCallback((): number | null => {
+    const elapsed = c.getCurrentElapsedMs();
+    if (elapsed > 0) return elapsed;
+    return c.segments.length > 0
+      ? c.segments[c.segments.length - 1].offset_ms
+      : 0;
+  }, [c]);
+  const handleNotesBookmarkClick = useCallback(
+    (segment: { id: string; offset_ms: number }) => {
+      handleTimestampJumpRef.current(segment.offset_ms);
+    },
+    [],
+  );
   const onSummaryTimestampClick = useCallback((offsetMs: number) => {
     handleTimestampJumpRef.current(offsetMs);
   }, []);
@@ -1211,6 +1231,35 @@ export default function Home() {
                       }[c.status]}
               </LiveStatusRegion>
               <div className="transcript-toolbar-actions">
+                {latestSegment && (Boolean(c.current) || c.demo) && (
+                  <button
+                    type="button"
+                    className={
+                      latestSegment.bookmarked
+                        ? "toolbar-inline-btn quick-bookmark-btn is-bookmarked"
+                        : "toolbar-inline-btn quick-bookmark-btn"
+                    }
+                    aria-pressed={Boolean(latestSegment.bookmarked)}
+                    title={
+                      latestSegment.bookmarked
+                        ? "取消收藏最新转写片段"
+                        : "一键收藏最新转写片段"
+                    }
+                    onClick={() =>
+                      void c.toggleSegmentBookmark(
+                        latestSegment,
+                        !latestSegment.bookmarked,
+                      )
+                    }
+                  >
+                    <Bookmark
+                      size={12}
+                      aria-hidden="true"
+                      fill={latestSegment.bookmarked ? "currentColor" : "none"}
+                    />
+                    {latestSegment.bookmarked ? "已收藏最新" : "收藏最新"}
+                  </button>
+                )}
                 {geminiKeyRecovery && !c.captureAlert && (
                   <button
                     type="button"
@@ -1267,6 +1316,8 @@ export default function Home() {
                       speakerEditable={Boolean(c.current) || c.demo}
                       onAssignSpeaker={c.assignSegmentSpeaker}
                       onRenameSpeaker={c.renameSpeakerLabel}
+                      bookmarkable={Boolean(c.current) || c.demo}
+                      onToggleBookmark={c.toggleSegmentBookmark}
                     />
                   ) : (
                     <div className="empty-class">
@@ -1699,6 +1750,9 @@ export default function Home() {
                     onDiscard={c.discardNotes}
                     onExport={() => void c.exportClassroom()}
                     exporting={c.exporting}
+                    getCurrentTimestampMs={getCurrentNotesTimestampMs}
+                    bookmarkedSegments={bookmarkedSegments}
+                    onBookmarkClick={handleNotesBookmarkClick}
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (

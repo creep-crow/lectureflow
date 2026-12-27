@@ -424,6 +424,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
       return (props) => React.createElement("svg", { "data-icon": name, ...props });
     }
     export const AlertTriangle = icon("alert-triangle");
+    export const Bookmark = icon("bookmark");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
     export const Play = icon("play");
@@ -1973,6 +1974,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
       return (props) => React.createElement("svg", { "data-icon": name, ...props });
     }
     export const AlertTriangle = icon("alert-triangle");
+    export const Bookmark = icon("bookmark");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
     export const Play = icon("play");

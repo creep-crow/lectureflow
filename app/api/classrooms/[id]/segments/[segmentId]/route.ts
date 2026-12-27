@@ -9,6 +9,7 @@ const patchSegmentSchema = z
     english: z.string().trim().min(1).max(12000).optional(),
     chinese: z.string().max(16000).optional(),
     speaker: z.string().regex(SPEAKER_ID_RE).nullable().optional(),
+    bookmarked: z.boolean().optional(),
     expected_segments_revision: z.number().int().nonnegative().optional(),
     expected_english: z.string().max(12000).optional(),
     expected_chinese: z.string().max(16000).optional(),
@@ -19,9 +20,9 @@ const patchSegmentSchema = z
       (data.english !== undefined && data.chinese !== undefined) ||
       (data.english === undefined &&
         data.chinese === undefined &&
-        data.speaker !== undefined),
+        (data.speaker !== undefined || data.bookmarked !== undefined)),
     {
-      message: "请提供完整的英文和中文内容，或提供要更新的发言人标识。",
+      message: "请提供完整的英文和中文内容，或提供要更新的发言人或收藏状态。",
     },
   );
 

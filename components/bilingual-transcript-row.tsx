@@ -10,7 +10,15 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
+import {
+  Bookmark,
+  Languages,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import {
   formatTime,
   type Segment,
@@ -60,6 +68,11 @@ export type BilingualTranscriptRowProps = {
   onRenameSpeaker?: (
     speakerId: string,
     label: string,
+  ) => void | Promise<void>;
+  bookmarkable?: boolean;
+  onToggleBookmark?: (
+    segment: Segment,
+    bookmarked: boolean,
   ) => void | Promise<void>;
 };
 
@@ -513,7 +526,35 @@ export function BilingualTranscriptRow({
   speakerEditable = false,
   onAssignSpeaker,
   onRenameSpeaker,
+  bookmarkable = false,
+  onToggleBookmark,
 }: BilingualTranscriptRowProps) {
+  const isBookmarked = Boolean(segment.bookmarked);
+  const canBookmark = bookmarkable && Boolean(onToggleBookmark);
+  const bookmarkButton = canBookmark ? (
+    <button
+      type="button"
+      className={
+        isBookmarked
+          ? "segment-bookmark-btn is-bookmarked"
+          : "segment-bookmark-btn"
+      }
+      aria-pressed={isBookmarked}
+      aria-label={isBookmarked ? "取消收藏此片段" : "收藏此片段"}
+      title={isBookmarked ? "取消收藏" : "收藏重点片段"}
+      data-segment-edit-control="true"
+      onMouseDown={(e) => {
+        if (e.button === 0) e.preventDefault();
+      }}
+      onClick={() => void onToggleBookmark?.(segment, !isBookmarked)}
+    >
+      <Bookmark
+        size={14}
+        aria-hidden="true"
+        fill={isBookmarked ? "currentColor" : "none"}
+      />
+    </button>
+  ) : null;
   const isEditingHere =
     activeEdit !== null && activeEdit.segmentId === segment.id;
   const isEditingEnglish = isEditingHere && activeEdit.field === "english";
@@ -622,7 +663,9 @@ export function BilingualTranscriptRow({
       "record-transcript",
       highlighted ? "is-highlighted" : "",
       isAudioActive ? "is-audio-active" : "",
+      isBookmarked ? "is-bookmarked" : "",
       isEditingHere ? "is-editing" : "",
+      canBookmark ? "has-bookmark-control" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -830,6 +873,7 @@ export function BilingualTranscriptRow({
             {retranslateBar}
           </div>
         )}
+        {bookmarkButton}
       </article>
     );
   }
@@ -837,7 +881,9 @@ export function BilingualTranscriptRow({
   const liveArticleClass = [
     "transcript-row",
     highlighted ? "is-highlighted" : "",
+    isBookmarked ? "is-bookmarked" : "",
     isEditingHere ? "is-editing" : "",
+    canBookmark ? "has-bookmark-control" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -953,6 +999,7 @@ export function BilingualTranscriptRow({
         {editStatusBar}
         {retranslateBar}
       </div>
+      {bookmarkButton}
     </article>
   );
 }

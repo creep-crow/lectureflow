@@ -10,6 +10,7 @@ import {
 import { useParams } from "next/navigation";
 import Link from "@/components/classroom-link";
 import {
+  Bookmark,
   Download,
   Loader2,
   Mic,
@@ -122,6 +123,7 @@ export default function RecordDetail() {
     [scrollTarget, setScrollTarget] = useState<TranscriptScrollTarget | null>(
       null,
     ),
+    [bookmarksOnly, setBookmarksOnly] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [exportDialog, setExportDialog] = useState<{
       classroomId: string | null;
@@ -517,6 +519,286 @@ export default function RecordDetail() {
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
+  );
+  const bookmarkedSegments = useMemo(
+    () => visibleSegments.filter((seg) => Boolean(seg.bookmarked)),
+    [visibleSegments],
+  );
+  const displayedTranscriptSegments = useMemo(
+    () => (bookmarksOnly ? bookmarkedSegments : visibleSegments),
+    [bookmarksOnly, bookmarkedSegments, visibleSegments],
+  );
+  const bookmarkToggleSeqRef = useRef(0);
+  const bookmarkToggleTokenBySegRef = useRef(new Map<string, number>());
+  const confirmedBookmarkBySegRef = useRef(new Map<string, boolean>());
+  const inFlightBookmarkTargetsRef = useRef(new Set<string>());
+  const pendingBookmarkTogglesRef = useRef(
+    new Map<
+      string,
+      {
+        classroomId: string;
+        anchorId: string;
+        targetIds: string[];
+        bookmarked: boolean;
+        token: number;
+      }
+    >(),
+  );
+  const flushPendingArchiveBookmarkRef = useRef<() => Promise<void>>(
+    async () => {},
+  );
+
+  const hasPendingArchiveBookmarkForSeg = useCallback(
+    (classroomId: string, segId: string) => {
+      for (const entry of pendingBookmarkTogglesRef.current.values()) {
+        if (entry.classroomId === classroomId && entry.targetIds.includes(segId)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
+
+  const runArchiveBookmarkPatch = useCallback(
+    async (entry: {
+      classroomId: string;
+      anchorId: string;
+      targetIds: string[];
+      bookmarked: boolean;
+      token: number;
+    }) => {
+      const { classroomId, anchorId, targetIds, bookmarked, token } = entry;
+      const targetIdSet = new Set(targetIds);
+      const isRowCurrent = (rowId: string) =>
+        bookmarkToggleTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
+        token;
+      const patchRowBookmark = (row: Segment, nextFlag: boolean): Segment => {
+        if (nextFlag) {
+          return row.bookmarked ? row : { ...row, bookmarked: true };
+        }
+        if (!row.bookmarked) return row;
+        const rest = { ...row };
+        delete rest.bookmarked;
+        return rest;
+      };
+      for (const segId of targetIds) {
+        inFlightBookmarkTargetsRef.current.add(`${classroomId}:${segId}`);
+      }
+      try {
+        const resp = await fetch(
+          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              bookmarked,
+              expected_segments_revision: segmentsRevisionRef.current,
+            }),
+          },
+        );
+        const body = (await resp.json().catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        if (!resp.ok) {
+          throw Object.assign(
+            new Error(
+              typeof body.error === "string"
+                ? body.error
+                : "更新收藏状态失败。",
+            ),
+            {
+              status: resp.status,
+              code: typeof body.code === "string" ? body.code : undefined,
+            },
+          );
+        }
+        const res = body as unknown as SegmentEditPatchResult;
+        segmentsRevisionRef.current = res.segments_revision;
+        const savedBookmarked = Boolean(res.segment.bookmarked);
+        for (const segId of targetIds) {
+          confirmedBookmarkBySegRef.current.set(
+            `${classroomId}:${segId}`,
+            savedBookmarked,
+          );
+        }
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== classroomId) return prev;
+          return {
+            ...prev,
+            classroom: {
+              ...prev.classroom,
+              segments_revision: res.segments_revision,
+            },
+            segments: prev.segments.map((row) => {
+              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
+              return patchRowBookmark(row, savedBookmarked);
+            }),
+          };
+        });
+      } catch (e) {
+        const rollbackFlags = new Map<string, boolean>();
+        for (const segId of targetIds) {
+          const segKey = `${classroomId}:${segId}`;
+          if (confirmedBookmarkBySegRef.current.has(segKey)) {
+            rollbackFlags.set(
+              segId,
+              Boolean(confirmedBookmarkBySegRef.current.get(segKey)),
+            );
+          }
+        }
+        setData((prev) => {
+          if (!prev || prev.classroom.id !== classroomId) return prev;
+          let changed = false;
+          const nextSegments = prev.segments.map((row) => {
+            if (
+              !targetIdSet.has(row.id) ||
+              !isRowCurrent(row.id) ||
+              !rollbackFlags.has(row.id)
+            ) {
+              return row;
+            }
+            const reverted = patchRowBookmark(
+              row,
+              Boolean(rollbackFlags.get(row.id)),
+            );
+            if (reverted !== row) changed = true;
+            return reverted;
+          });
+          return changed ? { ...prev, segments: nextSegments } : prev;
+        });
+        setError(toRecoveryError(e));
+      } finally {
+        for (const segId of targetIds) {
+          inFlightBookmarkTargetsRef.current.delete(`${classroomId}:${segId}`);
+        }
+        for (const segId of targetIds) {
+          const segKey = `${classroomId}:${segId}`;
+          if (
+            !inFlightBookmarkTargetsRef.current.has(segKey) &&
+            !hasPendingArchiveBookmarkForSeg(classroomId, segId)
+          ) {
+            confirmedBookmarkBySegRef.current.delete(segKey);
+          }
+        }
+        if (pendingBookmarkTogglesRef.current.size > 0) {
+          void flushPendingArchiveBookmarkRef.current();
+        }
+      }
+    },
+    [hasPendingArchiveBookmarkForSeg],
+  );
+
+  const flushPendingArchiveBookmark = useCallback(async () => {
+    for (const [key, entry] of [...pendingBookmarkTogglesRef.current]) {
+      const hasInFlight = entry.targetIds.some((segId) =>
+        inFlightBookmarkTargetsRef.current.has(`${entry.classroomId}:${segId}`),
+      );
+      if (hasInFlight) continue;
+      pendingBookmarkTogglesRef.current.delete(key);
+      const stillCurrent = entry.targetIds.some(
+        (segId) =>
+          bookmarkToggleTokenBySegRef.current.get(
+            `${entry.classroomId}:${segId}`,
+          ) === entry.token,
+      );
+      if (!stillCurrent) {
+        for (const segId of entry.targetIds) {
+          const segKey = `${entry.classroomId}:${segId}`;
+          if (
+            !inFlightBookmarkTargetsRef.current.has(segKey) &&
+            !hasPendingArchiveBookmarkForSeg(entry.classroomId, segId)
+          ) {
+            confirmedBookmarkBySegRef.current.delete(segKey);
+          }
+        }
+        continue;
+      }
+      void runArchiveBookmarkPatch(entry);
+    }
+  }, [hasPendingArchiveBookmarkForSeg, runArchiveBookmarkPatch]);
+
+  useEffect(() => {
+    flushPendingArchiveBookmarkRef.current = flushPendingArchiveBookmark;
+  }, [flushPendingArchiveBookmark]);
+
+  const handleToggleBookmark = useCallback(
+    async (segment: Segment, nextBookmarked: boolean) => {
+      if (!data) return;
+      const classroomId = data.classroom.id;
+      const targetIds = [
+        ...new Set<string>([segment.id, ...(segment.translation_group ?? [])]),
+      ];
+      const targetIdSet = new Set(targetIds);
+      const token = ++bookmarkToggleSeqRef.current;
+      for (const segId of targetIds) {
+        bookmarkToggleTokenBySegRef.current.set(`${classroomId}:${segId}`, token);
+      }
+      for (const row of data.segments) {
+        if (!targetIdSet.has(row.id)) continue;
+        const segKey = `${classroomId}:${row.id}`;
+        if (!confirmedBookmarkBySegRef.current.has(segKey)) {
+          confirmedBookmarkBySegRef.current.set(segKey, Boolean(row.bookmarked));
+        }
+      }
+      const patchRowBookmark = (row: Segment, nextFlag: boolean): Segment => {
+        if (nextFlag) {
+          return row.bookmarked ? row : { ...row, bookmarked: true };
+        }
+        if (!row.bookmarked) return row;
+        const rest = { ...row };
+        delete rest.bookmarked;
+        return rest;
+      };
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== classroomId) return prev;
+        return {
+          ...prev,
+          segments: prev.segments.map((row) => {
+            if (!targetIdSet.has(row.id)) return row;
+            return patchRowBookmark(row, nextBookmarked);
+          }),
+        };
+      });
+      for (const [key, existing] of [...pendingBookmarkTogglesRef.current]) {
+        if (existing.classroomId !== classroomId) continue;
+        if (
+          existing.targetIds.some((segId) => targetIdSet.has(segId)) &&
+          !existing.targetIds.some(
+            (segId) =>
+              bookmarkToggleTokenBySegRef.current.get(
+                `${classroomId}:${segId}`,
+              ) === existing.token,
+          )
+        ) {
+          pendingBookmarkTogglesRef.current.delete(key);
+        }
+      }
+      const hasInFlight = targetIds.some((segId) =>
+        inFlightBookmarkTargetsRef.current.has(`${classroomId}:${segId}`),
+      );
+      const pendingKey = `${classroomId}:${segment.id}`;
+      if (hasInFlight) {
+        pendingBookmarkTogglesRef.current.set(pendingKey, {
+          classroomId,
+          anchorId: segment.id,
+          targetIds,
+          bookmarked: nextBookmarked,
+          token,
+        });
+        return;
+      }
+      pendingBookmarkTogglesRef.current.delete(pendingKey);
+      await runArchiveBookmarkPatch({
+        classroomId,
+        anchorId: segment.id,
+        targetIds,
+        bookmarked: nextBookmarked,
+        token,
+      });
+    },
+    [data, runArchiveBookmarkPatch],
   );
   const speakerLabels: SpeakerLabels = useMemo(
     () => data?.classroom.speaker_labels ?? {},
@@ -1228,8 +1510,21 @@ export default function RecordDetail() {
       audioPlayer.seekToTimelineMs(offsetMs, { autoPlay: true });
     }
     if (!target) return;
+    if (bookmarksOnly && !target.bookmarked) {
+      setBookmarksOnly(false);
+    }
     triggerRowHighlight(target.id, offsetMs);
   }
+  const getCurrentNotesTimestampMs = useCallback((): number | null => {
+    const audioMs = audioPlayer.getCurrentTimelineMs();
+    if (audioMs !== null) return audioMs;
+    if (activeTimestampMs !== null) return activeTimestampMs;
+    if (highlightedSegmentId) {
+      const found = visibleSegments.find((s) => s.id === highlightedSegmentId);
+      if (found) return found.offset_ms;
+    }
+    return 0;
+  }, [audioPlayer, activeTimestampMs, highlightedSegmentId, visibleSegments]);
   const handleTimestampJumpRef = useRef(handleTimestampJump);
   useEffect(() => {
     handleTimestampJumpRef.current = handleTimestampJump;
@@ -1550,6 +1845,26 @@ export default function RecordDetail() {
                   课堂原文
                 </h2>
                 <div className="record-panel-actions">
+                  <button
+                    type="button"
+                    className={
+                      bookmarksOnly
+                        ? "outline-btn bookmarks-filter-btn is-active"
+                        : "outline-btn bookmarks-filter-btn"
+                    }
+                    aria-pressed={bookmarksOnly}
+                    onClick={() => setBookmarksOnly((prev) => !prev)}
+                  >
+                    <Bookmark
+                      size={13}
+                      aria-hidden="true"
+                      fill={bookmarksOnly ? "currentColor" : "none"}
+                    />
+                    <span>仅看收藏</span>
+                    <span className="bookmarks-filter-count">
+                      {bookmarkedSegments.length}
+                    </span>
+                  </button>
                   <CopyTranscriptButton
                     segments={data.segments}
                     showTranslation={translation}
@@ -1580,33 +1895,49 @@ export default function RecordDetail() {
                 />
               )}
               {data.segments.length ? (
-                <div
-                  className="record-transcript-scroll"
-                  ref={archiveScrollRef}
-                  role="region"
-                  tabIndex={0}
-                  aria-label="课堂原文"
-                >
-                  <TranscriptList
-                    segments={visibleSegments}
-                    showTranslation={translation}
-                    variant="archive"
-                    scrollContainerRef={archiveScrollRef}
-                    highlightedSegmentId={highlightedSegmentId}
-                    activeAudioSegmentId={audioPlayer.activeAudioSegmentId}
-                    isAudioPlaying={audioPlayer.playing}
-                    hasAudio={audioPlayer.hasAudio}
-                    onTimestampClick={handleTranscriptTimestampClick}
-                    searchQuery={trimmedSearch}
-                    scrollTarget={scrollTarget}
-                    segmentEditor={segmentEditor}
-                    speakerLabels={speakerLabels}
-                    availableSpeakers={availableSpeakers}
-                    speakerEditable={!loadingMore && !summary.generating}
-                    onAssignSpeaker={handleAssignSpeaker}
-                    onRenameSpeaker={handleRenameSpeaker}
-                  />
-                </div>
+                displayedTranscriptSegments.length ? (
+                  <div
+                    className="record-transcript-scroll"
+                    ref={archiveScrollRef}
+                    role="region"
+                    tabIndex={0}
+                    aria-label="课堂原文"
+                  >
+                    <TranscriptList
+                      segments={displayedTranscriptSegments}
+                      showTranslation={translation}
+                      variant="archive"
+                      scrollContainerRef={archiveScrollRef}
+                      highlightedSegmentId={highlightedSegmentId}
+                      activeAudioSegmentId={audioPlayer.activeAudioSegmentId}
+                      isAudioPlaying={audioPlayer.playing}
+                      hasAudio={audioPlayer.hasAudio}
+                      onTimestampClick={handleTranscriptTimestampClick}
+                      searchQuery={trimmedSearch}
+                      scrollTarget={scrollTarget}
+                      segmentEditor={segmentEditor}
+                      speakerLabels={speakerLabels}
+                      availableSpeakers={availableSpeakers}
+                      speakerEditable={!loadingMore && !summary.generating}
+                      onAssignSpeaker={handleAssignSpeaker}
+                      onRenameSpeaker={handleRenameSpeaker}
+                      bookmarkable={!loadingMore && !summary.generating}
+                      onToggleBookmark={handleToggleBookmark}
+                    />
+                  </div>
+                ) : (
+                  <div className="bookmarks-empty-state">
+                    <Bookmark size={22} aria-hidden="true" />
+                    <p>当前课堂还没有收藏的片段。</p>
+                    <button
+                      type="button"
+                      className="outline-btn"
+                      onClick={() => setBookmarksOnly(false)}
+                    >
+                      显示全部原文
+                    </button>
+                  </div>
+                )
               ) : (
                 <p className="record-placeholder">这堂课还没有转写内容。</p>
               )}
@@ -1724,6 +2055,9 @@ export default function RecordDetail() {
                   onExport={() => void exportRecord()}
                   exporting={exportDisabled}
                   activeMatchRange={notesMatchRange}
+                  getCurrentTimestampMs={getCurrentNotesTimestampMs}
+                  bookmarkedSegments={bookmarkedSegments}
+                  onBookmarkClick={handleTranscriptTimestampClick}
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>
