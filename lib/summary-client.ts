@@ -15,6 +15,10 @@ import {
   readJsonResultStream,
   type TranslationProgress,
 } from "./translation-stream";
+import type {
+  BuiltInSummaryTemplateId,
+  CustomSummaryTemplateInput,
+} from "./summary-templates";
 
 const SUMMARY_TIMEOUT_MS = 600000;
 
@@ -72,6 +76,8 @@ export interface SummarizeClassroomOptions {
   classroomId: string;
   settings: SummarySettingsInput;
   requestId?: string;
+  templateId?: BuiltInSummaryTemplateId;
+  customTemplate?: CustomSummaryTemplateInput;
   signal?: AbortSignal;
   timeoutMs?: number;
   onProgress?: (event: TranslationProgress) => void;
@@ -82,6 +88,8 @@ export async function summarizeClassroom({
   classroomId,
   settings,
   requestId,
+  templateId,
+  customTemplate,
   signal,
   timeoutMs,
   onProgress,
@@ -103,6 +111,11 @@ export async function summarizeClassroom({
     stream: true,
     thinking: settings.translationThinking,
     thinkingControl: settings.translationThinkingControl,
+    ...(customTemplate
+      ? { customTemplate }
+      : templateId
+        ? { templateId }
+        : {}),
   });
 
   const attempt = await fetchApiResponse(path, {
