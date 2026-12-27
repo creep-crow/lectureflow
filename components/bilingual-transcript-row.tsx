@@ -10,7 +10,21 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
-import { Languages, Loader2, Pause, Play, RefreshCw, X } from "lucide-react";
+import {
+  AlertCircle,
+  Languages,
+  Loader2,
+  Pause,
+  Pencil,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   formatTime,
   type Segment,
@@ -102,6 +116,13 @@ function InlineSegmentTextarea({
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const initializedRef = useRef(false);
+  const articleElRef = useRef<HTMLElement | null>(null);
+  const exitIntentRef = useRef<"keyboard" | "blur" | null>(null);
+  const fieldRef = useRef<EditableSegmentField>(field);
+
+  useEffect(() => {
+    fieldRef.current = field;
+  }, [field]);
 
   const syncHeight = () => {
     const el = ref.current;
@@ -118,6 +139,7 @@ function InlineSegmentTextarea({
     const el = ref.current;
     if (!el || initializedRef.current) return;
     initializedRef.current = true;
+    articleElRef.current = el.closest("article");
     el.focus({ preventScroll: true });
     const caret = Math.max(
       0,
@@ -131,28 +153,76 @@ function InlineSegmentTextarea({
     syncHeight();
   }, [initialCaretOffset]);
 
+  useEffect(() => {
+    if (hasError) {
+      exitIntentRef.current = null;
+    }
+  }, [hasError]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const clearKeyboardExitIntent = (event: Event) => {
+      if (exitIntentRef.current !== "keyboard") return;
+      if (!disabled && event.target === ref.current) return;
+      exitIntentRef.current = null;
+    };
+    document.addEventListener("pointerdown", clearKeyboardExitIntent, true);
+    document.addEventListener("mousedown", clearKeyboardExitIntent, true);
+    return () => {
+      document.removeEventListener("pointerdown", clearKeyboardExitIntent, true);
+      document.removeEventListener("mousedown", clearKeyboardExitIntent, true);
+    };
+  }, [disabled]);
+
+  useEffect(() => {
+    return () => {
+      if (exitIntentRef.current !== "keyboard") return;
+      const article = articleElRef.current;
+      const restoreField = fieldRef.current;
+      if (!article || typeof document === "undefined") return;
+      queueMicrotask(() => {
+        if (!article.isConnected) return;
+        const active = document.activeElement;
+        const focusLostToDocument =
+          !active ||
+          active === document.body ||
+          active === document.documentElement;
+        if (!focusLostToDocument) return;
+        const targetEl =
+          article.querySelector<HTMLElement>(
+            `[data-segment-field="${restoreField}"]`,
+          ) ?? article.querySelector<HTMLElement>(".segment-edit-trigger");
+        targetEl?.focus({ preventScroll: true });
+      });
+    };
+  }, []);
+
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) {
       return;
     }
     if (e.key === "Escape") {
       e.preventDefault();
+      exitIntentRef.current = "keyboard";
       onCancel();
       return;
     }
     if (e.key === "Tab") {
       e.preventDefault();
+      exitIntentRef.current = "keyboard";
       onCommit({ advance: e.shiftKey ? -1 : 1 });
       return;
     }
     if (e.key === "Enter") {
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
+        exitIntentRef.current = "keyboard";
         onCommit();
         return;
       }
       if (!e.shiftKey) {
         e.preventDefault();
+        exitIntentRef.current = "keyboard";
         onCommit({ advance: 1 });
       }
     }
@@ -167,6 +237,7 @@ function InlineSegmentTextarea({
     ) {
       return;
     }
+    exitIntentRef.current = "blur";
     onCommit();
   }
 
@@ -190,6 +261,7 @@ function InlineSegmentTextarea({
       disabled={disabled}
       placeholder={field === "chinese" ? "输入中文译文…" : "输入英文原文…"}
       onChange={(e) => {
+        exitIntentRef.current = null;
         onChange(e.target.value);
       }}
       onKeyDown={handleKeyDown}
@@ -229,6 +301,32 @@ function allocateNextSpeakerId(existing: readonly string[]): string {
   return `speaker_${n}`;
 }
 
+function resolveSpeakerSaveError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (
+    error &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof (error as { message?: unknown }).message === "string" &&
+    (error as { message: string }).message.trim()
+  ) {
+    return (error as { message: string }).message.trim();
+  }
+  return "保存失败，请重试";
+}
+
+type SpeakerPopoverRetryAction =
+  | { kind: "assign"; speakerId: string | null }
+  | { kind: "add"; speakerId: string }
+  | { kind: "rename"; speakerId: string };
+
+type SpeakerPopoverError = {
+  message: string;
+  retryAction: SpeakerPopoverRetryAction;
+};
+
 function SpeakerBadgeControl({
   segment,
   speakerLabels,
@@ -253,7 +351,13 @@ function SpeakerBadgeControl({
   const [open, setOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const [errorState, setErrorState] = useState<SpeakerPopoverError | null>(
+    null,
+  );
+  const [focusRenameSeq, setFocusRenameSeq] = useState(0);
+  const busyRef = useRef(false);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const pendingFocusRenameRef = useRef(false);
 
   const currentSpeaker = segment.speaker?.trim() || null;
   const displayName = currentSpeaker
@@ -267,31 +371,26 @@ function SpeakerBadgeControl({
   );
 
   useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: globalThis.MouseEvent) => {
-      if (
-        wrapRef.current &&
-        event.target instanceof Node &&
-        !wrapRef.current.contains(event.target)
-      ) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
+    if (!open || busy || !pendingFocusRenameRef.current) return;
+    const input = renameInputRef.current;
+    if (!input) return;
+    pendingFocusRenameRef.current = false;
+    input.focus();
+    input.select();
+  }, [open, busy, currentSpeaker, focusRenameSeq]);
 
   if (!currentSpeaker && !canEdit) {
     return null;
+  }
+
+  if (!canEdit) {
+    return (
+      <div className="speaker-control-wrap" data-segment-edit-control="true">
+        <span className={`speaker-badge is-speaker-${colorIdx}`}>
+          {displayName}
+        </span>
+      </div>
+    );
   }
 
   const speakerOptions = Array.from(
@@ -301,89 +400,147 @@ function SpeakerBadgeControl({
     ]),
   );
 
-  function toggleOpen() {
-    if (!canEdit) return;
-    setOpen((prev) => {
-      const next = !prev;
-      if (next && currentSpeaker) {
+  function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen && busyRef.current) {
+      return;
+    }
+    if (nextOpen) {
+      setErrorState(null);
+      pendingFocusRenameRef.current = false;
+      if (currentSpeaker) {
         setRenameDraft(
           speakerLabels?.[currentSpeaker] ??
             resolveSpeakerDisplayName(currentSpeaker, speakerLabels),
         );
+      } else {
+        setRenameDraft("");
       }
-      return next;
-    });
+      setOpen(true);
+      return;
+    }
+    pendingFocusRenameRef.current = false;
+    setErrorState(null);
+    setOpen(false);
   }
 
   async function handleAssign(speakerId: string | null) {
-    if (!onAssignSpeaker || busy) return;
+    if (!onAssignSpeaker || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
+    setErrorState(null);
     try {
       await onAssignSpeaker(segment, speakerId);
       setOpen(false);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "assign", speakerId },
+      });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
-  async function handleAddSpeaker() {
-    const nextId = allocateNextSpeakerId(speakerOptions);
-    await handleAssign(nextId);
+  async function handleAddSpeaker(targetSpeakerId?: string) {
+    if (!onAssignSpeaker || busyRef.current) return;
+    const nextId = targetSpeakerId ?? allocateNextSpeakerId(speakerOptions);
+    busyRef.current = true;
+    setBusy(true);
+    setErrorState(null);
+    try {
+      await onAssignSpeaker(segment, nextId);
+      setRenameDraft(
+        speakerLabels?.[nextId] ??
+          resolveSpeakerDisplayName(nextId, speakerLabels),
+      );
+      pendingFocusRenameRef.current = true;
+      setFocusRenameSeq((prev) => prev + 1);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "add", speakerId: nextId },
+      });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }
 
-  async function handleRenameSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!currentSpeaker || !onRenameSpeaker || busy) return;
+  async function handleRenameSubmit(e?: FormEvent<HTMLFormElement>) {
+    e?.preventDefault();
+    if (!currentSpeaker || !onRenameSpeaker || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
+    setErrorState(null);
     try {
       await onRenameSpeaker(currentSpeaker, renameDraft.trim());
       setOpen(false);
+    } catch (error) {
+      setErrorState({
+        message: resolveSpeakerSaveError(error),
+        retryAction: { kind: "rename", speakerId: currentSpeaker },
+      });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
-  return (
-    <div
-      ref={wrapRef}
-      className="speaker-control-wrap"
-      data-segment-edit-control="true"
-    >
-      {currentSpeaker ? (
-        canEdit ? (
-          <button
-            type="button"
-            className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            title="点击更改本段发言人或全局重命名"
-            onClick={toggleOpen}
-          >
-            {displayName}
-          </button>
-        ) : (
-          <span className={`speaker-badge is-speaker-${colorIdx}`}>
-            {displayName}
-          </span>
-        )
-      ) : (
-        <button
-          type="button"
-          className="speaker-add-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          title="为本段指定发言人"
-          onClick={toggleOpen}
-        >
-          <span aria-hidden="true">+</span>
-          <span>发言人</span>
-        </button>
-      )}
+  function handleRenameKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (
+      e.key === "Enter" &&
+      (e.nativeEvent.isComposing || e.keyCode === 229)
+    ) {
+      e.preventDefault();
+    }
+  }
 
-      {open && canEdit && (
-        <div
+  async function handleRetry() {
+    if (!errorState || busyRef.current) return;
+    const { retryAction } = errorState;
+    if (retryAction.kind === "assign") {
+      await handleAssign(retryAction.speakerId);
+      return;
+    }
+    if (retryAction.kind === "add") {
+      await handleAddSpeaker(retryAction.speakerId);
+      return;
+    }
+    await handleRenameSubmit();
+  }
+
+  return (
+    <div className="speaker-control-wrap" data-segment-edit-control="true">
+      <Popover open={open} onOpenChange={handleOpenChange}>
+        <PopoverTrigger asChild>
+          {currentSpeaker ? (
+            <button
+              type="button"
+              className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
+              title="点击更改本段发言人或全局重命名"
+            >
+              {displayName}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="speaker-add-trigger"
+              title="为本段指定发言人"
+            >
+              <span aria-hidden="true">+</span>
+              <span>发言人</span>
+            </button>
+          )}
+        </PopoverTrigger>
+
+        <PopoverContent
+          side="bottom"
+          align="start"
+          sideOffset={6}
+          collisionPadding={8}
+          avoidCollisions={true}
           className="speaker-popover"
-          role="dialog"
           aria-label="发言人设置"
           data-segment-edit-control="true"
         >
@@ -462,6 +619,7 @@ function SpeakerBadgeControl({
               </label>
               <div className="speaker-rename-row">
                 <input
+                  ref={renameInputRef}
                   id={`speaker-rename-${segment.id}`}
                   type="text"
                   className="speaker-rename-input"
@@ -470,6 +628,7 @@ function SpeakerBadgeControl({
                   disabled={busy}
                   placeholder="输入显示名称，如 Prof. Lin"
                   onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={handleRenameKeyDown}
                 />
                 <button
                   type="submit"
@@ -481,8 +640,34 @@ function SpeakerBadgeControl({
               </div>
             </form>
           )}
-        </div>
-      )}
+
+          {errorState && (
+            <div className="speaker-popover-error" role="alert">
+              <div className="speaker-popover-error-main">
+                <AlertCircle
+                  size={14}
+                  aria-hidden="true"
+                  className="speaker-popover-error-icon"
+                />
+                <span
+                  className="speaker-popover-error-text"
+                  title={errorState.message}
+                >
+                  {errorState.message}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="speaker-popover-retry-btn"
+                disabled={busy}
+                onClick={() => void handleRetry()}
+              >
+                重试
+              </button>
+            </div>
+          )}
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }
@@ -522,6 +707,18 @@ export function BilingualTranscriptRow({
     retranslatePrompt !== null &&
     retranslatePrompt.segmentId === segment.id &&
     !isEditingHere;
+  const timeLabel = formatTime(segment.offset_ms);
+  const editHintId = editable ? `segment-edit-hint-${segment.id}` : undefined;
+  const editHintNode = editHintId ? (
+    <span id={editHintId} className="sr-only">
+      按 Enter 或空格编辑
+    </span>
+  ) : null;
+
+  function handleEditTriggerClick() {
+    if (!editable || !onStartEdit || isEditingHere) return;
+    onStartEdit(segment, "english", segment.english.length);
+  }
 
   function handleParagraphClick(
     e: MouseEvent<HTMLParagraphElement>,
@@ -538,6 +735,39 @@ export function BilingualTranscriptRow({
     );
     onStartEdit(segment, field, caret);
   }
+
+  function handleParagraphKeyDown(
+    e: KeyboardEvent<HTMLParagraphElement>,
+    field: EditableSegmentField,
+    rawText: string,
+  ) {
+    if (!editable || !onStartEdit) return;
+    if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+      e.preventDefault();
+      onStartEdit(segment, field, rawText.length);
+    }
+  }
+
+  const editTriggerButton = editable ? (
+    <button
+      type="button"
+      className={
+        isEditingHere
+          ? "icon-btn segment-edit-trigger is-active"
+          : "icon-btn segment-edit-trigger"
+      }
+      aria-label={`编辑 ${timeLabel} 片段`}
+      aria-pressed={isEditingHere ? true : undefined}
+      title="编辑此段转写"
+      data-segment-edit-control={isEditingHere ? "true" : undefined}
+      onClick={handleEditTriggerClick}
+    >
+      <Pencil size={14} aria-hidden="true" />
+    </button>
+  ) : null;
+  const rowActions = editTriggerButton ? (
+    <div className="segment-row-actions">{editTriggerButton}</div>
+  ) : null;
 
   const editStatusBar = isEditingHere ? (
     <div className="segment-edit-meta" data-segment-edit-control="true">
@@ -617,7 +847,6 @@ export function BilingualTranscriptRow({
   ) : null;
 
   if (variant === "archive") {
-    const timeLabel = formatTime(segment.offset_ms);
     const articleClass = [
       "record-transcript",
       highlighted ? "is-highlighted" : "",
@@ -626,8 +855,94 @@ export function BilingualTranscriptRow({
     ]
       .filter(Boolean)
       .join(" ");
+    const showSpeakerControl =
+      Boolean(segment.speaker?.trim()) || speakerEditable;
+    const archiveEnglishNode =
+      isEditingEnglish && onDraftChange && onCommitEdit && onCancelEdit ? (
+        <InlineSegmentTextarea
+          key={`${segment.id}:english`}
+          value={activeEdit.draft}
+          field="english"
+          variant="archive"
+          initialCaretOffset={activeEdit.initialCaretOffset}
+          disabled={activeEdit.saving}
+          hasError={Boolean(activeEdit.error)}
+          onChange={onDraftChange}
+          onCommit={onCommitEdit}
+          onCancel={onCancelEdit}
+        />
+      ) : (
+        <p
+          lang="en"
+          className={editable ? "segment-editable-text" : undefined}
+          tabIndex={editable ? 0 : undefined}
+          role={editable ? "button" : undefined}
+          aria-describedby={editHintId}
+          data-segment-field={editable ? "english" : undefined}
+          title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
+          onClick={
+            editable
+              ? (e) => handleParagraphClick(e, "english", segment.english)
+              : undefined
+          }
+          onKeyDown={
+            editable
+              ? (e) => handleParagraphKeyDown(e, "english", segment.english)
+              : undefined
+          }
+        >
+          {renderHighlightedText(segment.english, searchQuery)}
+        </p>
+      );
+    const archiveChineseNode = showTranslation
+      ? isEditingChinese && onDraftChange && onCommitEdit && onCancelEdit ? (
+          <InlineSegmentTextarea
+            key={`${segment.id}:chinese`}
+            value={activeEdit.draft}
+            field="chinese"
+            variant="archive"
+            initialCaretOffset={activeEdit.initialCaretOffset}
+            disabled={activeEdit.saving}
+            hasError={Boolean(activeEdit.error)}
+            onChange={onDraftChange}
+            onCommit={onCommitEdit}
+            onCancel={onCancelEdit}
+          />
+        ) : (
+          <p
+            className={
+              editable
+                ? "record-chinese segment-editable-text"
+                : "record-chinese"
+            }
+            tabIndex={editable ? 0 : undefined}
+            role={editable ? "button" : undefined}
+            aria-describedby={editHintId}
+            data-segment-field={editable ? "chinese" : undefined}
+            title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
+            onClick={
+              editable
+                ? (e) => handleParagraphClick(e, "chinese", segment.chinese)
+                : undefined
+            }
+            onKeyDown={
+              editable
+                ? (e) => handleParagraphKeyDown(e, "chinese", segment.chinese)
+                : undefined
+            }
+          >
+            {segment.chinese.trim()
+              ? renderHighlightedText(segment.chinese, searchQuery)
+              : "这段尚未保存翻译。"}
+          </p>
+        )
+      : null;
     return (
-      <article className={articleClass}>
+      <article
+        className={articleClass}
+        data-editable={editable ? "true" : undefined}
+        data-has-actions={rowActions ? "true" : undefined}
+      >
         <button
           type="button"
           className={
@@ -677,8 +992,8 @@ export function BilingualTranscriptRow({
           ) : null}
           <span>{timeLabel}</span>
         </button>
-        {Boolean(segment.speaker?.trim()) || speakerEditable ? (
-          <div>
+        {showSpeakerControl ? (
+          <div className="segment-row-content">
             <SpeakerBadgeControl
               segment={segment}
               speakerLabels={speakerLabels}
@@ -687,149 +1002,22 @@ export function BilingualTranscriptRow({
               onAssignSpeaker={onAssignSpeaker}
               onRenameSpeaker={onRenameSpeaker}
             />
-            {isEditingEnglish &&
-            onDraftChange &&
-            onCommitEdit &&
-            onCancelEdit ? (
-              <InlineSegmentTextarea
-                key={`${segment.id}:english`}
-                value={activeEdit.draft}
-                field="english"
-                variant="archive"
-                initialCaretOffset={activeEdit.initialCaretOffset}
-                disabled={activeEdit.saving}
-                hasError={Boolean(activeEdit.error)}
-                onChange={onDraftChange}
-                onCommit={onCommitEdit}
-                onCancel={onCancelEdit}
-              />
-            ) : (
-              <p
-                lang="en"
-                className={editable ? "segment-editable-text" : undefined}
-                title={editable ? "点击编辑英文原文" : undefined}
-                onClick={
-                  editable
-                    ? (e) => handleParagraphClick(e, "english", segment.english)
-                    : undefined
-                }
-              >
-                {renderHighlightedText(segment.english, searchQuery)}
-              </p>
-            )}
-            {showTranslation &&
-              (isEditingChinese &&
-              onDraftChange &&
-              onCommitEdit &&
-              onCancelEdit ? (
-                <InlineSegmentTextarea
-                  key={`${segment.id}:chinese`}
-                  value={activeEdit.draft}
-                  field="chinese"
-                  variant="archive"
-                  initialCaretOffset={activeEdit.initialCaretOffset}
-                  disabled={activeEdit.saving}
-                  hasError={Boolean(activeEdit.error)}
-                  onChange={onDraftChange}
-                  onCommit={onCommitEdit}
-                  onCancel={onCancelEdit}
-                />
-              ) : (
-                <p
-                  className={
-                    editable
-                      ? "record-chinese segment-editable-text"
-                      : "record-chinese"
-                  }
-                  title={editable ? "点击编辑中文译文" : undefined}
-                  onClick={
-                    editable
-                      ? (e) =>
-                          handleParagraphClick(e, "chinese", segment.chinese)
-                      : undefined
-                  }
-                >
-                  {segment.chinese.trim()
-                    ? renderHighlightedText(segment.chinese, searchQuery)
-                    : "这段尚未保存翻译。"}
-                </p>
-              ))}
+            {archiveEnglishNode}
+            {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
+            {editHintNode}
           </div>
         ) : (
-          <div>
-            {isEditingEnglish &&
-            onDraftChange &&
-            onCommitEdit &&
-            onCancelEdit ? (
-              <InlineSegmentTextarea
-                key={`${segment.id}:english`}
-                value={activeEdit.draft}
-                field="english"
-                variant="archive"
-                initialCaretOffset={activeEdit.initialCaretOffset}
-                disabled={activeEdit.saving}
-                hasError={Boolean(activeEdit.error)}
-                onChange={onDraftChange}
-                onCommit={onCommitEdit}
-                onCancel={onCancelEdit}
-              />
-            ) : (
-              <p
-                lang="en"
-                className={editable ? "segment-editable-text" : undefined}
-                title={editable ? "点击编辑英文原文" : undefined}
-                onClick={
-                  editable
-                    ? (e) => handleParagraphClick(e, "english", segment.english)
-                    : undefined
-                }
-              >
-                {renderHighlightedText(segment.english, searchQuery)}
-              </p>
-            )}
-            {showTranslation &&
-              (isEditingChinese &&
-              onDraftChange &&
-              onCommitEdit &&
-              onCancelEdit ? (
-                <InlineSegmentTextarea
-                  key={`${segment.id}:chinese`}
-                  value={activeEdit.draft}
-                  field="chinese"
-                  variant="archive"
-                  initialCaretOffset={activeEdit.initialCaretOffset}
-                  disabled={activeEdit.saving}
-                  hasError={Boolean(activeEdit.error)}
-                  onChange={onDraftChange}
-                  onCommit={onCommitEdit}
-                  onCancel={onCancelEdit}
-                />
-              ) : (
-                <p
-                  className={
-                    editable
-                      ? "record-chinese segment-editable-text"
-                      : "record-chinese"
-                  }
-                  title={editable ? "点击编辑中文译文" : undefined}
-                  onClick={
-                    editable
-                      ? (e) =>
-                          handleParagraphClick(e, "chinese", segment.chinese)
-                      : undefined
-                  }
-                >
-                  {segment.chinese.trim()
-                    ? renderHighlightedText(segment.chinese, searchQuery)
-                    : "这段尚未保存翻译。"}
-                </p>
-              ))}
+          <div className="segment-row-content">
+            {archiveEnglishNode}
+            {archiveChineseNode}
             {editStatusBar}
             {retranslateBar}
+            {editHintNode}
           </div>
         )}
+        {rowActions}
       </article>
     );
   }
@@ -843,9 +1031,13 @@ export function BilingualTranscriptRow({
     .join(" ");
 
   return (
-    <article className={liveArticleClass}>
-      <span className="timestamp">{formatTime(segment.offset_ms)}</span>
-      <div>
+    <article
+      className={liveArticleClass}
+      data-editable={editable ? "true" : undefined}
+      data-has-actions={rowActions ? "true" : undefined}
+    >
+      <span className="timestamp">{timeLabel}</span>
+      <div className="segment-row-content">
         <SpeakerBadgeControl
           segment={segment}
           speakerLabels={speakerLabels}
@@ -873,10 +1065,19 @@ export function BilingualTranscriptRow({
               editable ? "english segment-editable-text" : "english"
             }
             lang="en"
-            title={editable ? "点击编辑英文原文" : undefined}
+            tabIndex={editable ? 0 : undefined}
+            role={editable ? "button" : undefined}
+            aria-describedby={editHintId}
+            data-segment-field={editable ? "english" : undefined}
+            title={editable ? "点击或按 Enter 编辑英文原文" : undefined}
             onClick={
               editable
                 ? (e) => handleParagraphClick(e, "english", segment.english)
+                : undefined
+            }
+            onKeyDown={
+              editable
+                ? (e) => handleParagraphKeyDown(e, "english", segment.english)
                 : undefined
             }
           >
@@ -906,10 +1107,20 @@ export function BilingualTranscriptRow({
                 className={
                   editable ? "chinese segment-editable-text" : "chinese"
                 }
-                title={editable ? "点击编辑中文译文" : undefined}
+                tabIndex={editable ? 0 : undefined}
+                role={editable ? "button" : undefined}
+                aria-describedby={editHintId}
+                data-segment-field={editable ? "chinese" : undefined}
+                title={editable ? "点击或按 Enter 编辑中文译文" : undefined}
                 onClick={
                   editable
                     ? (e) => handleParagraphClick(e, "chinese", segment.chinese)
+                    : undefined
+                }
+                onKeyDown={
+                  editable
+                    ? (e) =>
+                        handleParagraphKeyDown(e, "chinese", segment.chinese)
                     : undefined
                 }
               >
@@ -940,10 +1151,19 @@ export function BilingualTranscriptRow({
                   ? "chinese pending segment-editable-text"
                   : "chinese pending"
               }
-              title={editable ? "点击输入中文译文" : undefined}
+              tabIndex={editable ? 0 : undefined}
+              role={editable ? "button" : undefined}
+              aria-describedby={editHintId}
+              data-segment-field={editable ? "chinese" : undefined}
+              title={editable ? "点击或按 Enter 输入中文译文" : undefined}
               onClick={
                 editable
                   ? (e) => handleParagraphClick(e, "chinese", "")
+                  : undefined
+              }
+              onKeyDown={
+                editable
+                  ? (e) => handleParagraphKeyDown(e, "chinese", "")
                   : undefined
               }
             >
@@ -952,7 +1172,9 @@ export function BilingualTranscriptRow({
           ))}
         {editStatusBar}
         {retranslateBar}
+        {editHintNode}
       </div>
+      {rowActions}
     </article>
   );
 }

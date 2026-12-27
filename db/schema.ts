@@ -26,6 +26,9 @@ export const classrooms = sqliteTable(
     createdAt: text("created_at").notNull(),
     notes: text("notes").notNull().default(""),
     speakerLabels: text("speaker_labels").notNull().default("{}"),
+    speakerLabelsRevision: integer("speaker_labels_revision")
+      .notNull()
+      .default(0),
     folderId: text("folder_id").references(() => folders.id, {
       onDelete: "set null",
     }),

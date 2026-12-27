@@ -23,7 +23,7 @@ const speakerLabelsSchema = z
 const schema = z
   .object({
     speaker_labels: speakerLabelsSchema,
-    revision: z.number().int().nonnegative(),
+    speaker_labels_revision: z.number().int().nonnegative(),
   })
   .strict();
 
@@ -37,6 +37,11 @@ export const PATCH = (
     const id = identifier.parse((await ctx.params).id);
     const data = schema.parse(await body(req, 64000));
     return json(
-      await saveSpeakerLabels(owner, id, data.speaker_labels, data.revision),
+      await saveSpeakerLabels(
+        owner,
+        id,
+        data.speaker_labels,
+        data.speaker_labels_revision,
+      ),
     );
   });

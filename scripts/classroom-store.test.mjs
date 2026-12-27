@@ -7075,9 +7075,6 @@ test("classroomSelectColumns options object supports combined #156 + #157 column
   const prevDb = activeDb;
   const sqlite = await createMigratedDb();
   try {
-    sqlite.exec(
-      "ALTER TABLE classrooms ADD COLUMN speaker_labels_revision integer DEFAULT 0 NOT NULL",
-    );
     const owner = "owner-combined-156-157";
     const folder = await store.createFolder(owner, "CS 224N");
     const created = await store.createClassroom(owner, "Transformers", {
@@ -7247,6 +7244,339 @@ test("deleteFolder detaches classrooms even when PRAGMA foreign_keys = OFF and l
     assert.deepEqual(c2After.tags, []);
   } finally {
     activeDb = prevDb;
+    sqlite.close();
+  }
+});
+
+test("readSegmentGroup resolves standalone, anchor, follower, and retired segments in 2 SQL statements with schema fallbacks and auth/deleted checks", async () => {
+  const executed = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql) => executed.push(sql),
+    (batch) => batches.push(batch),
+  );
+  const owner = "owner-seg-group";
+  const otherOwner = "owner-other";
+  const room = await store.createClassroom(owner, "Targeted Conflict Lecture");
+
+  const sStandalone = crypto.randomUUID();
+  const sAnchor = crypto.randomUUID();
+  const sFollower1 = crypto.randomUUID();
+  const sFollower2 = crypto.randomUUID();
+  const sUnrelated = crypto.randomUUID();
+
+  await store.saveSegments(owner, room.id, [
+    {
+      id: sStandalone,
+      offset_ms: 1000,
+      english: "Standalone line.",
+      chinese: "独立句子。",
+      translation_group: [],
+      speaker: "speaker_1",
+    },
+    {
+      id: sAnchor,
+      offset_ms: 2000,
+      english: "First half of sentence",
+      chinese: "完整合并译文。",
+      translation_group: [sAnchor, sFollower1, sFollower2],
+      speaker: "speaker_2",
+    },
+    {
+      id: sFollower1,
+      offset_ms: 3000,
+      english: "middle part",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_2",
+    },
+    {
+      id: sFollower2,
+      offset_ms: 4000,
+      english: "and ending.",
+      chinese: "",
+      translation_group: [],
+      speaker: "speaker_2",
+    },
+    {
+      id: sUnrelated,
+      offset_ms: 5000,
+      english: "Unrelated line.",
+      chinese: "无关句子。",
+      translation_group: [],
+    },
+  ]);
+
+  // 1. Standalone segment read executes 1 batch of 2 SQL statements and returns only that segment
+  executed.length = 0;
+  batches.length = 0;
+  const standaloneRes = await store.readSegmentGroup(
+    owner,
+    room.id,
+    sStandalone,
+  );
+  assert.equal(batches.length, 1, "expected 1 D1 batch");
+  assert.equal(executed.length, 2, "expected exactly 2 SQL statements");
+  assert.equal(standaloneRes.classroom.id, room.id);
+  assert.equal(standaloneRes.classroom.title, "Targeted Conflict Lecture");
+  assert.equal(standaloneRes.classroom.segments_revision, 1);
+  assert.deepEqual(
+    standaloneRes.segments.map((s) => s.id),
+    [sStandalone],
+  );
+  assert.equal(standaloneRes.segments[0].speaker, "speaker_1");
+
+  // Verify EXPLAIN QUERY PLAN does not full-scan segments
+  const groupSql = executed[1];
+  const planLines = sqlite
+    .prepare("EXPLAIN QUERY PLAN " + groupSql)
+    .all()
+    .map((r) => r.detail);
+  for (const line of planLines) {
+    assert.ok(
+      !/\bSCAN\s+segments\b/i.test(line),
+      `readSegmentGroup must not full-scan segments: ${planLines.join(" | ")}`,
+    );
+  }
+
+  // 2. Follower lookup resolves anchor + all group members in seq order in 2 SQL statements
+  executed.length = 0;
+  batches.length = 0;
+  const followerRes = await store.readSegmentGroup(owner, room.id, sFollower2);
+  assert.equal(batches.length, 1);
+  assert.equal(executed.length, 2);
+  assert.deepEqual(
+    followerRes.segments.map((s) => s.id),
+    [sAnchor, sFollower1, sFollower2],
+  );
+
+  // 3. Anchor lookup also returns full group
+  const anchorRes = await store.readSegmentGroup(owner, room.id, sAnchor);
+  assert.deepEqual(
+    anchorRes.segments.map((s) => s.id),
+    [sAnchor, sFollower1, sFollower2],
+  );
+
+  // 4. Retired follower (after group dissolution via updateSegment with empty chinese) resolves surviving anchor
+  await store.updateSegment(owner, room.id, sAnchor, {
+    english: "Edited single sentence.",
+    chinese: "",
+  });
+  const retiredRes = await store.readSegmentGroup(owner, room.id, sFollower1);
+  assert.deepEqual(
+    retiredRes.segments.map((s) => s.id),
+    [sAnchor],
+  );
+  assert.equal(retiredRes.segments[0].english, "Edited single sentence.");
+  assert.equal(retiredRes.segments[0].manually_edited, true);
+  assert.deepEqual(retiredRes.retired_segment_ids, [sFollower1]);
+
+  // 5. Cross-owner, missing segment, and soft-deleted classroom return 404
+  await assert.rejects(
+    () => store.readSegmentGroup(otherOwner, room.id, sStandalone),
+    (err) => err?.status === 404,
+  );
+  await assert.rejects(
+    () => store.readSegmentGroup(owner, room.id, crypto.randomUUID()),
+    (err) => err?.status === 404,
+  );
+  await store.deleteClassroom(owner, room.id, 0);
+  await assert.rejects(
+    () => store.readSegmentGroup(owner, room.id, sStandalone),
+    (err) => err?.status === 404,
+  );
+
+  sqlite.close();
+
+  // 6. Legacy 0009 DB (no manually_edited, speaker, or retired_segments) falls back cleanly
+  const files = await migrationFiles();
+  const upTo0009 = files.filter((f) => f.name < "0010_");
+  const legacySqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0009) await execMigration(legacySqlite, file.fullPath);
+  const prevDb = activeDb;
+  activeDb = createD1Adapter(legacySqlite);
+  try {
+    const legacyRoom = await store.createClassroom(owner, "Legacy 0009 Room");
+    const l1 = crypto.randomUUID();
+    const l2 = crypto.randomUUID();
+    await store.saveSegments(owner, legacyRoom.id, [
+      {
+        id: l1,
+        offset_ms: 1000,
+        english: "Legacy part one",
+        chinese: "旧版合并译文",
+        translation_group: [l1, l2],
+      },
+      {
+        id: l2,
+        offset_ms: 2000,
+        english: "part two.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    const legacyRes = await store.readSegmentGroup(owner, legacyRoom.id, l2);
+    assert.equal(legacyRes.classroom.title, "Legacy 0009 Room");
+    assert.deepEqual(
+      legacyRes.segments.map((s) => s.id),
+      [l1, l2],
+    );
+    await assert.rejects(
+      () => store.readSegmentGroup(owner, legacyRoom.id, crypto.randomUUID()),
+      (err) => err?.status === 404,
+    );
+  } finally {
+    activeDb = prevDb;
+    legacySqlite.close();
+  }
+});
+
+test("readSegmentGroup handles corrupted/non-array translation_group JSON and retired followers with missing or retired anchors", async () => {
+  const sqlite = await createMigratedDb();
+  const owner = "owner-seg-group-edge";
+  try {
+    const room = await store.createClassroom(owner, "Edge Case Lecture");
+    const sCorrupt = crypto.randomUUID();
+    const sNonArrayObj = crypto.randomUUID();
+    const sNonArrayNum = crypto.randomUUID();
+    const sAnchorBadJson = crypto.randomUUID();
+    const sFollowerOfBadJsonAnchor = crypto.randomUUID();
+    const sRetiredMissingAnchor = crypto.randomUUID();
+    const sMissingAnchor = crypto.randomUUID();
+    const sRetiredChainedFollower = crypto.randomUUID();
+    const sRetiredChainedAnchor = crypto.randomUUID();
+    const sFinalAnchor = crypto.randomUUID();
+
+    await store.saveSegments(owner, room.id, [
+      {
+        id: sCorrupt,
+        offset_ms: 1000,
+        english: "Corrupt JSON row.",
+        chinese: "损坏 JSON。",
+        translation_group: [],
+      },
+      {
+        id: sNonArrayObj,
+        offset_ms: 2000,
+        english: "Object JSON row.",
+        chinese: "对象 JSON。",
+        translation_group: [],
+      },
+      {
+        id: sNonArrayNum,
+        offset_ms: 3000,
+        english: "Number JSON row.",
+        chinese: "数字 JSON。",
+        translation_group: [],
+      },
+      {
+        id: sAnchorBadJson,
+        offset_ms: 4000,
+        english: "Anchor with bad JSON.",
+        chinese: "损坏锚点。",
+        translation_group: [sAnchorBadJson, sFollowerOfBadJsonAnchor],
+      },
+      {
+        id: sFollowerOfBadJsonAnchor,
+        offset_ms: 5000,
+        english: "Follower of bad JSON anchor.",
+        chinese: "",
+        translation_group: [],
+      },
+      {
+        id: sFinalAnchor,
+        offset_ms: 6000,
+        english: "Final surviving anchor.",
+        chinese: "最终锚点。",
+        translation_group: [],
+      },
+    ]);
+
+    // Corrupt translation_group values directly in SQLite to verify json_valid/json_type guards
+    sqlite
+      .prepare("UPDATE segments SET translation_group = ? WHERE id = ?")
+      .run("{invalid json", sCorrupt);
+    sqlite
+      .prepare("UPDATE segments SET translation_group = ? WHERE id = ?")
+      .run('{"not":"an array"}', sNonArrayObj);
+    sqlite
+      .prepare("UPDATE segments SET translation_group = ? WHERE id = ?")
+      .run("12345", sNonArrayNum);
+    sqlite
+      .prepare("UPDATE segments SET translation_group = ? WHERE id = ?")
+      .run("{broken anchor json", sAnchorBadJson);
+
+    const corruptRes = await store.readSegmentGroup(owner, room.id, sCorrupt);
+    assert.deepEqual(
+      corruptRes.segments.map((s) => s.id),
+      [sCorrupt],
+    );
+    assert.deepEqual(corruptRes.segments[0].translation_group, []);
+
+    const objRes = await store.readSegmentGroup(owner, room.id, sNonArrayObj);
+    assert.deepEqual(
+      objRes.segments.map((s) => s.id),
+      [sNonArrayObj],
+    );
+    assert.deepEqual(objRes.segments[0].translation_group, []);
+
+    const numRes = await store.readSegmentGroup(owner, room.id, sNonArrayNum);
+    assert.deepEqual(
+      numRes.segments.map((s) => s.id),
+      [sNonArrayNum],
+    );
+    assert.deepEqual(numRes.segments[0].translation_group, []);
+
+    // Follower whose anchor has corrupted translation_group still resolves via translation_anchor_id
+    const followerOfBadAnchorRes = await store.readSegmentGroup(
+      owner,
+      room.id,
+      sFollowerOfBadJsonAnchor,
+    );
+    assert.deepEqual(
+      followerOfBadAnchorRes.segments.map((s) => s.id),
+      [sAnchorBadJson, sFollowerOfBadJsonAnchor],
+    );
+
+    // Retired follower whose anchor is missing from segments returns segments: [] + retired_segment_ids
+    sqlite
+      .prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES (?, ?, ?, ?)",
+      )
+      .run(sRetiredMissingAnchor, room.id, owner, sMissingAnchor);
+    const missingAnchorRes = await store.readSegmentGroup(
+      owner,
+      room.id,
+      sRetiredMissingAnchor,
+    );
+    assert.equal(missingAnchorRes.classroom.id, room.id);
+    assert.deepEqual(missingAnchorRes.segments, []);
+    assert.deepEqual(missingAnchorRes.retired_segment_ids, [
+      sRetiredMissingAnchor,
+    ]);
+
+    // Retired follower whose anchor was itself later retired (single-hop lookup) returns segments: [] + retired_segment_ids
+    sqlite
+      .prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES (?, ?, ?, ?)",
+      )
+      .run(sRetiredChainedFollower, room.id, owner, sRetiredChainedAnchor);
+    sqlite
+      .prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES (?, ?, ?, ?)",
+      )
+      .run(sRetiredChainedAnchor, room.id, owner, sFinalAnchor);
+    const chainedRetiredRes = await store.readSegmentGroup(
+      owner,
+      room.id,
+      sRetiredChainedFollower,
+    );
+    assert.equal(chainedRetiredRes.classroom.id, room.id);
+    assert.deepEqual(chainedRetiredRes.segments, []);
+    assert.deepEqual(chainedRetiredRes.retired_segment_ids, [
+      sRetiredChainedFollower,
+    ]);
+  } finally {
     sqlite.close();
   }
 });

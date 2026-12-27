@@ -57,6 +57,9 @@ export const GET = (req: Request, ctx: Context) =>
     const knownSegmentsRevisionParam = url.searchParams.get(
       "knownSegmentsRevision",
     );
+    const knownSpeakerLabelsRevisionParam = url.searchParams.get(
+      "knownSpeakerLabelsRevision",
+    );
     const knownAnalysisCountParam = url.searchParams.get("knownAnalysisCount");
     if (
       segmentsParam === "0" &&
@@ -68,6 +71,7 @@ export const GET = (req: Request, ctx: Context) =>
         .object({
           revision: nonNegativeIntString,
           segmentsRevision: nonNegativeIntString.optional(),
+          speakerLabelsRevision: nonNegativeIntString.optional(),
           analysisCount: nonNegativeIntString,
           latestAnalysisId: z.string().max(256),
         })
@@ -75,6 +79,9 @@ export const GET = (req: Request, ctx: Context) =>
           revision: knownRevisionParam,
           ...(knownSegmentsRevisionParam !== null
             ? { segmentsRevision: knownSegmentsRevisionParam }
+            : {}),
+          ...(knownSpeakerLabelsRevisionParam !== null
+            ? { speakerLabelsRevision: knownSpeakerLabelsRevisionParam }
             : {}),
           analysisCount: knownAnalysisCountParam,
           latestAnalysisId: url.searchParams.get("knownLatestAnalysisId") ?? "",

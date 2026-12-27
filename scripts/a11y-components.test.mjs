@@ -7,12 +7,14 @@ import ts from "typescript";
 
 const reactUrl = import.meta.resolve("react");
 const lucideUrl = import.meta.resolve("lucide-react");
+const radixUrl = import.meta.resolve("radix-ui");
 
 async function compileTsxToDataUrl(relativePath, extraReplacements = []) {
   let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
   source = source.replace(/^"use client";\s*/m, "");
   source = source.replaceAll('"react"', JSON.stringify(reactUrl));
   source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  source = source.replaceAll('"radix-ui"', JSON.stringify(radixUrl));
   for (const [pattern, replacement] of extraReplacements) {
     source = source.replaceAll(pattern, replacement);
   }
@@ -23,7 +25,10 @@ async function compileTsxToDataUrl(relativePath, extraReplacements = []) {
       jsx: ts.JsxEmit.React,
     },
   }).outputText;
-  const wrapped = `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
+  const hasReactBinding = /\bimport\s+(?:\*\s+as\s+)?React\b/.test(compiled);
+  const wrapped = hasReactBinding
+    ? compiled
+    : `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
   return (
     "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64")
   );
@@ -83,9 +88,19 @@ const segmentEditStubUrl =
   Buffer.from(
     "export function hasActiveTextSelection() { return false; }\nexport function computeCaretOffsetFromClick(_container, _x, _y, fallbackLength) { return fallbackLength; }",
   ).toString("base64");
+const cnStubUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    "export function cn(...inputs) { return inputs.filter(Boolean).join(' '); }",
+  ).toString("base64");
+const popoverDataUrl = await compileTsxToDataUrl(
+  "../components/ui/popover.tsx",
+  [["@/lib/utils", cnStubUrl]],
+);
 const bilingualRowDataUrl = await compileTsxToDataUrl(
   "../components/bilingual-transcript-row.tsx",
   [
+    ["@/components/ui/popover", popoverDataUrl],
     ["@/lib/classroom-types", classroomTypesDataUrl],
     ["@/lib/transcript-search", transcriptSearchDataUrl],
     ["@/lib/segment-edit", segmentEditStubUrl],
@@ -1361,3 +1376,1338 @@ test("TranscriptList renders alert and preserves draft when activeEdit targets a
   );
   assert.doesNotMatch(inlineHtml, /segment-edit-orphan-banner/);
 });
+
+test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision config, focus outlines, and inline error recovery", async () => {
+  const attributedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: {
+        id: "seg-speaker-1",
+        offset_ms: 102000,
+        english: "Is it because the non-linearity makes MSE non-convex?",
+        chinese: "是因为非线性会导致均方误差变成非凸函数吗？",
+        speaker: "speaker_2",
+      },
+      showTranslation: true,
+      variant: "archive",
+      speakerEditable: true,
+      speakerLabels: { speaker_1: "Prof. Lin" },
+      availableSpeakers: ["speaker_1", "speaker_2"],
+      onAssignSpeaker: async () => {},
+      onRenameSpeaker: async () => {},
+    }),
+  );
+  assert.match(attributedHtml, /data-slot="popover-trigger"/);
+  assert.match(attributedHtml, /aria-haspopup="dialog"/);
+  assert.match(attributedHtml, /aria-expanded="false"/);
+  assert.match(attributedHtml, /class="speaker-badge is-speaker-1 is-interactive"/);
+  assert.match(attributedHtml, />Speaker 2<\/button>/);
+
+  const unattributedHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: {
+        id: "seg-speaker-2",
+        offset_ms: 110000,
+        english: "Unattributed sentence.",
+        chinese: "未分配发言人的句子。",
+      },
+      showTranslation: true,
+      variant: "live",
+      speakerEditable: true,
+      onAssignSpeaker: async () => {},
+      onRenameSpeaker: async () => {},
+    }),
+  );
+  assert.match(unattributedHtml, /class="speaker-add-trigger"/);
+  assert.match(unattributedHtml, /aria-haspopup="dialog"/);
+  assert.match(unattributedHtml, /aria-expanded="false"/);
+
+  const [rowSource, popoverSource, cssSource, recordsSource, hookSource] =
+    await Promise.all([
+      readFile(
+        new URL("../components/bilingual-transcript-row.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(
+        new URL("../components/ui/popover.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+      readFile(
+        new URL("../app/records/[id]/page.tsx", import.meta.url),
+        "utf8",
+      ),
+      readFile(
+        new URL("../hooks/use-classroom.ts", import.meta.url),
+        "utf8",
+      ),
+    ]);
+
+  // Shared Radix Popover wrapper portals content.
+  assert.match(popoverSource, /Popover as PopoverPrimitive/);
+  assert.match(popoverSource, /<PopoverPrimitive\.Portal>/);
+
+  // SpeakerBadgeControl configures collision-aware portaled PopoverContent with blur guard.
+  assert.match(rowSource, /<PopoverContent[\s\S]*?side="bottom"/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?align="start"/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?sideOffset=\{6\}/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?collisionPadding=\{8\}/);
+  assert.match(rowSource, /<PopoverContent[\s\S]*?avoidCollisions=\{true\}/);
+  assert.match(
+    rowSource,
+    /<PopoverContent[\s\S]*?data-segment-edit-control="true"/,
+  );
+  const speakerBadgeMatch = rowSource.match(
+    /function SpeakerBadgeControl\([\s\S]*?(?=\nexport function BilingualTranscriptRow\()/,
+  );
+  assert.ok(speakerBadgeMatch, "Expected SpeakerBadgeControl definition");
+  assert.doesNotMatch(
+    speakerBadgeMatch[0],
+    /document\.addEventListener\("mousedown"/,
+  );
+  assert.match(rowSource, /className="speaker-popover-error" role="alert"/);
+  assert.match(rowSource, /className="speaker-popover-retry-btn"/);
+
+  // CSS removes inline absolute positioning from .speaker-popover and adds focus-visible rings.
+  const popoverCssBlock = cssSource.match(/\.speaker-popover\s*\{[^}]*\}/);
+  assert.ok(popoverCssBlock, "Expected .speaker-popover CSS rule");
+  assert.doesNotMatch(popoverCssBlock[0], /position:\s*absolute/);
+  assert.doesNotMatch(popoverCssBlock[0], /top:\s*calc/);
+  for (const selector of [
+    ".speaker-add-trigger:focus-visible",
+    ".speaker-popover-option:focus-visible",
+    ".speaker-popover-action-btn:focus-visible",
+    ".speaker-rename-submit:focus-visible",
+    ".speaker-popover-retry-btn:focus-visible",
+  ]) {
+    assert.ok(
+      cssSource.includes(selector),
+      `Expected ${selector} outline rule in app/globals.css`,
+    );
+  }
+
+  const popoverListCssBlock = cssSource.match(/\.speaker-popover-list\s*\{[^}]*\}/);
+  assert.ok(popoverListCssBlock, "Expected .speaker-popover-list CSS rule");
+  assert.match(popoverListCssBlock[0], /padding:\s*[^;]+;/);
+
+  // Archive and live speaker save handlers propagate errors after rollback + reporting.
+  assert.match(recordsSource, /setError\(toRecoveryError\(e\)\);\s*throw e;\s*\}\s*finally/);
+  assert.match(
+    recordsSource,
+    /const handleRenameSpeaker = useCallback\([\s\S]*?rejectOnError:\s*true/,
+  );
+  assert.match(
+    hookSource,
+    /report\(e\);\s*throw e;\s*\}\s*\},\s*\[\s*advanceLocalSegmentsRevision/,
+  );
+  assert.match(
+    hookSource,
+    /const renameSpeakerLabel = useCallback\([\s\S]*?rejectOnError:\s*true/,
+  );
+});
+
+test("SpeakerBadgeControl interactive flows: assign/add/rename failure retries, busyRef same-tick guard, IME Enter guard, and busy-close guard", async () => {
+  const { act, createElement: h, useState } = await import("react");
+
+  class FakeNode {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this._listeners = new Map();
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? this.parentNode.childNodes[i + 1] || null : null;
+    }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const i = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (i < 0) this.childNodes.push(child);
+      else this.childNodes.splice(i, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this._listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      if (!event.target) event.target = this;
+      event.currentTarget = this;
+      const listeners = this._listeners.get(event.type);
+      if (listeners) {
+        for (const fn of [...listeners]) fn(event);
+      }
+      if (event.bubbles && this.parentNode) {
+        this.parentNode.dispatchEvent(event);
+      }
+      return !event.defaultPrevented;
+    }
+    get textContent() {
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v !== "" && v != null) {
+        this.appendChild(this.ownerDocument.createTextNode(String(v)));
+      }
+    }
+  }
+
+  class FakeText extends FakeNode {
+    constructor(v) {
+      super(3, "#text");
+      this._v = String(v);
+    }
+    get nodeValue() {
+      return this._v;
+    }
+    set nodeValue(v) {
+      this._v = String(v);
+    }
+    get data() {
+      return this._v;
+    }
+    set data(v) {
+      this._v = String(v);
+    }
+    get textContent() {
+      return this._v;
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    constructor(tagName) {
+      super(1, tagName.toUpperCase());
+      this.tagName = this.nodeName;
+      this.attributes = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.className = "";
+      this.value = "";
+      this.type = "";
+      this.id = "";
+      this.focused = false;
+      this.selected = false;
+    }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k === "class") this.className = val;
+      if (k === "disabled") this.disabled = true;
+      if (k === "value") this.value = val;
+      if (k === "type") this.type = val;
+      if (k === "id") this.id = val;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "disabled") this.disabled = false;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    focus() {
+      this.focused = true;
+      if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    }
+    select() {
+      this.selected = true;
+    }
+  }
+
+  class FakeIFrameElement extends FakeElement {
+    constructor() {
+      super("iframe");
+    }
+  }
+
+  class FakeDocument extends FakeNode {
+    constructor() {
+      super(9, "#document");
+      this.ownerDocument = this;
+      this.documentElement = new FakeElement("html");
+      this.documentElement.ownerDocument = this;
+      this.body = new FakeElement("body");
+      this.body.ownerDocument = this;
+      this.documentElement.appendChild(this.body);
+      this.appendChild(this.documentElement);
+      this.activeElement = null;
+      this.defaultView = null;
+    }
+    createElement(tag) {
+      const el = new FakeElement(tag);
+      el.ownerDocument = this;
+      return el;
+    }
+    createElementNS(_ns, tag) {
+      return this.createElement(tag);
+    }
+    createTextNode(v) {
+      const t = new FakeText(v);
+      t.ownerDocument = this;
+      return t;
+    }
+  }
+
+  const fakeDoc = new FakeDocument();
+  const fakeWindow = {
+    document: fakeDoc,
+    navigator: { userAgent: "node" },
+    addEventListener() {},
+    removeEventListener() {},
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    Element: FakeElement,
+    Node: FakeNode,
+    Text: FakeText,
+    Event: globalThis.Event,
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+  };
+  fakeDoc.defaultView = fakeWindow;
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevHTMLIFrameElement = globalThis.HTMLIFrameElement;
+  const prevActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+
+  globalThis.window = fakeWindow;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeElement;
+  globalThis.HTMLIFrameElement = FakeIFrameElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const { createRoot } = await import("react-dom/client");
+
+  let latestPopoverOpenChange = null;
+  let latestPopoverOpen = false;
+  globalThis.__testSpeakerPopover = {
+    setControl(open, onOpenChange) {
+      latestPopoverOpen = open;
+      latestPopoverOpenChange = onOpenChange;
+    },
+  };
+
+  const controlledPopoverUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `
+      import React from ${JSON.stringify(reactUrl)};
+      const Ctx = React.createContext({ open: false, onOpenChange: () => {} });
+      export function Popover({ open, onOpenChange, children }) {
+        globalThis.__testSpeakerPopover.setControl(open, onOpenChange);
+        return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
+      }
+      export function PopoverTrigger({ asChild, children }) {
+        const ctx = React.useContext(Ctx);
+        if (asChild && React.isValidElement(children)) {
+          return React.cloneElement(children, {
+            "data-slot": "popover-trigger",
+            "aria-expanded": ctx.open ? "true" : "false",
+            onClick: (e) => {
+              children.props.onClick?.(e);
+              ctx.onOpenChange?.(!ctx.open);
+            },
+          });
+        }
+        return children;
+      }
+      export function PopoverContent({
+        children,
+        className,
+        side: _side,
+        align: _align,
+        sideOffset: _sideOffset,
+        collisionPadding: _collisionPadding,
+        avoidCollisions: _avoidCollisions,
+        ...props
+      }) {
+        const ctx = React.useContext(Ctx);
+        if (!ctx.open) return null;
+        return React.createElement("div", { role: "dialog", className, ...props }, children);
+      }
+      export function PopoverAnchor({ children }) {
+        return children;
+      }
+    `,
+    ).toString("base64");
+
+  const interactiveRowUrl = await compileTsxToDataUrl(
+    "../components/bilingual-transcript-row.tsx",
+    [
+      ["@/components/ui/popover", controlledPopoverUrl],
+      ["@/lib/classroom-types", classroomTypesDataUrl],
+      ["@/lib/transcript-search", transcriptSearchDataUrl],
+      ["@/lib/segment-edit", segmentEditStubUrl],
+    ],
+  );
+  const { BilingualTranscriptRow: InteractiveRow } = await import(
+    interactiveRowUrl
+  );
+
+  function findAll(node, pred, out = []) {
+    if (!node) return out;
+    if (node.nodeType === 1 && pred(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, pred, out);
+    return out;
+  }
+
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  let root;
+
+  try {
+    let assignImpl = async () => {};
+    let renameImpl = async () => {};
+    let assignCalls = [];
+    let renameCalls = [];
+
+    function Harness() {
+      const [speaker, setSpeaker] = useState("speaker_2");
+      const [labels, setLabels] = useState({ speaker_1: "Prof. Lin" });
+      const [available, setAvailable] = useState(["speaker_1", "speaker_2"]);
+
+      return h(InteractiveRow, {
+        segment: {
+          id: "seg-int-1",
+          offset_ms: 1000,
+          english: "Interactive speaker test line.",
+          chinese: "交互式发言人测试行。",
+          speaker,
+        },
+        showTranslation: true,
+        variant: "archive",
+        speakerEditable: true,
+        speakerLabels: labels,
+        availableSpeakers: available,
+        onAssignSpeaker: async (seg, nextSpeaker) => {
+          assignCalls.push(nextSpeaker);
+          await assignImpl(seg, nextSpeaker);
+          setSpeaker(nextSpeaker);
+          if (nextSpeaker && !available.includes(nextSpeaker)) {
+            setAvailable((prev) => [...prev, nextSpeaker]);
+          }
+        },
+        onRenameSpeaker: async (speakerId, nextLabel) => {
+          renameCalls.push({ speakerId, nextLabel });
+          await renameImpl(speakerId, nextLabel);
+          setLabels((prev) => ({ ...prev, [speakerId]: nextLabel }));
+        },
+      });
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(h(Harness));
+    });
+
+    const getTrigger = () =>
+      findAll(container, (el) => el.getAttribute("data-slot") === "popover-trigger")[0];
+    const getPopover = () =>
+      findAll(container, (el) => el.className.includes("speaker-popover"))[0];
+    const getAlert = () =>
+      findAll(container, (el) => el.getAttribute("role") === "alert")[0];
+    const getRetryBtn = () =>
+      findAll(container, (el) => el.className.includes("speaker-popover-retry-btn"))[0];
+    const getRenameInput = () =>
+      findAll(container, (el) => el.id === "speaker-rename-seg-int-1")[0];
+    const getRenameForm = () =>
+      findAll(container, (el) => el.className.includes("speaker-rename-form"))[0];
+
+    // 1. Open popover -> assign failure keeps popover open -> retry succeeds & closes popover.
+    await act(async () => {
+      getReactProps(getTrigger()).onClick({});
+    });
+    assert.ok(getPopover(), "Popover should open when trigger is clicked");
+
+    let failAssignOnce = true;
+    assignImpl = async () => {
+      if (failAssignOnce) {
+        failAssignOnce = false;
+        throw new Error("Assign failed 409");
+      }
+    };
+    const speaker1Option = findAll(
+      container,
+      (el) =>
+        el.className.includes("speaker-popover-option") &&
+        el.textContent.includes("Prof. Lin"),
+    )[0];
+    await act(async () => {
+      getReactProps(speaker1Option).onClick({});
+    });
+    assert.ok(getPopover(), "Popover must stay open after assign failure");
+    assert.match(getAlert().textContent, /Assign failed 409/);
+    assert.ok(getRetryBtn(), "Retry button must be visible on assign failure");
+
+    await act(async () => {
+      getReactProps(getRetryBtn()).onClick({});
+    });
+    assert.equal(getPopover(), undefined, "Popover should close after assign retry succeeds");
+    assert.deepEqual(assignCalls, ["speaker_1", "speaker_1"]);
+
+    // 2. Add speaker failure keeps popover open -> retry succeeds, keeps popover open & focuses rename input.
+    await act(async () => {
+      getReactProps(getTrigger()).onClick({});
+    });
+    let failAddOnce = true;
+    assignImpl = async () => {
+      if (failAddOnce) {
+        failAddOnce = false;
+        throw new Error("Add speaker failed 500");
+      }
+    };
+    const addBtn = findAll(
+      container,
+      (el) =>
+        el.className.includes("speaker-popover-action-btn") &&
+        el.textContent.includes("新增发言人"),
+    )[0];
+    await act(async () => {
+      getReactProps(addBtn).onClick({});
+    });
+    assert.ok(getPopover(), "Popover must stay open after add-speaker failure");
+    assert.match(getAlert().textContent, /Add speaker failed 500/);
+
+    await act(async () => {
+      getReactProps(getRetryBtn()).onClick({});
+    });
+    assert.ok(getPopover(), "Popover must remain open after add-speaker retry succeeds");
+    assert.equal(getAlert(), undefined, "Error alert should clear after retry succeeds");
+    const renameInputAfterAdd = getRenameInput();
+    assert.ok(renameInputAfterAdd, "Rename input should be mounted for newly added speaker");
+    assert.equal(renameInputAfterAdd.value, "Speaker 3");
+    assert.equal(renameInputAfterAdd.focused, true, "Rename input should be focused after add");
+    assert.equal(renameInputAfterAdd.selected, true, "Rename input should be selected after add");
+
+    // 3. IME composition Enter guard on rename input.
+    let imePrevented = false;
+    getReactProps(renameInputAfterAdd).onKeyDown({
+      key: "Enter",
+      keyCode: 13,
+      nativeEvent: { isComposing: true },
+      preventDefault: () => {
+        imePrevented = true;
+      },
+    });
+    assert.equal(imePrevented, true, "Enter during IME isComposing must be prevented");
+
+    let keyCode229Prevented = false;
+    getReactProps(renameInputAfterAdd).onKeyDown({
+      key: "Enter",
+      keyCode: 229,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {
+        keyCode229Prevented = true;
+      },
+    });
+    assert.equal(keyCode229Prevented, true, "Enter with keyCode 229 must be prevented");
+
+    let normalEnterPrevented = false;
+    getReactProps(renameInputAfterAdd).onKeyDown({
+      key: "Enter",
+      keyCode: 13,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {
+        normalEnterPrevented = true;
+      },
+    });
+    assert.equal(normalEnterPrevented, false, "Normal Enter must not be prevented");
+
+    let imeCharPrevented = false;
+    getReactProps(renameInputAfterAdd).onKeyDown({
+      key: "a",
+      keyCode: 229,
+      nativeEvent: { isComposing: true },
+      preventDefault: () => {
+        imeCharPrevented = true;
+      },
+    });
+    assert.equal(imeCharPrevented, false, "Non-Enter IME keystrokes must not be prevented");
+
+    // 4. Rename failure preserves renameDraft ("Dr. Chen") & retry succeeds.
+    await act(async () => {
+      getReactProps(getRenameInput()).onChange({ target: { value: "Dr. Chen" } });
+    });
+    assert.equal(getRenameInput().value, "Dr. Chen");
+
+    let failRenameOnce = true;
+    renameImpl = async () => {
+      if (failRenameOnce) {
+        failRenameOnce = false;
+        throw new Error("Rename failed 500");
+      }
+    };
+    await act(async () => {
+      getReactProps(getRenameForm()).onSubmit({ preventDefault() {} });
+    });
+    assert.ok(getPopover(), "Popover must stay open after rename failure");
+    assert.equal(getRenameInput().value, "Dr. Chen", "renameDraft must be preserved on failure");
+    assert.match(getAlert().textContent, /Rename failed 500/);
+
+    await act(async () => {
+      getReactProps(getRetryBtn()).onClick({});
+    });
+    assert.equal(getPopover(), undefined, "Popover should close after rename retry succeeds");
+    assert.deepEqual(renameCalls, [
+      { speakerId: "speaker_3", nextLabel: "Dr. Chen" },
+      { speakerId: "speaker_3", nextLabel: "Dr. Chen" },
+    ]);
+
+    // 5. Same-tick double-click guard (busyRef) + in-flight close guard.
+    await act(async () => {
+      getReactProps(getTrigger()).onClick({});
+    });
+    assignCalls = [];
+    let rejectDeferredAssign;
+    assignImpl = () =>
+      new Promise((_, reject) => {
+        rejectDeferredAssign = reject;
+      });
+    const optionForDoubleClick = findAll(
+      container,
+      (el) =>
+        el.className.includes("speaker-popover-option") &&
+        el.textContent.includes("Prof. Lin"),
+    )[0];
+
+    await act(async () => {
+      const onClick = getReactProps(optionForDoubleClick).onClick;
+      // Fire twice synchronously in the same tick before React flushes busy state.
+      onClick({});
+      onClick({});
+    });
+    assert.equal(
+      assignCalls.length,
+      1,
+      "busyRef must block same-tick duplicate assign invocations",
+    );
+
+    // Attempting to close popover via Escape / outside click while busy must be ignored.
+    await act(async () => {
+      latestPopoverOpenChange(false);
+    });
+    assert.equal(
+      latestPopoverOpen,
+      true,
+      "Popover must ignore close requests while an async save is in flight",
+    );
+
+    await act(async () => {
+      rejectDeferredAssign(new Error("In-flight assign failed"));
+    });
+    assert.ok(getPopover(), "Popover stays open after in-flight assign rejects");
+    assert.match(getAlert().textContent, /In-flight assign failed/);
+
+    // Same-tick double-submit guard on rename form.
+    renameCalls = [];
+    let resolveDeferredRename;
+    renameImpl = () =>
+      new Promise((resolve) => {
+        resolveDeferredRename = resolve;
+      });
+    await act(async () => {
+      const onSubmit = getReactProps(getRenameForm()).onSubmit;
+      onSubmit({ preventDefault() {} });
+      onSubmit({ preventDefault() {} });
+    });
+    assert.equal(
+      renameCalls.length,
+      1,
+      "busyRef must block same-tick duplicate rename submissions",
+    );
+    await act(async () => {
+      resolveDeferredRename();
+    });
+    assert.equal(getPopover(), undefined, "Popover closes after deferred rename succeeds");
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    delete globalThis.__testSpeakerPopover;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.HTMLIFrameElement = prevHTMLIFrameElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+test("BilingualTranscriptRow renders focusable edit triggers inside .segment-row-actions and uses aria-describedby instead of static aria-label", async () => {
+  const segment = {
+    id: "seg-1",
+    offset_ms: 65000,
+    english: "Gradient descent minimizes the loss function.",
+    chinese: "梯度下降用于最小化损失函数。",
+  };
+  const pendingSegment = {
+    id: "seg-2",
+    offset_ms: 125000,
+    english: "Backpropagation computes gradients.",
+    chinese: "",
+  };
+
+  // Editable live row (idle: pencil button does NOT carry data-segment-edit-control)
+  const editableLiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(
+    editableLiveHtml,
+    /<article class="transcript-row" data-editable="true" data-has-actions="true">/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<div class="segment-row-actions"><button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*>/,
+  );
+  assert.doesNotMatch(
+    editableLiveHtml,
+    /class="icon-btn segment-edit-trigger"[^>]*data-segment-edit-control="true"/,
+  );
+  assert.match(editableLiveHtml, /lucide-pencil/);
+  assert.match(
+    editableLiveHtml,
+    /<p[^>]*class="english segment-editable-text"[^>]*lang="en"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<p[^>]*class="chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.match(
+    editableLiveHtml,
+    /<span id="segment-edit-hint-seg-1" class="sr-only">按 Enter 或空格编辑<\/span>/,
+  );
+  assert.doesNotMatch(editableLiveHtml, /aria-label="编辑英文原文"/);
+  assert.doesNotMatch(editableLiveHtml, /aria-label="编辑中文译文"/);
+
+  // Active editing row DOES scope data-segment-edit-control="true" onto its own pencil button
+  const editingLiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: {
+        segmentId: "seg-1",
+        field: "english",
+        draft: segment.english,
+        initialCaretOffset: 0,
+        originalEnglish: segment.english,
+        originalChinese: segment.chinese,
+        saving: false,
+        error: null,
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {},
+    }),
+  );
+  assert.match(
+    editingLiveHtml,
+    /class="icon-btn segment-edit-trigger is-active"[^>]*data-segment-edit-control="true"/,
+  );
+
+  // Editable live row with pending translation
+  const editablePendingHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment: pendingSegment,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(
+    editablePendingHtml,
+    /<p[^>]*class="chinese pending segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-2"/,
+  );
+  assert.doesNotMatch(editablePendingHtml, /aria-label="输入中文译文"/);
+
+  // Editable archive row
+  const editableArchiveHtml = renderToStaticMarkup(
+    React.createElement(BilingualTranscriptRow, {
+      segment,
+      showTranslation: true,
+      variant: "archive",
+      editable: true,
+      onStartEdit: () => {},
+    }),
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<article class="record-transcript" data-editable="true" data-has-actions="true">/,
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<div class="segment-row-actions"><button[^>]*type="button"[^>]*class="icon-btn segment-edit-trigger"[^>]*aria-label="编辑 01:05 片段"[^>]*>/,
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<p[^>]*lang="en"[^>]*class="segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.match(
+    editableArchiveHtml,
+    /<p[^>]*class="record-chinese segment-editable-text"[^>]*tabindex="0"[^>]*role="button"[^>]*aria-describedby="segment-edit-hint-seg-1"/,
+  );
+  assert.doesNotMatch(editableArchiveHtml, /aria-label="编辑英文原文"/);
+  assert.doesNotMatch(editableArchiveHtml, /aria-label="编辑中文译文"/);
+
+  // Non-editable live & archive rows render no edit trigger, actions wrapper, interactive role, or focus stop on paragraphs
+  for (const variant of ["live", "archive"]) {
+    const readOnlyHtml = renderToStaticMarkup(
+      React.createElement(BilingualTranscriptRow, {
+        segment,
+        showTranslation: true,
+        variant,
+        editable: false,
+      }),
+    );
+    assert.doesNotMatch(readOnlyHtml, /segment-edit-trigger/);
+    assert.doesNotMatch(readOnlyHtml, /segment-row-actions/);
+    assert.doesNotMatch(readOnlyHtml, /role="button"/);
+    assert.doesNotMatch(readOnlyHtml, /tabindex="0"/);
+    assert.doesNotMatch(readOnlyHtml, /aria-describedby=/);
+    assert.doesNotMatch(readOnlyHtml, /aria-label="编辑英文原文"/);
+    assert.doesNotMatch(readOnlyHtml, /aria-label="编辑中文译文"/);
+  }
+
+  // CSS includes .segment-row-actions, reserved minmax(28px, auto) track, focus-visible rings, and touch-device resting cue
+  const cssSource = await readFile(
+    new URL("../app/globals.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(cssSource, /\.segment-row-actions\s*\{/);
+  assert.match(cssSource, /grid-template-columns:\s*44px minmax\(0, 1fr\) minmax\(28px, auto\)/);
+  assert.match(cssSource, /grid-template-columns:\s*74px minmax\(0, 1fr\) minmax\(28px, auto\)/);
+  assert.match(cssSource, /\.segment-edit-trigger:focus-visible\s*\{/);
+  assert.match(cssSource, /\.segment-editable-text:focus-visible\s*\{/);
+  assert.match(
+    cssSource,
+    /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.segment-edit-trigger\s*\{/,
+  );
+});
+
+async function createInlineTextareaHarness() {
+  const reactShimSource = `
+    import React from ${JSON.stringify(reactUrl)};
+    let _hooks;
+    export const Fragment = React.Fragment;
+    export default React;
+    export function __setHooks(h) { _hooks = h; }
+    export function useState(init) { return _hooks.useState(init); }
+    export function useRef(init) { return _hooks.useRef(init); }
+    export function useEffect(fn, deps) { _hooks.useEffect(fn, deps); }
+    export function useLayoutEffect(fn, deps) { _hooks.useLayoutEffect(fn, deps); }
+  `;
+  const reactShimUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(reactShimSource).toString("base64");
+
+  let source = await readFile(
+    new URL("../components/bilingual-transcript-row.tsx", import.meta.url),
+    "utf8",
+  );
+  source = source.replace(/^"use client";\s*/m, "");
+  source = source.replaceAll('"react"', JSON.stringify(reactShimUrl));
+  source = source.replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+  source = source.replaceAll("@/components/ui/popover", popoverDataUrl);
+  source = source.replaceAll("@/lib/classroom-types", classroomTypesDataUrl);
+  source = source.replaceAll("@/lib/transcript-search", transcriptSearchDataUrl);
+  source = source.replaceAll("@/lib/segment-edit", segmentEditStubUrl);
+
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      jsx: ts.JsxEmit.React,
+    },
+  }).outputText;
+  const wrapped = `import React from ${JSON.stringify(reactUrl)};\n${compiled}`;
+  const modUrl =
+    "data:text/javascript;base64," + Buffer.from(wrapped).toString("base64");
+
+  const reactShim = await import(reactShimUrl);
+  const { BilingualTranscriptRow: RowComponent } = await import(modUrl);
+
+  function mountInlineTextarea(initialProps, textareaNode) {
+    const refs = [];
+    const states = [];
+    const effectDeps = [];
+    const effectCleanups = [];
+    let refIdx = 0;
+    let stateIdx = 0;
+    let effectIdx = 0;
+    let pendingEffects = [];
+
+    reactShim.__setHooks({
+      useState(init) {
+        const i = stateIdx++;
+        if (!(i in states)) {
+          states[i] = typeof init === "function" ? init() : init;
+        }
+        return [
+          states[i],
+          (next) => {
+            states[i] = typeof next === "function" ? next(states[i]) : next;
+          },
+        ];
+      },
+      useRef(init) {
+        const i = refIdx++;
+        if (!(i in refs)) {
+          refs[i] = { current: i === 0 ? textareaNode : init };
+        }
+        return refs[i];
+      },
+      useEffect(fn, deps) {
+        const i = effectIdx++;
+        const prev = effectDeps[i];
+        const changed =
+          !prev ||
+          !deps ||
+          deps.length !== prev.length ||
+          deps.some((d, idx) => !Object.is(d, prev[idx]));
+        if (changed) {
+          effectDeps[i] = deps;
+          pendingEffects.push({ i, fn });
+        }
+      },
+      useLayoutEffect(fn, deps) {
+        const i = effectIdx++;
+        const prev = effectDeps[i];
+        const changed =
+          !prev ||
+          !deps ||
+          deps.length !== prev.length ||
+          deps.some((d, idx) => !Object.is(d, prev[idx]));
+        if (changed) {
+          effectDeps[i] = deps;
+          pendingEffects.push({ i, fn });
+        }
+      },
+    });
+
+    function findInlineTextareaElement(node) {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.type === "function" && node.type.name === "InlineSegmentTextarea") {
+        return node;
+      }
+      const children = node.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findInlineTextareaElement(child);
+          if (found) return found;
+        }
+      } else if (children) {
+        return findInlineTextareaElement(children);
+      }
+      return null;
+    }
+
+    let lastRenderedTextarea = null;
+
+    function render(props) {
+      const rowTree = RowComponent(props);
+      const inlineEl = findInlineTextareaElement(rowTree);
+      assert.ok(inlineEl, "Expected InlineSegmentTextarea in rendered row tree");
+      refIdx = 0;
+      stateIdx = 0;
+      effectIdx = 0;
+      pendingEffects = [];
+      lastRenderedTextarea = inlineEl.type(inlineEl.props);
+      for (const { i, fn } of pendingEffects) {
+        if (typeof effectCleanups[i] === "function") {
+          effectCleanups[i]();
+        }
+        effectCleanups[i] = fn() ?? null;
+      }
+      return lastRenderedTextarea;
+    }
+
+    function unmount() {
+      for (let i = 0; i < effectCleanups.length; i++) {
+        if (typeof effectCleanups[i] === "function") {
+          effectCleanups[i]();
+          effectCleanups[i] = null;
+        }
+      }
+    }
+
+    render(initialProps);
+    return {
+      render,
+      unmount,
+      get textareaProps() {
+        return lastRenderedTextarea.props;
+      },
+    };
+  }
+
+  return { RowComponent, mountInlineTextarea };
+}
+
+test("BilingualTranscriptRow runtime interactions: Enter/Space activation, keyboard focus restoration, async save blank click, and cross-row pencil blur commit", async () => {
+  const { RowComponent, mountInlineTextarea } =
+    await createInlineTextareaHarness();
+
+  const seg1 = {
+    id: "seg-1",
+    offset_ms: 65000,
+    english: "Gradient descent minimizes the loss function.",
+    chinese: "梯度下降用于最小化损失函数。",
+  };
+  const segPending = {
+    id: "seg-2",
+    offset_ms: 125000,
+    english: "Backpropagation computes gradients.",
+    chinese: "",
+  };
+
+  function collectElements(node, predicate, out = []) {
+    if (!node || typeof node !== "object") return out;
+    if (predicate(node)) out.push(node);
+    const children = node.props?.children;
+    if (Array.isArray(children)) {
+      for (const child of children) collectElements(child, predicate, out);
+    } else if (children) {
+      collectElements(children, predicate, out);
+    }
+    return out;
+  }
+
+  // 1. Enter and Space on editable paragraphs open editing at rawText.length and call preventDefault
+  const started = [];
+  const liveTree = RowComponent({
+    segment: seg1,
+    showTranslation: true,
+    variant: "live",
+    editable: true,
+    onStartEdit: (seg, field, caret) =>
+      started.push({ id: seg.id, field, caret }),
+  });
+  const editableParagraphs = collectElements(
+    liveTree,
+    (n) => n.type === "p" && n.props?.role === "button",
+  );
+  assert.equal(editableParagraphs.length, 2);
+
+  let prevented = 0;
+  editableParagraphs[0].props.onKeyDown({
+    key: "Enter",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  editableParagraphs[1].props.onKeyDown({
+    key: " ",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  assert.equal(prevented, 2);
+  assert.deepEqual(started, [
+    { id: "seg-1", field: "english", caret: seg1.english.length },
+    { id: "seg-1", field: "chinese", caret: seg1.chinese.length },
+  ]);
+
+  // Pending translation paragraph activates with Space at offset 0
+  const pendingTree = RowComponent({
+    segment: segPending,
+    showTranslation: true,
+    variant: "live",
+    editable: true,
+    onStartEdit: (seg, field, caret) =>
+      started.push({ id: seg.id, field, caret }),
+  });
+  const pendingParagraph = collectElements(
+    pendingTree,
+    (n) => n.type === "p" && n.props?.["data-segment-field"] === "chinese",
+  )[0];
+  assert.ok(pendingParagraph);
+  pendingParagraph.props.onKeyDown({
+    key: "Spacebar",
+    preventDefault: () => {
+      prevented += 1;
+    },
+  });
+  assert.equal(prevented, 3);
+  assert.deepEqual(started[2], { id: "seg-2", field: "chinese", caret: 0 });
+
+  // Fake DOM environment for InlineSegmentTextarea focus restoration, pointerdown, and blur tests
+  class FakeHTMLElement {
+    constructor(attrs = {}) {
+      this.attrs = attrs;
+      this.focused = 0;
+      this.style = {};
+      this.scrollHeight = 32;
+      this.value = "";
+    }
+    focus() {
+      this.focused += 1;
+      fakeDoc.activeElement = this;
+    }
+    setSelectionRange() {}
+    closest(selector) {
+      if (selector === "article") return this.article ?? null;
+      if (selector === "[data-segment-edit-control]") {
+        return this.attrs["data-segment-edit-control"] ? this : null;
+      }
+      return null;
+    }
+  }
+
+  const listeners = new Map();
+  const bodyEl = new FakeHTMLElement();
+  const fakeDoc = {
+    body: bodyEl,
+    documentElement: new FakeHTMLElement(),
+    activeElement: bodyEl,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        fn(event);
+      }
+    },
+  };
+
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  globalThis.document = fakeDoc;
+  globalThis.HTMLElement = FakeHTMLElement;
+
+  try {
+    // 2. Keyboard Escape restores focus back to the edited paragraph via microtask
+    const englishTarget = new FakeHTMLElement();
+    const article1 = {
+      isConnected: true,
+      querySelector(sel) {
+        if (sel === '[data-segment-field="english"]') return englishTarget;
+        return null;
+      },
+    };
+    const textarea1 = new FakeHTMLElement();
+    textarea1.article = article1;
+    textarea1.value = seg1.english;
+
+    let cancelled = 0;
+    const baseProps = {
+      segment: seg1,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: {
+        segmentId: seg1.id,
+        field: "english",
+        draft: seg1.english,
+        initialCaretOffset: seg1.english.length,
+        originalEnglish: seg1.english,
+        originalChinese: seg1.chinese,
+        saving: false,
+        error: null,
+        pendingCommit: null,
+      },
+      onDraftChange: () => {},
+      onCommitEdit: () => {},
+      onCancelEdit: () => {
+        cancelled += 1;
+      },
+    };
+
+    const mounted1 = mountInlineTextarea(baseProps, textarea1);
+    assert.equal(fakeDoc.activeElement, textarea1);
+
+    // IME composition keydown does not trigger cancel
+    mounted1.textareaProps.onKeyDown({
+      key: "Escape",
+      keyCode: 229,
+      nativeEvent: { isComposing: true },
+      preventDefault: () => {},
+    });
+    assert.equal(cancelled, 0);
+
+    // Real Escape triggers cancel and restores focus after unmount microtask
+    mounted1.textareaProps.onKeyDown({
+      key: "Escape",
+      keyCode: 27,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {},
+    });
+    assert.equal(cancelled, 1);
+    fakeDoc.activeElement = bodyEl;
+    mounted1.unmount();
+    await Promise.resolve();
+    assert.equal(englishTarget.focused, 1);
+    assert.equal(fakeDoc.activeElement, englishTarget);
+
+    // 3. Clicking blank background during async save (disabled=true) prevents focus theft on unmount
+    const englishTarget2 = new FakeHTMLElement();
+    const article2 = {
+      isConnected: true,
+      querySelector(sel) {
+        if (sel === '[data-segment-field="english"]') return englishTarget2;
+        return null;
+      },
+    };
+    const textarea2 = new FakeHTMLElement();
+    textarea2.article = article2;
+    textarea2.value = "Updated draft";
+
+    let commits = 0;
+    const mounted2 = mountInlineTextarea(
+      {
+        ...baseProps,
+        activeEdit: {
+          ...baseProps.activeEdit,
+          draft: "Updated draft",
+          saving: false,
+        },
+        onCommitEdit: () => {
+          commits += 1;
+        },
+      },
+      textarea2,
+    );
+    mounted2.textareaProps.onKeyDown({
+      key: "Enter",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      keyCode: 13,
+      nativeEvent: { isComposing: false },
+      preventDefault: () => {},
+    });
+    assert.equal(commits, 1);
+
+    // Transition to saving=true (disabled textarea)
+    mounted2.render({
+      ...baseProps,
+      activeEdit: {
+        ...baseProps.activeEdit,
+        draft: "Updated draft",
+        saving: true,
+      },
+      onCommitEdit: () => {
+        commits += 1;
+      },
+    });
+
+    // User clicks blank background while PATCH is still in flight
+    fakeDoc.activeElement = bodyEl;
+    fakeDoc.dispatch("pointerdown", { target: bodyEl });
+
+    // Async save finishes and unmounts textarea -> must NOT steal focus back
+    mounted2.unmount();
+    await Promise.resolve();
+    assert.equal(englishTarget2.focused, 0);
+    assert.equal(fakeDoc.activeElement, bodyEl);
+
+    // 4. Cross-row pencil button blur commits dirty draft instead of discarding it
+    const seg2IdleTree = RowComponent({
+      segment: segPending,
+      showTranslation: true,
+      variant: "live",
+      editable: true,
+      activeEdit: baseProps.activeEdit, // seg-1 is editing, NOT seg-2
+      onStartEdit: () => {},
+    });
+    const seg2Pencil = collectElements(
+      seg2IdleTree,
+      (n) =>
+        n.type === "button" &&
+        String(n.props?.className ?? "").includes("segment-edit-trigger"),
+    )[0];
+    assert.ok(seg2Pencil);
+    assert.equal(seg2Pencil.props["data-segment-edit-control"], undefined);
+
+    const seg1ActiveTree = RowComponent({
+      ...baseProps,
+      onStartEdit: () => {},
+    });
+    const seg1Pencil = collectElements(
+      seg1ActiveTree,
+      (n) =>
+        n.type === "button" &&
+        String(n.props?.className ?? "").includes("segment-edit-trigger"),
+    )[0];
+    assert.ok(seg1Pencil);
+    assert.equal(seg1Pencil.props["data-segment-edit-control"], "true");
+
+    let blurCommits = 0;
+    const textarea3 = new FakeHTMLElement();
+    textarea3.article = article1;
+    const mounted3 = mountInlineTextarea(
+      {
+        ...baseProps,
+        onCommitEdit: () => {
+          blurCommits += 1;
+        },
+      },
+      textarea3,
+    );
+
+    // Blurring to seg-1's OWN pencil button skips commit
+    const ownPencilDom = new FakeHTMLElement({
+      "data-segment-edit-control": seg1Pencil.props["data-segment-edit-control"],
+    });
+    mounted3.textareaProps.onBlur({ relatedTarget: ownPencilDom });
+    assert.equal(blurCommits, 0);
+
+    // Blurring to seg-2's pencil button DOES commit seg-1's dirty draft
+    const otherPencilDom = new FakeHTMLElement({
+      "data-segment-edit-control": seg2Pencil.props["data-segment-edit-control"],
+    });
+    mounted3.textareaProps.onBlur({ relatedTarget: otherPencilDom });
+    assert.equal(blurCommits, 1);
+
+    mounted3.unmount();
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+  }
+});
+
