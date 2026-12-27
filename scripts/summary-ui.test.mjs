@@ -148,12 +148,27 @@ function createFakeDom() {
       this.style = {};
       this.disabled = false;
       this.className = "";
+      this.value = "";
+      this.selected = false;
+      this.defaultSelected = false;
+    }
+    get options() {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes || []) {
+          if (c.tagName === "OPTION") out.push(c);
+          else walk(c);
+        }
+      };
+      walk(this);
+      return out;
     }
     setAttribute(k, v) {
       const val = String(v);
       this.attributes.set(k, val);
       if (k === "class") this.className = val;
       if (k === "disabled") this.disabled = true;
+      if (k === "value") this.value = val;
     }
     removeAttribute(k) {
       this.attributes.delete(k);
@@ -335,11 +350,36 @@ const summaryClientMockUrl = asModule(`
   }
 `);
 
+const summaryTemplatesUrl = asModule(
+  await compileModule("lib/summary-templates.ts"),
+);
+const useSummaryTemplatesUrl = asModule(
+  await compileModule("hooks/use-summary-templates.ts", [
+    ['"@/lib/summary-templates"', JSON.stringify(summaryTemplatesUrl)],
+  ]),
+);
+const summaryDialogShimUrl = asModule(`
+  import React from ${JSON.stringify(reactUrl)};
+  export function Dialog({ open = true, children }) {
+    return open ? React.createElement("div", { "data-dialog": "true" }, children) : null;
+  }
+  export function DialogContent({ children, className }) {
+    return React.createElement("div", { className }, children);
+  }
+  export function DialogTitle({ children, className }) {
+    return React.createElement("h2", { className }, children);
+  }
+  export function DialogDescription({ children, className }) {
+    return React.createElement("p", { className }, children);
+  }
+`);
+
 const useClassroomSummaryUrl = asModule(
   await compileModule("hooks/use-classroom-summary.ts", [
     ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
     ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
     ['"@/lib/summary-client"', JSON.stringify(summaryClientMockUrl)],
+    ['"@/lib/summary-templates"', JSON.stringify(summaryTemplatesUrl)],
   ]),
 );
 
@@ -347,7 +387,10 @@ const summaryPanelActionsUrl = asModule(
   await compileModule(
     "components/summary-panel-actions.tsx",
     [
+      ['"@/components/ui/dialog"', JSON.stringify(summaryDialogShimUrl)],
       ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
+      ['"@/lib/summary-templates"', JSON.stringify(summaryTemplatesUrl)],
+      ['"@/hooks/use-summary-templates"', JSON.stringify(useSummaryTemplatesUrl)],
       [
         '"@/hooks/use-classroom-summary"',
         JSON.stringify(useClassroomSummaryUrl),
@@ -362,7 +405,10 @@ const {
   NOTES_SYNC_BLOCKED_CODE,
   NOTES_SYNC_BLOCKED_MESSAGE,
 } = await import(useClassroomSummaryUrl);
-const { SUMMARY_DATA_DISCLOSURE } = await import(summaryPanelActionsUrl);
+const { SUMMARY_DATA_DISCLOSURE, SummaryActionControls } = await import(
+  summaryPanelActionsUrl
+);
+const summaryTemplatesMod = await import(summaryTemplatesUrl);
 
 const baseSettings = {
   geminiKey: "gk",
@@ -1389,6 +1435,200 @@ test("useClassroomSummary.start(settingsOverride) starts immediately with newly 
     assert.equal(summaryClientHarness.summarizeCalls[0].settings.deepseekKey, "sk-fresh");
     assert.equal(saved.length, 1);
     assert.equal(saved[0].title, "总结(sk-fresh)");
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("SummaryActionControls selects built-in presets and persists custom template create/edit/delete in localStorage", async () => {
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+
+  const backingStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (backingStore.has(k) ? backingStore.get(k) : null),
+    setItem: (k, v) => backingStore.set(k, String(v)),
+    removeItem: (k) => backingStore.delete(k),
+  };
+
+  const windowListeners = new Map();
+  globalThis.window.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+    windowListeners.get(type).add(fn);
+  };
+  globalThis.window.removeEventListener = (type, fn) => {
+    windowListeners.get(type)?.delete(fn);
+  };
+  globalThis.window.dispatchEvent = (event) => {
+    const set = windowListeners.get(event.type);
+    if (set) {
+      for (const fn of set) fn(event);
+    }
+    return true;
+  };
+
+  const generatedSelections = [];
+
+  function DualViewHarness() {
+    return React.createElement(
+      "div",
+      null,
+      React.createElement(
+        "div",
+        { "data-view": "live" },
+        React.createElement(SummaryActionControls, {
+          hasAnalyses: false,
+          generating: false,
+          disabled: false,
+          progress: { characters: 0, thinking: false },
+          error: null,
+          missingKeyPrompt: false,
+          onGenerate: (sel) => generatedSelections.push({ view: "live", sel }),
+          onStop: () => {},
+          onOpenSettings: () => {},
+          onOpenMcp: () => {},
+          layout: "sidebar",
+        }),
+      ),
+      React.createElement(
+        "div",
+        { "data-view": "record" },
+        React.createElement(SummaryActionControls, {
+          hasAnalyses: true,
+          generating: false,
+          disabled: false,
+          progress: { characters: 0, thinking: false },
+          error: null,
+          missingKeyPrompt: false,
+          onGenerate: (sel) => generatedSelections.push({ view: "record", sel }),
+          onStop: () => {},
+          onOpenSettings: () => {},
+          onOpenMcp: () => {},
+          layout: "record",
+        }),
+      ),
+    );
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(DualViewHarness));
+    });
+
+    // 1. Default selection sends default-lecture templateId
+    const liveView = findAll(container, (n) => n.getAttribute?.("data-view") === "live")[0];
+    const recordView = findAll(container, (n) => n.getAttribute?.("data-view") === "record")[0];
+
+    const liveGenBtn = findAll(
+      liveView,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("生成总结"),
+    )[0];
+    await act(async () => {
+      liveGenBtn.click();
+    });
+    assert.deepEqual(generatedSelections[0], {
+      view: "live",
+      sel: { templateId: "default-lecture" },
+    });
+
+    // 2. Selecting a built-in preset updates localStorage and syncs to record view
+    const liveSelect = findAll(liveView, (n) => n.tagName === "SELECT")[0];
+    assert.ok(liveSelect);
+    await act(async () => {
+      liveSelect.value = "stem-derivation";
+      liveSelect.dispatchEvent({
+        type: "change",
+        bubbles: true,
+        target: liveSelect,
+        currentTarget: liveSelect,
+      });
+    });
+
+    const recordGenBtn = findAll(
+      recordView,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("重新生成"),
+    )[0];
+    await act(async () => {
+      recordGenBtn.click();
+    });
+    assert.deepEqual(generatedSelections[1], {
+      view: "record",
+      sel: { templateId: "stem-derivation" },
+    });
+    assert.equal(
+      summaryTemplatesMod.readSummaryTemplatePreferences(globalThis.localStorage)
+        .selectedTemplateId,
+      "stem-derivation",
+    );
+
+    // 3. Creating a custom template via storage/hook immediately reflects in both views
+    summaryTemplatesMod.saveSummaryTemplatePreferences(globalThis.localStorage, {
+      selectedTemplateId: "custom-sem-1",
+      customTemplates: [
+        {
+          id: "custom-sem-1",
+          name: "文学研讨模板",
+          sections: [
+            { title: "论点与文本", instruction: "整理核心论点与原著引证。" },
+          ],
+        },
+      ],
+    });
+    await act(async () => {
+      globalThis.window.dispatchEvent({
+        type: "lectureflow:summary-templates-changed",
+      });
+    });
+
+    assert.ok(liveView.textContent.includes("文学研讨模板"));
+    assert.ok(recordView.textContent.includes("文学研讨模板"));
+
+    // Clicking generate now sends customTemplate payload
+    await act(async () => {
+      liveGenBtn.click();
+    });
+    assert.deepEqual(generatedSelections[2], {
+      view: "live",
+      sel: {
+        customTemplate: {
+          name: "文学研讨模板",
+          sections: [
+            { title: "论点与文本", instruction: "整理核心论点与原著引证。" },
+          ],
+        },
+      },
+    });
+
+    // 4. Open edit dialog for the custom template and delete it
+    const editBtn = findAll(
+      liveView,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("编辑"),
+    )[0];
+    assert.ok(editBtn, "edit button should appear for selected custom template");
+    await act(async () => {
+      editBtn.click();
+    });
+    const deleteBtn = findAll(
+      liveView,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("删除模板"),
+    )[0];
+    assert.ok(deleteBtn, "delete button should appear inside custom template edit dialog");
+    await act(async () => {
+      deleteBtn.click();
+    });
+
+    const afterDelete = summaryTemplatesMod.readSummaryTemplatePreferences(
+      globalThis.localStorage,
+    );
+    assert.equal(afterDelete.customTemplates.length, 0);
+    assert.equal(afterDelete.selectedTemplateId, "default-lecture");
   } finally {
     await act(async () => {
       root.unmount();

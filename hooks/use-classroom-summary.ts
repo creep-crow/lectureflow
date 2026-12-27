@@ -9,6 +9,7 @@ import {
   summarizeClassroom,
   type SummarySettingsInput,
 } from "@/lib/summary-client";
+import type { SummaryTemplateSelection } from "@/lib/summary-templates";
 
 export type SummaryProgressState = {
   characters: number;
@@ -88,6 +89,9 @@ export function useClassroomSummary({
 
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
+  const pendingTemplateRef = useRef<SummaryTemplateSelection | undefined>(
+    undefined,
+  );
   const onBeforeGenerateRef = useRef(onBeforeGenerate);
   const onAnalysisSavedRef = useRef(onAnalysisSaved);
 
@@ -133,14 +137,20 @@ export function useClassroomSummary({
   }, [normalizedId]);
 
   const start = useCallback(
-    async (settingsOverride?: SummarySettingsInput) => {
+    async (
+      settingsOverride?: SummarySettingsInput,
+      templateSelection?: SummaryTemplateSelection,
+    ) => {
       const effectiveSettings = settingsOverride ?? settings;
+      const effectiveTemplate =
+        templateSelection ?? pendingTemplateRef.current;
       const effectiveHasKey = hasConfiguredSummaryKey(
         effectiveSettings,
         configured,
       );
       if (!normalizedId || !canGenerate || active.generating) return;
       if (!effectiveHasKey) {
+        pendingTemplateRef.current = effectiveTemplate;
         setState({
           classroomId: normalizedId,
           generating: false,
@@ -150,6 +160,7 @@ export function useClassroomSummary({
         });
         return;
       }
+      pendingTemplateRef.current = undefined;
 
     setState({
       classroomId: normalizedId,
@@ -203,6 +214,11 @@ export function useClassroomSummary({
       const analysis = await summarizeClassroom({
         classroomId: normalizedId,
         settings: effectiveSettings,
+        ...(effectiveTemplate?.customTemplate
+          ? { customTemplate: effectiveTemplate.customTemplate }
+          : effectiveTemplate?.templateId
+            ? { templateId: effectiveTemplate.templateId }
+            : {}),
         signal: controller.signal,
         onProgress: (event) => {
           if (controller.signal.aborted || runId !== runIdRef.current) return;

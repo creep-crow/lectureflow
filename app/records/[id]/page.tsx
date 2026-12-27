@@ -1634,7 +1634,9 @@ export default function RecordDetail() {
                   progress={summary.progress}
                   error={summary.error}
                   missingKeyPrompt={summary.missingKeyPrompt}
-                  onGenerate={() => void summary.start()}
+                  onGenerate={(template) =>
+                    void summary.start(undefined, template)
+                  }
                   onStop={summary.stop}
                   onOpenSettings={() => openSettingsDialog(true)}
                   onOpenMcp={() => setMcpOpen(true)}
