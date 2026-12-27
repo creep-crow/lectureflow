@@ -722,6 +722,7 @@ async function loadRecordsMediaImportForGuardTest() {
   const chunksUrl = asModule(
     await compileTs("../lib/gemini-chunks.ts", [
       ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
+      ['from "./classroom-types"', `from ${JSON.stringify(typesUrl)}`],
       ['from "./mic-capture"', `from ${JSON.stringify(micUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
     ]),
@@ -783,6 +784,7 @@ async function loadRecordsMediaImportForGuardTest() {
     await compileTs("../lib/media-import.ts", [
       ['from "./abortable-sleep"', `from ${JSON.stringify(abortableSleepUrl)}`],
       ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+      ['from "./classroom-types"', `from ${JSON.stringify(typesUrl)}`],
       ['from "./gemini-chunks"', `from ${JSON.stringify(chunksUrl)}`],
       ['from "./media-decode-engine"', `from ${JSON.stringify(decodeEngineUrl)}`],
       ['from "./media-demuxer"', `from ${JSON.stringify(demuxerUrl)}`],

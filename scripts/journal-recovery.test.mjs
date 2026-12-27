@@ -2518,6 +2518,10 @@ test("Draft re-enqueue during outage preserves chronological order, elapsedBound
     await compileTs("../lib/classroom-store.ts", [
       [/from\s+["']\.\/server["']/g, `from ${JSON.stringify(serverStubUrl)}`],
       [
+        /from\s+["']\.\/classroom-types["']/g,
+        `from ${JSON.stringify(typesUrl)}`,
+      ],
+      [
         /from\s+["']\.\/semantic-translation["']/g,
         `from ${JSON.stringify(semanticUrl)}`,
       ],
