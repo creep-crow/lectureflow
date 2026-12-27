@@ -898,9 +898,6 @@ async function mountUseClassroom({
     }
   `);
   const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
-  const realClassroomTypesUrl = asModule(
-    await compileTs("../lib/classroom-types.ts"),
-  );
   const realGeminiChunksUrl = asModule(
     (await compileTs("../lib/gemini-chunks.ts"))
       .replace(
