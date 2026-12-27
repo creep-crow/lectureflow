@@ -15,3 +15,14 @@ export function transactionDone(tx: IDBTransaction): Promise<void> {
       reject(tx.error ?? new Error("IndexedDB transaction aborted"));
   });
 }
+
+export function isClosedConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  if (name === "InvalidStateError" || err.code === 11) {
+    return true;
+  }
+  return /database connection is closing|connection.*closed/i.test(message);
+}

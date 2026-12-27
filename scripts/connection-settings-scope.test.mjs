@@ -171,7 +171,11 @@ function createFakeDom() {
     getAttribute(k) {
       return this.attributes.has(k) ? this.attributes.get(k) : null;
     }
-    focus() {}
+    focus() {
+      if (this.ownerDocument) {
+        this.ownerDocument.activeElement = this;
+      }
+    }
     click() {
       if (this.disabled) return;
       this.dispatchEvent({
@@ -456,12 +460,14 @@ test("ConnectionSettings scope='summary' hides Gemini key, microphone, and live 
   );
 
   assert.match(html, /连接设置/);
-  assert.match(html, /配置当前浏览器用于课堂总结的模型服务参数/);
+  assert.match(html, /配置当前浏览器用于课堂总结与片段重译的模型服务参数及术语提示/);
   assert.match(html, /翻译与总结模型服务/);
+  assert.match(html, /自定义词汇与术语提示/);
   assert.match(html, /自定义接口、流式、思考与并发/);
   assert.match(html, /清除已保存的设置与密钥/);
   assert.doesNotMatch(html, /Google AI Studio API Key/);
   assert.doesNotMatch(html, /麦克风设备/);
+  assert.doesNotMatch(html, /在浏览器本地保留录音与导入音频/);
   assert.doesNotMatch(html, /转写方式/);
   assert.doesNotMatch(html, /Gemini 转写模型/);
   assert.doesNotMatch(html, /转写模式、/);
@@ -906,15 +912,15 @@ test("ImportMediaDialog renders saved and queued counts separately on mid-run er
   }
 });
 
-test("ConnectionSettings renders custom vocabulary input in live/import scopes, hides & preserves it in summary scope, enforces 1024-char limit, and disables when locked", async () => {
+test("ConnectionSettings renders custom vocabulary input in live, import, and summary scopes, enforces 1024-char limit, focuses on error, clears on reset, and disables when locked", async () => {
   const { ConnectionSettings } = await loadConnectionSettings();
   const settingsWithVocab = {
     ...baseSettings,
     customVocabulary: "CUDA, backpropagation = 反向传播",
   };
 
-  // Live and import scopes render custom vocabulary field with counter and hint
-  for (const scope of ["live", "import"]) {
+  // Live, import, and summary scopes all render custom vocabulary field with counter and hint
+  for (const scope of ["live", "import", "summary"]) {
     const html = renderToStaticMarkup(
       React.createElement(ConnectionSettings, {
         scope,
@@ -930,24 +936,14 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
     assert.match(html, /自定义词汇与术语提示/);
     assert.match(html, /CUDA, backpropagation = 反向传播/);
     assert.match(html, new RegExp(`${settingsWithVocab.customVocabulary.length} / 1024`));
+    if (scope === "summary") {
+      assert.doesNotMatch(html, /Google AI Studio API Key/);
+      assert.doesNotMatch(html, /麦克风设备/);
+      assert.doesNotMatch(html, /在浏览器本地保留录音与导入音频/);
+    }
   }
 
-  // Summary scope hides custom vocabulary field
-  const summaryHtml = renderToStaticMarkup(
-    React.createElement(ConnectionSettings, {
-      scope: "summary",
-      settings: settingsWithVocab,
-      configured: { gemini: false, deepseek: false },
-      missingKeys: null,
-      devices: [],
-      locked: false,
-      onApply: () => {},
-      onClear: () => baseSettings,
-    }),
-  );
-  assert.doesNotMatch(summaryHtml, /自定义词汇与术语提示/);
-
-  // Interactive test: edit multiline value, clear value, reject >1024 chars, lock when recording, preserve on summary submit
+  // Interactive test: edit multiline value, clear value, reject >1024 chars, lock when recording, edit/validate/clear in summary scope
   const { fakeDoc, findAll, restore } = createFakeDom();
   try {
     const { createRoot } = await import("react-dom/client");
@@ -995,8 +991,9 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
     });
     assert.equal(applied?.customVocabulary, multilineVocab);
 
-    // Exceeding 1024 chars is blocked with inline error
+    // Exceeding 1024 chars is blocked with inline error and focuses textarea
     applied = null;
+    fakeDoc.activeElement = null;
     await act(async () => {
       getReactProps(vocabTextarea).onChange({ target: { value: "x".repeat(1025) } });
     });
@@ -1005,6 +1002,7 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
     });
     assert.equal(applied, null);
     assert.match(container.textContent, /1024/);
+    assert.equal(fakeDoc.activeElement, vocabTextarea);
 
     // Clearing the field submits empty string
     await act(async () => {
@@ -1038,10 +1036,18 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
     )[0];
     assert.equal(lockedTextarea.disabled, true);
 
-    // Summary scope preserves existing customVocabulary on submit
+    await act(async () => {
+      rootNode.unmount();
+    });
+
+    // Fresh mount in summary scope: prefilled value preserved when untouched, edited value persisted, >1024 blocked & focused, clear resets textarea
+    const summaryContainer = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(summaryContainer);
+    const summaryRoot = createRoot(summaryContainer);
+
     let summaryApplied = null;
     await act(async () => {
-      rootNode.render(
+      summaryRoot.render(
         React.createElement(ConnectionSettings, {
           scope: "summary",
           settings: settingsWithVocab,
@@ -1052,11 +1058,28 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
           onApply: (next) => {
             summaryApplied = next;
           },
-          onClear: () => baseSettings,
+          onClear: () => ({ ...baseSettings, customVocabulary: "" }),
         }),
       );
     });
-    const summaryForm = findAll(container, (n) => n.tagName === "FORM")[0];
+
+    const summaryVocabTextarea = findAll(
+      summaryContainer,
+      (n) =>
+        n.tagName === "TEXTAREA" &&
+        n.getAttribute("id")?.endsWith("-custom-vocabulary"),
+    )[0];
+    assert.ok(
+      summaryVocabTextarea,
+      "Custom vocabulary textarea should render in summary scope",
+    );
+    assert.equal(
+      getReactProps(summaryVocabTextarea).value,
+      settingsWithVocab.customVocabulary,
+    );
+
+    // Submitting without touching vocabulary preserves existing customVocabulary
+    const summaryForm = findAll(summaryContainer, (n) => n.tagName === "FORM")[0];
     await act(async () => {
       getReactProps(summaryForm).onSubmit({ preventDefault() {} });
     });
@@ -1065,8 +1088,47 @@ test("ConnectionSettings renders custom vocabulary input in live/import scopes, 
       settingsWithVocab.customVocabulary,
     );
 
+    // Editing customVocabulary in summary scope persists the updated value
+    const updatedSummaryVocab = "eigenvalue = 特征值\nTransformer = 变换器";
     await act(async () => {
-      rootNode.unmount();
+      getReactProps(summaryVocabTextarea).onChange({
+        target: { value: updatedSummaryVocab },
+      });
+    });
+    await act(async () => {
+      getReactProps(summaryForm).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(summaryApplied?.customVocabulary, updatedSummaryVocab);
+
+    // Exceeding 1024 chars in summary scope blocks submit, shows error, and focuses textarea
+    summaryApplied = null;
+    fakeDoc.activeElement = null;
+    await act(async () => {
+      getReactProps(summaryVocabTextarea).onChange({
+        target: { value: "y".repeat(1025) },
+      });
+    });
+    await act(async () => {
+      getReactProps(summaryForm).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(summaryApplied, null);
+    assert.match(summaryContainer.textContent, /1024/);
+    assert.equal(fakeDoc.activeElement, summaryVocabTextarea);
+
+    // Clearing settings resets customVocabulary to empty string in visible textarea
+    const confirmClearBtn = findAll(
+      summaryContainer,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("确认清除"),
+    )[0];
+    assert.ok(confirmClearBtn, "Confirm clear button should render");
+    await act(async () => {
+      getReactProps(confirmClearBtn).onClick();
+    });
+    assert.equal(getReactProps(summaryVocabTextarea).value, "");
+    assert.match(summaryContainer.textContent, /0 \/ 1024/);
+
+    await act(async () => {
+      summaryRoot.unmount();
     });
   } finally {
     restore();

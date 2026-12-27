@@ -773,9 +773,18 @@ async function mountUseClassroom({
     export function snapshotMatches() { return true; }
   `);
 
+  const realClassroomTypesUrl = asModule(
+    await compileTs("../lib/classroom-types.ts"),
+  );
   const typesStubUrl = asModule(`
     export const LIVE_MODEL = "gemini-3.5-transcribe-live";
     export const TRANSLATION_MODEL = "deepseek-chat";
+    export {
+      EMPTY_SPEAKER_LABELS,
+      EMPTY_AVAILABLE_SPEAKERS,
+      serializeAvailableSpeakers,
+      deserializeAvailableSpeakers,
+    } from ${JSON.stringify(realClassroomTypesUrl)};
   `);
 
   const abortableSleepUrl = asModule(
@@ -895,6 +904,10 @@ async function mountUseClassroom({
         'from "./abortable-sleep"',
         `from ${JSON.stringify(abortableSleepUrl)}`,
       )
+      .replace(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(realClassroomTypesUrl)}`,
+      )
       .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`)
       .replace('from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`),
   );
@@ -920,6 +933,10 @@ async function mountUseClassroom({
         `from ${JSON.stringify(abortableSleepUrl)}`,
       )
       .replace('from "./classroom-client"', `from ${JSON.stringify(clientStubUrl)}`)
+      .replace(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(realClassroomTypesUrl)}`,
+      )
       .replace('from "./gemini-chunks"', `from ${JSON.stringify(realGeminiChunksUrl)}`)
       .replace(
         'from "./media-decode-engine"',
@@ -9475,7 +9492,15 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
       }
     }
   `);
-  const resilienceUrl = asModule(await compileTs("../lib/gemini-resilience.ts"));
+  const transcribeClassroomTypesUrl = asModule(
+    await compileTs("../lib/classroom-types.ts"),
+  );
+  const resilienceUrl = asModule(
+    (await compileTs("../lib/gemini-resilience.ts")).replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(transcribeClassroomTypesUrl),
+    ),
+  );
   const usageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
   const usageStoreUrl = asModule(`export function scheduleProviderUsage() {}`);
 
@@ -9483,6 +9508,10 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
     (await compileTs("../app/api/gemini/transcribe/route.ts"))
       .replace('from "zod"', "from " + JSON.stringify(zodUrl))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverStubUrl))
+      .replace(
+        'from "@/lib/classroom-types"',
+        "from " + JSON.stringify(transcribeClassroomTypesUrl),
+      )
       .replace('from "@/lib/gemini-resilience"', "from " + JSON.stringify(resilienceUrl))
       .replace('from "@/lib/provider-usage"', "from " + JSON.stringify(usageUrl))
       .replace('from "@/lib/usage-store"', "from " + JSON.stringify(usageStoreUrl)),

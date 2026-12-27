@@ -90,6 +90,19 @@ async function loadClassroomStore() {
   const serverUrl =
     "data:text/javascript;base64," + Buffer.from(serverStub).toString("base64");
 
+  const typesSrc = await readFile(
+    path.join(root, "lib/classroom-types.ts"),
+    "utf8",
+  );
+  const typesJs = ts.transpileModule(typesSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  const typesUrl =
+    "data:text/javascript;base64," + Buffer.from(typesJs).toString("base64");
+
   const storeSrc = await readFile(
     path.join(root, "lib/classroom-store.ts"),
     "utf8",
@@ -103,6 +116,8 @@ async function loadClassroomStore() {
   storeJs = storeJs
     .replaceAll('"./server"', JSON.stringify(serverUrl))
     .replaceAll("'./server'", JSON.stringify(serverUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl))
     .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
 
