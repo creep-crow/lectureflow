@@ -443,6 +443,59 @@ export async function runRecordsMediaImport(
                 }
                 acknowledgedIds.add(item.segment.id);
               },
+              onAckBatch: async (items) => {
+                if (!items.length) return;
+                const persistedItems = (
+                  items as readonly QueuedRecordsSegment[]
+                ).filter((queued) => queued.persisted !== false);
+                if (
+                  persistedItems.length > 0 &&
+                  !(ownsJournal && journalClosed)
+                ) {
+                  if (typeof activeJournal.ackPendingBatch === "function") {
+                    await trackJournalOp(
+                      activeJournal
+                        .ackPendingBatch(
+                          persistedItems[0].classroomId,
+                          persistedItems.map((item) => ({
+                            segmentId: item.segment.id,
+                            version: item.version,
+                          })),
+                        )
+                        .catch(() => undefined),
+                    );
+                  } else {
+                    for (const item of persistedItems) {
+                      if (ownsJournal && journalClosed) break;
+                      await trackJournalOp(
+                        activeJournal
+                          .ackPending(
+                            item.classroomId,
+                            item.segment.id,
+                            item.version,
+                          )
+                          .catch(() => undefined),
+                      );
+                    }
+                  }
+                }
+                for (const item of items) {
+                  if (
+                    saveQueue.get(item.segment.id)?.version === item.version
+                  ) {
+                    saveQueue.delete(item.segment.id);
+                  }
+                  if (
+                    latestVersionById.get(item.segment.id) === item.version
+                  ) {
+                    recoverablePendingIds.delete(item.segment.id);
+                    inFlightSaveIds.delete(item.segment.id);
+                    unpersistedTranslationIds.delete(item.segment.id);
+                    unpersistedSegmentIds.delete(item.segment.id);
+                  }
+                  acknowledgedIds.add(item.segment.id);
+                }
+              },
               onQuarantine: async (item, statusCode, reason) => {
                 const current = saveQueue.get(item.segment.id);
                 if (current?.version !== item.version) {

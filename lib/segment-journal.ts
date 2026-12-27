@@ -368,6 +368,10 @@ export interface SegmentJournal {
     segmentId: string,
     version: number,
   ): Promise<void>;
+  ackPendingBatch?(
+    classroomId: string,
+    items: readonly { segmentId: string; version: number }[],
+  ): Promise<void>;
   quarantinePending(
     entry: QuarantinedSegment,
     expectedVersion: number,
@@ -555,6 +559,38 @@ export function createSegmentJournal(
     }
   };
 
+  const ackPendingImpl = (
+    classroomId: string,
+    segmentId: string,
+    version: number,
+  ): Promise<void> => {
+    const key = journalKey(classroomId, segmentId);
+    return runSerializedForKey(key, classroomId, async () => {
+      const db = await openDb();
+      if (!db) {
+        const existingMem = memoryPending.get(key);
+        if (existingMem && existingMem.version === version) {
+          memoryPending.delete(key);
+        }
+        return;
+      }
+      await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
+        const store = tx.objectStore(PENDING_STORE);
+        const getReq = store.get(key);
+        getReq.onsuccess = guard(() => {
+          const stored = getReq.result as PendingJournalEntry | undefined;
+          if (stored && stored.version === version) {
+            store.delete(key);
+          }
+        });
+      });
+      const existingMem = memoryPending.get(key);
+      if (existingMem && existingMem.version === version) {
+        memoryPending.delete(key);
+      }
+    });
+  };
+
   return {
     putPending(entry) {
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
@@ -596,30 +632,50 @@ export function createSegmentJournal(
       });
     },
 
-    ackPending(classroomId, segmentId, version) {
-      const key = journalKey(classroomId, segmentId);
-      return runSerializedForKey(key, classroomId, async () => {
+    ackPending: ackPendingImpl,
+
+    ackPendingBatch(classroomId, items) {
+      if (!items.length) {
+        return Promise.resolve();
+      }
+      if (this && this.ackPending !== ackPendingImpl) {
+        return (async () => {
+          for (const item of items) {
+            await this.ackPending(classroomId, item.segmentId, item.version);
+          }
+        })();
+      }
+      return runSerializedForClassroom(classroomId, async () => {
         const db = await openDb();
         if (!db) {
-          const existingMem = memoryPending.get(key);
-          if (existingMem && existingMem.version === version) {
-            memoryPending.delete(key);
+          for (const item of items) {
+            const key = journalKey(classroomId, item.segmentId);
+            const existingMem = memoryPending.get(key);
+            if (existingMem && existingMem.version === item.version) {
+              memoryPending.delete(key);
+            }
           }
           return;
         }
         await runReadWriteTransaction(db, PENDING_STORE, (tx, guard) => {
           const store = tx.objectStore(PENDING_STORE);
-          const getReq = store.get(key);
-          getReq.onsuccess = guard(() => {
-            const stored = getReq.result as PendingJournalEntry | undefined;
-            if (stored && stored.version === version) {
-              store.delete(key);
-            }
-          });
+          for (const item of items) {
+            const key = journalKey(classroomId, item.segmentId);
+            const getReq = store.get(key);
+            getReq.onsuccess = guard(() => {
+              const stored = getReq.result as PendingJournalEntry | undefined;
+              if (stored && stored.version === item.version) {
+                store.delete(key);
+              }
+            });
+          }
         });
-        const existingMem = memoryPending.get(key);
-        if (existingMem && existingMem.version === version) {
-          memoryPending.delete(key);
+        for (const item of items) {
+          const key = journalKey(classroomId, item.segmentId);
+          const existingMem = memoryPending.get(key);
+          if (existingMem && existingMem.version === item.version) {
+            memoryPending.delete(key);
+          }
         }
       });
     },

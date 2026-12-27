@@ -910,6 +910,34 @@ export function useClassroom() {
             }
             syncQueueState();
           },
+          onAckBatch: async (items) => {
+            if (!items.length) return;
+            if (typeof journal.ackPendingBatch === "function") {
+              await journal.ackPendingBatch(
+                items[0].classroomId,
+                items.map((item) => ({
+                  segmentId: item.segment.id,
+                  version: item.version,
+                })),
+              );
+            } else {
+              for (const item of items) {
+                await journal.ackPending(
+                  item.classroomId,
+                  item.segment.id,
+                  item.version,
+                );
+              }
+            }
+            for (const item of items) {
+              if (
+                queue.current.get(item.segment.id)?.version === item.version
+              ) {
+                queue.current.delete(item.segment.id);
+              }
+            }
+            syncQueueState();
+          },
           onQuarantine: async (item, statusCode, reason) => {
             if (queue.current.get(item.segment.id)?.version !== item.version) {
               return "superseded";

@@ -4101,3 +4101,277 @@ test("findSupersededPendingEntries and mergePendingSegments reject stale grouped
   );
 });
 
+test("ackPendingBatch + onAckBatch clears a 50-segment slice in 1 IndexedDB readwrite transaction and 1 syncQueueState call", async () => {
+  const baseIdb = createControllableIndexedDB();
+  let pendingReadWriteTxCount = 0;
+  const countingIdb = {
+    open(name, version) {
+      const req = baseIdb.open(name, version);
+      let userOnSuccess = null;
+      Object.defineProperty(req, "onsuccess", {
+        get() {
+          return userOnSuccess;
+        },
+        set(fn) {
+          userOnSuccess = fn
+            ? (ev) => {
+                const db = req.result;
+                if (db && !db.__counted) {
+                  db.__counted = true;
+                  const origTx = db.transaction.bind(db);
+                  db.transaction = (stores, mode) => {
+                    const list = Array.isArray(stores) ? stores : [stores];
+                    if (mode === "readwrite" && list.includes("pending")) {
+                      pendingReadWriteTxCount++;
+                    }
+                    return origTx(stores, mode);
+                  };
+                }
+                return fn(ev);
+              }
+            : null;
+        },
+        configurable: true,
+      });
+      return req;
+    },
+  };
+
+  const journal = createSegmentJournal(countingIdb);
+  const queue = new Map();
+  for (let i = 0; i < 50; i++) {
+    const id = `seg-${String(i).padStart(2, "0")}`;
+    const segment = {
+      id,
+      offset_ms: i * 1000,
+      english: `Segment ${i}`,
+      chinese: `中文 ${i}`,
+    };
+    queue.set(id, { classroomId: "cls-50", segment, version: 1, seq: i + 1 });
+    await journal.putPending({
+      key: journalKey("cls-50", id),
+      classroomId: "cls-50",
+      segment,
+      version: 1,
+      seq: i + 1,
+      updatedAt: 1000 + i,
+    });
+  }
+
+  pendingReadWriteTxCount = 0;
+  let syncQueueStateCalls = 0;
+  let onAckCalls = 0;
+
+  const res = await flushSegmentBatch({
+    queue,
+    postBatch: async () => {},
+    onAck: () => {
+      onAckCalls++;
+      throw new Error("onAck should not be called when onAckBatch is provided");
+    },
+    onAckBatch: async (items) => {
+      await journal.ackPendingBatch(
+        items[0].classroomId,
+        items.map((item) => ({
+          segmentId: item.segment.id,
+          version: item.version,
+        })),
+      );
+      for (const item of items) {
+        if (queue.get(item.segment.id)?.version === item.version) {
+          queue.delete(item.segment.id);
+        }
+      }
+      syncQueueStateCalls++;
+    },
+    onQuarantine: () => true,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.progressed, true);
+  assert.equal(onAckCalls, 0);
+  assert.equal(
+    pendingReadWriteTxCount,
+    1,
+    "50-segment ackPendingBatch must open exactly 1 IndexedDB readwrite transaction",
+  );
+  assert.equal(
+    syncQueueStateCalls,
+    1,
+    "50-segment batch must trigger syncQueueState exactly once",
+  );
+  assert.equal(queue.size, 0);
+  assert.deepEqual(await journal.listAllPending(), []);
+
+  const reopened = createSegmentJournal(baseIdb);
+  assert.deepEqual(await reopened.listAllPending(), []);
+  reopened.close();
+  journal.close();
+});
+
+test("ackPendingBatch preserves a concurrent higher-version putPending in IndexedDB, memoryPending, and queue", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+  const queue = new Map();
+
+  for (let i = 0; i < 5; i++) {
+    const id = `seg-${i}`;
+    const segment = {
+      id,
+      offset_ms: i * 1000,
+      english: `Initial ${i}`,
+      chinese: "",
+    };
+    queue.set(id, { classroomId: "cls-ver", segment, version: 1, seq: i + 1 });
+    await journal.putPending({
+      key: journalKey("cls-ver", id),
+      classroomId: "cls-ver",
+      segment,
+      version: 1,
+      seq: i + 1,
+      updatedAt: 1000 + i,
+    });
+  }
+
+  const res = await flushSegmentBatch({
+    queue,
+    postBatch: async () => {
+      // User edits seg-2 to version 2 while version 1 upload is in flight
+      const edited = {
+        id: "seg-2",
+        offset_ms: 2000,
+        english: "Edited 2",
+        chinese: "已编辑 2",
+      };
+      queue.set("seg-2", {
+        classroomId: "cls-ver",
+        segment: edited,
+        version: 2,
+        seq: 3,
+      });
+      await journal.putPending({
+        key: journalKey("cls-ver", "seg-2"),
+        classroomId: "cls-ver",
+        segment: edited,
+        version: 2,
+        seq: 3,
+        updatedAt: 2000,
+      });
+    },
+    onAck: () => {
+      throw new Error("should use onAckBatch");
+    },
+    onAckBatch: async (items) => {
+      await journal.ackPendingBatch(
+        items[0].classroomId,
+        items.map((item) => ({
+          segmentId: item.segment.id,
+          version: item.version,
+        })),
+      );
+      for (const item of items) {
+        if (queue.get(item.segment.id)?.version === item.version) {
+          queue.delete(item.segment.id);
+        }
+      }
+    },
+    onQuarantine: () => true,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.progressed, true);
+  assert.equal(queue.size, 1);
+  assert.equal(queue.get("seg-2")?.version, 2);
+  assert.equal(queue.get("seg-2")?.segment.chinese, "已编辑 2");
+
+  const remaining = await journal.listPendingForClassroom("cls-ver");
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].segment.id, "seg-2");
+  assert.equal(remaining[0].version, 2);
+
+  const reopened = createSegmentJournal(idb);
+  const reopenedRemaining = await reopened.listPendingForClassroom("cls-ver");
+  assert.equal(reopenedRemaining.length, 1);
+  assert.equal(reopenedRemaining[0].segment.id, "seg-2");
+  assert.equal(reopenedRemaining[0].version, 2);
+  reopened.close();
+  journal.close();
+});
+
+test("Repro D1 (batched): fire-and-forget putPending followed immediately by ackPendingBatch leaves zero zombie entries", async () => {
+  const idb = createControllableIndexedDB();
+  const journal = createSegmentJournal(idb);
+
+  let releasePut;
+  const putGate = new Promise((resolve) => {
+    releasePut = resolve;
+  });
+  idb.delayNext("pending", "put", putGate);
+
+  const putPromises = [];
+  const ackItems = [];
+  for (let i = 0; i < 3; i++) {
+    const id = `seg-d1-${i}`;
+    putPromises.push(
+      journal.putPending({
+        key: journalKey("cls-d1-batch", id),
+        classroomId: "cls-d1-batch",
+        segment: { id, offset_ms: i * 1000, english: `Line ${i}`, chinese: "" },
+        version: 1,
+        seq: i + 1,
+        updatedAt: 100 + i,
+      }),
+    );
+    ackItems.push({ segmentId: id, version: 1 });
+  }
+
+  // Caller does not await putPending before ackPendingBatch runs
+  const ackPromise = journal.ackPendingBatch("cls-d1-batch", ackItems);
+
+  await new Promise((r) => setTimeout(r, 15));
+  releasePut();
+
+  await Promise.all([...putPromises, ackPromise]);
+  assert.deepEqual(await journal.listAllPending(), []);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-d1-batch"), []);
+
+  const reopened = createSegmentJournal(idb);
+  assert.deepEqual(await reopened.listAllPending(), []);
+  reopened.close();
+  journal.close();
+});
+
+test("ackPendingBatch deletes only matching versions in memory-only fallback when IndexedDB is unavailable", async () => {
+  const memJournal = createSegmentJournal(null);
+  for (let i = 1; i <= 3; i++) {
+    await memJournal.putPending({
+      key: journalKey("cls-mem-batch", `seg-${i}`),
+      classroomId: "cls-mem-batch",
+      segment: { id: `seg-${i}`, offset_ms: i * 1000, english: `E${i}`, chinese: "" },
+      version: 1,
+      seq: i,
+      updatedAt: 100 * i,
+    });
+  }
+  await memJournal.putPending({
+    key: journalKey("cls-mem-batch", "seg-2"),
+    classroomId: "cls-mem-batch",
+    segment: { id: "seg-2", offset_ms: 2000, english: "E2", chinese: "更新" },
+    version: 2,
+    seq: 2,
+    updatedAt: 500,
+  });
+
+  await memJournal.ackPendingBatch("cls-mem-batch", [
+    { segmentId: "seg-1", version: 1 },
+    { segmentId: "seg-2", version: 1 },
+    { segmentId: "seg-3", version: 1 },
+  ]);
+
+  const remaining = await memJournal.listPendingForClassroom("cls-mem-batch");
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].segment.id, "seg-2");
+  assert.equal(remaining[0].version, 2);
+  memJournal.close();
+});
+
