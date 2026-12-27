@@ -1724,6 +1724,7 @@ export default function Home() {
               </TabsContent>
               <TabsContent value="chat" className="assistant-chat-tab">
                 <LectureChatPanel
+                  classroomId={c.demo ? null : (c.current?.id ?? null)}
                   layout="sidebar"
                   messages={chat.messages}
                   loadingHistory={chat.loadingHistory}

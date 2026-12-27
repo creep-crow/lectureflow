@@ -30,6 +30,7 @@ export interface TranslationTransportOptions {
   allowedHosts?: string | readonly string[] | null;
   dnsLookup?: DnsLookupFn;
   workersRuntime?: boolean;
+  includeDelta?: boolean;
 }
 
 const nativeFetch = globalThis.fetch;
@@ -339,7 +340,9 @@ export async function translationFetch(
     if ((payload as { stream?: boolean })?.stream) {
       if (!response.headers.get("content-type")?.includes("text/event-stream"))
         throw new Error("Expected SSE");
-      return await readCompletionStream(response, progress, combinedSignal);
+      return await readCompletionStream(response, progress, combinedSignal, {
+        includeDelta: transport?.includeDelta,
+      });
     }
     return await response.json();
   } catch {

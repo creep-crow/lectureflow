@@ -1724,6 +1724,7 @@ export default function RecordDetail() {
                   <span className="ai-label">带时间戳引用</span>
                 </div>
                 <LectureChatPanel
+                  classroomId={data?.classroom.id ?? null}
                   layout="record"
                   messages={chat.messages}
                   loadingHistory={chat.loadingHistory}

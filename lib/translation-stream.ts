@@ -136,11 +136,17 @@ export async function readJsonResultStream<T>(
   );
   return result;
 }
+export type ReadCompletionStreamOptions = {
+  includeDelta?: boolean;
+};
+
 export async function readCompletionStream(
   response: Response,
   progress?: (event: TranslationProgress) => void,
   signal?: AbortSignal,
+  options?: ReadCompletionStreamOptions,
 ) {
+  const includeDelta = options?.includeDelta === true;
   let content = "",
     finish: string | null = null,
     usage: Record<string, unknown> | undefined,
@@ -178,7 +184,7 @@ export async function readCompletionStream(
           type: "progress",
           characters: choice.delta.content.length,
           thinking: false,
-          ...(choice.delta.content.length > 0
+          ...(includeDelta && choice.delta.content.length > 0
             ? { delta: choice.delta.content }
             : {}),
         });

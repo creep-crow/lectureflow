@@ -1,4 +1,4 @@
-CREATE TABLE `chat_messages` (
+CREATE TABLE IF NOT EXISTS `chat_messages` (
 	`seq` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
 	`id` text NOT NULL,
 	`classroom_id` text NOT NULL,
@@ -10,8 +10,8 @@ CREATE TABLE `chat_messages` (
 	FOREIGN KEY (`classroom_id`) REFERENCES `classrooms`(`id`) ON UPDATE no action ON DELETE no action
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX `chat_messages_id_unique` ON `chat_messages` (`id`);
+CREATE UNIQUE INDEX IF NOT EXISTS `chat_messages_id_unique` ON `chat_messages` (`id`);
 --> statement-breakpoint
-CREATE INDEX `idx_chat_messages_classroom_seq` ON `chat_messages` (`classroom_id`,`seq`);
+CREATE INDEX IF NOT EXISTS `idx_chat_messages_classroom_seq` ON `chat_messages` (`classroom_id`,`seq`);
 --> statement-breakpoint
-CREATE INDEX `idx_chat_messages_owner_classroom_seq` ON `chat_messages` (`owner`,`classroom_id`,`seq`);
+CREATE INDEX IF NOT EXISTS `idx_chat_messages_owner_classroom_seq` ON `chat_messages` (`owner`,`classroom_id`,`seq`);

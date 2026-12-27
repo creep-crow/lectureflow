@@ -56,6 +56,8 @@ function buildChatNotesSyncBlockedError(err?: unknown): RecoveryError {
   };
 }
 
+export type ChatSendOutcome = "sent" | "failed" | "aborted";
+
 export interface UseClassroomChatOptions {
   classroomId: string | null | undefined;
   canChat: boolean;
@@ -77,7 +79,11 @@ export function useClassroomChat({
   );
 
   const sendAbortRef = useRef<AbortController | null>(null);
+  const clearAbortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
+  const clearRunIdRef = useRef(0);
+  const sendingRef = useRef(false);
+  const clearingRef = useRef(false);
   const onBeforeSendRef = useRef(onBeforeSend);
 
   useEffect(() => {
@@ -128,15 +134,23 @@ export function useClassroomChat({
       cancelled = true;
       controller.abort();
       runIdRef.current += 1;
+      clearRunIdRef.current += 1;
+      sendingRef.current = false;
+      clearingRef.current = false;
       if (sendAbortRef.current) {
         sendAbortRef.current.abort();
         sendAbortRef.current = null;
+      }
+      if (clearAbortRef.current) {
+        clearAbortRef.current.abort();
+        clearAbortRef.current = null;
       }
     };
   }, [normalizedId]);
 
   const stop = useCallback(() => {
     runIdRef.current += 1;
+    sendingRef.current = false;
     if (sendAbortRef.current) {
       sendAbortRef.current.abort();
       sendAbortRef.current = null;
@@ -155,10 +169,21 @@ export function useClassroomChat({
   }, [normalizedId]);
 
   const send = useCallback(
-    async (rawQuestion: string, settingsOverride?: SummarySettingsInput) => {
+    async (
+      rawQuestion: string,
+      settingsOverride?: SummarySettingsInput,
+    ): Promise<ChatSendOutcome> => {
       const question = rawQuestion.trim();
-      if (!normalizedId || !canChat || !question || active.sending) {
-        return false;
+      if (
+        !normalizedId ||
+        !canChat ||
+        !question ||
+        active.sending ||
+        active.clearing ||
+        sendingRef.current ||
+        clearingRef.current
+      ) {
+        return "aborted";
       }
       const effectiveSettings = settingsOverride ?? settings;
       const effectiveHasKey = hasConfiguredSummaryKey(
@@ -175,12 +200,13 @@ export function useClassroomChat({
               }
             : prev,
         );
-        return false;
+        return "failed";
       }
 
       const runId = ++runIdRef.current;
       const controller = new AbortController();
       sendAbortRef.current = controller;
+      sendingRef.current = true;
 
       setState((prev) =>
         prev.classroomId === normalizedId
@@ -207,7 +233,7 @@ export function useClassroomChat({
               runId !== runIdRef.current ||
               isAbortError(flushErr)
             ) {
-              return false;
+              return "aborted";
             }
             setState((prev) =>
               prev.classroomId === normalizedId
@@ -221,10 +247,10 @@ export function useClassroomChat({
                   }
                 : prev,
             );
-            return false;
+            return "failed";
           }
           if (controller.signal.aborted || runId !== runIdRef.current) {
-            return false;
+            return "aborted";
           }
           if (flushed === false) {
             setState((prev) =>
@@ -239,7 +265,7 @@ export function useClassroomChat({
                   }
                 : prev,
             );
-            return false;
+            return "failed";
           }
         }
 
@@ -271,7 +297,7 @@ export function useClassroomChat({
         });
 
         if (controller.signal.aborted || runId !== runIdRef.current) {
-          return false;
+          return "aborted";
         }
 
         setState((prev) => {
@@ -294,14 +320,14 @@ export function useClassroomChat({
             error: null,
           };
         });
-        return true;
+        return "sent";
       } catch (err) {
         if (
           controller.signal.aborted ||
           runId !== runIdRef.current ||
           isAbortError(err)
         ) {
-          return false;
+          return "aborted";
         }
         setState((prev) =>
           prev.classroomId === normalizedId
@@ -315,25 +341,41 @@ export function useClassroomChat({
               }
             : prev,
         );
-        return false;
+        return "failed";
       } finally {
         if (runId === runIdRef.current) {
           sendAbortRef.current = null;
+          sendingRef.current = false;
         }
       }
     },
-    [normalizedId, canChat, active.sending, settings, configured],
+    [normalizedId, canChat, active.sending, active.clearing, settings, configured],
   );
 
   const clear = useCallback(async () => {
-    if (!normalizedId || active.sending || active.clearing) return;
+    if (
+      !normalizedId ||
+      active.sending ||
+      active.clearing ||
+      sendingRef.current ||
+      clearingRef.current
+    ) {
+      return;
+    }
+    const clearRunId = ++clearRunIdRef.current;
+    const controller = new AbortController();
+    clearAbortRef.current = controller;
+    clearingRef.current = true;
     setState((prev) =>
       prev.classroomId === normalizedId
         ? { ...prev, clearing: true, error: null }
         : prev,
     );
     try {
-      await clearClassroomChat(normalizedId);
+      await clearClassroomChat(normalizedId, { signal: controller.signal });
+      if (controller.signal.aborted || clearRunId !== clearRunIdRef.current) {
+        return;
+      }
       setState((prev) =>
         prev.classroomId === normalizedId
           ? {
@@ -348,6 +390,13 @@ export function useClassroomChat({
           : prev,
       );
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        clearRunId !== clearRunIdRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       setState((prev) =>
         prev.classroomId === normalizedId
           ? {
@@ -357,6 +406,11 @@ export function useClassroomChat({
             }
           : prev,
       );
+    } finally {
+      if (clearRunId === clearRunIdRef.current) {
+        clearAbortRef.current = null;
+        clearingRef.current = false;
+      }
     }
   }, [normalizedId, active.sending, active.clearing]);
 

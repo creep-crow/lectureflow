@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { ChatMessage } from "@/lib/classroom-types";
 import type { RecoveryError } from "@/lib/classroom-client";
+import type { ChatSendOutcome } from "@/hooks/use-classroom-chat";
 import { NOTES_SYNC_BLOCKED_CODE } from "@/hooks/use-classroom-summary";
 import { SummaryMarkdown } from "./summary-markdown";
 
@@ -31,6 +32,7 @@ export const LECTURE_CHAT_DISCLOSURE =
   "AI 问答会将本堂课转写、最新总结与笔记发送至当前已配置的翻译 / LLM 服务商，并自动附带可点击的时间戳引用。";
 
 export interface LectureChatPanelProps {
+  classroomId?: string | null;
   layout?: "sidebar" | "record";
   messages: ChatMessage[];
   loadingHistory: boolean;
@@ -44,7 +46,9 @@ export interface LectureChatPanelProps {
   error: RecoveryError | null;
   missingKeyPrompt: boolean;
   activeTimestampMs?: number | null;
-  onSend: (question: string) => Promise<boolean> | boolean | void;
+  onSend: (
+    question: string,
+  ) => Promise<ChatSendOutcome | boolean> | ChatSendOutcome | boolean | void;
   onStop: () => void;
   onClear: () => void;
   onTimestampClick?: (offsetMs: number) => void;
@@ -53,6 +57,7 @@ export interface LectureChatPanelProps {
 }
 
 export function LectureChatPanel({
+  classroomId = null,
   layout = "sidebar",
   messages,
   loadingHistory,
@@ -73,8 +78,20 @@ export function LectureChatPanel({
   onOpenSettings,
   onOpenNotes,
 }: LectureChatPanelProps) {
-  const [draft, setDraft] = useState("");
+  const normalizedClassroomId = classroomId ?? null;
+  const [draftState, setDraftState] = useState<{
+    classroomId: string | null;
+    value: string;
+  }>(() => ({ classroomId: normalizedClassroomId, value: "" }));
+  const activeClassroomIdRef = useRef<string | null>(normalizedClassroomId);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    activeClassroomIdRef.current = normalizedClassroomId;
+  }, [normalizedClassroomId]);
+
+  const draft =
+    draftState.classroomId === normalizedClassroomId ? draftState.value : "";
 
   useEffect(() => {
     const el = listRef.current;
@@ -84,11 +101,20 @@ export function LectureChatPanel({
 
   async function submitQuestion(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || disabled || sending) return;
-    setDraft("");
-    const ok = await onSend(trimmed);
-    if (ok === false) {
-      setDraft((prev) => (prev ? prev : trimmed));
+    if (!trimmed || disabled || sending || clearing) return;
+    const targetClassroomId = activeClassroomIdRef.current;
+    setDraftState({ classroomId: targetClassroomId, value: "" });
+    const outcome = await onSend(trimmed);
+    const shouldRestore = outcome === "failed" || outcome === false;
+    if (shouldRestore && activeClassroomIdRef.current === targetClassroomId) {
+      setDraftState((prev) => {
+        const currentValue =
+          prev.classroomId === targetClassroomId ? prev.value : "";
+        return {
+          classroomId: targetClassroomId,
+          value: currentValue || trimmed,
+        };
+      });
     }
   }
 
@@ -159,7 +185,7 @@ export function LectureChatPanel({
                   key={prompt}
                   type="button"
                   className="lecture-chat-starter-btn"
-                  disabled={disabled || sending}
+                  disabled={disabled || sending || clearing}
                   onClick={() => void submitQuestion(prompt)}
                 >
                   {prompt}
@@ -285,11 +311,16 @@ export function LectureChatPanel({
       <form className="lecture-chat-composer" onSubmit={handleSubmit}>
         <textarea
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) =>
+            setDraftState({
+              classroomId: normalizedClassroomId,
+              value: e.target.value,
+            })
+          }
           onKeyDown={handleKeyDown}
           rows={2}
           maxLength={4000}
-          disabled={disabled || sending}
+          disabled={disabled || sending || clearing}
           placeholder={
             disabled
               ? "有已保存的转写内容后即可提问…"
@@ -311,7 +342,7 @@ export function LectureChatPanel({
             <button
               type="submit"
               className="primary-btn lecture-chat-send-btn"
-              disabled={disabled || !draft.trim()}
+              disabled={disabled || clearing || !draft.trim()}
             >
               <Send size={13} aria-hidden="true" />
               发送

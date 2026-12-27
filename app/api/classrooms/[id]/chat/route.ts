@@ -43,7 +43,6 @@ export const GET = (
   ctx: { params: Promise<{ id: string }> },
 ) =>
   handle(async () => {
-    sameOrigin(req);
     const owner = user(req);
     const id = identifier.parse((await ctx.params).id);
     const messages = await listChatMessages(owner, id);
