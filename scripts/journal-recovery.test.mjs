@@ -2519,6 +2519,10 @@ test("Draft re-enqueue during outage preserves chronological order, elapsedBound
     await compileTs("../lib/classroom-store.ts", [
       [/from\s+["']\.\/server["']/g, `from ${JSON.stringify(serverStubUrl)}`],
       [
+        /from\s+["']\.\/classroom-types["']/g,
+        `from ${JSON.stringify(typesUrl)}`,
+      ],
+      [
         /from\s+["']\.\/semantic-translation["']/g,
         `from ${JSON.stringify(semanticUrl)}`,
       ],
@@ -4901,6 +4905,121 @@ test("SegmentJournal reconnects closed IDB handle on putPendingSpeaker and ackPe
     await journal.listPendingSpeakersForClassroom("cls-spk-reconnect"),
     [],
   );
+
+  // After journal.close(), putPendingSpeaker / ackPendingSpeaker must not reopen IDB.
   journal.close();
+  const opensAfterClose = fakeIdb.openCount;
+  await journal.putPendingSpeaker({ ...entry, token: 3, updatedAt: 3000 });
+  await journal.ackPendingSpeaker("cls-spk-reconnect", "seg-1", 3);
+  assert.equal(fakeIdb.openCount, opensAfterClose);
+});
+
+test("SegmentJournal IDB v1 -> v2 upgrade preserves pre-existing pending and quarantine records and coordinates two tabs via db.onversionchange", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const v1Pending = {
+    key: journalKey("cls-v1", "seg-p1"),
+    classroomId: "cls-v1",
+    segment: {
+      id: "seg-p1",
+      offset_ms: 1000,
+      english: "Pre-upgrade pending sentence",
+      chinese: "升级前待同步句",
+      speaker: "speaker_1",
+    },
+    version: 2,
+    seq: 10,
+    updatedAt: 1000,
+  };
+  const v1Quarantine = {
+    key: journalKey("cls-v1", "seg-q1"),
+    classroomId: "cls-v1",
+    segment: {
+      id: "seg-q1",
+      offset_ms: 2000,
+      english: "Pre-upgrade quarantined sentence",
+      chinese: "升级前隔离句",
+    },
+    status: 422,
+    reason: "Validation error",
+    quarantinedAt: 1500,
+    sourceVersion: 1,
+  };
+
+  // 1. Seed a genuine v1 database containing both pending and quarantine records.
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.inner.open("lectureflow-segment-journal", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const pending = db.createObjectStore("pending", { keyPath: "key" });
+      pending.createIndex("by_classroom", "classroomId", { unique: false });
+      const quarantine = db.createObjectStore("quarantine", { keyPath: "key" });
+      quarantine.createIndex("by_classroom", "classroomId", { unique: false });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(["pending", "quarantine"], "readwrite");
+      tx.objectStore("pending").put(v1Pending);
+      tx.objectStore("quarantine").put(v1Quarantine);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  // 2. Tab 1 opens the DB (triggering v1 -> v2 upgrade) and verifies all v1 records survived intact.
+  const tab1 = createSegmentJournal(fakeIdb);
+  const tab2 = createSegmentJournal(fakeIdb);
+
+  assert.deepEqual(await tab1.listAllPending(), [v1Pending]);
+  assert.deepEqual(await tab1.listPendingForClassroom("cls-v1"), [v1Pending]);
+  assert.deepEqual(await tab1.listAllQuarantined(), [v1Quarantine]);
+  assert.deepEqual(await tab1.listQuarantinedForClassroom("cls-v1"), [v1Quarantine]);
+  const tab1InitialHandle = fakeIdb.latestHandle;
+  assert.equal(fakeIdb.openCount, 1);
+
+  // 3. Simulate concurrent second tab opening while versionchange fires on Tab 1's handle (#144 onversionchange).
+  fakeIdb.simulateVersionChange(tab1InitialHandle);
+  assert.ok(
+    tab1InitialHandle.closeCalls >= 1,
+    "Tab 1 db.onversionchange must close its old handle so concurrent tab upgrades are not blocked",
+  );
+
+  // Both Tab 2 (fresh open) and Tab 1 (auto-reconnecting after versionchange) operate cleanly over v2.
+  const spkEntryTab2 = {
+    key: journalKey("cls-v1", "seg-p1"),
+    classroomId: "cls-v1",
+    anchorId: "seg-p1",
+    targetIds: ["seg-p1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 2000,
+  };
+  const spkEntryTab1 = {
+    key: journalKey("cls-v2", "seg-p2"),
+    classroomId: "cls-v2",
+    anchorId: "seg-p2",
+    targetIds: ["seg-p2"],
+    speaker: "speaker_3",
+    token: 2,
+    updatedAt: 2500,
+  };
+
+  await Promise.all([
+    tab2.putPendingSpeaker(spkEntryTab2),
+    tab1.putPendingSpeaker(spkEntryTab1),
+  ]);
+
+  // All v1 pending & quarantine records remain intact alongside v2 pending_speaker records across both tabs.
+  assert.deepEqual(await tab2.listAllPending(), [v1Pending]);
+  assert.deepEqual(await tab2.listAllQuarantined(), [v1Quarantine]);
+  assert.deepEqual(await tab1.listAllPendingSpeakers(), [spkEntryTab2, spkEntryTab1]);
+  assert.deepEqual(await tab2.listAllPendingSpeakers(), [spkEntryTab2, spkEntryTab1]);
+  assert.equal(fakeIdb.openCount, 3, "Tab 1 initial + Tab 2 open + Tab 1 reconnect after versionchange");
+
+  tab1.close();
+  tab2.close();
 });
 

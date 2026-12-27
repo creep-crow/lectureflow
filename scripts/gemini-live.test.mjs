@@ -894,11 +894,18 @@ async function mountUseClassroom({
     }
   `);
   const retryAfterUrl = asModule(await compileTs("../lib/retry-after.ts"));
+  const realClassroomTypesUrl = asModule(
+    await compileTs("../lib/classroom-types.ts"),
+  );
   const realGeminiChunksUrl = asModule(
     (await compileTs("../lib/gemini-chunks.ts"))
       .replace(
         'from "./abortable-sleep"',
         `from ${JSON.stringify(abortableSleepUrl)}`,
+      )
+      .replace(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(realClassroomTypesUrl)}`,
       )
       .replace('from "./mic-capture"', `from ${JSON.stringify(micUrl)}`)
       .replace('from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`),
@@ -925,6 +932,10 @@ async function mountUseClassroom({
         `from ${JSON.stringify(abortableSleepUrl)}`,
       )
       .replace('from "./classroom-client"', `from ${JSON.stringify(clientStubUrl)}`)
+      .replace(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(realClassroomTypesUrl)}`,
+      )
       .replace('from "./gemini-chunks"', `from ${JSON.stringify(realGeminiChunksUrl)}`)
       .replace(
         'from "./media-decode-engine"',
@@ -9498,7 +9509,15 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
       }
     }
   `);
-  const resilienceUrl = asModule(await compileTs("../lib/gemini-resilience.ts"));
+  const transcribeClassroomTypesUrl = asModule(
+    await compileTs("../lib/classroom-types.ts"),
+  );
+  const resilienceUrl = asModule(
+    (await compileTs("../lib/gemini-resilience.ts")).replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(transcribeClassroomTypesUrl),
+    ),
+  );
   const usageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
   const usageStoreUrl = asModule(`export function scheduleProviderUsage() {}`);
 
@@ -9506,6 +9525,10 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
     (await compileTs("../app/api/gemini/transcribe/route.ts"))
       .replace('from "zod"', "from " + JSON.stringify(zodUrl))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverStubUrl))
+      .replace(
+        'from "@/lib/classroom-types"',
+        "from " + JSON.stringify(transcribeClassroomTypesUrl),
+      )
       .replace('from "@/lib/gemini-resilience"', "from " + JSON.stringify(resilienceUrl))
       .replace('from "@/lib/provider-usage"', "from " + JSON.stringify(usageUrl))
       .replace('from "@/lib/usage-store"', "from " + JSON.stringify(usageStoreUrl)),
@@ -9720,9 +9743,9 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
     mounted.flushRender();
     assert.equal(mounted.current.rawSegments.length, 2);
 
-    // 4. Reject the held PATCH with terminal 400 -> B must remain, A's text edit must remain, only A's speaker rolls back
+    // 4. Reject the held PATCH with terminal 400 -> B must remain, A's text edit must remain, only A's speaker rolls back, and promise rejects
     heldPatches[0].reject(Object.assign(new Error("Bad Request"), { status: 400 }));
-    await patchPromise1;
+    await assert.rejects(patchPromise1, /Bad Request/);
     mounted.flushRender();
 
     assert.equal(
@@ -9749,7 +9772,7 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
     );
 
     heldPatches[1].reject(Object.assign(new Error("Late failure"), { status: 400 }));
-    await stalePatch;
+    await assert.rejects(stalePatch, /Late failure/);
     mounted.flushRender();
     assert.equal(
       mounted.current.rawSegments.find((s) => s.id === segA.id).speaker,
@@ -10321,6 +10344,7 @@ test("useClassroom keeps speaker edits queued on 5xx, blocks unload/switch, retu
   let patchMode = "503";
   let patchCalls = [];
   let serverRev = 1;
+  let serverSpeaker = seg1.speaker;
 
   const mounted = await mountUseClassroom({
     saveQueueModuleUrl: realSaveQueueUrl,
@@ -10336,12 +10360,16 @@ test("useClassroom keeps speaker edits queued on 5xx, blocks unload/switch, retu
         if (patchMode === "503") {
           throw Object.assign(new Error("Service Unavailable"), { status: 503 });
         }
+        if (patchMode === "400") {
+          throw Object.assign(new Error("Invalid speaker"), { status: 400 });
+        }
         if (patchMode === "conflict-once" && body.expected_segments_revision !== undefined) {
           throw Object.assign(new Error("Conflict"), { status: 409 });
         }
         serverRev += 1;
+        serverSpeaker = body.speaker ?? undefined;
         return {
-          segment: { ...seg1, speaker: body.speaker ?? undefined },
+          segment: { ...seg1, speaker: serverSpeaker },
           segments_revision: serverRev,
         };
       }
@@ -10349,7 +10377,7 @@ test("useClassroom keeps speaker edits queued on 5xx, blocks unload/switch, retu
     },
     readFullClassroomImpl: async (id) => ({
       classroom: id === classroomA.id ? { ...classroomA, segments_revision: serverRev } : classroomB,
-      segments: id === classroomA.id ? [{ ...seg1 }] : [],
+      segments: id === classroomA.id ? [{ ...seg1, speaker: serverSpeaker }] : [],
       analyses: [],
       nextCursor: null,
     }),
@@ -10416,8 +10444,145 @@ test("useClassroom keeps speaker edits queued on 5xx, blocks unload/switch, retu
       true,
       "classroom switch should succeed once speaker edits are persisted",
     );
+
+    // 4. Terminal 4xx rejects assignSegmentSpeaker (for SpeakerBadgeControl inline error), reverts UI, and clears SegmentJournal.
+    assert.equal(await mounted.current.loadClassroom(classroomA.id), true);
+    mounted.flushRender();
+    patchMode = "400";
+    await assert.rejects(
+      () => mounted.current.assignSegmentSpeaker(mounted.current.rawSegments[0], "speaker_4"),
+      /Invalid speaker/,
+    );
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.rawSegments[0].speaker,
+      "speaker_3",
+      "terminal 400 must revert optimistic speaker UI to confirmed speaker",
+    );
+    assert.deepEqual(
+      await sharedJournal.listPendingSpeakersForClassroom(classroomA.id),
+      [],
+      "terminal 400 must clear pending speaker entry from SegmentJournal",
+    );
   } finally {
     delete globalThis.__SPEAKER_RETRY_TEST_JOURNAL__;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom scopes speaker transition blocker to the active classroom so unrelated pending speaker edits do not deadlock switching", async () => {
+  const env = setupBrowserEnv();
+  const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
+  const realIdbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+  const realSemanticUrl = asModule(await compileTs("../lib/semantic-translation.ts"));
+  const realJournalUrl = asModule(
+    (await compileTs("../lib/segment-journal.ts"))
+      .replaceAll('from "./idb-helpers"', `from ${JSON.stringify(realIdbHelpersUrl)}`)
+      .replaceAll('from "./semantic-translation"', `from ${JSON.stringify(realSemanticUrl)}`),
+  );
+  const realJournalMod = await import(realJournalUrl);
+  const sharedJournal = realJournalMod.createSegmentJournal(null);
+  // Pre-seed a pending speaker edit for classroom A that will keep failing with 503.
+  await sharedJournal.putPendingSpeaker({
+    key: realJournalMod.journalKey("cls-scope-a", "seg-a-1"),
+    classroomId: "cls-scope-a",
+    anchorId: "seg-a-1",
+    targetIds: ["seg-a-1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 1000,
+  });
+  globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__ = sharedJournal;
+  const wrappedJournalUrl = asModule(`
+    export * from ${JSON.stringify(realJournalUrl)};
+    export function createSegmentJournal() {
+      return globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__;
+    }
+  `);
+
+  const classroomA = {
+    id: "cls-scope-a",
+    title: "Scope Class A",
+    created_at: "2026-01-01T00:00:00Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+  const classroomB = {
+    id: "cls-scope-b",
+    title: "Scope Class B",
+    created_at: "2026-01-01T00:00:01Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+  const classroomC = {
+    id: "cls-scope-c",
+    title: "Scope Class C",
+    created_at: "2026-01-01T00:00:02Z",
+    notes: "",
+    revision: 0,
+    segments_revision: 1,
+    speaker_labels: {},
+  };
+
+  const mounted = await mountUseClassroom({
+    saveQueueModuleUrl: realSaveQueueUrl,
+    segmentJournalModuleUrl: wrappedJournalUrl,
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroomB, classroomC, classroomA] };
+      }
+      if (reqPath.startsWith(`/api/classrooms/${classroomA.id}/segments/`) && method === "PATCH") {
+        throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+      }
+      return {};
+    },
+    readFullClassroomImpl: async (id) => ({
+      classroom:
+        id === classroomA.id
+          ? classroomA
+          : id === classroomB.id
+            ? classroomB
+            : classroomC,
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  try {
+    await tick(20);
+    mounted.flushRender();
+    // Pending speaker edit for classroom A is still queued (503).
+    assert.equal((await sharedJournal.listPendingSpeakersForClassroom(classroomA.id)).length, 1);
+
+    // Switching to classroom B and then away from classroom B to classroom C must NOT be blocked by classroom A's pending speaker edit.
+    assert.equal(await mounted.current.loadClassroom(classroomB.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomB.id);
+
+    assert.equal(await mounted.current.loadClassroom(classroomC.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomC.id);
+
+    // Switching INTO classroom A succeeds (active classroom is C which has no pending speaker edits),
+    // and once classroom A IS active, leaving classroom A IS blocked because classroom A has a pending speaker edit.
+    assert.equal(await mounted.current.loadClassroom(classroomA.id), true);
+    mounted.flushRender();
+    assert.equal(mounted.current.current?.id, classroomA.id);
+
+    assert.equal(
+      await mounted.current.loadClassroom(classroomB.id),
+      false,
+      "leaving active classroom A must still be blocked while classroom A has pending speaker edits",
+    );
+  } finally {
+    delete globalThis.__SPEAKER_SCOPE_TEST_JOURNAL__;
     mounted.unmount();
     env.restore();
   }

@@ -101,7 +101,9 @@ async function loadModules() {
   const semanticUrl = transpileToDataUrl(semanticSrc);
 
   const resilienceSrc = await readFile(path.join(root, "lib/gemini-resilience.ts"), "utf8");
-  const resilienceUrl = transpileToDataUrl(resilienceSrc);
+  const resilienceUrl = transpileToDataUrl(resilienceSrc, {
+    "./classroom-types": typesUrl,
+  });
 
   const abortSrc = await readFile(path.join(root, "lib/abortable-sleep.ts"), "utf8");
   const abortUrl = transpileToDataUrl(abortSrc);
@@ -131,6 +133,7 @@ async function loadModules() {
   const chunksSrc = await readFile(path.join(root, "lib/gemini-chunks.ts"), "utf8");
   const chunksUrl = transpileToDataUrl(chunksSrc, {
     "./abortable-sleep": abortUrl,
+    "./classroom-types": typesUrl,
     "./gemini-resilience": resilienceUrl,
     "./mic-capture": noopStubUrl,
     "./retry-after": retryAfterUrl,
@@ -157,6 +160,7 @@ async function loadModules() {
   const mediaUrl = transpileToDataUrl(mediaSrc, {
     "./abortable-sleep": abortUrl,
     "./classroom-client": clientUrl,
+    "./classroom-types": typesUrl,
     "./gemini-chunks": chunksUrl,
     "./gemini-resilience": resilienceUrl,
     "./media-decode-engine": noopStubUrl,
@@ -176,21 +180,62 @@ async function loadModules() {
   const storeSrc = await readFile(path.join(root, "lib/classroom-store.ts"), "utf8");
   const storeUrl = transpileToDataUrl(storeSrc, {
     "./server": serverUrl,
+    "./classroom-types": typesUrl,
     "./semantic-translation": semanticUrl,
   });
 
-  const [types, semantic, resilience, fast, client, media, store] =
+  const zodUrl = import.meta.resolve("zod");
+  const cloudflareWorkersStubUrl = transpileToDataUrl("export const env = {};");
+  const realServerSrc = await readFile(path.join(root, "lib/server.ts"), "utf8");
+  const realServerUrl = transpileToDataUrl(realServerSrc, {
+    "cloudflare:workers": cloudflareWorkersStubUrl,
+    zod: zodUrl,
+  });
+  const providerUsageSrc = await readFile(
+    path.join(root, "lib/provider-usage.ts"),
+    "utf8",
+  );
+  const providerUsageUrl = transpileToDataUrl(providerUsageSrc);
+  const usageStoreStubUrl = transpileToDataUrl(
+    "export function scheduleProviderUsage() {}",
+  );
+  const transcribeRouteSrc = await readFile(
+    path.join(root, "app/api/gemini/transcribe/route.ts"),
+    "utf8",
+  );
+  const transcribeRouteUrl = transpileToDataUrl(transcribeRouteSrc, {
+    zod: zodUrl,
+    "@/lib/server": realServerUrl,
+    "@/lib/classroom-types": typesUrl,
+    "@/lib/gemini-resilience": resilienceUrl,
+    "@/lib/provider-usage": providerUsageUrl,
+    "@/lib/usage-store": usageStoreStubUrl,
+  });
+
+  const [types, semantic, resilience, fast, client, chunks, media, store, transcribeRoute] =
     await Promise.all([
       import(typesUrl),
       import(semanticUrl),
       import(resilienceUrl),
       import(fastUrl),
       import(clientUrl),
+      import(chunksUrl),
       import(mediaUrl),
       import(storeUrl),
+      import(transcribeRouteUrl),
     ]);
 
-  return { types, semantic, resilience, fast, client, media, store };
+  return {
+    types,
+    semantic,
+    resilience,
+    fast,
+    client,
+    chunks,
+    media,
+    store,
+    transcribePost: transcribeRoute.POST,
+  };
 }
 
 test("migration 0011 upgrades a 0009 DB cleanly (with or without PR #135 0010 migration in either order) and preserves legacy classrooms without speaker metadata", async () => {
@@ -1158,6 +1203,420 @@ test("use-classroom.ts and refine route wire journaled speaker edits, retryOnCon
 
   const blockerIdx = hookSrc.indexOf("function hasClassroomTransitionBlocker(");
   const blockerSlice = hookSrc.slice(blockerIdx, blockerIdx + 450);
-  assert.match(blockerSlice, /pendingSpeakerAssignmentsRef\.current\.size > 0/);
-  assert.match(blockerSlice, /speakerPatchInFlightRef\.current\.size > 0/);
+  assert.match(blockerSlice, /hasActiveClassroomPendingSpeakerEdits\(\)/);
+  const scopedHelperIdx = hookSrc.indexOf("function hasActiveClassroomPendingSpeakerEdits(");
+  assert.ok(scopedHelperIdx !== -1, "hasActiveClassroomPendingSpeakerEdits helper must exist");
+  const scopedHelperSlice = hookSrc.slice(scopedHelperIdx, scopedHelperIdx + 500);
+  assert.match(scopedHelperSlice, /entry\.classroomId === activeId/);
+  assert.match(scopedHelperSlice, /inFlightSpeakerTargetsRef\.current/);
+});
+
+test("speaker ID contract is unified around lib/classroom-types.ts with no duplicate speaker regex", async () => {
+  const [routeSrc, resilienceSrc, storeSrc] = await Promise.all([
+    readFile(path.join(root, "app/api/gemini/transcribe/route.ts"), "utf8"),
+    readFile(path.join(root, "lib/gemini-resilience.ts"), "utf8"),
+    readFile(path.join(root, "lib/classroom-store.ts"), "utf8"),
+  ]);
+
+  assert.match(routeSrc, /import\s*\{[^}]*\bSPEAKER_ID_RE\b[^}]*\}\s*from\s*["']@\/lib\/classroom-types["']/);
+  assert.doesNotMatch(routeSrc, /const\s+SPEAKER_ID_RE\s*=/);
+
+  assert.match(resilienceSrc, /import\s*\{[^}]*\bnormalizeSpeakerId\b[^}]*\}\s*from\s*["']\.\/classroom-types["']/);
+  assert.doesNotMatch(resilienceSrc, /DIARIZED_SPEAKER_ID_RE/);
+  assert.doesNotMatch(resilienceSrc, /function\s+canonicalizeDiarizedSpeaker/);
+
+  assert.match(storeSrc, /import\s*\{[^}]*\bSPEAKER_ID_RE\b[^}]*\}\s*from\s*["']\.\/classroom-types["']/s);
+  assert.doesNotMatch(storeSrc, /const\s+SPEAKER_ID_RE\s*=/);
+});
+
+test("parseDiarizedTranscribeText and POST /api/gemini/transcribe round-trip _1 and -speaker_1 while rejecting malformed speaker IDs", async () => {
+  const { resilience, transcribePost } = await loadModules();
+
+  const parsed = resilience.parseDiarizedTranscribeText(
+    JSON.stringify({
+      turns: [
+        { speaker: "_1", text: "Leading underscore speaker." },
+        { speaker: "-speaker_1", text: "Leading hyphen speaker." },
+        { speaker: "bad speaker!", text: "Invalid speaker token stripped." },
+      ],
+    }),
+  );
+  assert.deepEqual(parsed.turns, [
+    { speaker: "_1", text: "Leading underscore speaker." },
+    { speaker: "-speaker_1", text: "Leading hyphen speaker." },
+    { text: "Invalid speaker token stripped." },
+  ]);
+
+  const origFetch = globalThis.fetch;
+  const validAudio = "A".repeat(80);
+  const capturedBodies = [];
+  const makeRequest = (payload) =>
+    new Request("http://127.0.0.1:5173/api/gemini/transcribe", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://127.0.0.1:5173",
+        "oai-authenticated-user-id": "test-user",
+        "x-gemini-key": "test-key",
+      },
+      body: JSON.stringify(payload),
+    });
+
+  try {
+    globalThis.fetch = async (_url, init) => {
+      capturedBodies.push(JSON.parse(init.body));
+      return Response.json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    turns: [
+                      { speaker: "_1", text: "Second chunk from underscore speaker." },
+                      { speaker: "-speaker_1", text: "Second chunk from hyphen speaker." },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    };
+
+    const okRes = await transcribePost(
+      makeRequest({
+        audio: validAudio,
+        diarize: true,
+        previousSpeakers: [
+          { speaker: "_1", text: "First turn." },
+          { speaker: "-speaker_1", text: "Second turn." },
+        ],
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.deepEqual(okBody.turns, [
+      { speaker: "_1", text: "Second chunk from underscore speaker." },
+      { speaker: "-speaker_1", text: "Second chunk from hyphen speaker." },
+    ]);
+    const sentPrompt = capturedBodies[0].contents[0].parts[0].text;
+    assert.match(sentPrompt, /<previous_speakers>[\s\S]*_1: First turn\.[\s\S]*-speaker_1: Second turn\.[\s\S]*<\/previous_speakers>/);
+
+    const badRes = await transcribePost(
+      makeRequest({
+        audio: validAudio,
+        diarize: true,
+        previousSpeakers: [{ speaker: "bad speaker!", text: "Should reject." }],
+      }),
+    );
+    assert.equal(badRes.status, 400);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GeminiChunks round-trips _1 and -speaker_1 via POST /api/gemini/transcribe, filters invalid speakers, and clears recentSpeakers on chunk failure", async () => {
+  const { chunks: chunksMod, transcribePost } = await loadModules();
+  const { GeminiChunks } = chunksMod;
+
+  // Part 1: Round-trip _1 and -speaker_1 across consecutive chunks through real POST /api/gemini/transcribe
+  const origFetch = globalThis.fetch;
+  const upstreamCalls = [];
+  const statuses = [];
+  const emittedFinals = [];
+  const errors = [];
+
+  try {
+    let callIdx = 0;
+    globalThis.fetch = async (_url, init) => {
+      upstreamCalls.push(JSON.parse(init.body));
+      callIdx++;
+      const payload =
+        callIdx === 1
+          ? {
+              turns: [
+                { speaker: "_1", text: "Alpha intro." },
+                { speaker: "-speaker_1", text: "Beta reply." },
+              ],
+            }
+          : {
+              turns: [
+                { speaker: "_1", text: "Alpha continuation." },
+              ],
+            };
+      return Response.json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ text: JSON.stringify(payload) }] },
+          },
+        ],
+      });
+    };
+
+    let micCb = null;
+    const fakeMic = {
+      setCallbacks(cb) {
+        micCb = cb;
+      },
+      async flush() {},
+      async release() {},
+      getActiveDeviceId() {
+        return "";
+      },
+    };
+
+    const recorder = new GeminiChunks(
+      {
+        transcribe: async (audio, previousTranscript, previousSpeakers) => {
+          const res = await transcribePost(
+            new Request("http://127.0.0.1:5173/api/gemini/transcribe", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Origin: "http://127.0.0.1:5173",
+                "oai-authenticated-user-id": "test-user",
+                "x-gemini-key": "test-key",
+              },
+              body: JSON.stringify({
+                audio,
+                diarize: true,
+                ...(previousTranscript ? { previousTranscript } : {}),
+                ...(previousSpeakers ? { previousSpeakers } : {}),
+              }),
+            }),
+          );
+          statuses.push(res.status);
+          if (!res.ok) {
+            const err = new Error(`HTTP ${res.status}`);
+            err.status = res.status;
+            throw err;
+          }
+          return res.json();
+        },
+        onFinal: (text, _at, speaker) => emittedFinals.push({ text, speaker }),
+        onInterim: () => {},
+        onState: () => {},
+        onLevel: () => {},
+        onError: (msg) => {
+          if (msg) errors.push(msg);
+        },
+      },
+      { maxAttempts: 1 },
+    );
+
+    recorder.startWithMic(fakeMic);
+    const speechFrame = new Uint8Array(32000);
+    const silenceFrame = new Uint8Array(24000);
+    // Chunk 1
+    micCb.onFrame(speechFrame, 0.5, 0.2);
+    micCb.onFrame(silenceFrame, 0, 0);
+    // Chunk 2
+    micCb.onFrame(speechFrame, 0.5, 0.2);
+    micCb.onFrame(silenceFrame, 0, 0);
+    await recorder.stop();
+
+    assert.deepEqual(statuses, [200, 200]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(emittedFinals, [
+      { text: "Alpha intro.", speaker: "_1" },
+      { text: "Beta reply.", speaker: "-speaker_1" },
+      { text: "Alpha continuation.", speaker: "_1" },
+    ]);
+    assert.equal(upstreamCalls.length, 2);
+    assert.match(
+      upstreamCalls[1].contents[0].parts[0].text,
+      /_1: Alpha intro\.[\s\S]*-speaker_1: Beta reply\./,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Part 2: Filter invalid speaker IDs out of outbound previousSpeakers and clear recentSpeakers on chunk failure
+  const seenPrevSpeakers = [];
+  const seenPrevTranscripts = [];
+  const chunkErrors = [];
+  let micCb2 = null;
+  const fakeMic2 = {
+    setCallbacks(cb) {
+      micCb2 = cb;
+    },
+    async flush() {},
+    async release() {},
+    getActiveDeviceId() {
+      return "";
+    },
+  };
+
+  let chunkCall = 0;
+  const recorder2 = new GeminiChunks(
+    {
+      transcribe: async (_audio, previousTranscript, previousSpeakers) => {
+        seenPrevTranscripts.push(previousTranscript);
+        seenPrevSpeakers.push(previousSpeakers ? [...previousSpeakers] : undefined);
+        chunkCall++;
+        if (chunkCall === 1) {
+          return {
+            text: "Valid and invalid speakers.",
+            turns: [
+              { speaker: "_1", text: "Valid turn." },
+              { speaker: "bad speaker!", text: "Invalid speaker turn." },
+            ],
+          };
+        }
+        if (chunkCall === 2) {
+          const err = new Error("HTTP 422 blocked");
+          err.status = 422;
+          throw err;
+        }
+        return {
+          text: "Recovered chunk.",
+          turns: [{ speaker: "speaker_2", text: "Recovered chunk." }],
+        };
+      },
+      onFinal: () => {},
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: (msg) => {
+        if (msg) chunkErrors.push(msg);
+      },
+    },
+    { maxAttempts: 1 },
+  );
+
+  recorder2.startWithMic(fakeMic2);
+  const speechFrame = new Uint8Array(32000);
+  const silenceFrame = new Uint8Array(24000);
+  // Chunk 1: succeeds with one valid (_1) and one invalid ("bad speaker!") speaker
+  micCb2.onFrame(speechFrame, 0.5, 0.2);
+  micCb2.onFrame(silenceFrame, 0, 0);
+  // Chunk 2: receives only valid speaker (_1), then fails with non-retryable 422
+  micCb2.onFrame(speechFrame, 0.5, 0.2);
+  micCb2.onFrame(silenceFrame, 0, 0);
+  // Chunk 3: must receive undefined for both previousTranscript and previousSpeakers
+  micCb2.onFrame(speechFrame, 0.5, 0.2);
+  micCb2.onFrame(silenceFrame, 0, 0);
+  await recorder2.stop();
+
+  assert.equal(seenPrevSpeakers[0], undefined);
+  assert.deepEqual(seenPrevSpeakers[1], [{ speaker: "_1", text: "Valid turn." }]);
+  assert.equal(seenPrevTranscripts[2], undefined);
+  assert.equal(seenPrevSpeakers[2], undefined);
+  assert.equal(chunkErrors.length, 1);
+});
+
+test("transcribeMediaChunks completes multi-chunk imports with _1 and -speaker_1 via POST /api/gemini/transcribe and filters invalid speakers", async () => {
+  const { media, transcribePost } = await loadModules();
+  const origFetch = globalThis.fetch;
+  const pcm = new Uint8Array(3200);
+  const chunks = [
+    { index: 0, total: 2, startSample: 0, endSample: 1600, offsetMs: 0, hasOverlap: false, pcm },
+    { index: 1, total: 2, startSample: 1600, endSample: 3200, offsetMs: 17000, hasOverlap: false, pcm },
+  ];
+
+  // Part 1: End-to-end round-trip through real POST /api/gemini/transcribe
+  const statuses = [];
+  const emitted = [];
+  try {
+    let call = 0;
+    globalThis.fetch = async () => {
+      call++;
+      const payload =
+        call === 1
+          ? {
+              turns: [
+                { speaker: "_1", text: "First imported turn." },
+                { speaker: "-speaker_1", text: "Second imported turn." },
+              ],
+            }
+          : {
+              turns: [{ speaker: "_1", text: "Final imported turn." }],
+            };
+      return Response.json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ text: JSON.stringify(payload) }] },
+          },
+        ],
+      });
+    };
+
+    const summary = await media.transcribeMediaChunks({
+      chunks,
+      transcribe: async (audio, previousTranscript, _signal, previousSpeakers) => {
+        const res = await transcribePost(
+          new Request("http://127.0.0.1:5173/api/gemini/transcribe", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "http://127.0.0.1:5173",
+              "oai-authenticated-user-id": "test-user",
+              "x-gemini-key": "test-key",
+            },
+            body: JSON.stringify({
+              audio,
+              diarize: true,
+              ...(previousTranscript ? { previousTranscript } : {}),
+              ...(previousSpeakers ? { previousSpeakers } : {}),
+            }),
+          }),
+        );
+        statuses.push(res.status);
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        return res.json();
+      },
+      onChunkTranscript: (result) => emitted.push(result),
+    });
+
+    assert.equal(summary.completedChunks, 2);
+    assert.equal(summary.emittedCount, 2);
+    assert.deepEqual(statuses, [200, 200]);
+    assert.deepEqual(emitted[0].turns, [
+      { speaker: "_1", text: "First imported turn." },
+      { speaker: "-speaker_1", text: "Second imported turn." },
+    ]);
+    assert.deepEqual(emitted[1].turns, [
+      { speaker: "_1", text: "Final imported turn." },
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Part 2: Filter invalid speaker IDs out of outbound previousSpeakers
+  const seenPrevSpeakers = [];
+  let filterCall = 0;
+  await media.transcribeMediaChunks({
+    chunks,
+    transcribe: async (_audio, _prevText, _signal, prevSpeakers) => {
+      seenPrevSpeakers.push(prevSpeakers ? [...prevSpeakers] : undefined);
+      filterCall++;
+      if (filterCall === 1) {
+        return {
+          text: "Mixed speaker validity.",
+          turns: [
+            { speaker: "bad speaker!", text: "Should not be forwarded." },
+            { speaker: "-speaker_1", text: "Should be forwarded." },
+          ],
+        };
+      }
+      return {
+        text: "Chunk two.",
+        turns: [{ speaker: "-speaker_1", text: "Chunk two." }],
+      };
+    },
+  });
+
+  assert.equal(seenPrevSpeakers[0], undefined);
+  assert.deepEqual(seenPrevSpeakers[1], [
+    { speaker: "-speaker_1", text: "Should be forwarded." },
+  ]);
 });

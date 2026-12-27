@@ -1729,6 +1729,18 @@ export function useClassroom() {
     );
     return !(activeSyncPaused && activeClassroomExported);
   }
+  function hasActiveClassroomPendingSpeakerEdits(): boolean {
+    const activeId = currentRef.current?.id;
+    if (!activeId) return false;
+    for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
+      if (entry.classroomId === activeId) return true;
+    }
+    const prefix = `${activeId}:`;
+    for (const segKey of inFlightSpeakerTargetsRef.current) {
+      if (segKey.startsWith(prefix)) return true;
+    }
+    return false;
+  }
   function hasClassroomTransitionBlocker(options?: {
     ignoreImporting?: boolean;
   }): boolean {
@@ -1738,8 +1750,7 @@ export function useClassroom() {
       cancellingConnectRef.current ||
       (!options?.ignoreImporting && importingRef.current) ||
       hasActiveClassroomBlockingPendingSaves() ||
-      pendingSpeakerAssignmentsRef.current.size > 0 ||
-      speakerPatchInFlightRef.current.size > 0 ||
+      hasActiveClassroomPendingSpeakerEdits() ||
       pendingRef.current > 0 ||
       translationPending > 0
     );
@@ -3887,7 +3898,7 @@ export function useClassroom() {
           void refreshSegmentsForConflict(anchorId).catch(() => {});
         }
         report(e);
-        return false;
+        throw e;
       }
     },
     [

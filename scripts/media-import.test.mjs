@@ -43,6 +43,7 @@ const chunksUrl = asModule(
       'from "./abortable-sleep"',
       "from " + JSON.stringify(abortableSleepUrl),
     )
+    .replace('from "./classroom-types"', "from " + JSON.stringify(topTypesUrl))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
     .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
 );
@@ -71,6 +72,7 @@ const compiledMediaImportUrl = asModule(
       "from " + JSON.stringify(abortableSleepUrl),
     )
     .replace('from "./classroom-client"', "from " + JSON.stringify(topClientUrl))
+    .replace('from "./classroom-types"', "from " + JSON.stringify(topTypesUrl))
     .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
     .replace(
       'from "./media-decode-engine"',
@@ -522,6 +524,7 @@ async function loadRecordsMediaImport() {
         "from " + JSON.stringify(abortableSleepUrl),
       )
       .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
+      .replace('from "./classroom-types"', "from " + JSON.stringify(typesUrl))
       .replace('from "./gemini-chunks"', "from " + JSON.stringify(chunksUrl))
       .replace(
         'from "./media-decode-engine"',

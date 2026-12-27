@@ -30,11 +30,16 @@ const liveUrl = asModule(
       "from " + JSON.stringify(providerUsageUrl),
     ),
 );
+const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
 const chunksUrl = asModule(
   (await compile("../lib/gemini-chunks.ts"))
     .replace(
       'from "./abortable-sleep"',
       "from " + JSON.stringify(abortableSleepUrl),
+    )
+    .replace(
+      'from "./classroom-types"',
+      "from " + JSON.stringify(classroomTypesUrl),
     )
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
     .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl)),
@@ -49,7 +54,12 @@ const failoverUrl = asModule(
     .replace('from "./gemini-live"', "from " + JSON.stringify(liveUrl))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl)),
 );
-const resilienceUrl = asModule(await compile("../lib/gemini-resilience.ts"));
+const resilienceUrl = asModule(
+  (await compile("../lib/gemini-resilience.ts")).replace(
+    'from "./classroom-types"',
+    "from " + JSON.stringify(classroomTypesUrl),
+  ),
+);
 const cloudflareWorkersStubUrl = asModule("export const env = {};");
 const zodUrl = import.meta.resolve("zod");
 const serverUrl = asModule(
@@ -75,6 +85,10 @@ const { POST: transcribePost } = await import(
   asModule(
     (await compile("../app/api/gemini/transcribe/route.ts"))
       .replace('from "@/lib/server"', "from " + JSON.stringify(serverUrl))
+      .replace(
+        'from "@/lib/classroom-types"',
+        "from " + JSON.stringify(classroomTypesUrl),
+      )
       .replace(
         'from "@/lib/gemini-resilience"',
         "from " + JSON.stringify(resilienceUrl),
