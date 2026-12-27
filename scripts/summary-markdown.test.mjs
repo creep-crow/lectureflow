@@ -718,3 +718,27 @@ test("summary Markdown search counts and rendered marks stay 1:1 across timestam
     assert.equal(Number(activeMarks[0][1]), active.matchIndex);
   }
 });
+
+test("validateClassroomTagsInput flags tag count > 12 and tag length > 32 without silent truncation", async () => {
+  const { validateClassroomTagsInput } = await import(classroomTypesUrl);
+
+  const valid = validateClassroomTagsInput("#midterm, Week-1，MIDTERM, review");
+  assert.deepEqual(valid.tags, ["midterm", "Week-1", "review"]);
+  assert.equal(valid.tooMany, false);
+  assert.deepEqual(valid.tooLongTags, []);
+  assert.equal(valid.error, null);
+
+  const thirteen = Array.from({ length: 13 }, (_, i) => `tag-${i + 1}`).join(", ");
+  const tooMany = validateClassroomTagsInput(thirteen);
+  assert.equal(tooMany.tags.length, 13);
+  assert.equal(tooMany.tooMany, true);
+  assert.ok(tooMany.error && tooMany.error.includes("12"));
+
+  const longTag = "a".repeat(33);
+  const tooLong = validateClassroomTagsInput(`ok, ${longTag}`);
+  assert.deepEqual(tooLong.tags, ["ok", longTag]);
+  assert.equal(tooLong.tooMany, false);
+  assert.deepEqual(tooLong.tooLongTags, [longTag]);
+  assert.ok(tooLong.error && tooLong.error.includes("32"));
+});
+

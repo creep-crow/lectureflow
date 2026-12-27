@@ -1,13 +1,18 @@
 import { db, HttpError } from "./server";
-import type {
-  Classroom,
-  ClassroomRecord,
-  Folder,
-  SearchMatchSnippet,
-  SearchMatchSource,
-  SearchScope,
-  Segment,
-  Analysis,
+import {
+  UNFILED_FOLDER_ID,
+  parseClassroomTagsJson,
+  sanitizeClassroomTag,
+  sanitizeClassroomTags,
+  sanitizeFolderName,
+  type Classroom,
+  type ClassroomRecord,
+  type Folder,
+  type SearchMatchSnippet,
+  type SearchMatchSource,
+  type SearchScope,
+  type Segment,
+  type Analysis,
 } from "./classroom-types";
 import {
   joinEnglishFragments,
@@ -21,58 +26,9 @@ const MAX_SNIPPET_LENGTH = 140;
 const SPEAKER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const MAX_SPEAKER_LABEL_LENGTH = 60;
 const MAX_SPEAKER_LABELS_COUNT = 50;
-const MAX_FOLDER_NAME_LENGTH = 80;
-const MAX_CLASSROOM_TAG_LENGTH = 32;
-const MAX_CLASSROOM_TAGS_COUNT = 12;
-const UNFILED_FOLDER_ID = "unfiled";
-
-function sanitizeFolderName(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_FOLDER_NAME_LENGTH);
-}
-
-function sanitizeClassroomTag(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^#+/, "")
-    .trim()
-    .slice(0, MAX_CLASSROOM_TAG_LENGTH);
-}
-
-function sanitizeClassroomTags(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (result.length >= MAX_CLASSROOM_TAGS_COUNT) break;
-    const clean = sanitizeClassroomTag(item);
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(clean);
-  }
-  return result;
-}
-
-function parseClassroomTagsJson(raw: unknown): string[] {
-  if (Array.isArray(raw)) {
-    return sanitizeClassroomTags(raw);
-  }
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    return sanitizeClassroomTags(JSON.parse(raw));
-  } catch {
-    return [];
-  }
-}
+const MAX_TAG_SCAN_CLASSROOMS = 2000;
+const FOLDER_MIGRATION_REQUIRED_MESSAGE =
+  "数据库尚未完成课程文件夹与标签迁移，请先执行最新数据库迁移后再使用该功能。";
 
 function isUniqueConstraintError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? "");
@@ -184,11 +140,19 @@ async function withFolderSchemaFallback<T>(
   }
 }
 
-function classroomSelectColumns(
-  withSpeakers: boolean,
+export type ClassroomSelectColumnsOptions = {
+  withSpeakers: boolean;
+  withSpeakerLabelsRevision?: boolean;
+  withFolders?: boolean;
+  alias?: string;
+};
+
+export function classroomSelectColumns({
+  withSpeakers,
+  withSpeakerLabelsRevision = false,
   withFolders = false,
   alias = "",
-): string {
+}: ClassroomSelectColumnsOptions): string {
   const p = alias ? `${alias}.` : "";
   const cols = [
     `${p}id`,
@@ -196,7 +160,10 @@ function classroomSelectColumns(
     `${p}created_at`,
     `${p}notes`,
     ...(withSpeakers ? [`${p}speaker_labels`] : []),
-    ...(withFolders ? [`${p}folder_id`, "f.name AS folder_name", `${p}tags`] : []),
+    ...(withSpeakerLabelsRevision ? [`${p}speaker_labels_revision`] : []),
+    ...(withFolders
+      ? [`${p}folder_id`, "f.name AS folder_name", `${p}tags`]
+      : []),
     `${p}revision`,
     `${p}segments_revision`,
   ];
@@ -1582,9 +1549,9 @@ export async function listFolders(owner: string): Promise<{
       .bind(owner);
     const tagsStmt = d1
       .prepare(
-        "SELECT tags FROM classrooms WHERE owner=? AND deleted_at IS NULL AND tags <> '[]'",
+        "SELECT tags FROM classrooms WHERE owner=? AND deleted_at IS NULL AND tags <> '[]' ORDER BY created_at DESC LIMIT ?",
       )
-      .bind(owner);
+      .bind(owner, MAX_TAG_SCAN_CLASSROOMS);
     const [foldersResult, unfiledResult, tagsResult] = await d1.batch([
       foldersStmt,
       unfiledStmt,
@@ -1617,28 +1584,33 @@ export async function createFolder(owner: string, rawName: string): Promise<Fold
     throw new HttpError(400, "课程文件夹名称不能为空。");
   }
   const d1 = db();
-  const now = new Date().toISOString();
-  const folder: Folder = {
-    id: crypto.randomUUID(),
-    name,
-    created_at: now,
-    updated_at: now,
-    classroom_count: 0,
-  };
-  try {
-    await d1
-      .prepare(
-        "INSERT INTO folders(id,owner,name,created_at,updated_at) VALUES (?,?,?,?,?)",
-      )
-      .bind(folder.id, owner, folder.name, folder.created_at, folder.updated_at)
-      .run();
-  } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new HttpError(409, "已存在同名课程文件夹。");
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
     }
-    throw error;
-  }
-  return folder;
+    const now = new Date().toISOString();
+    const folder: Folder = {
+      id: crypto.randomUUID(),
+      name,
+      created_at: now,
+      updated_at: now,
+      classroom_count: 0,
+    };
+    try {
+      await d1
+        .prepare(
+          "INSERT INTO folders(id,owner,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+        )
+        .bind(folder.id, owner, folder.name, folder.created_at, folder.updated_at)
+        .run();
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new HttpError(409, "已存在同名课程文件夹。");
+      }
+      throw error;
+    }
+    return folder;
+  });
 }
 
 export async function renameFolder(
@@ -1651,48 +1623,53 @@ export async function renameFolder(
     throw new HttpError(400, "课程文件夹名称不能为空。");
   }
   const d1 = db();
-  const existing = await d1
-    .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
-    .bind(id, owner)
-    .first<{ id: string }>();
-  if (!existing) {
-    throw new HttpError(404, "未找到课程文件夹。");
-  }
-  const updatedAt = new Date().toISOString();
-  try {
-    await d1
-      .prepare("UPDATE folders SET name=?, updated_at=? WHERE id=? AND owner=?")
-      .bind(name, updatedAt, id, owner)
-      .run();
-  } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new HttpError(409, "已存在同名课程文件夹。");
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
     }
-    throw error;
-  }
-  const updated = await d1
-    .prepare(
-      `SELECT
-        f.id,
-        f.name,
-        f.created_at,
-        f.updated_at,
-        (SELECT COUNT(*) FROM classrooms AS c WHERE c.owner=f.owner AND c.folder_id=f.id AND c.deleted_at IS NULL) AS classroom_count
-      FROM folders AS f
-      WHERE f.id=? AND f.owner=?`,
-    )
-    .bind(id, owner)
-    .first<Folder>();
-  if (!updated) {
-    throw new HttpError(404, "未找到课程文件夹。");
-  }
-  return {
-    id: updated.id,
-    name: updated.name,
-    created_at: updated.created_at,
-    updated_at: updated.updated_at,
-    classroom_count: Number(updated.classroom_count ?? 0),
-  };
+    const existing = await d1
+      .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner)
+      .first<{ id: string }>();
+    if (!existing) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    const updatedAt = new Date().toISOString();
+    try {
+      await d1
+        .prepare("UPDATE folders SET name=?, updated_at=? WHERE id=? AND owner=?")
+        .bind(name, updatedAt, id, owner)
+        .run();
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new HttpError(409, "已存在同名课程文件夹。");
+      }
+      throw error;
+    }
+    const updated = await d1
+      .prepare(
+        `SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          f.updated_at,
+          (SELECT COUNT(*) FROM classrooms AS c WHERE c.owner=f.owner AND c.folder_id=f.id AND c.deleted_at IS NULL) AS classroom_count
+        FROM folders AS f
+        WHERE f.id=? AND f.owner=?`,
+      )
+      .bind(id, owner)
+      .first<Folder>();
+    if (!updated) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    return {
+      id: updated.id,
+      name: updated.name,
+      created_at: updated.created_at,
+      updated_at: updated.updated_at,
+      classroom_count: Number(updated.classroom_count ?? 0),
+    };
+  });
 }
 
 export async function deleteFolder(
@@ -1700,26 +1677,31 @@ export async function deleteFolder(
   id: string,
 ): Promise<{ deleted: true; id: string }> {
   const d1 = db();
-  const existing = await d1
-    .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
-    .bind(id, owner)
-    .first<{ id: string }>();
-  if (!existing) {
-    throw new HttpError(404, "未找到课程文件夹。");
-  }
-  // Explicitly clear folder_id alongside ON DELETE SET NULL so orphaned lectures
-  // always move to unfiled even when foreign_keys pragma is disabled.
-  const clearStmt = d1
-    .prepare("UPDATE classrooms SET folder_id=NULL WHERE owner=? AND folder_id=?")
-    .bind(owner, id);
-  const deleteStmt = d1
-    .prepare("DELETE FROM folders WHERE id=? AND owner=?")
-    .bind(id, owner);
-  const [, deleteResult] = await d1.batch([clearStmt, deleteStmt]);
-  if (!deleteResult.meta.changes) {
-    throw new HttpError(404, "未找到课程文件夹。");
-  }
-  return { deleted: true, id };
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+    }
+    const existing = await d1
+      .prepare("SELECT id FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner)
+      .first<{ id: string }>();
+    if (!existing) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    // Explicitly clear folder_id alongside ON DELETE SET NULL so orphaned lectures
+    // always move to unfiled even when foreign_keys pragma is disabled.
+    const clearStmt = d1
+      .prepare("UPDATE classrooms SET folder_id=NULL WHERE owner=? AND folder_id=?")
+      .bind(owner, id);
+    const deleteStmt = d1
+      .prepare("DELETE FROM folders WHERE id=? AND owner=?")
+      .bind(id, owner);
+    const [, deleteResult] = await d1.batch([clearStmt, deleteStmt]);
+    if (!deleteResult.meta.changes) {
+      throw new HttpError(404, "未找到课程文件夹。");
+    }
+    return { deleted: true, id };
+  });
 }
 
 export async function renameClassroom(
@@ -1738,33 +1720,59 @@ export async function renameClassroom(
   const hasTagsUpdate =
     options !== undefined && "tags" in options && options.tags !== undefined;
   const nextFolderId = hasFolderUpdate ? (options.folder_id ?? null) : undefined;
-  if (hasFolderUpdate && nextFolderId !== null) {
-    await resolveOwnedFolder(d1, owner, nextFolderId);
-  }
-  const setClauses = ["title=?"];
-  const params: (string | number | null)[] = [title];
-  if (hasFolderUpdate) {
-    setClauses.push("folder_id=?");
-    params.push(nextFolderId ?? null);
-  }
-  if (hasTagsUpdate) {
-    setClauses.push("tags=?");
-    params.push(JSON.stringify(sanitizeClassroomTags(options.tags)));
-  }
-  setClauses.push("revision=revision+1");
-  params.push(id, owner, revision);
-  const updateStmt = d1
-    .prepare(
-      `UPDATE classrooms SET ${setClauses.join(",")} WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?`,
-    )
-    .bind(...params);
-  const [result] = await batchWithFtsFallback(
-    d1,
-    [updateStmt],
-    buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
-  );
-  if (!result.meta.changes)
-    throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  const sanitizedTags = hasTagsUpdate
+    ? sanitizeClassroomTags(options.tags)
+    : undefined;
+  await withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      if (
+        (hasFolderUpdate && nextFolderId !== null) ||
+        (hasTagsUpdate && (sanitizedTags?.length ?? 0) > 0)
+      ) {
+        throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+      }
+      const updateStmt = d1
+        .prepare(
+          "UPDATE classrooms SET title=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
+        )
+        .bind(title, id, owner, revision);
+      const [result] = await batchWithFtsFallback(
+        d1,
+        [updateStmt],
+        buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+      );
+      if (!result.meta.changes)
+        throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+      return;
+    }
+    if (hasFolderUpdate && nextFolderId !== null) {
+      await resolveOwnedFolder(d1, owner, nextFolderId);
+    }
+    const setClauses = ["title=?"];
+    const params: (string | number | null)[] = [title];
+    if (hasFolderUpdate) {
+      setClauses.push("folder_id=?");
+      params.push(nextFolderId ?? null);
+    }
+    if (hasTagsUpdate) {
+      setClauses.push("tags=?");
+      params.push(JSON.stringify(sanitizedTags ?? []));
+    }
+    setClauses.push("revision=revision+1");
+    params.push(id, owner, revision);
+    const updateStmt = d1
+      .prepare(
+        `UPDATE classrooms SET ${setClauses.join(",")} WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?`,
+      )
+      .bind(...params);
+    const [result] = await batchWithFtsFallback(
+      d1,
+      [updateStmt],
+      buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+    );
+    if (!result.meta.changes)
+      throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
+  });
   return classroom(owner, id);
 }
 export async function deleteClassroom(
@@ -1842,8 +1850,8 @@ export async function classroom(owner: string, id: string) {
       d1
         .prepare(
           withFolders
-            ? `SELECT ${classroomSelectColumns(withSpeakers, true, "c")} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
-            : `SELECT ${classroomSelectColumns(withSpeakers, false)} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+            ? `SELECT ${classroomSelectColumns({ withSpeakers, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+            : `SELECT ${classroomSelectColumns({ withSpeakers, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
         )
         .bind(id, owner)
         .first<RawClassroom>(),
@@ -1860,47 +1868,70 @@ export async function createClassroom(
   const d1 = db();
   const requestedFolderId = options?.folder_id ?? null;
   const sanitizedTags = sanitizeClassroomTags(options?.tags);
-  const ownedFolder = requestedFolderId
-    ? await resolveOwnedFolder(d1, owner, requestedFolderId)
-    : null;
-  const row: Classroom = {
-    id: crypto.randomUUID(),
-    title,
-    created_at: new Date().toISOString(),
-    notes: "",
-    speaker_labels: {},
-    folder_id: ownedFolder?.id ?? null,
-    folder_name: ownedFolder?.name ?? null,
-    tags: sanitizedTags,
-    revision: 0,
-    segments_revision: 0,
-  };
-  await withFolderSchemaFallback(d1, async (withFolders) => {
-    const insertStmt = withFolders
-      ? d1
-          .prepare(
-            "INSERT INTO classrooms(id,owner,title,created_at,folder_id,tags) VALUES (?,?,?,?,?,?)",
-          )
-          .bind(
-            row.id,
-            owner,
-            title,
-            row.created_at,
-            row.folder_id,
-            JSON.stringify(sanitizedTags),
-          )
-      : d1
-          .prepare(
-            "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
-          )
-          .bind(row.id, owner, title, row.created_at);
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  return withFolderSchemaFallback(d1, async (withFolders) => {
+    if (!withFolders) {
+      if (requestedFolderId !== null || sanitizedTags.length > 0) {
+        throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
+      }
+      const insertStmt = d1
+        .prepare(
+          "INSERT INTO classrooms(id,owner,title,created_at) VALUES (?,?,?,?)",
+        )
+        .bind(id, owner, title, createdAt);
+      await batchWithFtsFallback(
+        d1,
+        [insertStmt],
+        buildCreateClassroomFtsStmts(d1, owner, id, title),
+      );
+      return {
+        id,
+        title,
+        created_at: createdAt,
+        notes: "",
+        speaker_labels: {},
+        folder_id: null,
+        folder_name: null,
+        tags: [],
+        revision: 0,
+        segments_revision: 0,
+      };
+    }
+    const ownedFolder = requestedFolderId
+      ? await resolveOwnedFolder(d1, owner, requestedFolderId)
+      : null;
+    const row: Classroom = {
+      id,
+      title,
+      created_at: createdAt,
+      notes: "",
+      speaker_labels: {},
+      folder_id: ownedFolder?.id ?? null,
+      folder_name: ownedFolder?.name ?? null,
+      tags: sanitizedTags,
+      revision: 0,
+      segments_revision: 0,
+    };
+    const insertStmt = d1
+      .prepare(
+        "INSERT INTO classrooms(id,owner,title,created_at,folder_id,tags) VALUES (?,?,?,?,?,?)",
+      )
+      .bind(
+        row.id,
+        owner,
+        title,
+        row.created_at,
+        row.folder_id,
+        JSON.stringify(sanitizedTags),
+      );
     await batchWithFtsFallback(
       d1,
       [insertStmt],
       buildCreateClassroomFtsStmts(d1, owner, row.id, title),
     );
+    return row;
   });
-  return row;
 }
 type RawSegment = Omit<
   Segment,
@@ -2002,11 +2033,11 @@ export async function readClassroom(
   const d1 = db();
   return withFolderSchemaFallback(d1, (withFolders) =>
   withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-  const classroomCols = classroomSelectColumns(
+  const classroomCols = classroomSelectColumns({
     withSpeakers,
     withFolders,
-    withFolders ? "c" : "",
-  );
+    alias: withFolders ? "c" : "",
+  });
   const classroomFrom = withFolders
     ? "FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL"
     : "FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL";
@@ -3294,11 +3325,18 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
-  const classroomCols = classroomSelectColumns(withSpeakers);
+  return withFolderSchemaFallback(d1, (withFolders) =>
+  withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  const classroomCols = classroomSelectColumns({
+    withSpeakers,
+    withFolders,
+    alias: withFolders ? "c" : "",
+  });
   const classroomStmt = d1
     .prepare(
-      `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+      withFolders
+        ? `SELECT ${classroomCols} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+        : `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
     )
     .bind(id, owner);
   const buildSummarySegmentsStmt = (
@@ -3355,7 +3393,8 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
-  });
+  }),
+  );
 }
 export type UpdateSegmentInput = {
   english?: string;

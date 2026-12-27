@@ -3679,7 +3679,8 @@ test("GET /api/classrooms/[id] validates optional limit (1..1000), defaults to 1
   const routeCode = (await compileTs("../app/api/classrooms/[id]/route.ts"))
     .replaceAll('"zod"', JSON.stringify(zodUrl))
     .replaceAll('"@/lib/server"', JSON.stringify(serverStubUrl))
-    .replaceAll('"@/lib/classroom-store"', JSON.stringify(storeStubUrl));
+    .replaceAll('"@/lib/classroom-store"', JSON.stringify(storeStubUrl))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
   const route = await import(asModule(routeCode));
   const ctx = { params: Promise.resolve({ id: "cls-limit-1" }) };
 
@@ -3750,6 +3751,49 @@ test("GET /api/classrooms/[id] validates optional limit (1..1000), defaults to 1
       countBeforeInvalid,
       "invalid limit must not reach readClassroom",
     );
+
+    // PUT /api/classrooms/[id] rejects >12 tags or >32-char tag with HTTP 400
+    const tooManyTagsRes = await route.PUT(
+      new Request("http://127.0.0.1:5173/api/classrooms/cls-limit-1", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Valid Title",
+          revision: 0,
+          tags: Array.from({ length: 13 }, (_, i) => `tag-${i + 1}`),
+        }),
+      }),
+      ctx,
+    );
+    assert.equal(tooManyTagsRes.status, 400);
+
+    const tooLongTagRes = await route.PUT(
+      new Request("http://127.0.0.1:5173/api/classrooms/cls-limit-1", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Valid Title",
+          revision: 0,
+          tags: ["a".repeat(33)],
+        }),
+      }),
+      ctx,
+    );
+    assert.equal(tooLongTagRes.status, 400);
+
+    const validTagsRes = await route.PUT(
+      new Request("http://127.0.0.1:5173/api/classrooms/cls-limit-1", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Valid Title",
+          revision: 0,
+          tags: Array.from({ length: 12 }, (_, i) => `tag-${i + 1}`),
+        }),
+      }),
+      ctx,
+    );
+    assert.equal(validTagsRes.status, 200);
   } finally {
     delete globalThis.__testClassroomRouteCalls;
   }
@@ -4031,7 +4075,9 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     .replaceAll('"./server"', JSON.stringify(storeServerStubUrl))
     .replaceAll("'./server'", JSON.stringify(storeServerStubUrl))
     .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
-    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(typesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(typesUrl));
   const store = await import(asModule(storeCode));
 
   const owner = "owner-gap-test";

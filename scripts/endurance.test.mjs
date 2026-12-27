@@ -214,11 +214,14 @@ async function loadModules() {
     }
     export function db() { return globalThis.__ENDURANCE_TEST_DB__(); }
   `);
+  const classroomTypesUrl = asDataUrl(await compileTs("lib/classroom-types.ts"));
   const storeCode = (await compileTs("lib/classroom-store.ts"))
     .replaceAll('"./server"', JSON.stringify(serverStubUrl))
     .replaceAll("'./server'", JSON.stringify(serverStubUrl))
     .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl))
-    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl));
+    .replaceAll("'./semantic-translation'", JSON.stringify(semanticUrl))
+    .replaceAll('"./classroom-types"', JSON.stringify(classroomTypesUrl))
+    .replaceAll("'./classroom-types'", JSON.stringify(classroomTypesUrl));
 
   const [
     { GeminiLive },

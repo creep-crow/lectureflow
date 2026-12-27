@@ -3022,6 +3022,17 @@ details summary {
   background: #e7f2ec;
   border-color: #c5ded1;
 }
+.record-tag-badge.is-invalid {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #b91c1c;
+}
+.field-error {
+  margin: -6px 0 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b91c1c;
+}
 .record-edit-tag-preview {
   display: flex;
   flex-wrap: wrap;

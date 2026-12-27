@@ -40,8 +40,8 @@ import {
   MAX_CLASSROOM_TAGS_COUNT,
   MAX_CLASSROOM_TAG_LENGTH,
   MAX_FOLDER_NAME_LENGTH,
-  parseClassroomTagsInput,
   UNFILED_FOLDER_ID,
+  validateClassroomTagsInput,
   type ClassroomRecord,
   type Folder,
   type SearchMatchSource,
@@ -138,6 +138,7 @@ export default function RecordsPage() {
     [folderId, setFolderId] = useState(""),
     [tag, setTag] = useState(""),
     [folders, setFolders] = useState<Folder[]>([]),
+    [foldersLoaded, setFoldersLoaded] = useState(false),
     [unfiledCount, setUnfiledCount] = useState(0),
     [availableTags, setAvailableTags] = useState<string[]>([]),
     [foldersRefresh, setFoldersRefresh] = useState(0),
@@ -275,9 +276,14 @@ export default function RecordsPage() {
           setFolders(data.folders);
           setUnfiledCount(data.unfiled_count);
           setAvailableTags(data.available_tags ?? []);
+          setFoldersLoaded(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!abort.signal.aborted) {
+          setFoldersLoaded(true);
+        }
+      });
     return () => abort.abort();
   }, [urlHydrated, foldersRefresh]);
   const activeQueryScope: SearchScope = search ? scope : "all";
@@ -1054,11 +1060,17 @@ export default function RecordsPage() {
             reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
             onDismiss={() => setDialogError(null)}
           />
+          {(() => {
+            const editTagsValidation = validateClassroomTagsInput(editTagsInput);
+            const hasUnloadedSelectedFolder =
+              !foldersLoaded &&
+              Boolean(editFolderId) &&
+              !folders.some((f) => f.id === editFolderId);
+            return (
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (edit) {
-                const parsedTags = parseClassroomTagsInput(editTagsInput);
+              if (edit && !editTagsValidation.error) {
                 void mutate(
                   () =>
                     api(`/api/classrooms/${edit.id}`, {
@@ -1067,7 +1079,7 @@ export default function RecordsPage() {
                         title: title.trim(),
                         revision: edit.revision,
                         folder_id: editFolderId || null,
-                        tags: parsedTags,
+                        tags: editTagsValidation.tags,
                       }),
                     }),
                   "课堂信息已更新。",
@@ -1093,9 +1105,16 @@ export default function RecordsPage() {
                 className="field-select"
                 value={editFolderId}
                 onChange={(e) => setEditFolderId(e.target.value)}
-                disabled={action}
+                disabled={action || !foldersLoaded}
               >
-                <option value="">未归类</option>
+                {hasUnloadedSelectedFolder && (
+                  <option value={editFolderId}>
+                    {edit?.folder_name || "加载课程中..."}
+                  </option>
+                )}
+                <option value="">
+                  {foldersLoaded ? "未归类" : "加载课程中..."}
+                </option>
                 {folders.map((folder) => (
                   <option key={folder.id} value={folder.id}>
                     {folder.name}
@@ -1111,12 +1130,25 @@ export default function RecordsPage() {
                 value={editTagsInput}
                 onChange={(e) => setEditTagsInput(e.target.value)}
                 disabled={action}
+                aria-invalid={Boolean(editTagsValidation.error)}
               />
             </label>
-            {parseClassroomTagsInput(editTagsInput).length > 0 && (
+            {editTagsValidation.error && (
+              <p className="field-error" role="alert">
+                {editTagsValidation.error}
+              </p>
+            )}
+            {editTagsValidation.tags.length > 0 && (
               <div className="record-edit-tag-preview" aria-label="标签预览">
-                {parseClassroomTagsInput(editTagsInput).map((item) => (
-                  <span key={item} className="record-tag-badge is-static">
+                {editTagsValidation.tags.map((item, idx) => {
+                  const isInvalid =
+                    idx >= MAX_CLASSROOM_TAGS_COUNT ||
+                    item.length > MAX_CLASSROOM_TAG_LENGTH;
+                  return (
+                  <span
+                    key={item}
+                    className={`record-tag-badge is-static${isInvalid ? " is-invalid" : ""}`}
+                  >
                     #{item}
                     <button
                       type="button"
@@ -1124,9 +1156,7 @@ export default function RecordsPage() {
                       aria-label={`移除标签 ${item}`}
                       disabled={action}
                       onClick={() => {
-                        const remaining = parseClassroomTagsInput(
-                          editTagsInput,
-                        ).filter(
+                        const remaining = editTagsValidation.tags.filter(
                           (t) => t.toLowerCase() !== item.toLowerCase(),
                         );
                         setEditTagsInput(remaining.join(", "));
@@ -1135,16 +1165,19 @@ export default function RecordsPage() {
                       <X size={11} aria-hidden="true" />
                     </button>
                   </span>
-                ))}
+                  );
+                })}
               </div>
             )}
             <button
               className="primary-btn create-btn"
-              disabled={!title.trim() || action}
+              disabled={!title.trim() || Boolean(editTagsValidation.error) || action}
             >
               保存修改
             </button>
           </form>
+            );
+          })()}
         </DialogContent>
       </Dialog>
       <Dialog

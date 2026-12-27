@@ -361,6 +361,20 @@ const semanticStubUrl =
 
 const { setTestDb } = await import(serverShimUrl);
 
+const classroomTypesCompiledUrl =
+  "data:text/javascript;base64," +
+  Buffer.from(
+    ts.transpileModule(
+      await readFile(new URL("../lib/classroom-types.ts", import.meta.url), "utf8"),
+      {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+        },
+      },
+    ).outputText,
+  ).toString("base64");
+
 const storeCompiled = ts
   .transpileModule(
     await readFile(new URL("../lib/classroom-store.ts", import.meta.url), "utf8"),
@@ -378,6 +392,10 @@ const storeCompiled = ts
   .replace(
     /from\s+["']\.\/semantic-translation["']/g,
     `from ${JSON.stringify(semanticStubUrl)}`,
+  )
+  .replace(
+    /from\s+["']\.\/classroom-types["']/g,
+    `from ${JSON.stringify(classroomTypesCompiledUrl)}`,
   );
 
 const {

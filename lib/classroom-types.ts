@@ -155,6 +155,46 @@ export function parseClassroomTagsInput(raw: string): string[] {
   return sanitizeClassroomTags(raw.split(/[,，\n]+/));
 }
 
+export type ClassroomTagsValidation = {
+  tags: string[];
+  tooMany: boolean;
+  tooLongTags: string[];
+  error: string | null;
+};
+
+export function validateClassroomTagsInput(raw: string): ClassroomTagsValidation {
+  if (!raw.trim()) {
+    return { tags: [], tooMany: false, tooLongTags: [], error: null };
+  }
+  const tags: string[] = [];
+  const tooLongTags: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,，\n]+/)) {
+    const clean = part
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^#+/, "")
+      .trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(clean);
+    if (clean.length > MAX_CLASSROOM_TAG_LENGTH) {
+      tooLongTags.push(clean);
+    }
+  }
+  const tooMany = tags.length > MAX_CLASSROOM_TAGS_COUNT;
+  let error: string | null = null;
+  if (tooMany) {
+    error = `最多只能添加 ${MAX_CLASSROOM_TAGS_COUNT} 个标签（当前 ${tags.length} 个），请删减后再保存。`;
+  } else if (tooLongTags.length > 0) {
+    error = `单个标签长度不能超过 ${MAX_CLASSROOM_TAG_LENGTH} 个字符，请缩短超长标签后再保存。`;
+  }
+  return { tags, tooMany, tooLongTags, error };
+}
+
 export function normalizeSpeakerId(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();

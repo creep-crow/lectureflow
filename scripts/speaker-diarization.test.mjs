@@ -177,6 +177,7 @@ async function loadModules() {
   const storeUrl = transpileToDataUrl(storeSrc, {
     "./server": serverUrl,
     "./semantic-translation": semanticUrl,
+    "./classroom-types": typesUrl,
   });
 
   const [types, semantic, resilience, fast, client, media, store] =

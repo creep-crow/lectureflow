@@ -5,13 +5,19 @@ import {
   createClassroom,
   managedClassrooms,
 } from "@/lib/classroom-store";
-import { UNFILED_FOLDER_ID } from "@/lib/classroom-types";
+import {
+  MAX_CLASSROOM_TAG_LENGTH,
+  MAX_CLASSROOM_TAGS_COUNT,
+  UNFILED_FOLDER_ID,
+} from "@/lib/classroom-types";
 const folderFilterSchema = z.union([
   z.literal(""),
   z.literal(UNFILED_FOLDER_ID),
   identifier,
 ]);
-const tagsInputSchema = z.array(z.string().max(64)).max(50);
+const tagsInputSchema = z
+  .array(z.string().trim().max(MAX_CLASSROOM_TAG_LENGTH))
+  .max(MAX_CLASSROOM_TAGS_COUNT);
 export const GET = (req: Request) =>
   handle(async () => {
     const owner = user(req);

@@ -7,6 +7,10 @@ import {
   renameClassroom,
   deleteClassroom,
 } from "@/lib/classroom-store";
+import {
+  MAX_CLASSROOM_TAG_LENGTH,
+  MAX_CLASSROOM_TAGS_COUNT,
+} from "@/lib/classroom-types";
 type Context = { params: Promise<{ id: string }> };
 export const PUT = (req: Request, ctx: Context) =>
   handle(async () => {
@@ -18,7 +22,10 @@ export const PUT = (req: Request, ctx: Context) =>
         title: z.string().trim().min(1).max(160),
         revision: z.number().int().nonnegative(),
         folder_id: identifier.nullable().optional(),
-        tags: z.array(z.string().max(64)).max(50).optional(),
+        tags: z
+          .array(z.string().trim().max(MAX_CLASSROOM_TAG_LENGTH))
+          .max(MAX_CLASSROOM_TAGS_COUNT)
+          .optional(),
       })
       .strict()
       .parse(await body(req));
