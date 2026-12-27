@@ -5129,7 +5129,12 @@ details summary {
 .speaker-badge.is-interactive:hover {
   filter: brightness(0.96);
 }
-.speaker-badge.is-interactive:focus-visible {
+.speaker-badge.is-interactive:focus-visible,
+.speaker-add-trigger:focus-visible,
+.speaker-popover-option:focus-visible,
+.speaker-popover-action-btn:focus-visible,
+.speaker-rename-submit:focus-visible,
+.speaker-popover-retry-btn:focus-visible {
   outline: 2px solid #267c65;
   outline-offset: 1px;
 }
@@ -5197,11 +5202,8 @@ details summary {
   color: #1e4d3b;
 }
 .speaker-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 40;
-  width: 248px;
+  z-index: 50;
+  width: 256px;
   padding: 10px;
   border-radius: 10px;
   border: 1px solid #d7e1db;
@@ -5225,6 +5227,7 @@ details summary {
   flex-direction: column;
   gap: 3px;
   max-height: 168px;
+  padding: 3px;
   overflow-y: auto;
 }
 .speaker-popover-option {
@@ -5330,6 +5333,55 @@ details summary {
 }
 .speaker-rename-submit:hover:not(:disabled) {
   background: #1f6854;
+}
+.speaker-popover-error {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #f3c6c2;
+  background: #fef2f1;
+  color: #93000a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.speaker-popover-error-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.speaker-popover-error-icon {
+  flex: 0 0 auto;
+  color: #ba1a1a;
+}
+.speaker-popover-error-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.speaker-popover-retry-btn {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #93000a;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.speaker-popover-retry-btn:hover:not(:disabled) {
+  text-decoration: none;
+}
+.speaker-popover-retry-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* Lecture AI Chat Panel */

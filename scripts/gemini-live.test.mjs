@@ -9719,7 +9719,7 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
 
     // 4. Reject the held PATCH with 500 -> B must remain, A's text edit must remain, only A's speaker rolls back
     heldPatches[0].reject(Object.assign(new Error("Internal Server Error"), { status: 500 }));
-    await patchPromise1;
+    await assert.rejects(() => patchPromise1, /Internal Server Error/);
     mounted.flushRender();
 
     assert.equal(
@@ -9746,7 +9746,7 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
     );
 
     heldPatches[1].reject(Object.assign(new Error("Late failure"), { status: 500 }));
-    await stalePatch;
+    await assert.rejects(() => stalePatch, /Late failure/);
     mounted.flushRender();
     assert.equal(
       mounted.current.rawSegments.find((s) => s.id === segA.id).speaker,

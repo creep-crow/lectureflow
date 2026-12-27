@@ -703,6 +703,7 @@ export default function RecordDetail() {
           return changed ? { ...prev, segments: nextSegments } : prev;
         });
         setError(toRecoveryError(e));
+        throw e;
       } finally {
         for (const segId of targetIds) {
           inFlightSpeakerTargetsRef.current.delete(`${classroomId}:${segId}`);
@@ -932,6 +933,7 @@ export default function RecordDetail() {
         onError: (e) => {
           setError(toRecoveryError(e));
         },
+        rejectOnError: true,
       });
     },
     [data],

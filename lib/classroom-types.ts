@@ -313,6 +313,7 @@ export type SpeakerLabelRenameRequest = {
   > | null>;
   applyUpdate: (classroomId: string, update: SpeakerLabelPatchUpdate) => void;
   onError: (error: unknown) => void;
+  rejectOnError?: boolean;
 };
 
 function isConflictStatus(error: unknown): boolean {
@@ -530,6 +531,9 @@ export class SpeakerLabelRenameQueue {
           });
         }
         req.onError(error);
+        if (req.rejectOnError) {
+          throw error;
+        }
       }
     });
 
