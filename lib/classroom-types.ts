@@ -72,6 +72,15 @@ export type ClassroomPage = {
   nextCursor: number | null;
   retired_segment_ids?: string[];
 };
+export type SegmentGroupResponse = {
+  classroom: {
+    id: string;
+    title: string;
+    segments_revision: number;
+  };
+  segments: Segment[];
+  retired_segment_ids?: string[];
+};
 export type SegmentWriteResponse = {
   saved: number;
   segments_revision?: number;

@@ -116,6 +116,7 @@ import {
   type Classroom,
   type ClassroomData,
   type Segment,
+  type SegmentGroupResponse,
   type SegmentWriteResponse,
   type SpeakerLabels,
   type Analysis,
@@ -1617,7 +1618,15 @@ export function useClassroom() {
           currentRef.current = merged;
         }
         if (segmentsChanged && isIdleForSegmentSync()) {
-          const full = await readFullClassroom(id, requestSignal);
+          const full = await readFullClassroom(id, requestSignal, {
+            prefetchedMeta: {
+              classroom: data.classroom,
+              analyses: data.analyses,
+              ...(data.retired_segment_ids !== undefined
+                ? { retired_segment_ids: data.retired_segment_ids }
+                : {}),
+            },
+          });
           if (
             signal.aborted ||
             currentRef.current?.id !== id ||
@@ -3617,6 +3626,58 @@ export function useClassroom() {
       const active = currentRef.current;
       if (!active || demoRef.current) return null;
       const idleBeforeFetch = isIdleForSegmentSync();
+      if (!idleBeforeFetch && conflictSegmentId) {
+        let targeted: SegmentGroupResponse | null = null;
+        try {
+          targeted = await api<SegmentGroupResponse>(
+            `/api/classrooms/${encodeURIComponent(active.id)}/segments/${encodeURIComponent(conflictSegmentId)}`,
+          );
+        } catch (err) {
+          const status = (err as { status?: number } | null | undefined)?.status;
+          if (status !== 404 && status !== 405) {
+            throw err;
+          }
+        }
+        if (
+          targeted &&
+          targeted.classroom &&
+          Array.isArray(targeted.segments)
+        ) {
+          if (currentRef.current?.id !== active.id) return null;
+          const localRev = currentRef.current.segments_revision ?? 0;
+          const fetchedRev = targeted.classroom.segments_revision ?? 0;
+          if (fetchedRev < localRev) return null;
+          pruneSupersededPending(
+            active.id,
+            targeted.segments,
+            pendingForClassroom(active.id),
+            targeted.retired_segment_ids,
+          );
+          let reconciledSegments: Segment[] = segmentsRef.current;
+          updateSegments((rows) => {
+            reconciledSegments = reconcileConflictSegment(
+              rows,
+              targeted.segments,
+              conflictSegmentId,
+            );
+            return reconciledSegments;
+          });
+          segmentsRevisionKnownRef.current = false;
+          if (targeted.classroom.title !== currentRef.current.title) {
+            const updatedClassroom: Classroom = {
+              ...currentRef.current,
+              title: targeted.classroom.title,
+              segments_revision: localRev,
+            };
+            currentRef.current = updatedClassroom;
+            setCurrent(updatedClassroom);
+          }
+          return {
+            segmentsRevision: undefined,
+            segments: displaySegments(reconciledSegments),
+          };
+        }
+      }
       const full = await readFullClassroom(active.id);
       if (currentRef.current?.id !== active.id) return null;
       const localRev = currentRef.current.segments_revision ?? 0;
