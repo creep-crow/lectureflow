@@ -555,6 +555,10 @@ export function BilingualTranscriptRow({
       />
     </button>
   ) : null;
+  const rowActions = canBookmark ? (
+    <div className="segment-row-actions">{bookmarkButton}</div>
+  ) : null;
+  const hasRowActions = Boolean(rowActions);
   const isEditingHere =
     activeEdit !== null && activeEdit.segmentId === segment.id;
   const isEditingEnglish = isEditingHere && activeEdit.field === "english";
@@ -665,6 +669,7 @@ export function BilingualTranscriptRow({
       isAudioActive ? "is-audio-active" : "",
       isBookmarked ? "is-bookmarked" : "",
       isEditingHere ? "is-editing" : "",
+      hasRowActions ? "has-row-actions" : "",
       canBookmark ? "has-bookmark-control" : "",
     ]
       .filter(Boolean)
@@ -721,7 +726,7 @@ export function BilingualTranscriptRow({
           <span>{timeLabel}</span>
         </button>
         {Boolean(segment.speaker?.trim()) || speakerEditable ? (
-          <div>
+          <div className="segment-row-content">
             <SpeakerBadgeControl
               segment={segment}
               speakerLabels={speakerLabels}
@@ -801,7 +806,7 @@ export function BilingualTranscriptRow({
             {retranslateBar}
           </div>
         ) : (
-          <div>
+          <div className="segment-row-content">
             {isEditingEnglish &&
             onDraftChange &&
             onCommitEdit &&
@@ -873,7 +878,7 @@ export function BilingualTranscriptRow({
             {retranslateBar}
           </div>
         )}
-        {bookmarkButton}
+        {rowActions}
       </article>
     );
   }
@@ -883,6 +888,7 @@ export function BilingualTranscriptRow({
     highlighted ? "is-highlighted" : "",
     isBookmarked ? "is-bookmarked" : "",
     isEditingHere ? "is-editing" : "",
+    hasRowActions ? "has-row-actions" : "",
     canBookmark ? "has-bookmark-control" : "",
   ]
     .filter(Boolean)
@@ -891,7 +897,7 @@ export function BilingualTranscriptRow({
   return (
     <article className={liveArticleClass}>
       <span className="timestamp">{formatTime(segment.offset_ms)}</span>
-      <div>
+      <div className="segment-row-content">
         <SpeakerBadgeControl
           segment={segment}
           speakerLabels={speakerLabels}
@@ -999,7 +1005,7 @@ export function BilingualTranscriptRow({
         {editStatusBar}
         {retranslateBar}
       </div>
-      {bookmarkButton}
+      {rowActions}
     </article>
   );
 }

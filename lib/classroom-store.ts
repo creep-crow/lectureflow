@@ -116,7 +116,7 @@ function classroomSelectColumns(withSpeakers: boolean): string {
 function segmentSelectColumns(
   withSpeakers: boolean,
   includeManuallyEdited = false,
-  withBookmarked = true,
+  withBookmarked = false,
 ): string {
   const cols = [
     "seq",

@@ -590,13 +590,19 @@ export default function Home() {
   );
   const latestSegment =
     c.segments.length > 0 ? c.segments[c.segments.length - 1] : null;
+  const segmentsRef = useRef(c.segments);
+  useEffect(() => {
+    segmentsRef.current = c.segments;
+  }, [c.segments]);
+  const { getCurrentElapsedMs } = c;
   const getCurrentNotesTimestampMs = useCallback((): number | null => {
-    const elapsed = c.getCurrentElapsedMs();
+    const elapsed = getCurrentElapsedMs();
     if (elapsed > 0) return elapsed;
-    return c.segments.length > 0
-      ? c.segments[c.segments.length - 1].offset_ms
+    const currentSegments = segmentsRef.current;
+    return currentSegments.length > 0
+      ? currentSegments[currentSegments.length - 1].offset_ms
       : 0;
-  }, [c]);
+  }, [getCurrentElapsedMs]);
   const handleNotesBookmarkClick = useCallback(
     (segment: { id: string; offset_ms: number }) => {
       handleTimestampJumpRef.current(segment.offset_ms);

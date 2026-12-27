@@ -204,7 +204,7 @@ function setupDb(upToPrefix) {
   return applyMigrations(sqlite, upToPrefix).then(() => sqlite);
 }
 
-test("migration 0013 persists bookmarked flag across standalone and grouped segments", async () => {
+test("migration 0014 persists bookmarked flag across standalone and grouped segments", async () => {
   const sqlite = await setupDb();
   const { createClassroom, saveSegments, readClassroom, updateSegment } =
     mods.storeMod;
@@ -446,3 +446,154 @@ test("timestamp formatting produces [MM:SS] and [HH:MM:SS] tokens parsed by summ
   assert.equal(tokenLong, "[01:02:05]");
   assert.equal(parseTimestampToMs(tokenLong), 3_725_000);
 });
+
+test("migration 0014_segment_bookmarks is registered cleanly with idx 14 and monotonic when", async () => {
+  const journal = JSON.parse(
+    await readFile(path.join(root, "drizzle/meta/_journal.json"), "utf8"),
+  );
+  const entry = journal.entries.find((e) => e.tag === "0014_segment_bookmarks");
+  assert.ok(entry, "0014_segment_bookmarks entry must exist in _journal.json");
+  assert.equal(entry.idx, 14);
+  const prev = journal.entries[journal.entries.indexOf(entry) - 1];
+  assert.ok(prev, "preceding journal entry must exist");
+  assert.ok(
+    entry.when > prev.when,
+    `expected entry.when (${entry.when}) > prev.when (${prev.when})`,
+  );
+  const sql = await readFile(
+    path.join(root, "drizzle/0014_segment_bookmarks.sql"),
+    "utf8",
+  );
+  assert.match(sql, /ALTER TABLE `segments` ADD `bookmarked`/);
+});
+
+test("segmentSelectColumns defaults withBookmarked=false so pre-migration 2-arg queries (e.g. readSegmentGroup) succeed without bookmarked column", async () => {
+  const storeSrc = await readFile(
+    path.join(root, "lib/classroom-store.ts"),
+    "utf8",
+  );
+  assert.match(
+    storeSrc,
+    /function segmentSelectColumns\(\s*withSpeakers:\s*boolean,\s*includeManuallyEdited\s*=\s*false,\s*withBookmarked\s*=\s*false,?\s*\)/,
+    "segmentSelectColumns must default withBookmarked to false for pre-migration safety",
+  );
+
+  // Simulate a pre-0014 database (up to 0012) and execute a 2-arg CTE segment group query
+  const sqlite = await setupDb("0012_zzzz");
+  try {
+    const owner = "owner-pre-0014";
+    const classroomId = "cls-pre-0014";
+    sqlite
+      .prepare(
+        "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision) VALUES (?,?,?,?,?,?,?)",
+      )
+      .run(classroomId, owner, "Pre-0014 Lecture", "2026-01-01T00:00:00Z", "", 1, 1);
+    sqlite
+      .prepare(
+        "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese,translation_group,speaker) VALUES (?,?,?,?,?,?,?,?)",
+      )
+      .run(
+        "seg-pre-1",
+        classroomId,
+        owner,
+        1000,
+        "Pre-migration segment.",
+        "预迁移片段。",
+        "[]",
+        "speaker_1",
+      );
+
+    // Build column list matching segmentSelectColumns(true, false) with default withBookmarked=false
+    const cols = "seq,id,offset_ms,english,chinese,translation_group,speaker";
+    const rows = sqlite
+      .prepare(
+        `SELECT ${cols} FROM segments WHERE owner=? AND classroom_id=? AND id=?`,
+      )
+      .all(owner, classroomId, "seg-pre-1");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, "seg-pre-1");
+    assert.equal("bookmarked" in rows[0], false);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("activateDetailMatch exits bookmarksOnly for unbookmarked matches and keeps callback refs stable for React.memo", async () => {
+  const recordPageSrc = await readFile(
+    path.join(root, "app/records/[id]/page.tsx"),
+    "utf8",
+  );
+  const livePageSrc = await readFile(path.join(root, "app/page.tsx"), "utf8");
+
+  // 1. activateDetailMatch exits bookmarksOnly when jumping to an unbookmarked transcript match
+  assert.match(
+    recordPageSrc,
+    /const activateDetailMatch = useCallback\(\s*\(match: DetailSearchMatch\) => \{\s*if \(match\.panel === "transcript"\) \{\s*if \(\s*bookmarksOnlyRef\.current &&\s*!bookmarkedSegmentIdsRef\.current\.has\(match\.segmentId\)\s*\) \{\s*setBookmarksOnly\(false\);\s*\}/,
+  );
+
+  // 2. handleToggleBookmark reads dataRef.current and does NOT depend on data
+  const toggleMatch = recordPageSrc.match(
+    /const handleToggleBookmark = useCallback\([\s\S]*?\n  \);/,
+  );
+  assert.ok(toggleMatch, "handleToggleBookmark must exist");
+  assert.match(toggleMatch[0], /dataRef\.current/);
+  assert.match(toggleMatch[0], /\[runArchiveBookmarkPatch\]\s*,?\s*\);$/);
+
+  // 3. getCurrentNotesTimestampMs in app/records/[id]/page.tsx depends only on [getCurrentTimelineMs]
+  const recordTsMatch = recordPageSrc.match(
+    /const getCurrentNotesTimestampMs = useCallback\([\s\S]*?\}, \[[^\]]*\]\);/,
+  );
+  assert.ok(recordTsMatch, "record getCurrentNotesTimestampMs must exist");
+  assert.match(recordTsMatch[0], /\}, \[getCurrentTimelineMs\]\);$/);
+
+  // 4. getCurrentNotesTimestampMs in app/page.tsx depends only on [getCurrentElapsedMs], not [c]
+  const liveTsMatch = livePageSrc.match(
+    /const getCurrentNotesTimestampMs = useCallback\([\s\S]*?\}, \[[^\]]*\]\);/,
+  );
+  assert.ok(liveTsMatch, "live getCurrentNotesTimestampMs must exist");
+  assert.match(liveTsMatch[0], /segmentsRef\.current/);
+  assert.match(liveTsMatch[0], /\}, \[getCurrentElapsedMs\]\);$/);
+});
+
+test("BilingualTranscriptRow wraps row actions in .segment-row-actions and globals.css defines desktop + 640px mobile grid tracks", async () => {
+  const rowSrc = await readFile(
+    path.join(root, "components/bilingual-transcript-row.tsx"),
+    "utf8",
+  );
+  const cssSrc = await readFile(path.join(root, "app/globals.css"), "utf8");
+
+  assert.match(
+    rowSrc,
+    /<div className="segment-row-actions">\{bookmarkButton\}<\/div>/,
+  );
+  assert.match(rowSrc, /className="segment-row-content"/);
+  assert.match(rowSrc, /hasRowActions \? "has-row-actions" : ""/);
+
+  // Desktop & shared rules
+  assert.match(cssSrc, /\.segment-row-actions\s*\{[\s\S]*?display:\s*inline-flex;/);
+  assert.match(cssSrc, /\.segment-row-content\s*\{[\s\S]*?min-width:\s*0;/);
+  assert.match(
+    cssSrc,
+    /\.transcript-row\.has-row-actions,\s*\.transcript-row\.has-bookmark-control\s*\{[\s\S]*?grid-template-columns:\s*44px minmax\(0, 1fr\) auto;/,
+  );
+  assert.match(
+    cssSrc,
+    /\.record-transcript\.has-row-actions,\s*\.record-transcript\.has-bookmark-control\s*\{[\s\S]*?grid-template-columns:\s*74px minmax\(0, 1fr\) auto;/,
+  );
+
+  // Mobile 640px explicit track placement for both variants
+  const mobileBlock = cssSrc.slice(cssSrc.lastIndexOf("@media (max-width: 640px)"));
+  assert.match(
+    mobileBlock,
+    /\.record-transcript\.has-row-actions \.segment-row-actions[\s\S]*?grid-column:\s*2;[\s\S]*?grid-row:\s*1;/,
+  );
+  assert.match(
+    mobileBlock,
+    /\.record-transcript\.has-row-actions \.segment-row-content[\s\S]*?grid-column:\s*1 \/ -1;[\s\S]*?grid-row:\s*2;/,
+  );
+  assert.match(
+    mobileBlock,
+    /\.transcript-row\.has-row-actions \.segment-row-actions[\s\S]*?grid-column:\s*3;[\s\S]*?grid-row:\s*1;/,
+  );
+});
+

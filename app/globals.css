@@ -5035,14 +5035,28 @@ details summary {
 }
 
 /* Segment Bookmarks & Timestamped Notes */
+.segment-row-content {
+  min-width: 0;
+}
+.segment-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: start;
+  justify-self: end;
+  flex-shrink: 0;
+}
+.transcript-row.has-row-actions,
 .transcript-row.has-bookmark-control {
   grid-template-columns: 44px minmax(0, 1fr) auto;
+  column-gap: 12px;
   padding-left: 10px;
   padding-right: 10px;
   border-left: 3px solid transparent;
   border-radius: 6px;
   transition: background-color 0.2s ease, border-color 0.2s ease;
 }
+.record-transcript.has-row-actions,
 .record-transcript.has-bookmark-control {
   grid-template-columns: 74px minmax(0, 1fr) auto;
 }
@@ -5337,13 +5351,73 @@ details summary {
   color: var(--text-muted);
 }
 
+@media (hover: none), (pointer: coarse) {
+  .segment-bookmark-btn {
+    opacity: 0.88;
+  }
+}
+
 @media (max-width: 640px) {
-  .transcript-row.has-bookmark-control {
-    grid-template-columns: 38px minmax(0, 1fr) auto;
+  .record-panel-heading {
+    flex-wrap: wrap;
     gap: 10px;
   }
+  .record-panel-heading h2 {
+    white-space: nowrap;
+  }
+  .record-panel-actions {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    gap: 8px;
+  }
+  .transcript-row.has-row-actions,
+  .transcript-row.has-bookmark-control {
+    grid-template-columns: 36px minmax(0, 1fr) auto;
+    column-gap: 6px;
+  }
+  .transcript-row.has-row-actions .timestamp,
+  .transcript-row.has-bookmark-control .timestamp {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .transcript-row.has-row-actions .segment-row-content,
+  .transcript-row.has-bookmark-control .segment-row-content {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .transcript-row.has-row-actions .segment-row-actions,
+  .transcript-row.has-bookmark-control .segment-row-actions {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+    align-self: start;
+  }
+  .record-transcript.has-row-actions,
   .record-transcript.has-bookmark-control {
     grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .record-transcript.has-row-actions .record-timestamp-btn,
+  .record-transcript.has-bookmark-control .record-timestamp-btn {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: start;
+  }
+  .record-transcript.has-row-actions .segment-row-actions,
+  .record-transcript.has-bookmark-control .segment-row-actions {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+  }
+  .record-transcript.has-row-actions .segment-row-actions .segment-bookmark-btn,
+  .record-transcript.has-bookmark-control .segment-row-actions .segment-bookmark-btn {
+    margin-top: 0;
+  }
+  .record-transcript.has-row-actions .segment-row-content,
+  .record-transcript.has-bookmark-control .segment-row-content {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 }
 

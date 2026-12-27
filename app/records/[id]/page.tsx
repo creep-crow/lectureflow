@@ -293,9 +293,21 @@ export default function RecordDetail() {
     },
     [],
   );
+  const bookmarksOnlyRef = useRef(bookmarksOnly);
+  const bookmarkedSegmentIdsRef = useRef<Set<string>>(new Set());
+  const dataRef = useRef<ClassroomData | null>(null);
+  const activeTimestampMsRef = useRef<number | null>(activeTimestampMs);
+  const highlightedSegmentIdRef = useRef<string | null>(highlightedSegmentId);
+  const visibleSegmentsRef = useRef<Segment[]>([]);
   const activateDetailMatch = useCallback(
     (match: DetailSearchMatch) => {
       if (match.panel === "transcript") {
+        if (
+          bookmarksOnlyRef.current &&
+          !bookmarkedSegmentIdsRef.current.has(match.segmentId)
+        ) {
+          setBookmarksOnly(false);
+        }
         triggerRowHighlight(match.segmentId, null);
         return;
       }
@@ -524,6 +536,26 @@ export default function RecordDetail() {
     () => visibleSegments.filter((seg) => Boolean(seg.bookmarked)),
     [visibleSegments],
   );
+  useEffect(() => {
+    bookmarksOnlyRef.current = bookmarksOnly;
+  }, [bookmarksOnly]);
+  useEffect(() => {
+    bookmarkedSegmentIdsRef.current = new Set(
+      bookmarkedSegments.map((seg) => seg.id),
+    );
+  }, [bookmarkedSegments]);
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+  useEffect(() => {
+    activeTimestampMsRef.current = activeTimestampMs;
+  }, [activeTimestampMs]);
+  useEffect(() => {
+    highlightedSegmentIdRef.current = highlightedSegmentId;
+  }, [highlightedSegmentId]);
+  useEffect(() => {
+    visibleSegmentsRef.current = visibleSegments;
+  }, [visibleSegments]);
   const displayedTranscriptSegments = useMemo(
     () => (bookmarksOnly ? bookmarkedSegments : visibleSegments),
     [bookmarksOnly, bookmarkedSegments, visibleSegments],
@@ -725,8 +757,9 @@ export default function RecordDetail() {
 
   const handleToggleBookmark = useCallback(
     async (segment: Segment, nextBookmarked: boolean) => {
-      if (!data) return;
-      const classroomId = data.classroom.id;
+      const currentData = dataRef.current;
+      if (!currentData) return;
+      const classroomId = currentData.classroom.id;
       const targetIds = [
         ...new Set<string>([segment.id, ...(segment.translation_group ?? [])]),
       ];
@@ -735,7 +768,7 @@ export default function RecordDetail() {
       for (const segId of targetIds) {
         bookmarkToggleTokenBySegRef.current.set(`${classroomId}:${segId}`, token);
       }
-      for (const row of data.segments) {
+      for (const row of currentData.segments) {
         if (!targetIdSet.has(row.id)) continue;
         const segKey = `${classroomId}:${row.id}`;
         if (!confirmedBookmarkBySegRef.current.has(segKey)) {
@@ -798,7 +831,7 @@ export default function RecordDetail() {
         token,
       });
     },
-    [data, runArchiveBookmarkPatch],
+    [runArchiveBookmarkPatch],
   );
   const speakerLabels: SpeakerLabels = useMemo(
     () => data?.classroom.speaker_labels ?? {},
@@ -1515,16 +1548,20 @@ export default function RecordDetail() {
     }
     triggerRowHighlight(target.id, offsetMs);
   }
+  const { getCurrentTimelineMs } = audioPlayer;
   const getCurrentNotesTimestampMs = useCallback((): number | null => {
-    const audioMs = audioPlayer.getCurrentTimelineMs();
+    const audioMs = getCurrentTimelineMs();
     if (audioMs !== null) return audioMs;
-    if (activeTimestampMs !== null) return activeTimestampMs;
-    if (highlightedSegmentId) {
-      const found = visibleSegments.find((s) => s.id === highlightedSegmentId);
+    if (activeTimestampMsRef.current !== null) return activeTimestampMsRef.current;
+    const highlightedId = highlightedSegmentIdRef.current;
+    if (highlightedId) {
+      const found = visibleSegmentsRef.current.find(
+        (s) => s.id === highlightedId,
+      );
       if (found) return found.offset_ms;
     }
     return 0;
-  }, [audioPlayer, activeTimestampMs, highlightedSegmentId, visibleSegments]);
+  }, [getCurrentTimelineMs]);
   const handleTimestampJumpRef = useRef(handleTimestampJump);
   useEffect(() => {
     handleTimestampJumpRef.current = handleTimestampJump;

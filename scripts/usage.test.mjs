@@ -1497,7 +1497,7 @@ test("Existing database at migration 0005 upgrades cleanly to 0006 without alter
     "0010_segments_manually_edited.sql",
     "0011_speaker_diarization.sql",
     "0012_retired_segments.sql",
-    "0013_segment_bookmarks.sql",
+    "0014_segment_bookmarks.sql",
   ]);
 
   // 1. Initialize database at 0005 (matching production main with segments_revision)
