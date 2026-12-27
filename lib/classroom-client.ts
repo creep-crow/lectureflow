@@ -1059,6 +1059,7 @@ function serializeMarkdown(
     const displayed = displaySegments(data.segments);
     const segmentBlocks: string[] = [];
     for (const s of displayed) {
+      const bookmarkPrefix = s.bookmarked ? "★ " : "";
       const tsPrefix = includeTimestamps
         ? `[${formatTime(clampExportMs(s.offset_ms))}] `
         : "";
@@ -1068,7 +1069,7 @@ function serializeMarkdown(
         includeSpeakers,
       );
       const speakerPrefix = speakerName ? `**${speakerName}**: ` : "";
-      const prefix = `${tsPrefix}${speakerPrefix}`;
+      const prefix = `${bookmarkPrefix}${tsPrefix}${speakerPrefix}`;
       if (language === "bilingual") {
         segmentBlocks.push(`${prefix}${s.english}\n\n${s.chinese}`);
       } else if (language === "en") {

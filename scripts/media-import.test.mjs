@@ -12335,6 +12335,7 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
     export function drainSaves() { return Promise.resolve(true); }
   `);
   const segmentJournalStubUrl = asModule(`
+    export function applyPendingSpeakerEdits(rows) { return rows; }
     export function collectRefinedSegmentIds() { return new Set(); }
     export function createSegmentJournal() {
       return {
@@ -12342,6 +12343,10 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
         putPending: async () => false,
         deletePending: async () => {},
         listPending: async () => [],
+        putPendingSpeaker: async () => {},
+        ackPendingSpeaker: async () => {},
+        listAllPendingSpeakers: async () => [],
+        listPendingSpeakersForClassroom: async () => [],
         close() {},
       };
     }

@@ -108,6 +108,9 @@ const liveStatusRegionUrl = toDataUrl(
     true,
   ),
 );
+const classroomTypesUrl = toDataUrl(
+  await compileTs("../lib/classroom-types.ts"),
+);
 const notesEditorUrl = toDataUrl(
   await compileTs(
     "../components/notes-editor.tsx",
@@ -115,6 +118,7 @@ const notesEditorUrl = toDataUrl(
       ['"react"', JSON.stringify(reactUrl)],
       ['"lucide-react"', JSON.stringify(lucideUrl)],
       ['"@/components/live-status-region"', JSON.stringify(liveStatusRegionUrl)],
+      ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
       ['"@/lib/notes-autosave"', JSON.stringify(notesAutosaveUrl)],
     ],
     true,

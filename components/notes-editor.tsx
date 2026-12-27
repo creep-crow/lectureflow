@@ -1,7 +1,18 @@
 "use client";
-import { useEffect, useRef } from "react";
-import { Download, Loader2, RotateCcw, Save } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Bookmark,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Download,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Save,
+} from "lucide-react";
 import { LiveStatusRegion } from "@/components/live-status-region";
+import { formatTime, type Segment } from "@/lib/classroom-types";
 import {
   MAX_NOTES_LENGTH,
   type NotesLocalDraftState,
@@ -32,7 +43,30 @@ export type NotesEditorProps = {
   ariaLabel?: string;
   placeholder?: string;
   activeMatchRange?: NotesMatchSelection | null;
+  getCurrentTimestampMs?: () => number | null;
+  bookmarkedSegments?: readonly Segment[];
+  onBookmarkClick?: (segment: Segment) => void;
 };
+
+export function formatTimestampInsertion(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  offsetMs: number,
+): { nextValue: string; nextCaret: number } {
+  const safeStart = Math.max(0, Math.min(value.length, selectionStart));
+  const safeEnd = Math.max(safeStart, Math.min(value.length, selectionEnd));
+  const before = value.slice(0, safeStart);
+  const after = value.slice(safeEnd);
+  const token = `[${formatTime(Math.max(0, Math.round(offsetMs)))}]`;
+  const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+  const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+  const inserted = `${needsLeadingSpace ? " " : ""}${token}${needsTrailingSpace ? " " : ""}`;
+  return {
+    nextValue: `${before}${inserted}${after}`,
+    nextCaret: before.length + inserted.length,
+  };
+}
 
 export function NotesEditor({
   value,
@@ -52,9 +86,45 @@ export function NotesEditor({
   ariaLabel = "我的课堂笔记",
   placeholder = "记下疑问、关键词，或你的理解…",
   activeMatchRange = null,
+  getCurrentTimestampMs,
+  bookmarkedSegments,
+  onBookmarkClick,
 }: NotesEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedSeqRef = useRef<number>(0);
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+
+  const insertTimestampAtCursor = (offsetMs: number) => {
+    if (disabled) return;
+    const el = textareaRef.current;
+    const start =
+      el && typeof el.selectionStart === "number"
+        ? el.selectionStart
+        : value.length;
+    const end =
+      el && typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+    const { nextValue, nextCaret } = formatTimestampInsertion(
+      value,
+      start,
+      end,
+      offsetMs,
+    );
+    onChange(nextValue);
+    if (el) {
+      requestAnimationFrame(() => {
+        el.focus({ preventScroll: true });
+        if (typeof el.setSelectionRange === "function") {
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    }
+  };
+
+  const handleInsertCurrentTimestamp = () => {
+    if (!getCurrentTimestampMs) return;
+    const ms = getCurrentTimestampMs();
+    insertTimestampAtCursor(ms ?? 0);
+  };
 
   useEffect(() => {
     if (!activeMatchRange || activeMatchRange.seq === lastAppliedSeqRef.current) {
@@ -145,6 +215,18 @@ export function NotesEditor({
           {statusText}
         </LiveStatusRegion>
         <div className="notes-btn-group">
+          {getCurrentTimestampMs && (
+            <button
+              type="button"
+              className="outline-btn notes-timestamp-btn"
+              disabled={disabled}
+              title="在光标处插入当前课堂时间戳 [MM:SS]"
+              onClick={handleInsertCurrentTimestamp}
+            >
+              <Clock size={13} aria-hidden="true" />
+              插入时间戳
+            </button>
+          )}
           {dirty && hasError && (
             <button
               type="button"
@@ -171,6 +253,82 @@ export function NotesEditor({
           </button>
         </div>
       </div>
+      {bookmarkedSegments !== undefined && (
+        <div className="notes-bookmarks-section">
+          <button
+            type="button"
+            className="notes-bookmarks-toggle"
+            aria-expanded={bookmarksOpen}
+            onClick={() => setBookmarksOpen((open) => !open)}
+          >
+            <span className="notes-bookmarks-toggle-label">
+              {bookmarksOpen ? (
+                <ChevronDown size={14} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={14} aria-hidden="true" />
+              )}
+              <Bookmark
+                size={13}
+                aria-hidden="true"
+                fill={bookmarkedSegments.length > 0 ? "currentColor" : "none"}
+              />
+              <span>已收藏片段</span>
+              <span className="notes-bookmarks-count">
+                {bookmarkedSegments.length}
+              </span>
+            </span>
+          </button>
+          {bookmarksOpen && (
+            <div className="notes-bookmarks-body">
+              {bookmarkedSegments.length > 0 ? (
+                <ul className="notes-bookmarks-list">
+                  {bookmarkedSegments.map((seg) => {
+                    const timeLabel = formatTime(seg.offset_ms);
+                    return (
+                      <li key={seg.id} className="notes-bookmark-item">
+                        <button
+                          type="button"
+                          className="notes-bookmark-jump"
+                          onClick={() => onBookmarkClick?.(seg)}
+                          title={`跳转到 ${timeLabel}`}
+                        >
+                          <span className="notes-bookmark-time">
+                            {timeLabel}
+                          </span>
+                          <span className="notes-bookmark-text">
+                            <span className="notes-bookmark-en" lang="en">
+                              {seg.english}
+                            </span>
+                            {seg.chinese.trim() && (
+                              <span className="notes-bookmark-zh">
+                                {seg.chinese}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="notes-bookmark-insert-btn"
+                          disabled={disabled}
+                          aria-label={`插入时间戳 [${timeLabel}]`}
+                          title={`插入 [${timeLabel}] 到笔记`}
+                          onClick={() => insertTimestampAtCursor(seg.offset_ms)}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="notes-bookmarks-empty">
+                  还没有收藏的片段。点击转写行右侧的书签图标即可标记重点。
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {storageUnavailable && (
         <div className="notes-feedback is-warning storage-warning-inline" role="alert">
           <span>

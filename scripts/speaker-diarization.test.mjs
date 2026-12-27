@@ -1056,6 +1056,113 @@ test("clipboard copy and all 7 export formats include resolved speakers, honor i
   assert.doesNotMatch(legacyHtml, /class="speaker"/);
 });
 
+test("refineTranslations returns HTTP 409 (not 400) on stale expected[i].speaker and preserves compatibility when speaker is omitted", async () => {
+  const { store } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "u-stale-speaker";
+    const room = await store.createClassroom(owner, "Stale Speaker Refine");
+    const s1 = crypto.randomUUID();
+    const s2 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "Alpha starts here",
+        chinese: "阿尔法开始",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "and continues here.",
+        chinese: "并在这里继续。",
+        translation_group: [],
+        speaker: "speaker_1",
+      },
+    ]);
+
+    // User reassigns s2 to speaker_2 before /refine arrives.
+    await store.updateSegment(owner, room.id, s2, { speaker: "speaker_2" });
+
+    // Updated client sends expected[i].speaker = "speaker_1" for both -> must get HTTP 409, NOT HTTP 400!
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: s1,
+              english: "Alpha starts here",
+              chinese: "阿尔法开始",
+              translation_group: [],
+              speaker: "speaker_1",
+            },
+            {
+              id: s2,
+              english: "and continues here.",
+              chinese: "并在这里继续。",
+              translation_group: [],
+              speaker: "speaker_1",
+            },
+          ],
+          [{ ids: [s1, s2], translation: "不应合并的跨发言人译文。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+
+    // Same-speaker refinement with matching expected[i].speaker succeeds.
+    const refined = await store.refineTranslations(
+      owner,
+      room.id,
+      [
+        {
+          id: s1,
+          english: "Alpha starts here",
+          chinese: "阿尔法开始",
+          translation_group: [],
+          speaker: "speaker_1",
+        },
+        {
+          id: s2,
+          english: "and continues here.",
+          chinese: "并在这里继续。",
+          translation_group: [],
+          speaker: "speaker_2",
+        },
+      ],
+      [
+        { ids: [s1], translation: "阿尔法开始。" },
+        { ids: [s2], translation: "并在这里继续。" },
+      ],
+    );
+    assert.equal(refined.saved, 2);
+
+    // Older client omitting expected[i].speaker still works for valid same-speaker groups.
+    const legacyRefined = await store.refineTranslations(
+      owner,
+      room.id,
+      [
+        {
+          id: s1,
+          english: "Alpha starts here",
+          chinese: "阿尔法开始。",
+          translation_group: [s1],
+        },
+      ],
+      [{ ids: [s1], translation: "阿尔法从这里开始。" }],
+    );
+    assert.equal(legacyRefined.saved, 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("saveNotes and saveSpeakerLabels succeed concurrently from the same initial state without HTTP 409 while still detecting same-domain conflicts", async () => {
   const { store } = await loadModules();
   const sqlite = new DatabaseSync(":memory:");
@@ -1102,6 +1209,60 @@ test("saveNotes and saveSpeakerLabels succeed concurrently from the same initial
   } finally {
     sqlite.close();
   }
+});
+
+test("use-classroom.ts and refine route wire journaled speaker edits, retryOnConflict, 5xx re-queue, unload/transition guards, and speaker-aware refine", async () => {
+  const [hookSrc, refineRouteSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/api/classrooms/[id]/refine/route.ts"), "utf8"),
+  ]);
+
+  // Refine route accepts optional speaker on expected items.
+  assert.match(refineRouteSrc, /speaker:\s*z\.string\(\)\.regex\(SPEAKER_ID_RE\)\.nullable\(\)\.optional\(\)/);
+
+  // hydrateJournal loads pending speakers and applyClassroomData overlays them.
+  assert.match(hookSrc, /journal\.listAllPendingSpeakers\(\)/);
+  assert.match(hookSrc, /applyPendingSpeakerEdits\(mergedBase,\s*pendingSpeakers\)/);
+
+  // assignSegmentSpeaker invalidates FastTranslator speakers, journals before dispatch, and passes retryOnConflict: true.
+  const assignIdx = hookSrc.indexOf("const assignSegmentSpeaker = useCallback(");
+  const renameIdx = hookSrc.indexOf("const renameSpeakerLabel = useCallback(");
+  const assignSlice = hookSrc.slice(assignIdx, renameIdx);
+  assert.match(assignSlice, /semantic\.current\.invalidateSpeakers\?\.\(targetIds\)/);
+  assert.match(assignSlice, /putPendingSpeaker\(pendingEntry\)/);
+  assert.match(assignSlice, /retryOnConflict:\s*true/);
+  assert.ok(
+    assignSlice.indexOf("putPendingSpeaker(pendingEntry)") <
+      assignSlice.indexOf("launchSpeakerPatch("),
+    "putPendingSpeaker must execute before launchSpeakerPatch",
+  );
+
+  // drainAllSaves returns false if speaker flush fails or speaker edits remain pending/in-flight.
+  const drainIdx = hookSrc.indexOf("const drainAllSaves = useCallback(");
+  const drainSlice = hookSrc.slice(drainIdx, drainIdx + 500);
+  assert.match(drainSlice, /const speakersOk = await flushPendingSpeakerAssignmentsRef\.current\(\)/);
+  assert.match(drainSlice, /pendingSpeakerAssignmentsRef\.current\.size === 0/);
+  assert.match(drainSlice, /speakerPatchInFlightRef\.current\.size === 0/);
+
+  // 4-second interval and online listener retry pending speaker assignments.
+  const timerIdx = hookSrc.indexOf("const timer = setInterval(");
+  const timerSlice = hookSrc.slice(timerIdx, timerIdx + 600);
+  assert.match(timerSlice, /void flushPendingSpeakerAssignmentsRef\.current\(\)/);
+
+  // beforeunload and hasClassroomTransitionBlocker both check pendingSpeakerAssignmentsRef and speakerPatchInFlightRef.
+  const unloadIdx = hookSrc.indexOf("const unload = (e: BeforeUnloadEvent)");
+  const unloadSlice = hookSrc.slice(unloadIdx, unloadIdx + 400);
+  assert.match(unloadSlice, /pendingSpeakerAssignmentsRef\.current\.size/);
+  assert.match(unloadSlice, /speakerPatchInFlightRef\.current\.size/);
+
+  const blockerIdx = hookSrc.indexOf("function hasClassroomTransitionBlocker(");
+  const blockerSlice = hookSrc.slice(blockerIdx, blockerIdx + 450);
+  assert.match(blockerSlice, /hasActiveClassroomPendingSpeakerEdits\(\)/);
+  const scopedHelperIdx = hookSrc.indexOf("function hasActiveClassroomPendingSpeakerEdits(");
+  assert.ok(scopedHelperIdx !== -1, "hasActiveClassroomPendingSpeakerEdits helper must exist");
+  const scopedHelperSlice = hookSrc.slice(scopedHelperIdx, scopedHelperIdx + 500);
+  assert.match(scopedHelperSlice, /entry\.classroomId === activeId/);
+  assert.match(scopedHelperSlice, /inFlightSpeakerTargetsRef\.current/);
 });
 
 test("unmigrated 0012 database without speaker_labels_revision reads classrooms and updates speaker_labels cleanly via schema fallback", async () => {
