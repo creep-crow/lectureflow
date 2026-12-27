@@ -296,6 +296,7 @@ function SpeakerBadgeControl({
     null,
   );
   const [focusRenameSeq, setFocusRenameSeq] = useState(0);
+  const busyRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const pendingFocusRenameRef = useRef(false);
 
@@ -341,6 +342,9 @@ function SpeakerBadgeControl({
   );
 
   function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen && busyRef.current) {
+      return;
+    }
     if (nextOpen) {
       setErrorState(null);
       pendingFocusRenameRef.current = false;
@@ -361,7 +365,8 @@ function SpeakerBadgeControl({
   }
 
   async function handleAssign(speakerId: string | null) {
-    if (!onAssignSpeaker || busy) return;
+    if (!onAssignSpeaker || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setErrorState(null);
     try {
@@ -373,13 +378,15 @@ function SpeakerBadgeControl({
         retryAction: { kind: "assign", speakerId },
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleAddSpeaker(targetSpeakerId?: string) {
-    if (!onAssignSpeaker || busy) return;
+    if (!onAssignSpeaker || busyRef.current) return;
     const nextId = targetSpeakerId ?? allocateNextSpeakerId(speakerOptions);
+    busyRef.current = true;
     setBusy(true);
     setErrorState(null);
     try {
@@ -396,13 +403,15 @@ function SpeakerBadgeControl({
         retryAction: { kind: "add", speakerId: nextId },
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleRenameSubmit(e?: FormEvent<HTMLFormElement>) {
     e?.preventDefault();
-    if (!currentSpeaker || !onRenameSpeaker || busy) return;
+    if (!currentSpeaker || !onRenameSpeaker || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setErrorState(null);
     try {
@@ -414,12 +423,22 @@ function SpeakerBadgeControl({
         retryAction: { kind: "rename", speakerId: currentSpeaker },
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
+  function handleRenameKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (
+      e.key === "Enter" &&
+      (e.nativeEvent.isComposing || e.keyCode === 229)
+    ) {
+      e.preventDefault();
+    }
+  }
+
   async function handleRetry() {
-    if (!errorState || busy) return;
+    if (!errorState || busyRef.current) return;
     const { retryAction } = errorState;
     if (retryAction.kind === "assign") {
       await handleAssign(retryAction.speakerId);
@@ -550,6 +569,7 @@ function SpeakerBadgeControl({
                   disabled={busy}
                   placeholder="输入显示名称，如 Prof. Lin"
                   onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={handleRenameKeyDown}
                 />
                 <button
                   type="submit"
