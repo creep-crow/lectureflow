@@ -320,6 +320,16 @@ test("buildClassroomPollPath and isClassroomPollUnchanged handle lightweight pol
     }),
     "/api/classrooms/room-1?segments=0&knownRevision=7&knownSegmentsRevision=4&knownAnalysisCount=2&knownLatestAnalysisId=req-2",
   );
+  assert.equal(
+    buildClassroomPollPath("room-1", {
+      revision: 7,
+      segmentsRevision: 4,
+      speakerLabelsRevision: 3,
+      analysisCount: 2,
+      latestAnalysisId: "req-2",
+    }),
+    "/api/classrooms/room-1?segments=0&knownRevision=7&knownSegmentsRevision=4&knownSpeakerLabelsRevision=3&knownAnalysisCount=2&knownLatestAnalysisId=req-2",
+  );
   assert.equal(buildClassroomPollPath("room-1"), "/api/classrooms/room-1?segments=0");
   assert.equal(isClassroomPollUnchanged({ unchanged: true }), true);
   assert.equal(

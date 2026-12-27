@@ -4924,3 +4924,126 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
   }
 });
 
+test("readFullClassroom with prefetchedMeta sends meta=0 on cursor=0 and refreshClassroomIfStale reuses polled metadata without duplicate metadata fetches", async () => {
+  const origFetch = globalThis.fetch;
+  const requestedUrls = [];
+  const polledClassroom = {
+    ...makeClassroom(),
+    title: "Polled Updated Title",
+    notes: "Polled notes payload",
+    revision: 4,
+    segments_revision: 7,
+  };
+  const polledAnalyses = [
+    {
+      id: "ana-1",
+      classroom_id: "cls-1",
+      title: "Lecture Summary",
+      content: "# Key Takeaways\n- Meta reused",
+      created_at: "2026-01-02T00:00:00Z",
+    },
+  ];
+  const polledRetired = ["seg-retired-1"];
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    requestedUrls.push(u);
+    if (u.includes("segments=0")) {
+      return jsonResponse({
+        classroom: polledClassroom,
+        segments: [],
+        analyses: polledAnalyses,
+        nextCursor: null,
+        retired_segment_ids: polledRetired,
+      });
+    }
+    if (u.includes("cursor=0")) {
+      assert.ok(
+        u.includes("meta=0"),
+        `cursor=0 must include meta=0 when prefetchedMeta is supplied, got: ${u}`,
+      );
+      return jsonResponse({
+        segments: [makeSegment(0), makeSegment(1)],
+        nextCursor: 2,
+      });
+    }
+    if (u.includes("cursor=2")) {
+      assert.ok(u.includes("meta=0"), `cursor=2 must include meta=0, got: ${u}`);
+      return jsonResponse({
+        segments: [makeSegment(2)],
+        nextCursor: null,
+      });
+    }
+    throw new Error("unexpected url: " + u);
+  };
+
+  try {
+    // 1. Direct readFullClassroom with prefetchedMeta emits reused metadata in onProgress and return value
+    const progressEvents = [];
+    const direct = await readFullClassroom("cls-1", undefined, {
+      pageSize: 2,
+      prefetchedMeta: {
+        classroom: polledClassroom,
+        analyses: polledAnalyses,
+        retired_segment_ids: polledRetired,
+      },
+      onProgress: (partial, info) => {
+        progressEvents.push({
+          title: partial.classroom.title,
+          analysesCount: partial.analyses.length,
+          retired: partial.retired_segment_ids,
+          segCount: partial.segments.length,
+          complete: info.complete,
+        });
+      },
+    });
+    assert.deepEqual(direct.classroom, polledClassroom);
+    assert.deepEqual(direct.analyses, polledAnalyses);
+    assert.deepEqual(direct.retired_segment_ids, polledRetired);
+    assert.equal(direct.segments.length, 3);
+    assert.deepEqual(progressEvents, [
+      {
+        title: "Polled Updated Title",
+        analysesCount: 1,
+        retired: ["seg-retired-1"],
+        segCount: 2,
+        complete: false,
+      },
+      {
+        title: "Polled Updated Title",
+        analysesCount: 1,
+        retired: ["seg-retired-1"],
+        segCount: 3,
+        complete: true,
+      },
+    ]);
+
+    // 2. refreshClassroomIfStale on stale segments_revision passes prefetchedMeta so cursor=0 sends meta=0
+    requestedUrls.length = 0;
+    const staleResult = await refreshClassroomIfStale({
+      classroom: { ...makeClassroom(), revision: 3, segments_revision: 5 },
+      segments: [makeSegment(0)],
+      analyses: [],
+    });
+    assert.equal(staleResult.changed, true);
+    assert.equal(staleResult.segmentsReloaded, true);
+    assert.deepEqual(staleResult.classroom, polledClassroom);
+    assert.deepEqual(staleResult.analyses, polledAnalyses);
+    assert.deepEqual(staleResult.retired_segment_ids, polledRetired);
+    assert.equal(staleResult.segments.length, 3);
+    assert.equal(requestedUrls.length, 3);
+    assert.ok(requestedUrls[0].includes("segments=0"));
+    assert.ok(
+      requestedUrls[1].includes("cursor=0") &&
+        requestedUrls[1].includes("meta=0"),
+      `stale refresh cursor=0 must send meta=0, got: ${requestedUrls[1]}`,
+    );
+    assert.ok(
+      requestedUrls[2].includes("cursor=2") &&
+        requestedUrls[2].includes("meta=0"),
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

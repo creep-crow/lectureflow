@@ -9,6 +9,9 @@ export const classrooms = sqliteTable(
     createdAt: text("created_at").notNull(),
     notes: text("notes").notNull().default(""),
     speakerLabels: text("speaker_labels").notNull().default("{}"),
+    speakerLabelsRevision: integer("speaker_labels_revision")
+      .notNull()
+      .default(0),
     revision: integer("revision").notNull().default(0),
     segmentsRevision: integer("segments_revision").notNull().default(0),
     deletedAt: text("deleted_at"),
