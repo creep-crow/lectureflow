@@ -28,6 +28,14 @@ async function compileTs(relPath, replacements = [], jsx = false) {
   return code;
 }
 
+let cachedMediaDemuxerUrl = null;
+async function getMediaDemuxerUrl() {
+  if (!cachedMediaDemuxerUrl) {
+    cachedMediaDemuxerUrl = asModule(await compileTs("../lib/media-demuxer.ts"));
+  }
+  return cachedMediaDemuxerUrl;
+}
+
 let cachedModules = null;
 async function loadAudioModules() {
   if (cachedModules) return cachedModules;
@@ -427,6 +435,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     export const AlertTriangle = icon("alert-triangle");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
+    export const Pencil = icon("pencil");
     export const Play = icon("play");
     export const Pause = icon("pause");
     export const RefreshCw = icon("refresh-cw");
@@ -1519,10 +1528,12 @@ test("attachLocalFile and handleLoadedMetadata persist durationMs so seeking in 
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { useRecordAudioPlayer } = await import(asModule(hookCode));
 
   const origDocument = globalThis.document;
@@ -1984,6 +1995,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     export const AlertTriangle = icon("alert-triangle");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
+    export const Pencil = icon("pencil");
     export const Play = icon("play");
     export const Pause = icon("pause");
     export const RefreshCw = icon("refresh-cw");
@@ -3829,10 +3841,12 @@ test("useRecordAudioPlayer isolates 4 Hz playback ticks in playbackTimeStore and
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { useRecordAudioPlayer } = await import(asModule(hookCode));
 
   const origWindow = globalThis.window;
@@ -4071,10 +4085,12 @@ test("useRecordAudioPlayer recomputes activeAudioSegmentId when visible segments
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { useRecordAudioPlayer: runRecordAudioPlayer } = await import(
     asModule(hookCode),
   );
@@ -4497,10 +4513,12 @@ test("measureMediaBlobDurationMs and attachLocalFile reject corrupt, timed-out, 
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
     asModule(hookCode)
   );
@@ -4691,10 +4709,12 @@ test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { useRecordAudioPlayer } = await import(asModule(hookCode));
 
   const origWindow = globalThis.window;
@@ -4711,6 +4731,7 @@ test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and
   try {
     let nextPlayError = null;
     let playCallCount = 0;
+    let loadCallCount = 0;
     const audioEl = {
       currentTime: 0,
       duration: 60,
@@ -4718,6 +4739,11 @@ test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and
       paused: true,
       readyState: 2,
       error: null,
+      load() {
+        loadCallCount += 1;
+        this.error = null;
+        this.currentTime = 0;
+      },
       play() {
         playCallCount += 1;
         if (nextPlayError) {
@@ -4774,9 +4800,12 @@ test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and
     assert.match(player.warning ?? "", /自动播放/);
 
     nextPlayError = null;
+    const playCallsBeforeNotAllowedRetry = playCallCount;
     player.retryPlay();
     await new Promise((r) => setTimeout(r, 10));
     player = useRenderPlayer();
+    assert.equal(loadCallCount, 0);
+    assert.equal(playCallCount, playCallsBeforeNotAllowedRetry + 1);
     assert.equal(player.playbackError, null);
     assert.equal(player.warning, null);
 
@@ -4809,12 +4838,75 @@ test("useRecordAudioPlayer classifies play() rejections, ignores AbortError, and
     assert.equal(player.playbackError?.fatal, true);
     assert.match(player.warning ?? "", /解码失败/);
 
+    // Fatal MEDIA_ERR_DECODE must not reload or play on retryPlay
+    const playsBeforeFatalRetry = playCallCount;
+    const loadsBeforeFatalRetry = loadCallCount;
+    player.retryPlay();
+    assert.equal(playCallCount, playsBeforeFatalRetry);
+    assert.equal(loadCallCount, loadsBeforeFatalRetry);
+
+    // 5. retryPlay after MEDIA_ERR_NETWORK reloads <audio>, restores saved offset on loadedmetadata, and resumes play
+    nextPlayError = null;
+    audioEl.currentTime = 24.5;
+    player.audioHandlers.onTimeUpdate();
     audioEl.error = { code: 2 }; // MEDIA_ERR_NETWORK
     player.audioHandlers.onError();
+    audioEl.currentTime = 0; // simulate errored element resetting currentTime
     player = useRenderPlayer();
     assert.equal(player.playbackError?.kind, "network_error");
     assert.equal(player.playbackError?.recovery, "retry");
     assert.equal(player.playbackError?.fatal, false);
+
+    const playsBeforeNetworkRetry = playCallCount;
+    const loadsBeforeNetworkRetry = loadCallCount;
+    player.retryPlay();
+    player = useRenderPlayer();
+    assert.equal(loadCallCount, loadsBeforeNetworkRetry + 1);
+    assert.equal(audioEl.error, null);
+    assert.equal(playCallCount, playsBeforeNetworkRetry);
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
+
+    player.audioHandlers.onLoadedMetadata();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(audioEl.currentTime, 24.5);
+    assert.equal(playCallCount, playsBeforeNetworkRetry + 1);
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
+
+    // Subsequent onCanPlay after loadedmetadata already consumed pendingSeek must not double-play
+    player.audioHandlers.onCanPlay();
+    assert.equal(playCallCount, playsBeforeNetworkRetry + 1);
+
+    // 6. retryPlay after MEDIA_ERR_ABORTED reloads <audio>, restores saved offset on canplay, and resumes play
+    audioEl.currentTime = 37.25;
+    player.audioHandlers.onTimeUpdate();
+    audioEl.error = { code: 1 }; // MEDIA_ERR_ABORTED
+    player.audioHandlers.onError();
+    audioEl.currentTime = 0;
+    player = useRenderPlayer();
+    assert.equal(player.playbackError?.kind, "playback_failed");
+    assert.equal(player.playbackError?.recovery, "retry");
+    assert.equal(player.playbackError?.fatal, false);
+
+    const playsBeforeAbortedRetry = playCallCount;
+    const loadsBeforeAbortedRetry = loadCallCount;
+    player.retryPlay();
+    player = useRenderPlayer();
+    assert.equal(loadCallCount, loadsBeforeAbortedRetry + 1);
+    assert.equal(audioEl.error, null);
+    assert.equal(playCallCount, playsBeforeAbortedRetry);
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
+
+    player.audioHandlers.onCanPlay();
+    await new Promise((r) => setTimeout(r, 10));
+    player = useRenderPlayer();
+    assert.equal(audioEl.currentTime, 37.25);
+    assert.equal(playCallCount, playsBeforeAbortedRetry + 1);
+    assert.equal(player.playbackError, null);
+    assert.equal(player.warning, null);
   } finally {
     delete globalThis.__audioErrHookHarness;
     delete globalThis.__audioErrStore;
@@ -5162,10 +5254,12 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
     }
   `);
   const timelineUrl = asModule(await compileTs("../lib/audio-timeline.ts"));
+  const mediaDemuxerUrl = await getMediaDemuxerUrl();
   const hookCode = (await compileTs("../hooks/use-record-audio-player.ts"))
     .replace('from "react"', `from ${JSON.stringify(reactHarnessUrl)}`)
     .replace('from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreProxyUrl)}`)
-    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`);
+    .replace('from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`)
+    .replace('from "@/lib/media-demuxer"', `from ${JSON.stringify(mediaDemuxerUrl)}`);
   const { measureMediaBlobDurationMs, useRecordAudioPlayer } = await import(
     asModule(hookCode)
   );
@@ -5182,9 +5276,13 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
   let nextDecodedResult = { duration: 0.8, length: 38400 };
   let nextDecodeError = null;
   let urlSeq = 0;
+  const revokedUrls = [];
+  let cleanupLoadCalls = 0;
 
   URL.createObjectURL = () => `blob:webm-fallback-${++urlSeq}`;
-  URL.revokeObjectURL = () => {};
+  URL.revokeObjectURL = (revoked) => {
+    revokedUrls.push(revoked);
+  };
   globalThis.window = {
     addEventListener() {},
     removeEventListener() {},
@@ -5210,7 +5308,10 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
         preload: "",
         duration: Number.POSITIVE_INFINITY,
         error: null,
-        buffered: { length: 0, end: () => 0 },
+        buffered:
+          scenario === "infinity_seek_timeout_partial_buffer"
+            ? { length: 1, end: () => 15 }
+            : { length: 0, end: () => 0 },
         get currentTime() {
           return currentTimeValue;
         },
@@ -5240,6 +5341,11 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
               // Seek settles at 0 without resolving finite duration -> triggers bounded decodeAudioData fallback
               currentTimeValue = 0;
               listeners.get("seeked")?.();
+            } else if (
+              scenario === "infinity_seek_timeout_partial_buffer" ||
+              scenario === "infinity_seek_timeout_empty_buffer"
+            ) {
+              // Seek never settles within seekBudgetMs -> triggers timeout fallback
             }
           });
         },
@@ -5250,7 +5356,9 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
           listeners.delete(type);
         },
         removeAttribute() {},
-        load() {},
+        load() {
+          cleanupLoadCalls += 1;
+        },
         set src(_v) {
           queueMicrotask(() => {
             if (scenario === "corrupt_error") {
@@ -5336,6 +5444,204 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
       { status: "unknown_duration" },
     );
     assert.equal(decodeCalls, callsBeforeOversized);
+
+    // 7b. Oversized (> 16 MiB) unindexed WebM/Opus blobs resolve full container duration
+    //     via bounded-slice demuxer even when seeked times out with partial (15s) or empty buffered ranges.
+    const concatBytes = (...parts) => {
+      const total = parts.reduce((sum, p) => sum + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+    const encodeEbmlSize = (value) => {
+      if (value < 0x7f) return new Uint8Array([0x80 | value]);
+      if (value < 0x3fff) {
+        return new Uint8Array([0x40 | (value >> 8), value & 0xff]);
+      }
+      if (value < 0x1fffff) {
+        return new Uint8Array([
+          0x20 | (value >> 16),
+          (value >> 8) & 0xff,
+          value & 0xff,
+        ]);
+      }
+      return new Uint8Array([
+        0x10 | Math.floor(value / 0x1000000),
+        (value >>> 16) & 0xff,
+        (value >>> 8) & 0xff,
+        value & 0xff,
+      ]);
+    };
+    const ebmlElem = (idBytes, payload) =>
+      concatBytes(new Uint8Array(idBytes), encodeEbmlSize(payload.length), payload);
+    const encodeUint = (n) => {
+      const bytes = [];
+      let v = n;
+      do {
+        bytes.unshift(v & 0xff);
+        v = Math.floor(v / 256);
+      } while (v > 0);
+      return new Uint8Array(bytes);
+    };
+    const makeCluster = (timestampMs, opusTocByte = 0xf8) => {
+      // SimpleBlock: track 1 (0x81), relative timecode 0 (0x00, 0x00), flags 0x80 (keyframe, no lacing), 20ms Opus payload
+      const simpleBlockPayload = new Uint8Array([
+        0x81, 0x00, 0x00, 0x80, opusTocByte, 0x11, 0x22, 0x33,
+      ]);
+      const clusterBody = concatBytes(
+        ebmlElem([0xe7], encodeUint(timestampMs)),
+        ebmlElem([0xa3], simpleBlockPayload),
+      );
+      return ebmlElem([0x1f, 0x43, 0xb6, 0x75], clusterBody);
+    };
+    const makeLargeVirtualWebm = ({
+      voidBytes = 28 * 1024 * 1024,
+      includeClusters = true,
+      corruptTail = false,
+      stallSlice = false,
+    } = {}) => {
+      const ebmlHeader = ebmlElem([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array([0x42, 0x86, 0x81, 0x01]));
+      const segmentHeader = new Uint8Array([
+        0x18, 0x53, 0x80, 0x67, // Segment ID
+        0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // Unknown size
+      ]);
+      // Info with TimestampScale = 1_000_000 ns (1 ms) and NO Duration element
+      const infoElem = ebmlElem(
+        [0x15, 0x49, 0xa9, 0x66],
+        ebmlElem([0x2a, 0xd7, 0xb1], new Uint8Array([0x0f, 0x42, 0x40])),
+      );
+      const codecIdBytes = new TextEncoder().encode("A_OPUS");
+      const trackEntry = ebmlElem(
+        [0xae],
+        concatBytes(
+          ebmlElem([0xd7], new Uint8Array([1])), // TrackNumber = 1
+          ebmlElem([0x83], new Uint8Array([2])), // TrackType = audio (2)
+          ebmlElem([0x86], codecIdBytes), // CodecID = A_OPUS
+          ebmlElem([0xe1], ebmlElem([0x9f], new Uint8Array([1]))), // Channels = 1
+        ),
+      );
+      const tracksElem = ebmlElem([0x16, 0x54, 0xae, 0x6b], trackEntry);
+      const firstCluster = includeClusters ? makeCluster(0) : new Uint8Array(0);
+      const voidHeader = concatBytes(
+        new Uint8Array([0xec]), // EBML Void element
+        encodeEbmlSize(voidBytes),
+      );
+      const prefix = concatBytes(
+        ebmlHeader,
+        segmentHeader,
+        infoElem,
+        tracksElem,
+        firstCluster,
+        voidHeader,
+      );
+      const tail = corruptTail
+        ? new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x85, 0xa3, 0x88, 0x81]) // truncated SimpleBlock
+        : includeClusters
+          ? makeCluster(7_199_980) // + 20ms Opus frame = 7_200_000 ms (2 hours)
+          : new Uint8Array(0);
+      const voidStart = prefix.length;
+      const voidEnd = voidStart + voidBytes;
+      const totalSize = voidEnd + tail.length;
+      let maxSliceBytes = 0;
+
+      const blob = {
+        name: "two-hour-lecture.webm",
+        size: totalSize,
+        type: "audio/webm;codecs=opus",
+        slice(start = 0, end = totalSize) {
+          const s = Math.max(0, Math.min(totalSize, start));
+          const e = Math.max(s, Math.min(totalSize, end));
+          maxSliceBytes = Math.max(maxSliceBytes, e - s);
+          if (stallSlice && s > 16) {
+            return {
+              arrayBuffer() {
+                return new Promise(() => {});
+              },
+            };
+          }
+          const out = new Uint8Array(e - s);
+          // Copy overlap with prefix
+          if (s < voidStart) {
+            const copyEnd = Math.min(e, voidStart);
+            out.set(prefix.subarray(s, copyEnd), 0);
+          }
+          // Overlap with void [voidStart, voidEnd) remains zero-filled
+          // Copy overlap with tail
+          if (e > voidEnd && tail.length > 0) {
+            const tailReadStart = Math.max(0, s - voidEnd);
+            const tailReadEnd = Math.min(tail.length, e - voidEnd);
+            const destOffset = Math.max(0, voidEnd - s);
+            out.set(tail.subarray(tailReadStart, tailReadEnd), destOffset);
+          }
+          return new Blob([out], { type: "audio/webm;codecs=opus" });
+        },
+        async arrayBuffer() {
+          throw new Error("should not call full arrayBuffer() on >16 MiB blob");
+        },
+      };
+      return { blob, getMaxSliceBytes: () => maxSliceBytes };
+    };
+
+    // Partial 15s buffered range on seek timeout must NOT return 15_000 ms; must stream-probe full 2h duration
+    scenario = "infinity_seek_timeout_partial_buffer";
+    const partialBufWebm = makeLargeVirtualWebm();
+    const decodeCallsBeforePartial = decodeCalls;
+    const revokedBeforePartial = revokedUrls.length;
+    const cleanupBeforePartial = cleanupLoadCalls;
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(partialBufWebm.blob, 200),
+      { status: "ok", durationMs: 7_200_000 },
+    );
+    assert.equal(decodeCalls, decodeCallsBeforePartial);
+    assert.ok(partialBufWebm.getMaxSliceBytes() > 0);
+    assert.ok(partialBufWebm.getMaxSliceBytes() <= 256 * 1024);
+    assert.equal(revokedUrls.length, revokedBeforePartial + 1);
+    assert.equal(cleanupLoadCalls, cleanupBeforePartial + 1);
+
+    // Empty buffered range with valid clusters resolves full 2h duration
+    scenario = "infinity_seek_timeout_empty_buffer";
+    const emptyBufWebm = makeLargeVirtualWebm();
+    const decodeCallsBeforeEmpty = decodeCalls;
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(emptyBufWebm.blob, 200),
+      { status: "ok", durationMs: 7_200_000 },
+    );
+    assert.equal(decodeCalls, decodeCallsBeforeEmpty);
+    assert.ok(emptyBufWebm.getMaxSliceBytes() <= 256 * 1024);
+
+    // Empty buffered range with 0 audio clusters returns unknown_duration and skips decodeAudioData
+    const zeroPacketWebm = makeLargeVirtualWebm({ includeClusters: false });
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(zeroPacketWebm.blob, 200),
+      { status: "unknown_duration" },
+    );
+    assert.equal(decodeCalls, decodeCallsBeforeEmpty);
+
+    // Empty buffered range with truncated/corrupt cluster returns unknown_duration and skips decodeAudioData
+    const corruptLargeWebm = makeLargeVirtualWebm({
+      includeClusters: false,
+      corruptTail: true,
+    });
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(corruptLargeWebm.blob, 200),
+      { status: "unknown_duration" },
+    );
+    assert.equal(decodeCalls, decodeCallsBeforeEmpty);
+
+    // Timeout during streaming demuxer scan aborts cleanly and cleans up <audio> + object URL
+    const slowLargeWebm = makeLargeVirtualWebm({ stallSlice: true });
+    const revokedBeforeTimeout = revokedUrls.length;
+    const cleanupBeforeTimeout = cleanupLoadCalls;
+    assert.deepEqual(
+      await measureMediaBlobDurationMs(slowLargeWebm.blob, 60),
+      { status: "timeout" },
+    );
+    assert.equal(revokedUrls.length, revokedBeforeTimeout + 1);
+    assert.equal(cleanupLoadCalls, cleanupBeforeTimeout + 1);
 
     // 8. Re-linking a stream-style MediaRecorder WebM via attachLocalFile succeeds,
     //    and subsequent empty or corrupt replacements preserve the previous recording.
