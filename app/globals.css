@@ -620,8 +620,9 @@ h1 > span {
 }
 .transcript-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr) minmax(28px, auto);
   gap: 15px;
+  column-gap: 12px;
   padding: 17px 0;
 }
 .timestamp {
@@ -1410,7 +1411,8 @@ button.summary-timestamp-chip.is-active:hover:not(:disabled) {
   }
   .transcript-row {
     gap: 5px;
-    grid-template-columns: 36px 1fr;
+    grid-template-columns: 36px minmax(0, 1fr) minmax(28px, auto);
+    column-gap: 6px;
   }
   .english {
     font-size: 14px;
@@ -3527,7 +3529,7 @@ details summary {
 }
 .record-transcript {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
+  grid-template-columns: 74px minmax(0, 1fr) minmax(28px, auto);
   gap: 14px;
   padding: 18px 12px;
   border-bottom: 1px solid #edf0ed;
@@ -4019,6 +4021,22 @@ details summary {
   .record-transcript {
     grid-template-columns: 1fr;
     gap: 5px;
+  }
+  .record-transcript[data-has-actions="true"] {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .record-transcript[data-has-actions="true"] .record-timestamp-btn {
+    justify-self: start;
+  }
+  .record-transcript[data-has-actions="true"] .segment-row-actions {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    margin-top: 0;
+  }
+  .record-transcript[data-has-actions="true"] .segment-row-content {
+    grid-column: 1 / -1;
   }
   .records-nav {
     padding: 8px;
@@ -4819,13 +4837,77 @@ details summary {
 }
 
 /* Inline click-to-edit bilingual segments */
+.segment-row-content {
+  min-width: 0;
+}
+.segment-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  align-self: start;
+  justify-self: end;
+  flex-shrink: 0;
+}
+.segment-edit-trigger {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  margin-top: 1px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.42;
+  transition:
+    opacity 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+.transcript-row:hover .segment-edit-trigger,
+.transcript-row:focus-within .segment-edit-trigger,
+.record-transcript:hover .segment-edit-trigger,
+.record-transcript:focus-within .segment-edit-trigger,
+.segment-edit-trigger.is-active,
+.segment-edit-trigger:hover,
+.segment-edit-trigger:focus-visible {
+  opacity: 1;
+}
+.segment-edit-trigger:hover:not(:disabled),
+.segment-edit-trigger.is-active {
+  color: var(--primary);
+  background: rgba(24, 91, 82, 0.08);
+  filter: none;
+}
+.segment-edit-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  color: var(--primary);
+  background: rgba(24, 91, 82, 0.08);
+}
 .segment-editable-text {
   cursor: text;
   border-radius: 6px;
-  transition: background-color 0.14s ease;
+  transition:
+    background-color 0.14s ease,
+    box-shadow 0.14s ease;
 }
 .segment-editable-text:hover {
-  background: rgba(24, 91, 82, 0.055);
+  background: rgba(24, 91, 82, 0.065);
+}
+.transcript-row:focus-within .segment-editable-text,
+.record-transcript:focus-within .segment-editable-text {
+  background: rgba(24, 91, 82, 0.03);
+}
+.segment-editable-text:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  background: rgba(24, 91, 82, 0.075);
+}
+@media (hover: none), (pointer: coarse) {
+  .segment-edit-trigger {
+    opacity: 0.88;
+    color: var(--primary);
+    background: rgba(24, 91, 82, 0.06);
+  }
 }
 .transcript-row.is-editing,
 .record-transcript.is-editing {

@@ -434,6 +434,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     export const AlertTriangle = icon("alert-triangle");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
+    export const Pencil = icon("pencil");
     export const Play = icon("play");
     export const Pause = icon("pause");
     export const RefreshCw = icon("refresh-cw");
@@ -1985,6 +1986,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     export const AlertTriangle = icon("alert-triangle");
     export const Languages = icon("languages");
     export const Loader2 = icon("loader-2");
+    export const Pencil = icon("pencil");
     export const Play = icon("play");
     export const Pause = icon("pause");
     export const RefreshCw = icon("refresh-cw");
