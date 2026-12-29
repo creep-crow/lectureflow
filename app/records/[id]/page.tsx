@@ -325,6 +325,18 @@ export default function RecordDetail() {
     configured,
     onBeforeSend: () => notes.flush(),
   });
+  const notesSectionRef = useRef<HTMLElement>(null);
+  const revealNotesSection = useCallback(() => {
+    const section = notesSectionRef.current;
+    if (!section) return;
+    if (typeof section.scrollIntoView === "function") {
+      section.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    const textarea = section.querySelector("textarea");
+    if (textarea && typeof textarea.focus === "function") {
+      textarea.focus({ preventScroll: true });
+    }
+  }, []);
   const triggerRowHighlight = useCallback(
     (segmentId: string, timestampMs: number | null) => {
       setActiveTimestampMs(timestampMs);
@@ -2157,6 +2169,7 @@ export default function RecordDetail() {
                   layout="record"
                   messages={chat.messages}
                   loadingHistory={chat.loadingHistory}
+                  historyError={chat.historyError}
                   sending={chat.sending}
                   clearing={chat.clearing}
                   pendingQuestion={chat.pendingQuestion}
@@ -2169,12 +2182,15 @@ export default function RecordDetail() {
                   activeTimestampMs={activeTimestampMs}
                   onSend={(question) => chat.send(question)}
                   onStop={chat.stop}
-                  onClear={() => void chat.clear()}
+                  onClear={() => chat.clear()}
+                  onRetryHistory={() => chat.reloadHistory()}
                   onTimestampClick={onSummaryTimestampClick}
                   onOpenSettings={() => openSettingsDialog(true)}
+                  onOpenNotes={revealNotesSection}
                 />
               </section>
               <section
+                ref={notesSectionRef}
                 className={
                   activeSearchPanel === "notes"
                     ? "record-detail-panel is-search-active"

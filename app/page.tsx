@@ -1840,6 +1840,7 @@ export default function Home() {
                   layout="sidebar"
                   messages={chat.messages}
                   loadingHistory={chat.loadingHistory}
+                  historyError={chat.historyError}
                   sending={chat.sending}
                   clearing={chat.clearing}
                   pendingQuestion={chat.pendingQuestion}
@@ -1852,7 +1853,8 @@ export default function Home() {
                   activeTimestampMs={activeTimestampMs}
                   onSend={(question) => chat.send(question)}
                   onStop={chat.stop}
-                  onClear={() => void chat.clear()}
+                  onClear={() => chat.clear()}
+                  onRetryHistory={() => chat.reloadHistory()}
                   onTimestampClick={onSummaryTimestampClick}
                   onOpenSettings={openSummarySettings}
                   onOpenNotes={revealNotesPanel}
