@@ -1022,13 +1022,87 @@ h1 > span {
   opacity: 0.6;
   cursor: not-allowed;
 }
+.notes-mode-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 10px 0 8px;
+}
+.notes-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: #eef0ed;
+  border: 1px solid #e0e5e0;
+  gap: 2px;
+}
+.notes-mode-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+.notes-mode-btn:hover:not(.is-active) {
+  color: var(--foreground);
+}
+.notes-mode-btn.is-active {
+  background: #ffffff;
+  border-color: #dde3dd;
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(17, 32, 26, 0.06);
+}
+.notes-mode-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
 .notes-editor {
   min-height: 290px;
   resize: vertical;
   line-height: 1.8;
-  margin: 12px 0;
+  margin: 0 0 12px;
 }
-.record-detail-panel .notes-editor {
+.notes-preview {
+  border: 1px solid var(--border-control);
+  border-radius: 7px;
+  padding: 12px 14px;
+  background: #fafcf8;
+  color: #354c3e;
+  min-height: 290px;
+  margin: 0 0 12px;
+  overflow-y: auto;
+}
+.notes-preview.is-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.notes-preview-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  padding: 24px 12px;
+}
+.notes-preview-empty p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+.notes-preview-empty-btn {
+  font-size: 12px;
+  padding: 5px 12px;
+}
+.record-detail-panel .notes-editor,
+.record-detail-panel .notes-preview {
   min-height: 220px;
   font-size: 15px;
 }
@@ -5952,7 +6026,8 @@ details summary {
   overflow: hidden;
   padding-bottom: 12px;
 }
-.assistant-tabs [role="tabpanel"].assistant-chat-tab[hidden] {
+.assistant-tabs [role="tabpanel"].assistant-chat-tab[hidden],
+.assistant-tabs [role="tabpanel"].assistant-chat-tab[data-state="inactive"] {
   display: none;
 }
 .lecture-chat-panel {

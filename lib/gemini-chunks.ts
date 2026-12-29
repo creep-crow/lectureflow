@@ -73,7 +73,7 @@ export const MAX_JOB_PCM_BYTES = Math.floor(800000 / 4) * 3 - 44;
 export const MAX_BUFFERED_SECONDS = 180;
 const MAX_BUFFERED_BYTES = BYTES_PER_SECOND * MAX_BUFFERED_SECONDS;
 const MAX_CONTEXT_CHARS = 500;
-const MAX_PREVIOUS_SPEAKERS = 6;
+export const MAX_PREVIOUS_SPEAKERS = 6;
 const MAX_PREVIOUS_SPEAKER_TEXT = 180;
 const MIN_OVERLAP_WORDS = 2;
 const MAX_OVERLAP_WORDS = 12;
@@ -166,6 +166,107 @@ export function trimOverlap(
   return current.trim();
 }
 
+function speakersCompatible(a?: string, b?: string): boolean {
+  return !a || !b || a === b;
+}
+
+export function trimTurnOverlap(
+  previousTurns: readonly ChunkTranscriptTurn[],
+  currentTurns: readonly ChunkTranscriptTurn[],
+  previousTranscript = "",
+): ChunkTranscriptTurn[] {
+  const normalizedCurrent = currentTurns
+    .map((turn) => ({
+      ...(typeof turn.speaker === "string" && turn.speaker.trim()
+        ? { speaker: turn.speaker.trim() }
+        : {}),
+      text: typeof turn.text === "string" ? turn.text.trim() : "",
+    }))
+    .filter((turn) => turn.text.length > 0);
+  if (normalizedCurrent.length === 0) return [];
+
+  const normalizedPrevious = previousTurns
+    .map((turn) => ({
+      ...(typeof turn.speaker === "string" && turn.speaker.trim()
+        ? { speaker: turn.speaker.trim() }
+        : {}),
+      text: typeof turn.text === "string" ? turn.text.trim() : "",
+    }))
+    .filter((turn) => turn.text.length > 0);
+
+  const firstTurn = normalizedCurrent[0];
+  let matchedPrevIdx = -1;
+  let firstTrimmed = firstTurn.text;
+  for (let i = normalizedPrevious.length - 1; i >= 0; i--) {
+    const prevTurn = normalizedPrevious[i];
+    if (!speakersCompatible(prevTurn.speaker, firstTurn.speaker)) continue;
+    const candidate = trimOverlap(prevTurn.text, firstTurn.text);
+    if (candidate !== firstTurn.text) {
+      matchedPrevIdx = i;
+      firstTrimmed = candidate;
+      break;
+    }
+  }
+
+  if (matchedPrevIdx !== -1) {
+    if (firstTrimmed) {
+      return [
+        {
+          ...(firstTurn.speaker ? { speaker: firstTurn.speaker } : {}),
+          text: firstTrimmed,
+        },
+        ...normalizedCurrent.slice(1),
+      ];
+    }
+    let prevIdx = matchedPrevIdx + 1;
+    let currIdx = 1;
+    while (
+      prevIdx < normalizedPrevious.length &&
+      currIdx < normalizedCurrent.length
+    ) {
+      const prevTurn = normalizedPrevious[prevIdx];
+      const currTurn = normalizedCurrent[currIdx];
+      if (!speakersCompatible(prevTurn.speaker, currTurn.speaker)) {
+        break;
+      }
+      const trimmed = trimOverlap(prevTurn.text, currTurn.text);
+      if (trimmed === currTurn.text) {
+        break;
+      }
+      if (trimmed) {
+        return [
+          {
+            ...(currTurn.speaker ? { speaker: currTurn.speaker } : {}),
+            text: trimmed,
+          },
+          ...normalizedCurrent.slice(currIdx + 1),
+        ];
+      }
+      prevIdx++;
+      currIdx++;
+    }
+    return normalizedCurrent.slice(currIdx);
+  }
+
+  if (previousTranscript.trim()) {
+    const trimmed = trimOverlap(previousTranscript, firstTurn.text);
+    if (!trimmed) {
+      return normalizedCurrent.slice(1);
+    }
+    if (trimmed !== firstTurn.text) {
+      return [
+        {
+          ...(firstTurn.speaker ? { speaker: firstTurn.speaker } : {}),
+          text: trimmed,
+        },
+        ...normalizedCurrent.slice(1),
+      ];
+    }
+  }
+
+  return normalizedCurrent;
+}
+
 export function formatPreviousTranscript(
   text: string,
   maxChars = MAX_CONTEXT_CHARS,
@@ -249,6 +350,8 @@ export class GeminiChunks {
   private speechAt: number | null = null;
   private overlapFrames = 0;
   private lastTranscript = "";
+  private overlapAnchor = "";
+  private lastTurns: ChunkTranscriptTurn[] = [];
   private recentSpeakers: PreviousSpeakerTurn[] = [];
   private jobs: PendingJob[] = [];
   private inFlightJob: PendingJob | null = null;
@@ -483,6 +586,8 @@ export class GeminiChunks {
     this.backpressurePaused = false;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
+    this.lastTurns = [];
     this.abortController = new AbortController();
     this.pendingBufferedPcm = bufferedPcm.slice();
     const startupFrames: StartupFrame[] = [];
@@ -527,6 +632,8 @@ export class GeminiChunks {
     this.startupFrames = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
+    this.lastTurns = [];
     this.abortController = new AbortController();
     for (const frame of bufferedPcm) {
       this.handleFrame(
@@ -755,6 +862,8 @@ export class GeminiChunks {
         }
         if (result === undefined) {
           this.lastTranscript = "";
+          this.overlapAnchor = "";
+          this.lastTurns = [];
           this.recentSpeakers = [];
           this.callbacks.onError(
             (error instanceof Error ? error.message : "转写失败") +
@@ -777,23 +886,15 @@ export class GeminiChunks {
                 }))
                 .filter((turn) => turn.text.length > 0);
         if (rawTurns && rawTurns.length > 0) {
-          const emittedTurns: ChunkTranscriptTurn[] = [];
-          for (let idx = 0; idx < rawTurns.length; idx++) {
-            const turn = rawTurns[idx];
-            const text =
-              idx === 0 && job.hasOverlap && this.lastTranscript
-                ? trimOverlap(this.lastTranscript, turn.text)
-                : turn.text;
-            if (text) {
-              emittedTurns.push({
-                ...(turn.speaker ? { speaker: turn.speaker } : {}),
-                text,
-              });
-            }
-          }
+          const emittedTurns =
+            job.hasOverlap && (this.lastTurns.length > 0 || this.overlapAnchor)
+              ? trimTurnOverlap(this.lastTurns, rawTurns, this.overlapAnchor)
+              : rawTurns;
           if (emittedTurns.length > 0) {
-            this.lastTranscript =
-              rawText || rawTurns.map((t) => t.text).join(" ");
+            const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
+            this.lastTranscript = fullRaw;
+            this.overlapAnchor = fullRaw;
+            this.lastTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
             for (const turn of emittedTurns) {
               if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
                 this.recentSpeakers.push({
@@ -811,16 +912,26 @@ export class GeminiChunks {
               const turn = emittedTurns[idx];
               this.callbacks.onFinal(turn.text, job.at + idx, turn.speaker);
             }
+          } else {
+            this.overlapAnchor = "";
+            this.lastTurns = [];
           }
         } else if (rawText) {
           const emitted =
-            job.hasOverlap && this.lastTranscript
-              ? trimOverlap(this.lastTranscript, rawText)
+            job.hasOverlap && this.overlapAnchor
+              ? trimOverlap(this.overlapAnchor, rawText)
               : rawText;
+          this.lastTurns = [];
           if (emitted) {
             this.lastTranscript = rawText;
+            this.overlapAnchor = rawText;
             this.callbacks.onFinal(emitted, job.at);
+          } else {
+            this.overlapAnchor = "";
           }
+        } else {
+          this.overlapAnchor = "";
+          this.lastTurns = [];
         }
       }
     })().finally(() => {
@@ -909,6 +1020,8 @@ export class GeminiChunks {
     this.speechAt = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
+    this.lastTurns = [];
     this.recentSpeakers = [];
     if (!this.detached) {
       await this.mic.release();

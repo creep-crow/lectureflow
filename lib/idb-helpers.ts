@@ -26,3 +26,17 @@ export function isClosedConnectionError(error: unknown): boolean {
   }
   return /database connection is closing|connection.*closed/i.test(message);
 }
+
+export function isPermanentStorageError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  return name === "SecurityError" || err.code === 18 || name === "VersionError";
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  return name === "QuotaExceededError" || err.code === 22;
+}
