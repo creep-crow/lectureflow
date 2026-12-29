@@ -577,6 +577,7 @@ async function loadRecordsMediaImport() {
       "from " + JSON.stringify(mediaImportUrl),
     )
     .replace('from "@/lib/mic-capture"', "from " + JSON.stringify(micUrl))
+    .replace('from "@/lib/retry-after"', "from " + JSON.stringify(retryAfterUrl))
     .replace('from "@/lib/save-queue"', "from " + JSON.stringify(saveQueueUrl))
     .replace(
       'from "@/lib/segment-journal"',
@@ -12997,5 +12998,499 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
   } finally {
     delete globalThis.__recReact;
     delete globalThis.__recTest;
+  }
+});
+
+test("runRecordsMediaImport survives transient HTTP 503 blips with concurrent callbacks across durable journal and IndexedDB-disabled modes (Cases A, B, C)", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const origIndexedDB = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "indexedDB",
+  );
+
+  const runBlipCase = async ({
+    caseId,
+    durationSeconds,
+    chunkCount,
+    disableIdb,
+    outageMode,
+  }) => {
+    const env = createFakeAudioEnv(durationSeconds);
+    const journal = disableIdb ? undefined : createSegmentJournal(null);
+    if (disableIdb) {
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: {
+          open() {
+            throw new DOMException(
+              "The operation is insecure.",
+              "SecurityError",
+            );
+          },
+        },
+      });
+    } else if (origIndexedDB) {
+      Object.defineProperty(globalThis, "indexedDB", origIndexedDB);
+    } else {
+      delete globalThis.indexedDB;
+    }
+
+    try {
+      let chunkIdx = 0;
+      let outageStartAt = 0;
+      const outageDurationMs = 550;
+      let save503Count = 0;
+      const savedById = new Map();
+
+      globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path === "/api/classrooms" && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({ id: `cls-${caseId}`, title: caseId }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/gemini/transcribe") {
+          const idx = chunkIdx++;
+          await new Promise((r) => setTimeout(r, 35));
+          return new Response(
+            JSON.stringify({
+              text: `Case ${caseId} chunk ${idx + 1} transcript sentence.`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate") {
+          const body = JSON.parse(init.body);
+          await new Promise((r) => setTimeout(r, 25));
+          return new Response(
+            JSON.stringify({ translation: `中文译文：${body.text}` }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/translate/segments") {
+          const body = JSON.parse(init.body);
+          return new Response(
+            JSON.stringify({
+              groups: body.fragments.map((f) => ({
+                ids: [f.id],
+                translation: `精修译文：${f.text}`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === `/api/classrooms/cls-${caseId}/segments`) {
+          const payload = JSON.parse(init.body);
+          const hasDraft = payload.segments.some((s) => Boolean(s.chinese));
+          const shouldStartOutage =
+            outageMode === "draft" ? hasDraft : true;
+          if (!outageStartAt && shouldStartOutage) {
+            outageStartAt = Date.now();
+          }
+          if (
+            outageStartAt > 0 &&
+            Date.now() - outageStartAt < outageDurationMs
+          ) {
+            save503Count++;
+            return new Response(JSON.stringify({ error: "transient 503" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          for (const seg of payload.segments) {
+            savedById.set(seg.id, seg);
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const result = await runRecordsMediaImport({
+        file: env.file,
+        title: caseId,
+        settings: {
+          ...baseImportSettings,
+          translationConcurrency: 2,
+        },
+        signal: new AbortController().signal,
+        onProgress: () => {},
+        ...(journal ? { journal } : {}),
+        saveRetry: {
+          maxAttempts: 4,
+          baseDelayMs: 120,
+          maxDelayMs: 500,
+          flushIntervalMs: 40,
+        },
+      });
+
+      assert.ok(save503Count >= 1, `${caseId}: expected at least one 503`);
+      assert.equal(result.phase, "completed", `${caseId}: expected completed`);
+      assert.equal(result.savedSegments, chunkCount, `${caseId}: savedSegments`);
+      assert.equal(result.queuedSegments, 0, `${caseId}: queuedSegments`);
+      assert.equal(
+        result.unpersistedTranslations ?? 0,
+        0,
+        `${caseId}: unpersistedTranslations`,
+      );
+      assert.equal(
+        result.unpersistedSegments ?? 0,
+        0,
+        `${caseId}: unpersistedSegments`,
+      );
+      assert.equal(result.failedTranslations, 0, `${caseId}: failedTranslations`);
+      assert.equal(savedById.size, chunkCount, `${caseId}: server segments`);
+      for (const seg of savedById.values()) {
+        assert.ok(
+          seg.chinese.length > 0,
+          `${caseId}: segment ${seg.id} missing translation on server`,
+        );
+      }
+      if (journal) {
+        const pending = await journal.listPendingForClassroom(`cls-${caseId}`);
+        assert.equal(pending.length, 0, `${caseId}: journal pending count`);
+      }
+    } finally {
+      journal?.close();
+      env.restore();
+    }
+  };
+
+  try {
+    // Case A: durable journal + 550ms HTTP 503 blip during concurrent callbacks
+    await runBlipCase({
+      caseId: "case-a-durable",
+      durationSeconds: 75,
+      chunkCount: 5,
+      disableIdb: false,
+      outageMode: "initial",
+    });
+
+    // Case B: IndexedDB disabled + 550ms HTTP 503 blip on draft translation saves
+    await runBlipCase({
+      caseId: "case-b-nondurable-draft",
+      durationSeconds: 55,
+      chunkCount: 4,
+      disableIdb: true,
+      outageMode: "draft",
+    });
+
+    // Case C: IndexedDB disabled + 550ms HTTP 503 blip on initial English saves
+    await runBlipCase({
+      caseId: "case-c-nondurable-english",
+      durationSeconds: 55,
+      chunkCount: 4,
+      disableIdb: true,
+      outageMode: "initial",
+    });
+  } finally {
+    if (origIndexedDB) {
+      Object.defineProperty(globalThis, "indexedDB", origIndexedDB);
+    } else {
+      delete globalThis.indexedDB;
+    }
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("runRecordsMediaImport gates opportunistic flushes during cooldown and honors Retry-After and exponential backoff", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 75s -> 5 chunks
+  const env = createFakeAudioEnv(75);
+  const journal = createSegmentJournal(null);
+
+  try {
+    let chunkIdx = 0;
+    const postTimestamps = [];
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-cooldown-ra", title: "Cooldown Retry-After" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        // Space chunks at 30ms so multiple onChunkTranscript + onDraft callbacks fire during cooldown
+        await new Promise((r) => setTimeout(r, 30));
+        return new Response(
+          JSON.stringify({ text: `Backoff chunk ${idx + 1}.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(
+          JSON.stringify({ translation: `译文：${body.text}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-cooldown-ra/segments") {
+        postTimestamps.push(Date.now());
+        if (postTimestamps.length === 1) {
+          return new Response(JSON.stringify({ error: "rate limited 503" }), {
+            status: 503,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "0.25",
+            },
+          });
+        }
+        if (postTimestamps.length === 2) {
+          return new Response(JSON.stringify({ error: "still overloaded" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Cooldown Retry-After",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 4,
+        baseDelayMs: 80,
+        maxDelayMs: 400,
+        flushIntervalMs: 25,
+      },
+    });
+
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 5);
+    assert.equal(result.queuedSegments, 0);
+    assert.ok(
+      postTimestamps.length >= 3,
+      `expected at least 3 POSTs (2 failures + recovery), saw ${postTimestamps.length}`,
+    );
+    const gap1 = postTimestamps[1] - postTimestamps[0];
+    const gap2 = postTimestamps[2] - postTimestamps[1];
+    assert.ok(
+      gap1 >= 210,
+      `expected first retry to honor Retry-After (250ms), saw gap=${gap1}ms`,
+    );
+    assert.ok(
+      gap2 >= 130,
+      `expected second retry to honor exponential backoff (2*80ms=160ms), saw gap=${gap2}ms`,
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport healthy HTTP 200 immediately re-enables previously failed queued segments before final drain", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 40s -> 3 chunks (offsets 0, 17000, 34000)
+  const env = createFakeAudioEnv(40);
+  const journal = createSegmentJournal(null);
+
+  try {
+    let chunkIdx = 0;
+    let chunk0PostCount = 0;
+    let chunk0SavedBeforeChunk2 = false;
+    let chunk2Transcribed = false;
+    let resolveChunk0Saved;
+    const chunk0SavedPromise = new Promise((resolve) => {
+      resolveChunk0Saved = resolve;
+    });
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-healthy-reset", title: "Healthy Reset" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        if (idx === 1) {
+          // Wait long enough for chunk 0 to hit maxAttempts=2 during the outage
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (idx === 2) {
+          // Hold chunk 2 open so we can prove chunk 0 is re-enabled and saved BEFORE final drain
+          await Promise.race([
+            chunk0SavedPromise,
+            new Promise((r) => setTimeout(r, 500)),
+          ]);
+          chunk2Transcribed = true;
+        }
+        return new Response(
+          JSON.stringify({ text: `Recovery chunk ${idx + 1}.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-healthy-reset/segments") {
+        const payload = JSON.parse(init.body);
+        const offsets = payload.segments.map((s) => s.offset_ms);
+        if (offsets.includes(0) && chunk0PostCount < 2) {
+          chunk0PostCount++;
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (offsets.includes(0)) {
+          if (!chunk2Transcribed) {
+            chunk0SavedBeforeChunk2 = true;
+          }
+          resolveChunk0Saved();
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Healthy Reset",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 2,
+        baseDelayMs: 10,
+        maxDelayMs: 15,
+        flushIntervalMs: 60_000,
+      },
+    });
+
+    assert.equal(chunk0PostCount, 2, "chunk 0 should exhaust initial 2 attempts");
+    assert.equal(
+      chunk0SavedBeforeChunk2,
+      true,
+      "healthy HTTP 200 on chunk 1 must immediately re-enable and persist chunk 0 before final drain",
+    );
+    assert.equal(result.savedSegments, 3);
+    assert.equal(result.queuedSegments, 0);
+    assert.equal(result.unpersistedSegments ?? 0, 0);
+    assert.deepEqual(
+      await journal.listPendingForClassroom("cls-healthy-reset"),
+      [],
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport cancels immediately when AbortSignal fires during drain cooldown sleep", async () => {
+  const { runRecordsMediaImport } = await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  const env = createFakeAudioEnv(2);
+  const controller = new AbortController();
+
+  try {
+    let postCount = 0;
+    let first503At = 0;
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-abort-cooldown", title: "Abort Cooldown" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        return new Response(
+          JSON.stringify({ text: "Abort during long Retry-After cooldown." }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-abort-cooldown/segments") {
+        postCount++;
+        first503At = Date.now();
+        setTimeout(() => controller.abort(), 30);
+        return new Response(JSON.stringify({ error: "offline" }), {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "10",
+          },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Abort Cooldown",
+      settings: baseImportSettings,
+      signal: controller.signal,
+      onProgress: () => {},
+      saveRetry: {
+        maxAttempts: 4,
+        baseDelayMs: 5000,
+        maxDelayMs: 5000,
+        flushIntervalMs: 60_000,
+      },
+    });
+    const elapsed = Date.now() - first503At;
+
+    assert.equal(result.phase, "cancelled");
+    assert.equal(result.cancelled, true);
+    assert.equal(postCount, 1);
+    assert.ok(
+      elapsed < 500,
+      `expected immediate cancellation during 10s cooldown sleep, took ${elapsed}ms`,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    env.restore();
   }
 });

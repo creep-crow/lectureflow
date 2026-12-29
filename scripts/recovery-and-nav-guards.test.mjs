@@ -816,6 +816,7 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "@/lib/fast-translation"', `from ${JSON.stringify(fastTranslationUrl)}`],
       ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportUrl)}`],
       ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
+      ['from "@/lib/retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
       ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueUrl)}`],
       ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalUrl)}`],
       ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncUrl)}`],
