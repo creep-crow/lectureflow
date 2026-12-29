@@ -5733,3 +5733,694 @@ test("measureMediaBlobDurationMs resolves stream-style WebM Infinity duration vi
     globalThis.AudioContext = origAudioContext;
   }
 });
+
+test("atomic live session allocation recovers from transient IndexedDB and getAudioMetadata failures without WebM header corruption", async () => {
+  const { audioStore, recorder, timeline } = await loadAudioModules();
+
+  const EBML_MAGIC = [0x1a, 0x45, 0xdf, 0xa3];
+  const makeWebmBlob = (tag) => {
+    const payload = Buffer.from(tag, "utf8");
+    const bytes = new Uint8Array(EBML_MAGIC.length + payload.length);
+    bytes.set(EBML_MAGIC, 0);
+    bytes.set(payload, EBML_MAGIC.length);
+    return new Blob([bytes], { type: "audio/webm;codecs=opus" });
+  };
+  const countEbmlHeaders = async (blob) => {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let count = 0;
+    for (let i = 0; i <= buf.length - EBML_MAGIC.length; i += 1) {
+      if (
+        buf[i] === EBML_MAGIC[0] &&
+        buf[i + 1] === EBML_MAGIC[1] &&
+        buf[i + 2] === EBML_MAGIC[2] &&
+        buf[i + 3] === EBML_MAGIC[3]
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  class DeterministicWebmRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: makeWebmBlob(this.stream.id) });
+      this.onstop?.();
+    }
+  }
+
+  // 1. IndexedDB store (createClassroomAudioStore): transient IDB open error on resume
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const idbStore = audioStore.createClassroomAudioStore({
+    indexedDB: fakeIdb.factory,
+    dbName: "lectureflow-atomic-resume-idb",
+  });
+  const classroomId = "cls-repro-idb";
+  let wallMs = 1_000;
+  const warningsIdb = [];
+
+  const rec0 = new recorder.LiveAudioRecorder({
+    classroomId,
+    store: idbStore,
+    recorderCtor: DeterministicWebmRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+    onWarning: (msg) => warningsIdb.push(msg),
+  });
+  await rec0.attachStream({ id: "session-0-webm" }, 0);
+  wallMs = 11_000;
+  await rec0.stop();
+
+  // Simulate transient IndexedDB read failure on first resume init attempt
+  fakeIdb.closeLatest();
+  let idbOpenCallsOnResume = 0;
+  const origOpen = fakeIdb.factory.open.bind(fakeIdb.factory);
+  fakeIdb.factory.open = (...args) => {
+    idbOpenCallsOnResume += 1;
+    if (idbOpenCallsOnResume === 1) {
+      const req = {
+        result: null,
+        error: Object.assign(new Error("Transient IDB read error"), {
+          name: "UnknownError",
+        }),
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => req.onerror?.({ target: req }));
+      return req;
+    }
+    return origOpen(...args);
+  };
+
+  wallMs = 15_000;
+  const rec1 = new recorder.LiveAudioRecorder({
+    classroomId,
+    store: idbStore,
+    recorderCtor: DeterministicWebmRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+    onWarning: (msg) => warningsIdb.push(msg),
+  });
+  await rec1.attachStream({ id: "session-1-webm" }, 15_000);
+  wallMs = 20_000;
+  await rec1.stop();
+
+  assert.equal(warningsIdb.length, 0);
+  assert.ok(idbOpenCallsOnResume >= 2, "must retry transient IndexedDB init failure");
+  const loadedIdb = await idbStore.getClassroomAudio(classroomId);
+  assert.ok(loadedIdb);
+  assert.equal(loadedIdb.sessions.length, 2);
+  assert.equal(loadedIdb.meta.durationMs, 15_000);
+  assert.equal(await countEbmlHeaders(loadedIdb.sessions[0].blob), 1);
+  assert.equal(await countEbmlHeaders(loadedIdb.sessions[1].blob), 1);
+  const posIdb = timeline.timelineMsToPlaybackPosition(
+    17_000,
+    loadedIdb.meta.timelineSegments,
+  );
+  assert.equal(posIdb.sessionIndex, 1);
+  assert.equal(posIdb.sessionOffsetMs, 2_000);
+  assert.equal(posIdb.virtualAudioMs, 12_000);
+  idbStore.close();
+
+  // 2. Memory store (createMemoryAudioStore): transient throwing getAudioMetadata AND swallowed-null getAudioMetadata
+  for (const mode of ["throw", "swallowed-null"]) {
+    const baseMem = audioStore.createMemoryAudioStore();
+    const memClassroom = `cls-repro-mem-${mode}`;
+    wallMs = 1_000;
+
+    const mRec0 = new recorder.LiveAudioRecorder({
+      classroomId: memClassroom,
+      store: baseMem,
+      recorderCtor: DeterministicWebmRecorder,
+      retryDelayMs: 5,
+      now: () => wallMs,
+    });
+    await mRec0.attachStream({ id: "mem-session-0" }, 0);
+    wallMs = 11_000;
+    await mRec0.stop();
+
+    let metaAttempts = 0;
+    const flakyMemStore = {
+      ...baseMem,
+      async getAudioMetadata(id) {
+        metaAttempts += 1;
+        if (metaAttempts === 1) {
+          if (mode === "throw") {
+            throw new Error("Transient metadata read failure");
+          }
+          return null;
+        }
+        return baseMem.getAudioMetadata(id);
+      },
+    };
+
+    const memWarnings = [];
+    wallMs = 15_000;
+    const mRec1 = new recorder.LiveAudioRecorder({
+      classroomId: memClassroom,
+      store: flakyMemStore,
+      recorderCtor: DeterministicWebmRecorder,
+      retryDelayMs: 5,
+      now: () => wallMs,
+      onWarning: (msg) => memWarnings.push(msg),
+    });
+    await mRec1.attachStream({ id: "mem-session-1" }, 15_000);
+    wallMs = 20_000;
+    await mRec1.stop();
+
+    assert.equal(memWarnings.length, 0);
+    if (mode === "throw") {
+      assert.equal(metaAttempts, 2, "must retry transient getAudioMetadata rejection");
+    }
+    const loadedMem = await baseMem.getClassroomAudio(memClassroom);
+    assert.ok(loadedMem);
+    assert.equal(loadedMem.sessions.length, 2);
+    assert.equal(loadedMem.meta.durationMs, 15_000);
+    assert.equal(await countEbmlHeaders(loadedMem.sessions[0].blob), 1);
+    assert.equal(await countEbmlHeaders(loadedMem.sessions[1].blob), 1);
+    const posMem = timeline.timelineMsToPlaybackPosition(
+      17_000,
+      loadedMem.meta.timelineSegments,
+    );
+    assert.equal(posMem.sessionIndex, 1);
+    assert.equal(posMem.sessionOffsetMs, 2_000);
+    assert.equal(posMem.virtualAudioMs, 12_000);
+  }
+});
+
+test("persistent IndexedDB or metadata failures during resume fail closed with onWarning and leave Session 0 intact", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  let constructedRecorders = 0;
+  class CountingMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      constructedRecorders += 1;
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob([`chunk-${this.stream.id}`], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  // 1. IndexedDB store (createClassroomAudioStore)
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const idbStore = audioStore.createClassroomAudioStore({
+    indexedDB: fakeIdb.factory,
+    dbName: "lectureflow-persistent-fail-idb",
+  });
+  let wallMs = 1_000;
+  const rec0 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-persist-idb",
+    store: idbStore,
+    recorderCtor: CountingMediaRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+  });
+  await rec0.attachStream({ id: "s0" }, 0);
+  wallMs = 11_000;
+  await rec0.stop();
+  assert.equal(constructedRecorders, 1);
+
+  // Inject persistent IndexedDB failure on resume
+  fakeIdb.closeLatest();
+  fakeIdb.setOpenAsyncError(new Error("IndexedDB locked permanently"));
+
+  const idbWarnings = [];
+  wallMs = 15_000;
+  const rec1 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-persist-idb",
+    store: idbStore,
+    recorderCtor: CountingMediaRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+    onWarning: (msg) => idbWarnings.push(msg),
+  });
+  await rec1.attachStream({ id: "s1-should-not-record" }, 15_000);
+  await rec1.stop();
+
+  assert.equal(idbWarnings.length, 1);
+  assert.match(idbWarnings[0], /IndexedDB locked permanently/);
+  assert.equal(
+    constructedRecorders,
+    1,
+    "must fail closed without creating MediaRecorder when init fails persistently",
+  );
+
+  // Restore IndexedDB and verify Session 0 is completely intact
+  fakeIdb.setOpenOk();
+  const intactIdb = await idbStore.getClassroomAudio("cls-persist-idb");
+  assert.ok(intactIdb);
+  assert.equal(intactIdb.sessions.length, 1);
+  assert.equal(intactIdb.meta.durationMs, 10_000);
+  assert.equal(await intactIdb.sessions[0].blob.text(), "chunk-s0");
+  idbStore.close();
+
+  // 2. Memory store (createMemoryAudioStore)
+  constructedRecorders = 0;
+  const baseMem = audioStore.createMemoryAudioStore();
+  wallMs = 1_000;
+  const mRec0 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-persist-mem",
+    store: baseMem,
+    recorderCtor: CountingMediaRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+  });
+  await mRec0.attachStream({ id: "mem-s0" }, 0);
+  wallMs = 11_000;
+  await mRec0.stop();
+  assert.equal(constructedRecorders, 1);
+
+  let memReadAttempts = 0;
+  const brokenMemStore = {
+    ...baseMem,
+    async getAudioMetadata() {
+      memReadAttempts += 1;
+      throw new Error("Persistent storage read failure");
+    },
+  };
+  const memWarnings = [];
+  wallMs = 15_000;
+  const mRec1 = new recorder.LiveAudioRecorder({
+    classroomId: "cls-persist-mem",
+    store: brokenMemStore,
+    recorderCtor: CountingMediaRecorder,
+    retryDelayMs: 5,
+    now: () => wallMs,
+    onWarning: (msg) => memWarnings.push(msg),
+  });
+  await mRec1.attachStream({ id: "mem-s1-should-not-record" }, 15_000);
+  await mRec1.stop();
+
+  assert.equal(memReadAttempts, recorder.MAX_INIT_READ_ATTEMPTS);
+  assert.equal(memWarnings.length, 1);
+  assert.match(memWarnings[0], /Persistent storage read failure/);
+  assert.equal(constructedRecorders, 1);
+
+  const intactMem = await baseMem.getClassroomAudio("cls-persist-mem");
+  assert.ok(intactMem);
+  assert.equal(intactMem.sessions.length, 1);
+  assert.equal(intactMem.meta.durationMs, 10_000);
+  assert.equal(await intactMem.sessions[0].blob.text(), "chunk-mem-s0");
+});
+
+test("both createClassroomAudioStore and createMemoryAudioStore enforce strict metadata reads and reject colliding or stale live session writes", async () => {
+  const { audioStore } = await loadAudioModules();
+
+  const makeStores = () => {
+    const fakeIdb = createPersistentFakeIndexedDB();
+    return [
+      {
+        label: "IndexedDB store",
+        store: audioStore.createClassroomAudioStore({
+          indexedDB: fakeIdb.factory,
+          dbName: "lectureflow-collision-idb",
+        }),
+        failReads: () => {
+          fakeIdb.closeLatest();
+          fakeIdb.setOpenAsyncError(new Error("IDB read failure"));
+        },
+        restoreReads: () => fakeIdb.setOpenOk(),
+      },
+      {
+        label: "Memory store",
+        store: audioStore.createMemoryAudioStore(),
+        failReads: null,
+        restoreReads: null,
+      },
+    ];
+  };
+
+  for (const { label, store, failReads, restoreReads } of makeStores()) {
+    const classroomId = `cls-collision-${label}`;
+
+    // Empty classroom strict read returns { ok: true, meta: null }
+    const emptyRead = await store.readAudioMetadata(classroomId);
+    assert.deepEqual(emptyRead, { ok: true, meta: null }, label);
+
+    // Open session 0 with store-issued handle and write chunk 0
+    const handle0 = store.openLiveSession(classroomId);
+    const w0 = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["session-0-chunk"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 10_000,
+      audioStartMs: 0,
+      durationMs: 10_000,
+    });
+    assert.equal(w0.ok, true, label);
+    assert.equal(w0.sessionIndex, 0, label);
+    assert.equal(w0.audioStartMs, 0, label);
+
+    // Unknown token is rejected with conflict
+    const unknownRes = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: "forged-token",
+      blob: new Blob(["bad"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 15_000,
+      timelineEndMs: 20_000,
+      audioStartMs: 0,
+      durationMs: 5_000,
+    });
+    assert.equal(unknownRes.ok, false, label);
+    assert.equal(unknownRes.reason, "conflict", label);
+
+    // Wrong classroomId for valid token is rejected with conflict
+    const wrongClassRes = await store.appendLiveChunk({
+      classroomId: "other-classroom",
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["bad"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 10_000,
+      timelineEndMs: 12_000,
+      audioStartMs: 10_000,
+      durationMs: 2_000,
+    });
+    assert.equal(wrongClassRes.ok, false, label);
+    assert.equal(wrongClassRes.reason, "conflict", label);
+
+    // Untokened colliding write targeting sessionIndex 0 is rejected
+    const untokenedCollision = await store.appendLiveChunk({
+      classroomId,
+      sessionIndex: 0,
+      blob: new Blob(["colliding-s0"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 15_000,
+      timelineEndMs: 20_000,
+      audioStartMs: 0,
+      durationMs: 5_000,
+    });
+    assert.equal(untokenedCollision.ok, false, label);
+    assert.equal(untokenedCollision.reason, "conflict", label);
+
+    // Close handle0, then stale write on handle0 is rejected
+    store.closeLiveSession(handle0);
+    const closedRes = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["late-s0"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 12_000,
+      audioStartMs: 0,
+      durationMs: 12_000,
+    });
+    assert.equal(closedRes.ok, false, label);
+    assert.equal(closedRes.reason, "conflict", label);
+
+    // Open handle1 -> atomically allocates sessionIndex 1 and audioStartMs 10000
+    const handle1 = store.openLiveSession(classroomId);
+    const w1 = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle1.sessionToken,
+      blob: new Blob(["session-1-chunk"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 15_000,
+      timelineEndMs: 20_000,
+      audioStartMs: 0, // Even if caller passed 0, store shifts atomically to 10_000
+      durationMs: 5_000,
+    });
+    assert.equal(w1.ok, true, label);
+    assert.equal(w1.sessionIndex, 1, label);
+    assert.equal(w1.audioStartMs, 10_000, label);
+    store.closeLiveSession(handle1);
+
+    // Also test untokened colliding reset on a classroom seeded without tokens
+    const rawClassroom = `cls-raw-collision-${label}`;
+    const rawSeed = await store.appendLiveChunk({
+      classroomId: rawClassroom,
+      sessionIndex: 0,
+      blob: new Blob(["raw-s0"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 10_000,
+      audioStartMs: 0,
+      durationMs: 10_000,
+    });
+    assert.equal(rawSeed.ok, true, label);
+    const rawCollide = await store.appendLiveChunk({
+      classroomId: rawClassroom,
+      sessionIndex: 0,
+      blob: new Blob(["raw-collide"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 15_000,
+      timelineEndMs: 20_000,
+      audioStartMs: 0,
+      durationMs: 5_000,
+    });
+    assert.equal(rawCollide.ok, false, label);
+    assert.equal(rawCollide.reason, "conflict", label);
+
+    // Strict read distinguishes error from empty while getAudioMetadata stays safe (returns null)
+    if (failReads && restoreReads) {
+      failReads();
+      const errRead = await store.readAudioMetadata(classroomId);
+      assert.equal(errRead.ok, false, label);
+      assert.equal(errRead.reason, "error", label);
+      assert.equal(await store.getAudioMetadata(classroomId), null, label);
+      restoreReads();
+    }
+
+    const loaded = await store.getClassroomAudio(classroomId);
+    assert.ok(loaded, label);
+    assert.equal(loaded.sessions.length, 2, label);
+    assert.equal(loaded.meta.durationMs, 15_000, label);
+    assert.equal(await loaded.sessions[0].blob.text(), "session-0-chunk", label);
+    assert.equal(await loaded.sessions[1].blob.text(), "session-1-chunk", label);
+    store.close();
+  }
+});
+
+test("mid-session pause() and resume() with classroom timeline jump appends cleanly to the same store-allocated session", async () => {
+  const { audioStore, recorder, timeline } = await loadAudioModules();
+
+  const instances = [];
+  class PausableMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    pause() {
+      this.state = "paused";
+    }
+    resume() {
+      this.state = "recording";
+    }
+    emitChunk(label) {
+      this.ondataavailable?.({
+        data: new Blob([label], { type: this.mimeType }),
+      });
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob(["|tail"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const stores = [
+    audioStore.createClassroomAudioStore({
+      indexedDB: fakeIdb.factory,
+      dbName: "lectureflow-mid-pause-idb",
+    }),
+    audioStore.createMemoryAudioStore(),
+  ];
+
+  for (const [idx, store] of stores.entries()) {
+    const classroomId = `cls-mid-pause-${idx}`;
+    const warnings = [];
+    let wallMs = 1_000;
+    const live = new recorder.LiveAudioRecorder({
+      classroomId,
+      store,
+      recorderCtor: PausableMediaRecorder,
+      retryDelayMs: 5,
+      now: () => wallMs,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    await live.attachStream({ id: `mic-${idx}` }, 0);
+    const rec = instances[instances.length - 1];
+
+    // Record 3s (timeline 0..3000), emit first chunk
+    wallMs = 4_000;
+    rec.emitChunk("part1");
+
+    // Mid-session pause at 3000ms and resume with timeline jump to 10000ms
+    live.pause(3_000);
+    wallMs = 11_000;
+    live.resume(10_000);
+
+    // Record 4s (timeline 10000..14000), emit second chunk
+    wallMs = 15_000;
+    rec.emitChunk("|part2");
+
+    // Second mid-session pause and resume with timeline jump to 20000ms
+    live.pause(14_000);
+    wallMs = 21_000;
+    live.resume(20_000);
+
+    // Record 2s (timeline 20000..22000) and stop
+    wallMs = 23_000;
+    await live.stop();
+
+    assert.equal(warnings.length, 0);
+    const loaded = await store.getClassroomAudio(classroomId);
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 1);
+    assert.equal(loaded.sessions[0].sessionIndex, 0);
+    assert.equal(await loaded.sessions[0].blob.text(), "part1|part2|tail");
+    assert.equal(loaded.meta.durationMs, 9_000);
+    assert.equal(loaded.meta.timelineSegments.length, 3);
+    assert.deepEqual(
+      loaded.meta.timelineSegments.map((s) => ({
+        sessionIndex: s.sessionIndex,
+        timelineStartMs: s.timelineStartMs,
+        audioStartMs: s.audioStartMs,
+        durationMs: s.durationMs,
+      })),
+      [
+        { sessionIndex: 0, timelineStartMs: 0, audioStartMs: 0, durationMs: 3_000 },
+        { sessionIndex: 0, timelineStartMs: 10_000, audioStartMs: 3_000, durationMs: 4_000 },
+        { sessionIndex: 0, timelineStartMs: 20_000, audioStartMs: 7_000, durationMs: 2_000 },
+      ],
+    );
+
+    const posMid = timeline.timelineMsToPlaybackPosition(
+      12_000,
+      loaded.meta.timelineSegments,
+    );
+    assert.equal(posMid.sessionIndex, 0);
+    assert.equal(posMid.sessionOffsetMs, 5_000);
+
+    const posEnd = timeline.timelineMsToPlaybackPosition(
+      21_000,
+      loaded.meta.timelineSegments,
+    );
+    assert.equal(posEnd.sessionIndex, 0);
+    assert.equal(posEnd.sessionOffsetMs, 8_000);
+
+    store.close();
+  }
+});
+
+test("readAudioMetadataWithRetry and hooks/use-classroom.ts retry transient metadata errors before computing resume timeline", async () => {
+  const { audioStore, timeline } = await loadAudioModules();
+
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const store = audioStore.createClassroomAudioStore({
+    indexedDB: fakeIdb.factory,
+    dbName: "lectureflow-resume-retry-idb",
+  });
+  const classroomId = "cls-resume-retry";
+  const handle = store.openLiveSession(classroomId);
+  await store.appendLiveChunk({
+    classroomId,
+    sessionToken: handle.sessionToken,
+    blob: new Blob(["session-0"], { type: "audio/webm" }),
+    mimeType: "audio/webm",
+    timelineStartMs: 0,
+    timelineEndMs: 10_000,
+    audioStartMs: 0,
+    durationMs: 10_000,
+  });
+  store.closeLiveSession(handle);
+
+  fakeIdb.closeLatest();
+  let openAttempts = 0;
+  const origOpen = fakeIdb.factory.open.bind(fakeIdb.factory);
+  fakeIdb.factory.open = (...args) => {
+    openAttempts += 1;
+    if (openAttempts === 1) {
+      const req = {
+        result: null,
+        error: new Error("Transient IDB hiccup"),
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => req.onerror?.({ target: req }));
+      return req;
+    }
+    return origOpen(...args);
+  };
+
+  const retryResult = await audioStore.readAudioMetadataWithRetry(
+    store,
+    classroomId,
+    { maxAttempts: 3, retryDelayMs: 5 },
+  );
+  assert.equal(retryResult.ok, true);
+  assert.ok(retryResult.meta);
+  assert.equal(
+    timeline.retainedAudioTimelineEndMs(retryResult.meta.timelineSegments),
+    10_000,
+  );
+  assert.equal(openAttempts, 2);
+  store.close();
+
+  const source = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    source,
+    /async function readRetainedAudioTimelineEndMs\(/,
+    "hooks/use-classroom.ts must retry transient metadata read errors before computing resumeBase",
+  );
+  assert.match(
+    source,
+    /const retainedAudioEndMs = !fresh\s*\?\s*await readRetainedAudioTimelineEndMs\(/,
+    "hooks/use-classroom.ts start() must use readRetainedAudioTimelineEndMs on resume",
+  );
+});
+
