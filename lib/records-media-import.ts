@@ -473,10 +473,15 @@ export async function runRecordsMediaImport(
         }
       };
 
+      let flushRequestedDuringActive = false;
       const flushOnce = async (options?: {
         bypassCooldown?: boolean;
       }): Promise<FlushOnceResult> => {
-        if (activeFlush) return activeFlush;
+        if (activeFlush) {
+          flushRequestedDuringActive = true;
+          return activeFlush;
+        }
+        flushRequestedDuringActive = false;
         if (!saveQueue.size || signal.aborted) {
           return { ok: true, progressed: false };
         }
@@ -708,15 +713,21 @@ export async function runRecordsMediaImport(
           } finally {
             clearAckPhaseHandoff();
             activeFlush = null;
+            const shouldScheduleFollowUp =
+              shouldScheduleRecoveryFlush || flushRequestedDuringActive;
+            flushRequestedDuringActive = false;
             if (
-              shouldScheduleRecoveryFlush &&
+              shouldScheduleFollowUp &&
               !finished &&
               !signal.aborted &&
               saveQueue.size > 0 &&
-              hasRetryableItems() &&
-              !isCooldownActive()
+              hasRetryableItems()
             ) {
-              scheduleCooldownWakeup(0);
+              if (isCooldownActive()) {
+                scheduleCooldownWakeup();
+              } else {
+                scheduleCooldownWakeup(0);
+              }
             }
           }
         })();

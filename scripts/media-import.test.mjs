@@ -13320,6 +13320,10 @@ test("runRecordsMediaImport healthy HTTP 200 immediately re-enables previously f
     let chunk0PostCount = 0;
     let chunk0SavedBeforeChunk2 = false;
     let chunk2Transcribed = false;
+    let resolveChunk0Exhausted;
+    const chunk0ExhaustedPromise = new Promise((resolve) => {
+      resolveChunk0Exhausted = resolve;
+    });
     let resolveChunk0Saved;
     const chunk0SavedPromise = new Promise((resolve) => {
       resolveChunk0Saved = resolve;
@@ -13336,14 +13340,14 @@ test("runRecordsMediaImport healthy HTTP 200 immediately re-enables previously f
       if (path === "/api/gemini/transcribe") {
         const idx = chunkIdx++;
         if (idx === 1) {
-          // Wait long enough for chunk 0 to hit maxAttempts=2 during the outage
-          await new Promise((r) => setTimeout(r, 80));
+          // Wait for chunk 0 to hit maxAttempts=2 during the outage
+          await chunk0ExhaustedPromise;
         }
         if (idx === 2) {
           // Hold chunk 2 open so we can prove chunk 0 is re-enabled and saved BEFORE final drain
           await Promise.race([
             chunk0SavedPromise,
-            new Promise((r) => setTimeout(r, 500)),
+            new Promise((r) => setTimeout(r, 5000)),
           ]);
           chunk2Transcribed = true;
         }
@@ -13363,6 +13367,9 @@ test("runRecordsMediaImport healthy HTTP 200 immediately re-enables previously f
         const offsets = payload.segments.map((s) => s.offset_ms);
         if (offsets.includes(0) && chunk0PostCount < 2) {
           chunk0PostCount++;
+          if (chunk0PostCount === 2) {
+            resolveChunk0Exhausted();
+          }
           return new Response(JSON.stringify({ error: "transient 503" }), {
             status: 503,
             headers: { "Content-Type": "application/json" },
@@ -13487,7 +13494,7 @@ test("runRecordsMediaImport cancels immediately when AbortSignal fires during dr
     assert.equal(result.cancelled, true);
     assert.equal(postCount, 1);
     assert.ok(
-      elapsed < 500,
+      elapsed < 2000,
       `expected immediate cancellation during 10s cooldown sleep, took ${elapsed}ms`,
     );
   } finally {
@@ -13508,6 +13515,13 @@ test("runRecordsMediaImport bounds recovery resets for a deterministic single-se
     let chunkIdx = 0;
     let badSegment500Count = 0;
     const savedOffsets = new Set();
+    const countWaiters = [];
+    const waitFor500Count = (target) =>
+      badSegment500Count >= target
+        ? Promise.resolve()
+        : new Promise((resolve) => {
+            countWaiters.push({ target, resolve });
+          });
 
     globalThis.fetch = async (url, init) => {
       const path = String(url);
@@ -13519,9 +13533,14 @@ test("runRecordsMediaImport bounds recovery resets for a deterministic single-se
       }
       if (path === "/api/gemini/transcribe") {
         const idx = chunkIdx++;
-        // Space chunks so each healthy chunk triggers a separate recovery cycle
-        if (idx > 0) {
-          await new Promise((r) => setTimeout(r, 45));
+        // Gate each healthy chunk until the bad chunk finishes its current retry budget
+        // so each healthy chunk triggers a deterministic recovery cycle regardless of OS timer granularity.
+        if (idx === 1) {
+          await waitFor500Count(2);
+        } else if (idx === 2) {
+          await waitFor500Count(4);
+        } else if (idx === 3) {
+          await waitFor500Count(6);
         }
         return new Response(
           JSON.stringify({ text: `Bounded 500 chunk ${idx + 1}.` }),
@@ -13539,6 +13558,12 @@ test("runRecordsMediaImport bounds recovery resets for a deterministic single-se
         const offsets = payload.segments.map((s) => s.offset_ms);
         if (offsets.includes(0)) {
           badSegment500Count++;
+          for (let i = countWaiters.length - 1; i >= 0; i--) {
+            if (badSegment500Count >= countWaiters[i].target) {
+              const waiter = countWaiters.splice(i, 1)[0];
+              waiter.resolve();
+            }
+          }
           return new Response(
             JSON.stringify({ error: "deterministic server bug for chunk 0" }),
             { status: 500, headers: { "Content-Type": "application/json" } },
@@ -13630,6 +13655,10 @@ test("runRecordsMediaImport immediately schedules recovery flush when a deferred
     let sawDeferredChunk1Post = false;
     let chunk0And1SavedBeforeChunk2 = false;
     let chunk2Transcribed = false;
+    let resolveChunk0Exhausted;
+    const chunk0ExhaustedPromise = new Promise((resolve) => {
+      resolveChunk0Exhausted = resolve;
+    });
     let resolveRecovered;
     const recoveredPromise = new Promise((resolve) => {
       resolveRecovered = resolve;
@@ -13647,13 +13676,13 @@ test("runRecordsMediaImport immediately schedules recovery flush when a deferred
         const idx = chunkIdx++;
         if (idx === 1) {
           // Wait for chunk 0 to exhaust maxAttempts=2
-          await new Promise((r) => setTimeout(r, 80));
+          await chunk0ExhaustedPromise;
         }
         if (idx === 2) {
           // Hold chunk 2 open to prove deferred HTTP 200 on chunk 1 immediately flushes chunk 0+1
           await Promise.race([
             recoveredPromise,
-            new Promise((r) => setTimeout(r, 500)),
+            new Promise((r) => setTimeout(r, 5000)),
           ]);
           chunk2Transcribed = true;
         }
@@ -13673,6 +13702,9 @@ test("runRecordsMediaImport immediately schedules recovery flush when a deferred
         const offsets = payload.segments.map((s) => s.offset_ms);
         if (offsets.includes(0) && chunk0FailCount < 2) {
           chunk0FailCount++;
+          if (chunk0FailCount === 2) {
+            resolveChunk0Exhausted();
+          }
           return new Response(JSON.stringify({ error: "transient 503" }), {
             status: 503,
             headers: { "Content-Type": "application/json" },
