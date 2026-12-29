@@ -1,6 +1,8 @@
 import type { Segment } from "./classroom-types";
 import {
   isClosedConnectionError,
+  isPermanentStorageError,
+  isQuotaExceededError,
   requestToPromise,
   transactionDone,
 } from "./idb-helpers";
@@ -140,6 +142,14 @@ const PENDING_SPEAKER_STORE = "pending_speaker";
 const PENDING_BOOKMARK_STORE = "pending_bookmark";
 const QUARANTINE_STORE = "quarantine";
 const CLASSROOM_INDEX = "by_classroom";
+const INITIAL_REOPEN_COOLDOWN_MS = 1_000;
+const MAX_REOPEN_COOLDOWN_MS = 10_000;
+
+export type SegmentJournalOptions = {
+  now?: () => number;
+  initialCooldownMs?: number;
+  maxCooldownMs?: number;
+};
 
 export function journalKey(classroomId: string, segmentId: string): string {
   return `${classroomId}:${segmentId}`;
@@ -513,21 +523,225 @@ export interface SegmentJournal {
   close(): void;
 }
 
+type DirtyPendingOp =
+  | { kind: "put"; classroomId: string }
+  | { kind: "delete"; classroomId: string; version: number };
+
+type DirtyPendingSpeakerOp =
+  | { kind: "put"; classroomId: string }
+  | { kind: "delete"; classroomId: string; token?: number };
+
+type DirtyPendingBookmarkOp =
+  | { kind: "put"; classroomId: string }
+  | { kind: "delete"; classroomId: string; token?: number };
+
+type DirtyQuarantineOp =
+  | { kind: "put"; classroomId: string }
+  | { kind: "delete"; classroomId: string };
+
+type DirtyClassroomQuarantine = {
+  status: number;
+  reason: string;
+  quarantinedAt: number;
+};
+
 export function createSegmentJournal(
   idbFactory?: IDBFactory | null,
+  options?: SegmentJournalOptions,
 ): SegmentJournal {
   const memoryPending = new Map<string, PendingJournalEntry>();
   const memoryPendingSpeaker = new Map<string, PendingSpeakerEntry>();
   const memoryPendingBookmark = new Map<string, PendingBookmarkEntry>();
   const memoryQuarantine = new Map<string, QuarantinedSegment>();
+  const dirtyPending = new Map<string, DirtyPendingOp>();
+  const dirtyPendingSpeaker = new Map<string, DirtyPendingSpeakerOp>();
+  const dirtyPendingBookmark = new Map<string, DirtyPendingBookmarkOp>();
+  const dirtyQuarantine = new Map<string, DirtyQuarantineOp>();
+  const dirtyClassroomQuarantines = new Map<string, DirtyClassroomQuarantine>();
+  const dirtyClassroomBookmarkClears = new Map<string, number>();
   const keyChains = new Map<
     string,
     { classroomId: string; tail: Promise<void> }
   >();
   const classroomBarriers = new Map<string, Promise<void>>();
+  const backfillInFlight = new Map<string, Promise<void>>();
+  const getNow = options?.now ?? (() => Date.now());
+  const initialCooldownMs = Math.max(
+    0,
+    options?.initialCooldownMs ?? INITIAL_REOPEN_COOLDOWN_MS,
+  );
+  const maxCooldownMs = Math.max(
+    initialCooldownMs,
+    options?.maxCooldownMs ?? MAX_REOPEN_COOLDOWN_MS,
+  );
   let dbPromise: Promise<IDBDatabase | null> | null = null;
-  let disabled = false;
+  let permanentlyDisabled = false;
   let closed = false;
+  let consecutiveTransientFailures = 0;
+  let reopenNotBefore = 0;
+
+  const isInCooldown = (): boolean =>
+    reopenNotBefore > 0 && getNow() < reopenNotBefore;
+
+  const enterDegradedCooldown = () => {
+    if (permanentlyDisabled || closed) return;
+    const delayMs = Math.min(
+      maxCooldownMs,
+      initialCooldownMs * 2 ** consecutiveTransientFailures,
+    );
+    consecutiveTransientFailures = Math.min(
+      consecutiveTransientFailures + 1,
+      10,
+    );
+    reopenNotBefore = getNow() + delayMs;
+  };
+
+  const resetDegradedCooldown = () => {
+    consecutiveTransientFailures = 0;
+    reopenNotBefore = 0;
+  };
+
+  const canTrackDirty = (): boolean => !permanentlyDisabled && !closed;
+
+  const markDirtyPendingPut = (key: string, classroomId: string) => {
+    if (!canTrackDirty()) return;
+    dirtyPending.set(key, { kind: "put", classroomId });
+  };
+
+  const markDirtyPendingDelete = (
+    key: string,
+    classroomId: string,
+    version: number,
+  ) => {
+    if (!canTrackDirty()) return;
+    const existing = dirtyPending.get(key);
+    if (existing?.kind === "delete" && existing.version > version) {
+      return;
+    }
+    dirtyPending.set(key, { kind: "delete", classroomId, version });
+  };
+
+  const markDirtyPendingSpeakerPut = (key: string, classroomId: string) => {
+    if (!canTrackDirty()) return;
+    dirtyPendingSpeaker.set(key, { kind: "put", classroomId });
+  };
+
+  const markDirtyPendingSpeakerDelete = (
+    key: string,
+    classroomId: string,
+    token?: number,
+  ) => {
+    if (!canTrackDirty()) return;
+    const existing = dirtyPendingSpeaker.get(key);
+    if (
+      existing?.kind === "delete" &&
+      token !== undefined &&
+      (existing.token === undefined || existing.token > token)
+    ) {
+      return;
+    }
+    dirtyPendingSpeaker.set(key, { kind: "delete", classroomId, token });
+  };
+
+  const markDirtyPendingBookmarkPut = (key: string, classroomId: string) => {
+    if (!canTrackDirty()) return;
+    dirtyPendingBookmark.set(key, { kind: "put", classroomId });
+  };
+
+  const markDirtyPendingBookmarkDelete = (
+    key: string,
+    classroomId: string,
+    token?: number,
+  ) => {
+    if (!canTrackDirty()) return;
+    const existing = dirtyPendingBookmark.get(key);
+    if (
+      existing?.kind === "delete" &&
+      token !== undefined &&
+      (existing.token === undefined || existing.token > token)
+    ) {
+      return;
+    }
+    dirtyPendingBookmark.set(key, { kind: "delete", classroomId, token });
+  };
+
+  const markDirtyQuarantinePut = (key: string, classroomId: string) => {
+    if (!canTrackDirty()) return;
+    dirtyQuarantine.set(key, { kind: "put", classroomId });
+  };
+
+  const markDirtyQuarantineDelete = (key: string, classroomId: string) => {
+    if (!canTrackDirty()) return;
+    dirtyQuarantine.set(key, { kind: "delete", classroomId });
+  };
+
+  const hasDirtyEntries = (classroomId?: string): boolean => {
+    if (classroomId === undefined) {
+      return (
+        dirtyPending.size > 0 ||
+        dirtyPendingSpeaker.size > 0 ||
+        dirtyPendingBookmark.size > 0 ||
+        dirtyQuarantine.size > 0 ||
+        dirtyClassroomQuarantines.size > 0 ||
+        dirtyClassroomBookmarkClears.size > 0
+      );
+    }
+    if (
+      dirtyClassroomQuarantines.has(classroomId) ||
+      dirtyClassroomBookmarkClears.has(classroomId)
+    ) {
+      return true;
+    }
+    for (const op of dirtyPending.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    for (const op of dirtyPendingSpeaker.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    for (const op of dirtyPendingBookmark.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    for (const op of dirtyQuarantine.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    return false;
+  };
+
+  const clearDirtyTracking = () => {
+    dirtyPending.clear();
+    dirtyPendingSpeaker.clear();
+    dirtyPendingBookmark.clear();
+    dirtyQuarantine.clear();
+    dirtyClassroomQuarantines.clear();
+    dirtyClassroomBookmarkClears.clear();
+  };
+
+  const disablePermanently = (
+    target?: Promise<IDBDatabase | null> | null,
+  ) => {
+    permanentlyDisabled = true;
+    clearDirtyTracking();
+    if (target) {
+      invalidateDbPromise(target);
+    }
+  };
+
+  const collectDirtyClassroomIds = (): Set<string> => {
+    const classroomIds = new Set<string>();
+    for (const op of dirtyPending.values()) classroomIds.add(op.classroomId);
+    for (const op of dirtyPendingSpeaker.values()) {
+      classroomIds.add(op.classroomId);
+    }
+    for (const op of dirtyPendingBookmark.values()) {
+      classroomIds.add(op.classroomId);
+    }
+    for (const op of dirtyQuarantine.values()) classroomIds.add(op.classroomId);
+    for (const cid of dirtyClassroomQuarantines.keys()) classroomIds.add(cid);
+    for (const cid of dirtyClassroomBookmarkClears.keys()) {
+      classroomIds.add(cid);
+    }
+    return classroomIds;
+  };
 
   const invalidateDbPromise = (
     target: Promise<IDBDatabase | null> | null,
@@ -629,11 +843,13 @@ export function createSegmentJournal(
   };
 
   const openDb = (): Promise<IDBDatabase | null> => {
-    if (disabled || closed) return Promise.resolve(null);
+    if (permanentlyDisabled || closed || isInCooldown()) {
+      return Promise.resolve(null);
+    }
     if (dbPromise) return dbPromise;
     const factory = getFactory();
     if (!factory) {
-      disabled = true;
+      disablePermanently();
       return Promise.resolve(null);
     }
     let currentPromise: Promise<IDBDatabase | null> | null = null;
@@ -694,6 +910,7 @@ export function createSegmentJournal(
             return;
           }
           settled = true;
+          resetDegradedCooldown();
           db.onclose = () => {
             invalidateDbPromise(currentPromise);
           };
@@ -711,8 +928,12 @@ export function createSegmentJournal(
           if (settled) return;
           settled = true;
           failedOrBlocked = true;
-          disabled = true;
-          invalidateDbPromise(currentPromise);
+          if (isPermanentStorageError(request.error)) {
+            disablePermanently(currentPromise);
+          } else {
+            enterDegradedCooldown();
+            invalidateDbPromise(currentPromise);
+          }
           resolve(null);
         };
         request.onblocked = () => {
@@ -722,12 +943,16 @@ export function createSegmentJournal(
           invalidateDbPromise(currentPromise);
           resolve(null);
         };
-      } catch {
+      } catch (err) {
         if (settled) return;
         settled = true;
         failedOrBlocked = true;
-        disabled = true;
-        invalidateDbPromise(currentPromise);
+        if (isPermanentStorageError(err)) {
+          disablePermanently(currentPromise);
+        } else {
+          enterDegradedCooldown();
+          invalidateDbPromise(currentPromise);
+        }
         resolve(null);
       }
     });
@@ -741,7 +966,7 @@ export function createSegmentJournal(
     db: IDBDatabase;
     promise: Promise<IDBDatabase | null>;
   } | null> => {
-    if (disabled || closed) return null;
+    if (permanentlyDisabled || closed || isInCooldown()) return null;
     const promise = openDb();
     const db = await promise;
     if (!db || closed) {
@@ -757,10 +982,338 @@ export function createSegmentJournal(
     return { db, promise };
   };
 
+  const backfillClassroom = async (classroomId: string): Promise<void> => {
+    if (permanentlyDisabled || closed || isInCooldown()) return;
+
+    const pendingOps = new Map<string, DirtyPendingOp>();
+    for (const [key, op] of dirtyPending.entries()) {
+      if (op.classroomId === classroomId) {
+        pendingOps.set(key, op);
+      }
+    }
+    const speakerOps = new Map<string, DirtyPendingSpeakerOp>();
+    for (const [key, op] of dirtyPendingSpeaker.entries()) {
+      if (op.classroomId === classroomId) {
+        speakerOps.set(key, op);
+      }
+    }
+    const bookmarkOps = new Map<string, DirtyPendingBookmarkOp>();
+    for (const [key, op] of dirtyPendingBookmark.entries()) {
+      if (op.classroomId === classroomId) {
+        bookmarkOps.set(key, op);
+      }
+    }
+    const quarantineOps = new Map<string, DirtyQuarantineOp>();
+    for (const [key, op] of dirtyQuarantine.entries()) {
+      if (op.classroomId === classroomId) {
+        quarantineOps.set(key, op);
+      }
+    }
+    const classroomQuarantine = dirtyClassroomQuarantines.get(classroomId);
+    const bookmarkClearAt = dirtyClassroomBookmarkClears.get(classroomId);
+
+    if (
+      pendingOps.size === 0 &&
+      speakerOps.size === 0 &&
+      bookmarkOps.size === 0 &&
+      quarantineOps.size === 0 &&
+      !classroomQuarantine &&
+      bookmarkClearAt === undefined
+    ) {
+      return;
+    }
+
+    const bookmarkClearCutoff =
+      classroomQuarantine && bookmarkClearAt !== undefined
+        ? Math.max(classroomQuarantine.quarantinedAt, bookmarkClearAt)
+        : (classroomQuarantine?.quarantinedAt ?? bookmarkClearAt);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const entry = await getDbEntry();
+      if (!entry) return;
+      try {
+        await runReadWriteTransaction(
+          entry.db,
+          [
+            PENDING_STORE,
+            PENDING_SPEAKER_STORE,
+            PENDING_BOOKMARK_STORE,
+            QUARANTINE_STORE,
+          ],
+          (tx, guard) => {
+            const pendingStore = tx.objectStore(PENDING_STORE);
+            const speakerStore = tx.objectStore(PENDING_SPEAKER_STORE);
+            const bookmarkStore = tx.objectStore(PENDING_BOOKMARK_STORE);
+            const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+
+            if (classroomQuarantine) {
+              const getAllPendingReq = pendingStore
+                .index(CLASSROOM_INDEX)
+                .getAll(classroomId);
+              getAllPendingReq.onsuccess = guard(() => {
+                const rows =
+                  (getAllPendingReq.result as
+                    | PendingJournalEntry[]
+                    | undefined) ?? [];
+                for (const row of rows) {
+                  if (
+                    pendingOps.has(row.key) ||
+                    row.updatedAt > classroomQuarantine.quarantinedAt
+                  ) {
+                    continue;
+                  }
+                  pendingStore.delete(row.key);
+                  if (!quarantineOps.has(row.key)) {
+                    quarantineStore.put({
+                      key: row.key,
+                      classroomId: row.classroomId,
+                      segment: row.segment,
+                      status: classroomQuarantine.status,
+                      reason: classroomQuarantine.reason,
+                      quarantinedAt: classroomQuarantine.quarantinedAt,
+                      sourceVersion: row.version,
+                    } satisfies QuarantinedSegment);
+                  }
+                }
+              });
+
+              const getAllSpeakersReq = speakerStore
+                .index(CLASSROOM_INDEX)
+                .getAll(classroomId);
+              getAllSpeakersReq.onsuccess = guard(() => {
+                const rows =
+                  (getAllSpeakersReq.result as
+                    | PendingSpeakerEntry[]
+                    | undefined) ?? [];
+                for (const row of rows) {
+                  if (
+                    speakerOps.has(row.key) ||
+                    row.updatedAt > classroomQuarantine.quarantinedAt
+                  ) {
+                    continue;
+                  }
+                  speakerStore.delete(row.key);
+                }
+              });
+            }
+
+            if (bookmarkClearCutoff !== undefined) {
+              const getAllBookmarksReq = bookmarkStore
+                .index(CLASSROOM_INDEX)
+                .getAll(classroomId);
+              getAllBookmarksReq.onsuccess = guard(() => {
+                const rows =
+                  (getAllBookmarksReq.result as
+                    | PendingBookmarkEntry[]
+                    | undefined) ?? [];
+                for (const row of rows) {
+                  if (
+                    bookmarkOps.has(row.key) ||
+                    row.updatedAt > bookmarkClearCutoff
+                  ) {
+                    continue;
+                  }
+                  bookmarkStore.delete(row.key);
+                }
+              });
+            }
+
+            for (const [key, op] of pendingOps.entries()) {
+              if (op.kind === "put") {
+                const memEntry = memoryPending.get(key);
+                if (!memEntry) continue;
+                const getReq = pendingStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingJournalEntry
+                    | undefined;
+                  if (existing && memEntry.version < existing.version) {
+                    return;
+                  }
+                  const nextEntry: PendingJournalEntry = existing
+                    ? { ...memEntry, seq: existing.seq }
+                    : memEntry;
+                  pendingStore.put(nextEntry);
+                });
+              } else {
+                const getReq = pendingStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingJournalEntry
+                    | undefined;
+                  if (existing && existing.version === op.version) {
+                    pendingStore.delete(key);
+                  }
+                });
+              }
+            }
+
+            for (const [key, op] of speakerOps.entries()) {
+              if (op.kind === "put") {
+                const memEntry = memoryPendingSpeaker.get(key);
+                if (!memEntry) continue;
+                const getReq = speakerStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingSpeakerEntry
+                    | undefined;
+                  if (existing && memEntry.token < existing.token) {
+                    return;
+                  }
+                  speakerStore.put(memEntry);
+                });
+              } else {
+                const getReq = speakerStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingSpeakerEntry
+                    | undefined;
+                  if (
+                    existing &&
+                    (op.token === undefined || existing.token === op.token)
+                  ) {
+                    speakerStore.delete(key);
+                  }
+                });
+              }
+            }
+
+            for (const [key, op] of bookmarkOps.entries()) {
+              if (op.kind === "put") {
+                const memEntry = memoryPendingBookmark.get(key);
+                if (!memEntry) continue;
+                const getReq = bookmarkStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingBookmarkEntry
+                    | undefined;
+                  if (existing && memEntry.token < existing.token) {
+                    return;
+                  }
+                  bookmarkStore.put(memEntry);
+                });
+              } else {
+                const getReq = bookmarkStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingBookmarkEntry
+                    | undefined;
+                  if (
+                    existing &&
+                    (op.token === undefined || existing.token === op.token)
+                  ) {
+                    bookmarkStore.delete(key);
+                  }
+                });
+              }
+            }
+
+            for (const [key, op] of quarantineOps.entries()) {
+              if (op.kind === "put") {
+                const memEntry = memoryQuarantine.get(key);
+                if (!memEntry) continue;
+                quarantineStore.put(memEntry);
+              } else {
+                quarantineStore.delete(key);
+              }
+            }
+          },
+        );
+
+        for (const [key, op] of pendingOps.entries()) {
+          if (dirtyPending.get(key) === op) {
+            dirtyPending.delete(key);
+          }
+        }
+        for (const [key, op] of speakerOps.entries()) {
+          if (dirtyPendingSpeaker.get(key) === op) {
+            dirtyPendingSpeaker.delete(key);
+          }
+        }
+        for (const [key, op] of bookmarkOps.entries()) {
+          if (dirtyPendingBookmark.get(key) === op) {
+            dirtyPendingBookmark.delete(key);
+          }
+        }
+        for (const [key, op] of quarantineOps.entries()) {
+          if (dirtyQuarantine.get(key) === op) {
+            dirtyQuarantine.delete(key);
+          }
+        }
+        if (
+          classroomQuarantine &&
+          dirtyClassroomQuarantines.get(classroomId) === classroomQuarantine
+        ) {
+          dirtyClassroomQuarantines.delete(classroomId);
+        }
+        if (
+          bookmarkClearAt !== undefined &&
+          dirtyClassroomBookmarkClears.get(classroomId) === bookmarkClearAt
+        ) {
+          dirtyClassroomBookmarkClears.delete(classroomId);
+        }
+        resetDegradedCooldown();
+        return;
+      } catch (err) {
+        if (attempt === 0 && !closed && isClosedConnectionError(err)) {
+          invalidateDbPromise(entry.promise);
+          try {
+            entry.db.close();
+          } catch {
+            // Ignore close failures on an already-closed handle.
+          }
+          continue;
+        }
+        if (isPermanentStorageError(err)) {
+          disablePermanently(entry.promise);
+        } else {
+          if (!isQuotaExceededError(err)) {
+            invalidateDbPromise(entry.promise);
+            if (isClosedConnectionError(err)) {
+              try {
+                entry.db.close();
+              } catch {
+                // Ignore close failures on an already-closed handle.
+              }
+            }
+          }
+          enterDegradedCooldown();
+        }
+        return;
+      }
+    }
+  };
+
+  const scheduleDirtyBackfill = () => {
+    if (
+      permanentlyDisabled ||
+      closed ||
+      isInCooldown() ||
+      !hasDirtyEntries()
+    ) {
+      return;
+    }
+    const classroomIds = collectDirtyClassroomIds();
+    for (const cid of classroomIds) {
+      if (backfillInFlight.has(cid)) continue;
+      const task = runSerializedForClassroom(cid, () => backfillClassroom(cid));
+      backfillInFlight.set(cid, task);
+      void task.finally(() => {
+        if (backfillInFlight.get(cid) === task) {
+          backfillInFlight.delete(cid);
+        }
+      });
+    }
+  };
+
   const withDb = async <T>(
     run: (db: IDBDatabase) => Promise<T>,
     fallback: () => T,
+    classroomId?: string,
   ): Promise<T> => {
+    if (hasDirtyEntries(classroomId)) {
+      return fallback();
+    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const entry = await getDbEntry();
       if (!entry) return fallback();
@@ -776,8 +1329,21 @@ export function createSegmentJournal(
           }
           continue;
         }
-        disabled = true;
-        invalidateDbPromise(entry.promise);
+        if (isClosedConnectionError(err)) {
+          try {
+            entry.db.close();
+          } catch {
+            // Ignore close failures on an already-closed handle.
+          }
+        }
+        if (isPermanentStorageError(err)) {
+          disablePermanently(entry.promise);
+        } else {
+          invalidateDbPromise(entry.promise);
+          if (!closed) {
+            enterDegradedCooldown();
+          }
+        }
         return fallback();
       }
     }
@@ -800,6 +1366,10 @@ export function createSegmentJournal(
       try {
         return await run(entry.db);
       } catch (err) {
+        if (isPermanentStorageError(err)) {
+          disablePermanently(entry.promise);
+          throw err;
+        }
         if (isClosedConnectionError(err)) {
           invalidateDbPromise(entry.promise);
           try {
@@ -824,6 +1394,7 @@ export function createSegmentJournal(
     version: number,
   ): Promise<void> => {
     const key = journalKey(classroomId, segmentId);
+    scheduleDirtyBackfill();
     return runSerializedForKey(key, classroomId, async () => {
       await withDbWrite(
         async (db) => {
@@ -841,12 +1412,17 @@ export function createSegmentJournal(
           if (existingMem && existingMem.version === version) {
             memoryPending.delete(key);
           }
+          dirtyPending.delete(key);
         },
         () => {
           const existingMem = memoryPending.get(key);
+          if (existingMem && existingMem.version > version) {
+            return;
+          }
           if (existingMem && existingMem.version === version) {
             memoryPending.delete(key);
           }
+          markDirtyPendingDelete(key, classroomId, version);
         },
       );
     });
@@ -854,6 +1430,7 @@ export function createSegmentJournal(
 
   const journal: SegmentJournal = {
     putPending(entry) {
+      scheduleDirtyBackfill();
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -881,6 +1458,7 @@ export function createSegmentJournal(
               if (!existingMem || committed.version >= existingMem.version) {
                 memoryPending.set(entry.key, committed);
               }
+              dirtyPending.delete(entry.key);
             }
           },
           () => {
@@ -892,6 +1470,7 @@ export function createSegmentJournal(
               ? { ...entry, seq: existingMem.seq }
               : entry;
             memoryPending.set(entry.key, nextEntry);
+            markDirtyPendingPut(entry.key, entry.classroomId);
           },
         );
       });
@@ -911,6 +1490,7 @@ export function createSegmentJournal(
           }
         })();
       }
+      scheduleDirtyBackfill();
       return runSerializedForClassroom(classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -935,15 +1515,20 @@ export function createSegmentJournal(
               if (existingMem && existingMem.version === item.version) {
                 memoryPending.delete(key);
               }
+              dirtyPending.delete(key);
             }
           },
           () => {
             for (const item of items) {
               const key = journalKey(classroomId, item.segmentId);
               const existingMem = memoryPending.get(key);
+              if (existingMem && existingMem.version > item.version) {
+                continue;
+              }
               if (existingMem && existingMem.version === item.version) {
                 memoryPending.delete(key);
               }
+              markDirtyPendingDelete(key, classroomId, item.version);
             }
           },
         );
@@ -951,6 +1536,7 @@ export function createSegmentJournal(
     },
 
     quarantinePending(entry, expectedVersion) {
+      scheduleDirtyBackfill();
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
         const nextEntry: QuarantinedSegment = {
           ...entry,
@@ -1008,6 +1594,8 @@ export function createSegmentJournal(
                 memoryPending.delete(entry.key);
               }
               memoryQuarantine.set(entry.key, reconciledEntry ?? nextEntry);
+              dirtyPending.delete(entry.key);
+              dirtyQuarantine.delete(entry.key);
             }
             return moved;
           },
@@ -1019,6 +1607,12 @@ export function createSegmentJournal(
               }
               memoryPending.delete(entry.key);
               memoryQuarantine.set(entry.key, nextEntry);
+              markDirtyPendingDelete(
+                entry.key,
+                entry.classroomId,
+                expectedVersion,
+              );
+              markDirtyQuarantinePut(entry.key, entry.classroomId);
               return true;
             }
             const existingQuarantine = memoryQuarantine.get(entry.key);
@@ -1039,18 +1633,26 @@ export function createSegmentJournal(
     },
 
     quarantinePendingForClassroom(classroomId, status, reason) {
+      scheduleDirtyBackfill();
       return runSerializedForClassroom(classroomId, async () => {
-        const now = Date.now();
+        const now = getNow();
         return withDbWrite(
           async (db) => {
             let moved: QuarantinedSegment[] = [];
 
             await runReadWriteTransaction(
               db,
-              [PENDING_STORE, QUARANTINE_STORE],
+              [
+                PENDING_STORE,
+                QUARANTINE_STORE,
+                PENDING_SPEAKER_STORE,
+                PENDING_BOOKMARK_STORE,
+              ],
               (tx, guard) => {
                 const pendingStore = tx.objectStore(PENDING_STORE);
                 const quarantineStore = tx.objectStore(QUARANTINE_STORE);
+                const speakerStore = tx.objectStore(PENDING_SPEAKER_STORE);
+                const bookmarkStore = tx.objectStore(PENDING_BOOKMARK_STORE);
                 const getAllReq = pendingStore
                   .index(CLASSROOM_INDEX)
                   .getAll(classroomId);
@@ -1076,13 +1678,53 @@ export function createSegmentJournal(
                   }
                   moved = nextMoved;
                 });
+                const getSpeakersReq = speakerStore
+                  .index(CLASSROOM_INDEX)
+                  .getAll(classroomId);
+                getSpeakersReq.onsuccess = guard(() => {
+                  const speakerRows =
+                    (getSpeakersReq.result as
+                      | PendingSpeakerEntry[]
+                      | undefined) ?? [];
+                  for (const row of speakerRows) {
+                    speakerStore.delete(row.key);
+                  }
+                });
+                const getBookmarksReq = bookmarkStore
+                  .index(CLASSROOM_INDEX)
+                  .getAll(classroomId);
+                getBookmarksReq.onsuccess = guard(() => {
+                  const bookmarkRows =
+                    (getBookmarksReq.result as
+                      | PendingBookmarkEntry[]
+                      | undefined) ?? [];
+                  for (const row of bookmarkRows) {
+                    bookmarkStore.delete(row.key);
+                  }
+                });
               },
             );
 
             for (const entry of moved) {
               memoryPending.delete(entry.key);
               memoryQuarantine.set(entry.key, entry);
+              dirtyPending.delete(entry.key);
+              dirtyQuarantine.delete(entry.key);
             }
+            for (const [key, item] of memoryPendingSpeaker.entries()) {
+              if (item.classroomId === classroomId) {
+                memoryPendingSpeaker.delete(key);
+                dirtyPendingSpeaker.delete(key);
+              }
+            }
+            for (const [key, item] of memoryPendingBookmark.entries()) {
+              if (item.classroomId === classroomId) {
+                memoryPendingBookmark.delete(key);
+                dirtyPendingBookmark.delete(key);
+              }
+            }
+            dirtyClassroomQuarantines.delete(classroomId);
+            dirtyClassroomBookmarkClears.delete(classroomId);
             return moved;
           },
           () => {
@@ -1102,7 +1744,28 @@ export function createSegmentJournal(
               };
               memoryPending.delete(item.key);
               memoryQuarantine.set(item.key, entry);
+              markDirtyPendingDelete(item.key, classroomId, item.version);
+              markDirtyQuarantinePut(item.key, classroomId);
               moved.push(entry);
+            }
+            for (const [key, item] of memoryPendingSpeaker.entries()) {
+              if (item.classroomId === classroomId) {
+                memoryPendingSpeaker.delete(key);
+                markDirtyPendingSpeakerDelete(key, classroomId, item.token);
+              }
+            }
+            for (const [key, item] of memoryPendingBookmark.entries()) {
+              if (item.classroomId === classroomId) {
+                memoryPendingBookmark.delete(key);
+                markDirtyPendingBookmarkDelete(key, classroomId, item.token);
+              }
+            }
+            if (canTrackDirty()) {
+              dirtyClassroomQuarantines.set(classroomId, {
+                status,
+                reason,
+                quarantinedAt: now,
+              });
             }
             return moved;
           },
@@ -1111,6 +1774,7 @@ export function createSegmentJournal(
     },
 
     restoreQuarantined(entry) {
+      scheduleDirtyBackfill();
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
         return withDbWrite(
           async (db) => {
@@ -1153,9 +1817,11 @@ export function createSegmentJournal(
 
             if (quarantineExisted) {
               memoryQuarantine.delete(entry.key);
+              dirtyQuarantine.delete(entry.key);
             }
             if (outcome.restored) {
               memoryPending.set(entry.key, entry);
+              dirtyPending.delete(entry.key);
             }
             return outcome;
           },
@@ -1166,10 +1832,12 @@ export function createSegmentJournal(
             }
             const existingPending = memoryPending.get(entry.key);
             memoryQuarantine.delete(entry.key);
+            markDirtyQuarantineDelete(entry.key, entry.classroomId);
             if (existingPending) {
               return { restored: false, pending: existingPending };
             }
             memoryPending.set(entry.key, entry);
+            markDirtyPendingPut(entry.key, entry.classroomId);
             return { restored: true, pending: entry };
           },
         );
@@ -1177,6 +1845,7 @@ export function createSegmentJournal(
     },
 
     async listAllPending() {
+      scheduleDirtyBackfill();
       await waitForInFlight();
       return withDb(
         async (db) => {
@@ -1192,6 +1861,7 @@ export function createSegmentJournal(
     },
 
     async listPendingForClassroom(classroomId) {
+      scheduleDirtyBackfill();
       await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
@@ -1206,11 +1876,13 @@ export function createSegmentJournal(
           [...memoryPending.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.seq - b.seq),
+        classroomId,
       );
     },
 
     putPendingSpeaker(entry) {
       const chainKey = `speaker:${entry.key}`;
+      scheduleDirtyBackfill();
       return runSerializedForKey(chainKey, entry.classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1238,6 +1910,7 @@ export function createSegmentJournal(
               if (!existingMem || entry.token >= existingMem.token) {
                 memoryPendingSpeaker.set(entry.key, entry);
               }
+              dirtyPendingSpeaker.delete(entry.key);
             }
           },
           () => {
@@ -1246,6 +1919,7 @@ export function createSegmentJournal(
               return;
             }
             memoryPendingSpeaker.set(entry.key, entry);
+            markDirtyPendingSpeakerPut(entry.key, entry.classroomId);
           },
         );
       });
@@ -1254,6 +1928,7 @@ export function createSegmentJournal(
     ackPendingSpeaker(classroomId, anchorId, token) {
       const key = journalKey(classroomId, anchorId);
       const chainKey = `speaker:${key}`;
+      scheduleDirtyBackfill();
       return runSerializedForKey(chainKey, classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1283,21 +1958,31 @@ export function createSegmentJournal(
             ) {
               memoryPendingSpeaker.delete(key);
             }
+            dirtyPendingSpeaker.delete(key);
           },
           () => {
             const existingMem = memoryPendingSpeaker.get(key);
+            if (
+              existingMem &&
+              token !== undefined &&
+              existingMem.token > token
+            ) {
+              return;
+            }
             if (
               existingMem &&
               (token === undefined || existingMem.token === token)
             ) {
               memoryPendingSpeaker.delete(key);
             }
+            markDirtyPendingSpeakerDelete(key, classroomId, token);
           },
         );
       });
     },
 
     async listAllPendingSpeakers() {
+      scheduleDirtyBackfill();
       await waitForInFlight();
       return withDb(
         async (db) => {
@@ -1318,6 +2003,7 @@ export function createSegmentJournal(
     },
 
     async listPendingSpeakersForClassroom(classroomId) {
+      scheduleDirtyBackfill();
       await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
@@ -1337,11 +2023,13 @@ export function createSegmentJournal(
           [...memoryPendingSpeaker.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
+        classroomId,
       );
     },
 
     putPendingBookmark(entry) {
       const chainKey = `bookmark:${entry.key}`;
+      scheduleDirtyBackfill();
       return runSerializedForKey(chainKey, entry.classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1369,6 +2057,7 @@ export function createSegmentJournal(
               if (!existingMem || entry.token >= existingMem.token) {
                 memoryPendingBookmark.set(entry.key, entry);
               }
+              dirtyPendingBookmark.delete(entry.key);
             }
           },
           () => {
@@ -1377,6 +2066,7 @@ export function createSegmentJournal(
               return;
             }
             memoryPendingBookmark.set(entry.key, entry);
+            markDirtyPendingBookmarkPut(entry.key, entry.classroomId);
           },
         );
       });
@@ -1385,6 +2075,7 @@ export function createSegmentJournal(
     ackPendingBookmark(classroomId, anchorId, token) {
       const key = journalKey(classroomId, anchorId);
       const chainKey = `bookmark:${key}`;
+      scheduleDirtyBackfill();
       return runSerializedForKey(chainKey, classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1414,22 +2105,33 @@ export function createSegmentJournal(
             ) {
               memoryPendingBookmark.delete(key);
             }
+            dirtyPendingBookmark.delete(key);
           },
           () => {
             const existingMem = memoryPendingBookmark.get(key);
+            if (
+              existingMem &&
+              token !== undefined &&
+              existingMem.token > token
+            ) {
+              return;
+            }
             if (
               existingMem &&
               (token === undefined || existingMem.token === token)
             ) {
               memoryPendingBookmark.delete(key);
             }
+            markDirtyPendingBookmarkDelete(key, classroomId, token);
           },
         );
       });
     },
 
     clearPendingBookmarksForClassroom(classroomId) {
+      scheduleDirtyBackfill();
       return runSerializedForClassroom(classroomId, async () => {
+        const now = getNow();
         await withDbWrite(
           async (db) => {
             await runReadWriteTransaction(
@@ -1453,14 +2155,20 @@ export function createSegmentJournal(
             for (const [key, item] of [...memoryPendingBookmark.entries()]) {
               if (item.classroomId === classroomId) {
                 memoryPendingBookmark.delete(key);
+                dirtyPendingBookmark.delete(key);
               }
             }
+            dirtyClassroomBookmarkClears.delete(classroomId);
           },
           () => {
             for (const [key, item] of [...memoryPendingBookmark.entries()]) {
               if (item.classroomId === classroomId) {
                 memoryPendingBookmark.delete(key);
+                markDirtyPendingBookmarkDelete(key, classroomId, item.token);
               }
+            }
+            if (canTrackDirty()) {
+              dirtyClassroomBookmarkClears.set(classroomId, now);
             }
           },
         );
@@ -1468,6 +2176,7 @@ export function createSegmentJournal(
     },
 
     async listAllPendingBookmarks() {
+      scheduleDirtyBackfill();
       await waitForInFlight();
       return withDb(
         async (db) => {
@@ -1488,6 +2197,7 @@ export function createSegmentJournal(
     },
 
     async listPendingBookmarksForClassroom(classroomId) {
+      scheduleDirtyBackfill();
       await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
@@ -1507,10 +2217,12 @@ export function createSegmentJournal(
           [...memoryPendingBookmark.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
+        classroomId,
       );
     },
 
     putQuarantined(entry) {
+      scheduleDirtyBackfill();
       return runSerializedForKey(entry.key, entry.classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1519,9 +2231,11 @@ export function createSegmentJournal(
             tx.objectStore(QUARANTINE_STORE).put(entry);
             await done;
             memoryQuarantine.set(entry.key, entry);
+            dirtyQuarantine.delete(entry.key);
           },
           () => {
             memoryQuarantine.set(entry.key, entry);
+            markDirtyQuarantinePut(entry.key, entry.classroomId);
           },
         );
       });
@@ -1529,6 +2243,7 @@ export function createSegmentJournal(
 
     deleteQuarantined(classroomId, segmentId) {
       const key = journalKey(classroomId, segmentId);
+      scheduleDirtyBackfill();
       return runSerializedForKey(key, classroomId, async () => {
         await withDbWrite(
           async (db) => {
@@ -1537,15 +2252,18 @@ export function createSegmentJournal(
             tx.objectStore(QUARANTINE_STORE).delete(key);
             await done;
             memoryQuarantine.delete(key);
+            dirtyQuarantine.delete(key);
           },
           () => {
             memoryQuarantine.delete(key);
+            markDirtyQuarantineDelete(key, classroomId);
           },
         );
       });
     },
 
     async listAllQuarantined() {
+      scheduleDirtyBackfill();
       await waitForInFlight();
       return withDb(
         async (db) => {
@@ -1564,6 +2282,7 @@ export function createSegmentJournal(
     },
 
     async listQuarantinedForClassroom(classroomId) {
+      scheduleDirtyBackfill();
       await waitForInFlight(classroomId);
       return withDb(
         async (db) => {
@@ -1581,10 +2300,18 @@ export function createSegmentJournal(
           [...memoryQuarantine.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.quarantinedAt - b.quarantinedAt),
+        classroomId,
       );
     },
 
     async isDurable() {
+      scheduleDirtyBackfill();
+      if (backfillInFlight.size > 0) {
+        await Promise.all([...backfillInFlight.values()]);
+      }
+      if (hasDirtyEntries()) {
+        return false;
+      }
       return Boolean(await getDbEntry());
     },
 

@@ -48,16 +48,16 @@ function findAnchorIndex(
 ) {
   const row = rows[index];
   if (!row) return -1;
-  if (row.chinese || rejectedDrafts?.has(row.id)) return index;
+  if (row.chinese.trim()) return index;
   for (let k = index - 1; k >= 0; k--) {
     const candidate = rows[k];
-    if (!candidate.chinese) continue;
+    if (!candidate.chinese.trim()) continue;
     const ids = candidate.translation_group;
     if (ids?.length && ids[0] === candidate.id && ids.includes(row.id))
       return k;
-    return -1;
+    break;
   }
-  return -1;
+  return rejectedDrafts?.has(row.id) ? index : -1;
 }
 
 function previousDisplayUnit(rows: Segment[], targetId: string) {
@@ -111,16 +111,16 @@ function isAlreadyRefinedInRows(rows: Segment[], targetId: string): boolean {
   }
   if (targetIndex < 0) return false;
   const target = rows[targetIndex];
-  if (target.translation_group?.length) return true;
-  const anchorIndex = findAnchorIndex(rows, targetIndex);
-  if (anchorIndex < 0 || anchorIndex === targetIndex) return false;
-  const anchor = rows[anchorIndex];
-  return Boolean(
-    anchor.chinese &&
-      anchor.translation_group?.length &&
-      anchor.translation_group[0] === anchor.id &&
-      anchor.translation_group.includes(targetId),
-  );
+  if (target.translation_group?.length && target.chinese.trim()) return true;
+  for (let k = targetIndex - 1; k >= 0; k--) {
+    const candidate = rows[k];
+    if (!candidate.chinese.trim()) continue;
+    const ids = candidate.translation_group;
+    return Boolean(
+      ids?.length && ids[0] === candidate.id && ids.includes(targetId),
+    );
+  }
+  return false;
 }
 
 function nextDisplayUnit(rows: Segment[], targetId: string) {
@@ -185,7 +185,9 @@ function collectRefinementSlice(
     }
     if (selected.length > 0 && (unit.speaker ?? "") !== sliceSpeaker) break;
     if (failedRefines?.has(unit.id) || pinnedEdited?.has(unit.id)) break;
-    const unitChinese = unit.chinese || rejectedDrafts?.get(unit.id) || "";
+    const unitChinese = unit.chinese.trim()
+      ? unit.chinese
+      : rejectedDrafts?.get(unit.id) || "";
     if (!unitChinese) break;
     const ids = unit.translation_group?.length
       ? unit.translation_group
@@ -197,6 +199,8 @@ function collectRefinementSlice(
     let nextChineseSize = 0;
     let unitHasDirty = false;
     let complete = true;
+    const isMergedAnchor =
+      Boolean(unit.chinese.trim()) && ids.length > 1 && ids[0] === unit.id;
     for (const id of ids) {
       const src = byId.get(id);
       if (!src) {
@@ -205,7 +209,13 @@ function collectRefinementSlice(
       }
       sources.push(src);
       nextEnglishSize += src.english.length;
-      nextChineseSize += (src.chinese || rejectedDrafts?.get(src.id) || "").length;
+      const isCoveredMember = isMergedAnchor && src.id !== unit.id;
+      const srcChinese = src.chinese.trim()
+        ? src.chinese
+        : isCoveredMember
+          ? ""
+          : rejectedDrafts?.get(src.id) || "";
+      nextChineseSize += srcChinese.length;
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
@@ -264,8 +274,15 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result.reverse();
 }
 
+// Kept in sync with RETRANSLATE_CONTEXT_BUDGET in lib/segment-edit.ts (server cap: 12000).
+export const DRAFT_CONTEXT_BUDGET = 11000;
+
 /** Collect recent completed bilingual pairs and in-flight English lookback in source order within a shared budget. */
-export function draftContext(rows: Segment[], beforeId: string): DraftContext {
+export function draftContext(
+  rows: Segment[],
+  beforeId: string,
+  glossary?: string,
+): DraftContext {
   let before = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     if (rows[i].id === beforeId) {
@@ -274,6 +291,11 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
     }
   }
   if (before <= 0) return { completed: [], lookback: [] };
+  const trimmedGlossary = glossary?.trim() || "";
+  const glossarySize = trimmedGlossary
+    ? JSON.stringify(trimmedGlossary).length
+    : 0;
+  const budget = Math.max(0, DRAFT_CONTEXT_BUDGET - glossarySize);
   const visited = new Map<string, Segment>();
   const covered = new Set<string>();
   const completed: CompletedTranslation[] = [];
@@ -299,7 +321,7 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
       const english = row.english.trim();
       if (!english) continue;
       const length = JSON.stringify(english).length + 1;
-      if (size + length > 11000 || completed.length + lookback.length === 8)
+      if (size + length > budget || completed.length + lookback.length === 8)
         break;
       lookback.push(english);
       size += length;
@@ -313,7 +335,7 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
         : row.english;
     const item = { english, chinese: row.chinese };
     const length = JSON.stringify(item).length + 1;
-    if (size + length > 11000 || completed.length + lookback.length === 8)
+    if (size + length > budget || completed.length + lookback.length === 8)
       break;
     completed.push(item);
     size += length;
@@ -383,6 +405,18 @@ export function refinementWindow(
       pinnedEdited,
     );
     if (!selected.length || !hasDirty) continue;
+    const coveredMembers = new Set<string>();
+    for (const r of selected) {
+      if (
+        r.chinese.trim() &&
+        r.translation_group?.length &&
+        r.translation_group[0] === r.id
+      ) {
+        for (let k = 1; k < r.translation_group.length; k++) {
+          coveredMembers.add(r.translation_group[k]);
+        }
+      }
+    }
     return {
       fragments: selected.map((r) => ({
         id: r.id,
@@ -397,11 +431,18 @@ export function refinementWindow(
         speaker: normalizeSnapshotSpeaker(r.speaker),
       })),
       drafts: selected
-        .filter((r) => Boolean(r.chinese || rejectedDrafts?.has(r.id)))
+        .filter((r) =>
+          Boolean(
+            r.chinese.trim() ||
+              (!coveredMembers.has(r.id) && rejectedDrafts?.has(r.id)),
+          ),
+        )
         .map((r) => ({
           id: r.id,
           ids: r.translation_group?.length ? r.translation_group : [r.id],
-          translation: r.chinese || rejectedDrafts!.get(r.id)!,
+          translation: r.chinese.trim()
+            ? r.chinese
+            : rejectedDrafts!.get(r.id)!,
         })),
       context: completedContext(rows, selected[0].id),
     };
@@ -488,10 +529,12 @@ export type DraftTranslationResult =
 type Callbacks = {
   concurrency: () => number;
   snapshot: () => Segment[];
+  glossary?: () => string | undefined;
   translate: (
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
+    glossary?: string,
   ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
@@ -921,15 +964,18 @@ export class FastTranslator {
       if (item.state !== "queued") continue;
       item.state = "active";
       const attempt = ++item.attempt;
+      const glossary = this.callbacks.glossary?.();
       const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
+        glossary,
       );
       // Invocation precedes any segmentation timer, including for unfinished clauses.
       const request = this.callbacks.translate(
         item.fragment,
         completed,
         lookback,
+        glossary,
       );
       const isStale = () =>
         this.disposed ||
@@ -954,6 +1000,12 @@ export class FastTranslator {
                 [item.fragment],
                 [{ ids: [item.fragment.id], translation }],
               ).some((issue) => issue.code !== "untranslated_passthrough"));
+          const preDraftRows = this.callbacks.snapshot();
+          if (isAlreadyRefinedInRows(preDraftRows, item.fragment.id)) {
+            this.pending.delete(item.fragment.id);
+            this.rejectedDrafts.delete(item.fragment.id);
+            return;
+          }
           if (draftFidelityFailed) {
             // Withhold fidelity-rejected drafts from normal saves, UI display, and exports
             // until /api/translate/segments produces a validated translation.
@@ -1131,10 +1183,14 @@ export class FastTranslator {
           return false;
         }
         for (const id of ids) {
+          // Safe to clear unconditionally after commit because the committed
+          // refinement covers the current expected.english; if a future path
+          // force-retranslates identical English and writes a new rejectedDraft
+          // while polish() is in flight, version rejectedDrafts like dirty.
+          this.rejectedDrafts.delete(id);
           const version = dirtyVersions.get(id);
           if (version !== undefined && this.dirty.get(id) === version) {
             this.dirty.delete(id);
-            this.rejectedDrafts.delete(id);
           }
         }
         this.dirtySince = this.hasActiveDirty() ? this.now() : 0;

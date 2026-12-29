@@ -646,7 +646,6 @@ test("useSegmentEditor delayed 409 rejection reverts only optimistic fields/foll
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 5,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -771,7 +770,6 @@ test("useSegmentEditor delayed rejection after classroom switch skips rollback a
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -855,7 +853,6 @@ test("useSegmentEditor delayed rejection after round-trip switch (cls-1 -> cls-2
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -976,7 +973,6 @@ test("useSegmentEditor delayed rejection during triggerRetranslate after classro
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -1152,7 +1148,6 @@ test("useSegmentEditor triggerRetranslate rejects fidelityPassed: false without 
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -1268,7 +1263,6 @@ test("useSegmentEditor commitEdit blocks PATCH when enabled becomes false or seg
     showTranslation: true,
     enabled,
     canEditSegment: (seg) => !refiningIds.has(seg.id),
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -1538,7 +1532,6 @@ test("useSegmentEditor triggerRetranslate carries customVocabulary through setti
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -2106,7 +2099,6 @@ test("useSegmentEditor omits expected_segments_revision on commitEdit, retryComm
     visibleSegments: displaySegments(rawSegments),
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 99,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -2243,7 +2235,6 @@ test("useSegmentEditor startEdit calls markSegmentEdited with follower IDs and c
     showTranslation: true,
     enabled: true,
     canEditSegment: () => editable,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],
@@ -2339,7 +2330,6 @@ test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, 
     visibleSegments: visible,
     showTranslation: true,
     enabled: true,
-    getExpectedSegmentsRevision: () => 2,
     settings: {
       deepseekKey: "",
       translationKeys: [],

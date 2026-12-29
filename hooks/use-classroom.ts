@@ -51,7 +51,10 @@ import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
 } from "@/lib/mic-capture";
-import { getClassroomAudioStore } from "@/lib/audio-store";
+import {
+  getClassroomAudioStore,
+  readAudioMetadataWithRetry,
+} from "@/lib/audio-store";
 import { retainedAudioTimelineEndMs } from "@/lib/audio-timeline";
 import { LiveAudioRecorder } from "@/lib/live-audio-recorder";
 import {
@@ -221,6 +224,28 @@ function persistedSegmentsEqual(
 }
 
 export { ApiError } from "@/lib/classroom-client";
+async function readRetainedAudioTimelineEndMs(
+  classroomId: string,
+  options?: {
+    shouldCancel?: () => boolean;
+    signal?: AbortSignal;
+  },
+): Promise<number> {
+  const result = await readAudioMetadataWithRetry(
+    getClassroomAudioStore(),
+    classroomId,
+    {
+      maxAttempts: 3,
+      retryDelayMs: 50,
+      shouldCancel: options?.shouldCancel,
+      signal: options?.signal,
+    },
+  );
+  return result.ok && result.meta
+    ? retainedAudioTimelineEndMs(result.meta.timelineSegments)
+    : 0;
+}
+
 export function useClassroom() {
   const [settings, setSettingsState] = useState(initialSettings),
     [classrooms, setClassrooms] = useState<Classroom[]>([]),
@@ -1341,6 +1366,7 @@ export function useClassroom() {
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
+        glossary: () => settingsRef.current.customVocabulary,
         translate,
         refine,
         onDraft: (fragment, translation) => {
@@ -1675,6 +1701,122 @@ export function useClassroom() {
       ),
     [],
   );
+  const reconcileClassroomMetadata = useCallback(
+    (
+      incoming: Classroom,
+      options?: { syncSegmentsRevision?: boolean },
+    ): boolean => {
+      const active = currentRef.current;
+      if (!active || active.id !== incoming.id) return false;
+      const syncSegmentsRevision = Boolean(options?.syncSegmentsRevision);
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(incoming.id),
+      );
+      const notesChanged =
+        !hasPendingNotes() &&
+        hasNewerRevision(active.revision, incoming.revision);
+      const speakerLabelsChanged = hasNewerRevision(
+        active.speaker_labels_revision,
+        incoming.speaker_labels_revision ?? 0,
+      );
+      if (!notesChanged && !speakerLabelsChanged && !syncSegmentsRevision) {
+        return false;
+      }
+      const mergedBase = mergeClassroomPreservingSpeakers(
+        active,
+        incoming,
+        hasPendingSpeakers,
+        { preserveSegmentsRevision: !syncSegmentsRevision },
+      );
+      const merged: Classroom = notesChanged
+        ? mergedBase
+        : {
+            ...active,
+            ...(syncSegmentsRevision
+              ? { segments_revision: mergedBase.segments_revision ?? 0 }
+              : {}),
+            speaker_labels: mergedBase.speaker_labels,
+            speaker_labels_revision: mergedBase.speaker_labels_revision,
+          };
+      if (notesChanged) {
+        syncNotesFromServer(merged);
+      }
+      currentRef.current = merged;
+      setCurrent(merged);
+      if (notesChanged || speakerLabelsChanged) {
+        setClassrooms((rows) =>
+          rows.map((row) =>
+            row.id === incoming.id
+              ? {
+                  ...row,
+                  ...(notesChanged
+                    ? {
+                        title: merged.title,
+                        revision: merged.revision,
+                      }
+                    : {}),
+                  speaker_labels: merged.speaker_labels,
+                  speaker_labels_revision: merged.speaker_labels_revision,
+                }
+              : row,
+          ),
+        );
+      }
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(incoming);
+      }
+      return true;
+    },
+    [hasPendingNotes, syncNotesFromServer],
+  );
+  const reconcileRefreshedSegments = useCallback(
+    (
+      classroomId: string,
+      incomingSegments: Segment[],
+      retiredSegmentIds?: string[],
+      options?: { advanceElapsedWhenBusy?: boolean },
+    ): { applied: boolean; segments: Segment[] } => {
+      if (!isIdleForSegmentSync()) {
+        if (options?.advanceElapsedWhenBusy && incomingSegments.length > 0) {
+          elapsedRef.current = Math.max(
+            elapsedRef.current,
+            maxSegmentOffset(incomingSegments) + 1000,
+          );
+        }
+        return { applied: false, segments: segmentsRef.current };
+      }
+      const pending = pendingForClassroom(classroomId);
+      pruneSupersededPending(
+        classroomId,
+        incomingSegments,
+        pending,
+        retiredSegmentIds,
+      );
+      const mergedBase = mergePendingSegments(
+        incomingSegments,
+        pending,
+        retiredSegmentIds,
+      );
+      const mergedWithSpeakers = applyPendingSpeakerEdits(
+        mergedBase,
+        pendingSpeakersForClassroom(classroomId),
+      );
+      const mergedSegments = applyPendingBookmarkEdits(
+        mergedWithSpeakers,
+        pendingBookmarksForClassroom(classroomId),
+      );
+      updateSegments(() => mergedSegments);
+      return { applied: true, segments: mergedSegments };
+    },
+    [
+      isIdleForSegmentSync,
+      pendingBookmarksForClassroom,
+      pendingForClassroom,
+      pendingSpeakersForClassroom,
+      pruneSupersededPending,
+      updateSegments,
+    ],
+  );
   const currentId = current?.id;
   useEffect(() => {
     return subscribeAudioDeviceChanges((audioInputs) => {
@@ -1795,60 +1937,9 @@ export function useClassroom() {
           currentRef.current?.segments_revision,
           data.classroom.segments_revision ?? 0,
         );
-        const hasPendingSpeakers = Boolean(
-          speakerLabelQueueRef.current?.hasPending(id),
-        );
-        const notesChanged =
-          !hasPendingNotes() &&
-          hasNewerRevision(currentRef.current?.revision, data.classroom.revision);
-        const speakerLabelsChanged = hasNewerRevision(
-          currentRef.current?.speaker_labels_revision,
-          data.classroom.speaker_labels_revision ?? 0,
-        );
-        if (notesChanged) {
-          const merged = mergeClassroomPreservingSpeakers(
-            currentRef.current,
-            data.classroom,
-            hasPendingSpeakers,
-          );
-          syncNotesFromServer(merged);
-          setCurrent(merged);
-          currentRef.current = merged;
-          if (!hasPendingSpeakers) {
-            speakerLabelQueueRef.current?.syncClassroom(data.classroom);
-          }
-        } else if (speakerLabelsChanged) {
-          const merged: Classroom = {
-            ...currentRef.current,
-            speaker_labels: hasPendingSpeakers
-              ? (currentRef.current.speaker_labels ??
-                data.classroom.speaker_labels ??
-                {})
-              : (data.classroom.speaker_labels ??
-                currentRef.current.speaker_labels ??
-                {}),
-            speaker_labels_revision: Math.max(
-              currentRef.current.speaker_labels_revision ?? 0,
-              data.classroom.speaker_labels_revision ?? 0,
-            ),
-          };
-          setCurrent(merged);
-          currentRef.current = merged;
-          setClassrooms((rows) =>
-            rows.map((row) =>
-              row.id === id
-                ? {
-                    ...row,
-                    speaker_labels: merged.speaker_labels,
-                    speaker_labels_revision: merged.speaker_labels_revision,
-                  }
-                : row,
-            ),
-          );
-          if (!hasPendingSpeakers) {
-            speakerLabelQueueRef.current?.syncClassroom(data.classroom);
-          }
-        }
+        reconcileClassroomMetadata(data.classroom, {
+          syncSegmentsRevision: false,
+        });
         if (segmentsChanged && isIdleForSegmentSync()) {
           const full = await readFullClassroom(id, requestSignal, {
             prefetchedMeta: {
@@ -1863,77 +1954,27 @@ export function useClassroom() {
             signal.aborted ||
             currentRef.current?.id !== id ||
             demoRef.current ||
-            importGenerationRef.current !== importGeneration ||
-            !isIdleForSegmentSync()
+            importGenerationRef.current !== importGeneration
           )
             return;
-          const pending = pendingForClassroom(id);
-          pruneSupersededPending(
+          const segmentSync = reconcileRefreshedSegments(
             id,
             full.segments,
-            pending,
             full.retired_segment_ids,
           );
-          const mergedSegments = mergePendingSegments(
-            full.segments,
-            pending,
-            full.retired_segment_ids,
-          );
-          updateSegments(() => mergedSegments);
+          if (!segmentSync.applied) return;
           applyAnalyses(full.analyses);
           setElapsedBoundary(
             clampSegmentOffset(
-              Math.max(elapsedRef.current, maxSegmentOffset(mergedSegments)),
+              Math.max(
+                elapsedRef.current,
+                maxSegmentOffset(segmentSync.segments),
+              ),
             ),
           );
-          const hasPendingSpeakersAfterFull = Boolean(
-            speakerLabelQueueRef.current?.hasPending(id),
-          );
-          if (
-            !hasPendingNotes() &&
-            hasNewerRevision(
-              currentRef.current?.revision,
-              full.classroom.revision,
-            )
-          ) {
-            const mergedFull = mergeClassroomPreservingSpeakers(
-              currentRef.current,
-              full.classroom,
-              hasPendingSpeakersAfterFull,
-              { preserveSegmentsRevision: false },
-            );
-            syncNotesFromServer(mergedFull);
-            setCurrent(mergedFull);
-            currentRef.current = mergedFull;
-            if (!hasPendingSpeakersAfterFull) {
-              speakerLabelQueueRef.current?.syncClassroom(full.classroom);
-            }
-          } else {
-            const preserveLocalSpeakers =
-              hasPendingSpeakersAfterFull ||
-              (currentRef.current.speaker_labels_revision ?? 0) >
-                (full.classroom.speaker_labels_revision ?? 0);
-            const merged: Classroom = {
-              ...currentRef.current,
-              segments_revision: full.classroom.segments_revision ?? 0,
-              speaker_labels: preserveLocalSpeakers
-                ? (currentRef.current.speaker_labels ??
-                  full.classroom.speaker_labels ??
-                  {})
-                : (full.classroom.speaker_labels ??
-                  currentRef.current.speaker_labels ??
-                  {}),
-              speaker_labels_revision: Math.max(
-                currentRef.current.speaker_labels_revision ?? 0,
-                full.classroom.speaker_labels_revision ?? 0,
-              ),
-            };
-            setCurrent(merged);
-            currentRef.current = merged;
-            if (!hasPendingSpeakersAfterFull) {
-              speakerLabelQueueRef.current?.syncClassroom(full.classroom);
-            }
-          }
+          reconcileClassroomMetadata(full.classroom, {
+            syncSegmentsRevision: true,
+          });
         }
       },
     });
@@ -1941,13 +1982,10 @@ export function useClassroom() {
     applyAnalyses,
     currentId,
     demo,
-    hasPendingNotes,
     isIdleForSegmentSync,
-    pendingForClassroom,
-    pruneSupersededPending,
+    reconcileClassroomMetadata,
+    reconcileRefreshedSegments,
     setElapsedBoundary,
-    syncNotesFromServer,
-    updateSegments,
   ]);
   function hasActiveClassroomBlockingPendingSaves(): boolean {
     const activeId = currentRef.current?.id;
@@ -2158,55 +2196,30 @@ export function useClassroom() {
           return;
         if (refreshed.changed && currentRef.current?.id === id) {
           applyAnalyses(refreshed.analyses);
+          let segmentsApplied = false;
           if (refreshed.segmentsReloaded) {
-            const pending = pendingForClassroom(id);
-            const hasQuarantined = quarantinedRef.current.some(
-              (q) => q.classroomId === id,
+            const segmentSync = reconcileRefreshedSegments(
+              id,
+              refreshed.segments,
+              refreshed.retired_segment_ids,
+              { advanceElapsedWhenBusy: true },
             );
-            if (
-              pending.length === 0 &&
-              !hasQuarantined &&
-              !flushing.current &&
-              pendingRef.current === 0
-            ) {
-              const mergedSegments = mergePendingSegments(
-                refreshed.segments,
-                pending,
-              );
-              updateSegments(() => mergedSegments);
+            if (segmentSync.applied) {
+              segmentsApplied = true;
               const syncedElapsed = clampSegmentOffset(
-                Math.max(previousElapsed, maxSegmentOffset(mergedSegments)),
+                Math.max(
+                  previousElapsed,
+                  maxSegmentOffset(segmentSync.segments),
+                ),
               );
               previousElapsed = syncedElapsed;
               previousElapsedRef.current = syncedElapsed;
               elapsedRef.current = syncedElapsed;
-              if (
-                !hasPendingNotes() &&
-                hasNewerRevision(
-                  currentRef.current.revision,
-                  refreshed.classroom.revision,
-                )
-              ) {
-                syncNotesFromServer(refreshed.classroom);
-                currentRef.current = refreshed.classroom;
-                setCurrent(refreshed.classroom);
-              } else {
-                const merged: Classroom = {
-                  ...currentRef.current,
-                  segments_revision: refreshed.classroom.segments_revision ?? 0,
-                };
-                currentRef.current = merged;
-                setCurrent(merged);
-              }
-            } else {
-              if (refreshed.segments.length > 0) {
-                elapsedRef.current = Math.max(
-                  elapsedRef.current,
-                  maxSegmentOffset(refreshed.segments) + 1000,
-                );
-              }
             }
           }
+          reconcileClassroomMetadata(refreshed.classroom, {
+            syncSegmentsRevision: segmentsApplied,
+          });
         }
       }
       while (audioStopPromiseRef.current) {
@@ -2214,13 +2227,14 @@ export function useClassroom() {
         if (startRunRef.current !== runId || cancellingConnectRef.current)
           return;
       }
+      const connectAbort = new AbortController();
+      connectAbortRef.current = connectAbort;
       const retainedAudioEndMs = !fresh
-        ? await getClassroomAudioStore()
-            .getAudioMetadata(id)
-            .then((meta) =>
-              meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
-            )
-            .catch(() => 0)
+        ? await readRetainedAudioTimelineEndMs(id, {
+            shouldCancel: () =>
+              startRunRef.current !== runId || cancellingConnectRef.current,
+            signal: connectAbort.signal,
+          })
         : 0;
       if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const translator = semanticFor(id);
@@ -2236,8 +2250,6 @@ export function useClassroom() {
       elapsedRef.current = resumeBase;
       setElapsedBase(resumeBase);
       setRecordingStartedAt(startTime);
-      const connectAbort = new AbortController();
-      connectAbortRef.current = connectAbort;
       let instanceStopped = false;
       liveAudioRecorder = settingsRef.current.retainLocalAudio
         ? new LiveAudioRecorder({
@@ -2966,29 +2978,28 @@ export function useClassroom() {
             importGenerationRef.current === importGeneration
           ) {
             applyAnalyses(refreshed.analyses);
-            if (refreshed.segmentsReloaded && isIdleForSegmentSync()) {
-              const syncedSegments = mergePendingSegments(
+            let segmentsApplied = false;
+            if (refreshed.segmentsReloaded) {
+              const segmentSync = reconcileRefreshedSegments(
+                active.id,
                 refreshed.segments,
-                pendingForClassroom(active.id),
                 refreshed.retired_segment_ids,
               );
-              updateSegments(() => syncedSegments);
-              setElapsedBoundary(
-                clampSegmentOffset(
-                  Math.max(
-                    elapsedRef.current,
-                    maxSegmentOffset(syncedSegments),
+              if (segmentSync.applied) {
+                segmentsApplied = true;
+                setElapsedBoundary(
+                  clampSegmentOffset(
+                    Math.max(
+                      elapsedRef.current,
+                      maxSegmentOffset(segmentSync.segments),
+                    ),
                   ),
-                ),
-              );
-              const merged: Classroom = {
-                ...currentRef.current,
-                title: refreshed.classroom.title,
-                segments_revision: refreshed.classroom.segments_revision ?? 0,
-              };
-              currentRef.current = merged;
-              setCurrent(merged);
+                );
+              }
             }
+            reconcileClassroomMetadata(refreshed.classroom, {
+              syncSegmentsRevision: segmentsApplied,
+            });
           }
           return {
             data: {
@@ -3302,20 +3313,26 @@ export function useClassroom() {
           savedSegments: 0,
           queuedSegments: 0,
           quarantinedSegments: 0,
+          retryableQuarantinedSegments: 0,
           failedTranslations: 0,
         };
       }
       let queuedSegments = 0;
       let quarantinedSegments = 0;
+      let retryableQuarantinedSegments = 0;
       for (const id of importedSegmentIds) {
         if (queue.current.has(id)) {
           queuedSegments++;
-        } else if (
-          quarantinedRef.current.some(
+        } else {
+          const quarantinedEntry = quarantinedRef.current.find(
             (q) => q.classroomId === classroomId && q.segment.id === id,
-          )
-        ) {
-          quarantinedSegments++;
+          );
+          if (quarantinedEntry) {
+            quarantinedSegments++;
+            if (quarantinedEntry.status !== 404) {
+              retryableQuarantinedSegments++;
+            }
+          }
         }
       }
       const savedSegments = Math.max(
@@ -3332,6 +3349,7 @@ export function useClassroom() {
         savedSegments,
         queuedSegments,
         quarantinedSegments,
+        retryableQuarantinedSegments,
         failedTranslations,
       };
     };
@@ -3405,12 +3423,13 @@ export function useClassroom() {
                 "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。",
               );
             }
-            const retainedAudioEndMs = await getClassroomAudioStore()
-              .getAudioMetadata(targetClassroom.id)
-              .then((meta) =>
-                meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
-              )
-              .catch(() => 0);
+            const retainedAudioEndMs = await readRetainedAudioTimelineEndMs(
+              targetClassroom.id,
+              {
+                shouldCancel: () => abortController.signal.aborted,
+                signal: abortController.signal,
+              },
+            );
             baseOffsetMs = Math.max(
               computeResumeBase(segmentsRef.current, elapsedRef.current, false),
               retainedAudioEndMs,
@@ -3586,7 +3605,20 @@ export function useClassroom() {
             cleanup: async () => {
               if (!audioRetentionOp) return;
               await audioRetentionOp;
-              if (audioStore && retainedSessionIndex !== null) {
+              if (!audioStore) return;
+              const finalCounts = getImportCounts(classroomId);
+              if (
+                !isAppendingToCurrent &&
+                finalCounts.savedSegments === 0 &&
+                finalCounts.queuedSegments === 0 &&
+                finalCounts.retryableQuarantinedSegments === 0
+              ) {
+                try {
+                  await audioStore.deleteClassroomAudio(classroomId);
+                } catch {
+                  // Never mask the primary import error with cleanup failures.
+                }
+              } else if (retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),

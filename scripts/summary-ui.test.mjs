@@ -808,6 +808,10 @@ test("archived record view blocks summary generation when notes.flush() returns 
           '"@/components/lecture-chat-panel"',
           JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
         ],
+        [
+          '"@/components/lecture-chat-container"',
+          JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
+        ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
@@ -1245,6 +1249,10 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         [
           '"@/components/lecture-chat-panel"',
           JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+        ],
+        [
+          '"@/components/lecture-chat-container"',
+          JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
         ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],

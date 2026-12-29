@@ -2,8 +2,10 @@ import { sleepOrThrowAbort } from "./abortable-sleep";
 import { api } from "./classroom-client";
 import { SPEAKER_ID_RE } from "./classroom-types";
 import {
+  MAX_PREVIOUS_SPEAKERS,
   formatPreviousTranscript,
   trimOverlap,
+  trimTurnOverlap,
   wavBase64,
   type ChunkTranscriptTurn,
   type PreviousSpeakerTurn,
@@ -1168,6 +1170,7 @@ export async function transcribeMediaChunks(
 
   let lastTranscript = "";
   let overlapAnchor = "";
+  let overlapAnchorTurns: ChunkTranscriptTurn[] = [];
   let recentSpeakers: PreviousSpeakerTurn[] = [];
   let completedChunks = 0;
   let emittedCount = 0;
@@ -1211,7 +1214,7 @@ export async function transcribeMediaChunks(
       );
       const previousSpeakers =
         validRecentSpeakers.length > 0
-          ? validRecentSpeakers.slice(-6)
+          ? validRecentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
           : undefined;
 
       let rawResult: TranscribeChunkResponse | undefined;
@@ -1306,25 +1309,16 @@ export async function transcribeMediaChunks(
               }))
               .filter((turn) => turn.text.length > 0);
       if (rawTurns && rawTurns.length > 0) {
-        const dedupedTurns: ChunkTranscriptTurn[] = [];
-        for (let idx = 0; idx < rawTurns.length; idx++) {
-          const turn = rawTurns[idx];
-          const text =
-            idx === 0 && chunk.hasOverlap && overlapAnchor
-              ? trimOverlap(overlapAnchor, turn.text)
-              : turn.text;
-          if (text) {
-            dedupedTurns.push({
-              ...(turn.speaker ? { speaker: turn.speaker } : {}),
-              text,
-            });
-          }
-        }
+        const dedupedTurns =
+          chunk.hasOverlap && (overlapAnchorTurns.length > 0 || overlapAnchor)
+            ? trimTurnOverlap(overlapAnchorTurns, rawTurns, overlapAnchor)
+            : rawTurns;
         const deduped = dedupedTurns.map((t) => t.text).join(" ");
         if (deduped) {
           const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
           lastTranscript = fullRaw;
           overlapAnchor = fullRaw;
+          overlapAnchorTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
           for (const turn of dedupedTurns) {
             if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
               recentSpeakers.push({
@@ -1333,8 +1327,8 @@ export async function transcribeMediaChunks(
               });
             }
           }
-          if (recentSpeakers.length > 6) {
-            recentSpeakers = recentSpeakers.slice(-6);
+          if (recentSpeakers.length > MAX_PREVIOUS_SPEAKERS) {
+            recentSpeakers = recentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS);
           }
           emittedCount++;
           inOnChunkTranscript = true;
@@ -1348,15 +1342,18 @@ export async function transcribeMediaChunks(
           inOnChunkTranscript = false;
         } else {
           overlapAnchor = "";
+          overlapAnchorTurns = [];
         }
       } else if (!rawText) {
         // Silence invalidates boundary overlap with subsequent speech windows.
         overlapAnchor = "";
+        overlapAnchorTurns = [];
       } else {
         const deduped =
           chunk.hasOverlap && overlapAnchor
             ? trimOverlap(overlapAnchor, rawText)
             : rawText;
+        overlapAnchorTurns = [];
         if (deduped) {
           lastTranscript = rawText;
           overlapAnchor = rawText;
