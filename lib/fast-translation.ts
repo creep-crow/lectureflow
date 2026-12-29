@@ -472,7 +472,7 @@ export function snapshotMatches(
   });
 }
 
-function snapshotSpeakerChanged(
+function snapshotBarrierChanged(
   rows: Segment[],
   expected: TranslationSnapshot[],
 ): boolean {
@@ -484,10 +484,11 @@ function snapshotSpeakerChanged(
     if (needed.has(row.id) && !byId.has(row.id)) byId.set(row.id, row);
   }
   return expected.some((prior) => {
-    if (prior.speaker === undefined) return false;
     const row = byId.get(prior.id);
+    if (!row) return false;
+    if (row.manually_edited) return true;
     return (
-      !!row &&
+      prior.speaker !== undefined &&
       normalizeSnapshotSpeaker(row.speaker) !==
         normalizeSnapshotSpeaker(prior.speaker)
     );
@@ -723,7 +724,42 @@ export class FastTranslator {
     this.dirty.set(id, ++this.dirtySeq);
   }
   private hasActiveDirty() {
-    return this.activeDirtySet().size > 0;
+    if (!this.dirty.size) return false;
+    let candidateCount = 0;
+    let singleCandidateId: string | undefined;
+    for (const id of this.dirty.keys()) {
+      if (!this.failedRefines.has(id) && !this.pinnedEdited.has(id)) {
+        candidateCount++;
+        singleCandidateId = id;
+      }
+    }
+    if (!candidateCount) return false;
+    const rows = this.callbacks.snapshot();
+    if (candidateCount === 1) {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].id === singleCandidateId) {
+          return !rows[i].manually_edited;
+        }
+      }
+      return true;
+    }
+    let seenEdited: Set<string> | undefined;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (
+        !this.dirty.has(row.id) ||
+        this.failedRefines.has(row.id) ||
+        this.pinnedEdited.has(row.id) ||
+        seenEdited?.has(row.id)
+      ) {
+        continue;
+      }
+      if (!row.manually_edited) return true;
+      seenEdited ??= new Set<string>();
+      seenEdited.add(row.id);
+      if (seenEdited.size >= candidateCount) return false;
+    }
+    return (seenEdited?.size ?? 0) < candidateCount;
   }
   private activeDirtySet() {
     const active = new Set<string>();
@@ -758,11 +794,14 @@ export class FastTranslator {
     this.dirtySince = this.hasActiveDirty() ? this.now() : 0;
   }
   private resolveRetryIds(ids: string[]) {
-    const clearFailed = new Set<string>(ids);
+    const clearFailed = new Set<string>();
     const toMarkDirty = new Set<string>();
     const rows = this.callbacks.snapshot();
     if (!rows.length) {
-      for (const id of ids) toMarkDirty.add(id);
+      for (const id of ids) {
+        clearFailed.add(id);
+        toMarkDirty.add(id);
+      }
       return { clearFailed, toMarkDirty };
     }
     const indexById = new Map<string, number>();
@@ -772,12 +811,14 @@ export class FastTranslator {
     for (const id of ids) {
       const idx = indexById.get(id);
       if (idx === undefined) {
+        clearFailed.add(id);
         toMarkDirty.add(id);
         continue;
       }
       if (rows[idx].manually_edited) continue;
       const anchorIdx = findAnchorIndex(rows, idx, this.rejectedDrafts);
       if (anchorIdx < 0) {
+        clearFailed.add(id);
         toMarkDirty.add(id);
         continue;
       }
@@ -794,6 +835,7 @@ export class FastTranslator {
           );
         });
       if (groupHasManuallyEdited) continue;
+      clearFailed.add(id);
       toMarkDirty.add(id);
       for (const memberId of groupIds) {
         clearFailed.add(memberId);
@@ -1021,6 +1063,20 @@ export class FastTranslator {
                 [item.fragment],
                 [{ ids: [item.fragment.id], translation }],
               ).some((issue) => issue.code !== "untranslated_passthrough"));
+          const preDraftRows = this.callbacks.snapshot();
+          for (let i = preDraftRows.length - 1; i >= 0; i--) {
+            if (preDraftRows[i].id === item.fragment.id) {
+              if (
+                preDraftRows[i].manually_edited &&
+                preDraftRows[i].chinese.trim()
+              ) {
+                this.rejectedDrafts.delete(item.fragment.id);
+                this.pending.delete(item.fragment.id);
+                return;
+              }
+              break;
+            }
+          }
           if (draftFidelityFailed) {
             // Withhold fidelity-rejected drafts from normal saves, UI display, and exports
             // until /api/translate/segments produces a validated translation.
@@ -1191,8 +1247,9 @@ export class FastTranslator {
           return false;
         }
         validateGroups(window.fragments, groups, true);
-        if (!snapshotMatches(this.callbacks.snapshot(), window.expected)) {
-          if (snapshotSpeakerChanged(this.callbacks.snapshot(), window.expected)) {
+        const latestRows = this.callbacks.snapshot();
+        if (!snapshotMatches(latestRows, window.expected)) {
+          if (snapshotBarrierChanged(latestRows, window.expected)) {
             this.stalledRefines = 0;
             return false;
           }
@@ -1205,7 +1262,7 @@ export class FastTranslator {
           return false;
         }
         if (!applied) {
-          if (snapshotSpeakerChanged(this.callbacks.snapshot(), window.expected)) {
+          if (snapshotBarrierChanged(this.callbacks.snapshot(), window.expected)) {
             this.stalledRefines = 0;
             return false;
           }

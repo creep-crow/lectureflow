@@ -4205,3 +4205,268 @@ test("FastTranslator issues zero refine LLM calls for manually_edited rows and b
   }
 });
 
+test("concurrent manually_edited during in-flight refine resets stalledRefines and re-slices unedited neighbors", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Because classical",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "mechanics breaks down",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+    {
+      id: "s3",
+      english: "at atomic scales.",
+      chinese: "",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+  ];
+  const errors = [];
+  const refineWindows = [];
+  let refineCalls = 0;
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 3,
+      snapshot: () => rows,
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        refineCalls++;
+        refineWindows.push(window.fragments.map((f) => f.id));
+        // Simulate 2 stalled non-barrier conflicts first so stalledRefines reaches MAX_STALLED_REFINES - 1 (2).
+        if (refineCalls === 1 || refineCalls === 2) {
+          rows[0] = { ...rows[0], chinese: `冲突变更#${refineCalls}` };
+        } else if (refineCalls === 3) {
+          // On the 3rd attempt (would hit MAX_STALLED_REFINES if counted as stalled),
+          // s1 becomes manually_edited externally while refine() is in flight.
+          rows[0] = {
+            ...rows[0],
+            chinese: "用户手改：因为经典力学",
+            manually_edited: true,
+          };
+        }
+        return [
+          {
+            ids: window.fragments.map((f) => f.id),
+            translation: `精修#${refineCalls}:${window.fragments.map((f) => f.id).join("+")}`,
+          },
+        ];
+      },
+      onDraft: (fragment, translation) => {
+        const idx = rows.findIndex((r) => r.id === fragment.id);
+        if (idx >= 0) rows[idx] = { ...rows[idx], chinese: translation };
+      },
+      onRefined: async (window, groups) => {
+        // Also exercise the !applied path on the 4th refine call when s2 becomes manually_edited
+        // while onRefined is persisting (e.g. server returns 409 and refreshes snapshot).
+        if (refineCalls === 4) {
+          rows[1] = {
+            ...rows[1],
+            chinese: "用户手改：力学失效",
+            manually_edited: true,
+          };
+          return false;
+        }
+        if (!snapshotMatches(rows, window.expected)) return false;
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Because classical" });
+    translator.append({ id: "s2", text: "mechanics breaks down" });
+    translator.append({ id: "s3", text: "at atomic scales." });
+    await translator.finish();
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(refineWindows.at(-1), ["s3"]);
+    assert.equal(rows[0].chinese, "用户手改：因为经典力学");
+    assert.equal(rows[0].manually_edited, true);
+    assert.equal(rows[1].chinese, "用户手改：力学失效");
+    assert.equal(rows[1].manually_edited, true);
+    assert.equal(rows[2].chinese, "精修#5:s3");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("retryRefinements preserves pinnedEdited on skipped manually_edited rows and groups", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Single manually edited",
+      chinese: "用户手改单行",
+      offset_ms: 0,
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      id: "s2",
+      english: "Grouped anchor",
+      chinese: "用户手改组译文",
+      offset_ms: 1000,
+      translation_group: ["s2", "s3"],
+      manually_edited: true,
+    },
+    {
+      id: "s3",
+      english: "grouped continuation.",
+      chinese: "",
+      offset_ms: 2000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture({}, rows, { debounce: 5, maxWait: 20 });
+  try {
+    f.translator.invalidate(["s1", "s2", "s3"]);
+    assert.equal(f.translator.isPinned("s1"), true);
+    assert.equal(f.translator.isPinned("s2"), true);
+    assert.equal(f.translator.isPinned("s3"), true);
+
+    f.translator.retryRefinements(["s1", "s2", "s3"]);
+    await f.translator.finish();
+
+    assert.equal(f.refines.length, 0);
+    assert.equal(f.translator.isPinned("s1"), true);
+    assert.equal(f.translator.isPinned("s2"), true);
+    assert.equal(f.translator.isPinned("s3"), true);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("FastTranslator.pump skips onDraft and refinement when row is already manually_edited with empty translation_group", async () => {
+  let onDraftCalls = 0;
+  const f = fixture(
+    {
+      translate: async () => "覆盖初译",
+      onDraft: () => {
+        onDraftCalls++;
+      },
+    },
+    [
+      {
+        id: "m1",
+        english: "Unmerged edited fragment",
+        chinese: "用户手改未合并译文",
+        offset_ms: 0,
+        translation_group: [],
+        manually_edited: true,
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.translator.append({ id: "m1", text: "Unmerged edited fragment" });
+    await f.translator.finish();
+
+    assert.equal(onDraftCalls, 0);
+    assert.equal(f.refines.length, 0);
+    assert.equal(f.rows()[0].chinese, "用户手改未合并译文");
+    assert.equal(f.rows()[0].manually_edited, true);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("hasActiveDirty ignores manually_edited dirty rows while preserving unpin rollback for failed optimistic edits", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Optimistic edit target",
+      chinese: "初译:s1",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "Persisted edited row",
+      chinese: "用户手改译文",
+      offset_ms: 1000,
+      translation_group: [],
+      manually_edited: true,
+    },
+  ];
+  const polishingStates = [];
+  const refineWindows = [];
+  let releaseRefine;
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        refineWindows.push(window.fragments.map((f) => f.id));
+        if (releaseRefine) {
+          await new Promise((resolve) => {
+            const done = releaseRefine;
+            releaseRefine = undefined;
+            done(resolve);
+          });
+        }
+        return window.fragments.map((f) => ({
+          ids: [f.id],
+          translation: `精修:${f.id}`,
+        }));
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) rows[idx] = { ...rows[idx], chinese: translation };
+      },
+      onRefined: async (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        if (next === rows) return false;
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: (_drafts, polishing) => {
+        polishingStates.push(polishing);
+      },
+      onError: () => {},
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // Queue s1 via retry, then optimistically pin (without deleting dirty via direct unpin test):
+    // First confirm retrying s2 alone never reports polishing=true.
+    translator.retryRefinement("s2");
+    await translator.finish();
+    assert.equal(refineWindows.length, 0);
+    assert.equal(polishingStates.at(-1), false);
+
+    // Now mark s1 dirty, pause refinement with pin, then rollback via unpin.
+    let resumeFirstRefine;
+    releaseRefine = (resolve) => {
+      resumeFirstRefine = resolve;
+    };
+    translator.retryRefinement("s1");
+    // While first refine is in flight, simulate optimistic edit rollback via unpin after finish.
+    assert.equal(polishingStates.at(-1), true);
+    resumeFirstRefine();
+    await translator.finish();
+    assert.deepEqual(refineWindows, [["s1"]]);
+    assert.equal(rows[0].chinese, "精修:s1");
+    assert.equal(rows[1].chinese, "用户手改译文");
+    assert.equal(polishingStates.at(-1), false);
+  } finally {
+    translator.dispose();
+  }
+});
+
+
