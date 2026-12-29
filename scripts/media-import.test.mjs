@@ -453,7 +453,7 @@ test("transcribeMediaChunks deduplicates overlap, passes prior context, retries 
   assert.equal(authCalls, 1);
 });
 
-async function loadRecordsMediaImport() {
+async function loadRecordsMediaImport(options = {}) {
   const typesUrl = asModule(await compile("../lib/classroom-types.ts"));
   const pollingUrl = asModule(await compile("../lib/classroom-polling.ts"));
   const semanticUrl = asModule(await compile("../lib/semantic-translation.ts"));
@@ -508,7 +508,8 @@ async function loadRecordsMediaImport() {
         "from " + JSON.stringify(semanticUrl),
       ),
   );
-  const segmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
+  const segmentSyncUrl =
+    options.segmentSyncUrl ?? asModule(await compile("../lib/segment-sync.ts"));
   const fastTranslationUrl = asModule(
     (await compile("../lib/fast-translation.ts"))
       .replace('from "./retry-after"', "from " + JSON.stringify(retryAfterUrl))
@@ -13490,6 +13491,248 @@ test("runRecordsMediaImport cancels immediately when AbortSignal fires during dr
       `expected immediate cancellation during 10s cooldown sleep, took ${elapsed}ms`,
     );
   } finally {
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport bounds recovery resets for a deterministic single-segment HTTP 500", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 90s -> 6 chunks (offsets 0, 17000, 34000, 51000, 68000, 85000)
+  const env = createFakeAudioEnv(90);
+  const journal = createSegmentJournal(null);
+
+  try {
+    let chunkIdx = 0;
+    let badSegment500Count = 0;
+    const savedOffsets = new Set();
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-bounded-500", title: "Bounded 500" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        // Space chunks so each healthy chunk triggers a separate recovery cycle
+        if (idx > 0) {
+          await new Promise((r) => setTimeout(r, 45));
+        }
+        return new Response(
+          JSON.stringify({ text: `Bounded 500 chunk ${idx + 1}.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-bounded-500/segments") {
+        const payload = JSON.parse(init.body);
+        const offsets = payload.segments.map((s) => s.offset_ms);
+        if (offsets.includes(0)) {
+          badSegment500Count++;
+          return new Response(
+            JSON.stringify({ error: "deterministic server bug for chunk 0" }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        for (const seg of payload.segments) {
+          savedOffsets.add(seg.offset_ms);
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Bounded 500",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 2,
+        maxRecoveryResets: 2,
+        baseDelayMs: 5,
+        maxDelayMs: 10,
+        flushIntervalMs: 60_000,
+      },
+    });
+
+    // Initial 2 attempts + 2 bounded recovery resets * 2 attempts = 6 max (never O(chunks * maxAttempts))
+    assert.equal(
+      badSegment500Count,
+      6,
+      `expected deterministic 500 segment to stop after (1 + 2) * 2 = 6 attempts, saw ${badSegment500Count}`,
+    );
+    assert.equal(result.savedSegments, 5, "all 5 healthy chunks should persist");
+    assert.equal(savedOffsets.size, 5);
+    assert.equal(result.queuedSegments, 1, "bad chunk should remain in journal");
+    const pending = await journal.listPendingForClassroom("cls-bounded-500");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].segment.offset_ms, 0);
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});
+
+test("runRecordsMediaImport immediately schedules recovery flush when a deferred HTTP 200 batch resets exhausted items", async () => {
+  const realSegmentSyncUrl = asModule(await compile("../lib/segment-sync.ts"));
+  let firstSegmentId = null;
+  globalThis.__deferredGroupTestHook = (parts) => {
+    if (!firstSegmentId && parts[0]) {
+      firstSegmentId = parts[0].id;
+      return parts;
+    }
+    if (parts[0] && parts[0].offset_ms === 17000 && firstSegmentId) {
+      return parts.map((part) => ({
+        ...part,
+        translation_group: [firstSegmentId],
+      }));
+    }
+    return parts;
+  };
+  const wrappedSegmentSyncUrl = asModule(`
+    import { splitFinalizedUtterance as realSplit } from ${JSON.stringify(realSegmentSyncUrl)};
+    export function splitFinalizedUtterance(...args) {
+      const parts = realSplit(...args);
+      return globalThis.__deferredGroupTestHook ? globalThis.__deferredGroupTestHook(parts) : parts;
+    }
+  `);
+
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport({ segmentSyncUrl: wrappedSegmentSyncUrl });
+  const origFetch = globalThis.fetch;
+  // 40s -> 3 chunks (offsets 0, 17000, 34000)
+  const env = createFakeAudioEnv(40);
+  const journal = createSegmentJournal(null);
+
+  try {
+    let chunkIdx = 0;
+    let chunk0FailCount = 0;
+    let sawDeferredChunk1Post = false;
+    let chunk0And1SavedBeforeChunk2 = false;
+    let chunk2Transcribed = false;
+    let resolveRecovered;
+    const recoveredPromise = new Promise((resolve) => {
+      resolveRecovered = resolve;
+    });
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "cls-deferred-recovery", title: "Deferred Recovery" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        if (idx === 1) {
+          // Wait for chunk 0 to exhaust maxAttempts=2
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (idx === 2) {
+          // Hold chunk 2 open to prove deferred HTTP 200 on chunk 1 immediately flushes chunk 0+1
+          await Promise.race([
+            recoveredPromise,
+            new Promise((r) => setTimeout(r, 500)),
+          ]);
+          chunk2Transcribed = true;
+        }
+        return new Response(
+          JSON.stringify({ text: `Deferred recovery chunk ${idx + 1}.` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        return new Response(JSON.stringify({ error: "translation disabled" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-deferred-recovery/segments") {
+        const payload = JSON.parse(init.body);
+        const offsets = payload.segments.map((s) => s.offset_ms);
+        if (offsets.includes(0) && chunk0FailCount < 2) {
+          chunk0FailCount++;
+          return new Response(JSON.stringify({ error: "transient 503" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (offsets.length === 1 && offsets[0] === 17000) {
+          sawDeferredChunk1Post = true;
+        }
+        if (offsets.includes(0) && offsets.includes(17000)) {
+          if (!chunk2Transcribed) {
+            chunk0And1SavedBeforeChunk2 = true;
+          }
+          resolveRecovered();
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Deferred Recovery",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 2,
+        baseDelayMs: 10,
+        maxDelayMs: 15,
+        flushIntervalMs: 60_000,
+      },
+    });
+
+    assert.equal(chunk0FailCount, 2, "chunk 0 should exhaust initial 2 attempts");
+    assert.equal(
+      sawDeferredChunk1Post,
+      true,
+      "chunk 1 should first POST alone as a deferred batch",
+    );
+    assert.equal(
+      chunk0And1SavedBeforeChunk2,
+      true,
+      "deferred HTTP 200 must immediately trigger recovery flush for chunk 0 + chunk 1 before flushTimer or chunk 2",
+    );
+    assert.equal(result.savedSegments, 3);
+    assert.equal(result.queuedSegments, 0);
+    assert.deepEqual(
+      await journal.listPendingForClassroom("cls-deferred-recovery"),
+      [],
+    );
+  } finally {
+    delete globalThis.__deferredGroupTestHook;
+    journal.close();
     globalThis.fetch = origFetch;
     env.restore();
   }

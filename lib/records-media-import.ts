@@ -44,6 +44,7 @@ import { TranslationKeyPool } from "@/lib/translation-key-pool";
 import { createTranslationCallbacks } from "@/lib/translation-request";
 
 const DEFAULT_SAVE_MAX_ATTEMPTS = 4;
+const DEFAULT_SAVE_MAX_RECOVERY_RESETS = 2;
 const DEFAULT_SAVE_BASE_DELAY_MS = 500;
 const DEFAULT_SAVE_MAX_DELAY_MS = 4000;
 const DEFAULT_SAVE_FLUSH_INTERVAL_MS = 4000;
@@ -60,6 +61,7 @@ function formatAudioRetentionFailure(error: unknown): string {
 
 export type RecordsImportSaveRetryOptions = {
   maxAttempts?: number;
+  maxRecoveryResets?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
   flushIntervalMs?: number;
@@ -82,12 +84,14 @@ type QueuedRecordsSegment = QueuedSegmentItem & {
   persistedPromise: Promise<boolean>;
   persisted?: boolean;
   attempts: number;
+  recoveryResets: number;
   hasNonRetryableFailure?: boolean;
 };
 
 type FlushOnceResult = {
   ok: boolean;
   progressed: boolean;
+  recovered?: boolean;
   error?: unknown;
 };
 
@@ -232,6 +236,10 @@ export async function runRecordsMediaImport(
         1,
         params.saveRetry?.maxAttempts ?? DEFAULT_SAVE_MAX_ATTEMPTS,
       );
+      const saveMaxRecoveryResets = Math.max(
+        0,
+        params.saveRetry?.maxRecoveryResets ?? DEFAULT_SAVE_MAX_RECOVERY_RESETS,
+      );
       const saveBaseDelayMs = Math.max(
         1,
         params.saveRetry?.baseDelayMs ?? DEFAULT_SAVE_BASE_DELAY_MS,
@@ -321,13 +329,25 @@ export async function runRecordsMediaImport(
         }
       };
 
-      const recordHealthySaveSuccess = () => {
+      const recordHealthySaveSuccess = (
+        attemptedItems?: readonly QueuedRecordsSegment[],
+      ): boolean => {
         clearSaveCooldown();
+        const attemptedSet = attemptedItems ? new Set(attemptedItems) : null;
+        let recoveredAny = false;
         for (const item of saveQueue.values()) {
-          if (!item.hasNonRetryableFailure) {
+          if (item.hasNonRetryableFailure || item.attempts === 0) continue;
+          if (attemptedSet?.has(item)) {
             item.attempts = 0;
+            continue;
+          }
+          if (item.recoveryResets < saveMaxRecoveryResets) {
+            item.attempts = 0;
+            item.recoveryResets += 1;
+            recoveredAny = true;
           }
         }
+        return recoveredAny;
       };
 
       const hasUnacknowledgedSave = (id: string): boolean =>
@@ -413,6 +433,7 @@ export async function runRecordsMediaImport(
             seq,
             persistedPromise: Promise.resolve(false),
             attempts: 0,
+            recoveryResets: 0,
           };
           if (!reloadableJournal) {
             item.persisted = false;
@@ -467,6 +488,7 @@ export async function runRecordsMediaImport(
           return { ok: true, progressed: false };
         }
         clearCooldownWakeTimer();
+        let recoveredAny = false;
         let shouldScheduleRecoveryFlush = false;
         const task = (async (): Promise<FlushOnceResult> => {
           try {
@@ -505,7 +527,9 @@ export async function runRecordsMediaImport(
                       body: JSON.stringify({ segments: batchSegments }),
                     },
                   );
-                  recordHealthySaveSuccess();
+                  if (recordHealthySaveSuccess(attemptedItems)) {
+                    recoveredAny = true;
+                  }
                   clearAckPhaseHandoff();
                   ackPhaseHandoff = new Promise<void>((resolve) => {
                     resolveAckPhaseHandoff = resolve;
@@ -661,19 +685,21 @@ export async function runRecordsMediaImport(
             }
             if (result.progressed) {
               emitActiveProgress();
-              if (
-                result.ok &&
-                saveQueue.size > 0 &&
-                hasRetryableItems() &&
-                !finished &&
-                !signal.aborted
-              ) {
-                shouldScheduleRecoveryFlush = true;
-              }
+            }
+            if (
+              (result.progressed || recoveredAny) &&
+              result.ok &&
+              saveQueue.size > 0 &&
+              hasRetryableItems() &&
+              !finished &&
+              !signal.aborted
+            ) {
+              shouldScheduleRecoveryFlush = true;
             }
             return {
               ok: result.ok,
               progressed: result.progressed,
+              ...(recoveredAny ? { recovered: true } : {}),
               error: result.error,
             };
           } catch (err) {
@@ -728,10 +754,14 @@ export async function runRecordsMediaImport(
 
           let attemptError: unknown;
           let sawFlushFailure = false;
+          let sawRecovery = false;
           const drained = await drainSaves(
             () => saveQueue,
             async () => {
               const outcome = await flushOnce({ bypassCooldown: true });
+              if (outcome.recovered) {
+                sawRecovery = true;
+              }
               if (!outcome.ok) {
                 sawFlushFailure = true;
                 attemptError = outcome.error;
@@ -745,6 +775,10 @@ export async function runRecordsMediaImport(
 
           if (drained || !hasPendingTargets()) return true;
           if (signal.aborted) return false;
+          if (sawRecovery && !sawFlushFailure) {
+            if (!hasRetryableItems(targets)) return false;
+            continue;
+          }
           if (!sawFlushFailure) return false;
           if (!hasRetryableItems(targets)) return false;
           if (attemptError !== undefined && !isRetryableSaveError(attemptError)) {
@@ -971,6 +1005,7 @@ export async function runRecordsMediaImport(
         getPreview: () => latestPreview,
         onError: ({ completedChunks, currentChunk, counts, preview }) => {
           finished = true;
+          clearCooldownWakeTimer();
           onProgress({
             phase: "error",
             durationSeconds: getDurationSeconds(),
