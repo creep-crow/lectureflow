@@ -12156,61 +12156,61 @@ test("runRecordsMediaImport rolls back orphaned blobs when savedSegments and que
   }
 });
 
-test("useClassroom importMedia sets audioStorageWarning for quota, limit, error, unsupported, and rejected saveMediaBlob promises", async () => {
+async function createUseClassroomImportHarness({
+  classroomIdPrefix = "cls-uc-",
+  classroomTitle = "UC Import",
+  defaultFlushResult = { ok: true, quarantinedCount: 0 },
+} = {}) {
   let activeAudioStore = null;
   let activeRunChunkedMediaImport = null;
-  globalThis.__ucAudioWarnStore = () => activeAudioStore;
-  globalThis.__ucRunChunkedImport = (...args) =>
-    activeRunChunkedMediaImport(...args);
+  let activeFlushSegmentBatch = async () => defaultFlushResult;
+  const ctxKey = `__ucHarness_${Math.random().toString(36).slice(2)}`;
 
   let states = [];
   let refs = [];
   let cursor = 0;
   let refCursor = 0;
-  let latestHook = null;
   let runClassroomHook = null;
+
+  const ctx = {
+    states,
+    refs,
+    nextState: () => cursor++,
+    nextRef: () => refCursor++,
+    getAudioStore: () => activeAudioStore,
+    runChunkedImport: (...args) => activeRunChunkedMediaImport(...args),
+    flushSegmentBatch: (...args) => activeFlushSegmentBatch(...args),
+  };
+  globalThis[ctxKey] = ctx;
 
   const reactStubUrl = asModule(`
     export function useState(init) {
-      const idx = globalThis.__ucReact.nextState();
-      if (!(idx in globalThis.__ucReact.states)) {
-        globalThis.__ucReact.states[idx] = typeof init === "function" ? init() : init;
+      const c = globalThis[${JSON.stringify(ctxKey)}];
+      const idx = c.nextState();
+      if (!(idx in c.states)) {
+        c.states[idx] = typeof init === "function" ? init() : init;
       }
       const setState = (next) => {
-        const prev = globalThis.__ucReact.states[idx];
-        globalThis.__ucReact.states[idx] = typeof next === "function" ? next(prev) : next;
+        const prev = c.states[idx];
+        c.states[idx] = typeof next === "function" ? next(prev) : next;
       };
-      return [globalThis.__ucReact.states[idx], setState];
+      return [c.states[idx], setState];
     }
     export function useRef(init) {
-      const idx = globalThis.__ucReact.nextRef();
-      if (!(idx in globalThis.__ucReact.refs)) {
-        globalThis.__ucReact.refs[idx] = { current: init };
+      const c = globalThis[${JSON.stringify(ctxKey)}];
+      const idx = c.nextRef();
+      if (!(idx in c.refs)) {
+        c.refs[idx] = { current: init };
       }
-      return globalThis.__ucReact.refs[idx];
+      return c.refs[idx];
     }
     export function useCallback(fn) { return fn; }
     export function useMemo(fn) { return fn(); }
     export function useEffect() {}
     export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
   `);
-
-  globalThis.__ucReact = {
-    states,
-    refs,
-    nextState: () => cursor++,
-    nextRef: () => refCursor++,
-  };
-
-  const renderHook = () => {
-    cursor = 0;
-    refCursor = 0;
-    latestHook = runClassroomHook();
-    return latestHook;
-  };
-
   const audioStoreStubUrl = asModule(`
-    export function getClassroomAudioStore() { return globalThis.__ucAudioWarnStore(); }
+    export function getClassroomAudioStore() { return globalThis[${JSON.stringify(ctxKey)}].getAudioStore(); }
     export function trashClassroomAndClearLocalAudio() { return Promise.resolve({ ok: true }); }
   `);
   const audioTimelineUrl = asModule(await compile("../lib/audio-timeline.ts"));
@@ -12225,413 +12225,7 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
     export async function api(path, init) {
       if (path === "/api/classrooms" && init?.method === "POST") {
         seq++;
-        return { id: "cls-uc-" + seq, title: "UC Import", notes: "", created_at: 1, updated_at: 1 };
-      }
-      return { ok: true };
-    }
-    export function computeResumeBase() { return 0; }
-    export function downloadClassroom() {}
-    export function downloadGroupedClassroomBackup() {}
-    export function readFullClassroom() { return Promise.resolve(null); }
-    export function refreshClassroomIfStale() { return Promise.resolve(null); }
-    export function toRecoveryError(e, fallback) { return { message: e?.message || fallback, kind: "generic" }; }
-    export function isAuthRecoveryError() { return false; }
-    export class ApiError extends Error {}
-  `);
-  const exportRecoveryStubUrl = asModule(`
-    export class ClassroomExportController {
-      subscribe = () => () => {};
-      getSnapshot = () => ({ exporting: false, error: null });
-      setScope() {}
-      begin() { return 1; }
-      isCurrent() { return true; }
-      cancel() {}
-    }
-  `);
-  const notesHookStubUrl = asModule(`
-    export function useNotesAutosave() {
-      return {
-        draft: "",
-        dirty: false,
-        saveState: "idle",
-        localDraftState: "none",
-        error: "",
-        errorInfo: null,
-        conflict: null,
-        setDraft() {},
-        saveNow: async () => true,
-        flush: async () => true,
-        discard() {},
-        loadClassroom() {},
-        syncFromServer() {},
-        hasPendingWork: () => false,
-        retryPending: async () => true,
-      };
-    }
-  `);
-  const localJournalStubUrl = asModule(`
-    export const localJournal = {
-      load: async () => [],
-      save: async () => {},
-      clear: async () => {},
-      subscribe: () => () => {},
-      getStorageState: () => ({ status: "idle", pendingCount: 0 }),
-    };
-  `);
-  const segmentSyncStubUrl = asModule(await compile("../lib/segment-sync.ts"));
-  const reauthStubUrl = asModule(`
-    export function reauthenticateInline() { return Promise.resolve(false); }
-  `);
-  const pollingStubUrl = topPollingUrl;
-  const failoverStubUrl = asModule(`
-    export class GeminiFailoverController {
-      reset() {}
-      dispose() {}
-    }
-  `);
-  const geminiLiveStubUrl = asModule(`
-    export class GeminiLiveClient {
-      connect() {}
-      disconnect() {}
-    }
-    export const LIVE_MODEL = "gemini-live";
-    export const LIVE_MODELS = [];
-  `);
-  const chunksStubUrl = asModule(`
-    export const CHUNK_MODELS = [];
-    export function wavBase64() { return ""; }
-    export function transcribeChunk() { return Promise.resolve({ text: "" }); }
-  `);
-  const mediaImportStubUrl = asModule(`
-    export function isAbortError(err) { return err?.name === "AbortError"; }
-    export function runChunkedMediaImport(opts) {
-      return globalThis.__ucRunChunkedImport(opts);
-    }
-  `);
-  const prefsStubUrl = asModule(`
-    export function readConnectionSettings(_s, init) { return init; }
-    export function saveConnectionSettings() {}
-    export function clearConnectionSettings() {}
-    export function translationKeys() { return []; }
-    export function resolveMissingConnectionKeys() { return null; }
-  `);
-  const keyPoolStubUrl = asModule(`
-    export class TranslationKeyPool {
-      dispose() {}
-    }
-  `);
-  const translationRequestStubUrl = asModule(`
-    export function createTranslationCallbacks() {
-      return { translateDraft: async () => "", translateRefinement: async () => ({}) };
-    }
-  `);
-  const translationClientStubUrl = asModule(`
-    export function requestTranslation() { return Promise.resolve(""); }
-  `);
-  const saveQueueStubUrl = asModule(`
-    export function clampSegmentOffset(n) { return Math.max(0, Math.round(n)); }
-    export function normalizeSegmentForSave(s) { return s; }
-    export function flushSegmentBatch() { return Promise.resolve({ ok: true }); }
-    export function drainSaves() { return Promise.resolve(true); }
-  `);
-  const segmentJournalStubUrl = asModule(`
-    export function applyPendingSpeakerEdits(rows) { return rows; }
-    export function collectRefinedSegmentIds() { return new Set(); }
-    export function createSegmentJournal() {
-      return {
-        isDurable: async () => false,
-        putPending: async () => false,
-        deletePending: async () => {},
-        listPending: async () => [],
-        putPendingSpeaker: async () => {},
-        ackPendingSpeaker: async () => {},
-        listAllPendingSpeakers: async () => [],
-        listPendingSpeakersForClassroom: async () => [],
-        close() {},
-      };
-    }
-    export function filterQuarantinedForClassroom(list) { return list; }
-    export function findSupersededPendingEntries() { return []; }
-    export function groupOrphanedQuarantined() { return []; }
-    export function journalKey(c, id) { return c + ":" + id; }
-    export function mergePendingSegments(rows) { return rows; }
-  `);
-  const syncScopeUrl = asModule(await compile("../lib/sync-scope.ts"));
-  const translationConfigStubUrl = asModule(`
-    export const DEEPSEEK_URL = "https://api.deepseek.com";
-    export const TRANSLATION_MODELS = [];
-    export const DEFAULT_TRANSLATION_MODEL = "deepseek-chat";
-    export function translationStageOptions() { return {}; }
-  `);
-  const semanticStubUrl = topSemanticUrl;
-  const fastTranslationStubUrl = asModule(`
-    export class FastTranslator {
-      append() {}
-      finish() { return Promise.resolve(); }
-      dispose() {}
-      flushNow() {}
-      get pendingCount() { return 0; }
-    }
-    export function applyRefinement(rows) { return rows; }
-    export function snapshotMatches() { return true; }
-  `);
-  const demoStubUrl = asModule(`
-    export const DEMO_CLASSROOM = { id: "demo", title: "Demo", notes: "", created_at: 0, updated_at: 0 };
-    export const DEMO_SEGMENTS = [];
-    export const DEMO_ANALYSES = [];
-  `);
-  const typesStubUrl = topTypesUrl;
-  const segmentEditStubUrl = asModule(`
-    export function applyLocalSegmentEdit(rows) { return rows; }
-    export function applyOptimisticSegmentEdit(rows) { return { rows, patch: null }; }
-    export function reconcileConflictSegment(rows) { return rows; }
-    export function revertOptimisticSegmentEdit(rows) { return rows; }
-  `);
-
-  let hookCode = await compile("../hooks/use-classroom.ts");
-  const replacements = [
-    ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
-    ['from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreStubUrl)}`],
-    ['from "@/lib/audio-timeline"', `from ${JSON.stringify(audioTimelineUrl)}`],
-    ['from "@/lib/live-audio-recorder"', `from ${JSON.stringify(liveAudioRecorderStubUrl)}`],
-    ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
-    ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
-    ['from "@/hooks/use-notes-autosave"', `from ${JSON.stringify(notesHookStubUrl)}`],
-    ['from "@/lib/local-journal"', `from ${JSON.stringify(localJournalStubUrl)}`],
-    ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncStubUrl)}`],
-    ['from "@/lib/segment-edit"', `from ${JSON.stringify(segmentEditStubUrl)}`],
-    ['from "@/lib/reauth"', `from ${JSON.stringify(reauthStubUrl)}`],
-    ['from "@/lib/classroom-polling"', `from ${JSON.stringify(pollingStubUrl)}`],
-    ['from "@/lib/gemini-failover"', `from ${JSON.stringify(failoverStubUrl)}`],
-    ['from "@/lib/gemini-live"', `from ${JSON.stringify(geminiLiveStubUrl)}`],
-    ['from "@/lib/gemini-chunks"', `from ${JSON.stringify(chunksStubUrl)}`],
-    ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportStubUrl)}`],
-    ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
-    ['from "@/lib/connection-preferences"', `from ${JSON.stringify(prefsStubUrl)}`],
-    ['from "@/lib/translation-key-pool"', `from ${JSON.stringify(keyPoolStubUrl)}`],
-    ['from "@/lib/translation-request"', `from ${JSON.stringify(translationRequestStubUrl)}`],
-    ['from "@/lib/translation-client"', `from ${JSON.stringify(translationClientStubUrl)}`],
-    ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueStubUrl)}`],
-    ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalStubUrl)}`],
-    ['from "@/lib/sync-scope"', `from ${JSON.stringify(syncScopeUrl)}`],
-    ['from "@/lib/translation-config"', `from ${JSON.stringify(translationConfigStubUrl)}`],
-    ['from "@/lib/semantic-translation"', `from ${JSON.stringify(semanticStubUrl)}`],
-    ['from "@/lib/fast-translation"', `from ${JSON.stringify(fastTranslationStubUrl)}`],
-    ['from "@/lib/demo-data"', `from ${JSON.stringify(demoStubUrl)}`],
-    ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
-  ];
-  for (const [from, to] of replacements) {
-    hookCode = hookCode.replaceAll(from, to);
-  }
-  ({ useClassroom: runClassroomHook } = await import(asModule(hookCode)));
-
-  activeRunChunkedMediaImport = async ({ setup }) => {
-    const session = await setup({
-      getDurationSeconds: () => 4,
-      getProgressState: () => ({
-        completedChunks: 1,
-        currentChunk: 1,
-        totalChunks: 1,
-        transcribingDone: true,
-      }),
-      emitChunkProgress: () => {},
-    });
-    session.onChunkTranscript({
-      text: "Hello from classroom import.",
-      offsetMs: 0,
-      chunkIndex: 1,
-      totalChunks: 1,
-    });
-    await session.cleanup?.();
-    return {
-      phase: "completed",
-      cancelled: false,
-      classroomId: session.classroomId,
-      savedSegments: 1,
-      queuedSegments: 0,
-      failedTranslations: 0,
-      transcribedSegments: 1,
-    };
-  };
-
-  const cases = [
-    {
-      label: "quota",
-      saveMediaBlob: async () => ({
-        ok: false,
-        reason: "quota",
-        message: "浏览器本地存储空间不足。",
-      }),
-      expected: "浏览器本地存储空间不足。",
-    },
-    {
-      label: "limit",
-      saveMediaBlob: async () => ({
-        ok: false,
-        reason: "limit",
-        message: "文件超过 200 MB 上限。",
-      }),
-      expected: "文件超过 200 MB 上限。",
-    },
-    {
-      label: "error",
-      saveMediaBlob: async () => ({
-        ok: false,
-        reason: "error",
-        message: "IndexedDB 打开失败。",
-      }),
-      expected: "IndexedDB 打开失败。",
-    },
-    {
-      label: "unsupported",
-      saveMediaBlob: async () => ({
-        ok: false,
-        reason: "unsupported",
-        message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
-      }),
-      expected: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
-    },
-    {
-      label: "rejected-error",
-      saveMediaBlob: async () => {
-        throw new Error("Unexpected IDB rejection");
-      },
-      expected: "Unexpected IDB rejection",
-    },
-    {
-      label: "rejected-fallback",
-      saveMediaBlob: async () => {
-        throw new Error("");
-      },
-      expected: "本地音频保存失败，转写与笔记不受影响。",
-    },
-  ];
-
-  try {
-    for (const testCase of cases) {
-      states = [];
-      refs = [];
-      globalThis.__ucReact.states = states;
-      globalThis.__ucReact.refs = refs;
-      activeAudioStore = {
-        saveMediaBlob: testCase.saveMediaBlob,
-        async updateSessionDuration() {},
-        async getAudioMetadata() {
-          return null;
-        },
-        async deleteClassroomAudio() {},
-      };
-
-      const hook = renderHook();
-      await hook.importMedia({
-        file: new File([new Uint8Array([1, 2, 3, 4])], "lecture.wav", {
-          type: "audio/wav",
-        }),
-        title: `Classroom ${testCase.label}`,
-        destination: "new",
-        retainLocalAudio: true,
-        onProgress: () => {},
-      });
-      const updated = renderHook();
-      assert.equal(
-        updated.audioStorageWarning,
-        testCase.expected,
-        `useClassroom must set audioStorageWarning for ${testCase.label}`,
-      );
-    }
-  } finally {
-    delete globalThis.__ucAudioWarnStore;
-    delete globalThis.__ucRunChunkedImport;
-    delete globalThis.__ucReact;
-  }
-});
-
-test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment new-classroom failure, preserves primary errors, keeps audio when saved/queued, and preserves prior audio on existing-classroom appends", async () => {
-  const timelineUrl = asModule(await compile("../lib/audio-timeline.ts"));
-  const idbHelpersUrl = asModule(await compile("../lib/idb-helpers.ts"));
-  const audioStoreImplUrl = asModule(
-    (await compile("../lib/audio-store.ts"))
-      .replace('from "./idb-helpers"', "from " + JSON.stringify(idbHelpersUrl))
-      .replace('from "./audio-timeline"', "from " + JSON.stringify(timelineUrl)),
-  );
-  const { createMemoryAudioStore } = await import(audioStoreImplUrl);
-
-  let activeAudioStore = null;
-  let activeRunChunkedMediaImport = null;
-  let activeFlushSegmentBatch = null;
-  globalThis.__ucRollbackAudioStore = () => activeAudioStore;
-  globalThis.__ucRollbackRunChunkedImport = (...args) =>
-    activeRunChunkedMediaImport(...args);
-  globalThis.__ucRollbackFlushSegmentBatch = (...args) =>
-    activeFlushSegmentBatch(...args);
-
-  let states = [];
-  let refs = [];
-  let cursor = 0;
-  let refCursor = 0;
-  let runClassroomHook = null;
-
-  const reactStubUrl = asModule(`
-    export function useState(init) {
-      const idx = globalThis.__ucRollbackReact.nextState();
-      if (!(idx in globalThis.__ucRollbackReact.states)) {
-        globalThis.__ucRollbackReact.states[idx] = typeof init === "function" ? init() : init;
-      }
-      const setState = (next) => {
-        const prev = globalThis.__ucRollbackReact.states[idx];
-        globalThis.__ucRollbackReact.states[idx] = typeof next === "function" ? next(prev) : next;
-      };
-      return [globalThis.__ucRollbackReact.states[idx], setState];
-    }
-    export function useRef(init) {
-      const idx = globalThis.__ucRollbackReact.nextRef();
-      if (!(idx in globalThis.__ucRollbackReact.refs)) {
-        globalThis.__ucRollbackReact.refs[idx] = { current: init };
-      }
-      return globalThis.__ucRollbackReact.refs[idx];
-    }
-    export function useCallback(fn) { return fn; }
-    export function useMemo(fn) { return fn(); }
-    export function useEffect() {}
-    export function useSyncExternalStore(_sub, getSnap) { return getSnap(); }
-  `);
-
-  globalThis.__ucRollbackReact = {
-    states,
-    refs,
-    nextState: () => cursor++,
-    nextRef: () => refCursor++,
-  };
-
-  const resetHookState = () => {
-    states = [];
-    refs = [];
-    globalThis.__ucRollbackReact.states = states;
-    globalThis.__ucRollbackReact.refs = refs;
-  };
-
-  const renderHook = () => {
-    cursor = 0;
-    refCursor = 0;
-    return runClassroomHook();
-  };
-
-  const audioStoreStubUrl = asModule(`
-    export function getClassroomAudioStore() { return globalThis.__ucRollbackAudioStore(); }
-    export function trashClassroomAndClearLocalAudio() { return Promise.resolve({ ok: true }); }
-  `);
-  const liveAudioRecorderStubUrl = asModule(`
-    export class LiveAudioRecorder {
-      start() { return false; }
-      stop() { return Promise.resolve(); }
-    }
-  `);
-  const clientStubUrl = asModule(`
-    let seq = 0;
-    export async function api(path, init) {
-      if (path === "/api/classrooms" && init?.method === "POST") {
-        seq++;
-        return { id: "cls-uc-rb-" + seq, title: "UC Rollback", notes: "", created_at: 1, updated_at: 1 };
+        return { id: ${JSON.stringify(classroomIdPrefix)} + seq, title: ${JSON.stringify(classroomTitle)}, notes: "", created_at: 1, updated_at: 1 };
       }
       return { ok: true };
     }
@@ -12710,7 +12304,7 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
   const mediaImportStubUrl = asModule(`
     export function isAbortError(err) { return err?.name === "AbortError"; }
     export function runChunkedMediaImport(opts) {
-      return globalThis.__ucRollbackRunChunkedImport(opts);
+      return globalThis[${JSON.stringify(ctxKey)}].runChunkedImport(opts);
     }
   `);
   const prefsStubUrl = asModule(`
@@ -12737,7 +12331,7 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
     export function clampSegmentOffset(n) { return Math.max(0, Math.round(n)); }
     export function normalizeSegmentForSave(s) { return s; }
     export function flushSegmentBatch(opts) {
-      return globalThis.__ucRollbackFlushSegmentBatch(opts);
+      return globalThis[${JSON.stringify(ctxKey)}].flushSegmentBatch(opts);
     }
     export async function drainSaves(_getQueue, flush) {
       return flush();
@@ -12802,7 +12396,7 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
   const replacements = [
     ['from "react"', `from ${JSON.stringify(reactStubUrl)}`],
     ['from "@/lib/audio-store"', `from ${JSON.stringify(audioStoreStubUrl)}`],
-    ['from "@/lib/audio-timeline"', `from ${JSON.stringify(timelineUrl)}`],
+    ['from "@/lib/audio-timeline"', `from ${JSON.stringify(audioTimelineUrl)}`],
     ['from "@/lib/live-audio-recorder"', `from ${JSON.stringify(liveAudioRecorderStubUrl)}`],
     ['from "@/lib/classroom-client"', `from ${JSON.stringify(clientStubUrl)}`],
     ['from "@/lib/export-recovery"', `from ${JSON.stringify(exportRecoveryStubUrl)}`],
@@ -12835,15 +12429,200 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
   }
   ({ useClassroom: runClassroomHook } = await import(asModule(hookCode)));
 
+  return {
+    audioTimelineUrl,
+    setAudioStore(store) {
+      activeAudioStore = store;
+    },
+    setRunChunkedMediaImport(fn) {
+      activeRunChunkedMediaImport = fn;
+    },
+    setFlushSegmentBatch(fn) {
+      activeFlushSegmentBatch = fn;
+    },
+    resetHookState() {
+      states = [];
+      refs = [];
+      ctx.states = states;
+      ctx.refs = refs;
+    },
+    renderHook() {
+      cursor = 0;
+      refCursor = 0;
+      return runClassroomHook();
+    },
+    dispose() {
+      delete globalThis[ctxKey];
+    },
+  };
+}
+
+test("useClassroom importMedia sets audioStorageWarning for quota, limit, error, unsupported, and rejected saveMediaBlob promises", async () => {
+  const harness = await createUseClassroomImportHarness();
+
+  harness.setRunChunkedMediaImport(async ({ setup }) => {
+    const session = await setup({
+      getDurationSeconds: () => 4,
+      getProgressState: () => ({
+        completedChunks: 1,
+        currentChunk: 1,
+        totalChunks: 1,
+        transcribingDone: true,
+      }),
+      emitChunkProgress: () => {},
+    });
+    session.onChunkTranscript({
+      text: "Hello from classroom import.",
+      offsetMs: 0,
+      chunkIndex: 1,
+      totalChunks: 1,
+    });
+    await session.cleanup?.();
+    return {
+      phase: "completed",
+      cancelled: false,
+      classroomId: session.classroomId,
+      savedSegments: 1,
+      queuedSegments: 0,
+      failedTranslations: 0,
+      transcribedSegments: 1,
+    };
+  });
+
+  const cases = [
+    {
+      label: "quota",
+      saveMediaBlob: async () => ({
+        ok: false,
+        reason: "quota",
+        message: "浏览器本地存储空间不足。",
+      }),
+      expected: "浏览器本地存储空间不足。",
+    },
+    {
+      label: "limit",
+      saveMediaBlob: async () => ({
+        ok: false,
+        reason: "limit",
+        message: "文件超过 200 MB 上限。",
+      }),
+      expected: "文件超过 200 MB 上限。",
+    },
+    {
+      label: "error",
+      saveMediaBlob: async () => ({
+        ok: false,
+        reason: "error",
+        message: "IndexedDB 打开失败。",
+      }),
+      expected: "IndexedDB 打开失败。",
+    },
+    {
+      label: "unsupported",
+      saveMediaBlob: async () => ({
+        ok: false,
+        reason: "unsupported",
+        message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+      }),
+      expected: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+    },
+    {
+      label: "rejected-error",
+      saveMediaBlob: async () => {
+        throw new Error("Unexpected IDB rejection");
+      },
+      expected: "Unexpected IDB rejection",
+    },
+    {
+      label: "rejected-fallback",
+      saveMediaBlob: async () => {
+        throw new Error("");
+      },
+      expected: "本地音频保存失败，转写与笔记不受影响。",
+    },
+  ];
+
+  try {
+    for (const testCase of cases) {
+      harness.resetHookState();
+      harness.setAudioStore({
+        saveMediaBlob: testCase.saveMediaBlob,
+        async updateSessionDuration() {},
+        async getAudioMetadata() {
+          return null;
+        },
+        async deleteClassroomAudio() {},
+      });
+
+      const hook = harness.renderHook();
+      await hook.importMedia({
+        file: new File([new Uint8Array([1, 2, 3, 4])], "lecture.wav", {
+          type: "audio/wav",
+        }),
+        title: `Classroom ${testCase.label}`,
+        destination: "new",
+        retainLocalAudio: true,
+        onProgress: () => {},
+      });
+      const updated = harness.renderHook();
+      assert.equal(
+        updated.audioStorageWarning,
+        testCase.expected,
+        `useClassroom must set audioStorageWarning for ${testCase.label}`,
+      );
+    }
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("useClassroom importMedia rolls back orphaned audio blobs on terminal 404 failure, preserves audio for recoverable quarantines/saved/queued/appends, and preserves primary errors", async () => {
+  const harness = await createUseClassroomImportHarness({
+    classroomIdPrefix: "cls-uc-rb-",
+    classroomTitle: "UC Rollback",
+  });
+  const idbHelpersUrl = asModule(await compile("../lib/idb-helpers.ts"));
+  const audioStoreImplUrl = asModule(
+    (await compile("../lib/audio-store.ts"))
+      .replace('from "./idb-helpers"', "from " + JSON.stringify(idbHelpersUrl))
+      .replace(
+        'from "./audio-timeline"',
+        "from " + JSON.stringify(harness.audioTimelineUrl),
+      ),
+  );
+  const { createMemoryAudioStore } = await import(audioStoreImplUrl);
+
   const makeWavFile = (name = "lecture.wav") =>
     new File([new Uint8Array([1, 2, 3, 4])], name, { type: "audio/wav" });
 
-  const runImportScenario = ({
+  const createTrackedStore = () => {
+    const memStore = createMemoryAudioStore();
+    const deletedIds = [];
+    const updatedDurations = [];
+    const store = {
+      ...memStore,
+      async updateSessionDuration(classroomId, sessionIndex, durationMs) {
+        updatedDurations.push({ classroomId, sessionIndex, durationMs });
+        return memStore.updateSessionDuration(
+          classroomId,
+          sessionIndex,
+          durationMs,
+        );
+      },
+      async deleteClassroomAudio(id) {
+        deletedIds.push(id);
+        return memStore.deleteClassroomAudio(id);
+      },
+    };
+    return { memStore, store, deletedIds, updatedDurations };
+  };
+
+  const configureImportScenario = ({
     initialDurationSec = 4,
     finalDurationSec = 8,
     throwAfterDrain = null,
   } = {}) => {
-    activeRunChunkedMediaImport = async ({ setup }) => {
+    harness.setRunChunkedMediaImport(async ({ setup }) => {
       let durationSec = initialDurationSec;
       const session = await setup({
         getDurationSeconds: () => durationSec,
@@ -12877,43 +12656,27 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
       } finally {
         await session.cleanup?.();
       }
-    };
+    });
   };
 
   try {
-    // 1. Zero-segment new-classroom failure -> rolls back orphaned blob and skips updateSessionDuration
+    // 1. Terminal 404 deleted-classroom quarantine -> rolls back orphaned blob and skips updateSessionDuration
     {
-      resetHookState();
-      const memStore = createMemoryAudioStore();
-      const deletedIds = [];
-      const updatedDurations = [];
-      activeAudioStore = {
-        ...memStore,
-        async updateSessionDuration(classroomId, sessionIndex, durationMs) {
-          updatedDurations.push({ classroomId, sessionIndex, durationMs });
-          return memStore.updateSessionDuration(
-            classroomId,
-            sessionIndex,
-            durationMs,
-          );
-        },
-        async deleteClassroomAudio(id) {
-          deletedIds.push(id);
-          return memStore.deleteClassroomAudio(id);
-        },
-      };
-      activeFlushSegmentBatch = async ({ queue, onQuarantine }) => {
+      harness.resetHookState();
+      const { memStore, store, deletedIds, updatedDurations } =
+        createTrackedStore();
+      harness.setAudioStore(store);
+      harness.setFlushSegmentBatch(async ({ queue, onQuarantine }) => {
         for (const item of [...queue.values()]) {
-          await onQuarantine(item, 422, "Invalid segment payload");
+          await onQuarantine(item, 404, "Classroom deleted");
         }
-        return { ok: false, quarantinedCount: 1 };
-      };
-      runImportScenario({ initialDurationSec: 4, finalDurationSec: 12 });
+        return { ok: false, quarantinedCount: 1, quarantined404Count: 1 };
+      });
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 12 });
 
-      const hook = renderHook();
-      const result = await hook.importMedia({
-        file: makeWavFile("orphan.wav"),
-        title: "Orphan New Classroom",
+      const result = await harness.renderHook().importMedia({
+        file: makeWavFile("orphan-404.wav"),
+        title: "Orphan Deleted Classroom",
         destination: "new",
         retainLocalAudio: true,
         onProgress: () => {},
@@ -12924,31 +12687,67 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
       assert.deepEqual(
         deletedIds,
         [result.classroomId],
-        "must delete orphaned classroom audio when savedSegments === 0 && queuedSegments === 0",
+        "must delete orphaned classroom audio when all segments fail with terminal 404 quarantine",
       );
       assert.deepEqual(
         updatedDurations,
         [],
         "must skip updateSessionDuration after rolling back deleted audio",
       );
-      assert.equal(
-        await memStore.getClassroomAudio(result.classroomId),
-        null,
-        "must leave zero stored blobs after rollback",
+      assert.equal(await memStore.getClassroomAudio(result.classroomId), null);
+      assert.equal(await memStore.getAudioMetadata(result.classroomId), null);
+      memStore.close();
+    }
+
+    // 2. Recoverable (non-404, e.g. 422) quarantine -> preserves local audio & updates duration for retry
+    {
+      harness.resetHookState();
+      const { memStore, store, deletedIds, updatedDurations } =
+        createTrackedStore();
+      harness.setAudioStore(store);
+      harness.setFlushSegmentBatch(async ({ queue, onQuarantine }) => {
+        for (const item of [...queue.values()]) {
+          await onQuarantine(item, 422, "Invalid segment payload");
+        }
+        return { ok: false, quarantinedCount: 1 };
+      });
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 11 });
+
+      const result = await harness.renderHook().importMedia({
+        file: makeWavFile("recoverable-422.wav"),
+        title: "Recoverable Quarantined Classroom",
+        destination: "new",
+        retainLocalAudio: true,
+        onProgress: () => {},
+      });
+
+      assert.equal(result.phase, "partial");
+      assert.equal(result.savedSegments, 0);
+      assert.equal(result.queuedSegments, 0);
+      assert.deepEqual(
+        deletedIds,
+        [],
+        "must preserve local audio when quarantined segments are recoverable (status !== 404)",
       );
-      assert.equal(
-        await memStore.getAudioMetadata(result.classroomId),
-        null,
-        "must leave zero audio metadata after rollback",
+      assert.deepEqual(updatedDurations, [
+        {
+          classroomId: result.classroomId,
+          sessionIndex: 0,
+          durationMs: 11000,
+        },
+      ]);
+      assert.ok(
+        await memStore.getClassroomAudio(result.classroomId),
+        "must keep audio blob available for later requeueQuarantined recovery",
       );
       memStore.close();
     }
 
-    // 2. Zero-segment new-classroom failure when saveMediaBlob resolves ok: false (retainedSessionIndex === null)
+    // 3. Terminal 404 quarantine when saveMediaBlob resolves ok: false (retainedSessionIndex === null)
     {
-      resetHookState();
+      harness.resetHookState();
       const deletedIds = [];
-      activeAudioStore = {
+      harness.setAudioStore({
         async saveMediaBlob() {
           return { ok: false, reason: "error", message: "Partial write failed" };
         },
@@ -12959,17 +12758,16 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
         async deleteClassroomAudio(id) {
           deletedIds.push(id);
         },
-      };
-      activeFlushSegmentBatch = async ({ queue, onQuarantine }) => {
+      });
+      harness.setFlushSegmentBatch(async ({ queue, onQuarantine }) => {
         for (const item of [...queue.values()]) {
-          await onQuarantine(item, 422, "Quarantined");
+          await onQuarantine(item, 404, "Classroom not found");
         }
-        return { ok: false, quarantinedCount: 1 };
-      };
-      runImportScenario();
+        return { ok: false, quarantinedCount: 1, quarantined404Count: 1 };
+      });
+      configureImportScenario();
 
-      const hook = renderHook();
-      const result = await hook.importMedia({
+      const result = await harness.renderHook().importMedia({
         file: makeWavFile("partial-write.wav"),
         title: "Partial Write Rollback",
         destination: "new",
@@ -12984,11 +12782,11 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
       );
     }
 
-    // 3. Primary import error is preserved when deleteClassroomAudio rejects, and importing state resets
+    // 4. Primary import error is preserved when deleteClassroomAudio rejects, and importing state resets
     {
-      resetHookState();
+      harness.resetHookState();
       let deleteAttempted = false;
-      activeAudioStore = {
+      harness.setAudioStore({
         async saveMediaBlob(input) {
           return {
             ok: true,
@@ -13005,21 +12803,20 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
           deleteAttempted = true;
           throw new Error("rollback IDB explosion");
         },
-      };
-      activeFlushSegmentBatch = async ({ queue, onQuarantine }) => {
+      });
+      harness.setFlushSegmentBatch(async ({ queue, onQuarantine }) => {
         for (const item of [...queue.values()]) {
-          await onQuarantine(item, 503, "D1 unavailable");
+          await onQuarantine(item, 404, "Classroom not found");
         }
-        return { ok: false, quarantinedCount: 1 };
-      };
-      runImportScenario({
-        throwAfterDrain: new Error("Primary import failure: D1 unavailable"),
+        return { ok: false, quarantinedCount: 1, quarantined404Count: 1 };
+      });
+      configureImportScenario({
+        throwAfterDrain: new Error("Primary import failure: classroom deleted"),
       });
 
-      const hook = renderHook();
       await assert.rejects(
         () =>
-          hook.importMedia({
+          harness.renderHook().importMedia({
             file: makeWavFile("error-mask.wav"),
             title: "Rollback Error Masking Guard",
             destination: "new",
@@ -13033,51 +12830,34 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
           );
           assert.match(
             String(err?.message ?? err),
-            /Primary import failure: D1 unavailable/,
+            /Primary import failure: classroom deleted/,
           );
           return true;
         },
       );
       assert.equal(deleteAttempted, true);
-      const afterReject = renderHook();
       assert.equal(
-        afterReject.importing,
+        harness.renderHook().importing,
         false,
         "must reset importing state to false even when rollback rejects",
       );
     }
 
-    // 4. Saved segments > 0 -> keeps audio blob and updates session duration
+    // 5. Saved segments > 0 -> keeps audio blob and updates session duration
     {
-      resetHookState();
-      const memStore = createMemoryAudioStore();
-      const deletedIds = [];
-      const updatedDurations = [];
-      activeAudioStore = {
-        ...memStore,
-        async updateSessionDuration(classroomId, sessionIndex, durationMs) {
-          updatedDurations.push({ classroomId, sessionIndex, durationMs });
-          return memStore.updateSessionDuration(
-            classroomId,
-            sessionIndex,
-            durationMs,
-          );
-        },
-        async deleteClassroomAudio(id) {
-          deletedIds.push(id);
-          return memStore.deleteClassroomAudio(id);
-        },
-      };
-      activeFlushSegmentBatch = async ({ queue, onAck }) => {
+      harness.resetHookState();
+      const { memStore, store, deletedIds, updatedDurations } =
+        createTrackedStore();
+      harness.setAudioStore(store);
+      harness.setFlushSegmentBatch(async ({ queue, onAck }) => {
         for (const item of [...queue.values()]) {
           await onAck(item);
         }
         return { ok: true, quarantinedCount: 0 };
-      };
-      runImportScenario({ initialDurationSec: 4, finalDurationSec: 10 });
+      });
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 10 });
 
-      const hook = renderHook();
-      const result = await hook.importMedia({
+      const result = await harness.renderHook().importMedia({
         file: makeWavFile("saved.wav"),
         title: "Saved Classroom",
         destination: "new",
@@ -13087,11 +12867,7 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
 
       assert.ok(result.savedSegments > 0);
       assert.equal(result.queuedSegments, 0);
-      assert.deepEqual(
-        deletedIds,
-        [],
-        "must not delete retained audio when segments were saved",
-      );
+      assert.deepEqual(deletedIds, []);
       assert.deepEqual(updatedDurations, [
         {
           classroomId: result.classroomId,
@@ -13099,39 +12875,23 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
           durationMs: 10000,
         },
       ]);
-      assert.ok(
-        await memStore.getClassroomAudio(result.classroomId),
-        "must preserve audio blob when segments were saved",
-      );
+      assert.ok(await memStore.getClassroomAudio(result.classroomId));
       memStore.close();
     }
 
-    // 5. Queued segments > 0 (savedSegments === 0) -> keeps audio blob and updates session duration
+    // 6. Queued segments > 0 (savedSegments === 0) -> keeps audio blob and updates session duration
     {
-      resetHookState();
-      const memStore = createMemoryAudioStore();
-      const deletedIds = [];
-      const updatedDurations = [];
-      activeAudioStore = {
-        ...memStore,
-        async updateSessionDuration(classroomId, sessionIndex, durationMs) {
-          updatedDurations.push({ classroomId, sessionIndex, durationMs });
-          return memStore.updateSessionDuration(
-            classroomId,
-            sessionIndex,
-            durationMs,
-          );
-        },
-        async deleteClassroomAudio(id) {
-          deletedIds.push(id);
-          return memStore.deleteClassroomAudio(id);
-        },
-      };
-      activeFlushSegmentBatch = async () => ({ ok: false, quarantinedCount: 0 });
-      runImportScenario({ initialDurationSec: 4, finalDurationSec: 9 });
+      harness.resetHookState();
+      const { memStore, store, deletedIds, updatedDurations } =
+        createTrackedStore();
+      harness.setAudioStore(store);
+      harness.setFlushSegmentBatch(async () => ({
+        ok: false,
+        quarantinedCount: 0,
+      }));
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 9 });
 
-      const hook = renderHook();
-      const result = await hook.importMedia({
+      const result = await harness.renderHook().importMedia({
         file: makeWavFile("queued.wav"),
         title: "Queued Classroom",
         destination: "new",
@@ -13141,11 +12901,7 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
 
       assert.equal(result.savedSegments, 0);
       assert.ok(result.queuedSegments > 0);
-      assert.deepEqual(
-        deletedIds,
-        [],
-        "must not delete retained audio when segments remain queued",
-      );
+      assert.deepEqual(deletedIds, []);
       assert.deepEqual(updatedDurations, [
         {
           classroomId: result.classroomId,
@@ -13153,37 +12909,25 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
           durationMs: 9000,
         },
       ]);
-      assert.ok(
-        await memStore.getClassroomAudio(result.classroomId),
-        "must preserve audio blob when segments remain queued",
-      );
+      assert.ok(await memStore.getClassroomAudio(result.classroomId));
       memStore.close();
     }
 
-    // 6. Existing-classroom append (destination: "current") -> never deletes prior classroom audio even when new segments end up 0 saved & 0 queued
+    // 7. Existing-classroom append (destination: "current") -> never deletes prior classroom audio even on 404 quarantine
     {
-      resetHookState();
-      const memStore = createMemoryAudioStore();
-      const deletedIds = [];
-      activeAudioStore = {
-        ...memStore,
-        async deleteClassroomAudio(id) {
-          deletedIds.push(id);
-          return memStore.deleteClassroomAudio(id);
-        },
-      };
+      harness.resetHookState();
+      const { memStore, store, deletedIds } = createTrackedStore();
+      harness.setAudioStore(store);
 
-      // Step A: Create an initial classroom with saved segment and retained audio
-      activeFlushSegmentBatch = async ({ queue, onAck }) => {
+      harness.setFlushSegmentBatch(async ({ queue, onAck }) => {
         for (const item of [...queue.values()]) {
           await onAck(item);
         }
         return { ok: true, quarantinedCount: 0 };
-      };
-      runImportScenario({ initialDurationSec: 4, finalDurationSec: 4 });
+      });
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 4 });
 
-      const hook = renderHook();
-      const initialResult = await hook.importMedia({
+      const initialResult = await harness.renderHook().importMedia({
         file: makeWavFile("part1.wav"),
         title: "Existing Classroom",
         destination: "new",
@@ -13192,17 +12936,15 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
       });
       assert.ok(await memStore.getClassroomAudio(initialResult.classroomId));
 
-      // Step B: Append to the active classroom where all newly imported segments are quarantined
-      activeFlushSegmentBatch = async ({ queue, onQuarantine }) => {
+      harness.setFlushSegmentBatch(async ({ queue, onQuarantine }) => {
         for (const item of [...queue.values()]) {
-          await onQuarantine(item, 422, "Quarantined append segment");
+          await onQuarantine(item, 404, "Classroom deleted");
         }
-        return { ok: false, quarantinedCount: 1 };
-      };
-      runImportScenario({ initialDurationSec: 4, finalDurationSec: 6 });
+        return { ok: false, quarantinedCount: 1, quarantined404Count: 1 };
+      });
+      configureImportScenario({ initialDurationSec: 4, finalDurationSec: 6 });
 
-      const refreshedHook = renderHook();
-      const appendResult = await refreshedHook.importMedia({
+      const appendResult = await harness.renderHook().importMedia({
         file: makeWavFile("part2.wav"),
         title: "Existing Classroom",
         destination: "current",
@@ -13218,17 +12960,11 @@ test("useClassroom importMedia rolls back orphaned audio blobs on zero-segment n
         [],
         "must never call deleteClassroomAudio when appending to an existing classroom",
       );
-      assert.ok(
-        await memStore.getClassroomAudio(initialResult.classroomId),
-        "must preserve prior classroom audio when an append fails with zero saved and zero queued segments",
-      );
+      assert.ok(await memStore.getClassroomAudio(initialResult.classroomId));
       memStore.close();
     }
   } finally {
-    delete globalThis.__ucRollbackAudioStore;
-    delete globalThis.__ucRollbackRunChunkedImport;
-    delete globalThis.__ucRollbackFlushSegmentBatch;
-    delete globalThis.__ucRollbackReact;
+    harness.dispose();
   }
 });
 
