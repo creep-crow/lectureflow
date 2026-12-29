@@ -447,7 +447,11 @@ export interface SegmentJournal {
     classroomId: string,
   ): Promise<PendingSpeakerEntry[]>;
   putQuarantined(entry: QuarantinedSegment): Promise<void>;
-  deleteQuarantined(classroomId: string, segmentId: string): Promise<void>;
+  deleteQuarantined(
+    classroomId: string,
+    segmentId: string,
+    expectedSourceVersion?: number,
+  ): Promise<void>;
   listAllQuarantined(): Promise<QuarantinedSegment[]>;
   listQuarantinedForClassroom(
     classroomId: string,
@@ -1292,19 +1296,49 @@ export function createSegmentJournal(
       });
     },
 
-    deleteQuarantined(classroomId, segmentId) {
+    deleteQuarantined(classroomId, segmentId, expectedSourceVersion) {
       const key = journalKey(classroomId, segmentId);
       return runSerializedForKey(key, classroomId, async () => {
         await withDbWrite(
           async (db) => {
-            const tx = db.transaction(QUARANTINE_STORE, "readwrite");
-            const done = transactionDone(tx);
-            tx.objectStore(QUARANTINE_STORE).delete(key);
-            await done;
-            memoryQuarantine.delete(key);
+            if (expectedSourceVersion === undefined) {
+              const tx = db.transaction(QUARANTINE_STORE, "readwrite");
+              const done = transactionDone(tx);
+              tx.objectStore(QUARANTINE_STORE).delete(key);
+              await done;
+              memoryQuarantine.delete(key);
+              return;
+            }
+            await runReadWriteTransaction(db, QUARANTINE_STORE, (tx, guard) => {
+              const store = tx.objectStore(QUARANTINE_STORE);
+              const getReq = store.get(key);
+              getReq.onsuccess = guard(() => {
+                const stored = getReq.result as QuarantinedSegment | undefined;
+                if (stored && stored.sourceVersion === expectedSourceVersion) {
+                  store.delete(key);
+                }
+              });
+            });
+            const existingMem = memoryQuarantine.get(key);
+            if (
+              existingMem &&
+              existingMem.sourceVersion === expectedSourceVersion
+            ) {
+              memoryQuarantine.delete(key);
+            }
           },
           () => {
-            memoryQuarantine.delete(key);
+            if (expectedSourceVersion === undefined) {
+              memoryQuarantine.delete(key);
+              return;
+            }
+            const existingMem = memoryQuarantine.get(key);
+            if (
+              existingMem &&
+              existingMem.sourceVersion === expectedSourceVersion
+            ) {
+              memoryQuarantine.delete(key);
+            }
           },
         );
       });
