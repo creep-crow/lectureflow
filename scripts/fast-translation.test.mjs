@@ -27,6 +27,7 @@ const { TranslationKeyPool } = await import(
 );
 const {
   FastTranslator,
+  DRAFT_CONTEXT_BUDGET,
   completedContext,
   draftContext,
   refinementWindow,
@@ -1472,8 +1473,129 @@ test("draftContext excludes merged non-anchor rows from lookback, strips private
   const combinedSerialized =
     JSON.stringify(boundedChars.completed).length +
     JSON.stringify(boundedChars.lookback).length;
-  assert.ok(combinedSerialized <= 11000);
+  assert.ok(combinedSerialized <= DRAFT_CONTEXT_BUDGET);
   assert.ok(boundedChars.completed.length + boundedChars.lookback.length < 8);
+});
+
+test("draftContext subtracts serialized glossary size for plain, multiline, whitespace-only, and oversized glossaries", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i}`,
+    english: "E".repeat(1107) + i,
+    chinese: i % 2 === 0 ? "中".repeat(500) + i : "",
+    translation_group: [],
+  }));
+  const targetId = "g9";
+
+  const withoutGlossary = draftContext(rows, targetId);
+  const withoutSerialized =
+    JSON.stringify(withoutGlossary.completed).length +
+    JSON.stringify(withoutGlossary.lookback).length;
+  assert.ok(
+    withoutSerialized > 10975 && withoutSerialized <= DRAFT_CONTEXT_BUDGET,
+    `expected baseline context near budget, got ${withoutSerialized}`,
+  );
+
+  // Whitespace-only glossary matches omitting glossary.
+  const whitespaceGlossary = draftContext(rows, targetId, "   \n\t  ");
+  assert.deepEqual(whitespaceGlossary, withoutGlossary);
+
+  // 1,024-character plain glossary would overflow 12,000 without subtraction,
+  // and must stay <= DRAFT_CONTEXT_BUDGET (and <= 12,000) with subtraction.
+  const plainGlossary = "A".repeat(1024);
+  const plainCtx = draftContext(rows, targetId, plainGlossary);
+  const plainContextSize = JSON.stringify(plainCtx.completed).length;
+  const plainLookbackSize = plainCtx.lookback.length
+    ? JSON.stringify(plainCtx.lookback).length
+    : 0;
+  const plainGlossarySize = JSON.stringify(plainGlossary).length;
+  assert.equal(plainGlossarySize, 1026);
+  assert.ok(withoutSerialized + plainGlossarySize > 12000);
+  assert.ok(
+    plainContextSize + plainLookbackSize + plainGlossarySize <=
+      DRAFT_CONTEXT_BUDGET,
+  );
+  assert.ok(plainContextSize + plainLookbackSize + plainGlossarySize <= 12000);
+  assert.ok(plainContextSize + plainLookbackSize < withoutSerialized);
+
+  // 1,024-character multiline glossary (escaped \n characters expand serialized JSON length).
+  const multilineGlossary = Array.from({ length: 64 }, (_, i) =>
+    `T${String(i).padStart(2, "0")}=${"x".repeat(12)}`,
+  )
+    .join("\n")
+    .slice(0, 1024);
+  assert.equal(multilineGlossary.length, 1024);
+  const trimmedMultiline = multilineGlossary.trim();
+  const multilineGlossarySize = JSON.stringify(trimmedMultiline).length;
+  assert.ok(multilineGlossarySize > 1026);
+  const multilineCtx = draftContext(rows, targetId, multilineGlossary);
+  const multilineContextSize = JSON.stringify(multilineCtx.completed).length;
+  const multilineLookbackSize = multilineCtx.lookback.length
+    ? JSON.stringify(multilineCtx.lookback).length
+    : 0;
+  assert.ok(
+    multilineContextSize + multilineLookbackSize + multilineGlossarySize <=
+      DRAFT_CONTEXT_BUDGET,
+  );
+  assert.ok(
+    multilineContextSize + multilineLookbackSize + multilineGlossarySize <= 12000,
+  );
+
+  // Oversized glossary clamps budget to 0 and returns empty completed and lookback arrays.
+  const oversizedGlossary = "Q".repeat(DRAFT_CONTEXT_BUDGET);
+  const clampedCtx = draftContext(rows, targetId, oversizedGlossary);
+  assert.deepEqual(clampedCtx, { completed: [], lookback: [] });
+});
+
+test("FastTranslator passes callbacks.glossary into draftContext to bound dispatched draft payloads", async () => {
+  const initial = Array.from({ length: 8 }, (_, i) => ({
+    id: `p${i}`,
+    english: "E".repeat(1107) + i,
+    chinese: i % 2 === 0 ? "中".repeat(500) + i : "",
+    translation_group: [],
+    offset_ms: i * 1000,
+  }));
+  const multilineGlossary = Array.from({ length: 64 }, (_, i) =>
+    `K${String(i).padStart(2, "0")}:${"v".repeat(12)}`,
+  )
+    .join("\n")
+    .slice(0, 1024);
+  let activeGlossary = multilineGlossary;
+  const observed = [];
+
+  const f = fixture(
+    {
+      glossary: () => activeGlossary,
+      translate: async (fragment, context, lookback) => {
+        observed.push({ id: fragment.id, context, lookback });
+        return "初译" + fragment.id;
+      },
+    },
+    initial,
+  );
+
+  try {
+    f.append("target-1", "First target sentence.");
+    await delay();
+    assert.equal(observed.length, 1);
+    const first = observed[0];
+    const glossarySize = JSON.stringify(multilineGlossary.trim()).length;
+    const firstCombined =
+      JSON.stringify(first.context).length +
+      (first.lookback.length ? JSON.stringify(first.lookback).length : 0) +
+      glossarySize;
+    assert.ok(firstCombined <= DRAFT_CONTEXT_BUDGET);
+    assert.ok(firstCombined <= 12000);
+
+    // Updating the glossary getter dynamically applies to subsequent draft requests.
+    activeGlossary = "Z".repeat(DRAFT_CONTEXT_BUDGET);
+    f.append("target-2", "Second target sentence.");
+    await delay();
+    assert.equal(observed.length, 2);
+    assert.deepEqual(observed[1].context, []);
+    assert.deepEqual(observed[1].lookback, []);
+  } finally {
+    f.translator.dispose();
+  }
 });
 test("Re-marking an unfinished fragment dirty while polish() is in flight preserves dirty state for continuation merge", async () => {
   let releaseFirstOnRefined;

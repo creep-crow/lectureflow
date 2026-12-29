@@ -670,6 +670,7 @@ export async function runRecordsMediaImport(
       const translator = new FastTranslator({
         concurrency: () => pool.concurrency,
         snapshot: () => segments,
+        glossary: () => settings.customVocabulary,
         translate,
         refine,
         onDraft: (fragment, translation) => {
