@@ -1506,6 +1506,7 @@ test("Existing database at migration 0005 upgrades cleanly to 0006 without alter
     "0014_segment_bookmarks.sql",
     "0015_course_folders_and_tags.sql",
     "0016_chat_messages.sql",
+    "0017_classroom_tags_and_active_folder_index.sql",
   ]);
 
   // 1. Initialize database at 0005 (matching production main with segments_revision)
