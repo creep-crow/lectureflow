@@ -5,6 +5,7 @@ import {
   integer,
   index,
   uniqueIndex,
+  primaryKey,
 } from "drizzle-orm/sqlite-core";
 export const folders = sqliteTable(
   "folders",
@@ -44,12 +45,34 @@ export const classrooms = sqliteTable(
       t.folderId,
       t.createdAt,
     ),
+    index("idx_classrooms_owner_active_folder_created")
+      .on(t.owner, t.folderId, desc(t.createdAt), desc(t.id))
+      .where(sql`${t.deletedAt} IS NULL`),
     index("idx_classrooms_owner_active_created")
       .on(t.owner, desc(t.createdAt), desc(t.id))
       .where(sql`${t.deletedAt} IS NULL`),
     index("idx_classrooms_owner_trash_deleted")
       .on(t.owner, desc(t.deletedAt), desc(t.id))
       .where(sql`${t.deletedAt} IS NOT NULL`),
+  ],
+);
+export const classroomTags = sqliteTable(
+  "classroom_tags",
+  {
+    owner: text("owner").notNull(),
+    classroomId: text("classroom_id")
+      .notNull()
+      .references(() => classrooms.id, { onDelete: "cascade" }),
+    tagLower: text("tag_lower").notNull(),
+    displayTag: text("display_tag").notNull(),
+    isActive: integer("is_active").notNull().default(1),
+  },
+  (t) => [
+    primaryKey({ columns: [t.owner, t.tagLower, t.classroomId] }),
+    index("idx_classroom_tags_owner_active_tag")
+      .on(t.owner, t.tagLower, t.displayTag)
+      .where(sql`${t.isActive} = 1`),
+    index("idx_classroom_tags_owner_classroom").on(t.owner, t.classroomId),
   ],
 );
 export const segments = sqliteTable(
