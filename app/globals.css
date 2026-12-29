@@ -5952,7 +5952,8 @@ details summary {
   overflow: hidden;
   padding-bottom: 12px;
 }
-.assistant-tabs [role="tabpanel"].assistant-chat-tab[hidden] {
+.assistant-tabs [role="tabpanel"].assistant-chat-tab[hidden],
+.assistant-tabs [role="tabpanel"].assistant-chat-tab[data-state="inactive"] {
   display: none;
 }
 .lecture-chat-panel {
