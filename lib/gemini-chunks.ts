@@ -73,7 +73,7 @@ export const MAX_JOB_PCM_BYTES = Math.floor(800000 / 4) * 3 - 44;
 export const MAX_BUFFERED_SECONDS = 180;
 const MAX_BUFFERED_BYTES = BYTES_PER_SECOND * MAX_BUFFERED_SECONDS;
 const MAX_CONTEXT_CHARS = 500;
-const MAX_PREVIOUS_SPEAKERS = 6;
+export const MAX_PREVIOUS_SPEAKERS = 6;
 const MAX_PREVIOUS_SPEAKER_TEXT = 180;
 const MIN_OVERLAP_WORDS = 2;
 const MAX_OVERLAP_WORDS = 12;
@@ -350,6 +350,7 @@ export class GeminiChunks {
   private speechAt: number | null = null;
   private overlapFrames = 0;
   private lastTranscript = "";
+  private overlapAnchor = "";
   private lastTurns: ChunkTranscriptTurn[] = [];
   private recentSpeakers: PreviousSpeakerTurn[] = [];
   private jobs: PendingJob[] = [];
@@ -585,6 +586,7 @@ export class GeminiChunks {
     this.backpressurePaused = false;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
     this.lastTurns = [];
     this.abortController = new AbortController();
     this.pendingBufferedPcm = bufferedPcm.slice();
@@ -630,6 +632,7 @@ export class GeminiChunks {
     this.startupFrames = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
     this.lastTurns = [];
     this.abortController = new AbortController();
     for (const frame of bufferedPcm) {
@@ -859,6 +862,7 @@ export class GeminiChunks {
         }
         if (result === undefined) {
           this.lastTranscript = "";
+          this.overlapAnchor = "";
           this.lastTurns = [];
           this.recentSpeakers = [];
           this.callbacks.onError(
@@ -883,12 +887,13 @@ export class GeminiChunks {
                 .filter((turn) => turn.text.length > 0);
         if (rawTurns && rawTurns.length > 0) {
           const emittedTurns =
-            job.hasOverlap && (this.lastTurns.length > 0 || this.lastTranscript)
-              ? trimTurnOverlap(this.lastTurns, rawTurns, this.lastTranscript)
+            job.hasOverlap && (this.lastTurns.length > 0 || this.overlapAnchor)
+              ? trimTurnOverlap(this.lastTurns, rawTurns, this.overlapAnchor)
               : rawTurns;
           if (emittedTurns.length > 0) {
-            this.lastTranscript =
-              rawText || rawTurns.map((t) => t.text).join(" ");
+            const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
+            this.lastTranscript = fullRaw;
+            this.overlapAnchor = fullRaw;
             this.lastTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
             for (const turn of emittedTurns) {
               if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
@@ -908,19 +913,24 @@ export class GeminiChunks {
               this.callbacks.onFinal(turn.text, job.at + idx, turn.speaker);
             }
           } else {
+            this.overlapAnchor = "";
             this.lastTurns = [];
           }
         } else if (rawText) {
           const emitted =
-            job.hasOverlap && this.lastTranscript
-              ? trimOverlap(this.lastTranscript, rawText)
+            job.hasOverlap && this.overlapAnchor
+              ? trimOverlap(this.overlapAnchor, rawText)
               : rawText;
           this.lastTurns = [];
           if (emitted) {
             this.lastTranscript = rawText;
+            this.overlapAnchor = rawText;
             this.callbacks.onFinal(emitted, job.at);
+          } else {
+            this.overlapAnchor = "";
           }
         } else {
+          this.overlapAnchor = "";
           this.lastTurns = [];
         }
       }
@@ -1010,6 +1020,7 @@ export class GeminiChunks {
     this.speechAt = null;
     this.overlapFrames = 0;
     this.lastTranscript = "";
+    this.overlapAnchor = "";
     this.lastTurns = [];
     this.recentSpeakers = [];
     if (!this.detached) {

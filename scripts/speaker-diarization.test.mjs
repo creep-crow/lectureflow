@@ -2556,10 +2556,12 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
   };
 
   const liveEmitted = [];
+  const liveSeenPrevTranscripts = [];
   let liveCall = 0;
   const recorder = new GeminiChunks(
     {
-      transcribe: async () => {
+      transcribe: async (_audio, prevTranscript) => {
+        liveSeenPrevTranscripts.push(prevTranscript);
         liveCall++;
         if (liveCall === 1) {
           return {
@@ -2580,16 +2582,33 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
           };
         }
         if (liveCall === 3) {
-          // Empty/silence chunk resets lastTurns
+          // Empty/silence chunk resets overlapAnchor and lastTurns while keeping lastTranscript
           return { text: "", turns: [] };
         }
-        // Chunk 4 repeats an earlier speaker_1 turn from chunk 2 after empty chunk;
-        // stale lastTurns must not trim it.
+        if (liveCall === 4) {
+          // Chunk 4 starts with chunk 2's trailing phrase ("0.25 mg.") after silence;
+          // neither stale lastTurns nor stale overlapAnchor may trim it.
+          return {
+            text: "0.25 mg. New follow-up.",
+            turns: [
+              { speaker: "speaker_2", text: "0.25 mg. New follow-up." },
+            ],
+          };
+        }
+        if (liveCall === 5) {
+          // Chunk 5 is fully trimmed by chunk 4's overlap, which must also clear overlapAnchor and lastTurns
+          return {
+            text: "New follow-up.",
+            turns: [
+              { speaker: "speaker_2", text: "New follow-up." },
+            ],
+          };
+        }
+        // Chunk 6 repeats chunk 4's trailing phrase after the all-trimmed chunk 5; must not be trimmed
         return {
-          text: "check the dose. New follow-up.",
+          text: "New follow-up. Final check.",
           turns: [
-            { speaker: "speaker_1", text: "check the dose." },
-            { speaker: "speaker_2", text: "New follow-up." },
+            { speaker: "speaker_2", text: "New follow-up. Final check." },
           ],
         };
       },
@@ -2609,7 +2628,7 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
       micCb.onFrame(speechFrame, 0.5, 0.2);
     }
   };
-  for (let n = 0; n < 4; n++) {
+  for (let n = 0; n < 6; n++) {
     feedForcedChunk();
   }
   await recorder.stop();
@@ -2618,9 +2637,12 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
     { speaker: "speaker_1", text: "Please check the dose." },
     { speaker: "speaker_2", text: "Do not exceed" },
     { speaker: "speaker_2", text: "0.25 mg." },
-    { speaker: "speaker_1", text: "check the dose." },
-    { speaker: "speaker_2", text: "New follow-up." },
+    { speaker: "speaker_2", text: "0.25 mg. New follow-up." },
+    { speaker: "speaker_2", text: "New follow-up. Final check." },
   ]);
+  // Prompt context (lastTranscript) is still preserved across silence and all-trimmed chunks
+  assert.match(liveSeenPrevTranscripts[3] ?? "", /0\.25 mg\./);
+  assert.match(liveSeenPrevTranscripts[5] ?? "", /New follow-up\./);
 
   // Verify refinementWindow keeps speaker_2 fragments contiguous for semantic regrouping
   const liveSegments = liveEmitted.slice(0, 3).map((item, idx) => ({

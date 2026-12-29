@@ -2,6 +2,7 @@ import { sleepOrThrowAbort } from "./abortable-sleep";
 import { api } from "./classroom-client";
 import { SPEAKER_ID_RE } from "./classroom-types";
 import {
+  MAX_PREVIOUS_SPEAKERS,
   formatPreviousTranscript,
   trimOverlap,
   trimTurnOverlap,
@@ -1213,7 +1214,7 @@ export async function transcribeMediaChunks(
       );
       const previousSpeakers =
         validRecentSpeakers.length > 0
-          ? validRecentSpeakers.slice(-6)
+          ? validRecentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
           : undefined;
 
       let rawResult: TranscribeChunkResponse | undefined;
@@ -1317,7 +1318,7 @@ export async function transcribeMediaChunks(
           const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
           lastTranscript = fullRaw;
           overlapAnchor = fullRaw;
-          overlapAnchorTurns = rawTurns.slice(-6);
+          overlapAnchorTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
           for (const turn of dedupedTurns) {
             if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
               recentSpeakers.push({
@@ -1326,8 +1327,8 @@ export async function transcribeMediaChunks(
               });
             }
           }
-          if (recentSpeakers.length > 6) {
-            recentSpeakers = recentSpeakers.slice(-6);
+          if (recentSpeakers.length > MAX_PREVIOUS_SPEAKERS) {
+            recentSpeakers = recentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS);
           }
           emittedCount++;
           inOnChunkTranscript = true;
