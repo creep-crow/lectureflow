@@ -2563,5 +2563,329 @@ test("Fidelity check handles exponent units (acceleration, area, volume), guards
   }
 });
 
+test("Fidelity check handles compound ratio units, denominator/negative exponents, en-dash ranges, and source/Chinese range propagation", () => {
+  // 1. Valid STEM compound ratio units, SI conversions, prefix-per phrasings, and unlisted ratio guards
+  const validCompoundCases = [
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克每升。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是每升 5 毫克。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 微克每毫升。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是每毫升 5 微克。",
+    },
+    {
+      english: "The concentration is 1000 mg/L.",
+      chinese: "浓度是 1 毫克每毫升。",
+    },
+    {
+      english: "The concentration is 500 μg/mL.",
+      chinese: "浓度是 0.5 毫克/毫升。",
+    },
+    {
+      english: "The flow rate is 10 mL/min.",
+      chinese: "流速是每分钟 10 毫升。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 0.5 米每秒。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是每秒 50 厘米。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是 2 厘米每秒。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是每秒 20 毫米。",
+    },
+    {
+      english: "The density is 1000 kg/m^3.",
+      chinese: "密度是 1000 千克每立方米。",
+    },
+    {
+      english: "The density is 1000 kg/m³.",
+      chinese: "密度是每立方米 1000 公斤。",
+    },
+    {
+      english: "The density is 1000 kg·m^-3.",
+      chinese: "密度是 1000 千克/米³。",
+    },
+    {
+      english: "The dose is 50 mg/m^2.",
+      chinese: "剂量是 50 毫克每平方米。",
+    },
+    {
+      english: "The dose is 50 mg/m².",
+      chinese: "剂量是每平方米 50 毫克。",
+    },
+    {
+      english: "The blood glucose is 90 mg/dL.",
+      chinese: "血糖是 90 毫克每分升。",
+    },
+    {
+      english: "The irradiance is 100 W/m^2.",
+      chinese: "辐照度是 100 瓦每平方米。",
+    },
+    {
+      english: "The density is 1.2 g/cm^3.",
+      chinese: "密度是 1.2 克每立方厘米。",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm^-3.",
+      chinese: "载流子浓度是 10^15 每立方厘米。",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm⁻³.",
+      chinese: "载流子浓度是 10^15 每立方厘米。",
+    },
+    {
+      english: "Density is measured in kg/m^3 and dose in mg/m^2.",
+      chinese: "密度以千克每立方米计量，剂量以毫克每平方米计量。",
+    },
+  ];
+
+  for (let i = 0; i < validCompoundCases.length; i++) {
+    const { english, chinese } = validCompoundCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `cmp-ok-${i}`, text: english }],
+        [{ ids: [`cmp-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid compound/exponent translation for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Dropped denominators and 10x–1000x compound ratio unit errors must be flagged
+  const badCompoundCases = [
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克每毫升。",
+    },
+    {
+      english: "The concentration is 5 μg/mL.",
+      chinese: "浓度是 5 微克。",
+    },
+    {
+      english: "The concentration is 5 μg/mL.",
+      chinese: "浓度是 5 毫克每毫升。",
+    },
+    {
+      english: "The flow rate is 10 mL/min.",
+      chinese: "流速是 10 毫升。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 50 厘米。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 50 米每秒。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是 20 厘米每秒。",
+    },
+    {
+      english: "The density is 1000 kg/m^3.",
+      chinese: "密度是 1000 千克。",
+    },
+    {
+      english: "The dose is 50 mg/m^2.",
+      chinese: "剂量是 50 毫克。",
+    },
+  ];
+
+  for (let i = 0; i < badCompoundCases.length; i++) {
+    const { english, chinese } = badCompoundCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cmp-bad-${i}`, text: english }],
+      [{ ids: [`cmp-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Denominator/negative exponents in translation must not mask dropped standalone numbers,
+  // and algebraic / fractional exponents must remain guarded
+  const exponentMaskGuardCases = [
+    {
+      english: "The density is 1000 kg/m^3 and the factor is 3.",
+      chinese: "密度是 1000 kg/m^3。",
+      reason: "kg/m^3 must not mask dropped standalone 3",
+    },
+    {
+      english: "The dose is 50 mg/m^2 and the count is 2.",
+      chinese: "剂量是 50 mg/m^2。",
+      reason: "mg/m^2 must not mask dropped standalone 2",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm^-3 and the charge is -3.",
+      chinese: "载流子浓度是 10^15 cm^-3。",
+      reason: "cm^-3 must not mask dropped standalone -3",
+    },
+    {
+      english: "The density is 1000 kg/m^3 and the factor is 3.",
+      chinese: "密度是 1000 千克/米³。",
+      reason: "千克/米³ must not mask dropped standalone 3",
+    },
+    {
+      english: "Evaluate x/m^2 + 1.",
+      chinese: "计算 x 除以 m 加 1。",
+      reason: "algebraic x/m^2 must preserve its exponent 2",
+    },
+    {
+      english: "The density scales as 10 kg/m^3.5.",
+      chinese: "密度按 10 kg/m³ 缩放。",
+      reason: "fractional exponent kg/m^3.5 must not match kg/m^3",
+    },
+  ];
+
+  for (let i = 0; i < exponentMaskGuardCases.length; i++) {
+    const { english, chinese, reason } = exponentMaskGuardCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cmp-exp-mask-${i}`, text: english }],
+      [{ ids: [`cmp-exp-mask-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 4. Valid en-dash ranges, English source-range unit propagation, and Chinese scale-range propagation
+  const validRangeCases = [
+    {
+      english: "The accuracy is 10–20%.",
+      chinese: "准确率是 10–20%。",
+    },
+    {
+      english: "Take 0.25-0.5 mg daily.",
+      chinese: "每天服用 250 到 500 微克。",
+    },
+    {
+      english: "Take 0.25–0.5 mg daily.",
+      chinese: "每天服用 250–500 微克。",
+    },
+    {
+      english: "The score improved from 10 to 20%.",
+      chinese: "分数从 10% 提高到 20%。",
+    },
+    {
+      english: "The score is from 10 to 20%.",
+      chinese: "分数在百分之十到二十之间。",
+    },
+    {
+      english: "The velocity is between 10 and 20 cm/s.",
+      chinese: "速度在 0.1 到 0.2 米每秒之间。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是 1 到 2 万米。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是 1–2 万米。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是一到两万米。",
+    },
+    {
+      english: "The population is 10,000 to 20,000 people.",
+      chinese: "人口是 1 到 2 万人。",
+    },
+    {
+      english: "The altitude is 500 to 10,000 meters.",
+      chinese: "海拔是 500 到 1 万米。",
+    },
+    {
+      english: "The distance is 10,000 to 20,000 meters.",
+      chinese: "距离是 1万到2万米。",
+    },
+    {
+      english: "The distance is 1 to 2 km.",
+      chinese: "距离是 1 到 2 千米。",
+    },
+    {
+      english: "We have 5 samples and 10 mg of reagent.",
+      chinese: "我们有 5 个样本和 10 毫克试剂。",
+    },
+  ];
+
+  for (let i = 0; i < validRangeCases.length; i++) {
+    const { english, chinese } = validRangeCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `rng-ok-${i}`, text: english }],
+        [{ ids: [`rng-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid range translation for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 5. Mismatched range units and scale errors must be flagged
+  const badRangeUnitCases = [
+    {
+      english: "Take 0.25-0.5 mg daily.",
+      chinese: "每天服用 0.25 克到 0.5 毫克。",
+    },
+    {
+      english: "The score improved from 10 to 20%.",
+      chinese: "分数是 10 米到 20%。",
+    },
+    {
+      english: "The distance is 1 to 2 km.",
+      chinese: "距离是 1 到 2 万米。",
+    },
+  ];
+
+  for (let i = 0; i < badRangeUnitCases.length; i++) {
+    const { english, chinese } = badRangeUnitCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `rng-bad-unit-${i}`, text: english }],
+      [{ ids: [`rng-bad-unit-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Propagated scale in Chinese range must not mask a dropped standalone unscaled number
+  const droppedUnscaled = checkTranslationFidelity(
+    [
+      {
+        id: "rng-drop-1",
+        text: "The count is 1 and the distance is 10,000 to 20,000 meters.",
+      },
+    ],
+    [{ ids: ["rng-drop-1"], translation: "距离是 1 到 2 万米。" }],
+  );
+  assert.ok(
+    droppedUnscaled.some((issue) => issue.code === "missing_numeric_token"),
+    "1 in 1 到 2 万米 must not mask a dropped standalone 1",
+  );
+});
+
 
 
