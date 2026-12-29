@@ -51,7 +51,10 @@ import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
 } from "@/lib/mic-capture";
-import { getClassroomAudioStore } from "@/lib/audio-store";
+import {
+  getClassroomAudioStore,
+  readAudioMetadataWithRetry,
+} from "@/lib/audio-store";
 import { retainedAudioTimelineEndMs } from "@/lib/audio-timeline";
 import { LiveAudioRecorder } from "@/lib/live-audio-recorder";
 import {
@@ -219,6 +222,28 @@ function persistedSegmentsEqual(
 }
 
 export { ApiError } from "@/lib/classroom-client";
+async function readRetainedAudioTimelineEndMs(
+  classroomId: string,
+  options?: {
+    shouldCancel?: () => boolean;
+    signal?: AbortSignal;
+  },
+): Promise<number> {
+  const result = await readAudioMetadataWithRetry(
+    getClassroomAudioStore(),
+    classroomId,
+    {
+      maxAttempts: 3,
+      retryDelayMs: 50,
+      shouldCancel: options?.shouldCancel,
+      signal: options?.signal,
+    },
+  );
+  return result.ok && result.meta
+    ? retainedAudioTimelineEndMs(result.meta.timelineSegments)
+    : 0;
+}
+
 export function useClassroom() {
   const [settings, setSettingsState] = useState(initialSettings),
     [classrooms, setClassrooms] = useState<Classroom[]>([]),
@@ -2137,13 +2162,14 @@ export function useClassroom() {
         if (startRunRef.current !== runId || cancellingConnectRef.current)
           return;
       }
+      const connectAbort = new AbortController();
+      connectAbortRef.current = connectAbort;
       const retainedAudioEndMs = !fresh
-        ? await getClassroomAudioStore()
-            .getAudioMetadata(id)
-            .then((meta) =>
-              meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
-            )
-            .catch(() => 0)
+        ? await readRetainedAudioTimelineEndMs(id, {
+            shouldCancel: () =>
+              startRunRef.current !== runId || cancellingConnectRef.current,
+            signal: connectAbort.signal,
+          })
         : 0;
       if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const translator = semanticFor(id);
@@ -2159,8 +2185,6 @@ export function useClassroom() {
       elapsedRef.current = resumeBase;
       setElapsedBase(resumeBase);
       setRecordingStartedAt(startTime);
-      const connectAbort = new AbortController();
-      connectAbortRef.current = connectAbort;
       let instanceStopped = false;
       liveAudioRecorder = settingsRef.current.retainLocalAudio
         ? new LiveAudioRecorder({
@@ -3326,12 +3350,13 @@ export function useClassroom() {
                 "当前课堂仍有进行中的翻译任务，请等待翻译完成后再追加导入。",
               );
             }
-            const retainedAudioEndMs = await getClassroomAudioStore()
-              .getAudioMetadata(targetClassroom.id)
-              .then((meta) =>
-                meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0,
-              )
-              .catch(() => 0);
+            const retainedAudioEndMs = await readRetainedAudioTimelineEndMs(
+              targetClassroom.id,
+              {
+                shouldCancel: () => abortController.signal.aborted,
+                signal: abortController.signal,
+              },
+            );
             baseOffsetMs = Math.max(
               computeResumeBase(segmentsRef.current, elapsedRef.current, false),
               retainedAudioEndMs,

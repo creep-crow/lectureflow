@@ -12224,6 +12224,10 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
   const audioStoreStubUrl = asModule(`
     export function getClassroomAudioStore() { return globalThis.__ucAudioWarnStore(); }
     export function trashClassroomAndClearLocalAudio() { return Promise.resolve({ ok: true }); }
+    export async function readAudioMetadataWithRetry(store, classroomId) {
+      const meta = await store.getAudioMetadata?.(classroomId);
+      return { ok: true, meta: meta ?? null };
+    }
   `);
   const audioTimelineUrl = asModule(await compile("../lib/audio-timeline.ts"));
   const liveAudioRecorderStubUrl = asModule(`
