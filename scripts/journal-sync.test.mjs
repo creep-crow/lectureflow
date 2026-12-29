@@ -111,6 +111,12 @@ const liveStatusRegionUrl = toDataUrl(
 const classroomTypesUrl = toDataUrl(
   await compileTs("../lib/classroom-types.ts"),
 );
+const summaryMarkdownStubUrl = toDataUrl(`
+import React from ${JSON.stringify(reactUrl)};
+export function SummaryMarkdown({ content, className }) {
+  return React.createElement("div", { className: className ? "summary-markdown " + className : "summary-markdown" }, content);
+}
+`);
 const notesEditorUrl = toDataUrl(
   await compileTs(
     "../components/notes-editor.tsx",
@@ -118,6 +124,7 @@ const notesEditorUrl = toDataUrl(
       ['"react"', JSON.stringify(reactUrl)],
       ['"lucide-react"', JSON.stringify(lucideUrl)],
       ['"@/components/live-status-region"', JSON.stringify(liveStatusRegionUrl)],
+      ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownStubUrl)],
       ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
       ['"@/lib/notes-autosave"', JSON.stringify(notesAutosaveUrl)],
     ],

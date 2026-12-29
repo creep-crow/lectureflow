@@ -1876,6 +1876,9 @@ export default function Home() {
                     getCurrentTimestampMs={getCurrentNotesTimestampMs}
                     bookmarkedSegments={bookmarkedSegments}
                     onBookmarkClick={handleNotesBookmarkClick}
+                    onTimestampClick={onSummaryTimestampClick}
+                    activeTimestampMs={activeTimestampMs}
+                    defaultMode="edit"
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (
