@@ -36,6 +36,16 @@ export type PendingSpeakerEntry = {
   updatedAt: number;
 };
 
+export type PendingBookmarkEntry = {
+  key: string;
+  classroomId: string;
+  anchorId: string;
+  targetIds: string[];
+  bookmarked: boolean;
+  token: number;
+  updatedAt: number;
+};
+
 export type QuarantinedSegment = {
   key: string;
   classroomId: string;
@@ -124,9 +134,10 @@ export function groupOrphanedQuarantined(
 }
 
 const DB_NAME = "lectureflow-segment-journal";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const PENDING_STORE = "pending";
 const PENDING_SPEAKER_STORE = "pending_speaker";
+const PENDING_BOOKMARK_STORE = "pending_bookmark";
 const QUARANTINE_STORE = "quarantine";
 const CLASSROOM_INDEX = "by_classroom";
 
@@ -360,6 +371,40 @@ export function applyPendingSpeakerEdits(
   return changed ? next : segments;
 }
 
+export function applyPendingBookmarkEdits(
+  segments: Segment[],
+  pendingBookmarks: readonly PendingBookmarkEntry[],
+): Segment[] {
+  if (!segments.length || !pendingBookmarks.length) return segments;
+  const ordered = [...pendingBookmarks].sort(
+    (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+  );
+  const bookmarkById = new Map<string, boolean>();
+  for (const entry of ordered) {
+    const nextFlag = Boolean(entry.bookmarked);
+    bookmarkById.set(entry.anchorId, nextFlag);
+    for (const targetId of entry.targetIds) {
+      bookmarkById.set(targetId, nextFlag);
+    }
+  }
+  let changed = false;
+  const next = segments.map((row) => {
+    if (!bookmarkById.has(row.id)) return row;
+    const nextBookmarked = bookmarkById.get(row.id);
+    if (nextBookmarked) {
+      if (row.bookmarked) return row;
+      changed = true;
+      return { ...row, bookmarked: true };
+    }
+    if (!row.bookmarked) return row;
+    changed = true;
+    const rest = { ...row };
+    delete rest.bookmarked;
+    return rest;
+  });
+  return changed ? next : segments;
+}
+
 type TransactionGuard = (fn: () => void) => () => void;
 
 async function runReadWriteTransaction(
@@ -446,6 +491,17 @@ export interface SegmentJournal {
   listPendingSpeakersForClassroom(
     classroomId: string,
   ): Promise<PendingSpeakerEntry[]>;
+  putPendingBookmark(entry: PendingBookmarkEntry): Promise<void>;
+  ackPendingBookmark(
+    classroomId: string,
+    anchorId: string,
+    token?: number,
+  ): Promise<void>;
+  clearPendingBookmarksForClassroom(classroomId: string): Promise<void>;
+  listAllPendingBookmarks(): Promise<PendingBookmarkEntry[]>;
+  listPendingBookmarksForClassroom(
+    classroomId: string,
+  ): Promise<PendingBookmarkEntry[]>;
   putQuarantined(entry: QuarantinedSegment): Promise<void>;
   deleteQuarantined(classroomId: string, segmentId: string): Promise<void>;
   listAllQuarantined(): Promise<QuarantinedSegment[]>;
@@ -462,6 +518,7 @@ export function createSegmentJournal(
 ): SegmentJournal {
   const memoryPending = new Map<string, PendingJournalEntry>();
   const memoryPendingSpeaker = new Map<string, PendingSpeakerEntry>();
+  const memoryPendingBookmark = new Map<string, PendingBookmarkEntry>();
   const memoryQuarantine = new Map<string, QuarantinedSegment>();
   const keyChains = new Map<
     string,
@@ -605,6 +662,14 @@ export function createSegmentJournal(
           }
           if (!db.objectStoreNames.contains(PENDING_SPEAKER_STORE)) {
             const store = db.createObjectStore(PENDING_SPEAKER_STORE, {
+              keyPath: "key",
+            });
+            store.createIndex(CLASSROOM_INDEX, "classroomId", {
+              unique: false,
+            });
+          }
+          if (!db.objectStoreNames.contains(PENDING_BOOKMARK_STORE)) {
+            const store = db.createObjectStore(PENDING_BOOKMARK_STORE, {
               keyPath: "key",
             });
             store.createIndex(CLASSROOM_INDEX, "classroomId", {
@@ -1270,6 +1335,176 @@ export function createSegmentJournal(
         },
         () =>
           [...memoryPendingSpeaker.values()]
+            .filter((item) => item.classroomId === classroomId)
+            .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
+      );
+    },
+
+    putPendingBookmark(entry) {
+      const chainKey = `bookmark:${entry.key}`;
+      return runSerializedForKey(chainKey, entry.classroomId, async () => {
+        await withDbWrite(
+          async (db) => {
+            let written = false;
+            await runReadWriteTransaction(
+              db,
+              PENDING_BOOKMARK_STORE,
+              (tx, guard) => {
+                const store = tx.objectStore(PENDING_BOOKMARK_STORE);
+                const getReq = store.get(entry.key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | PendingBookmarkEntry
+                    | undefined;
+                  if (existing && entry.token < existing.token) {
+                    return;
+                  }
+                  store.put(entry);
+                  written = true;
+                });
+              },
+            );
+            if (written) {
+              const existingMem = memoryPendingBookmark.get(entry.key);
+              if (!existingMem || entry.token >= existingMem.token) {
+                memoryPendingBookmark.set(entry.key, entry);
+              }
+            }
+          },
+          () => {
+            const existingMem = memoryPendingBookmark.get(entry.key);
+            if (existingMem && entry.token < existingMem.token) {
+              return;
+            }
+            memoryPendingBookmark.set(entry.key, entry);
+          },
+        );
+      });
+    },
+
+    ackPendingBookmark(classroomId, anchorId, token) {
+      const key = journalKey(classroomId, anchorId);
+      const chainKey = `bookmark:${key}`;
+      return runSerializedForKey(chainKey, classroomId, async () => {
+        await withDbWrite(
+          async (db) => {
+            await runReadWriteTransaction(
+              db,
+              PENDING_BOOKMARK_STORE,
+              (tx, guard) => {
+                const store = tx.objectStore(PENDING_BOOKMARK_STORE);
+                const getReq = store.get(key);
+                getReq.onsuccess = guard(() => {
+                  const stored = getReq.result as
+                    | PendingBookmarkEntry
+                    | undefined;
+                  if (
+                    stored &&
+                    (token === undefined || stored.token === token)
+                  ) {
+                    store.delete(key);
+                  }
+                });
+              },
+            );
+            const existingMem = memoryPendingBookmark.get(key);
+            if (
+              existingMem &&
+              (token === undefined || existingMem.token === token)
+            ) {
+              memoryPendingBookmark.delete(key);
+            }
+          },
+          () => {
+            const existingMem = memoryPendingBookmark.get(key);
+            if (
+              existingMem &&
+              (token === undefined || existingMem.token === token)
+            ) {
+              memoryPendingBookmark.delete(key);
+            }
+          },
+        );
+      });
+    },
+
+    clearPendingBookmarksForClassroom(classroomId) {
+      return runSerializedForClassroom(classroomId, async () => {
+        await withDbWrite(
+          async (db) => {
+            await runReadWriteTransaction(
+              db,
+              PENDING_BOOKMARK_STORE,
+              (tx, guard) => {
+                const store = tx.objectStore(PENDING_BOOKMARK_STORE);
+                const getAllReq = store
+                  .index(CLASSROOM_INDEX)
+                  .getAll(classroomId);
+                getAllReq.onsuccess = guard(() => {
+                  const rows =
+                    (getAllReq.result as PendingBookmarkEntry[] | undefined) ??
+                    [];
+                  for (const row of rows) {
+                    store.delete(row.key);
+                  }
+                });
+              },
+            );
+            for (const [key, item] of [...memoryPendingBookmark.entries()]) {
+              if (item.classroomId === classroomId) {
+                memoryPendingBookmark.delete(key);
+              }
+            }
+          },
+          () => {
+            for (const [key, item] of [...memoryPendingBookmark.entries()]) {
+              if (item.classroomId === classroomId) {
+                memoryPendingBookmark.delete(key);
+              }
+            }
+          },
+        );
+      });
+    },
+
+    async listAllPendingBookmarks() {
+      await waitForInFlight();
+      return withDb(
+        async (db) => {
+          const tx = db.transaction(PENDING_BOOKMARK_STORE, "readonly");
+          const rows = (await requestToPromise(
+            tx.objectStore(PENDING_BOOKMARK_STORE).getAll(),
+          )) as PendingBookmarkEntry[];
+          await transactionDone(tx);
+          return rows.sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          );
+        },
+        () =>
+          [...memoryPendingBookmark.values()].sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          ),
+      );
+    },
+
+    async listPendingBookmarksForClassroom(classroomId) {
+      await waitForInFlight(classroomId);
+      return withDb(
+        async (db) => {
+          const tx = db.transaction(PENDING_BOOKMARK_STORE, "readonly");
+          const rows = (await requestToPromise(
+            tx
+              .objectStore(PENDING_BOOKMARK_STORE)
+              .index(CLASSROOM_INDEX)
+              .getAll(classroomId),
+          )) as PendingBookmarkEntry[];
+          await transactionDone(tx);
+          return rows.sort(
+            (a, b) => a.token - b.token || a.updatedAt - b.updatedAt,
+          );
+        },
+        () =>
+          [...memoryPendingBookmark.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
       );

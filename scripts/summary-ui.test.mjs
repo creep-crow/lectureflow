@@ -690,6 +690,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
     export const initialSettings = ${JSON.stringify(baseSettings)};
   `);
   const recordClientShimUrl = asModule(`
+    export async function api() { return {}; }
     export async function readFullClassroom() {
       return {
         classroom: {
@@ -841,6 +842,14 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/lib/classroom-polling"', JSON.stringify(classroomPollingUrl)],
         ['"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl)],
         ['"@/lib/reauth"', JSON.stringify(reauthUrl)],
+        [
+          '"@/lib/segment-journal"',
+          JSON.stringify(
+            asModule(
+              "export const journalKey = (cid, id) => `${cid}:${id}`; export const applyPendingBookmarkEdits = (rows) => rows; export function createSegmentJournal() { return { putPendingBookmark: async () => {}, ackPendingBookmark: async () => {}, clearPendingBookmarksForClassroom: async () => {}, listAllPendingBookmarks: async () => [], listPendingBookmarksForClassroom: async () => [], close: () => {} }; }",
+            ),
+          ),
+        ],
         ['"@/lib/semantic-translation"', JSON.stringify(semanticTranslationUrl)],
         ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl)],
         ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],

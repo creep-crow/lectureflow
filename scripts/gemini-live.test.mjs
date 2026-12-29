@@ -731,6 +731,7 @@ async function mountUseClassroom({
       return [...byClassroom.entries()].map(([classroomId, items]) => ({ classroomId, items }));
     }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending() {},
@@ -741,6 +742,11 @@ async function mountUseClassroom({
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async putQuarantined() {},
         async deleteQuarantined() {},
         async listAllQuarantined() { return []; },
@@ -5700,6 +5706,7 @@ test("useClassroom.importMedia guards append when translation is pending, preser
     export function groupOrphanedQuarantined() { return []; }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     export function createSegmentJournal() {
       const pending = [
         {
@@ -5723,6 +5730,11 @@ test("useClassroom.importMedia guards append when translation is pending, preser
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async quarantinePending() { return false; },
         async quarantinePendingForClassroom() { return []; },
         async restoreQuarantined() { return { restored: false }; },
@@ -6064,6 +6076,7 @@ test("useClassroom reconciles paused backup blockingUnsaved policy with synchron
     }
     export function groupOrphanedQuarantined() { return []; }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     export function createSegmentJournal() {
       const pending = new Map([
         [
@@ -6089,6 +6102,11 @@ test("useClassroom reconciles paused backup blockingUnsaved policy with synchron
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           const k = classroomId + ":" + segmentId;
           const cur = pending.get(k);
@@ -6357,6 +6375,7 @@ test("useClassroom importMedia({destination:'new'}) aborts previous classroom in
     }
     export function groupOrphanedQuarantined() { return []; }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     const pending = new Map([["cls-X:seg-x1", ${JSON.stringify(pendingEntryX)}]]);
     const quarantined = new Map();
     export function createSegmentJournal() {
@@ -6366,6 +6385,11 @@ test("useClassroom importMedia({destination:'new'}) aborts previous classroom in
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           const k = classroomId + ":" + segmentId;
           const cur = pending.get(k);
@@ -7432,6 +7456,7 @@ test("useClassroom purges pending queue/journal on manual edit and invalidates s
     export function findSupersededPendingEntries() { return []; }
     export function mergePendingSegments(serverSegments) { return serverSegments; }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending(entry) {
@@ -7441,6 +7466,11 @@ test("useClassroom purges pending queue/journal on manual edit and invalidates s
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async ackPending(classroomId, segmentId, version) {
           globalThis.__TEST_JOURNAL_ACKS__.push({ classroomId, segmentId, version });
           const key = classroomId + ":" + segmentId;
@@ -8791,6 +8821,7 @@ test("useClassroom pauses classroom when a current non-superseded segment fails 
     }
     export function groupOrphanedQuarantined() { return []; }
     export function applyPendingSpeakerEdits(segments) { return segments; }
+    export function applyPendingBookmarkEdits(segments) { return segments; }
     export function createSegmentJournal() {
       return {
         async putPending() {},
@@ -8799,6 +8830,11 @@ test("useClassroom pauses classroom when a current non-superseded segment fails 
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async quarantinePending() { return false; },
         async quarantinePendingForClassroom() { return []; },
         async restoreQuarantined() { return { restored: false }; },
@@ -10788,6 +10824,11 @@ test("useClassroom targeted refreshSegmentsForConflict prunes pending queue and 
         async ackPendingSpeaker() {},
         async listAllPendingSpeakers() { return []; },
         async listPendingSpeakersForClassroom() { return []; },
+        async putPendingBookmark() {},
+        async ackPendingBookmark() {},
+        async clearPendingBookmarksForClassroom() {},
+        async listAllPendingBookmarks() { return []; },
+        async listPendingBookmarksForClassroom() { return []; },
         async isDurable() { return true; },
         close() {},
       };

@@ -665,3 +665,285 @@ test("BilingualTranscriptRow wraps row actions in .segment-row-actions and globa
   );
 });
 
+test("live hooks/use-classroom.ts wires journaled pending bookmarks with speaker-parity conflict retry, transient retention, replay triggers, and lifecycle guards", async () => {
+  const hookSrc = await readFile(
+    path.join(root, "hooks/use-classroom.ts"),
+    "utf8",
+  );
+
+  // 1. Hydrates pending bookmarks from IndexedDB and overlays on hydration & conflict refresh.
+  assert.match(hookSrc, /journal\.listAllPendingBookmarks\(\)/);
+  assert.match(
+    hookSrc,
+    /applyPendingBookmarkEdits\(withSpeakers,\s*pendingBookmarks\)/,
+  );
+  assert.match(hookSrc, /applyPendingBookmarkEdits\([\s\S]*?pendingBookmarksForClassroom/);
+
+  // 2. toggleSegmentBookmark persists to IndexedDB before dispatching PATCH with retryOnConflict: true.
+  const toggleMatch = hookSrc.match(
+    /const toggleSegmentBookmark = useCallback\([\s\S]*?\n  \);/,
+  );
+  assert.ok(toggleMatch, "toggleSegmentBookmark must exist");
+  const toggleSlice = toggleMatch[0];
+  assert.match(toggleSlice, /putPendingBookmark\(pendingEntry\)/);
+  assert.match(toggleSlice, /retryOnConflict:\s*true/);
+  assert.ok(
+    toggleSlice.indexOf("putPendingBookmark(pendingEntry)") <
+      toggleSlice.indexOf("launchBookmarkPatch("),
+    "putPendingBookmark must execute before launchBookmarkPatch",
+  );
+
+  // 3. applyBookmarkPatch handles HTTP 409 refresh & retry, retains optimistic state on transient errors, and rolls back only on terminal 4xx.
+  const patchIdx = hookSrc.indexOf("const applyBookmarkPatch = useCallback(");
+  const launchIdx = hookSrc.indexOf("const launchBookmarkPatch = useCallback(");
+  assert.ok(patchIdx !== -1 && launchIdx > patchIdx);
+  const patchSlice = hookSrc.slice(patchIdx, launchIdx);
+  assert.match(patchSlice, /retryOnConflict\s*&&\s*firstStatus === 409/);
+  assert.match(patchSlice, /await refreshSegmentsForConflict\(anchorId\)/);
+  assert.match(patchSlice, /sendRequest\(undefined\)/);
+  assert.match(
+    patchSlice,
+    /typeof status !== "number"\s*\|\|\s*status === 0\s*\|\|\s*status === 401\s*\|\|\s*status === 408\s*\|\|\s*status === 429\s*\|\|\s*status >= 500/,
+  );
+  assert.match(patchSlice, /ackPendingBookmark\(classroomId, anchorId, token\)/);
+
+  // 4. drainAllSaves flushes pending bookmarks and verifies bookmark queues are clear.
+  const drainIdx = hookSrc.indexOf("const drainAllSaves = useCallback(");
+  const drainSlice = hookSrc.slice(drainIdx, drainIdx + 700);
+  assert.match(drainSlice, /const bookmarksOk = await flushPendingBookmarkTogglesRef\.current\(\)/);
+  assert.match(drainSlice, /pendingBookmarkTogglesRef\.current\.size === 0/);
+  assert.match(drainSlice, /bookmarkPatchInFlightRef\.current\.size === 0/);
+
+  // 5. 4-second retry timer, online listener, boot flush, and reauthenticate all replay pending bookmarks.
+  const timerIdx = hookSrc.indexOf("const timer = setInterval(");
+  const timerSlice = hookSrc.slice(timerIdx, timerIdx + 700);
+  assert.match(timerSlice, /void flushPendingBookmarkTogglesRef\.current\(\)/);
+  const onlineIdx = hookSrc.indexOf("const handleOnline = () => {");
+  const onlineSlice = hookSrc.slice(onlineIdx, onlineIdx + 500);
+  assert.match(onlineSlice, /void flushPendingBookmarkTogglesRef\.current\(\)/);
+  const reauthIdx = hookSrc.indexOf("async function reauthenticate()");
+  assert.ok(reauthIdx !== -1, "reauthenticate function must exist");
+  const reauthSlice = hookSrc.slice(reauthIdx, reauthIdx + 1800);
+  assert.match(reauthSlice, /void flushPendingBookmarkTogglesRef\.current\(\)/);
+
+  // 6. beforeunload, isIdleForSegmentSync, and hasClassroomTransitionBlocker all guard pending/in-flight bookmarks.
+  const unloadIdx = hookSrc.indexOf("const unload = (e: BeforeUnloadEvent)");
+  const unloadSlice = hookSrc.slice(unloadIdx, unloadIdx + 600);
+  assert.match(unloadSlice, /pendingBookmarkTogglesRef\.current\.size/);
+  assert.match(unloadSlice, /bookmarkPatchInFlightRef\.current\.size/);
+
+  const idleIdx = hookSrc.indexOf("const isIdleForSegmentSync = useCallback(");
+  const idleSlice = hookSrc.slice(idleIdx, idleIdx + 700);
+  assert.match(idleSlice, /pendingBookmarkTogglesRef\.current\.size === 0/);
+  assert.match(idleSlice, /bookmarkPatchInFlightRef\.current\.size === 0/);
+
+  const blockerIdx = hookSrc.indexOf("function hasClassroomTransitionBlocker(");
+  const blockerSlice = hookSrc.slice(blockerIdx, blockerIdx + 550);
+  assert.match(blockerSlice, /hasActiveClassroomPendingBookmarkEdits\(\)/);
+  const scopedHelperIdx = hookSrc.indexOf(
+    "function hasActiveClassroomPendingBookmarkEdits(",
+  );
+  assert.ok(scopedHelperIdx !== -1);
+  const scopedHelperSlice = hookSrc.slice(scopedHelperIdx, scopedHelperIdx + 600);
+  assert.match(scopedHelperSlice, /entry\.classroomId === activeId/);
+  assert.match(scopedHelperSlice, /inFlightBookmarkTargetsRef\.current/);
+});
+
+test("archive app/records/[id]/page.tsx and app/records/page.tsx wire journaled bookmarks, 409 retry, transient retention, guards, and trash cleanup", async () => {
+  const [recordSrc, recordsListSrc] = await Promise.all([
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+    readFile(path.join(root, "app/records/page.tsx"), "utf8"),
+  ]);
+
+  // 1. Archive page hydrates pending bookmarks from IndexedDB and overlays on load + conflict refresh.
+  assert.match(recordSrc, /listPendingBookmarksForClassroom\(id\)/);
+  assert.match(recordSrc, /applyPendingBookmarkEdits\(/);
+
+  // 2. handleToggleBookmark persists to IndexedDB before runArchiveBookmarkPatch.
+  const toggleMatch = recordSrc.match(
+    /const handleToggleBookmark = useCallback\([\s\S]*?\n  \);/,
+  );
+  assert.ok(toggleMatch, "handleToggleBookmark must exist");
+  const toggleSlice = toggleMatch[0];
+  assert.match(toggleSlice, /putPendingBookmark\(pendingEntry\)/);
+  assert.ok(
+    toggleSlice.indexOf("putPendingBookmark(pendingEntry)") <
+      toggleSlice.indexOf("runArchiveBookmarkPatch("),
+    "archive putPendingBookmark must execute before runArchiveBookmarkPatch",
+  );
+
+  // 3. runArchiveBookmarkPatch handles HTTP 409 refresh & retry, retains optimistic state on transient errors, and rolls back only on terminal 4xx.
+  const patchIdx = recordSrc.indexOf("const runArchiveBookmarkPatch = useCallback(");
+  const flushIdx = recordSrc.indexOf(
+    "const flushPendingArchiveBookmark = useCallback(",
+  );
+  assert.ok(patchIdx !== -1 && flushIdx > patchIdx);
+  const patchSlice = recordSrc.slice(patchIdx, flushIdx);
+  assert.match(patchSlice, /firstStatus === 409/);
+  assert.match(patchSlice, /readFullClassroom\(classroomId\)/);
+  assert.match(patchSlice, /overlayPendingArchiveBookmarks\(/);
+  assert.match(
+    patchSlice,
+    /typeof status !== "number"\s*\|\|\s*status === 0\s*\|\|\s*status === 401\s*\|\|\s*status === 408\s*\|\|\s*status === 429\s*\|\|\s*status >= 500/,
+  );
+  assert.match(patchSlice, /ackPendingBookmark\(classroomId, anchorId, token\)/);
+
+  // 4. 4-second retry timer, online listener, and reauthenticate replay pending archive bookmarks.
+  assert.match(recordSrc, /void flushPendingArchiveBookmarkRef\.current\(id\)/);
+  const reauthIdx = recordSrc.indexOf("void notes.retryPending();");
+  assert.ok(reauthIdx !== -1, "reauth notes.retryPending must exist");
+  const reauthSlice = recordSrc.slice(reauthIdx, reauthIdx + 200);
+  assert.match(reauthSlice, /flushPendingArchiveBookmarkRef\.current\(id\)/);
+
+  // 5. beforeunload and beforeNavigate guard pending/in-flight bookmarks.
+  assert.match(recordSrc, /hasPendingBookmarkWork\(\)/);
+  const beforeUnloadIdx = recordSrc.indexOf("const unload = (e: BeforeUnloadEvent)");
+  assert.ok(beforeUnloadIdx !== -1, "archive unload listener must exist");
+  const beforeUnloadSlice = recordSrc.slice(beforeUnloadIdx, beforeUnloadIdx + 350);
+  assert.match(beforeUnloadSlice, /hasPendingBookmarkWork\(\)/);
+  const beforeNavIdx = recordSrc.indexOf("function beforeNavigate()");
+  assert.ok(beforeNavIdx !== -1, "archive beforeNavigate must exist");
+  const beforeNavSlice = recordSrc.slice(beforeNavIdx, beforeNavIdx + 1200);
+  assert.match(beforeNavSlice, /hasPendingBookmarkWork\(\)/);
+  assert.match(beforeNavSlice, /flushPendingArchiveBookmarkRef\.current\(id\)/);
+
+  // 6. Classroom trash clears pending bookmarks in IndexedDB.
+  assert.match(recordsListSrc, /clearPendingBookmarksForClassroom\(target\.id\)/);
+});
+
+test("end-to-end bookmark journal + store conflict 409 retry and transient offline recovery", async () => {
+  const idbHelpersSrc = await readFile(
+    path.join(root, "lib/idb-helpers.ts"),
+    "utf8",
+  );
+  const idbHelpersUrl = transpileToDataUrl(idbHelpersSrc);
+  const semanticSrc = await readFile(
+    path.join(root, "lib/semantic-translation.ts"),
+    "utf8",
+  );
+  const semanticUrl = transpileToDataUrl(semanticSrc);
+  const journalSrc = await readFile(
+    path.join(root, "lib/segment-journal.ts"),
+    "utf8",
+  );
+  const journalUrl = transpileToDataUrl(journalSrc, {
+    "./idb-helpers": idbHelpersUrl,
+    "./semantic-translation": semanticUrl,
+  });
+  const { applyPendingBookmarkEdits, createSegmentJournal, journalKey } =
+    await import(journalUrl);
+
+  const sqlite = await setupDb();
+  const { createClassroom, saveSegments, readClassroom, updateSegment } =
+    mods.storeMod;
+
+  try {
+    const owner = "user-bm-e2e";
+    const room = await createClassroom(owner, "Distributed Systems");
+    await saveSegments(owner, room.id, [
+      {
+        id: "seg-1",
+        offset_ms: 1000,
+        english: "Raft separates leader election from log replication.",
+        chinese: "Raft 将领导者选举与日志复制分离。",
+      },
+    ]);
+
+    const initial = await readClassroom(owner, room.id);
+    const staleRevision = initial.classroom.segments_revision;
+
+    // Concurrent background save bumps segments_revision behind the client's back.
+    await saveSegments(owner, room.id, [
+      {
+        id: "seg-2",
+        offset_ms: 2000,
+        english: "Safety requires majority overlap.",
+        chinese: "安全性要求多数派交集。",
+      },
+    ]);
+
+    // 1. Direct bookmark toggle journals first, hits 409 on staleRevision, refreshes, overlays pending bookmark, retries with fresh revision, and acks journal.
+    const journal = createSegmentJournal(null);
+    const entry1 = {
+      key: journalKey(room.id, "seg-1"),
+      classroomId: room.id,
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      bookmarked: true,
+      token: 1,
+      updatedAt: Date.now(),
+    };
+    await journal.putPendingBookmark(entry1);
+
+    await assert.rejects(
+      () =>
+        updateSegment(owner, room.id, "seg-1", {
+          bookmarked: true,
+          expected_segments_revision: staleRevision,
+        }),
+      (err) => err?.status === 409,
+    );
+
+    // Refresh server snapshot (seg-1 is still unbookmarked on server) -> overlay preserves optimistic UI.
+    const refreshed = await readClassroom(owner, room.id);
+    assert.equal(refreshed.segments[0].bookmarked, undefined);
+    const pendingBeforeRetry = await journal.listPendingBookmarksForClassroom(
+      room.id,
+    );
+    const overlaid = applyPendingBookmarkEdits(
+      refreshed.segments,
+      pendingBeforeRetry,
+    );
+    assert.equal(overlaid[0].bookmarked, true);
+
+    // Retry with refreshed revision succeeds and acknowledges journal.
+    const retried = await updateSegment(owner, room.id, "seg-1", {
+      bookmarked: true,
+      expected_segments_revision: refreshed.classroom.segments_revision,
+    });
+    assert.equal(retried.segment.bookmarked, true);
+    await journal.ackPendingBookmark(room.id, "seg-1", 1);
+    assert.deepEqual(
+      await journal.listPendingBookmarksForClassroom(room.id),
+      [],
+    );
+
+    // 2. Transient 503 failure keeps pending entry in journal; overlay retains optimistic unbookmark until replay succeeds.
+    const entry2 = {
+      key: journalKey(room.id, "seg-1"),
+      classroomId: room.id,
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      bookmarked: false,
+      token: 2,
+      updatedAt: Date.now() + 10,
+    };
+    await journal.putPendingBookmark(entry2);
+    // Server still has bookmarked: true while client is offline; hydration overlay hides it cleanly.
+    const serverWhileOffline = await readClassroom(owner, room.id);
+    assert.equal(serverWhileOffline.segments[0].bookmarked, true);
+    const hydratedOffline = applyPendingBookmarkEdits(
+      serverWhileOffline.segments,
+      await journal.listPendingBookmarksForClassroom(room.id),
+    );
+    assert.equal(hydratedOffline[0].bookmarked, undefined);
+
+    // Replay when back online persists bookmarked: false and clears journal.
+    const replayed = await updateSegment(owner, room.id, "seg-1", {
+      bookmarked: false,
+      expected_segments_revision: serverWhileOffline.classroom.segments_revision,
+    });
+    assert.equal(replayed.segment.bookmarked, undefined);
+    await journal.ackPendingBookmark(room.id, "seg-1", 2);
+    assert.deepEqual(
+      await journal.listPendingBookmarksForClassroom(room.id),
+      [],
+    );
+    const finalState = await readClassroom(owner, room.id);
+    assert.equal(finalState.segments[0].bookmarked, undefined);
+  } finally {
+    sqlite.close();
+  }
+});
+
+

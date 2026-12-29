@@ -37,6 +37,7 @@ const journalUrl = asModule(
   ]),
 );
 const {
+  applyPendingBookmarkEdits,
   applyPendingSpeakerEdits,
   collectRefinedSegmentIds,
   createSegmentJournal,
@@ -5609,4 +5610,281 @@ test("hooks/use-classroom.ts onAckBatch guards ackPendingBatch and fallback ackP
   assert.deepEqual(attemptedIds, ["seg-1", "seg-2", "seg-3"]);
   assert.deepEqual(ackedIds, ["seg-2", "seg-3"]);
 });
+
+test("SegmentJournal upgrades IDB v2 -> v3 with pending_bookmark store while preserving existing stores, enforces monotonic tokens, and supports clearPendingBookmarksForClassroom and in-memory fallback", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const v2Pending = {
+    key: journalKey("cls-1", "seg-p1"),
+    classroomId: "cls-1",
+    segment: {
+      id: "seg-p1",
+      offset_ms: 1000,
+      english: "Existing pending segment",
+      chinese: "现有待同步片段",
+    },
+    version: 1,
+    seq: 1,
+    updatedAt: 1000,
+  };
+  const v2Speaker = {
+    key: journalKey("cls-1", "seg-p1"),
+    classroomId: "cls-1",
+    anchorId: "seg-p1",
+    targetIds: ["seg-p1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 1100,
+  };
+  const v2Quarantine = {
+    key: journalKey("cls-1", "seg-q1"),
+    classroomId: "cls-1",
+    segment: {
+      id: "seg-q1",
+      offset_ms: 2000,
+      english: "Quarantined",
+      chinese: "",
+    },
+    statusCode: 400,
+    reason: "bad segment",
+    quarantinedAt: 1200,
+  };
+
+  // Seed a v2 database with pending, pending_speaker, and quarantine records.
+  await new Promise((resolve, reject) => {
+    const req = fakeIdb.open("lectureflow-segment-journal", 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      const pending = db.createObjectStore("pending", { keyPath: "key" });
+      pending.createIndex("by_classroom", "classroomId", { unique: false });
+      const pendingSpeaker = db.createObjectStore("pending_speaker", {
+        keyPath: "key",
+      });
+      pendingSpeaker.createIndex("by_classroom", "classroomId", {
+        unique: false,
+      });
+      const quarantine = db.createObjectStore("quarantine", { keyPath: "key" });
+      quarantine.createIndex("by_classroom", "classroomId", { unique: false });
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(
+        ["pending", "pending_speaker", "quarantine"],
+        "readwrite",
+      );
+      tx.objectStore("pending").put(v2Pending);
+      tx.objectStore("pending_speaker").put(v2Speaker);
+      tx.objectStore("quarantine").put(v2Quarantine);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  // Open v3 journal and verify all v2 records are preserved intact.
+  const journal = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await journal.listAllPending(), [v2Pending]);
+  assert.deepEqual(await journal.listAllPendingSpeakers(), [v2Speaker]);
+  assert.deepEqual(await journal.listAllQuarantined(), [v2Quarantine]);
+
+  const bmA1 = {
+    key: journalKey("cls-1", "seg-1"),
+    classroomId: "cls-1",
+    anchorId: "seg-1",
+    targetIds: ["seg-1", "seg-2"],
+    bookmarked: true,
+    token: 2,
+    updatedAt: 2000,
+  };
+  await journal.putPendingBookmark(bmA1);
+  // Stale lower token must NOT overwrite newer token.
+  await journal.putPendingBookmark({
+    ...bmA1,
+    bookmarked: false,
+    token: 1,
+    updatedAt: 1000,
+  });
+  const bmB = {
+    key: journalKey("cls-2", "seg-9"),
+    classroomId: "cls-2",
+    anchorId: "seg-9",
+    targetIds: ["seg-9"],
+    bookmarked: false,
+    token: 3,
+    updatedAt: 3000,
+  };
+  await journal.putPendingBookmark(bmB);
+
+  assert.deepEqual(await journal.listAllPendingBookmarks(), [bmA1, bmB]);
+  assert.deepEqual(await journal.listPendingBookmarksForClassroom("cls-1"), [
+    bmA1,
+  ]);
+
+  // Stale ack with wrong token does not delete bmA1.
+  await journal.ackPendingBookmark("cls-1", "seg-1", 1);
+  assert.equal(
+    (await journal.listPendingBookmarksForClassroom("cls-1")).length,
+    1,
+  );
+
+  // Matching ack deletes bmA1.
+  await journal.ackPendingBookmark("cls-1", "seg-1", 2);
+  assert.deepEqual(await journal.listPendingBookmarksForClassroom("cls-1"), []);
+
+  // Reopen a fresh journal over the same IDB to verify durability across reload.
+  journal.close();
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await reloaded.listAllPendingBookmarks(), [bmB]);
+  assert.deepEqual(await reloaded.listAllPending(), [v2Pending]);
+  assert.deepEqual(await reloaded.listAllPendingSpeakers(), [v2Speaker]);
+  assert.deepEqual(await reloaded.listAllQuarantined(), [v2Quarantine]);
+
+  // clearPendingBookmarksForClassroom removes only entries for the target classroom.
+  await reloaded.putPendingBookmark(bmA1);
+  await reloaded.clearPendingBookmarksForClassroom("cls-2");
+  assert.deepEqual(await reloaded.listAllPendingBookmarks(), [bmA1]);
+  assert.deepEqual(
+    await reloaded.listPendingBookmarksForClassroom("cls-2"),
+    [],
+  );
+  reloaded.close();
+
+  // In-memory fallback (null IDBFactory) supports the same contract.
+  const memJournal = createSegmentJournal(null);
+  await memJournal.putPendingBookmark(bmA1);
+  await memJournal.putPendingBookmark({
+    ...bmA1,
+    bookmarked: false,
+    token: 1,
+  });
+  assert.deepEqual(await memJournal.listAllPendingBookmarks(), [bmA1]);
+  await memJournal.ackPendingBookmark("cls-1", "seg-1", 1);
+  assert.equal((await memJournal.listAllPendingBookmarks()).length, 1);
+  await memJournal.ackPendingBookmark("cls-1", "seg-1", 2);
+  assert.deepEqual(await memJournal.listAllPendingBookmarks(), []);
+  await memJournal.putPendingBookmark(bmB);
+  await memJournal.clearPendingBookmarksForClassroom("cls-2");
+  assert.deepEqual(await memJournal.listAllPendingBookmarks(), []);
+});
+
+test("applyPendingBookmarkEdits overlays queued bookmark toggles across grouped targets in token order and deletes bookmarked on false", () => {
+  const segments = [
+    {
+      id: "seg-1",
+      offset_ms: 1000,
+      english: "First",
+      chinese: "一",
+      bookmarked: true,
+    },
+    {
+      id: "seg-2",
+      offset_ms: 2000,
+      english: "Second anchor",
+      chinese: "二和三",
+      translation_group: ["seg-2", "seg-3"],
+    },
+    {
+      id: "seg-3",
+      offset_ms: 3000,
+      english: "Third follower",
+      chinese: "",
+    },
+  ];
+
+  // Empty pending list returns original reference untouched.
+  assert.equal(applyPendingBookmarkEdits(segments, []), segments);
+
+  // Unordered entries: token 2 (false) must win over token 1 (true) for seg-1.
+  const overlaid = applyPendingBookmarkEdits(segments, [
+    {
+      key: journalKey("cls-1", "seg-1"),
+      classroomId: "cls-1",
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      bookmarked: false,
+      token: 2,
+      updatedAt: 2000,
+    },
+    {
+      key: journalKey("cls-1", "seg-1-old"),
+      classroomId: "cls-1",
+      anchorId: "seg-1",
+      targetIds: ["seg-1"],
+      bookmarked: true,
+      token: 1,
+      updatedAt: 1000,
+    },
+    {
+      key: journalKey("cls-1", "seg-2"),
+      classroomId: "cls-1",
+      anchorId: "seg-2",
+      targetIds: ["seg-2", "seg-3"],
+      bookmarked: true,
+      token: 3,
+      updatedAt: 3000,
+    },
+  ]);
+
+  assert.equal(overlaid[0].bookmarked, undefined);
+  assert.equal("bookmarked" in overlaid[0], false);
+  assert.equal(overlaid[1].bookmarked, true);
+  assert.equal(overlaid[2].bookmarked, true);
+});
+
+test("SegmentJournal reconnects closed IDB handle on putPendingBookmark, ackPendingBookmark, and clearPendingBookmarksForClassroom", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const entry = {
+    key: journalKey("cls-bm-reconnect", "seg-1"),
+    classroomId: "cls-bm-reconnect",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    bookmarked: true,
+    token: 1,
+    updatedAt: 1000,
+  };
+  await journal.putPendingBookmark(entry);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Close active IDB handle silently -> putPendingBookmark reconnects and succeeds.
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  const updated = { ...entry, bookmarked: false, token: 2, updatedAt: 2000 };
+  await journal.putPendingBookmark(updated);
+  assert.equal(fakeIdb.openCount, 2);
+  assert.deepEqual(
+    await journal.listPendingBookmarksForClassroom("cls-bm-reconnect"),
+    [updated],
+  );
+
+  // Close active IDB handle silently -> ackPendingBookmark reconnects and succeeds.
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.ackPendingBookmark("cls-bm-reconnect", "seg-1", 2);
+  assert.equal(fakeIdb.openCount, 3);
+  assert.deepEqual(
+    await journal.listPendingBookmarksForClassroom("cls-bm-reconnect"),
+    [],
+  );
+
+  // Close active IDB handle silently -> clearPendingBookmarksForClassroom reconnects and succeeds.
+  await journal.putPendingBookmark({
+    ...entry,
+    token: 3,
+    updatedAt: 3000,
+  });
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  await journal.clearPendingBookmarksForClassroom("cls-bm-reconnect");
+  assert.equal(fakeIdb.openCount, 4);
+  assert.deepEqual(
+    await journal.listPendingBookmarksForClassroom("cls-bm-reconnect"),
+    [],
+  );
+
+  // After journal.close(), bookmark writes must not reopen IDB.
+  journal.close();
+  const opensAfterClose = fakeIdb.openCount;
+  await journal.putPendingBookmark({ ...entry, token: 4, updatedAt: 4000 });
+  await journal.ackPendingBookmark("cls-bm-reconnect", "seg-1", 4);
+  await journal.clearPendingBookmarksForClassroom("cls-bm-reconnect");
+  assert.equal(fakeIdb.openCount, opensAfterClose);
+});
+
 

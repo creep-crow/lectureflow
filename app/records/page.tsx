@@ -374,6 +374,7 @@ export default function RecordsPage() {
               404,
               "课堂已移入回收站。",
             );
+            await journal.clearPendingBookmarksForClassroom(target.id);
           } finally {
             journal.close();
           }

@@ -12336,6 +12336,7 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
   `);
   const segmentJournalStubUrl = asModule(`
     export function applyPendingSpeakerEdits(rows) { return rows; }
+    export function applyPendingBookmarkEdits(rows) { return rows; }
     export function collectRefinedSegmentIds() { return new Set(); }
     export function createSegmentJournal() {
       return {
@@ -12347,6 +12348,11 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
         ackPendingSpeaker: async () => {},
         listAllPendingSpeakers: async () => [],
         listPendingSpeakersForClassroom: async () => [],
+        putPendingBookmark: async () => {},
+        ackPendingBookmark: async () => {},
+        clearPendingBookmarksForClassroom: async () => {},
+        listAllPendingBookmarks: async () => [],
+        listPendingBookmarksForClassroom: async () => [],
         close() {},
       };
     }
@@ -12744,6 +12750,7 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
       return {
         listPending: async () => [],
         deleteClassroomPending: async () => {},
+        clearPendingBookmarksForClassroom: async () => {},
         close() {},
       };
     }

@@ -632,6 +632,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
   };
 
   const wiredClientShimUrl = asModule(`
+    export async function api() { return {}; }
     export function readFullClassroom(id, signal, options) {
       return globalThis.__testRecordDetail.read(id, signal, options);
     }
@@ -964,6 +965,14 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll(
+      '"@/lib/segment-journal"',
+      JSON.stringify(
+        asModule(
+          "export const journalKey = (cid, id) => `${cid}:${id}`; export const applyPendingBookmarkEdits = (rows) => rows; export function createSegmentJournal() { return { putPendingBookmark: async () => {}, ackPendingBookmark: async () => {}, clearPendingBookmarksForClassroom: async () => {}, listAllPendingBookmarks: async () => [], listPendingBookmarksForClassroom: async () => [], close: () => {} }; }",
+        ),
+      ),
+    )
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
@@ -1722,6 +1731,14 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll(
+      '"@/lib/segment-journal"',
+      JSON.stringify(
+        asModule(
+          "export const journalKey = (cid, id) => `${cid}:${id}`; export const applyPendingBookmarkEdits = (rows) => rows; export function createSegmentJournal() { return { putPendingBookmark: async () => {}, ackPendingBookmark: async () => {}, clearPendingBookmarksForClassroom: async () => {}, listAllPendingBookmarks: async () => [], listPendingBookmarksForClassroom: async () => [], close: () => {} }; }",
+        ),
+      ),
+    )
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
@@ -1913,6 +1930,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
   };
 
   const clientShimUrl = asModule(`
+    export async function api() { return {}; }
     export async function readFullClassroom(...args) {
       return globalThis.__testDeepLink.readImpl(...args);
     }
@@ -2172,6 +2190,14 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll(
+      '"@/lib/segment-journal"',
+      JSON.stringify(
+        asModule(
+          "export const journalKey = (cid, id) => `${cid}:${id}`; export const applyPendingBookmarkEdits = (rows) => rows; export function createSegmentJournal() { return { putPendingBookmark: async () => {}, ackPendingBookmark: async () => {}, clearPendingBookmarksForClassroom: async () => {}, listAllPendingBookmarks: async () => [], listPendingBookmarksForClassroom: async () => [], close: () => {} }; }",
+        ),
+      ),
+    )
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));
@@ -4719,6 +4745,14 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     .replaceAll('"@/lib/classroom-polling"', JSON.stringify(pollingUrl))
     .replaceAll('"@/lib/export-recovery"', JSON.stringify(exportRecoveryUrl))
     .replaceAll('"@/lib/reauth"', JSON.stringify(reauthUrl))
+    .replaceAll(
+      '"@/lib/segment-journal"',
+      JSON.stringify(
+        asModule(
+          "export const journalKey = (cid, id) => `${cid}:${id}`; export const applyPendingBookmarkEdits = (rows) => rows; export function createSegmentJournal() { return { putPendingBookmark: async () => {}, ackPendingBookmark: async () => {}, clearPendingBookmarksForClassroom: async () => {}, listAllPendingBookmarks: async () => [], listPendingBookmarksForClassroom: async () => [], close: () => {} }; }",
+        ),
+      ),
+    )
     .replaceAll('"@/lib/semantic-translation"', JSON.stringify(semanticUrl))
     .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
     .replaceAll('"@/lib/classroom-types"', JSON.stringify(typesUrl));

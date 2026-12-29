@@ -70,6 +70,7 @@ import {
   type TranscriptScrollTarget,
 } from "@/components/transcript-list";
 import {
+  api,
   readFullClassroom,
   downloadClassroom,
   refreshClassroomIfStale,
@@ -79,6 +80,13 @@ import {
   type RecoveryError,
 } from "@/lib/classroom-client";
 import { nextLocalSegmentsRevision } from "@/lib/classroom-polling";
+import {
+  applyPendingBookmarkEdits,
+  createSegmentJournal,
+  journalKey,
+  type PendingBookmarkEntry,
+  type SegmentJournal,
+} from "@/lib/segment-journal";
 import {
   ClassroomExportController,
   type ExportDeliveryHandler,
@@ -195,6 +203,58 @@ export default function RecordDetail() {
   const flushPendingArchiveSpeakerRef = useRef<
     (classroomId?: string) => Promise<void>
   >(async () => {});
+  const journalRef = useRef<SegmentJournal | null>(null);
+  const bookmarkToggleSeqRef = useRef(0);
+  const bookmarkToggleTokenBySegRef = useRef(new Map<string, number>());
+  const confirmedBookmarkBySegRef = useRef(new Map<string, boolean>());
+  const inFlightBookmarkTargetsRef = useRef(new Set<string>());
+  const bookmarkJournalWriteKeysRef = useRef(new Map<string, number>());
+  const pendingBookmarkTogglesRef = useRef(
+    new Map<string, PendingBookmarkEntry>(),
+  );
+  const bookmarkPatchInFlightRef = useRef(new Set<Promise<boolean>>());
+  const flushPendingArchiveBookmarkRef = useRef<
+    (classroomId?: string) => Promise<boolean>
+  >(async () => true);
+
+  const getJournal = useCallback(() => {
+    if (!journalRef.current) {
+      journalRef.current = createSegmentJournal();
+    }
+    return journalRef.current;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      journalRef.current?.close();
+      journalRef.current = null;
+    };
+  }, []);
+
+  const overlayPendingArchiveBookmarks = useCallback(
+    (classroomId: string, segments: Segment[]): Segment[] => {
+      const pending = [...pendingBookmarkTogglesRef.current.values()].filter(
+        (entry) => entry.classroomId === classroomId,
+      );
+      if (!pending.length) return segments;
+      const targetedIds = new Set<string>();
+      for (const entry of pending) {
+        targetedIds.add(entry.anchorId);
+        for (const targetId of entry.targetIds) {
+          targetedIds.add(targetId);
+        }
+      }
+      for (const row of segments) {
+        if (!targetedIds.has(row.id)) continue;
+        const segKey = `${classroomId}:${row.id}`;
+        if (!confirmedBookmarkBySegRef.current.has(segKey)) {
+          confirmedBookmarkBySegRef.current.set(segKey, Boolean(row.bookmarked));
+        }
+      }
+      return applyPendingBookmarkEdits(segments, pending);
+    },
+    [],
+  );
   const exportAbortRef = useRef<AbortController | null>(null);
   const [exportController] = useState(
     () => new ClassroomExportController({ initialScopeId: id }),
@@ -487,40 +547,75 @@ export default function RecordDetail() {
         deepLink.applied = true;
       }
     };
-    void readFullClassroom(id, abort.signal, {
-      onProgress: (partial, { complete }) => {
+    void (async () => {
+      try {
+        const journal =
+          journalRef.current ?? (journalRef.current = createSegmentJournal());
+        const pendingRows = await journal
+          .listPendingBookmarksForClassroom(id)
+          .catch(() => [] as PendingBookmarkEntry[]);
         if (abort.signal.aborted) return;
-        setLoading(false);
-        setError(null);
-        const isFirstForClassroom = notesLoadedIdRef.current !== id;
-        if (isFirstForClassroom) {
-          notesLoadedIdRef.current = id;
-          revisionRef.current = partial.classroom.revision;
-          segmentsRevisionRef.current = partial.classroom.segments_revision ?? 0;
-          speakerLabelsRevisionRef.current =
-            partial.classroom.speaker_labels_revision ?? 0;
-          speakerLabelQueueRef.current?.syncClassroom(partial.classroom);
-          loadNotesForClassroom(partial.classroom);
-        }
-        setData((prev) => {
-          if (!prev || prev.classroom.id !== partial.classroom.id) {
-            return partial;
+        for (const entry of pendingRows) {
+          if (entry.token > bookmarkToggleSeqRef.current) {
+            bookmarkToggleSeqRef.current = entry.token;
           }
-          const segments =
-            complete || partial.segments.length >= prev.segments.length
-              ? partial.segments
-              : prev.segments;
-          return {
-            ...prev,
-            segments,
-            nextCursor: partial.nextCursor,
-          };
+          const existing = pendingBookmarkTogglesRef.current.get(entry.key);
+          if (!existing || existing.token < entry.token) {
+            pendingBookmarkTogglesRef.current.set(entry.key, entry);
+          }
+          const ids = entry.targetIds.includes(entry.anchorId)
+            ? entry.targetIds
+            : [entry.anchorId, ...entry.targetIds];
+          for (const segId of ids) {
+            const segKey = `${entry.classroomId}:${segId}`;
+            const prevToken =
+              bookmarkToggleTokenBySegRef.current.get(segKey) ?? 0;
+            if (entry.token > prevToken) {
+              bookmarkToggleTokenBySegRef.current.set(segKey, entry.token);
+            }
+          }
+        }
+        const result = await readFullClassroom(id, abort.signal, {
+          onProgress: (partial, { complete }) => {
+            if (abort.signal.aborted) return;
+            setLoading(false);
+            setError(null);
+            const isFirstForClassroom = notesLoadedIdRef.current !== id;
+            if (isFirstForClassroom) {
+              notesLoadedIdRef.current = id;
+              revisionRef.current = partial.classroom.revision;
+              segmentsRevisionRef.current =
+                partial.classroom.segments_revision ?? 0;
+              speakerLabelsRevisionRef.current =
+                partial.classroom.speaker_labels_revision ?? 0;
+              speakerLabelQueueRef.current?.syncClassroom(partial.classroom);
+              loadNotesForClassroom(partial.classroom);
+            }
+            const overlaidPartialSegments = overlayPendingArchiveBookmarks(
+              partial.classroom.id,
+              partial.segments,
+            );
+            setData((prev) => {
+              if (!prev || prev.classroom.id !== partial.classroom.id) {
+                return { ...partial, segments: overlaidPartialSegments };
+              }
+              const segments =
+                complete || partial.segments.length >= prev.segments.length
+                  ? overlaidPartialSegments
+                  : prev.segments;
+              return {
+                ...prev,
+                segments,
+                nextCursor: partial.nextCursor,
+              };
+            });
+            setLoadingMore(!complete);
+            tryApplyDeepLink(
+              { ...partial, segments: overlaidPartialSegments },
+              complete,
+            );
+          },
         });
-        setLoadingMore(!complete);
-        tryApplyDeepLink(partial, complete);
-      },
-    })
-      .then((result) => {
         if (!abort.signal.aborted) {
           setLoading(false);
           setError(null);
@@ -533,6 +628,10 @@ export default function RecordDetail() {
             loadNotesForClassroom(result.classroom);
           }
           segmentsRevisionRef.current = result.classroom.segments_revision ?? 0;
+          const overlaidResultSegments = overlayPendingArchiveBookmarks(
+            result.classroom.id,
+            result.segments,
+          );
           setData((prev) =>
             prev && prev.classroom.id === result.classroom.id
               ? {
@@ -544,24 +643,37 @@ export default function RecordDetail() {
                       prev.classroom.segments_revision ??
                       0,
                   },
-                  segments: result.segments,
+                  segments: overlaidResultSegments,
                   nextCursor: null,
                 }
-              : result,
+              : { ...result, segments: overlaidResultSegments },
           );
           setLoadingMore(false);
-          tryApplyDeepLink(result, true);
+          tryApplyDeepLink(
+            { ...result, segments: overlaidResultSegments },
+            true,
+          );
+          if (pendingBookmarkTogglesRef.current.size > 0) {
+            void flushPendingArchiveBookmarkRef.current(result.classroom.id);
+          }
         }
-      })
-      .catch((e) => {
+      } catch (e) {
         if (!abort.signal.aborted) {
           setLoading(false);
           setLoadingMore(false);
           setError(toRecoveryError(e));
         }
-      });
+      }
+    })();
     return () => abort.abort();
-  }, [id, loadNotesForClassroom, reloadSeq, activateDetailMatch, triggerRowHighlight]);
+  }, [
+    id,
+    loadNotesForClassroom,
+    reloadSeq,
+    activateDetailMatch,
+    triggerRowHighlight,
+    overlayPendingArchiveBookmarks,
+  ]);
   function retryLoad() {
     setError(null);
     if (data) {
@@ -580,6 +692,8 @@ export default function RecordDetail() {
     "正在生成课堂总结，请等待完成或停止后再离开当前页面。";
   const segmentEditLeaveBlockedReason =
     "有未保存的转写片段编辑，请先保存或按 Esc 取消后再离开当前页面。";
+  const bookmarkLeaveBlockedReason =
+    "有未同步的书签更改，请等待同步完成或恢复网络后再离开当前页面。";
   const rawSegments = data?.segments;
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
@@ -613,25 +727,6 @@ export default function RecordDetail() {
     () => (bookmarksOnly ? bookmarkedSegments : visibleSegments),
     [bookmarksOnly, bookmarkedSegments, visibleSegments],
   );
-  const bookmarkToggleSeqRef = useRef(0);
-  const bookmarkToggleTokenBySegRef = useRef(new Map<string, number>());
-  const confirmedBookmarkBySegRef = useRef(new Map<string, boolean>());
-  const inFlightBookmarkTargetsRef = useRef(new Set<string>());
-  const pendingBookmarkTogglesRef = useRef(
-    new Map<
-      string,
-      {
-        classroomId: string;
-        anchorId: string;
-        targetIds: string[];
-        bookmarked: boolean;
-        token: number;
-      }
-    >(),
-  );
-  const flushPendingArchiveBookmarkRef = useRef<() => Promise<void>>(
-    async () => {},
-  );
 
   const hasPendingArchiveBookmarkForSeg = useCallback(
     (classroomId: string, segId: string) => {
@@ -645,15 +740,28 @@ export default function RecordDetail() {
     [],
   );
 
+  const hasPendingBookmarkWork = useCallback(() => {
+    for (const entry of pendingBookmarkTogglesRef.current.values()) {
+      if (entry.classroomId === id) return true;
+    }
+    if (bookmarkPatchInFlightRef.current.size > 0) return true;
+    const prefix = `${id}:`;
+    for (const segKey of inFlightBookmarkTargetsRef.current) {
+      if (segKey.startsWith(prefix)) return true;
+    }
+    return false;
+  }, [id]);
+
   const runArchiveBookmarkPatch = useCallback(
-    async (entry: {
+    (entry: {
       classroomId: string;
       anchorId: string;
       targetIds: string[];
       bookmarked: boolean;
       token: number;
-    }) => {
+    }): Promise<boolean> => {
       const { classroomId, anchorId, targetIds, bookmarked, token } = entry;
+      const pendingKey = journalKey(classroomId, anchorId);
       const targetIdSet = new Set(targetIds);
       const isRowCurrent = (rowId: string) =>
         bookmarkToggleTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
@@ -667,146 +775,312 @@ export default function RecordDetail() {
         delete rest.bookmarked;
         return rest;
       };
-      for (const segId of targetIds) {
-        inFlightBookmarkTargetsRef.current.add(`${classroomId}:${segId}`);
-      }
-      try {
-        const resp = await fetch(
+      const clearPendingIfMatchingToken = async () => {
+        const queued = pendingBookmarkTogglesRef.current.get(pendingKey);
+        if (queued && queued.token === token) {
+          pendingBookmarkTogglesRef.current.delete(pendingKey);
+        }
+        await getJournal()
+          .ackPendingBookmark(classroomId, anchorId, token)
+          .catch(() => undefined);
+      };
+      const sendRequest = (expectedRev: number | undefined) =>
+        api<SegmentEditPatchResult>(
           `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
           {
             method: "PATCH",
-            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               bookmarked,
-              expected_segments_revision: segmentsRevisionRef.current,
+              ...(expectedRev !== undefined
+                ? { expected_segments_revision: expectedRev }
+                : {}),
             }),
           },
         );
-        const body = (await resp.json().catch(() => ({}))) as Record<
-          string,
-          unknown
-        >;
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(
-              typeof body.error === "string"
-                ? body.error
-                : "更新收藏状态失败。",
-            ),
-            {
-              status: resp.status,
-              code: typeof body.code === "string" ? body.code : undefined,
-            },
-          );
-        }
-        const res = body as unknown as SegmentEditPatchResult;
-        segmentsRevisionRef.current = res.segments_revision;
-        const savedBookmarked = Boolean(res.segment.bookmarked);
-        for (const segId of targetIds) {
-          confirmedBookmarkBySegRef.current.set(
-            `${classroomId}:${segId}`,
-            savedBookmarked,
-          );
-        }
-        setData((prev) => {
-          if (!prev || prev.classroom.id !== classroomId) return prev;
-          return {
-            ...prev,
-            classroom: {
-              ...prev.classroom,
-              segments_revision: res.segments_revision,
-            },
-            segments: prev.segments.map((row) => {
-              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
-              return patchRowBookmark(row, savedBookmarked);
-            }),
-          };
-        });
-      } catch (e) {
-        const rollbackFlags = new Map<string, boolean>();
-        for (const segId of targetIds) {
-          const segKey = `${classroomId}:${segId}`;
-          if (confirmedBookmarkBySegRef.current.has(segKey)) {
-            rollbackFlags.set(
-              segId,
-              Boolean(confirmedBookmarkBySegRef.current.get(segKey)),
-            );
-          }
-        }
-        setData((prev) => {
-          if (!prev || prev.classroom.id !== classroomId) return prev;
-          let changed = false;
-          const nextSegments = prev.segments.map((row) => {
-            if (
-              !targetIdSet.has(row.id) ||
-              !isRowCurrent(row.id) ||
-              !rollbackFlags.has(row.id)
-            ) {
-              return row;
-            }
-            const reverted = patchRowBookmark(
-              row,
-              Boolean(rollbackFlags.get(row.id)),
-            );
-            if (reverted !== row) changed = true;
-            return reverted;
-          });
-          return changed ? { ...prev, segments: nextSegments } : prev;
-        });
-        setError(toRecoveryError(e));
-      } finally {
-        for (const segId of targetIds) {
-          inFlightBookmarkTargetsRef.current.delete(`${classroomId}:${segId}`);
-        }
-        for (const segId of targetIds) {
-          const segKey = `${classroomId}:${segId}`;
-          if (
-            !inFlightBookmarkTargetsRef.current.has(segKey) &&
-            !hasPendingArchiveBookmarkForSeg(classroomId, segId)
-          ) {
-            confirmedBookmarkBySegRef.current.delete(segKey);
-          }
-        }
-        if (pendingBookmarkTogglesRef.current.size > 0) {
-          void flushPendingArchiveBookmarkRef.current();
-        }
+      for (const segId of targetIds) {
+        inFlightBookmarkTargetsRef.current.add(`${classroomId}:${segId}`);
       }
+      let succeeded = false;
+      const task = (async () => {
+        try {
+          let res: SegmentEditPatchResult;
+          const initialRev = segmentsRevisionRef.current;
+          try {
+            res = await sendRequest(initialRev);
+          } catch (firstErr) {
+            const firstStatus = (
+              firstErr as { status?: number } | null | undefined
+            )?.status;
+            if (
+              firstStatus === 409 &&
+              targetIds.some((segId) => isRowCurrent(segId))
+            ) {
+              let refreshedRev: number | undefined;
+              try {
+                const refreshed = await readFullClassroom(classroomId);
+                const fetchedRev = refreshed.classroom.segments_revision ?? 0;
+                if (fetchedRev >= (segmentsRevisionRef.current ?? 0)) {
+                  segmentsRevisionRef.current = fetchedRev;
+                  refreshedRev = fetchedRev;
+                  const overlaid = overlayPendingArchiveBookmarks(
+                    classroomId,
+                    refreshed.segments,
+                  );
+                  setData((prev) =>
+                    prev && prev.classroom.id === classroomId
+                      ? {
+                          ...prev,
+                          classroom: {
+                            ...prev.classroom,
+                            title: refreshed.classroom.title,
+                            segments_revision: fetchedRev,
+                          },
+                          segments: overlaid,
+                          analyses: refreshed.analyses,
+                          nextCursor: null,
+                        }
+                      : prev,
+                  );
+                }
+              } catch {
+                // Fall back to unconditional bookmark retry if full refresh fails
+              }
+              try {
+                res = await sendRequest(refreshedRev);
+              } catch (secondErr) {
+                const secondStatus = (
+                  secondErr as { status?: number } | null | undefined
+                )?.status;
+                if (
+                  secondStatus === 409 &&
+                  refreshedRev !== undefined &&
+                  targetIds.some((segId) => isRowCurrent(segId))
+                ) {
+                  res = await sendRequest(undefined);
+                } else {
+                  throw secondErr;
+                }
+              }
+            } else {
+              throw firstErr;
+            }
+          }
+          if (typeof res.segments_revision === "number") {
+            segmentsRevisionRef.current = res.segments_revision;
+          }
+          const savedBookmarked = Boolean(res.segment.bookmarked);
+          for (const segId of targetIds) {
+            confirmedBookmarkBySegRef.current.set(
+              `${classroomId}:${segId}`,
+              savedBookmarked,
+            );
+          }
+          await clearPendingIfMatchingToken();
+          setData((prev) => {
+            if (!prev || prev.classroom.id !== classroomId) return prev;
+            return {
+              ...prev,
+              classroom: {
+                ...prev.classroom,
+                segments_revision:
+                  typeof res.segments_revision === "number"
+                    ? res.segments_revision
+                    : prev.classroom.segments_revision,
+              },
+              segments: prev.segments.map((row) => {
+                if (!targetIdSet.has(row.id) || !isRowCurrent(row.id))
+                  return row;
+                return patchRowBookmark(row, savedBookmarked);
+              }),
+            };
+          });
+          succeeded = true;
+          return true;
+        } catch (e) {
+          const status = (e as { status?: unknown } | null | undefined)?.status;
+          const isTransient =
+            typeof status !== "number" ||
+            status === 0 ||
+            status === 401 ||
+            status === 408 ||
+            status === 429 ||
+            status >= 500;
+          if (isTransient) {
+            setError(toRecoveryError(e));
+            return false;
+          }
+          await clearPendingIfMatchingToken();
+          const rollbackFlags = new Map<string, boolean>();
+          for (const segId of targetIds) {
+            const segKey = `${classroomId}:${segId}`;
+            if (confirmedBookmarkBySegRef.current.has(segKey)) {
+              rollbackFlags.set(
+                segId,
+                Boolean(confirmedBookmarkBySegRef.current.get(segKey)),
+              );
+            }
+          }
+          setData((prev) => {
+            if (!prev || prev.classroom.id !== classroomId) return prev;
+            let changed = false;
+            const nextSegments = prev.segments.map((row) => {
+              if (
+                !targetIdSet.has(row.id) ||
+                !isRowCurrent(row.id) ||
+                !rollbackFlags.has(row.id)
+              ) {
+                return row;
+              }
+              const reverted = patchRowBookmark(
+                row,
+                Boolean(rollbackFlags.get(row.id)),
+              );
+              if (reverted !== row) changed = true;
+              return reverted;
+            });
+            return changed ? { ...prev, segments: nextSegments } : prev;
+          });
+          setError(toRecoveryError(e));
+          return false;
+        } finally {
+          for (const segId of targetIds) {
+            inFlightBookmarkTargetsRef.current.delete(`${classroomId}:${segId}`);
+          }
+          for (const segId of targetIds) {
+            const segKey = `${classroomId}:${segId}`;
+            if (
+              !inFlightBookmarkTargetsRef.current.has(segKey) &&
+              !hasPendingArchiveBookmarkForSeg(classroomId, segId)
+            ) {
+              confirmedBookmarkBySegRef.current.delete(segKey);
+            }
+          }
+          const hasOtherRunnable = [
+            ...pendingBookmarkTogglesRef.current.entries(),
+          ].some(
+            ([key, pendingEntry]) =>
+              pendingEntry.classroomId === classroomId &&
+              (succeeded ||
+                key !== pendingKey ||
+                pendingEntry.token !== token),
+          );
+          if (hasOtherRunnable) {
+            void flushPendingArchiveBookmarkRef.current(classroomId);
+          }
+        }
+      })().finally(() => {
+        bookmarkPatchInFlightRef.current.delete(task);
+      });
+      bookmarkPatchInFlightRef.current.add(task);
+      return task;
     },
-    [hasPendingArchiveBookmarkForSeg],
+    [
+      getJournal,
+      hasPendingArchiveBookmarkForSeg,
+      overlayPendingArchiveBookmarks,
+    ],
   );
 
-  const flushPendingArchiveBookmark = useCallback(async () => {
-    for (const [key, entry] of [...pendingBookmarkTogglesRef.current]) {
-      const hasInFlight = entry.targetIds.some((segId) =>
-        inFlightBookmarkTargetsRef.current.has(`${entry.classroomId}:${segId}`),
-      );
-      if (hasInFlight) continue;
-      pendingBookmarkTogglesRef.current.delete(key);
-      const stillCurrent = entry.targetIds.some(
-        (segId) =>
-          bookmarkToggleTokenBySegRef.current.get(
-            `${entry.classroomId}:${segId}`,
-          ) === entry.token,
-      );
-      if (!stillCurrent) {
-        for (const segId of entry.targetIds) {
-          const segKey = `${entry.classroomId}:${segId}`;
-          if (
-            !inFlightBookmarkTargetsRef.current.has(segKey) &&
-            !hasPendingArchiveBookmarkForSeg(entry.classroomId, segId)
-          ) {
-            confirmedBookmarkBySegRef.current.delete(segKey);
+  const flushPendingArchiveBookmark = useCallback(
+    async (classroomId?: string): Promise<boolean> => {
+      const attemptedTokens = new Map<string, number>();
+      let allSucceeded = true;
+      while (true) {
+        const launched: Promise<boolean>[] = [];
+        for (const [key, entry] of [...pendingBookmarkTogglesRef.current]) {
+          if (classroomId && entry.classroomId !== classroomId) continue;
+          if (bookmarkJournalWriteKeysRef.current.has(key)) continue;
+          if (attemptedTokens.get(key) === entry.token) continue;
+          const hasInFlight = entry.targetIds.some((segId) =>
+            inFlightBookmarkTargetsRef.current.has(
+              `${entry.classroomId}:${segId}`,
+            ),
+          );
+          if (hasInFlight) continue;
+          const stillCurrent = entry.targetIds.some(
+            (segId) =>
+              bookmarkToggleTokenBySegRef.current.get(
+                `${entry.classroomId}:${segId}`,
+              ) === entry.token,
+          );
+          if (!stillCurrent) {
+            pendingBookmarkTogglesRef.current.delete(key);
+            void getJournal()
+              .ackPendingBookmark(entry.classroomId, entry.anchorId, entry.token)
+              .catch(() => undefined);
+            for (const segId of entry.targetIds) {
+              const segKey = `${entry.classroomId}:${segId}`;
+              if (
+                !inFlightBookmarkTargetsRef.current.has(segKey) &&
+                !hasPendingArchiveBookmarkForSeg(entry.classroomId, segId)
+              ) {
+                confirmedBookmarkBySegRef.current.delete(segKey);
+              }
+            }
+            continue;
+          }
+          attemptedTokens.set(key, entry.token);
+          launched.push(runArchiveBookmarkPatch(entry));
+        }
+        const inFlight = [...bookmarkPatchInFlightRef.current];
+        if (!launched.length && !inFlight.length) break;
+        const settled = await Promise.allSettled([
+          ...new Set([...launched, ...inFlight]),
+        ]);
+        for (const outcome of settled) {
+          if (outcome.status === "rejected" || outcome.value === false) {
+            allSucceeded = false;
           }
         }
-        continue;
+        const hasRunnablePending = [
+          ...pendingBookmarkTogglesRef.current.entries(),
+        ].some(
+          ([key, entry]) =>
+            (!classroomId || entry.classroomId === classroomId) &&
+            !bookmarkJournalWriteKeysRef.current.has(key) &&
+            attemptedTokens.get(key) !== entry.token &&
+            !entry.targetIds.some((segId) =>
+              inFlightBookmarkTargetsRef.current.has(
+                `${entry.classroomId}:${segId}`,
+              ),
+            ),
+        );
+        if (
+          !hasRunnablePending &&
+          bookmarkPatchInFlightRef.current.size === 0
+        ) {
+          break;
+        }
       }
-      void runArchiveBookmarkPatch(entry);
-    }
-  }, [hasPendingArchiveBookmarkForSeg, runArchiveBookmarkPatch]);
+      const hasRemainingPending = [
+        ...pendingBookmarkTogglesRef.current.values(),
+      ].some((entry) => !classroomId || entry.classroomId === classroomId);
+      return allSucceeded && !hasRemainingPending;
+    },
+    [getJournal, hasPendingArchiveBookmarkForSeg, runArchiveBookmarkPatch],
+  );
 
   useEffect(() => {
     flushPendingArchiveBookmarkRef.current = flushPendingArchiveBookmark;
   }, [flushPendingArchiveBookmark]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (pendingBookmarkTogglesRef.current.size > 0) {
+        void flushPendingArchiveBookmarkRef.current(id);
+      }
+    }, 4000);
+    const handleOnline = () => {
+      if (pendingBookmarkTogglesRef.current.size > 0) {
+        void flushPendingArchiveBookmarkRef.current(id);
+      }
+    };
+    window.addEventListener("online", handleOnline);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [id]);
 
   const handleToggleBookmark = useCallback(
     async (segment: Segment, nextBookmarked: boolean) => {
@@ -847,6 +1121,8 @@ export default function RecordDetail() {
           }),
         };
       });
+      const journal =
+        journalRef.current ?? (journalRef.current = createSegmentJournal());
       for (const [key, existing] of [...pendingBookmarkTogglesRef.current]) {
         if (existing.classroomId !== classroomId) continue;
         if (
@@ -859,23 +1135,46 @@ export default function RecordDetail() {
           )
         ) {
           pendingBookmarkTogglesRef.current.delete(key);
+          void journal
+            .ackPendingBookmark(
+              existing.classroomId,
+              existing.anchorId,
+              existing.token,
+            )
+            .catch(() => undefined);
         }
       }
+      const pendingKey = journalKey(classroomId, segment.id);
+      const pendingEntry: PendingBookmarkEntry = {
+        key: pendingKey,
+        classroomId,
+        anchorId: segment.id,
+        targetIds,
+        bookmarked: nextBookmarked,
+        token,
+        updatedAt: Date.now(),
+      };
+      pendingBookmarkTogglesRef.current.set(pendingKey, pendingEntry);
+      bookmarkJournalWriteKeysRef.current.set(pendingKey, token);
+      try {
+        await journal.putPendingBookmark(pendingEntry).catch(() => undefined);
+      } finally {
+        if (bookmarkJournalWriteKeysRef.current.get(pendingKey) === token) {
+          bookmarkJournalWriteKeysRef.current.delete(pendingKey);
+        }
+      }
+      const stillCurrent = targetIds.some(
+        (segId) =>
+          bookmarkToggleTokenBySegRef.current.get(`${classroomId}:${segId}`) ===
+          token,
+      );
+      if (!stillCurrent) return;
       const hasInFlight = targetIds.some((segId) =>
         inFlightBookmarkTargetsRef.current.has(`${classroomId}:${segId}`),
       );
-      const pendingKey = `${classroomId}:${segment.id}`;
       if (hasInFlight) {
-        pendingBookmarkTogglesRef.current.set(pendingKey, {
-          classroomId,
-          anchorId: segment.id,
-          targetIds,
-          bookmarked: nextBookmarked,
-          token,
-        });
         return;
       }
-      pendingBookmarkTogglesRef.current.delete(pendingKey);
       await runArchiveBookmarkPatch({
         classroomId,
         anchorId: segment.id,
@@ -1341,6 +1640,10 @@ export default function RecordDetail() {
       return null;
     }
     segmentsRevisionRef.current = fetchedRev;
+    const overlaidSegments = overlayPendingArchiveBookmarks(
+      refreshed.classroom.id,
+      refreshed.segments,
+    );
     setData((prev) =>
       prev && prev.classroom.id === refreshed.classroom.id
         ? {
@@ -1350,17 +1653,17 @@ export default function RecordDetail() {
               title: refreshed.classroom.title,
               segments_revision: fetchedRev,
             },
-            segments: refreshed.segments,
+            segments: overlaidSegments,
             analyses: refreshed.analyses,
             nextCursor: null,
           }
-        : refreshed,
+        : { ...refreshed, segments: overlaidSegments },
     );
     return {
       segmentsRevision: fetchedRev,
-      segments: displaySegments(refreshed.segments),
+      segments: displaySegments(overlaidSegments),
     };
-  }, [id]);
+  }, [id, overlayPendingArchiveBookmarks]);
   const handleFocusSegment = useCallback((segmentId: string) => {
     scrollSeqRef.current += 1;
     setScrollTarget({ segmentId, seq: scrollSeqRef.current });
@@ -1383,14 +1686,18 @@ export default function RecordDetail() {
   const { hasActiveEdit } = segmentEditor;
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
-      if (hasPendingWork() || summary.generating || hasActiveEdit()) {
+      if (
+        hasPendingWork() || summary.generating ||
+        hasPendingBookmarkWork() ||
+        hasActiveEdit()
+      ) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
     window.addEventListener("beforeunload", unload);
     return () => window.removeEventListener("beforeunload", unload);
-  }, [hasPendingWork, summary.generating, hasActiveEdit]);
+  }, [hasPendingWork, hasPendingBookmarkWork, summary.generating, hasActiveEdit]);
   function beforeNavigate(): boolean | Promise<boolean> {
     if (summary.generating) {
       setError({ message: summaryLeaveBlockedReason });
@@ -1400,8 +1707,20 @@ export default function RecordDetail() {
       setError({ message: segmentEditLeaveBlockedReason });
       return false;
     }
-    if (!hasPendingWork()) return true;
-    return notes.flush();
+    const notesPending = hasPendingWork();
+    const bookmarksPending = hasPendingBookmarkWork();
+    if (!notesPending && !bookmarksPending) return true;
+    return (async () => {
+      const notesOk = notesPending ? await notes.flush() : true;
+      const bookmarksOk = bookmarksPending
+        ? await flushPendingArchiveBookmarkRef.current(id)
+        : true;
+      if (!bookmarksOk || hasPendingBookmarkWork()) {
+        setError({ message: bookmarkLeaveBlockedReason });
+        return false;
+      }
+      return notesOk;
+    })();
   }
   async function prepareRename(): Promise<number | null> {
     if (!data) return null;
@@ -1427,6 +1746,7 @@ export default function RecordDetail() {
       }
       if (data) {
         void notes.retryPending();
+        void flushPendingArchiveBookmarkRef.current(id);
       }
     } finally {
       setReauthenticating(false);
