@@ -3507,7 +3507,19 @@ export function useClassroom() {
             cleanup: async () => {
               if (!audioRetentionOp) return;
               await audioRetentionOp;
-              if (audioStore && retainedSessionIndex !== null) {
+              if (!audioStore) return;
+              const finalCounts = getImportCounts(classroomId);
+              if (
+                !isAppendingToCurrent &&
+                finalCounts.savedSegments === 0 &&
+                finalCounts.queuedSegments === 0
+              ) {
+                try {
+                  await audioStore.deleteClassroomAudio(classroomId);
+                } catch {
+                  // Never mask the primary import error with cleanup failures.
+                }
+              } else if (retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),
