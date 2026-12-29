@@ -2931,5 +2931,322 @@ test("Fidelity check handles compound ratio units, denominator/negative exponent
   );
 });
 
+test("Fidelity check parses source fractions as rationals, accepts percent equivalents, and rejects inverted fractions", () => {
+  // 1. Valid source fraction translations (decimal, idiomatic half, Chinese fraction, literal fraction, percent)
+  const validFractionCases = [
+    { english: "Take 1/2 of the sample.", chinese: "取样本的一半。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的 0.5。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的 50%。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的二分之一。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 0.75。" },
+    { english: "The ratio is 3/4.", chinese: "比例是四分之三。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 3/4。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 75%。" },
+    { english: "Only 1/4 survived.", chinese: "只有 25% 存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有 25％ 存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有百分之二十五存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有四分之一存活。" },
+    { english: "The slope is -3/4.", chinese: "斜率是负四分之三。" },
+    { english: "The slope is -3/4.", chinese: "斜率是 -0.75。" },
+    { english: "Wait 1/2 hour.", chinese: "等待半小时。" },
+    { english: "Wait 1/2 hour.", chinese: "等待 30 分钟。" },
+    { english: "Wait 1/2 hour.", chinese: "等待 1/2 小时。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 1/4 毫克。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 0.25 毫克。" },
+    // Combined fraction + range unit propagation (with #186)
+    { english: "Take 1/4-1/2 mg daily.", chinese: "每天服用 250 到 500 微克。" },
+    { english: "Take 1/4–1/2 mg daily.", chinese: "每天服用 1/4–1/2 毫克。" },
+    { english: "Wait from 1/2 to 1 hour.", chinese: "等待 30 到 60 分钟。" },
+    { english: "Wait from 1/2 to 1 hour.", chinese: "等待 1/2 到 1 小时。" },
+    { english: "The ratio is 1/4-1/2.", chinese: "比例是 25% 到 50%。" },
+    // Non-fraction guards: dates, compound units, and division by zero
+    { english: "The exam is on 12/27/2026.", chinese: "考试在 2026 年 12 月 27 日举行。" },
+    { english: "The speed is 10 m/s.", chinese: "速度是每秒 10 米。" },
+    { english: "Avoid computing 1/0.", chinese: "避免计算 1 除以 0。" },
+  ];
+
+  for (let i = 0; i < validFractionCases.length; i++) {
+    const { english, chinese } = validFractionCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `frac-ok-${i}`, text: english }],
+        [{ ids: [`frac-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid fraction case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Inverted fractions and bare un-percentaged equivalents must fail missing_numeric_token
+  const invalidFractionCases = [
+    {
+      english: "The ratio is 3/4.",
+      chinese: "比例是三分之四。",
+      reason: "inverted Chinese fraction 三分之四 (4/3) must not satisfy 3/4",
+    },
+    {
+      english: "The ratio is 3/4.",
+      chinese: "比例是 4/3。",
+      reason: "inverted Arabic fraction 4/3 must not satisfy 3/4",
+    },
+    {
+      english: "Only 1/4 survived.",
+      chinese: "只有 25 存活。",
+      reason: "bare 25 without % must not satisfy 1/4",
+    },
+    {
+      english: "Take 1/2 of the sample.",
+      chinese: "取样本的 50。",
+      reason: "bare 50 without % must not satisfy 1/2",
+    },
+  ];
+
+  for (let i = 0; i < invalidFractionCases.length; i++) {
+    const { english, chinese, reason } = invalidFractionCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `frac-bad-${i}`, text: english }],
+      [{ ids: [`frac-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Unit-bearing literal fraction with wrong unit or inverted value must fail unit_mismatch
+  const wrongUnitFractionCases = [
+    {
+      english: "Wait 1/2 hour.",
+      chinese: "等待 1/2 分钟。",
+      reason: "1/2 hour translated as 1/2 分钟 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 1/4 mg.",
+      chinese: "剂量是 1/4 克。",
+      reason: "1/4 mg translated as 1/4 克 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 3/4 mg.",
+      chinese: "剂量是 4/3 毫克。",
+      reason: "inverted 4/3 毫克 must fail unit_mismatch for 3/4 mg",
+    },
+    {
+      english: "Take 1/4-1/2 mg daily.",
+      chinese: "每天服用 1/4 克到 1/2 毫克。",
+      reason: "wrong lower unit in fraction range must fail unit_mismatch",
+    },
+  ];
+
+  for (let i = 0; i < wrongUnitFractionCases.length; i++) {
+    const { english, chinese, reason } = wrongUnitFractionCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `frac-unit-bad-${i}`, text: english }],
+      [{ ids: [`frac-unit-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only...but also, and zero-for-no-noun rules", () => {
+  // 1. STEM lexical compounds must not mask dropped predicate negations (7+ false negatives)
+  const droppedNegationStemCases = [
+    {
+      english: "Do not use nonlinear regression.",
+      chinese: "使用非线性回归。",
+    },
+    {
+      english: "Do not drop non-negative weights.",
+      chinese: "丢弃非负权重。",
+    },
+    {
+      english: "Do not divide by a non-zero constant.",
+      chinese: "除以非零常数。",
+    },
+    {
+      english: "Do not mix different solvents.",
+      chinese: "混合不同的溶剂。",
+    },
+    {
+      english: "Do not continuously update the weights.",
+      chinese: "不断更新权重。",
+    },
+    {
+      english: "Do not continuously update the weights.",
+      chinese: "不斷更新權重。",
+    },
+    {
+      english: "Do not enable lossless compression.",
+      chinese: "启用无损压缩。",
+    },
+    {
+      english: "Do not enable lossless compression.",
+      chinese: "啟用無損壓縮。",
+    },
+    {
+      english: "This does not prove the hypothesis.",
+      chinese: "这无疑证明了该假设。",
+    },
+    {
+      english: "This does not prove the hypothesis.",
+      chinese: "這無疑證明了該假設。",
+    },
+    {
+      english: "Do not ignore unknown variables.",
+      chinese: "忽略未知变量。",
+    },
+  ];
+
+  for (let i = 0; i < droppedNegationStemCases.length; i++) {
+    const { english, chinese } = droppedNegationStemCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `stem-neg-bad-${i}`, text: english }],
+      [{ ids: [`stem-neg-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "negation_polarity_loss"),
+      `expected negation_polarity_loss for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Valid negated-adjective STEM translations and the 4 negation false-positive fixes must pass
+  const validNegationRefinementCases = [
+    // Negated adjectives translated into STEM modifiers
+    { english: "This problem is not linear.", chinese: "这个问题是非线性的。" },
+    { english: "The value is not negative.", chinese: "该值是非负的。" },
+    { english: "The determinant is not zero.", chinese: "行列式非零。" },
+    { english: "The cause is not yet known.", chinese: "原因未知。" },
+    { english: "These two distributions are not the same.", chinese: "这两个分布不同。" },
+    { english: "I do not agree with this assumption.", chinese: "我不同意这个假设。" },
+    // 毋 negation marker
+    { english: "Do not exceed 5 mg.", chinese: "请毋超过 5 毫克。" },
+    { english: "There is no doubt about this result.", chinese: "这一结果毋庸置疑。" },
+    // Chemical NO (nitric oxide)
+    {
+      english: "Nitric oxide (NO) is a signaling molecule.",
+      chinese: "一氧化氮是一种信号分子。",
+    },
+    {
+      english: "NO reacts with O2 to form NO2.",
+      chinese: "一氧化氮与氧气反应生成二氧化氮。",
+    },
+    {
+      english: "The concentration of NO increases during inflammation.",
+      chinese: "炎症期间一氧化氮的浓度会升高。",
+    },
+    {
+      english: "The catalyst reduces NO emissions.",
+      chinese: "该催化剂可减少一氧化氮排放。",
+    },
+    {
+      english: "NO binding to heme activates guanylate cyclase.",
+      chinese: "一氧化氮与血红素结合会激活鸟苷酸环化酶。",
+    },
+    {
+      english: "Endothelial NO production increases during exercise.",
+      chinese: "运动期间内皮一氧化氮生成增加。",
+    },
+    // not only ... but (also)
+    {
+      english: "This algorithm is not only fast, but also accurate.",
+      chinese: "这个算法既快又准确。",
+    },
+    {
+      english: "It not only reduces latency, but improves throughput.",
+      chinese: "它既降低了延迟，又提高了吞吐量。",
+    },
+    // no <noun> -> 为零 / 為零 / 为0 / 為0
+    { english: "There is no latency.", chinese: "延迟为零。" },
+    { english: "There is no latency.", chinese: "延遲為零。" },
+    { english: "There is no latency.", chinese: "延迟为0。" },
+    { english: "There is no latency.", chinese: "延遲為0。" },
+  ];
+
+  for (let i = 0; i < validNegationRefinementCases.length; i++) {
+    const { english, chinese } = validNegationRefinementCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `neg-ref-ok-${i}`, text: english }],
+        [{ ids: [`neg-ref-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid negation case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Guards: not zero -> 为零, emphatic non-chemical NO, and real negation inside not only...but also must fail
+  const negationGuardCases = [
+    {
+      english: "The latency is not zero.",
+      chinese: "延迟为零。",
+      reason: "not zero must not be satisfied by 为零",
+    },
+    {
+      english: "The value is not 0.",
+      chinese: "值为0。",
+      reason: "not 0 must not be satisfied by 为0",
+    },
+    {
+      english: "Do not set the latency to zero.",
+      chinese: "将延迟设为0。",
+      reason: "Do not ... zero (without no <noun>) must not be satisfied by 为0",
+    },
+    {
+      english: "There is NO solution.",
+      chinese: "存在解。",
+      reason: "emphatic non-chemical NO must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding under these conditions.",
+      chinese: "在这些条件下结合。",
+      reason: "emphatic uppercase NO before binding must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO production in winter.",
+      chinese: "冬季进行生产。",
+      reason: "emphatic uppercase NO before production must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO formation of gas.",
+      chinese: "有气体生成。",
+      reason: "emphatic uppercase NO before formation must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding in this nitric oxide pathway.",
+      chinese: "该一氧化氮通路中存在结合。",
+      reason: "emphatic 'There is NO binding' even in a chemistry sentence must trigger negation_polarity_loss",
+    },
+    {
+      english: "This engine produces NO emissions in the exhaust.",
+      chinese: "该发动机在尾气中产生排放。",
+      reason: "emphatic 'produces NO emissions' must trigger negation_polarity_loss",
+    },
+    {
+      english: "Nitric oxide has NO effect on this pathway.",
+      chinese: "一氧化氮对该通路有影响。",
+      reason: "emphatic NO in a chemistry sentence must still trigger negation_polarity_loss",
+    },
+    {
+      english: "It is not only fast, but also never fails.",
+      chinese: "它既快，又会成功。",
+      reason: "real negation 'never' inside not only...but also must still trigger negation_polarity_loss",
+    },
+  ];
+
+  for (let i = 0; i < negationGuardCases.length; i++) {
+    const { english, chinese, reason } = negationGuardCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `neg-guard-${i}`, text: english }],
+      [{ ids: [`neg-guard-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "negation_polarity_loss"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
 
 

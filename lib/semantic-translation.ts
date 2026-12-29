@@ -122,8 +122,86 @@ const DUP_STRIP_RE = /[\s\u3000，。！？、；：“”‘’（）《》【�
 const EN_NEGATION_CUE_RE =
   /\b(?:not|never|cannot|can['’]t|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|mustn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|hasn['’]t|haven['’]t|hadn['’]t|needn['’]t|ain['’]t|neither|nor|nobody|nothing|nowhere|none|without)\b|\bno\b(?!\s*\.\s*\d)/i;
 
+const EN_NOT_ONLY_BUT_RE = /\bnot\s+only\b(?=[^.!?]*\bbut\b)/gi;
+
+const EN_CHEMICAL_NO_PATTERNS: readonly RegExp[] = [
+  /\(\s*NO\s*\)/g,
+  /\b(?:nitric\s+oxide|nitrogen\s+(?:mon)?oxide)\s+NO\b/g,
+  /(?<=\b(?:concentrations?|levels?|amounts?|presence|production|release|synthesis|formation|oxidation|reduction|emissions?|pressure|flux|diffusion|solubility|binding|molecules?|radicals?|moles?|grams?)\s+of\s+)NO\b/g,
+  /\bNO(?=\s*(?:\+|->|→|⇌|↔|⇄|,\s*(?:NO2|NO₂|N2O|N₂O|O2|O₂|O3|O₃|CO2|CO₂|CO|SO2|SO₂|H2O|H₂O|NH3|NH₃|CH4|CH₄)\b))/g,
+  /\bNO(?=\s+(?:reacts?|oxidizes?|reduces?|diffuses?|dilates?|vasodilates?|dissolves?|decomposes?|binds)\b)/g,
+  /(?<=\b(?:of|from|with|to|into|as|produces?|producing|produced|forms?|forming|formed|generates?|generating|generated|releases?|releasing|released|emits?|emitting|emitted|synthesizes?|synthesizing|synthesized|oxidizes?|reduces?|converts?|detects?|measures?|contains?|containing)\s+)NO(?=$|[\s.,;:!?)]*(?:$|[.,;:!?)]|\b(?:and|or|in|at|by|for|with|from|to|into|as|on|via|under|during|when|where|which|that)\b))/g,
+];
+
+const EN_CHEMICAL_NO_CONTEXT_CASE_SENSITIVE_RE =
+  /\b(?:NO2|NO₂|N2O|N₂O|NOx|NOₓ|O2|O₂|O3|O₃|CO2|CO₂|SO2|SO₂|H2O|H₂O|NH3|NH₃|CH4|CH₄|cGMP)\b|->|→|⇌|↔|⇄/;
+
+const EN_CHEMICAL_NO_CONTEXT_RE =
+  /\b(?:nitric\s+oxide|nitrogen\s+(?:mon)?oxide|synthase|endothelial|vasodilat\w*|hemoglobin|haemoglobin|heme|haem|guanylate|catalyst|catalytic|catalyze[ds]?|catalyse[ds]?|combustion|exhaust|photochemical|tropospheric|stratospheric|free\s+radical|pathway|signall?ing|reacts?|oxidizes?|reduces?|diffuses?|dilates?)\b/i;
+
+const EN_CHEMICAL_NO_CONTEXTUAL_PATTERN =
+  /(?<!(?:\b(?:is|are|was|were|be|been|being|has|have|had|with|without|shows?|showed|shown|finds?|found|observes?|observed|detects?|detected|causes?|produces?|produced|generates?|generated|forms?|formed|releases?|released|emits?|emitted)|['’](?:s|ve|d))\s+)\bNO(?=\s+(?:is|was|has|can|may|will|would|could|should|does|acts?|serves?|plays?|forms?|mediates?|regulates?|stimulates?|activates?|relaxes?|inhibits?|combines?|increases?|decreases?|rises?|drops?|falls?|remains?|peaks?|varies?|depends?|causes?|leads?|results?|gas|molecules?|radicals?|concentrations?|levels?|synthesis|synthase|production|release|emissions?|oxidation|reduction|signall?ing|pathways?|donors?|formation|flux|transport|sensors?|binding)\b)/g;
+
+const EN_NO_NOUN_CUE_RE = /\bno\s+(?!\.\s*\d)[a-z][a-z-]*\b/i;
+
+const EN_NOT_ZERO_RE =
+  /\b(?:not|never|n['’]t)\s+(?:(?:be|equal\s+to|equals?|strictly|exactly|always)\s+)?(?:zero|0)\b/i;
+
 const ZH_NEGATION_MARKER_RE =
-  /[不勿否]|(?<![淹沉吞埋出隐隱湮])[没沒](?!收)|(?<!南|北|东|東|西|中)非(?!常|凡|洲|同)|未(?!来|來)|(?<![特分区區差类類级級性个個识識辨判鉴鑑告离離道送诀訣派组組种種版国國科职職])[别別](?!人|的|处|處|名|称|稱|样|樣|致|墅|针|針|字|具)|莫(?!斯科|比乌斯|尔|爾)|无(?!穷|限|尽|垠|比|线|線)|無(?!窮|限|盡|垠|比|线|線)|禁止|严禁|嚴禁|禁用|停用|切忌|避免|杜绝|杜絕|拒绝|拒絕|缺少|缺乏|以免|免得|免于|免於|难怪|難怪/;
+  /不(?!同(?!意)|断|斷)|[勿毋否]|(?<![淹沉吞埋出隐隱湮])[没沒](?!收)|(?<!南|北|东|東|西|中)非(?!常|凡|洲|同|线性|線性|负|負|零)|未(?!来|來|知)|(?<![特分区區差类類级級性个個识識辨判鉴鑑告离離道送诀訣派组組种種版国國科职職])[别別](?!人|的|处|處|名|称|稱|样|樣|致|墅|针|針|字|具)|莫(?!斯科|比乌斯|尔|爾)|无(?!穷|限|尽|垠|比|线|線|损|疑)|無(?!窮|限|盡|垠|比|线|線|損|疑)|禁止|严禁|嚴禁|禁用|停用|切忌|避免|杜绝|杜絕|拒绝|拒絕|缺少|缺乏|以免|免得|免于|免於|难怪|難怪/;
+
+const ZH_IS_ZERO_MARKER_RE = /[为為]\s*[零0０]/;
+
+const STEM_NEGATED_MODIFIER_RULES: ReadonlyArray<{
+  zhRe: RegExp;
+  sourceModifierRe: RegExp;
+  sourceNegatedAdjRe: RegExp;
+}> = [
+  {
+    zhRe: /非(?:线性|線性)/,
+    sourceModifierRe: /\bnon-?linear\b/i,
+    sourceNegatedAdjRe:
+      /\b(?:not|never|n['’]t)\s+(?:(?:strictly|always|necessarily|completely|entirely|fully|truly|purely|even)\s+)?linear\b/i,
+  },
+  {
+    zhRe: /非[负負]/,
+    sourceModifierRe: /\bnon-?negative\b/i,
+    sourceNegatedAdjRe:
+      /\b(?:not|never|n['’]t)\s+(?:(?:strictly|always|necessarily|completely|entirely|fully|truly|purely|even)\s+)?negative\b/i,
+  },
+  {
+    zhRe: /非零/,
+    sourceModifierRe: /\bnon-?zero\b/i,
+    sourceNegatedAdjRe:
+      /\b(?:not|never|n['’]t)\s+(?:(?:strictly|always|necessarily|completely|entirely|fully|truly|purely|even|equal\s+to|equals?)\s+)?(?:zero|0)\b/i,
+  },
+  {
+    zhRe: /未知/,
+    sourceModifierRe: /\bunknown\b/i,
+    sourceNegatedAdjRe:
+      /\b(?:not|never|n['’]t)\s+(?:(?:yet|already|still|completely|entirely|fully|always|necessarily|even)\s+)?known\b/i,
+  },
+  {
+    zhRe: /不同/,
+    sourceModifierRe: /\bdifferent\b/i,
+    sourceNegatedAdjRe:
+      /\b(?:not|never|n['’]t)\s+(?:(?:always|necessarily|completely|entirely|exactly|quite|even)\s+)?(?:the\s+)?same\b/i,
+  },
+];
+
+function stripNonNegatingEnglishCues(text: string): string {
+  let cleaned = text.replace(EN_NOT_ONLY_BUT_RE, " ");
+  for (const pattern of EN_CHEMICAL_NO_PATTERNS) {
+    cleaned = cleaned.replace(pattern, " ");
+  }
+  if (
+    EN_CHEMICAL_NO_CONTEXT_CASE_SENSITIVE_RE.test(text) ||
+    EN_CHEMICAL_NO_CONTEXT_RE.test(text)
+  ) {
+    cleaned = cleaned.replace(EN_CHEMICAL_NO_CONTEXTUAL_PATTERN, " ");
+  }
+  return cleaned;
+}
 
 const SUPERSCRIPT_SUBSCRIPT_MAP: Record<string, string> = {
   "⁰": "0",
@@ -268,6 +346,11 @@ const SPOKEN_CN_BARE_TEN_POWER_RE = new RegExp(
   "g",
 );
 
+const ARABIC_FRACTION_RE = new RegExp(
+  `(?<![a-zA-Z0-9_./／^])((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
+  "g",
+);
+
 const ARABIC_NUMBER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)`,
   "g",
@@ -299,6 +382,11 @@ const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
 
 const SOURCE_BARE_TEN_POWER_RE = new RegExp(
   `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?)10(?:\\^([+-]?\\d+)(?!\\d|\\.\\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\\.\\d)`,
+  "gi",
+);
+
+const SOURCE_FRACTION_RE = new RegExp(
+  `(?<![a-zA-Z0-9_./／^])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
   "gi",
 );
 
@@ -860,8 +948,14 @@ const SOURCE_SCIENTIFIC_TEN_POWER_START_RE =
 const SOURCE_BARE_TEN_POWER_START_RE =
   /^((?:(?:minus|negative)\s+|[+-])?)10(?:\^([+-]?\d+)(?!\d|\.\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\.\d)/i;
 
+const SOURCE_FRACTION_START_RE =
+  /^((?:(?:minus|negative)\s+|[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+))[/／]((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)(?!\.\d)(?![/／]\d)(?![a-zA-Z]*[_\d])/i;
+
 const SOURCE_NUMERIC_START_RE =
   /^(?:(?:minus|negative)\s+|[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/i;
+
+const ARABIC_FRACTION_START_RE =
+  /^((?:(?:负|負|零下)\s*)?(?:[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+))[/／]((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)(?!\.\d)(?![/／]\d)(?![a-zA-Z]*[_\d])/;
 
 const ARABIC_START_RE = new RegExp(
   `^((?:负|負|零下)\\s*)?(?:[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?`,
@@ -1256,6 +1350,7 @@ type SourceNumericExpectation = {
   raw: string;
   acceptedValues: NumericValue[];
   unit?: UnitSpec;
+  percentEquivalent?: NumericValue;
 };
 
 function matchSourceUnit(
@@ -1412,6 +1507,30 @@ function matchSourceRangeUpperUnit(
     return undefined;
   }
 
+  const fracMatch = SOURCE_FRACTION_START_RE.exec(upperSlice);
+  if (fracMatch) {
+    const parsedNumer = parseSourceNumericMatch(fracMatch[1]);
+    const denom = parseSignedArabic(fracMatch[2]);
+    if (
+      parsedNumer &&
+      typeof parsedNumer.value === "number" &&
+      denom !== null &&
+      denom !== 0
+    ) {
+      const quotient = parsedNumer.value / denom;
+      if (Number.isFinite(quotient)) {
+        const matched = matchSourceUnit(
+          normalized,
+          upperStart,
+          fracMatch[0],
+          String(quotient),
+        );
+        if (matched) return { spec: matched.spec, rawUnit: matched.rawUnit };
+      }
+    }
+    return undefined;
+  }
+
   const numMatch = SOURCE_NUMERIC_START_RE.exec(upperSlice);
   if (numMatch) {
     const parsed = parseSourceNumericMatch(
@@ -1508,6 +1627,51 @@ function extractSourceNumericExpectations(
   for (const match of normalized.matchAll(STANDALONE_SI_EXPONENT_UNIT_RE)) {
     const index = match.index ?? 0;
     consumedSpans.push([index, index + match[0].length]);
+  }
+
+  for (const match of normalized.matchAll(SOURCE_FRACTION_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
+    const parsedNumer = parseSourceNumericMatch(match[1]);
+    const denom = parseSignedArabic(match[2]);
+    if (
+      !parsedNumer ||
+      typeof parsedNumer.value !== "number" ||
+      denom === null ||
+      denom === 0
+    ) {
+      continue;
+    }
+    const quotient = parsedNumer.value / denom;
+    if (!Number.isFinite(quotient)) continue;
+
+    const matchedUnit = matchSourceUnit(
+      normalized,
+      index,
+      full,
+      String(quotient),
+    );
+    consumedSpans.push([
+      index,
+      index + full.length + (matchedUnit?.matchedLength ?? 0),
+    ]);
+    const unit =
+      matchedUnit?.spec ??
+      matchSourceRangeUpperUnit(normalized, index + full.length, index)?.spec;
+    const percentEquivalent = unit === undefined ? quotient * 100 : undefined;
+    const key = `${numericValueKey(quotient)}|${unit?.id ?? ""}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push({
+        raw: full,
+        acceptedValues: [quotient],
+        unit,
+        percentEquivalent,
+      });
+    }
   }
 
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
@@ -1634,6 +1798,51 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   for (const match of normalized.matchAll(STANDALONE_SI_EXPONENT_UNIT_RE)) {
     const index = match.index ?? 0;
     consumedSpans.push([index, index + match[0].length]);
+  }
+
+  for (const match of normalized.matchAll(SOURCE_FRACTION_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
+      continue;
+    }
+    const parsedNumer = parseSourceNumericMatch(match[1]);
+    const denom = parseSignedArabic(match[2]);
+    if (
+      !parsedNumer ||
+      typeof parsedNumer.value !== "number" ||
+      denom === null ||
+      denom === 0
+    ) {
+      continue;
+    }
+    const quotient = parsedNumer.value / denom;
+    if (!Number.isFinite(quotient)) continue;
+
+    const matchedUnit = matchSourceUnit(
+      normalized,
+      index,
+      full,
+      String(quotient),
+    );
+    consumedSpans.push([
+      index,
+      index + full.length + (matchedUnit?.matchedLength ?? 0),
+    ]);
+    const resolvedUnit =
+      matchedUnit ??
+      matchSourceRangeUpperUnit(normalized, index + full.length, index);
+    if (resolvedUnit) {
+      const key = `${resolvedUnit.spec.id}|${numericValueKey(quotient)}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push({
+          raw: `${full} ${resolvedUnit.rawUnit}`.trim(),
+          value: quotient,
+          unit: resolvedUnit.spec,
+        });
+      }
+    }
   }
 
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
@@ -1782,6 +1991,21 @@ function shouldPropagateRangeScale(
 }
 
 function matchRangeUpperUnit(afterConn: string): RangeUpperMatch | null {
+  const fracMatch = ARABIC_FRACTION_START_RE.exec(afterConn);
+  if (fracMatch) {
+    const denom = parseSignedArabic(fracMatch[2]);
+    if (denom !== null && denom !== 0) {
+      const afterNext = afterConn.slice(fracMatch[0].length);
+      const direct = matchZhUnitAtStart(afterNext);
+      if (direct) {
+        return {
+          unit: direct.spec,
+          cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+        };
+      }
+    }
+    return null;
+  }
   const arabicMatch = ARABIC_START_RE.exec(afterConn);
   if (arabicMatch) {
     const upperBase = parseSignedArabicValue(arabicMatch[0]) ?? undefined;
@@ -2036,6 +2260,47 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       return " ".repeat(full.length);
     },
   );
+
+  // 5b. Arabic fractions followed by a unit (e.g. 1/2 小时 -> 0.5 h, 1/4 毫克 -> 0.25 mg)
+  const fractionConsumedSpans: Array<[number, number]> = [];
+  for (const match of remaining.matchAll(ARABIC_FRACTION_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const numer = parseSignedArabic(match[1]);
+    const denom = parseSignedArabic(match[2]);
+    if (numer === null || denom === null || denom === 0) {
+      continue;
+    }
+    const quotient = numer / denom;
+    if (!Number.isFinite(quotient)) {
+      continue;
+    }
+    const afterFrac = index + full.length;
+    const tail = remaining.slice(afterFrac);
+    const directUnit = matchZhUnitAtStart(tail);
+    if (directUnit) {
+      pairs.push({ value: quotient, unit: directUnit.spec });
+      fractionConsumedSpans.push([index, afterFrac + directUnit.matchedLength]);
+    } else {
+      const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+      if (rangeMatch) {
+        const upper = matchRangeUpperUnit(tail.slice(rangeMatch[0].length));
+        if (upper?.unit) {
+          pairs.push({ value: quotient, unit: upper.unit });
+        }
+      }
+      fractionConsumedSpans.push([index, afterFrac]);
+    }
+  }
+  if (fractionConsumedSpans.length > 0) {
+    const chars = remaining.split("");
+    for (const [start, end] of fractionConsumedSpans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        chars[i] = " ";
+      }
+    }
+    remaining = chars.join("");
+  }
 
   // 6. Arabic numbers (+ optional Chinese/English scale word) followed by a unit
   // Track consumed spans so metric unit prefixes like 千 in 2千米 are not re-parsed as Chinese numerals.
@@ -2365,7 +2630,7 @@ function extractTranslationNumbers(text: string): NumericValue[] {
       return " ";
     });
 
-  // 2. Extract Chinese fraction / percentage expressions (e.g. 百分之零点五 -> 0.5 & 0.005, 四分之一 -> 4, 1, 0.25)
+  // 2. Extract Chinese fraction / percentage expressions (e.g. 百分之零点五 -> 0.5 & 0.005, 四分之一 -> 0.25)
   remaining = remaining.replace(
     CN_FRACTION_RE,
     (_full, signRaw: string, denomRaw: string, numerRaw: string) => {
@@ -2375,20 +2640,37 @@ function extractTranslationNumbers(text: string): NumericValue[] {
         return " ";
       }
       const sign = signRaw ? -1 : 1;
-      values.push(sign * numer);
-      values.push((sign * numer) / denom);
-      // For percentages/per-mille/per-myriad (百分之/千分之/万分之), avoid emitting the denominator itself as a standalone value.
       const isScalePrefix =
         denomRaw === "百" ||
         denomRaw === "一百" ||
         denomRaw === "千" ||
         denomRaw === "一千" ||
         denomRaw === "万" ||
-        denomRaw === "一万";
-      if (!isScalePrefix) {
-        values.push(denom);
+        denomRaw === "一万" ||
+        denomRaw === "萬" ||
+        denomRaw === "一萬";
+      values.push((sign * numer) / denom);
+      if (isScalePrefix) {
+        values.push(sign * numer);
       }
       return " ";
+    },
+  );
+
+  // 2a. Extract Arabic a/b fractions before metric-unit and bare Arabic passes (e.g. 3/4 -> 0.75)
+  remaining = remaining.replace(
+    ARABIC_FRACTION_RE,
+    (full, numerRaw: string, denomRaw: string) => {
+      const numer = parseSignedArabic(numerRaw);
+      const denom = parseSignedArabic(denomRaw);
+      if (numer === null || denom === null || denom === 0) {
+        return full;
+      }
+      const quotient = numer / denom;
+      if (Number.isFinite(quotient)) {
+        values.push(quotient);
+      }
+      return " ".repeat(full.length);
     },
   );
 
@@ -2613,7 +2895,11 @@ export function checkTranslationFidelity(
       const unitExpectations = extractSourceUnitExpectations(sourceEnglish);
       const needsUnitPairs =
         unitExpectations.length > 0 ||
-        numericExpectations.some((expected) => expected.unit !== undefined);
+        numericExpectations.some(
+          (expected) =>
+            expected.unit !== undefined ||
+            expected.percentEquivalent !== undefined,
+        );
       const transUnitPairs = needsUnitPairs
         ? extractTranslationUnitPairs(translation)
         : [];
@@ -2624,6 +2910,14 @@ export function checkTranslationFidelity(
             transValues.some((actual) => numericValuesEqual(actual, target)),
           );
           if (hasDirectNumber) return false;
+          if (expected.percentEquivalent !== undefined) {
+            const hasEquivalentPercent = transUnitPairs.some(
+              (pair) =>
+                pair.unit.dimension === "percent" &&
+                numericValuesEqual(pair.value, expected.percentEquivalent!),
+            );
+            if (hasEquivalentPercent) return false;
+          }
           if (expected.unit) {
             const hasEquivalentQuantity = expected.acceptedValues.some(
               (target) => {
@@ -2656,11 +2950,25 @@ export function checkTranslationFidelity(
       }
 
       // 2b. Negation polarity preservation check (use stripCodeAndLatex so uppercase NOT/NEVER/NO are preserved)
-      const sourceNegationText = stripCodeAndLatex(sourceEnglish);
+      const sourceNegationText = stripNonNegatingEnglishCues(
+        stripCodeAndLatex(sourceEnglish),
+      );
       const transNegationText = stripCodeAndLatex(translation);
       if (EN_NEGATION_CUE_RE.test(sourceNegationText)) {
+        const hasNegatedStemModifier = STEM_NEGATED_MODIFIER_RULES.some(
+          (rule) =>
+            rule.zhRe.test(transNegationText) &&
+            !rule.sourceModifierRe.test(sourceNegationText) &&
+            rule.sourceNegatedAdjRe.test(sourceNegationText),
+        );
+        const hasZeroForNoNoun =
+          ZH_IS_ZERO_MARKER_RE.test(transNegationText) &&
+          EN_NO_NOUN_CUE_RE.test(sourceNegationText) &&
+          !EN_NOT_ZERO_RE.test(sourceNegationText);
         const hasNegation =
           ZH_NEGATION_MARKER_RE.test(transNegationText) ||
+          hasNegatedStemModifier ||
+          hasZeroForNoNoun ||
           (cjkCount === 0 && EN_NEGATION_CUE_RE.test(transNegationText));
         if (!hasNegation) {
           issues.push({
