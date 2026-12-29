@@ -1543,7 +1543,9 @@ export function useClassroom() {
     const timer = setInterval(() => {
       void flush();
       void flushPendingSpeakerAssignmentsRef.current();
-      void speakerLabelQueueRef.current?.flushPending();
+      void speakerLabelQueueRef.current?.flushPending(undefined, {
+        background: true,
+      });
       void retryPendingNotes();
     }, 4000);
     const handleOnline = () => {
@@ -3132,6 +3134,7 @@ export function useClassroom() {
         }
       }
       void flush();
+      void speakerLabelQueueRef.current?.flushPending();
       void retryPendingNotes();
       return true;
     } finally {

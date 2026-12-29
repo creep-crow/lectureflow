@@ -1213,14 +1213,26 @@ export default function RecordDetail() {
           }
           return body as unknown as Classroom;
         },
-        refreshLatest: async (id) => {
+        refreshLatest: async (refreshId) => {
           const resp = await fetch(
-            `/api/classrooms/${encodeURIComponent(id)}?segments=0`,
+            `/api/classrooms/${encodeURIComponent(refreshId)}?segments=0`,
           );
-          if (!resp.ok) return null;
-          const body = (await resp
-            .json()
-            .catch(() => null)) as ClassroomData | null;
+          const body = (await resp.json().catch(() => null)) as
+            | (ClassroomData & { error?: unknown; code?: unknown })
+            | null;
+          if (!resp.ok) {
+            throw Object.assign(
+              new Error(
+                typeof body?.error === "string"
+                  ? body.error
+                  : "刷新发言人名称失败。",
+              ),
+              {
+                status: resp.status,
+                code: typeof body?.code === "string" ? body.code : undefined,
+              },
+            );
+          }
           return body?.classroom ?? null;
         },
         applyUpdate: (id, update) => {
@@ -1386,18 +1398,20 @@ export default function RecordDetail() {
       if (
         hasPendingWork() || summary.generating ||
         hasActiveEdit() ||
-        speakerLabelQueueRef.current?.hasPending()
+        speakerLabelQueueRef.current?.hasPending(id)
       ) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
     const handleOnline = () => {
-      void speakerLabelQueueRef.current?.flushPending();
+      void speakerLabelQueueRef.current?.flushPending(id);
     };
     const retryTimer = setInterval(() => {
-      if (speakerLabelQueueRef.current?.hasPending()) {
-        void speakerLabelQueueRef.current.flushPending();
+      if (speakerLabelQueueRef.current?.hasPending(id)) {
+        void speakerLabelQueueRef.current.flushPending(id, {
+          background: true,
+        });
       }
     }, 4000);
     window.addEventListener("beforeunload", unload);
@@ -1407,7 +1421,7 @@ export default function RecordDetail() {
       window.removeEventListener("beforeunload", unload);
       window.removeEventListener("online", handleOnline);
     };
-  }, [hasPendingWork, summary.generating, hasActiveEdit]);
+  }, [hasPendingWork, summary.generating, hasActiveEdit, id]);
   function beforeNavigate(): boolean | Promise<boolean> {
     if (summary.generating) {
       setError({ message: summaryLeaveBlockedReason });
@@ -1419,13 +1433,13 @@ export default function RecordDetail() {
     }
     const hasPendingNotesWork = hasPendingWork();
     const hasPendingSpeakerLabels = Boolean(
-      speakerLabelQueueRef.current?.hasPending(),
+      speakerLabelQueueRef.current?.hasPending(id),
     );
     if (!hasPendingNotesWork && !hasPendingSpeakerLabels) return true;
     return (async () => {
       const notesOk = hasPendingNotesWork ? await notes.flush() : true;
       const speakerLabelsOk = hasPendingSpeakerLabels
-        ? ((await speakerLabelQueueRef.current?.flushPending()) ?? true)
+        ? ((await speakerLabelQueueRef.current?.flushPending(id)) ?? true)
         : true;
       return notesOk && speakerLabelsOk;
     })();
