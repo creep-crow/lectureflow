@@ -730,10 +730,17 @@ async function loadRecordsMediaImportForGuardTest() {
   const translationStreamUrl = asModule(
     await compileTs("../lib/translation-stream.ts"),
   );
+  const streamingClientUrl = asModule(
+    await compileTs("../lib/streaming-client.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+      ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
+    ]),
+  );
   const translationClientUrl = asModule(
     await compileTs("../lib/translation-client.ts", [
       ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+      ['from "./streaming-client"', `from ${JSON.stringify(streamingClientUrl)}`],
       ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
     ]),
   );
@@ -816,6 +823,7 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "@/lib/fast-translation"', `from ${JSON.stringify(fastTranslationUrl)}`],
       ['from "@/lib/media-import"', `from ${JSON.stringify(mediaImportUrl)}`],
       ['from "@/lib/mic-capture"', `from ${JSON.stringify(micUrl)}`],
+      ['from "@/lib/retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
       ['from "@/lib/save-queue"', `from ${JSON.stringify(saveQueueUrl)}`],
       ['from "@/lib/segment-journal"', `from ${JSON.stringify(segmentJournalUrl)}`],
       ['from "@/lib/segment-sync"', `from ${JSON.stringify(segmentSyncUrl)}`],

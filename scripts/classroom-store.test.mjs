@@ -7580,3 +7580,665 @@ test("readSegmentGroup handles corrupted/non-array translation_group JSON and re
     sqlite.close();
   }
 });
+
+test("Drizzle migration 0017 creates partial folder index, classroom_tags table/indexes, backfills active and trashed tags idempotently, and enforces ON DELETE CASCADE", async () => {
+  const files = await migrationFiles();
+  const pre0017 = files.filter((f) => f.name < "0017_");
+  const migration0017 = files.find((f) => f.name.startsWith("0017_"));
+  assert.ok(migration0017, "Expected 0017 migration file");
+
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("PRAGMA foreign_keys = ON");
+    for (const file of pre0017) await execMigration(sqlite, file.fullPath);
+
+    const owner = "owner-0017-backfill";
+    const cActive = crypto.randomUUID();
+    const cTrashed = crypto.randomUUID();
+    const cBadJson = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    const insertClass = sqlite.prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,tags,deleted_at) VALUES (?,?,?,?,?,?)",
+    );
+    insertClass.run(
+      cActive,
+      owner,
+      "Active Lecture",
+      now,
+      JSON.stringify(["Midterm", "midterm", "  NLP  ", "", 42, "Exam"]),
+      null,
+    );
+    insertClass.run(
+      cTrashed,
+      owner,
+      "Trashed Lecture",
+      now,
+      JSON.stringify(["Archive", "Midterm"]),
+      now,
+    );
+    insertClass.run(cBadJson, owner, "Corrupted Tags", now, "{not-valid-json", null);
+
+    await execMigration(sqlite, migration0017.fullPath);
+
+    const indexes = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+      .all()
+      .map((r) => r.name);
+    for (const expectedIndex of [
+      "idx_classrooms_owner_folder_created",
+      "idx_classrooms_owner_active_folder_created",
+      "idx_classroom_tags_owner_active_tag",
+      "idx_classroom_tags_owner_classroom",
+    ]) {
+      assert.ok(
+        indexes.includes(expectedIndex),
+        `Expected index ${expectedIndex} after 0017 migration`,
+      );
+    }
+
+    const readTags = () =>
+      sqlite
+        .prepare(
+          "SELECT classroom_id, tag_lower, display_tag, is_active FROM classroom_tags WHERE owner=? ORDER BY classroom_id, tag_lower",
+        )
+        .all(owner)
+        .map((r) => ({
+          classroom_id: r.classroom_id,
+          tag_lower: r.tag_lower,
+          display_tag: r.display_tag,
+          is_active: r.is_active,
+        }));
+
+    const expected = [
+      { classroom_id: cActive, tag_lower: "exam", display_tag: "Exam", is_active: 1 },
+      { classroom_id: cActive, tag_lower: "midterm", display_tag: "Midterm", is_active: 1 },
+      { classroom_id: cActive, tag_lower: "nlp", display_tag: "NLP", is_active: 1 },
+      { classroom_id: cTrashed, tag_lower: "archive", display_tag: "Archive", is_active: 0 },
+      { classroom_id: cTrashed, tag_lower: "midterm", display_tag: "Midterm", is_active: 0 },
+    ].sort((a, b) =>
+      a.classroom_id === b.classroom_id
+        ? a.tag_lower.localeCompare(b.tag_lower)
+        : a.classroom_id.localeCompare(b.classroom_id),
+    );
+    assert.deepEqual(readTags(), expected);
+
+    // Re-running the backfill INSERT OR IGNORE must be idempotent
+    const sql = await readFile(migration0017.fullPath, "utf8");
+    const backfillStmt = sql
+      .split("--> statement-breakpoint")
+      .map((s) => s.trim())
+      .find((s) => /^INSERT\b/i.test(s));
+    assert.ok(backfillStmt, "Expected backfill INSERT statement in 0017 migration");
+    sqlite.exec(backfillStmt);
+    assert.deepEqual(readTags(), expected);
+
+    // ON DELETE CASCADE cleans up classroom_tags on hard delete
+    sqlite.prepare("DELETE FROM classrooms WHERE id=?").run(cTrashed);
+    const remaining = sqlite
+      .prepare("SELECT COUNT(*) AS n FROM classroom_tags WHERE classroom_id=?")
+      .get(cTrashed);
+    assert.equal(remaining.n, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("classroom_tags stays atomically synchronized across create, rename, trash, restore, and rejects stale revisions without mutating classroom_tags", async () => {
+  const prevDb = activeDb;
+  const batches = [];
+  const sqlite = await createMigratedDb(undefined, (batch) => batches.push(batch));
+  try {
+    const owner = "owner-tags-sync";
+    const readTagRows = (classroomId) =>
+      sqlite
+        .prepare(
+          "SELECT tag_lower, display_tag, is_active FROM classroom_tags WHERE owner=? AND classroom_id=? ORDER BY tag_lower",
+        )
+        .all(owner, classroomId)
+        .map((r) => ({
+          tag_lower: r.tag_lower,
+          display_tag: r.display_tag,
+          is_active: r.is_active,
+        }));
+
+    // 1. createClassroom with tags writes classrooms + classroom_tags in 1 d1.batch
+    batches.length = 0;
+    const c1 = await store.createClassroom(owner, "Linear Algebra", {
+      tags: ["Exam", "Math"],
+    });
+    assert.equal(batches.length, 1);
+    assert.ok(batches[0].some((s) => /INSERT OR IGNORE INTO classroom_tags/i.test(s.sql)));
+    assert.deepEqual(readTagRows(c1.id), [
+      { tag_lower: "exam", display_tag: "Exam", is_active: 1 },
+      { tag_lower: "math", display_tag: "Math", is_active: 1 },
+    ]);
+
+    // 2. createClassroom with 0 tags, then renameClassroom 0 -> N tags
+    const c2 = await store.createClassroom(owner, "Calculus");
+    assert.deepEqual(readTagRows(c2.id), []);
+    batches.length = 0;
+    const c2Rev1 = await store.renameClassroom(owner, c2.id, "Calculus I", c2.revision, {
+      tags: ["midterm", "Review"],
+    });
+    assert.equal(batches.length, 1);
+    assert.deepEqual(readTagRows(c2.id), [
+      { tag_lower: "midterm", display_tag: "midterm", is_active: 1 },
+      { tag_lower: "review", display_tag: "Review", is_active: 1 },
+    ]);
+
+    // 3. renameClassroom case-only change + remove/add tags + FTS title update in 1 d1.batch
+    batches.length = 0;
+    const c2Rev2 = await store.renameClassroom(
+      owner,
+      c2.id,
+      "Calculus Advanced",
+      c2Rev1.revision,
+      { tags: ["Midterm", "Homework"] },
+    );
+    assert.equal(batches.length, 1);
+    assert.deepEqual(readTagRows(c2.id), [
+      { tag_lower: "homework", display_tag: "Homework", is_active: 1 },
+      { tag_lower: "midterm", display_tag: "Midterm", is_active: 1 },
+    ]);
+    // Verify FTS title update also succeeded (changes() was not clobbered)
+    const ftsAfterRename = await store.managedClassrooms(
+      owner,
+      false,
+      "Calculus Advanced",
+      0,
+      "all",
+      { tag: "homework" },
+    );
+    assert.equal(ftsAfterRename.total, 1);
+    assert.equal(ftsAfterRename.classrooms[0].id, c2.id);
+
+    // 4. Stale-revision renameClassroom (off by 1) returns 409 and leaves classroom_tags untouched
+    await assert.rejects(
+      () =>
+        store.renameClassroom(owner, c2.id, "Stale Title", c2Rev1.revision, {
+          tags: ["stale-tag"],
+        }),
+      (err) => err?.status === 409,
+    );
+    assert.deepEqual(readTagRows(c2.id), [
+      { tag_lower: "homework", display_tag: "Homework", is_active: 1 },
+      { tag_lower: "midterm", display_tag: "Midterm", is_active: 1 },
+    ]);
+
+    // 5. Clear all tags on c2 (N -> 0)
+    const c2Rev3 = await store.renameClassroom(
+      owner,
+      c2.id,
+      "Calculus Advanced",
+      c2Rev2.revision,
+      { tags: [] },
+    );
+    assert.equal(c2Rev3.revision, 3);
+    assert.deepEqual(readTagRows(c2.id), []);
+
+    // 6. Stale-revision deleteClassroom returns 409 and leaves is_active = 1 untouched
+    await assert.rejects(
+      () => store.deleteClassroom(owner, c1.id, c1.revision + 99),
+      (err) => err?.status === 409,
+    );
+    assert.deepEqual(readTagRows(c1.id), [
+      { tag_lower: "exam", display_tag: "Exam", is_active: 1 },
+      { tag_lower: "math", display_tag: "Math", is_active: 1 },
+    ]);
+
+    // 7. deleteClassroom sets is_active = 0 in 1 d1.batch; hidden from listFolders, visible in trash filter
+    batches.length = 0;
+    await store.deleteClassroom(owner, c1.id, c1.revision);
+    assert.equal(batches.length, 1);
+    assert.ok(batches[0].some((s) => /UPDATE classroom_tags SET is_active=0/i.test(s.sql)));
+    assert.deepEqual(readTagRows(c1.id), [
+      { tag_lower: "exam", display_tag: "Exam", is_active: 0 },
+      { tag_lower: "math", display_tag: "Math", is_active: 0 },
+    ]);
+    assert.deepEqual((await store.listFolders(owner)).available_tags, []);
+    const trashFiltered = await store.managedClassrooms(owner, true, "", 0, "all", {
+      tag: "exam",
+    });
+    assert.equal(trashFiltered.total, 1);
+    assert.equal(trashFiltered.classrooms[0].id, c1.id);
+
+    // 8. restoreClassroom sets is_active = 1 in 1 d1.batch and restores tags in listFolders
+    batches.length = 0;
+    await store.restoreClassroom(owner, c1.id);
+    assert.equal(batches.length, 1);
+    assert.ok(batches[0].some((s) => /UPDATE classroom_tags SET is_active=1/i.test(s.sql)));
+    assert.deepEqual(readTagRows(c1.id), [
+      { tag_lower: "exam", display_tag: "Exam", is_active: 1 },
+      { tag_lower: "math", display_tag: "Math", is_active: 1 },
+    ]);
+    assert.deepEqual((await store.listFolders(owner)).available_tags, ["Exam", "Math"]);
+  } finally {
+    activeDb = prevDb;
+    sqlite.close();
+  }
+});
+
+test("listFolders and tag-filtered listing/search use covering indexes with zero correlated folder count subqueries and zero json_each scans", async () => {
+  const prevDb = activeDb;
+  const batches = [];
+  const sqlite = await createMigratedDb(undefined, (batch) => batches.push(batch));
+  try {
+    const owner = "owner-explain-tags";
+    const f1 = await store.createFolder(owner, "Systems");
+    const f2 = await store.createFolder(owner, "Algorithms");
+    const c1 = await store.createClassroom(owner, "Distributed Consensus", {
+      folder_id: f1.id,
+      tags: ["Raft", "Systems"],
+    });
+    const c2 = await store.createClassroom(owner, "Graph Traversal", {
+      folder_id: f2.id,
+      tags: ["Algorithms"],
+    });
+    const c3 = await store.createClassroom(owner, "Unfiled Notes", {
+      tags: ["raft"],
+    });
+    await store.deleteClassroom(owner, c2.id, c2.revision);
+
+    // 1. listFolders plan verification
+    batches.length = 0;
+    const summary = await store.listFolders(owner);
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].length, 3);
+    assert.equal(summary.unfiled_count, 1);
+    assert.deepEqual(
+      summary.folders.map((f) => [f.name, f.classroom_count]),
+      [
+        ["Algorithms", 0],
+        ["Systems", 1],
+      ],
+    );
+    assert.deepEqual(summary.available_tags, ["raft", "Systems"]);
+
+    // Verify foldersStmt has no correlated COUNT subquery
+    assert.doesNotMatch(batches[0][0].sql, /SELECT COUNT/i);
+    // Verify countsStmt uses idx_classrooms_owner_active_folder_created
+    const countsPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + batches[0][1].sql)
+      .all(...batches[0][1].params)
+      .map((r) => r.detail)
+      .join("\n");
+    assert.match(countsPlan, /idx_classrooms_owner_active_folder_created/);
+    // Verify tagsStmt uses covering index idx_classroom_tags_owner_active_tag
+    const tagsPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + batches[0][2].sql)
+      .all(...batches[0][2].params)
+      .map((r) => r.detail)
+      .join("\n");
+    assert.match(tagsPlan, /COVERING INDEX idx_classroom_tags_owner_active_tag/);
+
+    // 2. managedClassrooms tag filter (active & trash) plan verification
+    for (const [trash, tag, expectedIds] of [
+      [false, "RAFT", [c3.id, c1.id]],
+      [true, "algorithms", [c2.id]],
+    ]) {
+      batches.length = 0;
+      const res = await store.managedClassrooms(owner, trash, "", 0, "all", { tag });
+      assert.equal(res.total, expectedIds.length);
+      assert.deepEqual(new Set(res.classrooms.map((c) => c.id)), new Set(expectedIds));
+      assert.equal(batches.length, 1);
+      for (const stmt of batches[0]) {
+        const plan = sqlite
+          .prepare("EXPLAIN QUERY PLAN " + stmt.sql)
+          .all(...stmt.params)
+          .map((r) => r.detail)
+          .join("\n");
+        assert.doesNotMatch(plan, /json_each/i);
+        assert.match(plan, /sqlite_autoindex_classroom_tags_1 \(owner=\? AND tag_lower=\?\)/);
+      }
+    }
+
+    // 3. FTS search (>=3 chars) + tag filter plan verification
+    batches.length = 0;
+    const ftsRes = await store.managedClassrooms(owner, false, "Distributed", 0, "all", {
+      tag: "raft",
+    });
+    assert.equal(ftsRes.total, 1);
+    assert.equal(ftsRes.classrooms[0].id, c1.id);
+    for (const stmt of batches[0]) {
+      const plan = sqlite
+        .prepare("EXPLAIN QUERY PLAN " + stmt.sql)
+        .all(...stmt.params)
+        .map((r) => r.detail)
+        .join("\n");
+      assert.doesNotMatch(plan, /json_each/i);
+      assert.match(plan, /sqlite_autoindex_classroom_tags_1 \(owner=\? AND tag_lower=\?\)/);
+    }
+
+    // 4. LIKE search (<3 chars) + tag filter plan verification
+    batches.length = 0;
+    const likeRes = await store.managedClassrooms(owner, false, "Di", 0, "all", {
+      tag: "raft",
+    });
+    assert.equal(likeRes.total, 1);
+    assert.equal(likeRes.classrooms[0].id, c1.id);
+    for (const stmt of batches[0]) {
+      const plan = sqlite
+        .prepare("EXPLAIN QUERY PLAN " + stmt.sql)
+        .all(...stmt.params)
+        .map((r) => r.detail)
+        .join("\n");
+      assert.doesNotMatch(plan, /json_each/i);
+      assert.match(plan, /sqlite_autoindex_classroom_tags_1 \(owner=\? AND tag_lower=\?\)/);
+    }
+  } finally {
+    activeDb = prevDb;
+    sqlite.close();
+  }
+});
+
+test("Pre-0017 (0015/0016) database fallback preserves folder counts, tag discovery, tag filtering, and classroom mutations without classroom_tags", async () => {
+  const prevDb = activeDb;
+  const files = await migrationFiles();
+  const pre0017 = files.filter((f) => f.name < "0017_");
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of pre0017) await execMigration(sqlite, file.fullPath);
+  activeDb = createD1Adapter(sqlite);
+  try {
+    const owner = "owner-pre-0017";
+    const folder = await store.createFolder(owner, "Legacy Folder");
+    const c1 = await store.createClassroom(owner, "Quantum Mechanics", {
+      folder_id: folder.id,
+      tags: ["Physics", "Midterm"],
+    });
+    const c2 = await store.createClassroom(owner, "Quantum Optics", {
+      tags: ["physics"],
+    });
+
+    const summary = await store.listFolders(owner);
+    assert.equal(summary.folders.length, 1);
+    assert.equal(summary.folders[0].classroom_count, 1);
+    assert.equal(summary.unfiled_count, 1);
+    assert.deepEqual(summary.available_tags, ["Midterm", "physics"]);
+
+    const listed = await store.managedClassrooms(owner, false, "", 0, "all", {
+      tag: "PHYSICS",
+    });
+    assert.equal(listed.total, 2);
+
+    const fts = await store.managedClassrooms(owner, false, "Mechanics", 0, "all", {
+      tag: "midterm",
+    });
+    assert.equal(fts.total, 1);
+    assert.equal(fts.classrooms[0].id, c1.id);
+
+    const like = await store.managedClassrooms(owner, false, "Qu", 0, "all", {
+      folderId: folder.id,
+      tag: "midterm",
+    });
+    assert.equal(like.total, 1);
+    assert.equal(like.classrooms[0].id, c1.id);
+
+    const renamed = await store.renameClassroom(
+      owner,
+      c1.id,
+      "Quantum Mechanics II",
+      c1.revision,
+      { tags: ["Final"] },
+    );
+    assert.deepEqual(renamed.tags, ["Final"]);
+
+    await store.deleteClassroom(owner, c2.id, c2.revision);
+    const trashed = await store.managedClassrooms(owner, true, "", 0, "all", {
+      tag: "physics",
+    });
+    assert.equal(trashed.total, 1);
+    assert.equal(trashed.classrooms[0].id, c2.id);
+
+    const restored = await store.restoreClassroom(owner, c2.id);
+    assert.equal(restored.id, c2.id);
+    assert.deepEqual(restored.tags, ["physics"]);
+  } finally {
+    activeDb = prevDb;
+    sqlite.close();
+  }
+});
+
+test("withSchemaFallbacks caches each missing feature independently on a partially migrated database", async () => {
+  const files = await migrationFiles();
+  const upTo0012 = files.filter((f) => f.name <= "0012_retired_segments.sql");
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0012) {
+    await execMigration(sqlite, file.fullPath);
+  }
+
+  const owner = "owner-fallback-0012";
+  const roomId = crypto.randomUUID();
+  const segId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms (id, owner, title, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .run(roomId, owner, "Pre-0013 Partial Legacy", "2026-01-01T00:00:00.000Z");
+  sqlite
+    .prepare(
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group, speaker) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      segId,
+      roomId,
+      owner,
+      1000,
+      "Hello partial legacy schema.",
+      "你好，部分旧架构。",
+      "[]",
+      "speaker_1",
+    );
+
+  let queries = [];
+  let errorCount = 0;
+  const baseAdapter = createD1Adapter(sqlite, (sql) => {
+    queries.push(sql);
+  });
+  const trackingDb = {
+    prepare(sql) {
+      const stmt = baseAdapter.prepare(sql);
+      const origFirst = stmt.first.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const origRun = stmt.run.bind(stmt);
+      stmt.first = async () => {
+        try {
+          return await origFirst();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      stmt.all = async () => {
+        try {
+          return await origAll();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      stmt.run = async () => {
+        try {
+          return await origRun();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      try {
+        return await baseAdapter.batch(stmts);
+      } catch (error) {
+        errorCount += 1;
+        throw error;
+      }
+    },
+  };
+  activeDb = trackingDb;
+
+  try {
+    const firstRead = await store.readClassroom(owner, roomId);
+    assert.equal(firstRead.classroom.id, roomId);
+    assert.deepEqual(firstRead.classroom.speaker_labels, {});
+    assert.equal(firstRead.classroom.speaker_labels_revision, undefined);
+    assert.equal(firstRead.classroom.folder_id, null);
+    assert.deepEqual(firstRead.classroom.tags, []);
+    assert.equal(firstRead.segments.length, 1);
+    assert.equal(firstRead.segments[0].speaker, "speaker_1");
+    assert.equal(firstRead.segments[0].bookmarked, undefined);
+    assert.ok(
+      errorCount >= 3,
+      `Expected at least 3 fallback discoveries on 0012 DB, got ${errorCount}`,
+    );
+
+    // Second read on the same D1 handle should execute with zero retries and keep speakers enabled
+    queries = [];
+    errorCount = 0;
+    const secondRead = await store.readClassroom(owner, roomId);
+    assert.equal(errorCount, 0);
+    assert.equal(secondRead.segments[0].speaker, "speaker_1");
+    const joinedSql = queries.join("\n");
+    assert.match(joinedSql, /\bspeaker_labels\b/);
+    assert.match(joinedSql, /\bspeaker\b/);
+    assert.doesNotMatch(joinedSql, /\bfolder_id\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels_revision\b/);
+    assert.doesNotMatch(joinedSql, /\bbookmarked\b/);
+
+    // Subsequent readSegmentGroup shares the same cached feature state (speakers=true, bookmarked=false)
+    queries = [];
+    errorCount = 0;
+    const groupRes = await store.readSegmentGroup(owner, roomId, segId);
+    assert.equal(errorCount, 0);
+    assert.equal(groupRes.segments.length, 1);
+    assert.equal(groupRes.segments[0].speaker, "speaker_1");
+    assert.equal(groupRes.segments[0].bookmarked, undefined);
+    const groupSql = queries.join("\n");
+    assert.match(groupSql, /\bspeaker\b/);
+    assert.doesNotMatch(groupSql, /\bbookmarked\b/);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("withSchemaFallbacks caches all four missing features on pre-0011 DB and rethrows errors for already-cached flags", async () => {
+  const files = await migrationFiles();
+  const upTo0010 = files.filter(
+    (f) => f.name <= "0010_segments_manually_edited.sql",
+  );
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0010) {
+    await execMigration(sqlite, file.fullPath);
+  }
+
+  const owner = "owner-fallback-0010";
+  const roomId = crypto.randomUUID();
+  const segId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms (id, owner, title, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .run(roomId, owner, "Pre-0011 Legacy", "2026-01-01T00:00:00.000Z");
+  sqlite
+    .prepare(
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      segId,
+      roomId,
+      owner,
+      500,
+      "Hello pre-0011 legacy schema.",
+      "你好，0011 之前的旧架构。",
+      "[]",
+    );
+
+  let queries = [];
+  let errors = [];
+  let injectFolderError = false;
+  const baseAdapter = createD1Adapter(sqlite, (sql) => {
+    queries.push(sql);
+  });
+  const trackingDb = {
+    prepare(sql) {
+      const stmt = baseAdapter.prepare(sql);
+      const origFirst = stmt.first.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const origRun = stmt.run.bind(stmt);
+      stmt.first = async () => {
+        if (injectFolderError) {
+          const err = new Error("no such table: folders");
+          errors.push(err.message);
+          throw err;
+        }
+        try {
+          return await origFirst();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      stmt.all = async () => {
+        try {
+          return await origAll();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      stmt.run = async () => {
+        try {
+          return await origRun();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      try {
+        return await baseAdapter.batch(stmts);
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+  };
+  activeDb = trackingDb;
+
+  try {
+    const firstRead = await store.readClassroom(owner, roomId);
+    assert.equal(firstRead.classroom.id, roomId);
+    assert.equal(firstRead.segments.length, 1);
+    assert.equal(firstRead.segments[0].speaker, undefined);
+    assert.equal(firstRead.segments[0].bookmarked, undefined);
+
+    // Second read should have all four features cached as missing (no retries for those columns/tables)
+    queries = [];
+    errors = [];
+    const secondRead = await store.readClassroom(owner, roomId);
+    assert.deepEqual(
+      errors.filter((msg) => !/retired_segments/i.test(msg)),
+      [],
+    );
+    assert.equal(secondRead.classroom.id, roomId);
+    const joinedSql = queries.join("\n");
+    assert.doesNotMatch(joinedSql, /\bfolder_id\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels_revision\b/);
+    assert.doesNotMatch(joinedSql, /\bbookmarked\b/);
+
+    // Error matching an already-cached false flag must rethrow immediately without retrying
+    errors = [];
+    injectFolderError = true;
+    await assert.rejects(
+      () => store.classroom(owner, roomId),
+      /no such table: folders/,
+    );
+    assert.equal(errors.length, 1);
+  } finally {
+    sqlite.close();
+  }
+});

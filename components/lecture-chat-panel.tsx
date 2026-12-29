@@ -1,7 +1,9 @@
 "use client";
 
 import {
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -11,6 +13,7 @@ import {
   AlertCircle,
   Loader2,
   MessageSquare,
+  RefreshCw,
   Send,
   Settings2,
   Square,
@@ -18,8 +21,21 @@ import {
 } from "lucide-react";
 import type { ChatMessage } from "@/lib/classroom-types";
 import type { RecoveryError } from "@/lib/classroom-client";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import type { ChatSendOutcome } from "@/hooks/use-classroom-chat";
 import { NOTES_SYNC_BLOCKED_CODE } from "@/hooks/use-classroom-summary";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { buttonVariants } from "@/components/ui/button";
 import { SummaryMarkdown } from "./summary-markdown";
 
 export const LECTURE_CHAT_STARTER_PROMPTS = [
@@ -34,8 +50,10 @@ export const LECTURE_CHAT_DISCLOSURE =
 export interface LectureChatPanelProps {
   classroomId?: string | null;
   layout?: "sidebar" | "record";
+  visible?: boolean;
   messages: ChatMessage[];
   loadingHistory: boolean;
+  historyError?: RecoveryError | null;
   sending: boolean;
   clearing: boolean;
   pendingQuestion: string | null;
@@ -50,17 +68,56 @@ export interface LectureChatPanelProps {
     question: string,
   ) => Promise<ChatSendOutcome | boolean> | ChatSendOutcome | boolean | void;
   onStop: () => void;
-  onClear: () => void;
+  onClear: () => Promise<unknown> | void;
+  onRetryHistory?: () => Promise<unknown> | void;
   onTimestampClick?: (offsetMs: number) => void;
   onOpenSettings: () => void;
   onOpenNotes?: () => void;
 }
 
-export function LectureChatPanel({
+interface LectureChatMessageItemProps {
+  message: ChatMessage;
+  onTimestampClick?: (offsetMs: number) => void;
+  activeTimestampMs: number | null;
+}
+
+const LectureChatMessageItem = memo(function LectureChatMessageItem({
+  message,
+  onTimestampClick,
+  activeTimestampMs,
+}: LectureChatMessageItemProps) {
+  return (
+    <article
+      className={
+        message.role === "user"
+          ? "lecture-chat-bubble is-user"
+          : "lecture-chat-bubble is-assistant"
+      }
+    >
+      <div className="lecture-chat-bubble-role">
+        {message.role === "user" ? "我" : "AI 助手"}
+      </div>
+      {message.role === "user" ? (
+        <p className="lecture-chat-user-text">{message.content}</p>
+      ) : (
+        <SummaryMarkdown
+          content={message.content}
+          className="lecture-chat-markdown"
+          onTimestampClick={onTimestampClick}
+          activeTimestampMs={activeTimestampMs}
+        />
+      )}
+    </article>
+  );
+});
+
+export const LectureChatPanel = memo(function LectureChatPanel({
   classroomId = null,
   layout = "sidebar",
+  visible = true,
   messages,
   loadingHistory,
+  historyError = null,
   sending,
   clearing,
   pendingQuestion,
@@ -74,6 +131,7 @@ export function LectureChatPanel({
   onSend,
   onStop,
   onClear,
+  onRetryHistory,
   onTimestampClick,
   onOpenSettings,
   onOpenNotes,
@@ -83,19 +141,50 @@ export function LectureChatPanel({
     classroomId: string | null;
     value: string;
   }>(() => ({ classroomId: normalizedClassroomId, value: "" }));
+  const [clearConfirmState, setClearConfirmState] = useState<{
+    classroomId: string | null;
+    open: boolean;
+  }>(() => ({ classroomId: normalizedClassroomId, open: false }));
+  const [confirmingClearClassroomId, setConfirmingClearClassroomId] = useState<
+    string | null
+  >(null);
   const activeClassroomIdRef = useRef<string | null>(normalizedClassroomId);
+  const confirmingClearRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const pendingScrollToBottomRef = useRef(false);
+  const visibleRef = useRef(visible);
 
   useEffect(() => {
     activeClassroomIdRef.current = normalizedClassroomId;
+    confirmingClearRef.current = false;
   }, [normalizedClassroomId]);
 
   const draft =
     draftState.classroomId === normalizedClassroomId ? draftState.value : "";
+  const clearConfirmOpen =
+    clearConfirmState.classroomId === normalizedClassroomId &&
+    clearConfirmState.open;
+  const confirmingClear =
+    confirmingClearClassroomId === normalizedClassroomId;
+  const isClearInFlight = clearing || confirmingClear;
+
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (!visible || !pendingScrollToBottomRef.current) return;
+    const el = listRef.current;
+    if (!el || el.scrollHeight === 0) return;
+    pendingScrollToBottomRef.current = false;
+    el.scrollTop = el.scrollHeight;
+  }, [visible]);
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    if (!visibleRef.current || el.scrollHeight === 0) {
+      pendingScrollToBottomRef.current = true;
+      return;
+    }
+    pendingScrollToBottomRef.current = false;
     el.scrollTop = el.scrollHeight;
   }, [messages.length, pendingQuestion, streamingContent, thinking]);
 
@@ -130,8 +219,54 @@ export function LectureChatPanel({
     }
   }
 
+  async function handleConfirmClear() {
+    if (sending || clearing || confirmingClearRef.current) return;
+    const targetClassroomId = activeClassroomIdRef.current;
+    confirmingClearRef.current = true;
+    setConfirmingClearClassroomId(targetClassroomId);
+    try {
+      await onClear();
+    } finally {
+      if (activeClassroomIdRef.current === targetClassroomId) {
+        confirmingClearRef.current = false;
+      }
+      setConfirmingClearClassroomId((prev) =>
+        prev === targetClassroomId ? null : prev,
+      );
+      setClearConfirmState((prev) =>
+        prev.classroomId === targetClassroomId
+          ? { classroomId: targetClassroomId, open: false }
+          : prev,
+      );
+    }
+  }
+
   const hasHistory = messages.length > 0;
-  const showEmptyState = !loadingHistory && !hasHistory && !pendingQuestion;
+  const showHistoryError =
+    !loadingHistory && !hasHistory && !pendingQuestion && Boolean(historyError);
+  const showEmptyState =
+    !loadingHistory && !hasHistory && !pendingQuestion && !historyError;
+  const messageTimestampOffsets = useMemo(() => {
+    const map = new Map<string, Set<number>>();
+    for (const msg of messages) {
+      if (msg.role === "assistant") {
+        map.set(msg.id, collectSummaryMarkdownTimestampOffsets(msg.content));
+      }
+    }
+    return map;
+  }, [messages]);
+  const streamingTimestampOffsets = useMemo(
+    () =>
+      sending && streamingContent
+        ? collectSummaryMarkdownTimestampOffsets(streamingContent)
+        : null,
+    [sending, streamingContent],
+  );
+  const streamingActiveTimestampMs =
+    activeTimestampMs !== null &&
+    streamingTimestampOffsets?.has(activeTimestampMs)
+      ? activeTimestampMs
+      : null;
 
   return (
     <div
@@ -144,16 +279,52 @@ export function LectureChatPanel({
       <div className="lecture-chat-toolbar">
         <span className="lecture-chat-disclosure">{LECTURE_CHAT_DISCLOSURE}</span>
         {hasHistory && (
-          <button
-            type="button"
-            className="outline-btn lecture-chat-clear-btn"
-            disabled={sending || clearing}
-            onClick={onClear}
-            title="清空本堂课的 AI 对话记录"
+          <AlertDialog
+            open={clearConfirmOpen}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen && isClearInFlight) return;
+              setClearConfirmState({
+                classroomId: normalizedClassroomId,
+                open: nextOpen,
+              });
+            }}
           >
-            <Trash2 size={13} aria-hidden="true" />
-            {clearing ? "清空中…" : "清空对话"}
-          </button>
+            <AlertDialogTrigger asChild>
+              <button
+                type="button"
+                className="outline-btn lecture-chat-clear-btn"
+                disabled={sending || isClearInFlight}
+                title="清空本堂课的 AI 对话记录"
+              >
+                <Trash2 size={13} aria-hidden="true" />
+                {isClearInFlight ? "清空中…" : "清空对话"}
+              </button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>确认清空本堂课的 AI 对话？</AlertDialogTitle>
+                <AlertDialogDescription>
+                  清空后将永久删除本堂课已保存的 {messages.length} 条 AI
+                  问答记录，且无法恢复。课堂转写、总结与个人笔记不会受影响。
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={isClearInFlight}>
+                  取消
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  className={buttonVariants({ variant: "destructive" })}
+                  disabled={sending || isClearInFlight}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleConfirmClear();
+                  }}
+                >
+                  {isClearInFlight ? "清空中…" : "确认清空"}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
 
@@ -168,6 +339,25 @@ export function LectureChatPanel({
           <div className="lecture-chat-loading" role="status">
             <Loader2 size={15} className="summary-spinner" aria-hidden="true" />
             <span>正在加载历史对话…</span>
+          </div>
+        ) : showHistoryError && historyError ? (
+          <div className="lecture-chat-history-error" role="alert">
+            <div className="lecture-chat-history-error-icon">
+              <AlertCircle size={20} aria-hidden="true" />
+            </div>
+            <h3>历史对话加载失败</h3>
+            <p>{historyError.message}</p>
+            {onRetryHistory && (
+              <button
+                type="button"
+                className="outline-btn lecture-chat-retry-btn"
+                disabled={loadingHistory || sending || isClearInFlight}
+                onClick={() => void onRetryHistory()}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                重新加载历史对话
+              </button>
+            )}
           </div>
         ) : showEmptyState ? (
           <div className="lecture-chat-empty">
@@ -195,30 +385,22 @@ export function LectureChatPanel({
           </div>
         ) : (
           <>
-            {messages.map((msg) => (
-              <article
-                key={msg.id}
-                className={
-                  msg.role === "user"
-                    ? "lecture-chat-bubble is-user"
-                    : "lecture-chat-bubble is-assistant"
-                }
-              >
-                <div className="lecture-chat-bubble-role">
-                  {msg.role === "user" ? "我" : "AI 助手"}
-                </div>
-                {msg.role === "user" ? (
-                  <p className="lecture-chat-user-text">{msg.content}</p>
-                ) : (
-                  <SummaryMarkdown
-                    content={msg.content}
-                    className="lecture-chat-markdown"
-                    onTimestampClick={onTimestampClick}
-                    activeTimestampMs={activeTimestampMs}
-                  />
-                )}
-              </article>
-            ))}
+            {messages.map((msg) => {
+              const messageActiveTimestampMs =
+                msg.role === "assistant" &&
+                activeTimestampMs !== null &&
+                messageTimestampOffsets.get(msg.id)?.has(activeTimestampMs)
+                  ? activeTimestampMs
+                  : null;
+              return (
+                <LectureChatMessageItem
+                  key={msg.id}
+                  message={msg}
+                  onTimestampClick={onTimestampClick}
+                  activeTimestampMs={messageActiveTimestampMs}
+                />
+              );
+            })}
 
             {pendingQuestion && (
               <article className="lecture-chat-bubble is-user is-pending">
@@ -249,7 +431,7 @@ export function LectureChatPanel({
                     content={streamingContent}
                     className="lecture-chat-markdown"
                     onTimestampClick={onTimestampClick}
-                    activeTimestampMs={activeTimestampMs}
+                    activeTimestampMs={streamingActiveTimestampMs}
                   />
                 ) : (
                   <p className="lecture-chat-stream-placeholder">
@@ -352,4 +534,4 @@ export function LectureChatPanel({
       </form>
     </div>
   );
-}
+});

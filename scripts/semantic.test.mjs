@@ -1115,6 +1115,68 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
     ]),
     "He called it “gradient descent” and ‘SGD’ today.",
   );
+
+  // Trailing decimals join cleanly while preserving spaces after list markers, reference nouns, and sentence-final periods
+  assert.equal(joinEnglishFragments(["0.", "25"]), "0.25");
+  assert.equal(
+    joinEnglishFragments(["Do not exceed 0.", "25 mg."]),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The value is -0.", "5 units."]),
+    "The value is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["Use .", "25 mg."]),
+    "Use .25 mg.",
+  );
+  assert.equal(joinEnglishFragments([".", "25"]), ".25");
+  assert.equal(
+    joinEnglishFragments(["1.", "25 students"]),
+    "1. 25 students",
+  );
+  assert.equal(
+    joinEnglishFragments(["See section 2.", "30 minutes later"]),
+    "See section 2. 30 minutes later",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Eq. 2.", "30 minutes"]),
+    "See Eq. 2. 30 minutes",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Fig. 1.", "2 items"]),
+    "See Fig. 1. 2 items",
+  );
+  assert.equal(
+    joinEnglishFragments(["Read chapter 2.", "10 pages left."]),
+    "Read chapter 2. 10 pages left.",
+  );
+  assert.equal(
+    joinEnglishFragments(["Finish step 1.", "20 seconds later."]),
+    "Finish step 1. 20 seconds later.",
+  );
+  assert.equal(
+    joinEnglishFragments(["First sentence.", "25 students"]),
+    "First sentence. 25 students",
+  );
+
+  // Trailing thousands commas join 1-3 digit (or prior ,ddd) prefixes with exactly 3 digits
+  assert.equal(joinEnglishFragments(["1,", "000"]), "1,000");
+  assert.equal(
+    joinEnglishFragments(["We observed 1,", "000 samples."]),
+    "We observed 1,000 samples.",
+  );
+  assert.equal(joinEnglishFragments(["1,", "000,", "000"]), "1,000,000");
+  assert.equal(joinEnglishFragments(["$12,", "345.67"]), "$12,345.67");
+  assert.equal(joinEnglishFragments(["0,", "000"]), "0, 000");
+  assert.equal(
+    joinEnglishFragments(["In 2024,", "100 students"]),
+    "In 2024, 100 students",
+  );
+  assert.equal(
+    joinEnglishFragments(["Pick 1,", "2, or 3"]),
+    "Pick 1, 2, or 3",
+  );
 });
 
 test("checkTranslationFidelity joins split decimals and thousands before numeric extraction", () => {
@@ -1134,6 +1196,22 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
     ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 
+  const splitTrailingDecimalFragments = [
+    { id: "td1", text: "Do not exceed 0." },
+    { id: "td2", text: "25 mg." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitTrailingDecimalFragments, [
+      { ids: ["td1", "td2"], translation: "不要超过 0.25 毫克。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitTrailingDecimalFragments, [
+      { ids: ["td1", "td2"], translation: "不要超过 2.5 毫克。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
   const splitThousandsFragments = [
     { id: "t1", text: "We observed 1" },
     { id: "t2", text: ",000 samples." },
@@ -1143,6 +1221,22 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
       { ids: ["t1", "t2"], translation: "我们观察了 1,000 个样本。" },
     ]),
     [],
+  );
+
+  const splitTrailingThousandsFragments = [
+    { id: "tt1", text: "We observed 1," },
+    { id: "tt2", text: "000 samples." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitTrailingThousandsFragments, [
+      { ids: ["tt1", "tt2"], translation: "我们观察了 1,000 个样本。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitTrailingThousandsFragments, [
+      { ids: ["tt1", "tt2"], translation: "我们观察了 100 个样本。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 
   // Signed integers and decimals remain separated from preceding words in fidelity source joining
@@ -2558,6 +2652,691 @@ test("Fidelity check handles exponent units (acceleration, area, volume), guards
     );
     assert.ok(
       issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Fidelity check handles compound ratio units, denominator/negative exponents, en-dash ranges, and source/Chinese range propagation", () => {
+  // 1. Valid STEM compound ratio units, SI conversions, prefix-per phrasings, and unlisted ratio guards
+  const validCompoundCases = [
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克每升。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是每升 5 毫克。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 微克每毫升。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是每毫升 5 微克。",
+    },
+    {
+      english: "The concentration is 1000 mg/L.",
+      chinese: "浓度是 1 毫克每毫升。",
+    },
+    {
+      english: "The concentration is 500 μg/mL.",
+      chinese: "浓度是 0.5 毫克/毫升。",
+    },
+    {
+      english: "The flow rate is 10 mL/min.",
+      chinese: "流速是每分钟 10 毫升。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 0.5 米每秒。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是每秒 50 厘米。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是 2 厘米每秒。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是每秒 20 毫米。",
+    },
+    {
+      english: "The density is 1000 kg/m^3.",
+      chinese: "密度是 1000 千克每立方米。",
+    },
+    {
+      english: "The density is 1000 kg/m³.",
+      chinese: "密度是每立方米 1000 公斤。",
+    },
+    {
+      english: "The density is 1000 kg·m^-3.",
+      chinese: "密度是 1000 千克/米³。",
+    },
+    {
+      english: "The dose is 50 mg/m^2.",
+      chinese: "剂量是 50 毫克每平方米。",
+    },
+    {
+      english: "The dose is 50 mg/m².",
+      chinese: "剂量是每平方米 50 毫克。",
+    },
+    {
+      english: "The blood glucose is 90 mg/dL.",
+      chinese: "血糖是 90 毫克每分升。",
+    },
+    {
+      english: "The blood glucose is 90 mg/dL.",
+      chinese: "血糖是 90 mg／dL。",
+    },
+    {
+      english: "The irradiance is 100 W/m^2.",
+      chinese: "辐照度是 100 瓦每平方米。",
+    },
+    {
+      english: "The density is 1.2 g/cm^3.",
+      chinese: "密度是 1.2 克每立方厘米。",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm^-3.",
+      chinese: "载流子浓度是 10^15 每立方厘米。",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm⁻³.",
+      chinese: "载流子浓度是 10^15 每立方厘米。",
+    },
+    {
+      english: "Density is measured in kg/m^3 and dose in mg/m^2.",
+      chinese: "密度以千克每立方米计量，剂量以毫克每平方米计量。",
+    },
+  ];
+
+  for (let i = 0; i < validCompoundCases.length; i++) {
+    const { english, chinese } = validCompoundCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `cmp-ok-${i}`, text: english }],
+        [{ ids: [`cmp-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid compound/exponent translation for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Dropped denominators and 10x–1000x compound ratio unit errors must be flagged
+  const badCompoundCases = [
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克。",
+    },
+    {
+      english: "The concentration is 5 mg/L.",
+      chinese: "浓度是 5 毫克每毫升。",
+    },
+    {
+      english: "The concentration is 5 μg/mL.",
+      chinese: "浓度是 5 微克。",
+    },
+    {
+      english: "The concentration is 5 μg/mL.",
+      chinese: "浓度是 5 毫克每毫升。",
+    },
+    {
+      english: "The flow rate is 10 mL/min.",
+      chinese: "流速是 10 毫升。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 50 厘米。",
+    },
+    {
+      english: "The speed is 50 cm/s.",
+      chinese: "速度是 50 米每秒。",
+    },
+    {
+      english: "The speed is 20 mm/s.",
+      chinese: "速度是 20 厘米每秒。",
+    },
+    {
+      english: "The density is 1000 kg/m^3.",
+      chinese: "密度是 1000 千克。",
+    },
+    {
+      english: "The dose is 50 mg/m^2.",
+      chinese: "剂量是 50 毫克。",
+    },
+  ];
+
+  for (let i = 0; i < badCompoundCases.length; i++) {
+    const { english, chinese } = badCompoundCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cmp-bad-${i}`, text: english }],
+      [{ ids: [`cmp-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Denominator/negative exponents in translation must not mask dropped standalone numbers,
+  // and algebraic / fractional exponents must remain guarded
+  const exponentMaskGuardCases = [
+    {
+      english: "The density is 1000 kg/m^3 and the factor is 3.",
+      chinese: "密度是 1000 kg/m^3。",
+      reason: "kg/m^3 must not mask dropped standalone 3",
+    },
+    {
+      english: "The dose is 50 mg/m^2 and the count is 2.",
+      chinese: "剂量是 50 mg/m^2。",
+      reason: "mg/m^2 must not mask dropped standalone 2",
+    },
+    {
+      english: "The carrier concentration is 10^15 cm^-3 and the charge is -3.",
+      chinese: "载流子浓度是 10^15 cm^-3。",
+      reason: "cm^-3 must not mask dropped standalone -3",
+    },
+    {
+      english: "The density is 1000 kg/m^3 and the factor is 3.",
+      chinese: "密度是 1000 千克/米³。",
+      reason: "千克/米³ must not mask dropped standalone 3",
+    },
+    {
+      english: "Evaluate x/m^2 + 1.",
+      chinese: "计算 x 除以 m 加 1。",
+      reason: "algebraic x/m^2 must preserve its exponent 2",
+    },
+    {
+      english: "The density scales as 10 kg/m^3.5.",
+      chinese: "密度按 10 kg/m³ 缩放。",
+      reason: "fractional exponent kg/m^3.5 must not match kg/m^3",
+    },
+  ];
+
+  for (let i = 0; i < exponentMaskGuardCases.length; i++) {
+    const { english, chinese, reason } = exponentMaskGuardCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cmp-exp-mask-${i}`, text: english }],
+      [{ ids: [`cmp-exp-mask-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 4. Valid en-dash ranges, English source-range unit propagation, and Chinese scale-range propagation
+  const validRangeCases = [
+    {
+      english: "The accuracy is 10–20%.",
+      chinese: "准确率是 10–20%。",
+    },
+    {
+      english: "Take 0.25-0.5 mg daily.",
+      chinese: "每天服用 250 到 500 微克。",
+    },
+    {
+      english: "Take 0.25–0.5 mg daily.",
+      chinese: "每天服用 250–500 微克。",
+    },
+    {
+      english: "The score improved from 10 to 20%.",
+      chinese: "分数从 10% 提高到 20%。",
+    },
+    {
+      english: "The score is from 10 to 20%.",
+      chinese: "分数在百分之十到二十之间。",
+    },
+    {
+      english: "The velocity is between 10 and 20 cm/s.",
+      chinese: "速度在 0.1 到 0.2 米每秒之间。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是 1 到 2 万米。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是 1–2 万米。",
+    },
+    {
+      english: "The distance is 10 to 20 km.",
+      chinese: "距离是一到两万米。",
+    },
+    {
+      english: "The population is 10,000 to 20,000 people.",
+      chinese: "人口是 1 到 2 万人。",
+    },
+    {
+      english: "The altitude is 500 to 10,000 meters.",
+      chinese: "海拔是 500 到 1 万米。",
+    },
+    {
+      english: "The distance is 10,000 to 20,000 meters.",
+      chinese: "距离是 1万到2万米。",
+    },
+    {
+      english: "The distance is 1 to 2 km.",
+      chinese: "距离是 1 到 2 千米。",
+    },
+    {
+      english: "We have 5 samples and 10 mg of reagent.",
+      chinese: "我们有 5 个样本和 10 毫克试剂。",
+    },
+    {
+      english: "The temperature range is -20,000 to -10,000 meters.",
+      chinese: "温度范围是 -2 到 -1 万米。",
+    },
+    {
+      english: "The range is -20,000 to -10,000 meters.",
+      chinese: "范围是负 2 到负 1 万米。",
+    },
+    {
+      english: "The range is -20,000 to -10,000 meters.",
+      chinese: "范围是负二到负一万米。",
+    },
+    {
+      english: "The range is -10 to 20,000 meters.",
+      chinese: "范围是 -10 到 2 万米。",
+    },
+    {
+      english: "The distance is 1,000 to 2,000 meters.",
+      chinese: "距离是 1 千到 2 千米。",
+    },
+    {
+      english: "The distance is 1,000 to 2,000 meters.",
+      chinese: "距离是一千到两千米。",
+    },
+    {
+      english: "Assign group 1 to 50 mg.",
+      chinese: "将第 1 组分配为 50 毫克。",
+    },
+    {
+      english: "Set channel 1 to 5 kHz.",
+      chinese: "将通道 1 设置为 5 千赫兹。",
+    },
+  ];
+
+  for (let i = 0; i < validRangeCases.length; i++) {
+    const { english, chinese } = validRangeCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `rng-ok-${i}`, text: english }],
+        [{ ids: [`rng-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid range translation for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 5. Mismatched range units and scale errors must be flagged
+  const badRangeUnitCases = [
+    {
+      english: "Take 0.25-0.5 mg daily.",
+      chinese: "每天服用 0.25 克到 0.5 毫克。",
+    },
+    {
+      english: "The score improved from 10 to 20%.",
+      chinese: "分数是 10 米到 20%。",
+    },
+    {
+      english: "The distance is 1 to 2 km.",
+      chinese: "距离是 1 到 2 万米。",
+    },
+    {
+      english: "The range is -100,000 to 20,000 meters.",
+      chinese: "范围是 -10 到 2 万米。",
+    },
+    {
+      english: "The dose is 90 mg.",
+      chinese: "剂量是 90 mg／dL。",
+    },
+  ];
+
+  for (let i = 0; i < badRangeUnitCases.length; i++) {
+    const { english, chinese } = badRangeUnitCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `rng-bad-unit-${i}`, text: english }],
+      [{ ids: [`rng-bad-unit-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Propagated scale in Chinese range must not mask a dropped standalone unscaled number
+  const droppedUnscaled = checkTranslationFidelity(
+    [
+      {
+        id: "rng-drop-1",
+        text: "The count is 1 and the distance is 10,000 to 20,000 meters.",
+      },
+    ],
+    [{ ids: ["rng-drop-1"], translation: "距离是 1 到 2 万米。" }],
+  );
+  assert.ok(
+    droppedUnscaled.some((issue) => issue.code === "missing_numeric_token"),
+    "1 in 1 到 2 万米 must not mask a dropped standalone 1",
+  );
+});
+
+test("Fidelity check parses source fractions as rationals, accepts percent equivalents, and rejects inverted fractions", () => {
+  // 1. Valid source fraction translations (decimal, idiomatic half, Chinese fraction, literal fraction, percent)
+  const validFractionCases = [
+    { english: "Take 1/2 of the sample.", chinese: "取样本的一半。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的 0.5。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的 50%。" },
+    { english: "Take 1/2 of the sample.", chinese: "取样本的二分之一。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 0.75。" },
+    { english: "The ratio is 3/4.", chinese: "比例是四分之三。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 3/4。" },
+    { english: "The ratio is 3/4.", chinese: "比例是 75%。" },
+    { english: "Only 1/4 survived.", chinese: "只有 25% 存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有 25％ 存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有百分之二十五存活。" },
+    { english: "Only 1/4 survived.", chinese: "只有四分之一存活。" },
+    { english: "The slope is -3/4.", chinese: "斜率是负四分之三。" },
+    { english: "The slope is -3/4.", chinese: "斜率是 -0.75。" },
+    { english: "Wait 1/2 hour.", chinese: "等待半小时。" },
+    { english: "Wait 1/2 hour.", chinese: "等待 30 分钟。" },
+    { english: "Wait 1/2 hour.", chinese: "等待 1/2 小时。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 1/4 毫克。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 0.25 毫克。" },
+    // Combined fraction + range unit propagation (with #186)
+    { english: "Take 1/4-1/2 mg daily.", chinese: "每天服用 250 到 500 微克。" },
+    { english: "Take 1/4–1/2 mg daily.", chinese: "每天服用 1/4–1/2 毫克。" },
+    { english: "Wait from 1/2 to 1 hour.", chinese: "等待 30 到 60 分钟。" },
+    { english: "Wait from 1/2 to 1 hour.", chinese: "等待 1/2 到 1 小时。" },
+    { english: "The ratio is 1/4-1/2.", chinese: "比例是 25% 到 50%。" },
+    // Non-fraction guards: dates, compound units, and division by zero
+    { english: "The exam is on 12/27/2026.", chinese: "考试在 2026 年 12 月 27 日举行。" },
+    { english: "The speed is 10 m/s.", chinese: "速度是每秒 10 米。" },
+    { english: "Avoid computing 1/0.", chinese: "避免计算 1 除以 0。" },
+  ];
+
+  for (let i = 0; i < validFractionCases.length; i++) {
+    const { english, chinese } = validFractionCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `frac-ok-${i}`, text: english }],
+        [{ ids: [`frac-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid fraction case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Inverted fractions and bare un-percentaged equivalents must fail missing_numeric_token
+  const invalidFractionCases = [
+    {
+      english: "The ratio is 3/4.",
+      chinese: "比例是三分之四。",
+      reason: "inverted Chinese fraction 三分之四 (4/3) must not satisfy 3/4",
+    },
+    {
+      english: "The ratio is 3/4.",
+      chinese: "比例是 4/3。",
+      reason: "inverted Arabic fraction 4/3 must not satisfy 3/4",
+    },
+    {
+      english: "Only 1/4 survived.",
+      chinese: "只有 25 存活。",
+      reason: "bare 25 without % must not satisfy 1/4",
+    },
+    {
+      english: "Take 1/2 of the sample.",
+      chinese: "取样本的 50。",
+      reason: "bare 50 without % must not satisfy 1/2",
+    },
+  ];
+
+  for (let i = 0; i < invalidFractionCases.length; i++) {
+    const { english, chinese, reason } = invalidFractionCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `frac-bad-${i}`, text: english }],
+      [{ ids: [`frac-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Unit-bearing literal fraction with wrong unit or inverted value must fail unit_mismatch
+  const wrongUnitFractionCases = [
+    {
+      english: "Wait 1/2 hour.",
+      chinese: "等待 1/2 分钟。",
+      reason: "1/2 hour translated as 1/2 分钟 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 1/4 mg.",
+      chinese: "剂量是 1/4 克。",
+      reason: "1/4 mg translated as 1/4 克 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 3/4 mg.",
+      chinese: "剂量是 4/3 毫克。",
+      reason: "inverted 4/3 毫克 must fail unit_mismatch for 3/4 mg",
+    },
+    {
+      english: "Take 1/4-1/2 mg daily.",
+      chinese: "每天服用 1/4 克到 1/2 毫克。",
+      reason: "wrong lower unit in fraction range must fail unit_mismatch",
+    },
+  ];
+
+  for (let i = 0; i < wrongUnitFractionCases.length; i++) {
+    const { english, chinese, reason } = wrongUnitFractionCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `frac-unit-bad-${i}`, text: english }],
+      [{ ids: [`frac-unit-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
+test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only...but also, and zero-for-no-noun rules", () => {
+  // 1. STEM lexical compounds must not mask dropped predicate negations (7+ false negatives)
+  const droppedNegationStemCases = [
+    {
+      english: "Do not use nonlinear regression.",
+      chinese: "使用非线性回归。",
+    },
+    {
+      english: "Do not drop non-negative weights.",
+      chinese: "丢弃非负权重。",
+    },
+    {
+      english: "Do not divide by a non-zero constant.",
+      chinese: "除以非零常数。",
+    },
+    {
+      english: "Do not mix different solvents.",
+      chinese: "混合不同的溶剂。",
+    },
+    {
+      english: "Do not continuously update the weights.",
+      chinese: "不断更新权重。",
+    },
+    {
+      english: "Do not continuously update the weights.",
+      chinese: "不斷更新權重。",
+    },
+    {
+      english: "Do not enable lossless compression.",
+      chinese: "启用无损压缩。",
+    },
+    {
+      english: "Do not enable lossless compression.",
+      chinese: "啟用無損壓縮。",
+    },
+    {
+      english: "This does not prove the hypothesis.",
+      chinese: "这无疑证明了该假设。",
+    },
+    {
+      english: "This does not prove the hypothesis.",
+      chinese: "這無疑證明了該假設。",
+    },
+    {
+      english: "Do not ignore unknown variables.",
+      chinese: "忽略未知变量。",
+    },
+  ];
+
+  for (let i = 0; i < droppedNegationStemCases.length; i++) {
+    const { english, chinese } = droppedNegationStemCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `stem-neg-bad-${i}`, text: english }],
+      [{ ids: [`stem-neg-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "negation_polarity_loss"),
+      `expected negation_polarity_loss for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 2. Valid negated-adjective STEM translations and the 4 negation false-positive fixes must pass
+  const validNegationRefinementCases = [
+    // Negated adjectives translated into STEM modifiers
+    { english: "This problem is not linear.", chinese: "这个问题是非线性的。" },
+    { english: "The value is not negative.", chinese: "该值是非负的。" },
+    { english: "The determinant is not zero.", chinese: "行列式非零。" },
+    { english: "The cause is not yet known.", chinese: "原因未知。" },
+    { english: "These two distributions are not the same.", chinese: "这两个分布不同。" },
+    { english: "I do not agree with this assumption.", chinese: "我不同意这个假设。" },
+    // 毋 negation marker
+    { english: "Do not exceed 5 mg.", chinese: "请毋超过 5 毫克。" },
+    { english: "There is no doubt about this result.", chinese: "这一结果毋庸置疑。" },
+    // Chemical NO (nitric oxide)
+    {
+      english: "Nitric oxide (NO) is a signaling molecule.",
+      chinese: "一氧化氮是一种信号分子。",
+    },
+    {
+      english: "NO reacts with O2 to form NO2.",
+      chinese: "一氧化氮与氧气反应生成二氧化氮。",
+    },
+    {
+      english: "The concentration of NO increases during inflammation.",
+      chinese: "炎症期间一氧化氮的浓度会升高。",
+    },
+    {
+      english: "The catalyst reduces NO emissions.",
+      chinese: "该催化剂可减少一氧化氮排放。",
+    },
+    {
+      english: "NO binding to heme activates guanylate cyclase.",
+      chinese: "一氧化氮与血红素结合会激活鸟苷酸环化酶。",
+    },
+    {
+      english: "Endothelial NO production increases during exercise.",
+      chinese: "运动期间内皮一氧化氮生成增加。",
+    },
+    // not only ... but (also)
+    {
+      english: "This algorithm is not only fast, but also accurate.",
+      chinese: "这个算法既快又准确。",
+    },
+    {
+      english: "It not only reduces latency, but improves throughput.",
+      chinese: "它既降低了延迟，又提高了吞吐量。",
+    },
+    // no <noun> -> 为零 / 為零 / 为0 / 為0
+    { english: "There is no latency.", chinese: "延迟为零。" },
+    { english: "There is no latency.", chinese: "延遲為零。" },
+    { english: "There is no latency.", chinese: "延迟为0。" },
+    { english: "There is no latency.", chinese: "延遲為0。" },
+  ];
+
+  for (let i = 0; i < validNegationRefinementCases.length; i++) {
+    const { english, chinese } = validNegationRefinementCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `neg-ref-ok-${i}`, text: english }],
+        [{ ids: [`neg-ref-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid negation case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Guards: not zero -> 为零, emphatic non-chemical NO, and real negation inside not only...but also must fail
+  const negationGuardCases = [
+    {
+      english: "The latency is not zero.",
+      chinese: "延迟为零。",
+      reason: "not zero must not be satisfied by 为零",
+    },
+    {
+      english: "The value is not 0.",
+      chinese: "值为0。",
+      reason: "not 0 must not be satisfied by 为0",
+    },
+    {
+      english: "Do not set the latency to zero.",
+      chinese: "将延迟设为0。",
+      reason: "Do not ... zero (without no <noun>) must not be satisfied by 为0",
+    },
+    {
+      english: "There is NO solution.",
+      chinese: "存在解。",
+      reason: "emphatic non-chemical NO must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding under these conditions.",
+      chinese: "在这些条件下结合。",
+      reason: "emphatic uppercase NO before binding must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO production in winter.",
+      chinese: "冬季进行生产。",
+      reason: "emphatic uppercase NO before production must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO formation of gas.",
+      chinese: "有气体生成。",
+      reason: "emphatic uppercase NO before formation must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding in this nitric oxide pathway.",
+      chinese: "该一氧化氮通路中存在结合。",
+      reason: "emphatic 'There is NO binding' even in a chemistry sentence must trigger negation_polarity_loss",
+    },
+    {
+      english: "This engine produces NO emissions in the exhaust.",
+      chinese: "该发动机在尾气中产生排放。",
+      reason: "emphatic 'produces NO emissions' must trigger negation_polarity_loss",
+    },
+    {
+      english: "Nitric oxide has NO effect on this pathway.",
+      chinese: "一氧化氮对该通路有影响。",
+      reason: "emphatic NO in a chemistry sentence must still trigger negation_polarity_loss",
+    },
+    {
+      english: "It is not only fast, but also never fails.",
+      chinese: "它既快，又会成功。",
+      reason: "real negation 'never' inside not only...but also must still trigger negation_polarity_loss",
+    },
+  ];
+
+  for (let i = 0; i < negationGuardCases.length; i++) {
+    const { english, chinese, reason } = negationGuardCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `neg-guard-${i}`, text: english }],
+      [{ ids: [`neg-guard-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "negation_polarity_loss"),
       `${reason}: "${english}" -> "${chinese}"`,
     );
   }

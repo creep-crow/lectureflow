@@ -2741,3 +2741,349 @@ test("transcribeMediaChunks completes multi-chunk imports with _1 and -speaker_1
     { speaker: "-speaker_1", text: "Should be forwarded." },
   ]);
 });
+
+test("trimTurnOverlap trims multi-speaker overlaps sequentially, preserves single-speaker overlap, and falls back on speaker relabeling", async () => {
+  const { chunks } = await loadModules();
+  const { trimTurnOverlap } = chunks;
+
+  // 1. Speaker switch inside an overlap window
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Please check the dose." },
+        { speaker: "speaker_2", text: "Do not exceed" },
+      ],
+      [
+        { speaker: "speaker_1", text: "check the dose." },
+        { speaker: "speaker_2", text: "Do not exceed 0.25 mg." },
+      ],
+      "Please check the dose. Do not exceed",
+    ),
+    [{ speaker: "speaker_2", text: "0.25 mg." }],
+  );
+
+  // 2. Three-turn sequential overlap across speaker switches
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Check the protocol first." },
+        { speaker: "speaker_2", text: "Confirmed on chart." },
+        { speaker: "speaker_1", text: "Then administer" },
+      ],
+      [
+        { speaker: "speaker_1", text: "the protocol first." },
+        { speaker: "speaker_2", text: "Confirmed on chart." },
+        { speaker: "speaker_1", text: "Then administer slowly." },
+        { speaker: "speaker_2", text: "Understood." },
+      ],
+      "Check the protocol first. Confirmed on chart. Then administer",
+    ),
+    [
+      { speaker: "speaker_1", text: "slowly." },
+      { speaker: "speaker_2", text: "Understood." },
+    ],
+  );
+
+  // 3. Single-speaker partial overlap and full-turn suppression
+  assert.deepEqual(
+    trimTurnOverlap(
+      [{ speaker: "speaker_1", text: "Welcome to lecture one." }],
+      [
+        { speaker: "speaker_1", text: "lecture one. Let us begin." },
+        { speaker: "speaker_2", text: "Ready." },
+      ],
+      "Welcome to lecture one.",
+    ),
+    [
+      { speaker: "speaker_1", text: "Let us begin." },
+      { speaker: "speaker_2", text: "Ready." },
+    ],
+  );
+  assert.deepEqual(
+    trimTurnOverlap(
+      [{ speaker: "speaker_1", text: "Any questions so far?" }],
+      [
+        { speaker: "speaker_1", text: "questions so far?" },
+        { speaker: "speaker_2", text: "Yes, about the midterm." },
+      ],
+      "Any questions so far?",
+    ),
+    [{ speaker: "speaker_2", text: "Yes, about the midterm." }],
+  );
+
+  // 4. Speaker relabeling across chunks falls back to previousTranscript without dropping unrelated speech
+  assert.deepEqual(
+    trimTurnOverlap(
+      [{ speaker: "speaker_1", text: "Please check the dose carefully." }],
+      [
+        { speaker: "speaker_2", text: "the dose carefully. Next patient." },
+        { speaker: "speaker_3", text: "Ready to review." },
+      ],
+      "Please check the dose carefully.",
+    ),
+    [
+      { speaker: "speaker_2", text: "Next patient." },
+      { speaker: "speaker_3", text: "Ready to review." },
+    ],
+  );
+
+  // 5. Empty previousTurns falls back to previousTranscript
+  assert.deepEqual(
+    trimTurnOverlap(
+      [],
+      [{ speaker: "speaker_1", text: "the dose carefully. Next step." }],
+      "Please check the dose carefully.",
+    ),
+    [{ speaker: "speaker_1", text: "Next step." }],
+  );
+
+  // 6. Stops advancing when subsequent turn fails to match or has incompatible speaker
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Please check the dose." },
+        { speaker: "speaker_2", text: "Do not exceed" },
+      ],
+      [
+        { speaker: "speaker_1", text: "check the dose." },
+        { speaker: "speaker_3", text: "Unrelated interruption." },
+      ],
+      "Please check the dose. Do not exceed",
+    ),
+    [{ speaker: "speaker_3", text: "Unrelated interruption." }],
+  );
+
+  // 7. All turns trimmed completely to empty
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Please check the dose." },
+        { speaker: "speaker_2", text: "Do not exceed" },
+      ],
+      [
+        { speaker: "speaker_1", text: "check the dose." },
+        { speaker: "speaker_2", text: "Do not exceed" },
+      ],
+      "Please check the dose. Do not exceed",
+    ),
+    [],
+  );
+});
+
+test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep refinementWindow contiguous, handle relabel fallback, and reset on silence", async () => {
+  const { chunks, media, fast } = await loadModules();
+  const { GeminiChunks } = chunks;
+
+  // Part 1: GeminiChunks live recording with speaker switch inside overlap window
+  let micCb = null;
+  const fakeMic = {
+    setCallbacks(cb) {
+      micCb = cb;
+    },
+    async flush() {},
+    async release() {},
+    getActiveDeviceId() {
+      return "";
+    },
+  };
+
+  const liveEmitted = [];
+  const liveSeenPrevTranscripts = [];
+  let liveCall = 0;
+  const recorder = new GeminiChunks(
+    {
+      transcribe: async (_audio, prevTranscript) => {
+        liveSeenPrevTranscripts.push(prevTranscript);
+        liveCall++;
+        if (liveCall === 1) {
+          return {
+            text: "Please check the dose. Do not exceed",
+            turns: [
+              { speaker: "speaker_1", text: "Please check the dose." },
+              { speaker: "speaker_2", text: "Do not exceed" },
+            ],
+          };
+        }
+        if (liveCall === 2) {
+          return {
+            text: "check the dose. Do not exceed 0.25 mg.",
+            turns: [
+              { speaker: "speaker_1", text: "check the dose." },
+              { speaker: "speaker_2", text: "Do not exceed 0.25 mg." },
+            ],
+          };
+        }
+        if (liveCall === 3) {
+          // Empty/silence chunk resets overlapAnchor and lastTurns while keeping lastTranscript
+          return { text: "", turns: [] };
+        }
+        if (liveCall === 4) {
+          // Chunk 4 starts with chunk 2's trailing phrase ("0.25 mg.") after silence;
+          // neither stale lastTurns nor stale overlapAnchor may trim it.
+          return {
+            text: "0.25 mg. New follow-up.",
+            turns: [
+              { speaker: "speaker_2", text: "0.25 mg. New follow-up." },
+            ],
+          };
+        }
+        if (liveCall === 5) {
+          // Chunk 5 is fully trimmed by chunk 4's overlap, which must also clear overlapAnchor and lastTurns
+          return {
+            text: "New follow-up.",
+            turns: [
+              { speaker: "speaker_2", text: "New follow-up." },
+            ],
+          };
+        }
+        // Chunk 6 repeats chunk 4's trailing phrase after the all-trimmed chunk 5; must not be trimmed
+        return {
+          text: "New follow-up. Final check.",
+          turns: [
+            { speaker: "speaker_2", text: "New follow-up. Final check." },
+          ],
+        };
+      },
+      onFinal: (text, _at, speaker) => liveEmitted.push({ text, speaker }),
+      onInterim: () => {},
+      onState: () => {},
+      onLevel: () => {},
+      onError: () => {},
+    },
+    { maxAttempts: 1, coalesce: false, overlapMs: 500 },
+  );
+
+  recorder.startWithMic(fakeMic);
+  const speechFrame = new Uint8Array(32000);
+  const feedForcedChunk = () => {
+    for (let f = 0; f < 6; f++) {
+      micCb.onFrame(speechFrame, 0.5, 0.2);
+    }
+  };
+  for (let n = 0; n < 6; n++) {
+    feedForcedChunk();
+  }
+  await recorder.stop();
+
+  assert.deepEqual(liveEmitted, [
+    { speaker: "speaker_1", text: "Please check the dose." },
+    { speaker: "speaker_2", text: "Do not exceed" },
+    { speaker: "speaker_2", text: "0.25 mg." },
+    { speaker: "speaker_2", text: "0.25 mg. New follow-up." },
+    { speaker: "speaker_2", text: "New follow-up. Final check." },
+  ]);
+  // Prompt context (lastTranscript) is still preserved across silence and all-trimmed chunks
+  assert.match(liveSeenPrevTranscripts[3] ?? "", /0\.25 mg\./);
+  assert.match(liveSeenPrevTranscripts[5] ?? "", /New follow-up\./);
+
+  // Verify refinementWindow keeps speaker_2 fragments contiguous for semantic regrouping
+  const liveSegments = liveEmitted.slice(0, 3).map((item, idx) => ({
+    id: `live-${idx + 1}`,
+    offset_ms: idx * 2000,
+    english: item.text,
+    chinese: `译文${idx + 1}`,
+    translation_group: [],
+    speaker: item.speaker,
+  }));
+  const liveWin = fast.refinementWindow(
+    liveSegments,
+    new Set(["live-2", "live-3"]),
+  );
+  assert.ok(liveWin);
+  assert.deepEqual(
+    liveWin.fragments.map((f) => f.id),
+    ["live-2", "live-3"],
+  );
+
+  // Part 2: transcribeMediaChunks with multi-speaker overlap, speaker-relabel fallback, and silence reset
+  const pcm = new Uint8Array(3200);
+  const importChunks = [
+    { index: 0, total: 5, startSample: 0, endSample: 1600, offsetMs: 0, hasOverlap: false, pcm },
+    { index: 1, total: 5, startSample: 1600, endSample: 3200, offsetMs: 17000, hasOverlap: true, pcm },
+    { index: 2, total: 5, startSample: 3200, endSample: 4800, offsetMs: 34000, hasOverlap: true, pcm },
+    { index: 3, total: 5, startSample: 4800, endSample: 6400, offsetMs: 51000, hasOverlap: true, pcm },
+    { index: 4, total: 5, startSample: 6400, endSample: 8000, offsetMs: 68000, hasOverlap: true, pcm },
+  ];
+  const importEmitted = [];
+  let importCall = 0;
+  await media.transcribeMediaChunks({
+    chunks: importChunks,
+    transcribe: async () => {
+      importCall++;
+      if (importCall === 1) {
+        return {
+          text: "Please check the dose. Do not exceed",
+          turns: [
+            { speaker: "speaker_1", text: "Please check the dose." },
+            { speaker: "speaker_2", text: "Do not exceed" },
+          ],
+        };
+      }
+      if (importCall === 2) {
+        // Speaker switch inside overlap window
+        return {
+          text: "check the dose. Do not exceed 0.25 mg.",
+          turns: [
+            { speaker: "speaker_1", text: "check the dose." },
+            { speaker: "speaker_2", text: "Do not exceed 0.25 mg." },
+          ],
+        };
+      }
+      if (importCall === 3) {
+        // Speaker relabeling fallback (speaker_2 relabeled to speaker_3)
+        return {
+          text: "exceed 0.25 mg. Monitor closely.",
+          turns: [
+            { speaker: "speaker_3", text: "exceed 0.25 mg. Monitor closely." },
+          ],
+        };
+      }
+      if (importCall === 4) {
+        // Silence resets overlapAnchor and overlapAnchorTurns
+        return { text: "", turns: [] };
+      }
+      // After silence, repeated words must not be trimmed
+      return {
+        text: "Monitor closely. Final note.",
+        turns: [{ speaker: "speaker_3", text: "Monitor closely. Final note." }],
+      };
+    },
+    onChunkTranscript: (result) => importEmitted.push(result),
+  });
+
+  assert.equal(importEmitted.length, 4);
+  assert.deepEqual(importEmitted[0].turns, [
+    { speaker: "speaker_1", text: "Please check the dose." },
+    { speaker: "speaker_2", text: "Do not exceed" },
+  ]);
+  assert.deepEqual(importEmitted[1].turns, [
+    { speaker: "speaker_2", text: "0.25 mg." },
+  ]);
+  assert.equal(importEmitted[1].text, "0.25 mg.");
+  assert.deepEqual(importEmitted[2].turns, [
+    { speaker: "speaker_3", text: "Monitor closely." },
+  ]);
+  assert.deepEqual(importEmitted[3].turns, [
+    { speaker: "speaker_3", text: "Monitor closely. Final note." },
+  ]);
+
+  // Verify refinementWindow keeps speaker_2 fragments from chunks 1 & 2 contiguous
+  const importTurns = [...importEmitted[0].turns, ...importEmitted[1].turns];
+  const importSegments = importTurns.map((turn, idx) => ({
+    id: `m-${idx + 1}`,
+    offset_ms: idx * 2000,
+    english: turn.text,
+    chinese: `导入译文${idx + 1}`,
+    translation_group: [],
+    speaker: turn.speaker,
+  }));
+  const importWin = fast.refinementWindow(
+    importSegments,
+    new Set(["m-2", "m-3"]),
+  );
+  assert.ok(importWin);
+  assert.deepEqual(
+    importWin.fragments.map((f) => f.id),
+    ["m-2", "m-3"],
+  );
+});

@@ -53,6 +53,7 @@ const {
   clampSegmentOffset,
   drainSaves,
   flushSegmentBatch,
+  quarantineQueuedSegment,
 } = await import(saveQueueUrl);
 
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
@@ -1836,7 +1837,11 @@ test("quarantinePendingForClassroom atomically moves only the target classroom p
   );
   const failedTxs = fakeIdb.transactions.slice(txStart);
   assert.equal(failedTxs.length, 1);
-  assert.deepEqual(failedTxs[0].storeNames, ["pending", "quarantine"]);
+  assert.deepEqual(failedTxs[0].storeNames, [
+    "pending",
+    "quarantine",
+    "pending_speaker",
+  ]);
   assert.equal(failedTxs[0].status, "aborted");
   assert.equal((await journal1.listPendingForClassroom("cls-del")).length, 2);
   assert.equal((await journal1.listQuarantinedForClassroom("cls-del")).length, 0);
@@ -5609,4 +5614,1034 @@ test("hooks/use-classroom.ts onAckBatch guards ackPendingBatch and fallback ackP
   assert.deepEqual(attemptedIds, ["seg-1", "seg-2", "seg-3"]);
   assert.deepEqual(ackedIds, ["seg-2", "seg-3"]);
 });
+
+test("deleteQuarantined honors optional expectedSourceVersion guard in both IndexedDB and memory fallback modes", async () => {
+  const blockedIdb = {
+    open() {
+      throw new Error("SecurityError: IndexedDB is disabled");
+    },
+  };
+
+  for (const [mode, createJournal] of [
+    ["indexeddb", () => createSegmentJournal(createFakeIndexedDB())],
+    ["memory", () => createSegmentJournal(blockedIdb)],
+  ]) {
+    const journal = createJournal();
+    const classroomId = `cls-del-guard-${mode}`;
+    const segId = "seg-guard-1";
+    const key = journalKey(classroomId, segId);
+
+    // 1. Quarantine v1 (stores sourceVersion: 1)
+    await journal.putPending({
+      key,
+      classroomId,
+      segment: { id: segId, offset_ms: 1000, english: "Draft v1", chinese: "" },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    });
+    const movedV1 = await journal.quarantinePending(
+      {
+        key,
+        classroomId,
+        segment: {
+          id: segId,
+          offset_ms: 1000,
+          english: "Draft v1",
+          chinese: "",
+        },
+        status: 422,
+        reason: "v1 invalid",
+        quarantinedAt: 110,
+      },
+      1,
+    );
+    assert.equal(movedV1, true, `${mode}: v1 should quarantine`);
+
+    // Mismatched expectedSourceVersion must NOT delete v1
+    await journal.deleteQuarantined(classroomId, segId, 2);
+    let rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: mismatched expectedSourceVersion must preserve row`,
+    );
+    assert.equal(rows[0].sourceVersion, 1);
+
+    // Matching expectedSourceVersion deletes v1
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: matching expectedSourceVersion must delete row`,
+    );
+
+    // 2. Newer quarantine v2 must survive stale deleteQuarantined(..., 1)
+    await journal.putPending({
+      key,
+      classroomId,
+      segment: {
+        id: segId,
+        offset_ms: 1000,
+        english: "Draft v2",
+        chinese: "版本二",
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    });
+    const movedV2 = await journal.quarantinePending(
+      {
+        key,
+        classroomId,
+        segment: {
+          id: segId,
+          offset_ms: 1000,
+          english: "Draft v2",
+          chinese: "版本二",
+        },
+        status: 422,
+        reason: "v2 invalid",
+        quarantinedAt: 210,
+      },
+      2,
+    );
+    assert.equal(movedV2, true, `${mode}: v2 should quarantine`);
+
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: stale expectedSourceVersion=1 must not delete sourceVersion=2`,
+    );
+    assert.equal(rows[0].sourceVersion, 2);
+    assert.equal(rows[0].segment.english, "Draft v2");
+
+    // 3. Omitting expectedSourceVersion deletes unconditionally
+    await journal.deleteQuarantined(classroomId, segId);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: omitted expectedSourceVersion must delete unconditionally`,
+    );
+
+    // 4. Legacy quarantine row with sourceVersion === undefined is preserved when
+    // expectedSourceVersion is specified, and deleted when omitted.
+    await journal.putQuarantined({
+      key,
+      classroomId,
+      segment: {
+        id: segId,
+        offset_ms: 1000,
+        english: "Legacy without sourceVersion",
+        chinese: "",
+      },
+      status: 422,
+      reason: "legacy quarantine",
+      quarantinedAt: 300,
+    });
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: legacy row with sourceVersion === undefined must be preserved when expectedSourceVersion is specified`,
+    );
+    assert.equal(rows[0].sourceVersion, undefined);
+
+    await journal.deleteQuarantined(classroomId, segId);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: legacy row must be deleted when expectedSourceVersion is omitted`,
+    );
+
+    journal.close();
+  }
+});
+
+test("Concurrent enqueue during in-flight quarantinePending removes superseded quarantine, skips UI alert, and lets v2 save cleanly", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const classroomId = "cls-race-superseded";
+  const segId = "seg-race-1";
+
+  const v1Seg = {
+    id: segId,
+    offset_ms: 1000,
+    english: "Stale v1 bad payload",
+    chinese: "",
+  };
+  const v2Seg = {
+    id: segId,
+    offset_ms: 1000,
+    english: "Fresh v2 valid payload",
+    chinese: "版本二译文",
+  };
+
+  const queue = new Map();
+  let quarantinedUI = [];
+  let syncQueueCalls = 0;
+
+  const enqueue = (cid, segment, version, seq) => {
+    const k = journalKey(cid, segment.id);
+    queue.set(segment.id, { classroomId: cid, segment, version, seq });
+    if (quarantinedUI.some((q) => q.key === k)) {
+      quarantinedUI = quarantinedUI.filter((q) => q.key !== k);
+      void journal.deleteQuarantined(cid, segment.id).catch(() => undefined);
+    }
+    syncQueueCalls += 1;
+    void journal
+      .putPending({
+        key: k,
+        classroomId: cid,
+        segment,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      })
+      .catch(() => undefined);
+  };
+
+  enqueue(classroomId, v1Seg, 1, 1);
+  // Ensure v1 putPending settles before flush starts
+  await journal.listAllPending();
+
+  // Wrap quarantinePending so we can deterministically trigger enqueue(v2)
+  // while journal.quarantinePending(v1) is in flight (after IDB write finishes,
+  // before onQuarantine resumes).
+  let releaseQuarantinePending;
+  const quarantineInFlight = new Promise((resolve) => {
+    releaseQuarantinePending = resolve;
+  });
+  let markQuarantineEntered;
+  const quarantineEntered = new Promise((resolve) => {
+    markQuarantineEntered = resolve;
+  });
+
+  const wrappedJournal = {
+    ...journal,
+    quarantinePending: async (entry, expectedVersion) => {
+      const moved = await journal.quarantinePending(entry, expectedVersion);
+      markQuarantineEntered();
+      await quarantineInFlight;
+      return moved;
+    },
+  };
+
+  // Exercise the shared production helper directly
+  const makeOnQuarantine = (activeJournal, onWarn) => (
+    item,
+    statusCode,
+    reason,
+  ) =>
+    quarantineQueuedSegment({
+      queue,
+      item,
+      statusCode,
+      reason,
+      key: journalKey(item.classroomId, item.segment.id),
+      quarantinePending: (entry, expectedVersion) =>
+        activeJournal.quarantinePending(entry, expectedVersion),
+      deleteQuarantined: (cid, segmentId, expectedVersion) =>
+        activeJournal.deleteQuarantined(cid, segmentId, expectedVersion),
+      onCommitted: (entry) => {
+        quarantinedUI = [
+          ...quarantinedUI.filter((q) => q.key !== entry.key),
+          entry,
+        ];
+      },
+      onSyncQueue: () => {
+        syncQueueCalls += 1;
+      },
+      onCleanupError: onWarn,
+    });
+
+  const savedOnServer = [];
+  const flush1Promise = flushSegmentBatch({
+    queue,
+    postBatch: async (_cid, batch) => {
+      if (batch.some((s) => s.english === v1Seg.english)) {
+        throw new ApiError(422, "Invalid v1 payload");
+      }
+      savedOnServer.push(...batch);
+    },
+    onAck: async (item) => {
+      await journal.ackPending(item.classroomId, item.segment.id, item.version);
+      if (queue.get(item.segment.id)?.version === item.version) {
+        queue.delete(item.segment.id);
+      }
+    },
+    onQuarantine: makeOnQuarantine(wrappedJournal),
+  });
+
+  // Wait until v1 is quarantined in IDB, then enqueue v2 before onQuarantine resumes
+  await quarantineEntered;
+  enqueue(classroomId, v2Seg, 2, 1);
+  releaseQuarantinePending();
+
+  const flush1 = await flush1Promise;
+  assert.equal(flush1.ok, true);
+  assert.equal(flush1.quarantinedCount, 0);
+  assert.equal(flush1.pauseSync, false);
+  assert.equal(quarantinedUI.length, 0);
+  assert.equal(queue.get(segId)?.version, 2);
+  assert.deepEqual(await journal.listAllQuarantined(), []);
+
+  // Second flush saves v2 cleanly
+  const flush2 = await flushSegmentBatch({
+    queue,
+    postBatch: async (_cid, batch) => {
+      savedOnServer.push(...batch);
+    },
+    onAck: async (item) => {
+      await journal.ackPending(item.classroomId, item.segment.id, item.version);
+      if (queue.get(item.segment.id)?.version === item.version) {
+        queue.delete(item.segment.id);
+      }
+    },
+    onQuarantine: makeOnQuarantine(journal),
+  });
+
+  assert.equal(flush2.ok, true);
+  assert.equal(flush2.quarantinedCount, 0);
+  assert.equal(queue.size, 0);
+  assert.equal(quarantinedUI.length, 0);
+  assert.deepEqual(await journal.listAllPending(), []);
+  assert.deepEqual(await journal.listAllQuarantined(), []);
+  assert.deepEqual(
+    savedOnServer.map((s) => [s.id, s.english, s.chinese]),
+    [[segId, v2Seg.english, v2Seg.chinese]],
+  );
+
+  // Edge case: if deleteQuarantined throws during superseded cleanup,
+  // log warning, keep stale entry out of UI state, and still return "superseded".
+  const warnings = [];
+  const segId2 = "seg-race-2";
+  queue.set(segId2, {
+    classroomId,
+    segment: { id: segId2, offset_ms: 2000, english: "Old v1", chinese: "" },
+    version: 1,
+    seq: 2,
+  });
+  const throwingJournal = {
+    quarantinePending: async () => {
+      // Simulate concurrent classroom switch / newer version arriving during await
+      queue.set(segId2, {
+        classroomId: "cls-other",
+        segment: {
+          id: segId2,
+          offset_ms: 2000,
+          english: "Other classroom",
+          chinese: "",
+        },
+        version: 1,
+        seq: 3,
+      });
+      return true;
+    },
+    deleteQuarantined: async () => {
+      throw new Error("Simulated IDB delete failure");
+    },
+  };
+  const syncBefore = syncQueueCalls;
+  const onQ = makeOnQuarantine(throwingJournal, (err) => warnings.push(err));
+  const outcome = await onQ(
+    {
+      classroomId,
+      segment: { id: segId2, offset_ms: 2000, english: "Old v1", chinese: "" },
+      version: 1,
+      seq: 2,
+    },
+    400,
+    "Bad request",
+  );
+  assert.equal(outcome, "superseded");
+  assert.equal(warnings.length, 1);
+  assert.equal(quarantinedUI.length, 0);
+  assert.equal(syncQueueCalls, syncBefore + 1);
+  assert.equal(queue.get(segId2)?.classroomId, "cls-other");
+
+  // Source wiring check on hooks/use-classroom.ts
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    hookSource,
+    /onQuarantine:\s*\(item,\s*statusCode,\s*reason\)\s*=>\s*quarantineQueuedSegment\(\{/,
+  );
+
+  journal.close();
+});
+
+test("SegmentJournal recovers from transient AbortError in listAllPending and backfills dirty pending segments and speaker edits across reload", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 10_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  // Pre-fault durable write
+  await journal.putPending({
+    key: journalKey("cls-abort", "seg-pre"),
+    classroomId: "cls-abort",
+    segment: { id: "seg-pre", offset_ms: 1000, english: "Before fault", chinese: "故障前" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Inject one transient AbortError on listAllPending
+  const abortErr = new Error("Transaction aborted by browser");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("pending", "getAll", abortErr);
+
+  const fallbackRows = await journal.listAllPending();
+  assert.equal(fallbackRows.length, 1);
+  assert.equal(fallbackRows[0].segment.id, "seg-pre");
+
+  // During cooldown, isDurable() is false and factory.open is not called
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Writes during degraded cooldown stay in memory and are tracked as dirty
+  now += 500;
+  await journal.putPending({
+    key: journalKey("cls-abort", "seg-during"),
+    classroomId: "cls-abort",
+    segment: { id: "seg-during", offset_ms: 2000, english: "During fault", chinese: "故障中" },
+    version: 1,
+    seq: 2,
+    updatedAt: now,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-abort", "seg-during"),
+    classroomId: "cls-abort",
+    anchorId: "seg-during",
+    targetIds: ["seg-during"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: now,
+  });
+  assert.equal(fakeIdb.openCount, 1);
+  assert.equal((await journal.listPendingForClassroom("cls-abort")).length, 2);
+  assert.equal((await journal.listPendingSpeakersForClassroom("cls-abort")).length, 1);
+
+  // Advance clock past 1s cooldown: next operation reopens IDB and backfills dirty entries
+  now += 600;
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 2);
+
+  // Post-fault durable write
+  await journal.putPending({
+    key: journalKey("cls-abort", "seg-post"),
+    classroomId: "cls-abort",
+    segment: { id: "seg-post", offset_ms: 3000, english: "After fault", chinese: "故障后" },
+    version: 1,
+    seq: 3,
+    updatedAt: now,
+  });
+  journal.close();
+
+  // Simulated full page reload: all pre-, during-, and post-fault writes survived in IDB
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.equal(await reloaded.isDurable(), true);
+  const persistedPending = await reloaded.listPendingForClassroom("cls-abort");
+  assert.deepEqual(
+    persistedPending.map((r) => r.segment.id),
+    ["seg-pre", "seg-during", "seg-post"],
+  );
+  const persistedSpeakers = await reloaded.listPendingSpeakersForClassroom("cls-abort");
+  assert.equal(persistedSpeakers.length, 1);
+  assert.equal(persistedSpeakers[0].anchorId, "seg-during");
+  assert.equal(persistedSpeakers[0].speaker, "speaker_2");
+  reloaded.close();
+});
+
+test("SegmentJournal recovers from two consecutive InvalidStateError faults in listPendingForClassroom and preserves version/token guards on backfill", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 20_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  await journal.putPending({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Original", chinese: "原始" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_1",
+    token: 1,
+    updatedAt: now,
+  });
+
+  // Trigger two consecutive InvalidStateError faults on listPendingForClassroom
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "preclosed" });
+
+  const fallbackList = await journal.listPendingForClassroom("cls-inv");
+  assert.equal(fallbackList.length, 1);
+  assert.equal(fakeIdb.openCount, 2);
+  // In cooldown now, NOT permanently disabled
+  assert.equal(await journal.isDurable(), false);
+
+  // Write dirty entries in degraded mode:
+  // - seg-1 at version 2 (will be superseded by another tab writing version 5 to disk)
+  // - seg-2 at version 1 (new entry that must be backfilled)
+  // - speaker edit at token 2 (will be superseded by another tab writing token 5 to disk)
+  // - speaker edit for seg-2 at token 1 (must be backfilled)
+  now += 200;
+  await journal.putPending({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Stale degraded", chinese: "旧降级" },
+    version: 2,
+    seq: 99,
+    updatedAt: now,
+  });
+  await journal.putPending({
+    key: journalKey("cls-inv", "seg-2"),
+    classroomId: "cls-inv",
+    segment: { id: "seg-2", offset_ms: 2000, english: "New degraded", chinese: "新降级" },
+    version: 1,
+    seq: 2,
+    updatedAt: now,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_stale",
+    token: 2,
+    updatedAt: now,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-inv", "seg-2"),
+    classroomId: "cls-inv",
+    anchorId: "seg-2",
+    targetIds: ["seg-2"],
+    speaker: "speaker_new",
+    token: 1,
+    updatedAt: now,
+  });
+
+  // Simulate another tab writing newer version (5) and newer token (5) directly to disk
+  const otherTab = createSegmentJournal(fakeIdb);
+  await otherTab.putPending({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Newer disk", chinese: "磁盘更新" },
+    version: 5,
+    seq: 1,
+    updatedAt: now + 50,
+  });
+  await otherTab.putPendingSpeaker({
+    key: journalKey("cls-inv", "seg-1"),
+    classroomId: "cls-inv",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_disk_newer",
+    token: 5,
+    updatedAt: now + 50,
+  });
+  otherTab.close();
+
+  // Expire cooldown: journal reopens and reconciles dirty memory entries without overwriting newer disk entries
+  now += 1_000;
+  const recoveredPending = await journal.listPendingForClassroom("cls-inv");
+  assert.equal(await journal.isDurable(), true);
+  assert.deepEqual(
+    recoveredPending.map((r) => [r.segment.id, r.version, r.segment.english]),
+    [
+      ["seg-1", 5, "Newer disk"],
+      ["seg-2", 1, "New degraded"],
+    ],
+  );
+  journal.close();
+
+  // Verify after full reload
+  const reloaded = createSegmentJournal(fakeIdb);
+  const reloadedPending = await reloaded.listPendingForClassroom("cls-inv");
+  assert.deepEqual(
+    reloadedPending.map((r) => [r.segment.id, r.version, r.segment.english]),
+    [
+      ["seg-1", 5, "Newer disk"],
+      ["seg-2", 1, "New degraded"],
+    ],
+  );
+  const reloadedSpeakers = await reloaded.listPendingSpeakersForClassroom("cls-inv");
+  assert.deepEqual(
+    reloadedSpeakers.map((r) => [r.anchorId, r.token, r.speaker]),
+    [
+      ["seg-2", 1, "speaker_new"],
+      ["seg-1", 5, "speaker_disk_newer"],
+    ],
+  );
+  reloaded.close();
+});
+
+test("SegmentJournal handles transient UnknownError in openDb with bounded exponential backoff and backfills after recovery", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 30_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  const makeUnknownErr = () => {
+    const err = new Error("Internal I/O error");
+    err.name = "UnknownError";
+    return err;
+  };
+
+  // Queue 5 consecutive UnknownError open failures to test exponential backoff capping (1s, 2s, 4s, 8s, 10s)
+  for (let i = 0; i < 5; i += 1) {
+    fakeIdb.queueOpenBehavior({ type: "error", error: makeUnknownErr() });
+  }
+
+  // Failure 1 -> cooldown 1000ms
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Buffer writes during cooldown
+  await journal.putPending({
+    key: journalKey("cls-unk", "seg-1"),
+    classroomId: "cls-unk",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Buffered", chinese: "缓冲" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-unk", "seg-1"),
+    classroomId: "cls-unk",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_4",
+    token: 1,
+    updatedAt: now,
+  });
+  // Still inside 1s cooldown -> no additional factory.open calls
+  now += 999;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // At +1000ms -> Failure 2 -> cooldown 2000ms
+  now += 1;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 2);
+  now += 1_999;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 2);
+
+  // At +2000ms -> Failure 3 -> cooldown 4000ms
+  now += 1;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 3);
+  now += 3_999;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 3);
+
+  // At +4000ms -> Failure 4 -> cooldown 8000ms
+  now += 1;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 4);
+  now += 7_999;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 4);
+
+  // At +8000ms -> Failure 5 -> cooldown capped at 10000ms
+  now += 1;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 5);
+  now += 9_999;
+  assert.equal(await journal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 5);
+
+  // At +10000ms -> openDb succeeds, resets backoff, and backfills buffered entries
+  now += 1;
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 6);
+  journal.close();
+
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom("cls-unk")).map((r) => r.segment.id),
+    ["seg-1"],
+  );
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom("cls-unk")).map((r) => r.speaker),
+    ["speaker_4"],
+  );
+  reloaded.close();
+});
+
+test("SegmentJournal latches permanent fallback on missing indexedDB and SecurityError without repeated reopen attempts", async () => {
+  // 1. Missing IDBFactory
+  const nullJournal = createSegmentJournal(null);
+  assert.equal(await nullJournal.isDurable(), false);
+  await nullJournal.putPending({
+    key: journalKey("cls-null", "seg-1"),
+    classroomId: "cls-null",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Mem", chinese: "内存" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  assert.equal((await nullJournal.listPendingForClassroom("cls-null")).length, 1);
+  nullJournal.close();
+
+  // 2. SecurityError via request.onerror
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 40_000;
+  const secErr = new Error("The operation is insecure.");
+  secErr.name = "SecurityError";
+  fakeIdb.queueOpenBehavior({ type: "error", error: secErr });
+
+  const secJournal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+  assert.equal(await secJournal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Even long after cooldown would have expired, no reopen attempt is made
+  now += 60_000;
+  await secJournal.putPending({
+    key: journalKey("cls-sec", "seg-1"),
+    classroomId: "cls-sec",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Denied", chinese: "拒绝" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  assert.equal(await secJournal.isDurable(), false);
+  assert.equal(fakeIdb.openCount, 1);
+  assert.equal((await secJournal.listPendingForClassroom("cls-sec")).length, 1);
+  secJournal.close();
+
+  // 3. Synchronous SecurityError thrown by factory.open()
+  let syncOpens = 0;
+  const throwingFactory = {
+    open() {
+      syncOpens += 1;
+      const err = new Error("Access denied");
+      err.name = "SecurityError";
+      throw err;
+    },
+  };
+  const syncSecJournal = createSegmentJournal(throwingFactory, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+  });
+  assert.equal(await syncSecJournal.isDurable(), false);
+  assert.equal(syncOpens, 1);
+  now += 60_000;
+  assert.equal(await syncSecJournal.isDurable(), false);
+  assert.equal(syncOpens, 1);
+  syncSecJournal.close();
+
+  // 4. VersionError via request.onerror also latches permanent fallback without reopen loops
+  const verIdb = createClosableFakeIndexedDB();
+  const verErr = new Error("The requested version is less than the existing version.");
+  verErr.name = "VersionError";
+  verIdb.queueOpenBehavior({ type: "error", error: verErr });
+  const verJournal = createSegmentJournal(verIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+  assert.equal(await verJournal.isDurable(), false);
+  assert.equal(verIdb.openCount, 1);
+  now += 60_000;
+  assert.equal(await verJournal.isDurable(), false);
+  assert.equal(verIdb.openCount, 1);
+  verJournal.close();
+});
+
+test("SegmentJournal preserves dirty memory reads and reports isDurable() === false when backfill hits QuotaExceededError, then recovers after cooldown", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 50_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  // Persist initial entry to IDB
+  await journal.putPending({
+    key: journalKey("cls-quota", "seg-1"),
+    classroomId: "cls-quota",
+    segment: { id: "seg-1", offset_ms: 1000, english: "On disk", chinese: "磁盘" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  assert.equal(await journal.isDurable(), true);
+
+  // Trigger transient AbortError to enter degraded cooldown
+  const abortErr = new Error("Transaction aborted");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("pending", "getAll", abortErr);
+  const degradedList = await journal.listAllPending();
+  assert.equal(degradedList.length, 1);
+  assert.equal(await journal.isDurable(), false);
+
+  // Perform dirty mutations during degraded cooldown
+  await journal.putPending({
+    key: journalKey("cls-quota", "seg-2"),
+    classroomId: "cls-quota",
+    segment: { id: "seg-2", offset_ms: 2000, english: "Dirty pending", chinese: "脏内存" },
+    version: 1,
+    seq: 2,
+    updatedAt: now + 10,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-quota", "seg-2"),
+    classroomId: "cls-quota",
+    anchorId: "seg-2",
+    targetIds: ["seg-2"],
+    speaker: "speaker_quota",
+    token: 1,
+    updatedAt: now + 10,
+  });
+
+  // Advance past cooldown, but fail the backfill transaction with QuotaExceededError
+  now += 1_000;
+  const quotaErr = new Error("Storage quota exceeded");
+  quotaErr.name = "QuotaExceededError";
+  fakeIdb.failNext("pending", "put", quotaErr);
+
+  // Read paths must NOT silently drop dirty seg-2, and isDurable() must stay false
+  const pendingAfterQuota = await journal.listPendingForClassroom("cls-quota");
+  assert.deepEqual(
+    pendingAfterQuota.map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  const allPendingAfterQuota = await journal.listAllPending();
+  assert.deepEqual(
+    allPendingAfterQuota.map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  const speakersAfterQuota = await journal.listPendingSpeakersForClassroom("cls-quota");
+  assert.deepEqual(
+    speakersAfterQuota.map((r) => [r.anchorId, r.speaker]),
+    [["seg-2", "speaker_quota"]],
+  );
+  assert.equal(await journal.isDurable(), false);
+
+  // Once cooldown elapses and quota is available, backfill succeeds and persists to IDB
+  now += 1_000;
+  assert.equal(await journal.isDurable(), true);
+  journal.close();
+
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom("cls-quota")).map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom("cls-quota")).map((r) => [
+      r.anchorId,
+      r.speaker,
+    ]),
+    [["seg-2", "speaker_quota"]],
+  );
+  reloaded.close();
+});
+
+test("quarantinePendingForClassroom atomically cleans PENDING_SPEAKER_STORE and memoryPendingSpeaker across IDB, rollback, reload, and fallback modes", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+
+  await journal.putPending({
+    key: journalKey("cls-trash", "seg-1"),
+    classroomId: "cls-trash",
+    segment: { id: "seg-1", offset_ms: 1000, english: "Trash seg", chinese: "删除段" },
+    version: 1,
+    seq: 1,
+    updatedAt: 100,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-trash", "seg-1"),
+    classroomId: "cls-trash",
+    anchorId: "seg-1",
+    targetIds: ["seg-1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 110,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-keep", "seg-k1"),
+    classroomId: "cls-keep",
+    anchorId: "seg-k1",
+    targetIds: ["seg-k1"],
+    speaker: "speaker_3",
+    token: 1,
+    updatedAt: 120,
+  });
+
+  // Verify atomic rollback: if quarantine put fails, speaker edits for cls-trash are NOT deleted
+  fakeIdb.failNext("quarantine", "put", new Error("QuotaExceededError"));
+  await assert.rejects(
+    () => journal.quarantinePendingForClassroom("cls-trash", 404, "课堂已移入回收站。"),
+    /QuotaExceededError/,
+  );
+  assert.equal((await journal.listPendingSpeakersForClassroom("cls-trash")).length, 1);
+
+  // Healthy execution quarantines pending segments AND deletes matching pending speakers atomically
+  const moved = await journal.quarantinePendingForClassroom(
+    "cls-trash",
+    404,
+    "课堂已移入回收站。",
+  );
+  assert.equal(moved.length, 1);
+  assert.deepEqual(await journal.listPendingForClassroom("cls-trash"), []);
+  assert.deepEqual(await journal.listPendingSpeakersForClassroom("cls-trash"), []);
+  assert.equal((await journal.listPendingSpeakersForClassroom("cls-keep")).length, 1);
+  journal.close();
+
+  // Reload confirms zero orphaned speaker edits for cls-trash while cls-keep survives
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(await reloaded.listPendingSpeakersForClassroom("cls-trash"), []);
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom("cls-keep")).map((s) => s.anchorId),
+    ["seg-k1"],
+  );
+  reloaded.close();
+
+  // Memory-only fallback mode also clears memoryPendingSpeaker for the trashed classroom only
+  const memJournal = createSegmentJournal(null);
+  await memJournal.putPending({
+    key: journalKey("cls-mem-trash", "m1"),
+    classroomId: "cls-mem-trash",
+    segment: { id: "m1", offset_ms: 500, english: "Mem trash", chinese: "" },
+    version: 1,
+    seq: 1,
+    updatedAt: 10,
+  });
+  await memJournal.putPendingSpeaker({
+    key: journalKey("cls-mem-trash", "m1"),
+    classroomId: "cls-mem-trash",
+    anchorId: "m1",
+    targetIds: ["m1"],
+    speaker: "speaker_1",
+    token: 1,
+    updatedAt: 20,
+  });
+  await memJournal.putPendingSpeaker({
+    key: journalKey("cls-mem-keep", "k1"),
+    classroomId: "cls-mem-keep",
+    anchorId: "k1",
+    targetIds: ["k1"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: 30,
+  });
+
+  await memJournal.quarantinePendingForClassroom("cls-mem-trash", 404, "课堂已移入回收站。");
+  assert.deepEqual(await memJournal.listPendingForClassroom("cls-mem-trash"), []);
+  assert.deepEqual(await memJournal.listPendingSpeakersForClassroom("cls-mem-trash"), []);
+  assert.deepEqual(
+    (await memJournal.listPendingSpeakersForClassroom("cls-mem-keep")).map((s) => s.anchorId),
+    ["k1"],
+  );
+  memJournal.close();
+});
+
+test("deleteQuarantined preserves expectedSourceVersion guard across degraded-mode dirty backfill", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 20_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  const classroomId = "cls-quarantine-backfill";
+  const keyMatch = journalKey(classroomId, "seg-match");
+  const keyMismatch = journalKey(classroomId, "seg-mismatch");
+
+  // Pre-fault: quarantine seg-match (v1) and seg-mismatch (v2) durably in IDB
+  await journal.putQuarantined({
+    key: keyMatch,
+    classroomId,
+    segment: { id: "seg-match", offset_ms: 1000, english: "Match v1", chinese: "" },
+    status: 422,
+    reason: "v1 invalid",
+    quarantinedAt: now,
+    sourceVersion: 1,
+  });
+  await journal.putQuarantined({
+    key: keyMismatch,
+    classroomId,
+    segment: { id: "seg-mismatch", offset_ms: 2000, english: "Mismatch v2", chinese: "" },
+    status: 422,
+    reason: "v2 invalid",
+    quarantinedAt: now + 1,
+    sourceVersion: 2,
+  });
+
+  // Trigger degraded mode via transient AbortError
+  const abortErr = new Error("Transient IDB abort");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("quarantine", "getAll", abortErr);
+  await journal.listAllQuarantined();
+  assert.equal(await journal.isDurable(), false);
+
+  // While degraded: delete seg-match with matching expectedSourceVersion=1,
+  // and attempt to delete seg-mismatch with stale expectedSourceVersion=1.
+  await journal.deleteQuarantined(classroomId, "seg-match", 1);
+  await journal.deleteQuarantined(classroomId, "seg-mismatch", 1);
+
+  const degradedRows = await journal.listAllQuarantined();
+  assert.deepEqual(
+    degradedRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+
+  // Advance past cooldown and verify backfill applies only the matching delete to IDB
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  const recoveredRows = await journal.listAllQuarantined();
+  assert.deepEqual(
+    recoveredRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+  assert.equal(recoveredRows[0].sourceVersion, 2);
+
+  // Reopen a fresh journal against the same IDB to prove durable state persisted
+  journal.close();
+  const reloaded = createSegmentJournal(fakeIdb);
+  const reloadedRows = await reloaded.listAllQuarantined();
+  assert.deepEqual(
+    reloadedRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+  assert.equal(reloadedRows[0].sourceVersion, 2);
+  reloaded.close();
+});
+
 

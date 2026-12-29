@@ -12,12 +12,17 @@ import {
   Save,
 } from "lucide-react";
 import { LiveStatusRegion } from "@/components/live-status-region";
+import { SummaryMarkdown } from "@/components/summary-markdown";
 import { formatTime, type Segment } from "@/lib/classroom-types";
 import {
   MAX_NOTES_LENGTH,
   type NotesLocalDraftState,
   type NotesSaveState,
 } from "@/lib/notes-autosave";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
+
+export type NotesEditorMode = "edit" | "preview";
+export type NotesEditorDefaultMode = NotesEditorMode | "auto";
 
 export type NotesMatchSelection = {
   start: number;
@@ -46,6 +51,9 @@ export type NotesEditorProps = {
   getCurrentTimestampMs?: () => number | null;
   bookmarkedSegments?: readonly Segment[];
   onBookmarkClick?: (segment: Segment) => void;
+  onTimestampClick?: (offsetMs: number) => void;
+  activeTimestampMs?: number | null;
+  defaultMode?: NotesEditorDefaultMode;
 };
 
 export function formatTimestampInsertion(
@@ -89,10 +97,56 @@ export function NotesEditor({
   getCurrentTimestampMs,
   bookmarkedSegments,
   onBookmarkClick,
+  onTimestampClick,
+  activeTimestampMs = null,
+  defaultMode = "edit",
 }: NotesEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedSeqRef = useRef<number>(0);
+  const lastSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const lastInternalValueRef = useRef<string>(value);
+  const pendingCaretRef = useRef<number | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [mode, setMode] = useState<NotesEditorMode>(() => {
+    if (activeMatchRange) return "edit";
+    if (defaultMode === "auto") {
+      return collectSummaryMarkdownTimestampOffsets(value).size > 0
+        ? "preview"
+        : "edit";
+    }
+    return defaultMode;
+  });
+  const [prevMatchSeq, setPrevMatchSeq] = useState<number>(
+    activeMatchRange?.seq ?? 0,
+  );
+
+  if (activeMatchRange && activeMatchRange.seq !== prevMatchSeq) {
+    setPrevMatchSeq(activeMatchRange.seq);
+    if (mode !== "edit") {
+      setMode("edit");
+    }
+  }
+
+  const recordTextareaSelection = () => {
+    const el = textareaRef.current;
+    if (
+      el &&
+      typeof el.selectionStart === "number" &&
+      typeof el.selectionEnd === "number"
+    ) {
+      lastSelectionRef.current = {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  };
+
+  const switchMode = (nextMode: NotesEditorMode) => {
+    if (nextMode === "preview") {
+      recordTextareaSelection();
+    }
+    setMode(nextMode);
+  };
 
   const insertTimestampAtCursor = (offsetMs: number) => {
     if (disabled) return;
@@ -100,16 +154,29 @@ export function NotesEditor({
     const start =
       el && typeof el.selectionStart === "number"
         ? el.selectionStart
-        : value.length;
+        : lastSelectionRef.current
+          ? lastSelectionRef.current.start
+          : value.length;
     const end =
-      el && typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+      el && typeof el.selectionEnd === "number"
+        ? el.selectionEnd
+        : lastSelectionRef.current
+          ? lastSelectionRef.current.end
+          : start;
     const { nextValue, nextCaret } = formatTimestampInsertion(
       value,
       start,
       end,
       offsetMs,
     );
+    lastSelectionRef.current = { start: nextCaret, end: nextCaret };
+    lastInternalValueRef.current = nextValue;
     onChange(nextValue);
+    if (mode !== "edit") {
+      pendingCaretRef.current = nextCaret;
+      setMode("edit");
+      return;
+    }
     if (el) {
       requestAnimationFrame(() => {
         el.focus({ preventScroll: true });
@@ -127,7 +194,42 @@ export function NotesEditor({
   };
 
   useEffect(() => {
-    if (!activeMatchRange || activeMatchRange.seq === lastAppliedSeqRef.current) {
+    if (value !== lastInternalValueRef.current) {
+      lastSelectionRef.current = null;
+      lastInternalValueRef.current = value;
+    }
+  }, [value]);
+
+  useEffect(() => {
+    if (mode !== "edit" || pendingCaretRef.current === null) return;
+    const caret = pendingCaretRef.current;
+    pendingCaretRef.current = null;
+    const el = textareaRef.current;
+    if (!el) return;
+    const applyCaret = () => {
+      el.focus({ preventScroll: true });
+      if (typeof el.setSelectionRange === "function") {
+        el.setSelectionRange(caret, caret);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      const frameId = requestAnimationFrame(applyCaret);
+      return () => {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(frameId);
+        }
+      };
+    } else {
+      applyCaret();
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    if (
+      mode !== "edit" ||
+      !activeMatchRange ||
+      activeMatchRange.seq === lastAppliedSeqRef.current
+    ) {
       return;
     }
     const el = textareaRef.current;
@@ -147,7 +249,7 @@ export function NotesEditor({
         Math.round(ratio * el.scrollHeight - el.clientHeight / 2),
       );
     }
-  }, [activeMatchRange, value]);
+  }, [activeMatchRange, mode, value]);
 
   const overLimit = value.length > maxLength;
   const saving = saveState === "saving";
@@ -180,26 +282,91 @@ export function NotesEditor({
   }
 
   const canSave = !disabled && dirty && !saving && !overLimit;
+  const isEmpty = value.trim().length === 0;
 
   return (
-    <div className="notes-editor-wrap">
-      <textarea
-        ref={textareaRef}
-        className="notes-editor"
-        aria-label={ariaLabel}
-        placeholder={placeholder}
-        disabled={disabled}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-            e.preventDefault();
-            if (canSave) {
-              void onSave();
-            }
+    <div
+      className="notes-editor-wrap"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          if (canSave) {
+            void onSave();
           }
-        }}
-      />
+        }
+      }}
+    >
+      <div className="notes-mode-bar">
+        <div
+          className="notes-mode-toggle"
+          role="group"
+          aria-label="笔记显示模式"
+        >
+          <button
+            type="button"
+            className={
+              mode === "edit" ? "notes-mode-btn is-active" : "notes-mode-btn"
+            }
+            aria-pressed={mode === "edit"}
+            onClick={() => switchMode("edit")}
+          >
+            编辑
+          </button>
+          <button
+            type="button"
+            className={
+              mode === "preview" ? "notes-mode-btn is-active" : "notes-mode-btn"
+            }
+            aria-pressed={mode === "preview"}
+            onClick={() => switchMode("preview")}
+          >
+            预览
+          </button>
+        </div>
+      </div>
+      {mode === "edit" ? (
+        <textarea
+          ref={textareaRef}
+          className="notes-editor"
+          aria-label={ariaLabel}
+          placeholder={placeholder}
+          disabled={disabled}
+          value={value}
+          onChange={(e) => {
+            lastInternalValueRef.current = e.target.value;
+            onChange(e.target.value);
+          }}
+          onSelect={recordTextareaSelection}
+          onKeyUp={recordTextareaSelection}
+          onBlur={recordTextareaSelection}
+        />
+      ) : (
+        <div
+          className={isEmpty ? "notes-preview is-empty" : "notes-preview"}
+          role="region"
+          aria-label={`${ariaLabel}预览`}
+        >
+          {isEmpty ? (
+            <div className="notes-preview-empty">
+              <p>还没有笔记内容，切换到编辑模式即可开始记录。</p>
+              <button
+                type="button"
+                className="outline-btn notes-preview-empty-btn"
+                onClick={() => switchMode("edit")}
+              >
+                去编辑
+              </button>
+            </div>
+          ) : (
+            <SummaryMarkdown
+              content={value}
+              className="notes-preview-markdown"
+              onTimestampClick={onTimestampClick}
+              activeTimestampMs={activeTimestampMs}
+            />
+          )}
+        </div>
+      )}
       <div className="notes-actions">
         <LiveStatusRegion
           as="span"
@@ -232,7 +399,10 @@ export function NotesEditor({
               type="button"
               className="outline-btn notes-discard-btn"
               disabled={disabled}
-              onClick={onDiscard}
+              onClick={() => {
+                lastSelectionRef.current = null;
+                onDiscard();
+              }}
             >
               <RotateCcw size={13} aria-hidden="true" />
               放弃更改
