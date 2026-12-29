@@ -1,8 +1,24 @@
+const BASE64_CHUNK_SIZE = 32768;
+
+type Uint8ArrayWithToBase64 = Uint8Array & {
+  toBase64?: () => string;
+};
+
 export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++)
-    binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
+  const native = bytes as Uint8ArrayWithToBase64;
+  if (typeof native.toBase64 === "function") {
+    return native.toBase64();
+  }
+  if (bytes.length === 0) return "";
+  if (bytes.length <= BASE64_CHUNK_SIZE) {
+    return btoa(String.fromCharCode.apply(null, bytes as unknown as number[]));
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + BASE64_CHUNK_SIZE);
+    chunks.push(String.fromCharCode.apply(null, chunk as unknown as number[]));
+  }
+  return btoa(chunks.join(""));
 }
 
 export function mapMicError(error: unknown): Error {
