@@ -13769,3 +13769,162 @@ test("runRecordsMediaImport immediately schedules recovery flush when a deferred
     env.restore();
   }
 });
+
+test("runRecordsMediaImport drainWithRetry re-checks cooldown when cooldownWakeTimer extends saveCooldownUntil", async () => {
+  const { runRecordsMediaImport, createSegmentJournal } =
+    await loadRecordsMediaImport();
+  const origFetch = globalThis.fetch;
+  // 40s -> 3 chunks: chunks 0+1 form a cross-chunk sentence that triggers onRefined
+  // while chunk 2 holds finalizePendingSaves open so cooldownWakeTimer remains armed.
+  const env = createFakeAudioEnv(40);
+  const journal = createSegmentJournal(null);
+
+  try {
+    const chunkTexts = [
+      "Although the gradient converges,",
+      "we still need a bounded step size.",
+      "Final chunk completes after recovery.",
+    ];
+    let chunkIdx = 0;
+    let postCount = 0;
+    let refineCommitCalls = 0;
+    let post2EndedAt = 0;
+    let post3StartedAt = 0;
+    let resolvePost3Started;
+    const post3StartedPromise = new Promise((resolve) => {
+      resolvePost3Started = resolve;
+    });
+
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path === "/api/classrooms" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "cls-drain-recheck",
+            title: "Drain Cooldown Recheck",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/gemini/transcribe") {
+        const idx = chunkIdx++;
+        if (idx === 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        if (idx === 2) {
+          // Hold final chunk open so finalizePendingSaves does not clear cooldownWakeTimer
+          // while onRefined's drainWithRetry is racing against cooldownWakeTimer.
+          await Promise.race([
+            post3StartedPromise,
+            new Promise((r) => setTimeout(r, 5000)),
+          ]);
+        }
+        return new Response(
+          JSON.stringify({ text: chunkTexts[idx] ?? "" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({ translation: `译文：${body.text}` }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/translate/segments") {
+        const body = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            groups: [
+              {
+                ids: body.fragments.map((f) => f.id),
+                translation: "收敛性与稳定性精修译文。",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (path === "/api/classrooms/cls-drain-recheck/refine") {
+        refineCommitCalls++;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "/api/classrooms/cls-drain-recheck/segments") {
+        postCount++;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ error: "initial 503" }), {
+            status: 503,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "0.12",
+            },
+          });
+        }
+        if (postCount === 2) {
+          // Hold POST #2 open briefly so drainWithRetry wakes while activeFlush is in flight,
+          // then extend saveCooldownUntil with a fresh Retry-After window.
+          await new Promise((r) => setTimeout(r, 30));
+          post2EndedAt = Date.now();
+          return new Response(
+            JSON.stringify({ error: "extended 503 cooldown" }),
+            {
+              status: 503,
+              headers: {
+                "Content-Type": "application/json",
+                "Retry-After": "0.25",
+              },
+            },
+          );
+        }
+        if (postCount === 3) {
+          post3StartedAt = Date.now();
+          resolvePost3Started();
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const result = await runRecordsMediaImport({
+      file: env.file,
+      title: "Drain Cooldown Recheck",
+      settings: baseImportSettings,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      journal,
+      saveRetry: {
+        maxAttempts: 4,
+        baseDelayMs: 40,
+        maxDelayMs: 400,
+        flushIntervalMs: 60_000,
+      },
+    });
+
+    assert.equal(result.phase, "completed");
+    assert.equal(result.savedSegments, 3);
+    assert.equal(result.queuedSegments, 0);
+    assert.ok(
+      refineCommitCalls >= 1,
+      "expected onRefined to run pre-refinement drainWithRetry",
+    );
+    assert.ok(postCount >= 3, `expected at least 3 POSTs, saw ${postCount}`);
+    const gapAfterPost2 = post3StartedAt - post2EndedAt;
+    assert.ok(
+      gapAfterPost2 >= 210,
+      `expected drainWithRetry to honor extended 250ms Retry-After after POST #2, saw gap=${gapAfterPost2}ms`,
+    );
+  } finally {
+    journal.close();
+    globalThis.fetch = origFetch;
+    env.restore();
+  }
+});

@@ -339,6 +339,7 @@ export async function runRecordsMediaImport(
           if (item.hasNonRetryableFailure || item.attempts === 0) continue;
           if (attemptedSet?.has(item)) {
             item.attempts = 0;
+            recoveredAny = true;
             continue;
           }
           if (item.recoveryResets < saveMaxRecoveryResets) {
@@ -754,13 +755,7 @@ export async function runRecordsMediaImport(
           if (remainingCooldownMs > 0) {
             const slept = await sleepWithAbort(remainingCooldownMs, signal);
             if (!slept) return false;
-            if (!hasPendingTargets()) return true;
-            if (activeFlush) {
-              await activeFlush;
-              if (signal.aborted) return false;
-              if (!hasPendingTargets()) return true;
-            }
-            if (!hasRetryableItems(targets)) return false;
+            continue;
           }
 
           let attemptError: unknown;
