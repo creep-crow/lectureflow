@@ -990,6 +990,10 @@ async function mountUseClassroom({
         async deleteClassroomAudio() {},
       };
     }
+    export async function readAudioMetadataWithRetry(store, classroomId) {
+      const meta = await store.getAudioMetadata(classroomId);
+      return { ok: true, meta };
+    }
   `);
   const liveAudioRecorderStubUrl = asModule(`
     export class LiveAudioRecorder {
@@ -8407,6 +8411,7 @@ test("useClassroom importMedia append flow uses retained session end as lower bo
   const memoryStore = audioStoreMod.createMemoryAudioStore();
   globalThis.__testAppendAudioStore = memoryStore;
   const testAudioStoreModuleUrl = asModule(`
+    export { readAudioMetadataWithRetry } from ${JSON.stringify(audioStoreUrl)};
     export function getClassroomAudioStore() {
       return globalThis.__testAppendAudioStore;
     }

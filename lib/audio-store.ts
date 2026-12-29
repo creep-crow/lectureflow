@@ -232,12 +232,14 @@ function createLiveSessionRegistry() {
       const record = sessionsByToken.get(handle.sessionToken);
       if (record && record.classroomId === handle.classroomId) {
         record.closed = true;
+        sessionsByToken.delete(handle.sessionToken);
       }
     },
     invalidateClassroom(classroomId: string) {
-      for (const record of sessionsByToken.values()) {
+      for (const [token, record] of sessionsByToken.entries()) {
         if (record.classroomId === classroomId) {
           record.closed = true;
+          sessionsByToken.delete(token);
         }
       }
       ownerTokenByClassroomSession.delete(classroomId);
@@ -494,14 +496,33 @@ export async function readAudioMetadataWithRetry(
     maxAttempts?: number;
     retryDelayMs?: number;
     shouldCancel?: () => boolean;
+    signal?: AbortSignal;
     sleep?: (ms: number) => Promise<void>;
   },
 ): Promise<AudioMetadataReadResult> {
   const maxAttempts = Math.max(1, Math.round(options?.maxAttempts ?? 3));
   const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 50);
+  const signal = options?.signal;
+  const isCancelled = () => Boolean(signal?.aborted || options?.shouldCancel?.());
   const sleep =
     options?.sleep ??
-    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        if (isCancelled()) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        signal?.addEventListener("abort", finish, { once: true });
+      }));
 
   let lastResult: AudioMetadataReadResult = {
     ok: false,
@@ -510,7 +531,7 @@ export async function readAudioMetadataWithRetry(
   };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    if (options?.shouldCancel?.()) {
+    if (isCancelled()) {
       return lastResult;
     }
     let result: AudioMetadataReadResult;
@@ -532,7 +553,7 @@ export async function readAudioMetadataWithRetry(
       return result;
     }
     lastResult = result;
-    if (attempt >= maxAttempts || options?.shouldCancel?.()) {
+    if (attempt >= maxAttempts || isCancelled()) {
       return lastResult;
     }
     const delayMs = retryDelayMs * attempt;

@@ -6406,6 +6406,38 @@ test("readAudioMetadataWithRetry and hooks/use-classroom.ts retry transient meta
     10_000,
   );
   assert.equal(openAttempts, 2);
+
+  // Verify AbortSignal cancels pending retry backoff promptly and clears the timer.
+  const abortController = new AbortController();
+  let abortedAttempts = 0;
+  const failingStore = {
+    async readAudioMetadata() {
+      abortedAttempts += 1;
+      setTimeout(() => abortController.abort(), 5);
+      return { ok: false, reason: "error", message: "Transient read failure" };
+    },
+    async getAudioMetadata() {
+      return null;
+    },
+  };
+  const cancelStart = Date.now();
+  const abortedResult = await audioStore.readAudioMetadataWithRetry(
+    failingStore,
+    classroomId,
+    {
+      maxAttempts: 3,
+      retryDelayMs: 10_000,
+      signal: abortController.signal,
+    },
+  );
+  const cancelElapsedMs = Date.now() - cancelStart;
+  assert.equal(abortedResult.ok, false);
+  assert.equal(abortedAttempts, 1);
+  assert.ok(
+    cancelElapsedMs < 1_000,
+    `expected abort to cancel backoff timer promptly, took ${cancelElapsedMs}ms`,
+  );
+
   store.close();
 
   const source = await readFile(
@@ -6414,8 +6446,8 @@ test("readAudioMetadataWithRetry and hooks/use-classroom.ts retry transient meta
   );
   assert.match(
     source,
-    /async function readRetainedAudioTimelineEndMs\(/,
-    "hooks/use-classroom.ts must retry transient metadata read errors before computing resumeBase",
+    /async function readRetainedAudioTimelineEndMs\([\s\S]*?readAudioMetadataWithRetry\(/,
+    "hooks/use-classroom.ts must reuse readAudioMetadataWithRetry before computing resumeBase",
   );
   assert.match(
     source,

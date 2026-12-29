@@ -51,7 +51,10 @@ import {
   subscribeAudioDeviceChanges,
   type CaptureHealthEvent,
 } from "@/lib/mic-capture";
-import { getClassroomAudioStore } from "@/lib/audio-store";
+import {
+  getClassroomAudioStore,
+  readAudioMetadataWithRetry,
+} from "@/lib/audio-store";
 import { retainedAudioTimelineEndMs } from "@/lib/audio-timeline";
 import { LiveAudioRecorder } from "@/lib/live-audio-recorder";
 import {
@@ -221,39 +224,24 @@ function persistedSegmentsEqual(
 export { ApiError } from "@/lib/classroom-client";
 async function readRetainedAudioTimelineEndMs(
   classroomId: string,
-  shouldCancel?: () => boolean,
+  options?: {
+    shouldCancel?: () => boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<number> {
-  const store = getClassroomAudioStore();
-  const maxAttempts = 3;
-  const retryDelayMs = 50;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    if (shouldCancel?.()) return 0;
-    if (typeof store.readAudioMetadata === "function") {
-      try {
-        const result = await store.readAudioMetadata(classroomId);
-        if (result.ok) {
-          return result.meta
-            ? retainedAudioTimelineEndMs(result.meta.timelineSegments)
-            : 0;
-        }
-        if (result.reason === "unsupported") return 0;
-      } catch {
-        // Retry transient storage read failures below.
-      }
-    } else {
-      try {
-        const meta = await store.getAudioMetadata(classroomId);
-        return meta ? retainedAudioTimelineEndMs(meta.timelineSegments) : 0;
-      } catch {
-        // Retry transient storage read failures below.
-      }
-    }
-    if (attempt >= maxAttempts || shouldCancel?.()) return 0;
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, retryDelayMs * attempt),
-    );
-  }
-  return 0;
+  const result = await readAudioMetadataWithRetry(
+    getClassroomAudioStore(),
+    classroomId,
+    {
+      maxAttempts: 3,
+      retryDelayMs: 50,
+      shouldCancel: options?.shouldCancel,
+      signal: options?.signal,
+    },
+  );
+  return result.ok && result.meta
+    ? retainedAudioTimelineEndMs(result.meta.timelineSegments)
+    : 0;
 }
 
 export function useClassroom() {
@@ -2174,11 +2162,14 @@ export function useClassroom() {
         if (startRunRef.current !== runId || cancellingConnectRef.current)
           return;
       }
+      const connectAbort = new AbortController();
+      connectAbortRef.current = connectAbort;
       const retainedAudioEndMs = !fresh
-        ? await readRetainedAudioTimelineEndMs(
-            id,
-            () => startRunRef.current !== runId || cancellingConnectRef.current,
-          )
+        ? await readRetainedAudioTimelineEndMs(id, {
+            shouldCancel: () =>
+              startRunRef.current !== runId || cancellingConnectRef.current,
+            signal: connectAbort.signal,
+          })
         : 0;
       if (startRunRef.current !== runId || cancellingConnectRef.current) return;
       const translator = semanticFor(id);
@@ -2194,8 +2185,6 @@ export function useClassroom() {
       elapsedRef.current = resumeBase;
       setElapsedBase(resumeBase);
       setRecordingStartedAt(startTime);
-      const connectAbort = new AbortController();
-      connectAbortRef.current = connectAbort;
       let instanceStopped = false;
       liveAudioRecorder = settingsRef.current.retainLocalAudio
         ? new LiveAudioRecorder({
@@ -3363,6 +3352,10 @@ export function useClassroom() {
             }
             const retainedAudioEndMs = await readRetainedAudioTimelineEndMs(
               targetClassroom.id,
+              {
+                shouldCancel: () => abortController.signal.aborted,
+                signal: abortController.signal,
+              },
             );
             baseOffsetMs = Math.max(
               computeResumeBase(segmentsRef.current, elapsedRef.current, false),
