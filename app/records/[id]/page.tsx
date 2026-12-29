@@ -2174,6 +2174,7 @@ export default function RecordDetail() {
                   我的笔记
                 </h2>
                 <NotesEditor
+                  key={data.classroom.id}
                   value={notes.draft}
                   onChange={notes.setDraft}
                   saveState={notes.saveState}
@@ -2189,6 +2190,9 @@ export default function RecordDetail() {
                   getCurrentTimestampMs={getCurrentNotesTimestampMs}
                   bookmarkedSegments={bookmarkedSegments}
                   onBookmarkClick={handleTranscriptTimestampClick}
+                  onTimestampClick={onSummaryTimestampClick}
+                  activeTimestampMs={activeTimestampMs}
+                  defaultMode="auto"
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>
