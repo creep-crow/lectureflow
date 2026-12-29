@@ -33,6 +33,7 @@ import {
   type QueuedSegmentItem,
 } from "@/lib/save-queue";
 import {
+  collectRefinedSegmentIds,
   createSegmentJournal,
   journalKey,
   type SegmentJournal,
@@ -674,6 +675,9 @@ export async function runRecordsMediaImport(
         refine,
         onDraft: (fragment, translation) => {
           if (signal.aborted) return;
+          if (collectRefinedSegmentIds(segments).has(fragment.id)) {
+            return;
+          }
           failedTranslationIds.delete(fragment.id);
           let updated: Segment | undefined;
           segments = segments.map((s) => {

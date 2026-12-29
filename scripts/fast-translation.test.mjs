@@ -2040,6 +2040,161 @@ test("Late draft skipped by onDraft for an already-refined row does not trigger 
   }
 });
 
+test("Late draft for an already-refined anchor or follower skips unguarded onDraft and preserves translation_group", async () => {
+  const initial = [
+    {
+      id: "u1",
+      english: "In this protocol, please",
+      chinese: "在这个方案中，请不要超过 0.25 毫克。",
+      offset_ms: 0,
+      translation_group: ["u1", "u2"],
+    },
+    {
+      id: "u2",
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  // Use the default unguarded fixture onDraft (which overwrites chinese and clears translation_group).
+  const f = fixture(
+    {
+      translate: async (fragment) => "过期初译：" + fragment.id,
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "u1", text: "In this protocol, please" });
+    f.translator.append({ id: "u2", text: "do not exceed 0.25 mg." });
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, []);
+    assert.equal(f.refines.length, 0);
+    assert.deepEqual(f.rows()[0].translation_group, ["u1", "u2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[1].translation_group, []);
+    const displayed = displaySegments(f.rows());
+    assert.equal(displayed.length, 1);
+    assert.equal(displayed[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(
+      displayed[0].english,
+      "In this protocol, please do not exceed 0.25 mg.",
+    );
+    const lastPending = f.counts.at(-1);
+    assert.deepEqual(lastPending?.slice(0, 2), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("In-flight draft resolving after refinement does not invoke unguarded onDraft or clobber refined group", async () => {
+  let releaseDraft;
+  const draftGate = new Promise((resolve) => {
+    releaseDraft = resolve;
+  });
+  const initial = [
+    {
+      id: "u1",
+      english: "In this protocol, please",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "u2",
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async () => {
+        await draftGate;
+        return "过期初译：在这个方案中，请";
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "u1", text: "In this protocol, please" });
+    await delay();
+    // Simulate refinement completing for ["u1", "u2"] while u1's fast draft is still in flight.
+    f.setRows([
+      {
+        id: "u1",
+        english: "In this protocol, please",
+        chinese: "在这个方案中，请不要超过 0.25 毫克。",
+        offset_ms: 0,
+        translation_group: ["u1", "u2"],
+      },
+      {
+        id: "u2",
+        english: "do not exceed 0.25 mg.",
+        chinese: "",
+        offset_ms: 1000,
+        translation_group: [],
+      },
+    ]);
+    releaseDraft();
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, []);
+    assert.equal(f.refines.length, 0);
+    assert.deepEqual(f.rows()[0].translation_group, ["u1", "u2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(displaySegments(f.rows()).length, 1);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Draft recovery still invokes onDraft when translation_group is non-empty but chinese is empty or whitespace-only", async () => {
+  const initial = [
+    {
+      id: "r1",
+      english: "First sentence.",
+      chinese: "   ",
+      offset_ms: 0,
+      translation_group: ["r1", "r2"],
+    },
+    {
+      id: "r2",
+      english: "Second sentence.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async (fragment) =>
+        fragment.id === "r1" ? "第一句。" : "第二句。",
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "r1", text: "First sentence." });
+    f.translator.append({ id: "r2", text: "Second sentence." });
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, ["r1", "r2"]);
+    assert.equal(f.rows()[0].chinese, "第一句。");
+    assert.equal(f.rows()[1].chinese, "第二句。");
+  } finally {
+    f.translator.dispose();
+  }
+});
+
 test("draftContext joins grouped fragments with joinEnglishFragments to match completedContext", () => {
   const rows = [
     {
