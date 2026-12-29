@@ -3979,3 +3979,229 @@ test("FastTranslator.polish discards stale speaker-race refinements without stal
     translator.dispose();
   }
 });
+
+test("hydrated manually_edited row acts as post-reload refinement barrier while staying in read-only completedContext", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((frag) => frag.id),
+            translation: `精修:${window.fragments.map((frag) => frag.id).join("+")}`,
+          },
+        ];
+      },
+    },
+    [
+      // Hydrated after reload: manually_edited=true, empty in-memory pinnedEdited.
+      {
+        id: "s1",
+        english: "If the voltage exceeds",
+        chinese: "用户手改译文：如果电压超过",
+        offset_ms: 0,
+        translation_group: [],
+        manually_edited: true,
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // Resume recording with a continuation fragment after the manually edited row.
+    f.append("s2", "the threshold stop immediately.");
+    await f.translator.finish();
+
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["s2"],
+    );
+    assert.deepEqual(f.refines[0].context, [
+      {
+        english: "If the voltage exceeds",
+        chinese: "用户手改译文：如果电压超过",
+      },
+    ]);
+    const s1 = f.rows().find((r) => r.id === "s1");
+    const s2 = f.rows().find((r) => r.id === "s2");
+    assert.equal(s1?.chinese, "用户手改译文：如果电压超过");
+    assert.deepEqual(s1?.translation_group, []);
+    assert.equal(s1?.manually_edited, true);
+    assert.equal(s2?.chinese, "精修:s2");
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("retrying refinement on unedited neighbor never absorbs or clears adjacent hydrated manually_edited row", async () => {
+  const f = fixture(
+    {
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        f.refines.push(window);
+        return [
+          {
+            ids: window.fragments.map((frag) => frag.id),
+            translation: `精修:${window.fragments.map((frag) => frag.id).join("+")}`,
+          },
+        ];
+      },
+    },
+    [
+      {
+        id: "s1",
+        english: "When the current rises",
+        chinese: "初译:s1",
+        offset_ms: 0,
+        translation_group: [],
+      },
+      {
+        id: "s2",
+        english: "the fuse blows immediately.",
+        chinese: "用户手改译文：保险丝立刻熔断。",
+        offset_ms: 1000,
+        translation_group: [],
+        manually_edited: true,
+      },
+    ],
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    f.translator.retryRefinement("s1");
+    await f.translator.finish();
+
+    assert.equal(f.refines.length, 1);
+    assert.deepEqual(
+      f.refines[0].fragments.map((frag) => frag.id),
+      ["s1"],
+    );
+    const s1 = f.rows().find((r) => r.id === "s1");
+    const s2 = f.rows().find((r) => r.id === "s2");
+    assert.equal(s1?.chinese, "精修:s1");
+    assert.deepEqual(s1?.translation_group, ["s1"]);
+    assert.equal(s2?.chinese, "用户手改译文：保险丝立刻熔断。");
+    assert.deepEqual(s2?.translation_group, []);
+    assert.equal(s2?.manually_edited, true);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("FastTranslator issues zero refine LLM calls for manually_edited rows and blocks nextDisplayUnit dirtying", async () => {
+  const polishingStates = [];
+  const rows = [
+    {
+      id: "s1",
+      english: "Because the circuit",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "is open no current flows.",
+      chinese: "用户手改译文：电路断开所以无电流。",
+      offset_ms: 1000,
+      translation_group: [],
+      manually_edited: true,
+    },
+    {
+      id: "s3",
+      english: "And the grouped",
+      chinese: "用户手改合并译文。",
+      offset_ms: 2000,
+      translation_group: ["s3", "s4"],
+      manually_edited: true,
+    },
+    {
+      id: "s4",
+      english: "second part.",
+      chinese: "",
+      offset_ms: 3000,
+      translation_group: [],
+    },
+  ];
+  const refineWindows = [];
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => `初译:${frag.id}`,
+      refine: async (window) => {
+        refineWindows.push(window);
+        return window.fragments.map((frag) => ({
+          ids: [frag.id],
+          translation: `精修:${frag.id}`,
+        }));
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) rows[idx] = { ...rows[idx], chinese: translation };
+      },
+      onRefined: async (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        if (next === rows) return false;
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: (_drafts, polishing) => {
+        polishingStates.push(polishing);
+      },
+      onError: () => {},
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+  try {
+    // 1. refinementWindow excludes hydrated manually_edited single and grouped rows.
+    assert.equal(refinementWindow(rows, new Set(["s2"])), undefined);
+    assert.equal(refinementWindow(rows, new Set(["s3", "s4"])), undefined);
+
+    // 2. Retrying manually_edited rows issues zero LLM refine calls and leaves polishing=false.
+    translator.retryRefinements(["s2", "s3", "s4"]);
+    await translator.finish();
+    assert.equal(refineWindows.length, 0);
+    assert.equal(polishingStates.at(-1), false);
+
+    // 3. Unfinished s1 completing draft next to manually_edited s2 does not dirty or absorb s2.
+    translator.append({ id: "s1", text: "Because the circuit" });
+    await translator.finish();
+    assert.equal(refineWindows.length, 1);
+    assert.deepEqual(
+      refineWindows[0].fragments.map((frag) => frag.id),
+      ["s1"],
+    );
+    assert.equal(rows[0].chinese, "精修:s1");
+    assert.equal(rows[1].chinese, "用户手改译文：电路断开所以无电流。");
+    assert.equal(rows[1].manually_edited, true);
+    assert.equal(rows[2].chinese, "用户手改合并译文。");
+    assert.equal(rows[2].manually_edited, true);
+
+    // 4. snapshotMatches rejects stale refinement if a row became manually_edited.
+    assert.equal(
+      snapshotMatches(
+        [
+          {
+            id: "s1",
+            english: "Because the circuit",
+            chinese: "精修:s1",
+            translation_group: ["s1"],
+            manually_edited: true,
+          },
+        ],
+        [
+          {
+            id: "s1",
+            english: "Because the circuit",
+            chinese: "精修:s1",
+            translation_group: ["s1"],
+          },
+        ],
+      ),
+      false,
+    );
+  } finally {
+    translator.dispose();
+  }
+});
+

@@ -6184,7 +6184,22 @@ test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both
       revBefore,
     );
 
-    // 2. SQLite permitted CTE race: mutate s.english after JS pre-check SELECT, right before d1.batch() UPDATE.
+    // 2. SQLite permitted CTE race: mutate s.english after JS pre-check SELECT, right before d1.batch() UPDATE
+    // on an unedited segment (since manually_edited=1 is now rejected during the JS pre-check).
+    const segId2 = crypto.randomUUID();
+    raceSegId = segId2;
+    await store.saveSegments(owner, room.id, [
+      {
+        id: segId2,
+        offset_ms: 1000,
+        english: "Do not administer the drug.",
+        chinese: "初译：应该给药。",
+        translation_group: [],
+      },
+    ]);
+    const revBeforeRace = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
     injectRace = true;
     try {
       await assert.rejects(
@@ -6193,13 +6208,13 @@ test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both
           room.id,
           [
             {
-              id: segId,
+              id: segId2,
               english: "Do not administer the drug.",
               chinese: "初译：应该给药。",
               translation_group: [],
             },
           ],
-          [{ ids: [segId], translation: "并发过时润色：不要给药。" }],
+          [{ ids: [segId2], translation: "并发过时润色：不要给药。" }],
         ),
         (err) => err?.status === 409,
       );
@@ -6210,14 +6225,14 @@ test("Case 2C: refineTranslations rejects English mismatch with HTTP 409 in both
     assert.equal(injectedRace, true);
     const afterCteRace = sqlite
       .prepare("SELECT english, chinese FROM segments WHERE id=?")
-      .get(segId);
+      .get(segId2);
     assert.equal(afterCteRace.english, "Never administer the drug.");
     assert.equal(afterCteRace.chinese, "初译：应该给药。");
     assert.equal(
       sqlite
         .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
         .get(room.id).segments_revision,
-      revBefore,
+      revBeforeRace,
     );
   } finally {
     sqlite.close();
@@ -7580,3 +7595,231 @@ test("readSegmentGroup handles corrupted/non-array translation_group JSON and re
     sqlite.close();
   }
 });
+
+test("refineTranslations rejects manually_edited rows with HTTP 409 in pre-check, idempotent path, and atomic permitted CTE race, and falls back on legacy 0009 DB", async () => {
+  const sqlite = await createMigratedDb();
+  const baseAdapter = activeDb;
+  try {
+    const owner = "manual-edit-refine-owner";
+    const room = await store.createClassroom(owner, "Manual Edit Guard Room");
+    const seg1 = crypto.randomUUID();
+    const seg2 = crypto.randomUUID();
+    const seg3 = crypto.randomUUID();
+    await store.saveSegments(owner, room.id, [
+      {
+        id: seg1,
+        offset_ms: 1000,
+        english: "When the current rises",
+        chinese: "初译：电流上升时",
+        translation_group: [],
+      },
+      {
+        id: seg2,
+        offset_ms: 2000,
+        english: "the fuse blows immediately.",
+        chinese: "初译：保险丝熔断。",
+        translation_group: [],
+      },
+      {
+        id: seg3,
+        offset_ms: 3000,
+        english: "Voltage drops to zero.",
+        chinese: "初译：电压归零。",
+        translation_group: [],
+      },
+    ]);
+
+    // Manually edit seg2 -> manually_edited = 1.
+    await store.updateSegment(owner, room.id, seg2, {
+      english: "the fuse blows immediately.",
+      chinese: "用户手改译文：保险丝立刻熔断。",
+    });
+    const revBefore = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+
+    // 1. Pre-check 409: attempting to refine [seg1, seg2] (absorbing edited seg2) rejects with 409.
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: seg1,
+              english: "When the current rises",
+              chinese: "初译：电流上升时",
+              translation_group: [],
+            },
+            {
+              id: seg2,
+              english: "the fuse blows immediately.",
+              chinese: "用户手改译文：保险丝立刻熔断。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [seg1, seg2], translation: "错误合并译文。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+
+    // 2. Idempotent-retry path must NOT return 200 when a row has manually_edited = 1.
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: seg2,
+              english: "the fuse blows immediately.",
+              chinese: "用户手改译文：保险丝立刻熔断。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [seg2], translation: "用户手改译文：保险丝立刻熔断。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+
+    const row2AfterPreCheck = sqlite
+      .prepare(
+        "SELECT chinese, translation_group, manually_edited FROM segments WHERE id=?",
+      )
+      .get(seg2);
+    assert.equal(row2AfterPreCheck.chinese, "用户手改译文：保险丝立刻熔断。");
+    assert.equal(row2AfterPreCheck.translation_group, "[]");
+    assert.equal(row2AfterPreCheck.manually_edited, 1);
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBefore,
+    );
+
+    // 3. Atomic permitted CTE race: concurrent edit sets manually_edited = 1 between SELECT and UPDATE
+    // even when english/chinese text happens to remain identical.
+    let raceTriggered = false;
+    activeDb = {
+      prepare: baseAdapter.prepare.bind(baseAdapter),
+      async batch(stmts) {
+        if (
+          !raceTriggered &&
+          stmts.some((s) => /\bUPDATE\s+segments\s+SET/i.test(s._sql))
+        ) {
+          raceTriggered = true;
+          activeDb = baseAdapter;
+          await store.updateSegment(owner, room.id, seg3, {
+            english: "Voltage drops to zero.",
+            chinese: "初译：电压归零。",
+          });
+        }
+        return baseAdapter.batch(stmts);
+      },
+    };
+    const revBeforeRace = sqlite
+      .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+      .get(room.id).segments_revision;
+
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          room.id,
+          [
+            {
+              id: seg3,
+              english: "Voltage drops to zero.",
+              chinese: "初译：电压归零。",
+              translation_group: [],
+            },
+          ],
+          [{ ids: [seg3], translation: "并发过时精修：电压降为零。" }],
+        ),
+      (err) => err?.status === 409,
+    );
+    assert.equal(raceTriggered, true);
+
+    const row3AfterRace = sqlite
+      .prepare(
+        "SELECT chinese, translation_group, manually_edited FROM segments WHERE id=?",
+      )
+      .get(seg3);
+    assert.equal(row3AfterRace.chinese, "初译：电压归零。");
+    assert.equal(row3AfterRace.translation_group, "[]");
+    assert.equal(row3AfterRace.manually_edited, 1);
+    assert.equal(
+      sqlite
+        .prepare("SELECT segments_revision FROM classrooms WHERE id=?")
+        .get(room.id).segments_revision,
+      revBeforeRace + 1, // only updateSegment bumped revision; refineTranslations did not
+    );
+  } finally {
+    activeDb = baseAdapter;
+    sqlite.close();
+  }
+
+  // 4. Legacy 0009 DB (no manually_edited or speaker columns) falls back cleanly in refineTranslations.
+  const files = await migrationFiles();
+  const upTo0009 = files.filter((f) => f.name < "0010_");
+  const legacySqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0009) await execMigration(legacySqlite, file.fullPath);
+  const prevDb = activeDb;
+  activeDb = createD1Adapter(legacySqlite);
+  try {
+    const owner = "legacy-refine-owner";
+    const legacyRoom = await store.createClassroom(owner, "Legacy 0009 Refine");
+    const l1 = crypto.randomUUID();
+    const l2 = crypto.randomUUID();
+    await store.saveSegments(owner, legacyRoom.id, [
+      {
+        id: l1,
+        offset_ms: 1000,
+        english: "Legacy clause one",
+        chinese: "旧版初译一",
+        translation_group: [],
+      },
+      {
+        id: l2,
+        offset_ms: 2000,
+        english: "and clause two.",
+        chinese: "旧版初译二",
+        translation_group: [],
+      },
+    ]);
+    const refined = await store.refineTranslations(
+      owner,
+      legacyRoom.id,
+      [
+        {
+          id: l1,
+          english: "Legacy clause one",
+          chinese: "旧版初译一",
+          translation_group: [],
+        },
+        {
+          id: l2,
+          english: "and clause two.",
+          chinese: "旧版初译二",
+          translation_group: [],
+        },
+      ],
+      [{ ids: [l1, l2], translation: "旧版合并精修译文。" }],
+    );
+    assert.equal(refined.saved, 2);
+    const updated1 = legacySqlite
+      .prepare("SELECT chinese, translation_group FROM segments WHERE id=?")
+      .get(l1);
+    const updated2 = legacySqlite
+      .prepare("SELECT chinese, translation_group FROM segments WHERE id=?")
+      .get(l2);
+    assert.equal(updated1.chinese, "旧版合并精修译文。");
+    assert.equal(updated1.translation_group, JSON.stringify([l1, l2]));
+    assert.equal(updated2.chinese, "");
+    assert.equal(updated2.translation_group, "[]");
+  } finally {
+    activeDb = prevDb;
+    legacySqlite.close();
+  }
+});
+

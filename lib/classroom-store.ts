@@ -3206,7 +3206,8 @@ export async function refineTranslations(
   }
   const d1 = db();
   const placeholders = ids.map(() => "?").join(",");
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+    runWithManuallyEditedFallback(async (includeManuallyEdited) => {
   const joined = await d1
     .prepare(
       `SELECT
@@ -3217,7 +3218,7 @@ export async function refineTranslations(
         s.english,
         s.chinese,
         s.translation_group,
-        s.translation_anchor_id${withSpeakers ? ",\n        s.speaker" : ""}
+        s.translation_anchor_id${includeManuallyEdited ? ",\n        s.manually_edited" : ""}${withSpeakers ? ",\n        s.speaker" : ""}
       FROM classrooms AS c
       LEFT JOIN segments AS s
         ON +s.classroom_id=c.id
@@ -3236,6 +3237,7 @@ export async function refineTranslations(
       chinese: string | null;
       translation_group: string | null;
       translation_anchor_id: string | null;
+      manually_edited?: number | null;
       speaker?: string | null;
     }>();
   if (!joined.results.length) throw new HttpError(404, "未找到课堂。");
@@ -3251,6 +3253,7 @@ export async function refineTranslations(
       chinese: string;
       translation_group: string;
       translation_anchor_id: string | null;
+      manually_edited?: number | null;
       speaker: string | null;
     } => r.id !== null && r.seq !== null,
   );
@@ -3299,6 +3302,7 @@ export async function refineTranslations(
   if (
     sources.every(
       (r, i) =>
+        (!includeManuallyEdited || !r.manually_edited) &&
         r.english === expected[i].english &&
         r.chinese === desired[i].chinese &&
         r.translation_group === JSON.stringify(desired[i].translation_group) &&
@@ -3313,6 +3317,7 @@ export async function refineTranslations(
   if (
     sources.some(
       (r, i) =>
+        (includeManuallyEdited && Boolean(r.manually_edited)) ||
         r.english !== expected[i].english ||
         r.chinese !== expected[i].chinese ||
         r.translation_group !==
@@ -3353,6 +3358,8 @@ export async function refineTranslations(
         ON s.id=e.id AND s.classroom_id=? AND s.owner=?
         WHERE s.id IS NULL OR s.english IS NOT e.english OR s.chinese<>e.chinese
         OR s.translation_group<>e.translation_group${
+          includeManuallyEdited ? "\n        OR s.manually_edited<>0" : ""
+        }${
           withSpeakers ? "\n        OR s.speaker IS NOT e.speaker" : ""
         }
         OR (
@@ -3460,7 +3467,8 @@ export async function refineTranslations(
     | undefined;
   if (!revRow) throw new HttpError(404, "未找到课堂。");
   return { saved: ids.length, segments_revision: revRow.segments_revision };
-  });
+    }),
+  );
 }
 export async function readClassroomTranscriptForSummary(
   owner: string,
