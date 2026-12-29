@@ -7,6 +7,7 @@ type Uint8ArrayWithToBase64 = Uint8Array & {
 export function bytesToBase64(bytes: Uint8Array): string {
   const native = bytes as Uint8ArrayWithToBase64;
   if (typeof native.toBase64 === "function") {
+    // Relies on TC39 defaults ({ alphabet: "base64", omitPadding: false }), matching btoa.
     return native.toBase64();
   }
   if (bytes.length === 0) return "";

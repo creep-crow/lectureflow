@@ -5853,4 +5853,72 @@ test("bytesToBase64 uses native Uint8Array.prototype.toBase64 when available", (
   assert.equal(matchedReceiver, true);
 });
 
+test("bytesToBase64 chunked fallback matches Buffer base64 when toBase64 is unavailable", () => {
+  const expectedBase64 = (view) =>
+    Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("base64");
+
+  const withoutNativeToBase64 = (view) => {
+    Object.defineProperty(view, "toBase64", {
+      configurable: true,
+      value: undefined,
+    });
+    assert.equal(view.toBase64, undefined);
+    return view;
+  };
+
+  const fillDeterministic = (length) => {
+    const buf = new Uint8Array(length);
+    for (let i = 0; i < length; i++) {
+      buf[i] = (i * 31 + 17) & 0xff;
+    }
+    return buf;
+  };
+
+  // Empty buffer
+  assert.equal(bytesToBase64(withoutNativeToBase64(new Uint8Array(0))), "");
+
+  // 1-3 byte padding cases ("==", "=", no padding)
+  for (const input of [
+    new Uint8Array([0x66]),
+    new Uint8Array([0x66, 0x6f]),
+    new Uint8Array([0x66, 0x6f, 0x6f]),
+  ]) {
+    assert.equal(
+      bytesToBase64(withoutNativeToBase64(input)),
+      expectedBase64(input),
+    );
+  }
+
+  // All 256 byte values
+  const allBytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+  assert.equal(
+    bytesToBase64(withoutNativeToBase64(allBytes)),
+    expectedBase64(allBytes),
+  );
+
+  // Single-chunk boundary (32767, 32768) and multi-chunk fallback (32769, 65536, 600000)
+  for (const size of [32767, 32768, 32769, 65536, 600000]) {
+    const buf = fillDeterministic(size);
+    assert.equal(
+      bytesToBase64(withoutNativeToBase64(buf)),
+      expectedBase64(buf),
+      `fallback base64 parity failed for ${size}-byte buffer`,
+    );
+  }
+
+  // Non-zero byteOffset subarrays (single-chunk and multi-chunk)
+  const backing = fillDeterministic(70000);
+  const shortSlice = backing.subarray(13, 13 + 1024);
+  assert.equal(
+    bytesToBase64(withoutNativeToBase64(shortSlice)),
+    expectedBase64(shortSlice),
+  );
+
+  const multiChunkSlice = backing.subarray(1234, 1234 + 40000);
+  assert.equal(
+    bytesToBase64(withoutNativeToBase64(multiChunkSlice)),
+    expectedBase64(multiChunkSlice),
+  );
+});
+
 
