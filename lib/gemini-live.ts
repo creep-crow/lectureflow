@@ -15,6 +15,7 @@ import {
   mergeTokenUsage,
   type NormalizedTokenUsage,
 } from "./provider-usage";
+import { shouldJoinEnglishBoundary } from "./semantic-translation";
 
 export type LiveFallbackHandoff = {
   mic?: MicCapture;
@@ -272,20 +273,6 @@ function isCompletedClauseRevision(
   return false;
 }
 
-const MERGE_NO_SPACE_AFTER = /[-([“‘\s]$/;
-const MERGE_NO_SPACE_BEFORE =
-  /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
-const MERGE_LEADING_DECIMAL = /^\.\d/;
-const MERGE_TRAILING_DIGIT = /\d$/;
-const MERGE_TRAILING_DECIMAL_DOT = /(?:^|[\s\d])\.$/;
-const MERGE_BARE_NUMBERED_LIST_MARKER = /(?:^|\n)\s*[1-9]\d*\.$/;
-const MERGE_TRAILING_REFERENCE_MARKER =
-  /\b(?:section|chapter|step|part|figure|fig|table|equation|eq|page|lesson|module|item|question|problem|example|slide|theorem|lemma|appendix|exercise|lecture|week|day|phase|stage)\s+\d+\.$/i;
-const MERGE_TRAILING_THOUSANDS_COMMA = /(?:^|[^\d,.])\d{1,3}(?:,\d{3})*,$/;
-const MERGE_LEADING_THOUSANDS_GROUP = /^\d{3}(?!\d)/;
-const MERGE_TRAILING_WORD_APOSTROPHE = /\w['’]$/;
-const MERGE_LEADING_CONTRACTION_SUFFIX = /^(?:t|s|re|ve|ll|d|m)\b/i;
-
 export function mergeIncremental(prev: string, next: string): string {
   const prevTrimmed = prev.trim();
   const nextTrimmed = next.trim();
@@ -349,35 +336,9 @@ export function mergeIncremental(prev: string, next: string): string {
   for (let i = 0; i < prev.length; i++) {
     if (prev.charCodeAt(i) === 34) quoteOpen = !quoteOpen;
   }
-  const noSpaceAfterQuote = quoteOpen && prev.endsWith('"');
-  const noSpaceBeforeQuote = quoteOpen && next.startsWith('"');
-  const isSplitLeadingDecimal =
-    MERGE_TRAILING_DIGIT.test(prev) && MERGE_LEADING_DECIMAL.test(next);
-  const isSplitTrailingDecimal =
-    MERGE_TRAILING_DECIMAL_DOT.test(prev) &&
-    /^\d/.test(next) &&
-    !MERGE_BARE_NUMBERED_LIST_MARKER.test(prev) &&
-    !MERGE_TRAILING_REFERENCE_MARKER.test(prev);
-  const isSplitThousandsComma =
-    MERGE_TRAILING_THOUSANDS_COMMA.test(prev) &&
-    MERGE_LEADING_THOUSANDS_GROUP.test(next);
-  const isSplitPostApostropheContraction =
-    MERGE_TRAILING_WORD_APOSTROPHE.test(prev) &&
-    MERGE_LEADING_CONTRACTION_SUFFIX.test(next);
-
-  if (
-    MERGE_NO_SPACE_AFTER.test(prev) ||
-    MERGE_NO_SPACE_BEFORE.test(next) ||
-    noSpaceAfterQuote ||
-    noSpaceBeforeQuote ||
-    isSplitLeadingDecimal ||
-    isSplitTrailingDecimal ||
-    isSplitThousandsComma ||
-    isSplitPostApostropheContraction
-  ) {
-    return prev + next;
-  }
-  return `${prev} ${next}`;
+  return shouldJoinEnglishBoundary(prev, next, quoteOpen)
+    ? prev + next
+    : `${prev} ${next}`;
 }
 
 type SocketTranscriptState = {

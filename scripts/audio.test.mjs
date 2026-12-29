@@ -59,6 +59,9 @@ const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
+const semanticTranslationUrl = asModule(
+  await compile("../lib/semantic-translation.ts"),
+);
 const { MicCapture, mapMicError, subscribeAudioDeviceChanges } =
   await import(micUrl);
 const { GeminiLive, AudioRingBuffer } = await import(
@@ -68,6 +71,10 @@ const { GeminiLive, AudioRingBuffer } = await import(
       .replace(
         'from "./provider-usage"',
         "from " + JSON.stringify(providerUsageUrl),
+      )
+      .replace(
+        'from "./semantic-translation"',
+        "from " + JSON.stringify(semanticTranslationUrl),
       ),
   )
 );
@@ -139,9 +146,6 @@ const { POST: transcribePost } = await import(
 );
 const classroomPollingUrl = asModule(
   await compile("../lib/classroom-polling.ts"),
-);
-const semanticTranslationUrl = asModule(
-  await compile("../lib/semantic-translation.ts"),
 );
 const { displaySegments } = await import(semanticTranslationUrl);
 const { splitFinalizedUtterance } = await import(

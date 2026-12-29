@@ -28,6 +28,9 @@ const micUrl = asModule(await compileTsModule("../lib/mic-capture.ts"));
 const providerUsageUrl = asModule(
   await compileTsModule("../lib/provider-usage.ts"),
 );
+const semanticTranslationUrl = asModule(
+  await compileTsModule("../lib/semantic-translation.ts"),
+);
 const abortableSleepUrl = asModule(
   await compileTsModule("../lib/abortable-sleep.ts"),
 );
@@ -38,6 +41,8 @@ const micImport = {
 const liveImports = {
   ...micImport,
   'from "./provider-usage"': "from " + JSON.stringify(providerUsageUrl),
+  'from "./semantic-translation"':
+    "from " + JSON.stringify(semanticTranslationUrl),
 };
 const classroomTypesUrl = asModule(
   await compileTsModule("../lib/classroom-types.ts"),

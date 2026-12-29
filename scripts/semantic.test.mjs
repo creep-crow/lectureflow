@@ -1127,12 +1127,25 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
     "The value is -0.5 units.",
   );
   assert.equal(
+    joinEnglishFragments(["Use .", "25 mg."]),
+    "Use .25 mg.",
+  );
+  assert.equal(joinEnglishFragments([".", "25"]), ".25");
+  assert.equal(
     joinEnglishFragments(["1.", "25 students"]),
     "1. 25 students",
   );
   assert.equal(
     joinEnglishFragments(["See section 2.", "30 minutes later"]),
     "See section 2. 30 minutes later",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Eq. 2.", "30 minutes"]),
+    "See Eq. 2. 30 minutes",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Fig. 1.", "2 items"]),
+    "See Fig. 1. 2 items",
   );
   assert.equal(
     joinEnglishFragments(["Read chapter 2.", "10 pages left."]),
@@ -1155,6 +1168,7 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
   );
   assert.equal(joinEnglishFragments(["1,", "000,", "000"]), "1,000,000");
   assert.equal(joinEnglishFragments(["$12,", "345.67"]), "$12,345.67");
+  assert.equal(joinEnglishFragments(["0,", "000"]), "0, 000");
   assert.equal(
     joinEnglishFragments(["In 2024,", "100 students"]),
     "In 2024, 100 students",

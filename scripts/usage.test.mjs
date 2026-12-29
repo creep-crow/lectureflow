@@ -107,7 +107,11 @@ const micStubUrl = asModule(`
 const geminiLiveUrl = asModule(
   (await compileTs("lib/gemini-live.ts"))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micStubUrl))
-    .replace('from "./provider-usage"', "from " + JSON.stringify(usageUrl)),
+    .replace('from "./provider-usage"', "from " + JSON.stringify(usageUrl))
+    .replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(semanticTranslationUrl),
+    ),
 );
 
 const [
