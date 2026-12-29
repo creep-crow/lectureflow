@@ -264,6 +264,7 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result.reverse();
 }
 
+// Kept in sync with RETRANSLATE_CONTEXT_BUDGET in lib/segment-edit.ts (server cap: 12000).
 export const DRAFT_CONTEXT_BUDGET = 11000;
 
 /** Collect recent completed bilingual pairs and in-flight English lookback in source order within a shared budget. */
@@ -504,6 +505,7 @@ type Callbacks = {
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
+    glossary?: string,
   ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
@@ -933,16 +935,18 @@ export class FastTranslator {
       if (item.state !== "queued") continue;
       item.state = "active";
       const attempt = ++item.attempt;
+      const glossary = this.callbacks.glossary?.();
       const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
-        this.callbacks.glossary?.(),
+        glossary,
       );
       // Invocation precedes any segmentation timer, including for unfinished clauses.
       const request = this.callbacks.translate(
         item.fragment,
         completed,
         lookback,
+        glossary,
       );
       const isStale = () =>
         this.disposed ||

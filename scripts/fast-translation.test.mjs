@@ -1560,13 +1560,17 @@ test("FastTranslator passes callbacks.glossary into draftContext to bound dispat
     .join("\n")
     .slice(0, 1024);
   let activeGlossary = multilineGlossary;
+  let glossaryReads = 0;
   const observed = [];
 
   const f = fixture(
     {
-      glossary: () => activeGlossary,
-      translate: async (fragment, context, lookback) => {
-        observed.push({ id: fragment.id, context, lookback });
+      glossary: () => {
+        glossaryReads += 1;
+        return activeGlossary;
+      },
+      translate: async (fragment, context, lookback, glossary) => {
+        observed.push({ id: fragment.id, context, lookback, glossary });
         return "初译" + fragment.id;
       },
     },
@@ -1577,7 +1581,9 @@ test("FastTranslator passes callbacks.glossary into draftContext to bound dispat
     f.append("target-1", "First target sentence.");
     await delay();
     assert.equal(observed.length, 1);
+    assert.equal(glossaryReads, 1);
     const first = observed[0];
+    assert.equal(first.glossary, multilineGlossary);
     const glossarySize = JSON.stringify(multilineGlossary.trim()).length;
     const firstCombined =
       JSON.stringify(first.context).length +
@@ -1591,6 +1597,8 @@ test("FastTranslator passes callbacks.glossary into draftContext to bound dispat
     f.append("target-2", "Second target sentence.");
     await delay();
     assert.equal(observed.length, 2);
+    assert.equal(glossaryReads, 2);
+    assert.equal(observed[1].glossary, activeGlossary);
     assert.deepEqual(observed[1].context, []);
     assert.deepEqual(observed[1].lookback, []);
   } finally {
