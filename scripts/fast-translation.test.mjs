@@ -27,6 +27,7 @@ const { TranslationKeyPool } = await import(
 );
 const {
   FastTranslator,
+  DRAFT_CONTEXT_BUDGET,
   completedContext,
   draftContext,
   refinementWindow,
@@ -47,7 +48,7 @@ const {
         ),
     )
   );
-const { applyReloadTranslationErrors, displaySegments } =
+const { applyReloadTranslationErrors, displaySegments, validateGroups } =
   await import(semanticUrl);
 const delay = () => new Promise((r) => setTimeout(r, 5));
 function fixture(
@@ -1472,8 +1473,137 @@ test("draftContext excludes merged non-anchor rows from lookback, strips private
   const combinedSerialized =
     JSON.stringify(boundedChars.completed).length +
     JSON.stringify(boundedChars.lookback).length;
-  assert.ok(combinedSerialized <= 11000);
+  assert.ok(combinedSerialized <= DRAFT_CONTEXT_BUDGET);
   assert.ok(boundedChars.completed.length + boundedChars.lookback.length < 8);
+});
+
+test("draftContext subtracts serialized glossary size for plain, multiline, whitespace-only, and oversized glossaries", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i}`,
+    english: "E".repeat(1107) + i,
+    chinese: i % 2 === 0 ? "中".repeat(500) + i : "",
+    translation_group: [],
+  }));
+  const targetId = "g9";
+
+  const withoutGlossary = draftContext(rows, targetId);
+  const withoutSerialized =
+    JSON.stringify(withoutGlossary.completed).length +
+    JSON.stringify(withoutGlossary.lookback).length;
+  assert.ok(
+    withoutSerialized > 10975 && withoutSerialized <= DRAFT_CONTEXT_BUDGET,
+    `expected baseline context near budget, got ${withoutSerialized}`,
+  );
+
+  // Whitespace-only glossary matches omitting glossary.
+  const whitespaceGlossary = draftContext(rows, targetId, "   \n\t  ");
+  assert.deepEqual(whitespaceGlossary, withoutGlossary);
+
+  // 1,024-character plain glossary would overflow 12,000 without subtraction,
+  // and must stay <= DRAFT_CONTEXT_BUDGET (and <= 12,000) with subtraction.
+  const plainGlossary = "A".repeat(1024);
+  const plainCtx = draftContext(rows, targetId, plainGlossary);
+  const plainContextSize = JSON.stringify(plainCtx.completed).length;
+  const plainLookbackSize = plainCtx.lookback.length
+    ? JSON.stringify(plainCtx.lookback).length
+    : 0;
+  const plainGlossarySize = JSON.stringify(plainGlossary).length;
+  assert.equal(plainGlossarySize, 1026);
+  assert.ok(withoutSerialized + plainGlossarySize > 12000);
+  assert.ok(
+    plainContextSize + plainLookbackSize + plainGlossarySize <=
+      DRAFT_CONTEXT_BUDGET,
+  );
+  assert.ok(plainContextSize + plainLookbackSize + plainGlossarySize <= 12000);
+  assert.ok(plainContextSize + plainLookbackSize < withoutSerialized);
+
+  // 1,024-character multiline glossary (escaped \n characters expand serialized JSON length).
+  const multilineGlossary = Array.from({ length: 64 }, (_, i) =>
+    `T${String(i).padStart(2, "0")}=${"x".repeat(12)}`,
+  )
+    .join("\n")
+    .slice(0, 1024);
+  assert.equal(multilineGlossary.length, 1024);
+  const trimmedMultiline = multilineGlossary.trim();
+  const multilineGlossarySize = JSON.stringify(trimmedMultiline).length;
+  assert.ok(multilineGlossarySize > 1026);
+  const multilineCtx = draftContext(rows, targetId, multilineGlossary);
+  const multilineContextSize = JSON.stringify(multilineCtx.completed).length;
+  const multilineLookbackSize = multilineCtx.lookback.length
+    ? JSON.stringify(multilineCtx.lookback).length
+    : 0;
+  assert.ok(
+    multilineContextSize + multilineLookbackSize + multilineGlossarySize <=
+      DRAFT_CONTEXT_BUDGET,
+  );
+  assert.ok(
+    multilineContextSize + multilineLookbackSize + multilineGlossarySize <= 12000,
+  );
+
+  // Oversized glossary clamps budget to 0 and returns empty completed and lookback arrays.
+  const oversizedGlossary = "Q".repeat(DRAFT_CONTEXT_BUDGET);
+  const clampedCtx = draftContext(rows, targetId, oversizedGlossary);
+  assert.deepEqual(clampedCtx, { completed: [], lookback: [] });
+});
+
+test("FastTranslator passes callbacks.glossary into draftContext to bound dispatched draft payloads", async () => {
+  const initial = Array.from({ length: 8 }, (_, i) => ({
+    id: `p${i}`,
+    english: "E".repeat(1107) + i,
+    chinese: i % 2 === 0 ? "中".repeat(500) + i : "",
+    translation_group: [],
+    offset_ms: i * 1000,
+  }));
+  const multilineGlossary = Array.from({ length: 64 }, (_, i) =>
+    `K${String(i).padStart(2, "0")}:${"v".repeat(12)}`,
+  )
+    .join("\n")
+    .slice(0, 1024);
+  let activeGlossary = multilineGlossary;
+  let glossaryReads = 0;
+  const observed = [];
+
+  const f = fixture(
+    {
+      glossary: () => {
+        glossaryReads += 1;
+        return activeGlossary;
+      },
+      translate: async (fragment, context, lookback, glossary) => {
+        observed.push({ id: fragment.id, context, lookback, glossary });
+        return "初译" + fragment.id;
+      },
+    },
+    initial,
+  );
+
+  try {
+    f.append("target-1", "First target sentence.");
+    await delay();
+    assert.equal(observed.length, 1);
+    assert.equal(glossaryReads, 1);
+    const first = observed[0];
+    assert.equal(first.glossary, multilineGlossary);
+    const glossarySize = JSON.stringify(multilineGlossary.trim()).length;
+    const firstCombined =
+      JSON.stringify(first.context).length +
+      (first.lookback.length ? JSON.stringify(first.lookback).length : 0) +
+      glossarySize;
+    assert.ok(firstCombined <= DRAFT_CONTEXT_BUDGET);
+    assert.ok(firstCombined <= 12000);
+
+    // Updating the glossary getter dynamically applies to subsequent draft requests.
+    activeGlossary = "Z".repeat(DRAFT_CONTEXT_BUDGET);
+    f.append("target-2", "Second target sentence.");
+    await delay();
+    assert.equal(observed.length, 2);
+    assert.equal(glossaryReads, 2);
+    assert.equal(observed[1].glossary, activeGlossary);
+    assert.deepEqual(observed[1].context, []);
+    assert.deepEqual(observed[1].lookback, []);
+  } finally {
+    f.translator.dispose();
+  }
 });
 test("Re-marking an unfinished fragment dirty while polish() is in flight preserves dirty state for continuation merge", async () => {
   let releaseFirstOnRefined;
@@ -2035,6 +2165,161 @@ test("Late draft skipped by onDraft for an already-refined row does not trigger 
     assert.equal(f.refines.length, 0);
     assert.deepEqual(f.rows()[0].translation_group, ["m1", "m2"]);
     assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Late draft for an already-refined anchor or follower skips unguarded onDraft and preserves translation_group", async () => {
+  const initial = [
+    {
+      id: "u1",
+      english: "In this protocol, please",
+      chinese: "在这个方案中，请不要超过 0.25 毫克。",
+      offset_ms: 0,
+      translation_group: ["u1", "u2"],
+    },
+    {
+      id: "u2",
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  // Use the default unguarded fixture onDraft (which overwrites chinese and clears translation_group).
+  const f = fixture(
+    {
+      translate: async (fragment) => "过期初译：" + fragment.id,
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "u1", text: "In this protocol, please" });
+    f.translator.append({ id: "u2", text: "do not exceed 0.25 mg." });
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, []);
+    assert.equal(f.refines.length, 0);
+    assert.deepEqual(f.rows()[0].translation_group, ["u1", "u2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(f.rows()[1].chinese, "");
+    assert.deepEqual(f.rows()[1].translation_group, []);
+    const displayed = displaySegments(f.rows());
+    assert.equal(displayed.length, 1);
+    assert.equal(displayed[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(
+      displayed[0].english,
+      "In this protocol, please do not exceed 0.25 mg.",
+    );
+    const lastPending = f.counts.at(-1);
+    assert.deepEqual(lastPending?.slice(0, 2), [0, false]);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("In-flight draft resolving after refinement does not invoke unguarded onDraft or clobber refined group", async () => {
+  let releaseDraft;
+  const draftGate = new Promise((resolve) => {
+    releaseDraft = resolve;
+  });
+  const initial = [
+    {
+      id: "u1",
+      english: "In this protocol, please",
+      chinese: "",
+      offset_ms: 0,
+      translation_group: [],
+    },
+    {
+      id: "u2",
+      english: "do not exceed 0.25 mg.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async () => {
+        await draftGate;
+        return "过期初译：在这个方案中，请";
+      },
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "u1", text: "In this protocol, please" });
+    await delay();
+    // Simulate refinement completing for ["u1", "u2"] while u1's fast draft is still in flight.
+    f.setRows([
+      {
+        id: "u1",
+        english: "In this protocol, please",
+        chinese: "在这个方案中，请不要超过 0.25 毫克。",
+        offset_ms: 0,
+        translation_group: ["u1", "u2"],
+      },
+      {
+        id: "u2",
+        english: "do not exceed 0.25 mg.",
+        chinese: "",
+        offset_ms: 1000,
+        translation_group: [],
+      },
+    ]);
+    releaseDraft();
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, []);
+    assert.equal(f.refines.length, 0);
+    assert.deepEqual(f.rows()[0].translation_group, ["u1", "u2"]);
+    assert.equal(f.rows()[0].chinese, "在这个方案中，请不要超过 0.25 毫克。");
+    assert.equal(displaySegments(f.rows()).length, 1);
+  } finally {
+    f.translator.dispose();
+  }
+});
+
+test("Draft recovery still invokes onDraft when translation_group is non-empty but chinese is empty or whitespace-only", async () => {
+  const initial = [
+    {
+      id: "r1",
+      english: "First sentence.",
+      chinese: "   ",
+      offset_ms: 0,
+      translation_group: ["r1", "r2"],
+    },
+    {
+      id: "r2",
+      english: "Second sentence.",
+      chinese: "",
+      offset_ms: 1000,
+      translation_group: [],
+    },
+  ];
+  const f = fixture(
+    {
+      translate: async (fragment) =>
+        fragment.id === "r1" ? "第一句。" : "第二句。",
+    },
+    initial,
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    f.translator.append({ id: "r1", text: "First sentence." });
+    f.translator.append({ id: "r2", text: "Second sentence." });
+    await f.translator.finish();
+
+    assert.deepEqual(f.drafts, ["r1", "r2"]);
+    assert.equal(f.rows()[0].chinese, "第一句。");
+    assert.equal(f.rows()[1].chinese, "第二句。");
   } finally {
     f.translator.dispose();
   }
@@ -3979,3 +4264,478 @@ test("FastTranslator.polish discards stale speaker-race refinements without stal
     translator.dispose();
   }
 });
+
+test("FastTranslator.polish clears rejectedDrafts on commit even when a merged non-anchor segment is retried mid-flight (Case A)", async () => {
+  let resolveFirstCommit;
+  let firstCommitStartedResolve;
+  const firstCommitStarted = new Promise((resolve) => {
+    firstCommitStartedResolve = resolve;
+  });
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const seenWindows = [];
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => {
+        seenWindows.push(window);
+        // Simulate server-side draft coverage validation (/api/translate/segments).
+        validateGroups(window.fragments, window.drafts, true);
+        return [
+          {
+            ids: window.fragments.map((f) => f.id),
+            translation: `精修合并#${seenWindows.length}：当大气压下降时，沸点降至 90 摄氏度。`,
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        if (seenWindows.length === 1) {
+          firstCommitStartedResolve();
+          await new Promise((resolve) => {
+            resolveFirstCommit = resolve;
+          });
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await firstCommitStarted;
+    // Re-dirty only the non-anchor member mid-flight while the first merge is committing.
+    translator.retryRefinement("syn_02");
+    resolveFirstCommit();
+    await translator.finish();
+
+    assert.deepEqual(errors, []);
+    assert.equal(seenWindows.length, 2);
+    assert.deepEqual(
+      seenWindows[1].fragments.map((f) => f.id),
+      ["syn_01", "syn_02"],
+    );
+    assert.deepEqual(seenWindows[1].drafts, [
+      {
+        id: "syn_01",
+        ids: ["syn_01", "syn_02"],
+        translation: "精修合并#1：当大气压下降时，沸点降至 90 摄氏度。",
+      },
+    ]);
+    assert.equal(
+      rows[0].chinese,
+      "精修合并#2：当大气压下降时，沸点降至 90 摄氏度。",
+    );
+    assert.deepEqual(rows[0].translation_group, ["syn_01", "syn_02"]);
+    assert.equal(rows[1].chinese, "");
+    assert.deepEqual(rows[1].translation_group, []);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator.polish clears rejectedDrafts on commit when the merged group is retried mid-flight (Case B)", async () => {
+  let resolveFirstCommit;
+  let firstCommitStartedResolve;
+  const firstCommitStarted = new Promise((resolve) => {
+    firstCommitStartedResolve = resolve;
+  });
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const seenWindows = [];
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => {
+        seenWindows.push(window);
+        validateGroups(window.fragments, window.drafts, true);
+        return [
+          {
+            ids: window.fragments.map((f) => f.id),
+            translation: `精修合并#${seenWindows.length}：当大气压下降时，沸点降至 90 摄氏度。`,
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        if (seenWindows.length === 1) {
+          firstCommitStartedResolve();
+          await new Promise((resolve) => {
+            resolveFirstCommit = resolve;
+          });
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await firstCommitStarted;
+    // Re-dirty the entire merged group mid-flight while the first merge is committing.
+    translator.retryRefinements(["syn_01", "syn_02"]);
+    resolveFirstCommit();
+    await translator.finish();
+
+    assert.deepEqual(errors, []);
+    assert.equal(seenWindows.length, 2);
+    assert.deepEqual(
+      seenWindows[1].fragments.map((f) => f.id),
+      ["syn_01", "syn_02"],
+    );
+    assert.deepEqual(seenWindows[1].drafts, [
+      {
+        id: "syn_01",
+        ids: ["syn_01", "syn_02"],
+        translation: "精修合并#1：当大气压下降时，沸点降至 90 摄氏度。",
+      },
+    ]);
+    assert.equal(
+      rows[0].chinese,
+      "精修合并#2：当大气压下降时，沸点降至 90 摄氏度。",
+    );
+    assert.deepEqual(rows[0].translation_group, ["syn_01", "syn_02"]);
+    assert.equal(rows[1].chinese, "");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("refinementWindow walks back to owning anchors and skips covered non-anchor rejectedDrafts while preserving unmerged rejectedDrafts", () => {
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "当大气压下降时，沸点降至 90 摄氏度。",
+      translation_group: ["syn_01", "syn_02"],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_03",
+      english: "This unmerged clause still needs refinement.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const rejectedDrafts = new Map([
+    ["syn_02", "沸点降至 90 摄氏度。"],
+    ["syn_03", "这个未合并分句仍需精修。"],
+  ]);
+
+  // Dirtying only the covered non-anchor row must resolve its owning anchor syn_01
+  // and emit only the anchor draft without duplicating syn_02.
+  const singleMemberWin = refinementWindow(
+    rows,
+    new Set(["syn_02"]),
+    rejectedDrafts,
+  );
+  assert.ok(singleMemberWin);
+  assert.deepEqual(
+    singleMemberWin.fragments.map((f) => f.id),
+    ["syn_01", "syn_02"],
+  );
+  assert.deepEqual(singleMemberWin.drafts, [
+    {
+      id: "syn_01",
+      ids: ["syn_01", "syn_02"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(singleMemberWin.fragments, singleMemberWin.drafts, true);
+
+  // Dirtying the whole group must also omit the stale covered non-anchor rejected draft.
+  const groupWin = refinementWindow(
+    rows,
+    new Set(["syn_01", "syn_02"]),
+    rejectedDrafts,
+  );
+  assert.ok(groupWin);
+  assert.deepEqual(
+    groupWin.fragments.map((f) => f.id),
+    ["syn_01", "syn_02"],
+  );
+  assert.deepEqual(groupWin.drafts, [
+    {
+      id: "syn_01",
+      ids: ["syn_01", "syn_02"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(groupWin.fragments, groupWin.drafts, true);
+
+  // An unmerged segment following a translated group with empty chinese and a valid
+  // rejectedDrafts entry must still resolve as its own anchor and emit its draft.
+  const unmergedWin = refinementWindow(
+    rows,
+    new Set(["syn_03"]),
+    rejectedDrafts,
+  );
+  assert.ok(unmergedWin);
+  assert.deepEqual(
+    unmergedWin.fragments.map((f) => f.id),
+    ["syn_03"],
+  );
+  assert.deepEqual(unmergedWin.drafts, [
+    {
+      id: "syn_03",
+      ids: ["syn_03"],
+      translation: "这个未合并分句仍需精修。",
+    },
+  ]);
+  validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
+});
+
+test("FastTranslator.polish preserves rejectedDrafts when onRefined throws so draft failure reporting and retry still work", async () => {
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  let commitAttempts = 0;
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => [
+        {
+          ids: window.fragments.map((f) => f.id),
+          translation: "当大气压下降时，沸点降至 90 摄氏度。",
+        },
+      ],
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        commitAttempts += 1;
+        if (commitAttempts === 1) {
+          throw new Error("模拟持久化失败");
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await translator.finish();
+    assert.deepEqual(errors, [
+      { msg: "模拟持久化失败", ids: ["syn_02"], stage: "draft" },
+      { msg: "模拟持久化失败", ids: ["syn_01"], stage: "refine" },
+    ]);
+
+    translator.retryRefinement("syn_02");
+    await translator.finish();
+    assert.equal(commitAttempts, 2);
+    assert.equal(rows[0].chinese, "当大气压下降时");
+    assert.equal(rows[1].chinese, "当大气压下降时，沸点降至 90 摄氏度。");
+    assert.deepEqual(rows[1].translation_group, ["syn_02"]);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("refinementWindow treats whitespace-only chinese as empty and ignores covered non-anchor rejectedDrafts in slice budget", () => {
+  const rows = [
+    {
+      id: "ws_01",
+      english: "When atmospheric pressure drops",
+      chinese: "当大气压下降时，沸点降至 90 摄氏度。",
+      translation_group: ["ws_01", "ws_02", "ws_03"],
+    },
+    {
+      id: "ws_02",
+      english: "in high-altitude regions",
+      chinese: "   ",
+      translation_group: [],
+    },
+    {
+      id: "ws_03",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "\t\n ",
+      translation_group: [],
+    },
+    {
+      id: "ws_04",
+      english: "This unmerged clause has whitespace chinese and a rejected draft.",
+      chinese: "  ",
+      translation_group: [],
+    },
+  ];
+  const rejectedDrafts = new Map([
+    // Oversized stale rejected draft on a covered non-anchor member must not
+    // blow the 32,000-character chinese budget in collectRefinementSlice.
+    ["ws_03", "译".repeat(33000)],
+    ["ws_04", "这个未合并分句仍有有效草稿。"],
+  ]);
+
+  // Dirtying ws_03 (whitespace-only chinese) must walk past whitespace-only ws_02
+  // to owning anchor ws_01, ignore ws_03's oversized rejectedDrafts in the budget,
+  // and emit only ws_01's anchor draft.
+  const coveredWin = refinementWindow(rows, new Set(["ws_03"]), rejectedDrafts);
+  assert.ok(coveredWin);
+  assert.deepEqual(
+    coveredWin.fragments.map((f) => f.id),
+    ["ws_01", "ws_02", "ws_03"],
+  );
+  assert.deepEqual(coveredWin.drafts, [
+    {
+      id: "ws_01",
+      ids: ["ws_01", "ws_02", "ws_03"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(coveredWin.fragments, coveredWin.drafts, true);
+
+  // Dirtying unmerged ws_04 (whitespace-only chinese + rejectedDraft) must fall
+  // back to the rejectedDraft translation rather than emitting whitespace.
+  const unmergedWin = refinementWindow(
+    rows,
+    new Set(["ws_04"]),
+    rejectedDrafts,
+  );
+  assert.ok(unmergedWin);
+  assert.deepEqual(
+    unmergedWin.fragments.map((f) => f.id),
+    ["ws_04"],
+  );
+  assert.deepEqual(unmergedWin.drafts, [
+    {
+      id: "ws_04",
+      ids: ["ws_04"],
+      translation: "这个未合并分句仍有有效草稿。",
+    },
+  ]);
+  validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
+});
+

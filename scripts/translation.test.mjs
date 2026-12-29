@@ -1478,6 +1478,18 @@ test("createTranslationCallbacks builds draft/refine payloads, timeouts, key hea
     nextResponse = { translation: "空白术语" };
     await translate({ id: "s5", text: "blank" }, [], []);
     assert.equal("glossary" in calls[6].body, false);
+
+    // 6. Explicit glossary snapshot argument overrides config.customVocabulary (including empty string)
+    activeConfig = {
+      ...activeConfig,
+      customVocabulary: "NEW_TERM = 新术语",
+    };
+    nextResponse = { translation: "快照术语" };
+    await translate({ id: "s6", text: "snapshot" }, [], [], "  OLD_TERM = 旧术语  ");
+    assert.equal(calls[7].body.glossary, "OLD_TERM = 旧术语");
+
+    await translate({ id: "s7", text: "cleared" }, [], [], "");
+    assert.equal("glossary" in calls[8].body, false);
   } finally {
     delete globalThis.__testTranslationRequestApi;
   }
