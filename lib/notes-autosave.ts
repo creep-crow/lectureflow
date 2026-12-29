@@ -170,6 +170,10 @@ export class NotesAutosaveController {
     }
   }
 
+  private isActiveLoad(activeId: string, activeLoadSeq: number): boolean {
+    return this.classroomId === activeId && this.loadSeq === activeLoadSeq;
+  }
+
   setCallbacks(callbacks: {
     onSaved?: (classroom: Classroom) => void;
     onConflictLoaded?: (data: ClassroomData) => void;
@@ -196,6 +200,7 @@ export class NotesAutosaveController {
     this.clearTimer();
     this.loadSeq++;
     const currentLoadSeq = this.loadSeq;
+    this.inFlight = null;
     this.journalWriteSeq++;
     this.activeJournalWriteId = undefined;
     this.classroomId = classroom?.id ?? null;
@@ -392,11 +397,12 @@ export class NotesAutosaveController {
     }
 
     const activeId = this.classroomId;
+    const activeLoadSeq = this.loadSeq;
     const run = async (): Promise<boolean> => {
       let retriedMetadataConflict = false;
       try {
         while (
-          this.classroomId === activeId &&
+          this.isActiveLoad(activeId, activeLoadSeq) &&
           this.draft !== this.savedNotes
         ) {
           if (this.draft.length > this.maxLength) {
@@ -418,7 +424,7 @@ export class NotesAutosaveController {
             if (this.options.journal?.awaitWrites) {
               await this.options.journal.awaitWrites();
             }
-            if (this.classroomId !== activeId) {
+            if (!this.isActiveLoad(activeId, activeLoadSeq)) {
               return true;
             }
             const saved = await this.options.patchNotes(
@@ -426,7 +432,7 @@ export class NotesAutosaveController {
               payloadNotes,
               payloadRevision,
             );
-            if (this.classroomId !== activeId) {
+            if (!this.isActiveLoad(activeId, activeLoadSeq)) {
               return true;
             }
             this.savedNotes = saved.notes;
@@ -448,12 +454,13 @@ export class NotesAutosaveController {
             // and loop once more with the returned revision and latest draft.
             this.persistDraftToJournal(activeId, this.draft, this.revision);
           } catch (e) {
-            if (this.classroomId !== activeId) {
+            if (!this.isActiveLoad(activeId, activeLoadSeq)) {
               return true;
             }
             if (e instanceof ApiError && e.status === 409) {
               const conflictResult = await this.handleConflict(
                 activeId,
+                activeLoadSeq,
                 payloadRevision,
                 !retriedMetadataConflict,
               );
@@ -471,7 +478,10 @@ export class NotesAutosaveController {
             return false;
           }
         }
-        if (this.classroomId === activeId && this.saveState === "saving") {
+        if (
+          this.isActiveLoad(activeId, activeLoadSeq) &&
+          this.saveState === "saving"
+        ) {
           this.saveState = "saved";
           this.error = "";
           this.errorInfo = null;
@@ -486,18 +496,21 @@ export class NotesAutosaveController {
     };
     const task = run();
 
-    this.inFlight = task;
+    if (this.isActiveLoad(activeId, activeLoadSeq)) {
+      this.inFlight = task;
+    }
     return task;
   }
 
   private async handleConflict(
     activeId: string,
+    activeLoadSeq: number,
     payloadRevision: number,
     allowMetadataRetry: boolean,
   ): Promise<boolean | "retry"> {
     try {
       const latest = await this.options.fetchLatest(activeId);
-      if (this.classroomId !== activeId) {
+      if (!this.isActiveLoad(activeId, activeLoadSeq)) {
         return true;
       }
       const previousSavedNotes = this.savedNotes;
@@ -553,7 +566,7 @@ export class NotesAutosaveController {
       this.emit();
       return true;
     } catch (inner) {
-      if (this.classroomId !== activeId) {
+      if (!this.isActiveLoad(activeId, activeLoadSeq)) {
         return true;
       }
       const info = toRecoveryError(inner, "笔记同步冲突，请重试。");
