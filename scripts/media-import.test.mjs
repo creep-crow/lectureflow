@@ -471,9 +471,21 @@ async function loadRecordsMediaImport() {
       ),
   );
   const streamUrl = asModule(await compile("../lib/translation-stream.ts"));
+  const streamingClientUrl = asModule(
+    (await compile("../lib/streaming-client.ts"))
+      .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
+      .replace(
+        'from "./translation-stream"',
+        "from " + JSON.stringify(streamUrl),
+      ),
+  );
   const translationClientUrl = asModule(
     (await compile("../lib/translation-client.ts"))
       .replace('from "./classroom-client"', "from " + JSON.stringify(clientUrl))
+      .replace(
+        'from "./streaming-client"',
+        "from " + JSON.stringify(streamingClientUrl),
+      )
       .replace(
         'from "./translation-stream"',
         "from " + JSON.stringify(streamUrl),
