@@ -163,12 +163,44 @@ const classroomClientUrl = asModule(
     ),
 );
 const { ApiError, api } = await import(classroomClientUrl);
+const zodUrl = import.meta.resolve("zod");
+const translationConfigUrl = asModule(
+  (await compile("../lib/translation-config.ts")).replaceAll(
+    'from "zod"',
+    "from " + JSON.stringify(zodUrl),
+  ),
+);
+const connectionPreferencesUrl = asModule(
+  (await compile("../lib/connection-preferences.ts")).replace(
+    'from "./translation-config"',
+    "from " + JSON.stringify(translationConfigUrl),
+  ),
+);
+const streamingClientUrl = asModule(
+  (await compile("../lib/streaming-client.ts"))
+    .replace(
+      'from "./classroom-client"',
+      "from " + JSON.stringify(classroomClientUrl),
+    )
+    .replace(
+      'from "./connection-preferences"',
+      "from " + JSON.stringify(connectionPreferencesUrl),
+    )
+    .replace(
+      'from "./translation-stream"',
+      "from " + JSON.stringify(streamUrl),
+    ),
+);
 const { translationApi } = await import(
   asModule(
     (await compile("../lib/translation-client.ts"))
       .replace(
         'from "./classroom-client"',
         "from " + JSON.stringify(classroomClientUrl),
+      )
+      .replace(
+        'from "./streaming-client"',
+        "from " + JSON.stringify(streamingClientUrl),
       )
       .replace(
         'from "./translation-stream"',
