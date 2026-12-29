@@ -2635,6 +2635,10 @@ test("Fidelity check handles compound ratio units, denominator/negative exponent
       chinese: "血糖是 90 毫克每分升。",
     },
     {
+      english: "The blood glucose is 90 mg/dL.",
+      chinese: "血糖是 90 mg／dL。",
+    },
+    {
       english: "The irradiance is 100 W/m^2.",
       chinese: "辐照度是 100 瓦每平方米。",
     },
@@ -2829,6 +2833,38 @@ test("Fidelity check handles compound ratio units, denominator/negative exponent
       english: "We have 5 samples and 10 mg of reagent.",
       chinese: "我们有 5 个样本和 10 毫克试剂。",
     },
+    {
+      english: "The temperature range is -20,000 to -10,000 meters.",
+      chinese: "温度范围是 -2 到 -1 万米。",
+    },
+    {
+      english: "The range is -20,000 to -10,000 meters.",
+      chinese: "范围是负 2 到负 1 万米。",
+    },
+    {
+      english: "The range is -20,000 to -10,000 meters.",
+      chinese: "范围是负二到负一万米。",
+    },
+    {
+      english: "The range is -10 to 20,000 meters.",
+      chinese: "范围是 -10 到 2 万米。",
+    },
+    {
+      english: "The distance is 1,000 to 2,000 meters.",
+      chinese: "距离是 1 千到 2 千米。",
+    },
+    {
+      english: "The distance is 1,000 to 2,000 meters.",
+      chinese: "距离是一千到两千米。",
+    },
+    {
+      english: "Assign group 1 to 50 mg.",
+      chinese: "将第 1 组分配为 50 毫克。",
+    },
+    {
+      english: "Set channel 1 to 5 kHz.",
+      chinese: "将通道 1 设置为 5 千赫兹。",
+    },
   ];
 
   for (let i = 0; i < validRangeCases.length; i++) {
@@ -2856,6 +2892,14 @@ test("Fidelity check handles compound ratio units, denominator/negative exponent
     {
       english: "The distance is 1 to 2 km.",
       chinese: "距离是 1 到 2 万米。",
+    },
+    {
+      english: "The range is -100,000 to 20,000 meters.",
+      chinese: "范围是 -10 到 2 万米。",
+    },
+    {
+      english: "The dose is 90 mg.",
+      chinese: "剂量是 90 mg／dL。",
     },
   ];
 
