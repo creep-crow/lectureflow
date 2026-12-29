@@ -287,6 +287,53 @@ export function applyLocalSegmentEdit(
   );
 }
 
+export type ReconcileConflictOptions = {
+  retiredSegmentIds?: readonly string[];
+  queriedSegmentIds?: readonly string[];
+};
+
+function expandConnectedSegmentGroupIds(
+  rows: readonly Segment[],
+  affectedIds: Set<string>,
+): void {
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const row of rows) {
+      const group = row.translation_group;
+      if (!group?.length) continue;
+      if (
+        affectedIds.has(row.id) ||
+        group.some((memberId) => affectedIds.has(memberId))
+      ) {
+        if (!affectedIds.has(row.id)) {
+          affectedIds.add(row.id);
+          grew = true;
+        }
+        for (const memberId of group) {
+          if (!affectedIds.has(memberId)) {
+            affectedIds.add(memberId);
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Collects all segment IDs connected to rootSegmentId through local
+ * translation_group links (including rootSegmentId itself).
+ */
+export function collectConnectedSegmentGroupIds(
+  segments: readonly Segment[],
+  rootSegmentId: string,
+): string[] {
+  const affectedIds = new Set<string>([rootSegmentId]);
+  expandConnectedSegmentGroupIds(segments, affectedIds);
+  return Array.from(affectedIds);
+}
+
 /**
  * Reconciles only the conflicted segment and its translation_group members
  * (across both local and server snapshots) without touching other active live
@@ -297,40 +344,36 @@ export function reconcileConflictSegment(
   currentSegments: readonly Segment[],
   serverSegments: readonly Segment[],
   conflictSegmentId?: string,
+  options?: ReconcileConflictOptions,
 ): Segment[] {
   if (!conflictSegmentId) {
     return currentSegments.slice();
   }
 
+  const retiredIds =
+    options?.retiredSegmentIds && options.retiredSegmentIds.length > 0
+      ? new Set<string>(options.retiredSegmentIds)
+      : null;
+  const queriedIds =
+    options?.queriedSegmentIds !== undefined
+      ? new Set<string>(options.queriedSegmentIds)
+      : null;
+
   const affectedIds = new Set<string>([conflictSegmentId]);
-  const expandGroup = (rows: readonly Segment[]) => {
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const row of rows) {
-        const group = row.translation_group;
-        if (!group?.length) continue;
-        if (
-          affectedIds.has(row.id) ||
-          group.some((memberId) => affectedIds.has(memberId))
-        ) {
-          if (!affectedIds.has(row.id)) {
-            affectedIds.add(row.id);
-            grew = true;
-          }
-          for (const memberId of group) {
-            if (!affectedIds.has(memberId)) {
-              affectedIds.add(memberId);
-              grew = true;
-            }
-          }
-        }
-      }
+  if (queriedIds) {
+    for (const id of queriedIds) {
+      affectedIds.add(id);
     }
-  };
-  expandGroup(currentSegments);
-  expandGroup(serverSegments);
-  expandGroup(currentSegments);
+  }
+  if (retiredIds) {
+    for (const id of retiredIds) {
+      affectedIds.add(id);
+    }
+  }
+
+  expandConnectedSegmentGroupIds(currentSegments, affectedIds);
+  expandConnectedSegmentGroupIds(serverSegments, affectedIds);
+  expandConnectedSegmentGroupIds(currentSegments, affectedIds);
 
   const serverById = new Map<string, Segment>();
   for (const row of serverSegments) {
@@ -350,6 +393,12 @@ export function reconcileConflictSegment(
     const serverRow = serverById.get(row.id);
     if (serverRow) {
       next.push({ ...serverRow });
+    } else if (
+      queriedIds !== null &&
+      !queriedIds.has(row.id) &&
+      !retiredIds?.has(row.id)
+    ) {
+      next.push(row);
     }
   }
 

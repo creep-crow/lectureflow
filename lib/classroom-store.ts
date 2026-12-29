@@ -1,5 +1,6 @@
 import { db, HttpError } from "./server";
 import {
+  MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS,
   SPEAKER_ID_RE,
   UNFILED_FOLDER_ID,
   parseClassroomTagsJson,
@@ -3559,24 +3560,46 @@ export type UpdateSegmentResult = {
   segments_revision: number;
 };
 
+function normalizeExtraSegmentIds(
+  segmentId: string,
+  extraSegmentIds?: readonly string[],
+): string[] {
+  if (!extraSegmentIds?.length) return [];
+  const normalized: string[] = [];
+  const seen = new Set<string>([segmentId]);
+  for (const raw of extraSegmentIds) {
+    if (normalized.length >= MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS) break;
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
 function buildSegmentGroupQuery(
   d1: ReturnType<typeof db>,
   owner: string,
   id: string,
-  targetSegmentId: string,
+  targetSegmentIds: readonly string[],
   withSpeakers: boolean,
   includeManuallyEdited: boolean,
   withBookmarked = false,
 ) {
+  const targetPredicate =
+    targetSegmentIds.length === 1
+      ? "id=?"
+      : `id IN (${targetSegmentIds.map(() => "?").join(",")})`;
   return d1
     .prepare(
       `WITH target AS (
         SELECT id, translation_anchor_id, translation_group
         FROM segments
-        WHERE id=? AND classroom_id=? AND owner=?
+        WHERE ${targetPredicate} AND classroom_id=? AND owner=?
       ),
       anchor AS (
-        SELECT COALESCE(t.translation_anchor_id, t.id) AS anchor_id
+        SELECT DISTINCT COALESCE(t.translation_anchor_id, t.id) AS anchor_id
         FROM target AS t
       ),
       member_ids(id) AS (
@@ -3617,7 +3640,7 @@ function buildSegmentGroupQuery(
       ORDER BY seq`,
     )
     .bind(
-      targetSegmentId,
+      ...targetSegmentIds,
       id,
       owner,
       id,
@@ -3633,7 +3656,13 @@ export async function readSegmentGroup(
   owner: string,
   id: string,
   segmentId: string,
+  extraSegmentIds?: readonly string[],
 ): Promise<SegmentGroupResponse> {
+  const normalizedExtraIds = normalizeExtraSegmentIds(
+    segmentId,
+    extraSegmentIds,
+  );
+  const requestedIds = [segmentId, ...normalizedExtraIds];
   const d1 = db();
   return withSpeakerColumnsFallback(d1, (withSpeakers) =>
     withBookmarkedColumnFallback(d1, async (withBookmarked) => {
@@ -3651,7 +3680,7 @@ export async function readSegmentGroup(
               d1,
               owner,
               id,
-              segmentId,
+              requestedIds,
               withSpeakers,
               includeManuallyEdited,
               withBookmarked,
@@ -3667,7 +3696,10 @@ export async function readSegmentGroup(
       }
 
       const segRows = batch[1].results as RawSegment[];
-      if (segRows.length > 0) {
+      const returnedIds = new Set(segRows.map((row) => row.id));
+      const missingIds = requestedIds.filter((reqId) => !returnedIds.has(reqId));
+
+      if (missingIds.length === 0) {
         return {
           classroom: {
             id,
@@ -3678,36 +3710,75 @@ export async function readSegmentGroup(
         };
       }
 
-      let retiredRow: { anchor_id: string } | null = null;
+      let retiredRows: Array<{ id: string; anchor_id: string }> = [];
       try {
-        retiredRow = await d1
+        const retiredPredicate =
+          missingIds.length === 1
+            ? "id=?"
+            : `id IN (${missingIds.map(() => "?").join(",")})`;
+        const result = await d1
           .prepare(
-            "SELECT anchor_id FROM retired_segments WHERE id=? AND classroom_id=? AND owner=?",
+            `SELECT id, anchor_id FROM retired_segments WHERE ${retiredPredicate} AND classroom_id=? AND owner=?`,
           )
-          .bind(segmentId, id, owner)
-          .first<{ anchor_id: string }>();
+          .bind(...missingIds, id, owner)
+          .all<{ id: string; anchor_id: string }>();
+        retiredRows = result.results;
       } catch (error) {
         if (!isMissingRetiredSegmentsTableError(error)) throw error;
       }
 
-      if (!retiredRow) {
+      const retiredIds = retiredRows.map((row) => row.id);
+      const retiredIdSet = new Set(retiredIds);
+
+      if (!returnedIds.has(segmentId) && !retiredIdSet.has(segmentId)) {
         throw new HttpError(404, "未找到该转写片段。");
       }
 
-      const anchorRows = await runWithManuallyEditedFallback(
-        async (includeManuallyEdited) =>
-          (
-            await buildSegmentGroupQuery(
-              d1,
-              owner,
-              id,
-              retiredRow.anchor_id,
-              withSpeakers,
-              includeManuallyEdited,
-              withBookmarked,
-            ).all<RawSegment>()
-          ).results,
-      );
+      const unfetchedAnchorIds: string[] = [];
+      const seenAnchors = new Set<string>();
+      for (const row of retiredRows) {
+        if (
+          !row.anchor_id ||
+          returnedIds.has(row.anchor_id) ||
+          seenAnchors.has(row.anchor_id)
+        ) {
+          continue;
+        }
+        seenAnchors.add(row.anchor_id);
+        unfetchedAnchorIds.push(row.anchor_id);
+      }
+
+      let combinedRows = segRows;
+      if (unfetchedAnchorIds.length > 0) {
+        const anchorRows = await runWithManuallyEditedFallback(
+          async (includeManuallyEdited) =>
+            (
+              await buildSegmentGroupQuery(
+                d1,
+                owner,
+                id,
+                unfetchedAnchorIds,
+                withSpeakers,
+                includeManuallyEdited,
+                withBookmarked,
+              ).all<RawSegment>()
+            ).results,
+        );
+        if (anchorRows.length > 0) {
+          const byId = new Map<string, RawSegment>();
+          for (const row of segRows) {
+            byId.set(row.id, row);
+          }
+          for (const row of anchorRows) {
+            if (!byId.has(row.id)) {
+              byId.set(row.id, row);
+            }
+          }
+          combinedRows = Array.from(byId.values()).sort(
+            (a, b) => (a.seq ?? 0) - (b.seq ?? 0),
+          );
+        }
+      }
 
       return {
         classroom: {
@@ -3715,8 +3786,8 @@ export async function readSegmentGroup(
           title: classroomRow.title,
           segments_revision: classroomRow.segments_revision ?? 0,
         },
-        segments: anchorRows.map(parseSegmentRow),
-        retired_segment_ids: [segmentId],
+        segments: combinedRows.map(parseSegmentRow),
+        ...(retiredIds.length > 0 ? { retired_segment_ids: retiredIds } : {}),
       };
     }),
   );

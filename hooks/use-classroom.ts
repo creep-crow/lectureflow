@@ -3841,10 +3841,42 @@ export function useClassroom() {
       if (!active || demoRef.current) return null;
       const idleBeforeFetch = isIdleForSegmentSync();
       if (!idleBeforeFetch && conflictSegmentId) {
+        const localGroupIds = new Set<string>([conflictSegmentId]);
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const row of segmentsRef.current) {
+            const group = row.translation_group;
+            if (!group?.length) continue;
+            if (
+              localGroupIds.has(row.id) ||
+              group.some((memberId) => localGroupIds.has(memberId))
+            ) {
+              if (!localGroupIds.has(row.id)) {
+                localGroupIds.add(row.id);
+                grew = true;
+              }
+              for (const memberId of group) {
+                if (!localGroupIds.has(memberId)) {
+                  localGroupIds.add(memberId);
+                  grew = true;
+                }
+              }
+            }
+          }
+        }
+        const extraMemberIds = Array.from(localGroupIds)
+          .filter((memberId) => memberId !== conflictSegmentId)
+          .slice(0, 32);
+        const queriedSegmentIds = [conflictSegmentId, ...extraMemberIds];
+        const query =
+          extraMemberIds.length > 0
+            ? `?member_ids=${encodeURIComponent(extraMemberIds.join(","))}`
+            : "";
         let targeted: SegmentGroupResponse | null = null;
         try {
           targeted = await api<SegmentGroupResponse>(
-            `/api/classrooms/${encodeURIComponent(active.id)}/segments/${encodeURIComponent(conflictSegmentId)}`,
+            `/api/classrooms/${encodeURIComponent(active.id)}/segments/${encodeURIComponent(conflictSegmentId)}${query}`,
           );
         } catch (err) {
           const status = (err as { status?: number } | null | undefined)?.status;
@@ -3873,6 +3905,10 @@ export function useClassroom() {
               rows,
               targeted.segments,
               conflictSegmentId,
+              {
+                retiredSegmentIds: targeted.retired_segment_ids,
+                queriedSegmentIds,
+              },
             );
             return reconciledSegments;
           });
