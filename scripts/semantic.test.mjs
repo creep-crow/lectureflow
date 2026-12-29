@@ -2582,6 +2582,9 @@ test("Fidelity check parses source fractions as rationals, accepts percent equiv
     { english: "The slope is -3/4.", chinese: "斜率是 -0.75。" },
     { english: "Wait 1/2 hour.", chinese: "等待半小时。" },
     { english: "Wait 1/2 hour.", chinese: "等待 30 分钟。" },
+    { english: "Wait 1/2 hour.", chinese: "等待 1/2 小时。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 1/4 毫克。" },
+    { english: "The dose is 1/4 mg.", chinese: "剂量是 0.25 毫克。" },
     // Non-fraction guards: dates, compound units, and division by zero
     { english: "The exam is on 12/27/2026.", chinese: "考试在 2026 年 12 月 27 日举行。" },
     { english: "The speed is 10 m/s.", chinese: "速度是每秒 10 米。" },
@@ -2632,6 +2635,37 @@ test("Fidelity check parses source fractions as rationals, accepts percent equiv
     );
     assert.ok(
       issues.some((issue) => issue.code === "missing_numeric_token"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 3. Unit-bearing literal fraction with wrong unit or inverted value must fail unit_mismatch
+  const wrongUnitFractionCases = [
+    {
+      english: "Wait 1/2 hour.",
+      chinese: "等待 1/2 分钟。",
+      reason: "1/2 hour translated as 1/2 分钟 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 1/4 mg.",
+      chinese: "剂量是 1/4 克。",
+      reason: "1/4 mg translated as 1/4 克 must fail unit_mismatch",
+    },
+    {
+      english: "The dose is 3/4 mg.",
+      chinese: "剂量是 4/3 毫克。",
+      reason: "inverted 4/3 毫克 must fail unit_mismatch for 3/4 mg",
+    },
+  ];
+
+  for (let i = 0; i < wrongUnitFractionCases.length; i++) {
+    const { english, chinese, reason } = wrongUnitFractionCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `frac-unit-bad-${i}`, text: english }],
+      [{ ids: [`frac-unit-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
       `${reason}: "${english}" -> "${chinese}"`,
     );
   }
@@ -2727,6 +2761,14 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
       english: "The catalyst reduces NO emissions.",
       chinese: "该催化剂可减少一氧化氮排放。",
     },
+    {
+      english: "NO binding to heme activates guanylate cyclase.",
+      chinese: "一氧化氮与血红素结合会激活鸟苷酸环化酶。",
+    },
+    {
+      english: "Endothelial NO production increases during exercise.",
+      chinese: "运动期间内皮一氧化氮生成增加。",
+    },
     // not only ... but (also)
     {
       english: "This algorithm is not only fast, but also accurate.",
@@ -2776,6 +2818,31 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
       english: "There is NO solution.",
       chinese: "存在解。",
       reason: "emphatic non-chemical NO must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding under these conditions.",
+      chinese: "在这些条件下结合。",
+      reason: "emphatic uppercase NO before binding must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO production in winter.",
+      chinese: "冬季进行生产。",
+      reason: "emphatic uppercase NO before production must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO formation of gas.",
+      chinese: "有气体生成。",
+      reason: "emphatic uppercase NO before formation must trigger negation_polarity_loss",
+    },
+    {
+      english: "There is NO binding in this nitric oxide pathway.",
+      chinese: "该一氧化氮通路中存在结合。",
+      reason: "emphatic 'There is NO binding' even in a chemistry sentence must trigger negation_polarity_loss",
+    },
+    {
+      english: "This engine produces NO emissions in the exhaust.",
+      chinese: "该发动机在尾气中产生排放。",
+      reason: "emphatic 'produces NO emissions' must trigger negation_polarity_loss",
     },
     {
       english: "Nitric oxide has NO effect on this pathway.",

@@ -129,9 +129,18 @@ const EN_CHEMICAL_NO_PATTERNS: readonly RegExp[] = [
   /\b(?:nitric\s+oxide|nitrogen\s+(?:mon)?oxide)\s+NO\b/g,
   /(?<=\b(?:concentrations?|levels?|amounts?|presence|production|release|synthesis|formation|oxidation|reduction|emissions?|pressure|flux|diffusion|solubility|binding|molecules?|radicals?|moles?|grams?)\s+of\s+)NO\b/g,
   /\bNO(?=\s*(?:\+|->|→|⇌|↔|⇄|,\s*(?:NO2|NO₂|N2O|N₂O|O2|O₂|O3|O₃|CO2|CO₂|CO|SO2|SO₂|H2O|H₂O|NH3|NH₃|CH4|CH₄)\b))/g,
-  /\bNO(?=\s+(?:is|was|has|can|may|will|would|could|should|does|reacts?|binds?|diffuses?|acts?|serves?|plays?|forms?|oxidizes?|reduces?|mediates?|regulates?|stimulates?|activates?|relaxes?|dilates?|inhibits?|dissolves?|combines?|decomposes?|increases?|decreases?|rises?|drops?|falls?|remains?|peaks?|varies?|depends?|causes?|leads?|results?|gas|molecules?|radicals?|concentrations?|levels?|synthesis|synthase|production|release|emissions?|oxidation|reduction|signall?ing|pathways?|donors?|formation|flux|transport|sensors?|binding)\b)/g,
+  /\bNO(?=\s+(?:reacts?|oxidizes?|reduces?|diffuses?|dilates?|vasodilates?|dissolves?|decomposes?|binds)\b)/g,
   /(?<=\b(?:of|from|with|to|into|as|produces?|producing|produced|forms?|forming|formed|generates?|generating|generated|releases?|releasing|released|emits?|emitting|emitted|synthesizes?|synthesizing|synthesized|oxidizes?|reduces?|converts?|detects?|measures?|contains?|containing)\s+)NO(?=$|[\s.,;:!?)]*(?:$|[.,;:!?)]|\b(?:and|or|in|at|by|for|with|from|to|into|as|on|via|under|during|when|where|which|that)\b))/g,
 ];
+
+const EN_CHEMICAL_NO_CONTEXT_CASE_SENSITIVE_RE =
+  /\b(?:NO2|NO₂|N2O|N₂O|NOx|NOₓ|O2|O₂|O3|O₃|CO2|CO₂|SO2|SO₂|H2O|H₂O|NH3|NH₃|CH4|CH₄|cGMP)\b|->|→|⇌|↔|⇄/;
+
+const EN_CHEMICAL_NO_CONTEXT_RE =
+  /\b(?:nitric\s+oxide|nitrogen\s+(?:mon)?oxide|synthase|endothelial|vasodilat\w*|hemoglobin|haemoglobin|heme|haem|guanylate|catalyst|catalytic|catalyze[ds]?|catalyse[ds]?|combustion|exhaust|photochemical|tropospheric|stratospheric|free\s+radical|pathway|signall?ing|reacts?|oxidizes?|reduces?|diffuses?|dilates?)\b/i;
+
+const EN_CHEMICAL_NO_CONTEXTUAL_PATTERN =
+  /(?<!(?:\b(?:is|are|was|were|be|been|being|has|have|had|with|without|shows?|showed|shown|finds?|found|observes?|observed|detects?|detected|causes?|produces?|produced|generates?|generated|forms?|formed|releases?|released|emits?|emitted)|['’](?:s|ve|d))\s+)\bNO(?=\s+(?:is|was|has|can|may|will|would|could|should|does|acts?|serves?|plays?|forms?|mediates?|regulates?|stimulates?|activates?|relaxes?|inhibits?|combines?|increases?|decreases?|rises?|drops?|falls?|remains?|peaks?|varies?|depends?|causes?|leads?|results?|gas|molecules?|radicals?|concentrations?|levels?|synthesis|synthase|production|release|emissions?|oxidation|reduction|signall?ing|pathways?|donors?|formation|flux|transport|sensors?|binding)\b)/g;
 
 const EN_NO_NOUN_CUE_RE = /\bno\s+(?!\.\s*\d)[a-z][a-z-]*\b/i;
 
@@ -184,6 +193,12 @@ function stripNonNegatingEnglishCues(text: string): string {
   let cleaned = text.replace(EN_NOT_ONLY_BUT_RE, " ");
   for (const pattern of EN_CHEMICAL_NO_PATTERNS) {
     cleaned = cleaned.replace(pattern, " ");
+  }
+  if (
+    EN_CHEMICAL_NO_CONTEXT_CASE_SENSITIVE_RE.test(text) ||
+    EN_CHEMICAL_NO_CONTEXT_RE.test(text)
+  ) {
+    cleaned = cleaned.replace(EN_CHEMICAL_NO_CONTEXTUAL_PATTERN, " ");
   }
   return cleaned;
 }
@@ -1897,6 +1912,40 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
     },
   );
 
+  // 5b. Arabic fractions followed by a unit (e.g. 1/2 小时 -> 0.5 h, 1/4 毫克 -> 0.25 mg)
+  const fractionConsumedSpans: Array<[number, number]> = [];
+  for (const match of remaining.matchAll(ARABIC_FRACTION_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const numer = parseSignedArabic(match[1]);
+    const denom = parseSignedArabic(match[2]);
+    if (numer === null || denom === null || denom === 0) {
+      continue;
+    }
+    const quotient = numer / denom;
+    if (!Number.isFinite(quotient)) {
+      continue;
+    }
+    const afterFrac = index + full.length;
+    const tail = remaining.slice(afterFrac);
+    const directUnit = matchZhUnitAtStart(tail);
+    if (directUnit) {
+      pairs.push({ value: quotient, unit: directUnit.spec });
+      fractionConsumedSpans.push([index, afterFrac + directUnit.matchedLength]);
+    } else {
+      fractionConsumedSpans.push([index, afterFrac]);
+    }
+  }
+  if (fractionConsumedSpans.length > 0) {
+    const chars = remaining.split("");
+    for (const [start, end] of fractionConsumedSpans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        chars[i] = " ";
+      }
+    }
+    remaining = chars.join("");
+  }
+
   // 6. Arabic numbers (+ optional Chinese/English scale word) followed by a unit
   // Track consumed spans so metric unit prefixes like 千 in 2千米 are not re-parsed as Chinese numerals.
   const preStep6Remaining = remaining;
@@ -2228,7 +2277,7 @@ function extractTranslationNumbers(text: string): NumericValue[] {
       if (Number.isFinite(quotient)) {
         values.push(quotient);
       }
-      return " ";
+      return " ".repeat(full.length);
     },
   );
 
