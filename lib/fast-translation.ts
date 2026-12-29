@@ -48,16 +48,16 @@ function findAnchorIndex(
 ) {
   const row = rows[index];
   if (!row) return -1;
-  if (row.chinese || rejectedDrafts?.has(row.id)) return index;
+  if (row.chinese) return index;
   for (let k = index - 1; k >= 0; k--) {
     const candidate = rows[k];
     if (!candidate.chinese) continue;
     const ids = candidate.translation_group;
     if (ids?.length && ids[0] === candidate.id && ids.includes(row.id))
       return k;
-    return -1;
+    break;
   }
-  return -1;
+  return rejectedDrafts?.has(row.id) ? index : -1;
 }
 
 function previousDisplayUnit(rows: Segment[], targetId: string) {
@@ -383,6 +383,18 @@ export function refinementWindow(
       pinnedEdited,
     );
     if (!selected.length || !hasDirty) continue;
+    const coveredMembers = new Set<string>();
+    for (const r of selected) {
+      if (
+        r.chinese &&
+        r.translation_group?.length &&
+        r.translation_group[0] === r.id
+      ) {
+        for (let k = 1; k < r.translation_group.length; k++) {
+          coveredMembers.add(r.translation_group[k]);
+        }
+      }
+    }
     return {
       fragments: selected.map((r) => ({
         id: r.id,
@@ -397,7 +409,12 @@ export function refinementWindow(
         speaker: normalizeSnapshotSpeaker(r.speaker),
       })),
       drafts: selected
-        .filter((r) => Boolean(r.chinese || rejectedDrafts?.has(r.id)))
+        .filter((r) =>
+          Boolean(
+            r.chinese ||
+              (!coveredMembers.has(r.id) && rejectedDrafts?.has(r.id)),
+          ),
+        )
         .map((r) => ({
           id: r.id,
           ids: r.translation_group?.length ? r.translation_group : [r.id],
@@ -1131,10 +1148,10 @@ export class FastTranslator {
           return false;
         }
         for (const id of ids) {
+          this.rejectedDrafts.delete(id);
           const version = dirtyVersions.get(id);
           if (version !== undefined && this.dirty.get(id) === version) {
             this.dirty.delete(id);
-            this.rejectedDrafts.delete(id);
           }
         }
         this.dirtySince = this.hasActiveDirty() ? this.now() : 0;

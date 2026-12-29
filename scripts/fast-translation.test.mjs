@@ -47,7 +47,7 @@ const {
         ),
     )
   );
-const { applyReloadTranslationErrors, displaySegments } =
+const { applyReloadTranslationErrors, displaySegments, validateGroups } =
   await import(semanticUrl);
 const delay = () => new Promise((r) => setTimeout(r, 5));
 function fixture(
@@ -3975,6 +3975,406 @@ test("FastTranslator.polish discards stale speaker-race refinements without stal
     assert.deepEqual(errors, []);
     assert.ok(rows[0].chinese.startsWith("精修#"));
     assert.ok(rows[1].chinese.startsWith("精修#"));
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator.polish clears rejectedDrafts on commit even when a merged non-anchor segment is retried mid-flight (Case A)", async () => {
+  let resolveFirstCommit;
+  let firstCommitStartedResolve;
+  const firstCommitStarted = new Promise((resolve) => {
+    firstCommitStartedResolve = resolve;
+  });
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const seenWindows = [];
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => {
+        seenWindows.push(window);
+        // Simulate server-side draft coverage validation (/api/translate/segments).
+        validateGroups(window.fragments, window.drafts, true);
+        return [
+          {
+            ids: window.fragments.map((f) => f.id),
+            translation: `精修合并#${seenWindows.length}：当大气压下降时，沸点降至 90 摄氏度。`,
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        if (seenWindows.length === 1) {
+          firstCommitStartedResolve();
+          await new Promise((resolve) => {
+            resolveFirstCommit = resolve;
+          });
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await firstCommitStarted;
+    // Re-dirty only the non-anchor member mid-flight while the first merge is committing.
+    translator.retryRefinement("syn_02");
+    resolveFirstCommit();
+    await translator.finish();
+
+    assert.deepEqual(errors, []);
+    assert.equal(seenWindows.length, 2);
+    assert.deepEqual(
+      seenWindows[1].fragments.map((f) => f.id),
+      ["syn_01", "syn_02"],
+    );
+    assert.deepEqual(seenWindows[1].drafts, [
+      {
+        id: "syn_01",
+        ids: ["syn_01", "syn_02"],
+        translation: "精修合并#1：当大气压下降时，沸点降至 90 摄氏度。",
+      },
+    ]);
+    assert.equal(
+      rows[0].chinese,
+      "精修合并#2：当大气压下降时，沸点降至 90 摄氏度。",
+    );
+    assert.deepEqual(rows[0].translation_group, ["syn_01", "syn_02"]);
+    assert.equal(rows[1].chinese, "");
+    assert.deepEqual(rows[1].translation_group, []);
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator.polish clears rejectedDrafts on commit when the merged group is retried mid-flight (Case B)", async () => {
+  let resolveFirstCommit;
+  let firstCommitStartedResolve;
+  const firstCommitStarted = new Promise((resolve) => {
+    firstCommitStartedResolve = resolve;
+  });
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const seenWindows = [];
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => {
+        seenWindows.push(window);
+        validateGroups(window.fragments, window.drafts, true);
+        return [
+          {
+            ids: window.fragments.map((f) => f.id),
+            translation: `精修合并#${seenWindows.length}：当大气压下降时，沸点降至 90 摄氏度。`,
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        if (seenWindows.length === 1) {
+          firstCommitStartedResolve();
+          await new Promise((resolve) => {
+            resolveFirstCommit = resolve;
+          });
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await firstCommitStarted;
+    // Re-dirty the entire merged group mid-flight while the first merge is committing.
+    translator.retryRefinements(["syn_01", "syn_02"]);
+    resolveFirstCommit();
+    await translator.finish();
+
+    assert.deepEqual(errors, []);
+    assert.equal(seenWindows.length, 2);
+    assert.deepEqual(
+      seenWindows[1].fragments.map((f) => f.id),
+      ["syn_01", "syn_02"],
+    );
+    assert.deepEqual(seenWindows[1].drafts, [
+      {
+        id: "syn_01",
+        ids: ["syn_01", "syn_02"],
+        translation: "精修合并#1：当大气压下降时，沸点降至 90 摄氏度。",
+      },
+    ]);
+    assert.equal(
+      rows[0].chinese,
+      "精修合并#2：当大气压下降时，沸点降至 90 摄氏度。",
+    );
+    assert.deepEqual(rows[0].translation_group, ["syn_01", "syn_02"]);
+    assert.equal(rows[1].chinese, "");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("refinementWindow walks back to owning anchors and skips covered non-anchor rejectedDrafts while preserving unmerged rejectedDrafts", () => {
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "当大气压下降时，沸点降至 90 摄氏度。",
+      translation_group: ["syn_01", "syn_02"],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_03",
+      english: "This unmerged clause still needs refinement.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const rejectedDrafts = new Map([
+    ["syn_02", "沸点降至 90 摄氏度。"],
+    ["syn_03", "这个未合并分句仍需精修。"],
+  ]);
+
+  // Dirtying only the covered non-anchor row must resolve its owning anchor syn_01
+  // and emit only the anchor draft without duplicating syn_02.
+  const singleMemberWin = refinementWindow(
+    rows,
+    new Set(["syn_02"]),
+    rejectedDrafts,
+  );
+  assert.ok(singleMemberWin);
+  assert.deepEqual(
+    singleMemberWin.fragments.map((f) => f.id),
+    ["syn_01", "syn_02"],
+  );
+  assert.deepEqual(singleMemberWin.drafts, [
+    {
+      id: "syn_01",
+      ids: ["syn_01", "syn_02"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(singleMemberWin.fragments, singleMemberWin.drafts, true);
+
+  // Dirtying the whole group must also omit the stale covered non-anchor rejected draft.
+  const groupWin = refinementWindow(
+    rows,
+    new Set(["syn_01", "syn_02"]),
+    rejectedDrafts,
+  );
+  assert.ok(groupWin);
+  assert.deepEqual(
+    groupWin.fragments.map((f) => f.id),
+    ["syn_01", "syn_02"],
+  );
+  assert.deepEqual(groupWin.drafts, [
+    {
+      id: "syn_01",
+      ids: ["syn_01", "syn_02"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(groupWin.fragments, groupWin.drafts, true);
+
+  // An unmerged segment following a translated group with empty chinese and a valid
+  // rejectedDrafts entry must still resolve as its own anchor and emit its draft.
+  const unmergedWin = refinementWindow(
+    rows,
+    new Set(["syn_03"]),
+    rejectedDrafts,
+  );
+  assert.ok(unmergedWin);
+  assert.deepEqual(
+    unmergedWin.fragments.map((f) => f.id),
+    ["syn_03"],
+  );
+  assert.deepEqual(unmergedWin.drafts, [
+    {
+      id: "syn_03",
+      ids: ["syn_03"],
+      translation: "这个未合并分句仍需精修。",
+    },
+  ]);
+  validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
+});
+
+test("FastTranslator.polish preserves rejectedDrafts when onRefined throws so draft failure reporting and retry still work", async () => {
+  const rows = [
+    {
+      id: "syn_01",
+      english: "When atmospheric pressure drops",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "syn_02",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  let commitAttempts = 0;
+  const errors = [];
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "syn_02") {
+          return {
+            translation: "沸点降至 90 摄氏度。",
+            fidelityPassed: false,
+          };
+        }
+        return "当大气压下降时";
+      },
+      refine: async (window) => [
+        {
+          ids: window.fragments.map((f) => f.id),
+          translation: "当大气压下降时，沸点降至 90 摄氏度。",
+        },
+      ],
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: async (window, groups) => {
+        commitAttempts += 1;
+        if (commitAttempts === 1) {
+          throw new Error("模拟持久化失败");
+        }
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        errors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 20 },
+  );
+
+  try {
+    translator.append({
+      id: "syn_01",
+      text: "When atmospheric pressure drops",
+    });
+    translator.append({
+      id: "syn_02",
+      text: "the boiling point falls to 90 degrees Celsius.",
+    });
+
+    await translator.finish();
+    assert.deepEqual(errors, [
+      { msg: "模拟持久化失败", ids: ["syn_02"], stage: "draft" },
+      { msg: "模拟持久化失败", ids: ["syn_01"], stage: "refine" },
+    ]);
+
+    translator.retryRefinement("syn_02");
+    await translator.finish();
+    assert.equal(commitAttempts, 2);
+    assert.equal(rows[0].chinese, "当大气压下降时");
+    assert.equal(rows[1].chinese, "当大气压下降时，沸点降至 90 摄氏度。");
+    assert.deepEqual(rows[1].translation_group, ["syn_02"]);
   } finally {
     translator.dispose();
   }
