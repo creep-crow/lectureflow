@@ -1239,30 +1239,50 @@ test("use-classroom.ts and refine route wire journaled speaker edits, retryOnCon
 
   // drainAllSaves returns false if speaker flush fails or speaker edits remain pending/in-flight.
   const drainIdx = hookSrc.indexOf("const drainAllSaves = useCallback(");
-  const drainSlice = hookSrc.slice(drainIdx, drainIdx + 500);
+  const drainEnd = hookSrc.indexOf("}, [flush]);", drainIdx);
+  const drainSlice = hookSrc.slice(drainIdx, drainEnd);
   assert.match(drainSlice, /const speakersOk = await flushPendingSpeakerAssignmentsRef\.current\(\)/);
+  assert.match(drainSlice, /speakerLabelQueueRef\.current\?\.flushPending\(\)/);
   assert.match(drainSlice, /pendingSpeakerAssignmentsRef\.current\.size === 0/);
   assert.match(drainSlice, /speakerPatchInFlightRef\.current\.size === 0/);
+  assert.match(drainSlice, /speakerLabelQueueRef\.current\?\.hasPending\(\)/);
 
-  // 4-second interval and online listener retry pending speaker assignments.
+  // 4-second interval and online listener retry pending speaker assignments and speaker labels.
   const timerIdx = hookSrc.indexOf("const timer = setInterval(");
-  const timerSlice = hookSrc.slice(timerIdx, timerIdx + 600);
+  const timerSlice = hookSrc.slice(timerIdx, timerIdx + 700);
   assert.match(timerSlice, /void flushPendingSpeakerAssignmentsRef\.current\(\)/);
+  assert.match(timerSlice, /void speakerLabelQueueRef\.current\?\.flushPending\(\)/);
 
-  // beforeunload and hasClassroomTransitionBlocker both check pendingSpeakerAssignmentsRef and speakerPatchInFlightRef.
+  // beforeunload and hasClassroomTransitionBlocker both check pendingSpeakerAssignmentsRef, speakerPatchInFlightRef, and speakerLabelQueueRef.
   const unloadIdx = hookSrc.indexOf("const unload = (e: BeforeUnloadEvent)");
-  const unloadSlice = hookSrc.slice(unloadIdx, unloadIdx + 400);
+  const unloadSlice = hookSrc.slice(unloadIdx, unloadIdx + 450);
   assert.match(unloadSlice, /pendingSpeakerAssignmentsRef\.current\.size/);
   assert.match(unloadSlice, /speakerPatchInFlightRef\.current\.size/);
+  assert.match(unloadSlice, /speakerLabelQueueRef\.current\?\.hasPending\(\)/);
 
   const blockerIdx = hookSrc.indexOf("function hasClassroomTransitionBlocker(");
   const blockerSlice = hookSrc.slice(blockerIdx, blockerIdx + 450);
   assert.match(blockerSlice, /hasActiveClassroomPendingSpeakerEdits\(\)/);
   const scopedHelperIdx = hookSrc.indexOf("function hasActiveClassroomPendingSpeakerEdits(");
   assert.ok(scopedHelperIdx !== -1, "hasActiveClassroomPendingSpeakerEdits helper must exist");
-  const scopedHelperSlice = hookSrc.slice(scopedHelperIdx, scopedHelperIdx + 500);
+  const scopedHelperSlice = hookSrc.slice(scopedHelperIdx, scopedHelperIdx + 550);
+  assert.match(scopedHelperSlice, /speakerLabelQueueRef\.current\?\.hasPending\(activeId\)/);
   assert.match(scopedHelperSlice, /entry\.classroomId === activeId/);
   assert.match(scopedHelperSlice, /inFlightSpeakerTargetsRef\.current/);
+
+  // Archive page wires speakerLabelQueueRef into beforeunload, online/periodic retry, and beforeNavigate.
+  const archiveSrc = await readFile(
+    path.join(root, "app/records/[id]/page.tsx"),
+    "utf8",
+  );
+  const archiveGuardStart = archiveSrc.indexOf("const unload = (e: BeforeUnloadEvent)");
+  const archiveGuardEnd = archiveSrc.indexOf("async function prepareRename()", archiveGuardStart);
+  assert.ok(archiveGuardStart > 0 && archiveGuardEnd > archiveGuardStart);
+  const archiveGuardSlice = archiveSrc.slice(archiveGuardStart, archiveGuardEnd);
+  assert.match(archiveGuardSlice, /speakerLabelQueueRef\.current\?\.hasPending\(\)/);
+  assert.match(archiveGuardSlice, /window\.addEventListener\("online",\s*handleOnline\)/);
+  assert.match(archiveGuardSlice, /setInterval\(/);
+  assert.match(archiveGuardSlice, /speakerLabelQueueRef\.current\?\.flushPending\(\)/);
 });
 
 test("unmigrated 0012 database without speaker_labels_revision reads classrooms and updates speaker_labels cleanly via schema fallback", async () => {
@@ -1520,11 +1540,14 @@ test("failed speaker rename rolls back only the failed speakerId key, preserves 
       segments_revision: segRes1.segments_revision,
     };
 
-    // Now fail the speaker rename
-    rejectRename(new Error("Simulated 500 server error"));
+    // Now fail the speaker rename with a terminal 400 client error
+    rejectRename(
+      Object.assign(new Error("Simulated 400 bad request"), { status: 400 }),
+    );
     await failedTask;
 
     assert.equal(errors.length, 1);
+    assert.equal(queue.hasPending(room.id), false);
     assert.deepEqual(localClassroom.speaker_labels, {
       speaker_1: "Prof. Original",
     });
@@ -1581,7 +1604,9 @@ test("failed speaker rename rolls back only the failed speakerId key, preserves 
 
     await Promise.resolve();
     await Promise.resolve();
-    failFirst(new Error("First attempt failed"));
+    failFirst(
+      Object.assign(new Error("First attempt rejected (403)"), { status: 403 }),
+    );
     await supersededTask1;
     // Must NOT revert to "Prof. Original" because "Final Prof" superseded it
     assert.equal(localClassroom.speaker_labels.speaker_1, "Final Prof");
@@ -1693,7 +1718,7 @@ test("readClassroomPoll detects speaker_labels_revision changes and falls back c
   }
 });
 
-test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing latest speaker_labels and revision so retries and queued edits succeed", async () => {
+test("SpeakerLabelRenameQueue rebases disjoint cross-tab HTTP 409 conflicts automatically and bounds continuous conflict retries", async () => {
   const { store, types } = await loadModules();
   const sqlite = new DatabaseSync(":memory:");
   await applyMigrations(sqlite);
@@ -1716,6 +1741,7 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
     const queue = new types.SpeakerLabelRenameQueue();
     const errors = [];
     let refreshCount = 0;
+    const observedSpeaker1Values = [];
 
     const applyUpdate = (id, update) => {
       if (tabAClassroom.id !== id) return;
@@ -1726,6 +1752,7 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
           ? { speaker_labels_revision: update.speaker_labels_revision }
           : {}),
       };
+      observedSpeaker1Values.push(tabAClassroom.speaker_labels.speaker_1);
     };
 
     const refreshLatest = async (id) => {
@@ -1734,7 +1761,7 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
       return fresh.classroom;
     };
 
-    // Tab A attempts to rename speaker_1 with stale revision 0 -> gets 409 -> refreshes to rev 1
+    // Tab A attempts to rename speaker_1 with stale revision 0 -> gets 409 -> refreshes to rev 1 -> rebases & saves at rev 2
     await queue.enqueue({
       classroomId: room.id,
       speakerId: "speaker_1",
@@ -1745,35 +1772,19 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
       refreshLatest,
       applyUpdate,
       onError: (e) => errors.push(e),
+      rejectOnError: true,
     });
 
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].status, 409);
+    assert.equal(errors.length, 0);
     assert.equal(refreshCount, 1);
-    assert.equal(tabAClassroom.speaker_labels_revision, 1);
-    assert.deepEqual(tabAClassroom.speaker_labels, {
-      speaker_2: "Prof. Lee",
-    });
-
-    // Immediate retry from Tab A now uses refreshed revision 1 and preserves Tab B's label
-    await queue.enqueue({
-      classroomId: room.id,
-      speakerId: "speaker_1",
-      displayName: "Alice",
-      getClassroom: () => tabAClassroom,
-      sendPatch: (id, labels, rev) =>
-        store.saveSpeakerLabels(owner, id, labels, rev),
-      refreshLatest,
-      applyUpdate,
-      onError: (e) => errors.push(e),
-    });
-
-    assert.equal(errors.length, 1);
+    assert.equal(queue.hasPending(room.id), false);
     assert.equal(tabAClassroom.speaker_labels_revision, 2);
     assert.deepEqual(tabAClassroom.speaker_labels, {
       speaker_1: "Alice",
       speaker_2: "Prof. Lee",
     });
+    // UI never reverted speaker_1 during the 409 rebase
+    assert.ok(observedSpeaker1Values.every((v) => v === "Alice"));
 
     // Another tab bumps revision 2 -> 3; Tab A queues two overlapping renames where first hits 409
     await store.saveSpeakerLabels(
@@ -1792,6 +1803,7 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
       refreshLatest,
       applyUpdate,
       onError: (e) => errors.push(e),
+      rejectOnError: true,
     });
     const p2 = queue.enqueue({
       classroomId: room.id,
@@ -1803,102 +1815,223 @@ test("SpeakerLabelRenameQueue recovers from cross-tab HTTP 409 by refreshing lat
       refreshLatest,
       applyUpdate,
       onError: (e) => errors.push(e),
+      rejectOnError: true,
     });
     await Promise.all([p1, p2]);
 
-    // p1 hit 409 and refreshed to rev 3; p2 automatically succeeded against rev 3 -> rev 4
-    assert.equal(errors.length, 2);
-    assert.equal(tabAClassroom.speaker_labels_revision, 4);
+    // p1 rebased onto rev 3 -> rev 4; p2 automatically succeeded against rev 4 -> rev 5
+    assert.equal(errors.length, 0);
+    assert.equal(tabAClassroom.speaker_labels_revision, 5);
     assert.deepEqual(tabAClassroom.speaker_labels, {
-      speaker_1: "Alice",
+      speaker_1: "Alice v2",
       speaker_2: "Prof. Lee",
       speaker_3: "Guest",
       speaker_4: "TA Kim",
     });
+
+    // Bounded 409 retries prevent infinite conflict loops when another client writes continuously
+    const boundedQueue = new types.SpeakerLabelRenameQueue({
+      maxConflictRetries: 2,
+    });
+    const conflictErrors = [];
+    let patchAttempts = 0;
+    let continuousRev = 5;
+    await assert.rejects(
+      boundedQueue.enqueue({
+        classroomId: room.id,
+        speakerId: "speaker_1",
+        displayName: "Alice Contested",
+        getClassroom: () => tabAClassroom,
+        sendPatch: async () => {
+          patchAttempts++;
+          throw Object.assign(new Error("Conflict"), { status: 409 });
+        },
+        refreshLatest: async () => {
+          continuousRev++;
+          return {
+            speaker_labels: {
+              ...tabAClassroom.speaker_labels,
+              speaker_1: `Server v${continuousRev}`,
+            },
+            speaker_labels_revision: continuousRev,
+          };
+        },
+        applyUpdate,
+        onError: (e) => conflictErrors.push(e),
+        rejectOnError: true,
+      }),
+      (err) => err?.status === 409,
+    );
+
+    assert.equal(patchAttempts, 3); // 1 initial attempt + 2 bounded retries
+    assert.equal(conflictErrors.length, 1);
+    assert.equal(conflictErrors[0].status, 409);
+    assert.equal(boundedQueue.hasPending(room.id), false);
+    assert.equal(tabAClassroom.speaker_labels.speaker_1, `Server v${continuousRev}`);
   } finally {
     sqlite.close();
   }
 });
 
-test("SpeakerLabelRenameQueue propagates rejection to callers when rejectOnError is true without deadlocking subsequent queued renames", async () => {
+test("SpeakerLabelRenameQueue retains transient failures for flushPending and reverts only terminal 4xx errors", async () => {
   const { store, types } = await loadModules();
   const sqlite = new DatabaseSync(":memory:");
   await applyMigrations(sqlite);
   activeDb = createD1Adapter(sqlite);
 
   try {
-    const owner = "user-queue-reject";
-    const room = await store.createClassroom(owner, "Queue Reject Room");
-    let localClassroom = (await store.readClassroom(owner, room.id)).classroom;
+    const owner = "user-queue-retry";
+    const roomA = await store.createClassroom(owner, "Transient Retry Room A");
+    const roomB = await store.createClassroom(owner, "Transient Retry Room B");
+    let classroomA = (await store.readClassroom(owner, roomA.id)).classroom;
+    let classroomB = (await store.readClassroom(owner, roomB.id)).classroom;
     const queue = new types.SpeakerLabelRenameQueue();
     const reportedErrors = [];
 
-    const applyUpdate = (id, update) => {
-      if (localClassroom.id !== id) return;
-      localClassroom = {
-        ...localClassroom,
+    const makeApplyUpdate = (getTarget, setTarget) => (id, update) => {
+      const target = getTarget();
+      if (target.id !== id) return;
+      setTarget({
+        ...target,
         speaker_labels: update.speaker_labels,
         ...(update.speaker_labels_revision !== undefined
           ? { speaker_labels_revision: update.speaker_labels_revision }
           : {}),
-      };
+      });
     };
-
-    const serverError = Object.assign(new Error("Internal Server Error"), {
-      status: 500,
-    });
-    const failedPromise = queue.enqueue({
-      classroomId: room.id,
-      speakerId: "speaker_1",
-      displayName: "Dr. Chen",
-      getClassroom: () => localClassroom,
-      sendPatch: async () => {
-        throw serverError;
+    const applyUpdateA = makeApplyUpdate(
+      () => classroomA,
+      (next) => {
+        classroomA = next;
       },
-      applyUpdate,
-      onError: (e) => reportedErrors.push(e),
-      rejectOnError: true,
-    });
+    );
+    const applyUpdateB = makeApplyUpdate(
+      () => classroomB,
+      (next) => {
+        classroomB = next;
+      },
+    );
 
-    const retryPromise = queue.enqueue({
-      classroomId: room.id,
+    // 1. Transient HTTP 503 retains pending entry and optimistic UI until flushPending succeeds
+    let roomAOnline = false;
+    const serviceUnavailable = Object.assign(new Error("Service Unavailable"), {
+      status: 503,
+    });
+    await assert.rejects(
+      queue.enqueue({
+        classroomId: roomA.id,
+        speakerId: "speaker_1",
+        displayName: "Dr. Chen",
+        getClassroom: () => classroomA,
+        sendPatch: (id, labels, rev) => {
+          if (!roomAOnline) {
+            return Promise.reject(serviceUnavailable);
+          }
+          return store.saveSpeakerLabels(owner, id, labels, rev);
+        },
+        applyUpdate: applyUpdateA,
+        onError: (e) => reportedErrors.push(e),
+        rejectOnError: true,
+      }),
+      (err) => err === serviceUnavailable,
+    );
+
+    assert.equal(queue.hasPending(roomA.id), true);
+    assert.equal(queue.hasPending(), true);
+    assert.equal(queue.hasPending(roomB.id), false);
+    assert.deepEqual(classroomA.speaker_labels, { speaker_1: "Dr. Chen" });
+
+    // 2. Network TypeError on roomB also stays pending and preserves optimistic UI
+    let roomBOnline = false;
+    const networkErr = new TypeError("Failed to fetch");
+    await assert.rejects(
+      queue.enqueue({
+        classroomId: roomB.id,
+        speakerId: "speaker_1",
+        displayName: "Prof. Park",
+        getClassroom: () => classroomB,
+        sendPatch: (id, labels, rev) => {
+          if (!roomBOnline) {
+            return Promise.reject(networkErr);
+          }
+          return store.saveSpeakerLabels(owner, id, labels, rev);
+        },
+        applyUpdate: applyUpdateB,
+        onError: (e) => reportedErrors.push(e),
+        rejectOnError: true,
+      }),
+      (err) => err === networkErr,
+    );
+
+    assert.equal(queue.hasPending(roomB.id), true);
+    assert.deepEqual(classroomB.speaker_labels, { speaker_1: "Prof. Park" });
+
+    // Flushing roomA while still offline returns false and keeps pending state
+    assert.equal(await queue.flushPending(roomA.id), false);
+    assert.equal(queue.hasPending(roomA.id), true);
+
+    // RoomA recovers -> flushPending(roomA.id) persists roomA while leaving roomB pending
+    roomAOnline = true;
+    assert.equal(await queue.flushPending(roomA.id), true);
+    assert.equal(queue.hasPending(roomA.id), false);
+    assert.equal(queue.hasPending(roomB.id), true);
+    assert.equal(queue.hasPending(), true);
+    assert.equal(classroomA.speaker_labels_revision, 1);
+    assert.deepEqual(classroomA.speaker_labels, { speaker_1: "Dr. Chen" });
+
+    // RoomB recovers -> unscoped flushPending() persists roomB and clears all pending work
+    roomBOnline = true;
+    assert.equal(await queue.flushPending(), true);
+    assert.equal(queue.hasPending(), false);
+    assert.equal(classroomB.speaker_labels_revision, 1);
+    assert.deepEqual(classroomB.speaker_labels, { speaker_1: "Prof. Park" });
+
+    // 3. Terminal HTTP 403 error reverts only the failed key without deadlocking subsequent queued renames
+    const forbiddenError = Object.assign(new Error("Forbidden"), {
+      status: 403,
+    });
+    const failedTerminal = queue.enqueue({
+      classroomId: roomA.id,
       speakerId: "speaker_2",
+      displayName: "Unauthorized Name",
+      getClassroom: () => classroomA,
+      sendPatch: async () => {
+        throw forbiddenError;
+      },
+      applyUpdate: applyUpdateA,
+      onError: (e) => reportedErrors.push(e),
+      rejectOnError: true,
+    });
+    const followUpValid = queue.enqueue({
+      classroomId: roomA.id,
+      speakerId: "speaker_3",
       displayName: "TA Wang",
-      getClassroom: () => localClassroom,
+      getClassroom: () => classroomA,
       sendPatch: (id, labels, rev) =>
         store.saveSpeakerLabels(owner, id, labels, rev),
-      applyUpdate,
+      applyUpdate: applyUpdateA,
       onError: (e) => reportedErrors.push(e),
       rejectOnError: true,
     });
 
-    await assert.rejects(failedPromise, (err) => err === serverError);
-    await retryPromise;
+    await assert.rejects(failedTerminal, (err) => err === forbiddenError);
+    await followUpValid;
 
-    assert.equal(reportedErrors.length, 1);
-    assert.equal(reportedErrors[0], serverError);
-    assert.equal(localClassroom.speaker_labels_revision, 1);
-    assert.deepEqual(localClassroom.speaker_labels, {
-      speaker_2: "TA Wang",
-    });
-    assert.equal(queue.hasPending(room.id), false);
-
-    // Follow-up retry for speaker_1 after failure also succeeds
-    await queue.enqueue({
-      classroomId: room.id,
-      speakerId: "speaker_1",
-      displayName: "Dr. Chen",
-      getClassroom: () => localClassroom,
-      sendPatch: (id, labels, rev) =>
-        store.saveSpeakerLabels(owner, id, labels, rev),
-      applyUpdate,
-      onError: (e) => reportedErrors.push(e),
-      rejectOnError: true,
-    });
-    assert.equal(localClassroom.speaker_labels_revision, 2);
-    assert.deepEqual(localClassroom.speaker_labels, {
+    assert.equal(queue.hasPending(roomA.id), false);
+    assert.equal(classroomA.speaker_labels_revision, 2);
+    assert.deepEqual(classroomA.speaker_labels, {
       speaker_1: "Dr. Chen",
-      speaker_2: "TA Wang",
+      speaker_3: "TA Wang",
+    });
+
+    const dbA = await store.readClassroom(owner, roomA.id);
+    const dbB = await store.readClassroom(owner, roomB.id);
+    assert.deepEqual(dbA.classroom.speaker_labels, {
+      speaker_1: "Dr. Chen",
+      speaker_3: "TA Wang",
+    });
+    assert.deepEqual(dbB.classroom.speaker_labels, {
+      speaker_1: "Prof. Park",
     });
   } finally {
     sqlite.close();

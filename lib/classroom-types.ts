@@ -424,23 +424,54 @@ export type SpeakerLabelRenameRequest = {
   rejectOnError?: boolean;
 };
 
-function isConflictStatus(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    (error as { status?: unknown }).status === 409
-  );
+export type SpeakerLabelErrorKind = "conflict" | "retryable" | "terminal";
+
+export function classifySpeakerLabelError(
+  error: unknown,
+): SpeakerLabelErrorKind {
+  const status =
+    typeof error === "object" && error !== null && "status" in error
+      ? (error as { status?: unknown }).status
+      : undefined;
+  if (status === 409) {
+    return "conflict";
+  }
+  if (
+    typeof status !== "number" ||
+    !Number.isFinite(status) ||
+    status === 0 ||
+    status === 408 ||
+    status === 429 ||
+    status >= 500
+  ) {
+    return "retryable";
+  }
+  return "terminal";
 }
+
+type PendingSpeakerLabelEntry = {
+  value: string | undefined;
+  token: number;
+  request: SpeakerLabelRenameRequest;
+};
 
 type ClassroomSpeakerQueueState = {
   chain: Promise<void>;
   confirmedLabels: SpeakerLabels;
   confirmedRevision: number;
-  pendingByKey: Map<string, { value: string | undefined; token: number }>;
+  pendingByKey: Map<string, PendingSpeakerLabelEntry>;
   latestTokenByKey: Map<string, number>;
   nextToken: number;
+  inFlightCount: number;
+  flushPromise: Promise<boolean> | null;
+  flushTargetToken: number;
 };
+
+export type SpeakerLabelRenameQueueOptions = {
+  maxConflictRetries?: number;
+};
+
+const DEFAULT_MAX_CONFLICT_RETRIES = 3;
 
 function applySingleSpeakerLabel(
   base: SpeakerLabels,
@@ -478,11 +509,21 @@ function applyPendingSpeakerLabels(
  * Serializes per-classroom speaker label PATCH requests so rapid overlapping
  * renames execute against the latest server-confirmed `speaker_labels` and
  * `speaker_labels_revision`, never overwrite newer notes/segments revisions,
- * and revert only the failed `speakerId` key when no newer local edit
+ * automatically rebase on HTTP 409 conflicts up to a bounded retry limit,
+ * retain retryable transient failures for later flushing, and revert only the
+ * failed `speakerId` key on terminal client errors when no newer local edit
  * superseded it.
  */
 export class SpeakerLabelRenameQueue {
   private readonly states = new Map<string, ClassroomSpeakerQueueState>();
+  private readonly maxConflictRetries: number;
+
+  constructor(options: SpeakerLabelRenameQueueOptions = {}) {
+    this.maxConflictRetries = Math.max(
+      0,
+      Math.floor(options.maxConflictRetries ?? DEFAULT_MAX_CONFLICT_RETRIES),
+    );
+  }
 
   private getOrCreateState(
     classroomId: string,
@@ -492,10 +533,10 @@ export class SpeakerLabelRenameQueue {
     if (existing) {
       if (existing.pendingByKey.size === 0) {
         existing.confirmedLabels = { ...(classroom.speaker_labels ?? {}) };
-      }
-      const incomingRev = classroom.speaker_labels_revision ?? 0;
-      if (incomingRev > existing.confirmedRevision) {
-        existing.confirmedRevision = incomingRev;
+        const incomingRev = classroom.speaker_labels_revision ?? 0;
+        if (incomingRev > existing.confirmedRevision) {
+          existing.confirmedRevision = incomingRev;
+        }
       }
       return existing;
     }
@@ -506,14 +547,27 @@ export class SpeakerLabelRenameQueue {
       pendingByKey: new Map(),
       latestTokenByKey: new Map(),
       nextToken: 0,
+      inFlightCount: 0,
+      flushPromise: null,
+      flushTargetToken: 0,
     };
     this.states.set(classroomId, created);
     return created;
   }
 
-  hasPending(classroomId: string): boolean {
-    const state = this.states.get(classroomId);
-    return Boolean(state && state.pendingByKey.size > 0);
+  hasPending(classroomId?: string): boolean {
+    if (classroomId !== undefined) {
+      const state = this.states.get(classroomId);
+      return Boolean(
+        state && (state.pendingByKey.size > 0 || state.inFlightCount > 0),
+      );
+    }
+    for (const state of this.states.values()) {
+      if (state.pendingByKey.size > 0 || state.inFlightCount > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   syncClassroom(
@@ -525,46 +579,27 @@ export class SpeakerLabelRenameQueue {
     if (!classroom) return;
     const state = this.states.get(classroom.id);
     if (!state) return;
+    if (state.pendingByKey.size > 0) return;
     const incomingRev = classroom.speaker_labels_revision ?? 0;
     if (incomingRev >= state.confirmedRevision) {
       state.confirmedRevision = incomingRev;
-      if (state.pendingByKey.size === 0) {
-        state.confirmedLabels = { ...(classroom.speaker_labels ?? {}) };
-      }
+      state.confirmedLabels = { ...(classroom.speaker_labels ?? {}) };
     }
   }
 
-  enqueue(req: SpeakerLabelRenameRequest): Promise<void> {
-    const initial = req.getClassroom();
-    if (!initial || initial.id !== req.classroomId) {
-      return Promise.resolve();
-    }
+  private async runRenameAttempt(
+    state: ClassroomSpeakerQueueState,
+    req: SpeakerLabelRenameRequest,
+    nextValue: string | undefined,
+    token: number,
+    options: { rejectOnError: boolean },
+  ): Promise<"saved" | "retryable" | "terminal"> {
+    const isSuperseded = () =>
+      state.latestTokenByKey.get(req.speakerId) !== token;
 
-    const state = this.getOrCreateState(req.classroomId, initial);
-    const cleaned = req.displayName.trim();
-    const nextValue = cleaned || undefined;
-    const token = ++state.nextToken;
+    let conflictRetries = 0;
 
-    state.latestTokenByKey.set(req.speakerId, token);
-    state.pendingByKey.set(req.speakerId, { value: nextValue, token });
-
-    req.applyUpdate(req.classroomId, {
-      speaker_labels: applyPendingSpeakerLabels(
-        state.confirmedLabels,
-        state.pendingByKey,
-      ),
-    });
-
-    const task = state.chain.then(async () => {
-      const latestClassroom = req.getClassroom();
-      if (
-        latestClassroom &&
-        latestClassroom.id === req.classroomId &&
-        (latestClassroom.speaker_labels_revision ?? 0) > state.confirmedRevision
-      ) {
-        state.confirmedRevision = latestClassroom.speaker_labels_revision ?? 0;
-      }
-
+    while (true) {
       const payloadLabels = applySingleSpeakerLabel(
         state.confirmedLabels,
         req.speakerId,
@@ -593,23 +628,51 @@ export class SpeakerLabelRenameQueue {
           ),
           speaker_labels_revision: state.confirmedRevision,
         });
+        return "saved";
       } catch (error) {
-        const isLatestForKey =
-          state.latestTokenByKey.get(req.speakerId) === token;
-        if (isLatestForKey) {
-          state.pendingByKey.delete(req.speakerId);
-        }
-        if (isConflictStatus(error) && req.refreshLatest) {
-          let refreshed: Pick<
-            Classroom,
-            "speaker_labels" | "speaker_labels_revision"
-          > | null = null;
-          try {
-            refreshed = await req.refreshLatest(req.classroomId);
-          } catch {
-            refreshed = null;
-          }
-          if (refreshed) {
+        const kind = classifySpeakerLabelError(error);
+
+        if (kind === "conflict") {
+          if (req.refreshLatest && conflictRetries < this.maxConflictRetries) {
+            let refreshed: Pick<
+              Classroom,
+              "speaker_labels" | "speaker_labels_revision"
+            > | null = null;
+            try {
+              refreshed = await req.refreshLatest(req.classroomId);
+            } catch (refreshError) {
+              const refreshKind = classifySpeakerLabelError(refreshError);
+              if (refreshKind === "terminal") {
+                if (!isSuperseded()) {
+                  state.pendingByKey.delete(req.speakerId);
+                  req.applyUpdate(req.classroomId, {
+                    speaker_labels: applyPendingSpeakerLabels(
+                      state.confirmedLabels,
+                      state.pendingByKey,
+                    ),
+                  });
+                }
+                req.onError(refreshError);
+                if (options.rejectOnError) {
+                  throw refreshError;
+                }
+                return "terminal";
+              }
+              req.onError(refreshError);
+              if (options.rejectOnError) {
+                throw refreshError;
+              }
+              return "retryable";
+            }
+
+            if (!refreshed) {
+              req.onError(error);
+              if (options.rejectOnError) {
+                throw error;
+              }
+              return "retryable";
+            }
+
             const refreshedRev = refreshed.speaker_labels_revision ?? 0;
             if (refreshedRev >= state.confirmedRevision) {
               state.confirmedRevision = refreshedRev;
@@ -622,7 +685,53 @@ export class SpeakerLabelRenameQueue {
               ),
               speaker_labels_revision: state.confirmedRevision,
             });
-          } else if (isLatestForKey) {
+
+            if (isSuperseded()) {
+              return "saved";
+            }
+
+            conflictRetries += 1;
+            continue;
+          }
+
+          // Bounded 409 retry limit exhausted (or no refreshLatest available):
+          // refresh latest state if possible, revert this key if not superseded, and surface error.
+          const latestForKey = !isSuperseded();
+          if (latestForKey) {
+            state.pendingByKey.delete(req.speakerId);
+          }
+          if (req.refreshLatest) {
+            let refreshed: Pick<
+              Classroom,
+              "speaker_labels" | "speaker_labels_revision"
+            > | null = null;
+            try {
+              refreshed = await req.refreshLatest(req.classroomId);
+            } catch {
+              refreshed = null;
+            }
+            if (refreshed) {
+              const refreshedRev = refreshed.speaker_labels_revision ?? 0;
+              if (refreshedRev >= state.confirmedRevision) {
+                state.confirmedRevision = refreshedRev;
+                state.confirmedLabels = { ...(refreshed.speaker_labels ?? {}) };
+              }
+              req.applyUpdate(req.classroomId, {
+                speaker_labels: applyPendingSpeakerLabels(
+                  state.confirmedLabels,
+                  state.pendingByKey,
+                ),
+                speaker_labels_revision: state.confirmedRevision,
+              });
+            } else if (latestForKey) {
+              req.applyUpdate(req.classroomId, {
+                speaker_labels: applyPendingSpeakerLabels(
+                  state.confirmedLabels,
+                  state.pendingByKey,
+                ),
+              });
+            }
+          } else if (latestForKey) {
             req.applyUpdate(req.classroomId, {
               speaker_labels: applyPendingSpeakerLabels(
                 state.confirmedLabels,
@@ -630,7 +739,26 @@ export class SpeakerLabelRenameQueue {
               ),
             });
           }
-        } else if (isLatestForKey) {
+          req.onError(error);
+          if (options.rejectOnError) {
+            throw error;
+          }
+          return "terminal";
+        }
+
+        if (kind === "retryable") {
+          // Keep pendingByKey entry and optimistic UI intact so future flushPending() retries it.
+          req.onError(error);
+          if (options.rejectOnError) {
+            throw error;
+          }
+          return "retryable";
+        }
+
+        // Terminal client error (400, 401, 403, 404, 422, etc.):
+        // remove failed key if not superseded and revert only that key.
+        if (!isSuperseded()) {
+          state.pendingByKey.delete(req.speakerId);
           req.applyUpdate(req.classroomId, {
             speaker_labels: applyPendingSpeakerLabels(
               state.confirmedLabels,
@@ -639,13 +767,115 @@ export class SpeakerLabelRenameQueue {
           });
         }
         req.onError(error);
-        if (req.rejectOnError) {
+        if (options.rejectOnError) {
           throw error;
         }
+        return "terminal";
+      }
+    }
+  }
+
+  enqueue(req: SpeakerLabelRenameRequest): Promise<void> {
+    const initial = req.getClassroom();
+    if (!initial || initial.id !== req.classroomId) {
+      return Promise.resolve();
+    }
+
+    const state = this.getOrCreateState(req.classroomId, initial);
+    const cleaned = req.displayName.trim();
+    const nextValue = cleaned || undefined;
+    const token = ++state.nextToken;
+
+    state.latestTokenByKey.set(req.speakerId, token);
+    state.pendingByKey.set(req.speakerId, {
+      value: nextValue,
+      token,
+      request: req,
+    });
+
+    req.applyUpdate(req.classroomId, {
+      speaker_labels: applyPendingSpeakerLabels(
+        state.confirmedLabels,
+        state.pendingByKey,
+      ),
+    });
+
+    state.inFlightCount += 1;
+    const task = state.chain.then(async () => {
+      try {
+        await this.runRenameAttempt(state, req, nextValue, token, {
+          rejectOnError: Boolean(req.rejectOnError),
+        });
+      } finally {
+        state.inFlightCount = Math.max(0, state.inFlightCount - 1);
       }
     });
 
     state.chain = task.catch(() => {});
     return task;
+  }
+
+  private flushClassroom(state: ClassroomSpeakerQueueState): Promise<boolean> {
+    if (state.pendingByKey.size === 0 && state.inFlightCount === 0) {
+      return Promise.resolve(true);
+    }
+    if (state.flushPromise && state.flushTargetToken === state.nextToken) {
+      return state.flushPromise;
+    }
+
+    const targetToken = state.nextToken;
+    state.inFlightCount += 1;
+    const flushTask = state.chain.then(async () => {
+      try {
+        const snapshot = [...state.pendingByKey.entries()];
+        for (const [speakerId, entry] of snapshot) {
+          if (state.pendingByKey.get(speakerId)?.token !== entry.token) {
+            continue;
+          }
+          const outcome = await this.runRenameAttempt(
+            state,
+            entry.request,
+            entry.value,
+            entry.token,
+            { rejectOnError: false },
+          );
+          if (outcome === "retryable") {
+            break;
+          }
+        }
+        return state.pendingByKey.size === 0;
+      } finally {
+        state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+        if (state.flushPromise === flushTask) {
+          state.flushPromise = null;
+        }
+      }
+    });
+
+    state.flushTargetToken = targetToken;
+    state.flushPromise = flushTask;
+    state.chain = flushTask.then(
+      () => {},
+      () => {},
+    );
+    return flushTask;
+  }
+
+  async flushPending(classroomId?: string): Promise<boolean> {
+    if (classroomId !== undefined) {
+      const state = this.states.get(classroomId);
+      if (!state) return true;
+      const ok = await this.flushClassroom(state);
+      return ok && !this.hasPending(classroomId);
+    }
+    const tasks: Promise<boolean>[] = [];
+    for (const state of this.states.values()) {
+      if (state.pendingByKey.size > 0 || state.inFlightCount > 0) {
+        tasks.push(this.flushClassroom(state));
+      }
+    }
+    if (!tasks.length) return true;
+    const results = await Promise.all(tasks);
+    return results.every(Boolean) && !this.hasPending();
   }
 }

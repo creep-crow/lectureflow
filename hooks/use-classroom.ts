@@ -1148,12 +1148,16 @@ export function useClassroom() {
       () => !!flushing.current,
     );
     const speakersOk = await flushPendingSpeakerAssignmentsRef.current();
+    const speakerLabelsOk =
+      (await speakerLabelQueueRef.current?.flushPending()) ?? true;
     await flushPendingBookmarkTogglesRef.current();
     return (
       ok &&
       speakersOk &&
+      speakerLabelsOk &&
       pendingSpeakerAssignmentsRef.current.size === 0 &&
-      speakerPatchInFlightRef.current.size === 0
+      speakerPatchInFlightRef.current.size === 0 &&
+      !(speakerLabelQueueRef.current?.hasPending() ?? false)
     );
   }, [flush]);
   const collectAffectedEditIds = useCallback(
@@ -1539,11 +1543,13 @@ export function useClassroom() {
     const timer = setInterval(() => {
       void flush();
       void flushPendingSpeakerAssignmentsRef.current();
+      void speakerLabelQueueRef.current?.flushPending();
       void retryPendingNotes();
     }, 4000);
     const handleOnline = () => {
       void flush();
       void flushPendingSpeakerAssignmentsRef.current();
+      void speakerLabelQueueRef.current?.flushPending();
       void retryPendingNotes();
     };
     const unload = (e: BeforeUnloadEvent) => {
@@ -1551,6 +1557,7 @@ export function useClassroom() {
         queue.current.size ||
         pendingSpeakerAssignmentsRef.current.size ||
         speakerPatchInFlightRef.current.size ||
+        speakerLabelQueueRef.current?.hasPending() ||
         hasPendingNotes() ||
         recorder.current ||
         importingRef.current ||
@@ -1907,6 +1914,7 @@ export function useClassroom() {
   function hasActiveClassroomPendingSpeakerEdits(): boolean {
     const activeId = currentRef.current?.id;
     if (!activeId) return false;
+    if (speakerLabelQueueRef.current?.hasPending(activeId)) return true;
     for (const entry of pendingSpeakerAssignmentsRef.current.values()) {
       if (entry.classroomId === activeId) return true;
     }

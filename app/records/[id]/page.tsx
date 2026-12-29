@@ -1383,13 +1383,30 @@ export default function RecordDetail() {
   const { hasActiveEdit } = segmentEditor;
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
-      if (hasPendingWork() || summary.generating || hasActiveEdit()) {
+      if (
+        hasPendingWork() || summary.generating ||
+        hasActiveEdit() ||
+        speakerLabelQueueRef.current?.hasPending()
+      ) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
+    const handleOnline = () => {
+      void speakerLabelQueueRef.current?.flushPending();
+    };
+    const retryTimer = setInterval(() => {
+      if (speakerLabelQueueRef.current?.hasPending()) {
+        void speakerLabelQueueRef.current.flushPending();
+      }
+    }, 4000);
     window.addEventListener("beforeunload", unload);
-    return () => window.removeEventListener("beforeunload", unload);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      clearInterval(retryTimer);
+      window.removeEventListener("beforeunload", unload);
+      window.removeEventListener("online", handleOnline);
+    };
   }, [hasPendingWork, summary.generating, hasActiveEdit]);
   function beforeNavigate(): boolean | Promise<boolean> {
     if (summary.generating) {
@@ -1400,8 +1417,18 @@ export default function RecordDetail() {
       setError({ message: segmentEditLeaveBlockedReason });
       return false;
     }
-    if (!hasPendingWork()) return true;
-    return notes.flush();
+    const hasPendingNotesWork = hasPendingWork();
+    const hasPendingSpeakerLabels = Boolean(
+      speakerLabelQueueRef.current?.hasPending(),
+    );
+    if (!hasPendingNotesWork && !hasPendingSpeakerLabels) return true;
+    return (async () => {
+      const notesOk = hasPendingNotesWork ? await notes.flush() : true;
+      const speakerLabelsOk = hasPendingSpeakerLabels
+        ? ((await speakerLabelQueueRef.current?.flushPending()) ?? true)
+        : true;
+      return notesOk && speakerLabelsOk;
+    })();
   }
   async function prepareRename(): Promise<number | null> {
     if (!data) return null;
@@ -1427,6 +1454,7 @@ export default function RecordDetail() {
       }
       if (data) {
         void notes.retryPending();
+        void speakerLabelQueueRef.current?.flushPending(data.classroom.id);
       }
     } finally {
       setReauthenticating(false);
