@@ -87,106 +87,127 @@ export type ClassroomFilterOptions = {
   tag?: string;
 };
 
-const legacyNoSpeakerColumns = new WeakSet<object>();
-const legacyNoFolderSchema = new WeakSet<object>();
-const legacyNoBookmarkedColumn = new WeakSet<object>();
-const legacyNoSpeakerLabelsRevision = new WeakSet<object>();
+type SchemaFeature =
+  | "speakers"
+  | "folders"
+  | "bookmarked"
+  | "speakerLabelsRevision";
 
-function isMissingSpeakerColumnError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
-    msg,
-  );
+type SchemaFallbackEntry = {
+  readonly missing: WeakSet<object>;
+  readonly isMissingError: (error: unknown) => boolean;
+};
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
 }
 
-function isMissingFolderSchemaError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return (
-    /no such table:\s*(?:main\.)?folders\b/i.test(msg) ||
-    /no such column:\s*(?:[a-z_]+\.)?(?:folder_id|tags)\b/i.test(msg) ||
-    /has no column named\s+(?:folder_id|tags)\b/i.test(msg)
-  );
+const SCHEMA_FALLBACKS: Record<SchemaFeature, SchemaFallbackEntry> = {
+  speakers: {
+    missing: new WeakSet<object>(),
+    isMissingError(error) {
+      return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
+        errorMessage(error),
+      );
+    },
+  },
+  folders: {
+    missing: new WeakSet<object>(),
+    isMissingError(error) {
+      const msg = errorMessage(error);
+      return (
+        /no such table:\s*(?:main\.)?folders\b/i.test(msg) ||
+        /no such column:\s*(?:[a-z_]+\.)?(?:folder_id|tags)\b/i.test(msg) ||
+        /has no column named\s+(?:folder_id|tags)\b/i.test(msg)
+      );
+    },
+  },
+  bookmarked: {
+    missing: new WeakSet<object>(),
+    isMissingError(error) {
+      return /no such column:\s*(?:[a-z_]+\.)?bookmarked\b/i.test(
+        errorMessage(error),
+      );
+    },
+  },
+  speakerLabelsRevision: {
+    missing: new WeakSet<object>(),
+    isMissingError(error) {
+      return /no such column:\s*(?:[a-z_]+\.)?speaker_labels_revision\b/i.test(
+        errorMessage(error),
+      );
+    },
+  },
+};
+
+function hasSchemaFeature(d1: D1Database, feature: SchemaFeature): boolean {
+  return !SCHEMA_FALLBACKS[feature].missing.has(d1 as unknown as object);
 }
 
-function isMissingBookmarkedColumnError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return /no such column:\s*(?:[a-z_]+\.)?bookmarked\b/i.test(msg);
-}
-
-function isMissingSpeakerLabelsRevisionColumnError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error ?? "");
-  return /no such column:\s*(?:[a-z_]+\.)?speaker_labels_revision\b/i.test(msg);
-}
-
-async function withSpeakerColumnsFallback<T>(
+function markSchemaFeatureMissing(
   d1: D1Database,
-  fn: (withSpeakers: boolean) => Promise<T>,
+  feature: SchemaFeature,
+): void {
+  SCHEMA_FALLBACKS[feature].missing.add(d1 as unknown as object);
+}
+
+function isMissingSchemaFeatureError(
+  feature: SchemaFeature,
+  error: unknown,
+): boolean {
+  return SCHEMA_FALLBACKS[feature].isMissingError(error);
+}
+
+async function withSchemaFallback<T>(
+  d1: D1Database,
+  feature: SchemaFeature,
+  fn: (enabled: boolean) => Promise<T>,
 ): Promise<T> {
-  if (legacyNoSpeakerColumns.has(d1 as unknown as object)) {
+  if (!hasSchemaFeature(d1, feature)) {
     return fn(false);
   }
   try {
     return await fn(true);
   } catch (error) {
-    if (isMissingSpeakerColumnError(error)) {
-      legacyNoSpeakerColumns.add(d1 as unknown as object);
+    if (isMissingSchemaFeatureError(feature, error)) {
+      markSchemaFeatureMissing(d1, feature);
       return fn(false);
     }
     throw error;
   }
 }
 
-async function withFolderSchemaFallback<T>(
+async function withSchemaFallbacks<const F extends readonly SchemaFeature[], T>(
   d1: D1Database,
-  fn: (withFolders: boolean) => Promise<T>,
+  features: F,
+  fn: (flags: Record<F[number], boolean>) => Promise<T>,
 ): Promise<T> {
-  if (legacyNoFolderSchema.has(d1 as unknown as object)) {
-    return fn(false);
-  }
-  try {
-    return await fn(true);
-  } catch (error) {
-    if (isMissingFolderSchemaError(error)) {
-      legacyNoFolderSchema.add(d1 as unknown as object);
-      return fn(false);
+  while (true) {
+    const flags = {} as Record<F[number], boolean>;
+    let hasActiveFeature = false;
+    for (const feature of features) {
+      const enabled = hasSchemaFeature(d1, feature);
+      flags[feature as F[number]] = enabled;
+      if (enabled) {
+        hasActiveFeature = true;
+      }
     }
-    throw error;
-  }
-}
-
-async function withBookmarkedColumnFallback<T>(
-  d1: D1Database,
-  fn: (withBookmarked: boolean) => Promise<T>,
-): Promise<T> {
-  if (legacyNoBookmarkedColumn.has(d1 as unknown as object)) {
-    return fn(false);
-  }
-  try {
-    return await fn(true);
-  } catch (error) {
-    if (isMissingBookmarkedColumnError(error)) {
-      legacyNoBookmarkedColumn.add(d1 as unknown as object);
-      return fn(false);
+    if (!hasActiveFeature) {
+      return fn(flags);
     }
-    throw error;
-  }
-}
-
-async function withSpeakerLabelsRevisionFallback<T>(
-  d1: D1Database,
-  fn: (withSpeakerLabelsRevision: boolean) => Promise<T>,
-): Promise<T> {
-  if (legacyNoSpeakerLabelsRevision.has(d1 as unknown as object)) {
-    return fn(false);
-  }
-  try {
-    return await fn(true);
-  } catch (error) {
-    if (isMissingSpeakerLabelsRevisionColumnError(error)) {
-      legacyNoSpeakerLabelsRevision.add(d1 as unknown as object);
-      return fn(false);
+    try {
+      return await fn(flags);
+    } catch (error) {
+      const matched = features.find(
+        (feature) =>
+          flags[feature as F[number]] &&
+          isMissingSchemaFeatureError(feature, error),
+      );
+      if (!matched) {
+        throw error;
+      }
+      markSchemaFeatureMissing(d1, matched);
     }
-    throw error;
   }
 }
 
@@ -1078,7 +1099,7 @@ async function searchClassroomsFts(
   scope: SearchScope,
   filters: ClassroomFilterOptions = {},
 ) {
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     const ftsPhrase = escapeFtsPhrase(query);
     const sources = scopeToSources(scope);
     const sourcePlaceholders = sources.map(() => "?").join(",");
@@ -1229,7 +1250,7 @@ async function searchClassroomsLike(
   scope: SearchScope,
   filters: ClassroomFilterOptions = {},
 ) {
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     const pattern = escapeLikePattern(query);
     const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
     const orderDate = trash ? "c.deleted_at" : "c.created_at";
@@ -1529,7 +1550,7 @@ export async function managedClassrooms(
       filters,
     );
   }
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
     const filter = `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL${extraFilter.sql}`;
     const folderColsPage = withFolders ? ",c.folder_id,c.tags" : "";
@@ -1591,7 +1612,7 @@ export async function listFolders(owner: string): Promise<{
   available_tags: string[];
 }> {
   const d1 = db();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       const countRow = await d1
         .prepare(
@@ -1660,7 +1681,7 @@ export async function createFolder(owner: string, rawName: string): Promise<Fold
     throw new HttpError(400, "课程文件夹名称不能为空。");
   }
   const d1 = db();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
     }
@@ -1699,7 +1720,7 @@ export async function renameFolder(
     throw new HttpError(400, "课程文件夹名称不能为空。");
   }
   const d1 = db();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
     }
@@ -1753,7 +1774,7 @@ export async function deleteFolder(
   id: string,
 ): Promise<{ deleted: true; id: string }> {
   const d1 = db();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
     }
@@ -1799,7 +1820,7 @@ export async function renameClassroom(
   const sanitizedTags = hasTagsUpdate
     ? sanitizeClassroomTags(options.tags)
     : undefined;
-  await withFolderSchemaFallback(d1, async (withFolders) => {
+  await withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       if (
         (hasFolderUpdate && nextFolderId !== null) ||
@@ -1879,7 +1900,7 @@ export async function restoreClassroom(owner: string, id: string) {
 }
 export async function listClassrooms(owner: string) {
   const d1 = db();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     const rows = (
       await d1
         .prepare(
@@ -1921,19 +1942,22 @@ export async function listClassrooms(owner: string) {
 }
 export async function classroom(owner: string, id: string) {
   const d1 = db();
-  const row = await withFolderSchemaFallback(d1, (withFolders) =>
-    withSpeakerColumnsFallback(d1, (withSpeakers) =>
-      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
-        d1
-          .prepare(
-            withFolders
-              ? `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
-              : `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-          )
-          .bind(id, owner)
-          .first<RawClassroom>(),
-      ),
-    ),
+  const row = await withSchemaFallbacks(
+    d1,
+    ["folders", "speakers", "speakerLabelsRevision"],
+    ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+    }) =>
+      d1
+        .prepare(
+          withFolders
+            ? `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+            : `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+        )
+        .bind(id, owner)
+        .first<RawClassroom>(),
   );
   if (!row) throw new HttpError(404, "未找到课堂。");
   return parseClassroomRow(row);
@@ -1948,7 +1972,7 @@ export async function createClassroom(
   const sanitizedTags = sanitizeClassroomTags(options?.tags);
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  return withFolderSchemaFallback(d1, async (withFolders) => {
+  return withSchemaFallback(d1, "folders", async (withFolders) => {
     if (!withFolders) {
       if (requestedFolderId !== null || sanitizedTags.length > 0) {
         throw new HttpError(503, FOLDER_MIGRATION_REQUIRED_MESSAGE);
@@ -2127,10 +2151,15 @@ export async function readClassroom(
   includeMeta = true,
 ) {
   const d1 = db();
-  return withFolderSchemaFallback(d1, (withFolders) =>
-    withSpeakerColumnsFallback(d1, (withSpeakers) =>
-      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
-        withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "speakers", "speakerLabelsRevision", "bookmarked"],
+    async ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+      bookmarked: withBookmarked,
+    }) => {
   const classroomCols = classroomSelectColumns({
     withSpeakers,
     withSpeakerLabelsRevision,
@@ -2328,9 +2357,7 @@ export async function readClassroom(
     segments,
     nextCursor,
   };
-        }),
-      ),
-    ),
+    },
   );
 }
 export async function readClassroomPoll(
@@ -2345,8 +2372,9 @@ export async function readClassroomPoll(
   },
 ) {
   const d1 = db();
-  return withSpeakerLabelsRevisionFallback(
+  return withSchemaFallback(
     d1,
+    "speakerLabelsRevision",
     async (withSpeakerLabelsRevision) => {
       const meta = await d1
         .prepare(
@@ -2440,8 +2468,9 @@ export async function saveSpeakerLabels(
   }
   const d1 = db();
   const serialized = JSON.stringify(sanitized);
-  const result = await withSpeakerLabelsRevisionFallback(
+  const result = await withSchemaFallback(
     d1,
+    "speakerLabelsRevision",
     (withSpeakerLabelsRevision) =>
       withSpeakerLabelsRevision
         ? d1
@@ -2491,7 +2520,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
   const explicitRetryJson = explicitRetryIds.length
     ? JSON.stringify(explicitRetryIds)
     : null;
-  return withSpeakerColumnsFallback(d1, async (withSpeakers) => {
+  return withSchemaFallback(d1, "speakers", async (withSpeakers) => {
   const grouped = rows.filter((row) => row.translation_group?.length);
   if (!grouped.length) {
     const rowIds = rows.map((r) => r.id);
@@ -3206,7 +3235,7 @@ export async function refineTranslations(
   }
   const d1 = db();
   const placeholders = ids.map(() => "?").join(",");
-  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
+  return withSchemaFallback(d1, "speakers", (withSpeakers) =>
     runWithManuallyEditedFallback(async (includeManuallyEdited) => {
   const joined = await d1
     .prepare(
@@ -3475,10 +3504,15 @@ export async function readClassroomTranscriptForSummary(
   id: string,
 ): Promise<{ classroom: Classroom; segments: Segment[] }> {
   const d1 = db();
-  return withFolderSchemaFallback(d1, (withFolders) =>
-    withSpeakerColumnsFallback(d1, (withSpeakers) =>
-      withSpeakerLabelsRevisionFallback(d1, (withSpeakerLabelsRevision) =>
-        withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "speakers", "speakerLabelsRevision", "bookmarked"],
+    async ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+      bookmarked: withBookmarked,
+    }) => {
   const classroomCols = classroomSelectColumns({
     withSpeakers,
     withSpeakerLabelsRevision,
@@ -3546,9 +3580,7 @@ export async function readClassroomTranscriptForSummary(
   }
 
   return { classroom: c, segments };
-        }),
-      ),
-    ),
+    },
   );
 }
 export type UpdateSegmentInput = {
@@ -3643,8 +3675,10 @@ export async function readSegmentGroup(
   segmentId: string,
 ): Promise<SegmentGroupResponse> {
   const d1 = db();
-  return withSpeakerColumnsFallback(d1, (withSpeakers) =>
-    withBookmarkedColumnFallback(d1, async (withBookmarked) => {
+  return withSchemaFallbacks(
+    d1,
+    ["speakers", "bookmarked"],
+    async ({ speakers: withSpeakers, bookmarked: withBookmarked }) => {
       const classroomStmt = d1
         .prepare(
           "SELECT title, segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
@@ -3726,7 +3760,7 @@ export async function readSegmentGroup(
         segments: anchorRows.map(parseSegmentRow),
         retired_segment_ids: [segmentId],
       };
-    }),
+    },
   );
 }
 
@@ -3753,8 +3787,11 @@ export async function updateSegment(
 
   const c = await classroom(owner, id);
   const d1 = db();
-  const withSpeakers = !legacyNoSpeakerColumns.has(d1 as unknown as object);
-  const target = await withBookmarkedColumnFallback(d1, (withBookmarked) =>
+  const withSpeakers = hasSchemaFeature(d1, "speakers");
+  const target = await withSchemaFallback(
+    d1,
+    "bookmarked",
+    (withBookmarked) =>
     runWithManuallyEditedFallback((includeManuallyEdited) => {
       const cols = [
         "seq",
@@ -3782,7 +3819,7 @@ export async function updateSegment(
         >();
     }),
   );
-  const withBookmarked = !legacyNoBookmarkedColumn.has(d1 as unknown as object);
+  const withBookmarked = hasSchemaFeature(d1, "bookmarked");
   if (updatingBookmark && !withBookmarked) {
     throw new HttpError(
       503,
@@ -3882,8 +3919,8 @@ export async function updateSegment(
     try {
       [updateResult] = await d1.batch([metaStmt, bumpRevStmt]);
     } catch (error) {
-      if (isMissingBookmarkedColumnError(error)) {
-        legacyNoBookmarkedColumn.add(d1 as unknown as object);
+      if (isMissingSchemaFeatureError("bookmarked", error)) {
+        markSchemaFeatureMissing(d1, "bookmarked");
         throw new HttpError(
           503,
           "数据库尚未完成迁移，暂无法收藏片段。请完成数据库升级后重试。",
