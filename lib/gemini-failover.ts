@@ -61,6 +61,8 @@ export type GeminiFailoverOptions = {
   preferredMode: "live" | "chunks";
   probeIntervalsMs?: number[];
   maxProbes?: number;
+  liveStabilityWindowMs?: number;
+  now?: () => number;
   liveOptions?: GeminiLiveOptions;
   chunkOptions?: GeminiChunksOptions;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -68,6 +70,7 @@ export type GeminiFailoverOptions = {
 
 const DEFAULT_PROBE_INTERVALS_MS = [15000, 30000, 60000, 120000, 240000];
 const DEFAULT_MAX_PROBES = 5;
+const DEFAULT_LIVE_STABILITY_WINDOW_MS = 60000;
 
 type BufferedFinal = { text: string; at?: number; speaker?: string };
 
@@ -100,6 +103,8 @@ export class GeminiFailoverController {
   private fallbackCaptureReady = false;
   private probeState: FailoverProbeState = "idle";
   private fallbackReason?: string;
+  private consumedProbeAttempts = 0;
+  private livePromotedAt: number | null = null;
   private lastDeviceId = "";
   private stopPromise?: Promise<void>;
   private cleanupPromise?: Promise<void>;
@@ -107,6 +112,8 @@ export class GeminiFailoverController {
   private readonly preferredMode: "live" | "chunks";
   private readonly probeIntervalsMs: number[];
   private readonly maxProbes: number;
+  private readonly liveStabilityWindowMs: number;
+  private readonly nowFn: () => number;
   private readonly liveOptions?: GeminiLiveOptions;
   private readonly chunkOptions?: GeminiChunksOptions;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -121,6 +128,14 @@ export class GeminiFailoverController {
         ? options.probeIntervalsMs
         : DEFAULT_PROBE_INTERVALS_MS;
     this.maxProbes = Math.max(0, options.maxProbes ?? DEFAULT_MAX_PROBES);
+    this.liveStabilityWindowMs = Math.max(
+      0,
+      options.liveStabilityWindowMs !== undefined &&
+        Number.isFinite(options.liveStabilityWindowMs)
+        ? options.liveStabilityWindowMs
+        : DEFAULT_LIVE_STABILITY_WINDOW_MS,
+    );
+    this.nowFn = options.now ?? (() => Date.now());
     this.liveOptions = options.liveOptions;
     this.chunkOptions = options.chunkOptions;
     this.sleepFn = options.sleep ?? sleepUntilAbort;
@@ -161,6 +176,11 @@ export class GeminiFailoverController {
       : true;
   }
 
+  private resetProbeBudget() {
+    this.consumedProbeAttempts = 0;
+    this.livePromotedAt = null;
+  }
+
   private cancelManualRetry() {
     const manualRetry = this.manualRetryingLive;
     this.manualRetryingLive = null;
@@ -171,6 +191,7 @@ export class GeminiFailoverController {
     this.state = "live";
     this.fallbackCaptureReady = false;
     this.fallbackReason = undefined;
+    this.resetProbeBudget();
     this.outputQueue = [];
     this.lastDeviceId = deviceId;
 
@@ -301,6 +322,7 @@ export class GeminiFailoverController {
     this.fallbackCaptureReady = false;
     this.fallbackReason = undefined;
     this.probeState = "idle";
+    this.resetProbeBudget();
     this.cancelProbes();
     this.cancelManualRetry();
 
@@ -558,17 +580,26 @@ export class GeminiFailoverController {
     if (this.state !== "live") {
       return this.rejectFallbackHandoff(handoff);
     }
+    if (
+      this.livePromotedAt !== null &&
+      this.nowFn() - this.livePromotedAt >= this.liveStabilityWindowMs
+    ) {
+      this.consumedProbeAttempts = 0;
+    }
+    this.livePromotedAt = null;
     this.activeLive = null;
     this.state = "fallback";
     this.fallbackCaptureReady = false;
     this.fallbackReason = handoff.reason;
-    const willProbe = this.preferredMode === "live" && this.maxProbes > 0;
+    const willProbe =
+      this.preferredMode === "live" &&
+      this.consumedProbeAttempts < this.maxProbes;
     this.emitModeChange({
       activeMode: "chunks",
       fallbackActive: true,
       probeState: willProbe ? "probing" : "exhausted",
       reason: handoff.reason,
-      probeAttempt: 0,
+      probeAttempt: this.consumedProbeAttempts,
       maxProbes: this.maxProbes,
     });
     const chunks = this.createChunksInstance();
@@ -699,6 +730,7 @@ export class GeminiFailoverController {
     this.outputQueue.push({ kind: "live", finals: [] });
 
     this.activeLive = candidate;
+    this.livePromotedAt = this.nowFn();
     candidate.attachMic(mic);
 
     this.emitModeChange({
@@ -728,7 +760,7 @@ export class GeminiFailoverController {
     if (
       !this.canPromoteLive() ||
       this.preferredMode !== "live" ||
-      this.maxProbes <= 0
+      this.consumedProbeAttempts >= this.maxProbes
     ) {
       return;
     }
@@ -738,10 +770,10 @@ export class GeminiFailoverController {
     const signal = abort.signal;
 
     void (async () => {
-      for (let attempt = 0; attempt < this.maxProbes; attempt++) {
+      while (this.consumedProbeAttempts < this.maxProbes) {
         const interval =
           this.probeIntervalsMs[
-            Math.min(attempt, this.probeIntervalsMs.length - 1)
+            Math.min(this.consumedProbeAttempts, this.probeIntervalsMs.length - 1)
           ];
         await this.sleepFn(interval, signal);
         if (
@@ -752,6 +784,7 @@ export class GeminiFailoverController {
           return;
         }
 
+        this.consumedProbeAttempts += 1;
         const candidate = this.createLiveInstance();
         this.probingLive = candidate;
         try {
@@ -769,7 +802,7 @@ export class GeminiFailoverController {
               fallbackActive: true,
               probeState: "auth_failed",
               reason: this.fallbackReason,
-              probeAttempt: attempt + 1,
+              probeAttempt: this.consumedProbeAttempts,
               maxProbes: this.maxProbes,
             });
             return;
@@ -796,7 +829,7 @@ export class GeminiFailoverController {
           fallbackActive: true,
           probeState: "exhausted",
           reason: this.fallbackReason,
-          probeAttempt: this.maxProbes,
+          probeAttempt: this.consumedProbeAttempts,
           maxProbes: this.maxProbes,
         });
       }
@@ -917,6 +950,7 @@ export class GeminiFailoverController {
     this.fallbackCaptureReady = false;
     this.fallbackReason = undefined;
     this.probeState = "idle";
+    this.resetProbeBudget();
 
     try {
       await Promise.allSettled([
@@ -980,6 +1014,7 @@ export class GeminiFailoverController {
     this.fallbackCaptureReady = false;
     this.fallbackReason = undefined;
     this.probeState = "idle";
+    this.resetProbeBudget();
     await Promise.all([
       ...[...liveInstances].map((instance) => instance.cleanup(reason)),
       ...[...drainingChunks].map((instance) => instance.cleanup()),
