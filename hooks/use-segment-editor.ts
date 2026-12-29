@@ -22,12 +22,6 @@ export type UseSegmentEditorOptions = {
   enabled: boolean;
   /** Return false to disable editing a specific row (e.g. unpersisted live row). */
   canEditSegment?: (segment: Segment) => boolean;
-  /**
-   * Optional legacy callback kept for caller compatibility. Single-segment
-   * edits rely on per-segment expected_english / expected_chinese / group
-   * checks rather than classroom-wide segments_revision gating.
-   */
-  getExpectedSegmentsRevision?: () => number | undefined;
   settings: RetranslateSettings;
   /** Optimistically applies an edit scoped to `classroomId` and returns a rollback closure. */
   onApplyOptimistic: (

@@ -4420,7 +4420,6 @@ test("useSegmentEditor returns a stable controller object reference when edit st
       visibleSegments: [],
       showTranslation: true,
       enabled: true,
-      getExpectedSegmentsRevision: () => 1,
       settings: {
         deepseekKey: "",
         translationKeys: [],
