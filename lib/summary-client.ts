@@ -2,14 +2,14 @@ import type { Analysis } from "./classroom-types";
 import { translationKeys } from "./connection-preferences";
 import {
   buildStreamingAiRequest,
+  type StreamingAiSettings,
+} from "./streaming-ai-request";
+import {
   createScopedAbortError,
   executeSseJsonRequest,
   isAbortError,
 } from "./streaming-client";
-import {
-  usesDefaultTranslationKey,
-  type TranslationProtocol,
-} from "./translation-config";
+import { usesDefaultTranslationKey } from "./translation-config";
 import type { TranslationProgress } from "./translation-stream";
 import type {
   BuiltInSummaryTemplateId,
@@ -20,15 +20,7 @@ const SUMMARY_TIMEOUT_MS = 600000;
 
 export { isAbortError };
 
-export type SummarySettingsInput = {
-  deepseekKey: string;
-  translationKeys: string[];
-  translationUrl: string;
-  translationProtocol: TranslationProtocol;
-  translationModel: string;
-  translationThinking: boolean;
-  translationThinkingControl: boolean;
-};
+export type SummarySettingsInput = StreamingAiSettings;
 
 export function hasConfiguredSummaryKey(
   settings: Pick<

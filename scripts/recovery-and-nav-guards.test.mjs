@@ -730,21 +730,9 @@ async function loadRecordsMediaImportForGuardTest() {
   const translationStreamUrl = asModule(
     await compileTs("../lib/translation-stream.ts"),
   );
-  const zodUrl = import.meta.resolve("zod");
-  const translationConfigUrl = asModule(
-    await compileTs("../lib/translation-config.ts", [
-      ['from "zod"', `from ${JSON.stringify(zodUrl)}`],
-    ]),
-  );
-  const prefsUrl = asModule(
-    await compileTs("../lib/connection-preferences.ts", [
-      ['from "./translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
-    ]),
-  );
   const streamingClientUrl = asModule(
     await compileTs("../lib/streaming-client.ts", [
       ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
-      ['from "./connection-preferences"', `from ${JSON.stringify(prefsUrl)}`],
       ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
     ]),
   );
@@ -754,6 +742,17 @@ async function loadRecordsMediaImportForGuardTest() {
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
       ['from "./streaming-client"', `from ${JSON.stringify(streamingClientUrl)}`],
       ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
+    ]),
+  );
+  const zodUrl = import.meta.resolve("zod");
+  const translationConfigUrl = asModule(
+    await compileTs("../lib/translation-config.ts", [
+      ['from "zod"', `from ${JSON.stringify(zodUrl)}`],
+    ]),
+  );
+  const prefsUrl = asModule(
+    await compileTs("../lib/connection-preferences.ts", [
+      ['from "./translation-config"', `from ${JSON.stringify(translationConfigUrl)}`],
     ]),
   );
   const keyPoolUrl = asModule(

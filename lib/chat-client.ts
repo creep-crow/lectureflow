@@ -1,7 +1,7 @@
 import { api } from "./classroom-client";
 import type { ChatMessage } from "./classroom-types";
+import { buildStreamingAiRequest } from "./streaming-ai-request";
 import {
-  buildStreamingAiRequest,
   createScopedAbortError,
   executeSseJsonRequest,
   isAbortError,

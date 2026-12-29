@@ -163,19 +163,6 @@ const classroomClientUrl = asModule(
     ),
 );
 const { ApiError, api } = await import(classroomClientUrl);
-const zodUrl = import.meta.resolve("zod");
-const translationConfigUrl = asModule(
-  (await compile("../lib/translation-config.ts")).replaceAll(
-    'from "zod"',
-    "from " + JSON.stringify(zodUrl),
-  ),
-);
-const connectionPreferencesUrl = asModule(
-  (await compile("../lib/connection-preferences.ts")).replace(
-    'from "./translation-config"',
-    "from " + JSON.stringify(translationConfigUrl),
-  ),
-);
 const streamingClientUrl = asModule(
   (await compile("../lib/streaming-client.ts"))
     .replace(
@@ -183,14 +170,11 @@ const streamingClientUrl = asModule(
       "from " + JSON.stringify(classroomClientUrl),
     )
     .replace(
-      'from "./connection-preferences"',
-      "from " + JSON.stringify(connectionPreferencesUrl),
-    )
-    .replace(
       'from "./translation-stream"',
       "from " + JSON.stringify(streamUrl),
     ),
 );
+const { executeSseJsonRequest } = await import(streamingClientUrl);
 const { translationApi } = await import(
   asModule(
     (await compile("../lib/translation-client.ts"))
@@ -1033,5 +1017,31 @@ test("translationApi propagates ApiError.code on HTTP and SSE errors and readJso
       thinking: false,
     },
   ]);
+
+  // executeSseJsonRequest JSON fallback throws 502 instead of returning null
+  // when response.json() fails or resolves to null even if parseResult is omitted.
+  for (const body of ["not-valid-json", "null"]) {
+    await assert.rejects(
+      executeSseJsonRequest({
+        path: "/api/fallback",
+        request: {
+          method: "POST",
+          fetchImpl: async () =>
+            new Response(body, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        },
+        jsonFallbackErrorMessage: "fallback invalid json",
+        streamErrorMessage: "stream err",
+        streamInterruptedMessage: "stream interrupted",
+        streamEndedEarlyMessage: "stream ended early",
+      }),
+      (e) =>
+        e instanceof ApiError &&
+        e.status === 502 &&
+        e.message === "fallback invalid json",
+    );
+  }
 });
 

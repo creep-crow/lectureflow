@@ -376,15 +376,17 @@ const connectionPreferencesUrl = asModule(
       "from " + JSON.stringify(translationConfigUrl),
     ),
 );
+const streamingAiRequestUrl = asModule(
+  (await compileTs("lib/streaming-ai-request.ts")).replace(
+    'from "./connection-preferences"',
+    "from " + JSON.stringify(connectionPreferencesUrl),
+  ),
+);
 const streamingClientUrl = asModule(
   (await compileTs("lib/streaming-client.ts"))
     .replace(
       'from "./classroom-client"',
       "from " + JSON.stringify(classroomClientUrl),
-    )
-    .replace(
-      'from "./connection-preferences"',
-      "from " + JSON.stringify(connectionPreferencesUrl),
     )
     .replace(
       'from "./translation-stream"',
@@ -404,6 +406,10 @@ const summaryClientUrl = asModule(
     .replace(
       'from "./connection-preferences"',
       "from " + JSON.stringify(connectionPreferencesUrl),
+    )
+    .replace(
+      'from "./streaming-ai-request"',
+      "from " + JSON.stringify(streamingAiRequestUrl),
     )
     .replace(
       'from "./streaming-client"',
@@ -431,6 +437,10 @@ const chatClientUrl = asModule(
     .replace(
       'from "./connection-preferences"',
       "from " + JSON.stringify(connectionPreferencesUrl),
+    )
+    .replace(
+      'from "./streaming-ai-request"',
+      "from " + JSON.stringify(streamingAiRequestUrl),
     )
     .replace(
       'from "./streaming-client"',

@@ -7,22 +7,10 @@ import {
   fetchApiResponse,
   isTimeoutAbortSignal,
 } from "./classroom-client";
-import { translationKeys } from "./connection-preferences";
-import type { TranslationProtocol } from "./translation-config";
 import {
   readJsonResultStream,
   type TranslationProgress,
 } from "./translation-stream";
-
-export type StreamingAiSettings = {
-  deepseekKey: string;
-  translationKeys: string[];
-  translationUrl: string;
-  translationProtocol: TranslationProtocol;
-  translationModel: string;
-  translationThinking: boolean;
-  translationThinkingControl: boolean;
-};
 
 export function isAbortError(error: unknown): boolean {
   return (
@@ -44,45 +32,29 @@ export function createScopedAbortError(
   };
 }
 
-export function buildStreamingAiRequest(
-  settings: StreamingAiSettings,
-  options?: {
-    requestId?: string;
-    body?: Record<string, unknown>;
-  },
-): {
-  headers: Record<string, string>;
-  body: string;
-} {
-  const key = translationKeys(settings)[0];
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...(key ? { "x-translation-key": key } : {}),
-  };
-  const body = JSON.stringify({
-    ...(options?.body ?? {}),
-    requestId: options?.requestId ?? crypto.randomUUID(),
-    protocol: settings.translationProtocol,
-    baseUrl: settings.translationUrl,
-    model: settings.translationModel,
-    stream: true,
-    thinking: settings.translationThinking,
-    thinkingControl: settings.translationThinkingControl,
-  });
-  return { headers, body };
-}
-
-export type ExecuteSseJsonRequestOptions<TRaw, TResult = TRaw> = {
+type ExecuteSseJsonRequestBaseOptions = {
   path: string;
   request: FetchApiResponseOptions;
   onProgress?: (event: TranslationProgress) => void;
   streamErrorMessage: string;
   streamInterruptedMessage: string;
   streamEndedEarlyMessage: string;
-  jsonFallbackErrorMessage?: string;
-  nonStreamErrorMessage?: string;
-  parseResult?: (raw: TRaw | null | undefined) => TResult | undefined;
 };
+
+export type ExecuteSseJsonRequestOptions<TRaw, TResult = TRaw> =
+  ExecuteSseJsonRequestBaseOptions &
+    (
+      | {
+          jsonFallbackErrorMessage: string;
+          nonStreamErrorMessage?: never;
+          parseResult: (raw: TRaw | null | undefined) => TResult | undefined;
+        }
+      | {
+          jsonFallbackErrorMessage?: never;
+          nonStreamErrorMessage?: string;
+          parseResult?: (raw: TRaw | null | undefined) => TResult | undefined;
+        }
+    );
 
 export async function executeSseJsonRequest<TRaw, TResult = TRaw>({
   path,
@@ -126,7 +98,7 @@ export async function executeSseJsonRequest<TRaw, TResult = TRaw>({
       const parsed = parseResult
         ? parseResult(data)
         : (data as unknown as TResult | undefined);
-      if (parsed !== undefined) {
+      if (parsed !== undefined && parsed !== null) {
         return parsed;
       }
       throw new ApiError(502, jsonFallbackErrorMessage);
