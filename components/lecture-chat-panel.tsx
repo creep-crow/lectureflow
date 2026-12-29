@@ -1,7 +1,9 @@
 "use client";
 
 import {
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -18,6 +20,7 @@ import {
 } from "lucide-react";
 import type { ChatMessage } from "@/lib/classroom-types";
 import type { RecoveryError } from "@/lib/classroom-client";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import type { ChatSendOutcome } from "@/hooks/use-classroom-chat";
 import { NOTES_SYNC_BLOCKED_CODE } from "@/hooks/use-classroom-summary";
 import { SummaryMarkdown } from "./summary-markdown";
@@ -56,7 +59,43 @@ export interface LectureChatPanelProps {
   onOpenNotes?: () => void;
 }
 
-export function LectureChatPanel({
+interface LectureChatMessageItemProps {
+  message: ChatMessage;
+  onTimestampClick?: (offsetMs: number) => void;
+  activeTimestampMs: number | null;
+}
+
+const LectureChatMessageItem = memo(function LectureChatMessageItem({
+  message,
+  onTimestampClick,
+  activeTimestampMs,
+}: LectureChatMessageItemProps) {
+  return (
+    <article
+      className={
+        message.role === "user"
+          ? "lecture-chat-bubble is-user"
+          : "lecture-chat-bubble is-assistant"
+      }
+    >
+      <div className="lecture-chat-bubble-role">
+        {message.role === "user" ? "我" : "AI 助手"}
+      </div>
+      {message.role === "user" ? (
+        <p className="lecture-chat-user-text">{message.content}</p>
+      ) : (
+        <SummaryMarkdown
+          content={message.content}
+          className="lecture-chat-markdown"
+          onTimestampClick={onTimestampClick}
+          activeTimestampMs={activeTimestampMs}
+        />
+      )}
+    </article>
+  );
+});
+
+export const LectureChatPanel = memo(function LectureChatPanel({
   classroomId = null,
   layout = "sidebar",
   messages,
@@ -132,6 +171,15 @@ export function LectureChatPanel({
 
   const hasHistory = messages.length > 0;
   const showEmptyState = !loadingHistory && !hasHistory && !pendingQuestion;
+  const messageTimestampOffsets = useMemo(() => {
+    const map = new Map<string, Set<number>>();
+    for (const msg of messages) {
+      if (msg.role === "assistant") {
+        map.set(msg.id, collectSummaryMarkdownTimestampOffsets(msg.content));
+      }
+    }
+    return map;
+  }, [messages]);
 
   return (
     <div
@@ -195,30 +243,22 @@ export function LectureChatPanel({
           </div>
         ) : (
           <>
-            {messages.map((msg) => (
-              <article
-                key={msg.id}
-                className={
-                  msg.role === "user"
-                    ? "lecture-chat-bubble is-user"
-                    : "lecture-chat-bubble is-assistant"
-                }
-              >
-                <div className="lecture-chat-bubble-role">
-                  {msg.role === "user" ? "我" : "AI 助手"}
-                </div>
-                {msg.role === "user" ? (
-                  <p className="lecture-chat-user-text">{msg.content}</p>
-                ) : (
-                  <SummaryMarkdown
-                    content={msg.content}
-                    className="lecture-chat-markdown"
-                    onTimestampClick={onTimestampClick}
-                    activeTimestampMs={activeTimestampMs}
-                  />
-                )}
-              </article>
-            ))}
+            {messages.map((msg) => {
+              const messageActiveTimestampMs =
+                msg.role === "assistant" &&
+                activeTimestampMs !== null &&
+                messageTimestampOffsets.get(msg.id)?.has(activeTimestampMs)
+                  ? activeTimestampMs
+                  : null;
+              return (
+                <LectureChatMessageItem
+                  key={msg.id}
+                  message={msg}
+                  onTimestampClick={onTimestampClick}
+                  activeTimestampMs={messageActiveTimestampMs}
+                />
+              );
+            })}
 
             {pendingQuestion && (
               <article className="lecture-chat-bubble is-user is-pending">
@@ -352,4 +392,4 @@ export function LectureChatPanel({
       </form>
     </div>
   );
-}
+});

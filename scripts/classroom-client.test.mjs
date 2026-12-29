@@ -927,6 +927,10 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       '"@/components/lecture-chat-panel"',
       JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
     )
+    .replaceAll(
+      '"@/components/lecture-chat-container"',
+      JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
+    )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
@@ -1685,6 +1689,10 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
       '"@/components/lecture-chat-panel"',
       JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
     )
+    .replaceAll(
+      '"@/components/lecture-chat-container"',
+      JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
+    )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
@@ -2134,6 +2142,10 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll(
       '"@/components/lecture-chat-panel"',
       JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
+    .replaceAll(
+      '"@/components/lecture-chat-container"',
+      JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
     )
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
@@ -4677,6 +4689,10 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     .replaceAll(
       '"@/components/lecture-chat-panel"',
       JSON.stringify(asModule("export function LectureChatPanel() { return null; }")),
+    )
+    .replaceAll(
+      '"@/components/lecture-chat-container"',
+      JSON.stringify(asModule("export function LectureChatContainer() { return null; }")),
     )
     .replaceAll(
       '"@/components/transcript-search-bar"',
