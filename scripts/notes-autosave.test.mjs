@@ -504,7 +504,7 @@ test("Source wiring verifies dirty is removed from locked, NotesEditor is shared
   assert.match(lockedMatch[1], /\bblockingUnsaved\b/);
   assert.match(lockedMatch[1], /\bc\.translationPending\b/);
 
-  assert.match(homeSource, /<NotesEditor\b[\s\S]*disabled=\{c\.busy\}/);
+  assert.match(homeSource, /<NotesEditor\b[\s\S]*key=\{c\.current\.id\}[\s\S]*disabled=\{c\.busy\}/);
   assert.match(recordSource, /<NotesEditor\b/);
   assert.match(recordSource, /notes:\s*notes\.draft/);
   assert.match(hookSource, /useNotesAutosave\(/);
@@ -672,4 +672,401 @@ test("Metadata-only 409 conflict retries once without duplicating draft text or 
   assert.equal(controller.getSnapshot().revision, 5);
   controller.dispose();
 });
+
+test("Switching classrooms while a prior PATCH is in-flight isolates debounce, explicit saveNow, and late settlement", async () => {
+  const c1Gate = deferred();
+  const c2Gate = deferred();
+  const patches = [];
+  const savedEvents = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 25,
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (id === "cls-1") {
+        return await c1Gate.promise;
+      }
+      return await c2Gate.promise;
+    },
+    fetchLatest: async (id) => ({
+      classroom: classroom({ id, notes: "server", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    onSaved: (saved) => savedEvents.push(saved),
+  });
+
+  // Start an in-flight PATCH on c1.
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "c1 v0", revision: 1 }));
+  controller.setDraft("c1 v1");
+  const c1Save = controller.saveNow();
+  assert.equal(patches.length, 1);
+  assert.equal(controller.getSnapshot().saveState, "saving");
+
+  // Switch to c2 while c1 PATCH is still pending.
+  controller.loadClassroom(classroom({ id: "cls-2", notes: "c2 v0", revision: 1 }));
+  assert.equal(controller.hasPendingWork(), false);
+  assert.equal(controller.getSnapshot().classroomId, "cls-2");
+  assert.equal(controller.getSnapshot().saveState, "idle");
+
+  // Typing in c2 must schedule debounce and send c2's PATCH independently.
+  controller.setDraft("c2 v1");
+  assert.equal(controller.getSnapshot().dirty, true);
+  assert.equal(controller.hasPendingWork(), true);
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[1], { id: "cls-2", notes: "c2 v1", revision: 1 });
+  assert.equal(controller.getSnapshot().saveState, "saving");
+
+  // Prior c1 PATCH resolves while c2 PATCH is in-flight: must NOT mutate c2 state or clear c2's inFlight.
+  c1Gate.resolve(classroom({ id: "cls-1", notes: "c1 v1", revision: 2 }));
+  assert.equal(await c1Save, true);
+  assert.equal(savedEvents.length, 0);
+  assert.equal(controller.getSnapshot().classroomId, "cls-2");
+  assert.equal(controller.getSnapshot().draft, "c2 v1");
+  assert.equal(controller.getSnapshot().savedNotes, "c2 v0");
+  assert.equal(controller.getSnapshot().saveState, "saving");
+
+  // Explicit saveNow on c2 joins c2's active in-flight save, not c1's.
+  const c2Save = controller.saveNow();
+  c2Gate.resolve(classroom({ id: "cls-2", notes: "c2 v1", revision: 2 }));
+  assert.equal(await c2Save, true);
+
+  assert.equal(savedEvents.length, 1);
+  assert.equal(savedEvents[0].id, "cls-2");
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+  assert.equal(controller.getSnapshot().savedNotes, "c2 v1");
+  assert.equal(controller.getSnapshot().revision, 2);
+  assert.equal(controller.hasPendingWork(), false);
+  controller.dispose();
+});
+
+test("Journal restore on a newly switched classroom triggers saveNow independently while prior classroom PATCH is in-flight", async () => {
+  const c1Gate = deferred();
+  const c2Gate = deferred();
+  const patches = [];
+  const savedDrafts = [];
+  const cleared = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    journal: {
+      loadDraft: async (id) =>
+        id === "cls-2"
+          ? { draft: "c2 recovered draft", baseRevision: 3, writeId: "w-c2" }
+          : null,
+      saveDraft: async (id, draft, baseRevision, writeId) => {
+        savedDrafts.push({ id, draft, baseRevision, writeId });
+        return true;
+      },
+      clearDraft: async (id, writeId) => {
+        cleared.push({ id, writeId });
+        return true;
+      },
+      awaitWrites: async () => {},
+    },
+    patchNotes: async (id, notes, revision) => {
+      patches.push({ id, notes, revision });
+      if (id === "cls-1") {
+        return await c1Gate.promise;
+      }
+      return await c2Gate.promise;
+    },
+    fetchLatest: async (id) => ({
+      classroom: classroom({ id, notes: "server", revision: 4 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "c1 v0", revision: 1 }));
+  controller.setDraft("c1 v1");
+  const c1Save = controller.saveNow();
+  await Promise.resolve();
+  assert.equal(patches.length, 1);
+
+  // Switch to c2 while c1 PATCH is still running; c2 has a persisted journal draft.
+  controller.loadClassroom(classroom({ id: "cls-2", notes: "c2 server", revision: 3 }));
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[1], {
+    id: "cls-2",
+    notes: "c2 recovered draft",
+    revision: 3,
+  });
+  assert.equal(controller.getSnapshot().classroomId, "cls-2");
+  assert.equal(controller.getSnapshot().draft, "c2 recovered draft");
+  assert.equal(controller.getSnapshot().saveState, "saving");
+
+  // c1 settles first without disturbing c2, and clears only its own payloadWriteId.
+  c1Gate.resolve(classroom({ id: "cls-1", notes: "c1 v1", revision: 2 }));
+  assert.equal(await c1Save, true);
+  assert.equal(controller.getSnapshot().saveState, "saving");
+  assert.equal(controller.getSnapshot().dirty, true);
+  assert.deepEqual(cleared, [
+    { id: "cls-1", writeId: savedDrafts[0].writeId },
+  ]);
+
+  // c2 settles and clears its journal draft.
+  c2Gate.resolve(
+    classroom({ id: "cls-2", notes: "c2 recovered draft", revision: 4 }),
+  );
+  assert.equal(await controller.flush(), true);
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+  assert.equal(controller.getSnapshot().revision, 4);
+  assert.deepEqual(cleared, [
+    { id: "cls-1", writeId: savedDrafts[0].writeId },
+    { id: "cls-2", writeId: "w-c2" },
+  ]);
+  controller.dispose();
+});
+
+test("Reloading the same classroom isolates stale PATCH and 409 handleConflict responses via loadSeq", async () => {
+  const stalePatchGate = deferred();
+  const staleConflictFetchGate = deferred();
+  const patches = [];
+  const savedEvents = [];
+  const conflictEvents = [];
+  let patchCount = 0;
+
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    patchNotes: async (id, notes, revision) => {
+      patchCount++;
+      patches.push({ id, notes, revision });
+      if (patchCount === 1) {
+        return await stalePatchGate.promise;
+      }
+      if (patchCount === 2) {
+        return classroom({ id, notes, revision: revision + 1 });
+      }
+      if (patchCount === 3) {
+        throw new ApiError(409, "conflict");
+      }
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async () => await staleConflictFetchGate.promise,
+    onSaved: (saved) => savedEvents.push(saved),
+    onConflictLoaded: (data) => conflictEvents.push(data),
+  });
+
+  // 1. Start a PATCH on c1 (loadSeq 1), then reload c1 (loadSeq 2) while it is in-flight.
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "v0", revision: 1 }));
+  controller.setDraft("stale edit");
+  const staleSave = controller.saveNow();
+  assert.equal(patches.length, 1);
+
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "reloaded v1", revision: 5 }));
+  assert.equal(controller.hasPendingWork(), false);
+  assert.equal(controller.getSnapshot().draft, "reloaded v1");
+  assert.equal(controller.getSnapshot().revision, 5);
+
+  // Stale PATCH from loadSeq 1 resolves: must NOT overwrite loadSeq 2 state or trigger onSaved.
+  stalePatchGate.resolve(classroom({ id: "cls-1", notes: "stale edit", revision: 2 }));
+  assert.equal(await staleSave, true);
+  assert.equal(savedEvents.length, 0);
+  assert.equal(controller.getSnapshot().draft, "reloaded v1");
+  assert.equal(controller.getSnapshot().savedNotes, "reloaded v1");
+  assert.equal(controller.getSnapshot().revision, 5);
+  assert.equal(controller.getSnapshot().saveState, "idle");
+
+  // New edit on reloaded c1 saves independently.
+  controller.setDraft("fresh edit");
+  assert.equal(await controller.saveNow(), true);
+  assert.deepEqual(patches[1], { id: "cls-1", notes: "fresh edit", revision: 5 });
+  assert.equal(savedEvents.length, 1);
+  assert.equal(controller.getSnapshot().revision, 6);
+  assert.equal(controller.getSnapshot().saveState, "saved");
+
+  // 2. Start a 409 conflict fetchLatest on c1 (loadSeq 2), then reload c1 (loadSeq 3) before fetchLatest resolves.
+  controller.setDraft("conflict edit");
+  const conflictSave = controller.saveNow();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(patches.length, 3);
+
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "reloaded v2", revision: 9 }));
+  staleConflictFetchGate.resolve({
+    classroom: classroom({ id: "cls-1", notes: "older server note", revision: 7 }),
+    segments: [],
+    analyses: [],
+    nextCursor: null,
+  });
+  assert.equal(await conflictSave, true);
+  assert.equal(conflictEvents.length, 0);
+  assert.equal(controller.getSnapshot().draft, "reloaded v2");
+  assert.equal(controller.getSnapshot().savedNotes, "reloaded v2");
+  assert.equal(controller.getSnapshot().revision, 9);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().saveState, "idle");
+  controller.dispose();
+});
+
+test("Synchronous loadClassroom inside onSaved or onConflictLoaded stops stale post-callback mutations", async () => {
+  const savedDrafts = [];
+  const cleared = [];
+  let mode = "saved";
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    journal: {
+      loadDraft: async () => null,
+      saveDraft: async (id, draft, baseRevision, writeId) => {
+        savedDrafts.push({ id, draft, baseRevision, writeId });
+        return true;
+      },
+      clearDraft: async (id, writeId) => {
+        cleared.push({ id, writeId });
+        return true;
+      },
+      awaitWrites: async () => {},
+    },
+    patchNotes: async (id, notes, revision) => {
+      if (mode === "conflict") {
+        throw new ApiError(409, "conflict");
+      }
+      return classroom({ id, notes, revision: revision + 1 });
+    },
+    fetchLatest: async (id) => ({
+      classroom: classroom({ id, notes: "server newer", revision: 3 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+    onSaved: () => {
+      controller.loadClassroom(
+        classroom({ id: "cls-2", notes: "c2 fresh", revision: 1 }),
+      );
+    },
+    onConflictLoaded: () => {
+      controller.loadClassroom(
+        classroom({ id: "cls-3", notes: "c3 fresh", revision: 1 }),
+      );
+    },
+  });
+
+  // 1. onSaved synchronously switches to cls-2.
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "c1 v0", revision: 1 }));
+  controller.setDraft("c1 v1");
+  assert.equal(await controller.saveNow(), true);
+  assert.equal(controller.getSnapshot().classroomId, "cls-2");
+  assert.equal(controller.getSnapshot().draft, "c2 fresh");
+  assert.equal(controller.getSnapshot().savedNotes, "c2 fresh");
+  assert.equal(controller.getSnapshot().saveState, "idle");
+  assert.equal(controller.getSnapshot().dirty, false);
+  assert.deepEqual(cleared, [{ id: "cls-1", writeId: savedDrafts[0].writeId }]);
+
+  // 2. onConflictLoaded synchronously switches to cls-3.
+  mode = "conflict";
+  controller.setDraft("c2 conflicting edit");
+  assert.equal(await controller.saveNow(), true);
+  assert.equal(controller.getSnapshot().classroomId, "cls-3");
+  assert.equal(controller.getSnapshot().draft, "c3 fresh");
+  assert.equal(controller.getSnapshot().savedNotes, "c3 fresh");
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().saveState, "idle");
+  controller.dispose();
+});
+
+test("dispose() invalidates in-flight PATCH and 409 handleConflict so callbacks do not fire after unmount", async () => {
+  const patchGate = deferred();
+  const conflictFetchGate = deferred();
+  const savedEvents = [];
+  const conflictEvents = [];
+  let patchCount = 0;
+
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    patchNotes: async () => {
+      patchCount++;
+      if (patchCount === 1) {
+        return await patchGate.promise;
+      }
+      throw new ApiError(409, "conflict");
+    },
+    fetchLatest: async () => await conflictFetchGate.promise,
+    onSaved: (saved) => savedEvents.push(saved),
+    onConflictLoaded: (latest) => conflictEvents.push(latest),
+  });
+
+  // 1. Dispose during in-flight PATCH.
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "v0", revision: 1 }));
+  controller.setDraft("v1");
+  const save1 = controller.saveNow();
+  controller.dispose();
+
+  patchGate.resolve(classroom({ id: "cls-1", notes: "v1", revision: 2 }));
+  assert.equal(await save1, true);
+  assert.equal(savedEvents.length, 0);
+  assert.equal(controller.getSnapshot().savedNotes, "v0");
+  assert.equal(controller.getSnapshot().revision, 1);
+
+  // 2. Dispose during in-flight 409 fetchLatest.
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "v0", revision: 1 }));
+  controller.setDraft("v2");
+  const save2 = controller.saveNow();
+  await new Promise((r) => setTimeout(r, 10));
+  controller.dispose();
+
+  conflictFetchGate.resolve({
+    classroom: classroom({ id: "cls-1", notes: "server v3", revision: 3 }),
+    segments: [],
+    analyses: [],
+    nextCursor: null,
+  });
+  assert.equal(await save2, true);
+  assert.equal(conflictEvents.length, 0);
+  assert.equal(controller.getSnapshot().conflict, false);
+  assert.equal(controller.getSnapshot().savedNotes, "v0");
+});
+
+test("Stale PATCH settlement clears journal only with its captured payloadWriteId and preserves newer edits", async () => {
+  const c1Gate = deferred();
+  const savedDrafts = [];
+  const cleared = [];
+  const controller = new NotesAutosaveController({
+    debounceMs: 500,
+    journal: {
+      loadDraft: async () => null,
+      saveDraft: async (id, draft, baseRevision, writeId) => {
+        savedDrafts.push({ id, draft, baseRevision, writeId });
+        return true;
+      },
+      clearDraft: async (id, writeId) => {
+        cleared.push({ id, writeId });
+        return true;
+      },
+      awaitWrites: async () => {},
+    },
+    patchNotes: async () => await c1Gate.promise,
+    fetchLatest: async (id) => ({
+      classroom: classroom({ id, notes: "server", revision: 2 }),
+      segments: [],
+      analyses: [],
+      nextCursor: null,
+    }),
+  });
+
+  controller.loadClassroom(classroom({ id: "cls-1", notes: "v0", revision: 1 }));
+  controller.setDraft("v1");
+  const firstWriteId = savedDrafts[0].writeId;
+  const c1Save = controller.saveNow();
+  await Promise.resolve();
+
+  // User types a newer edit before switching away, writing a newer writeId to journal.
+  controller.setDraft("v2");
+  const secondWriteId = savedDrafts[1].writeId;
+  assert.notEqual(secondWriteId, firstWriteId);
+
+  controller.loadClassroom(classroom({ id: "cls-2", notes: "c2", revision: 1 }));
+  c1Gate.resolve(classroom({ id: "cls-1", notes: "v1", revision: 2 }));
+  assert.equal(await c1Save, true);
+
+  // Only firstWriteId is passed to clearDraft, so the journal backend preserves secondWriteId.
+  assert.deepEqual(cleared, [{ id: "cls-1", writeId: firstWriteId }]);
+  controller.dispose();
+});
+
 

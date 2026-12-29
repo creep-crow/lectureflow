@@ -1,9 +1,11 @@
 import {
   getClassroomAudioStore,
+  readAudioMetadataWithRetry,
   type AppendLiveChunkInput,
   type AppendLiveChunkSegmentRange,
   type AudioWriteResult,
   type ClassroomAudioStore,
+  type LiveAudioSessionHandle,
 } from "./audio-store";
 
 /**
@@ -12,6 +14,7 @@ import {
 export const DEFAULT_AUDIO_BITS_PER_SECOND = 32000;
 export const DEFAULT_TIMESLICE_MS = 5000;
 export const MAX_CONSECUTIVE_WRITE_ERRORS = 3;
+export const MAX_INIT_READ_ATTEMPTS = 3;
 export const DEFAULT_WRITE_RETRY_DELAY_MS = 50;
 
 const PREFERRED_MIME_TYPES = [
@@ -73,7 +76,9 @@ export type LiveAudioRecorderOptions = {
 type ActiveRecorderSession = {
   recorder: MediaRecorderLike;
   stream: MediaStream;
+  handle: LiveAudioSessionHandle | null;
   sessionIndex: number;
+  allocatedSessionIndex: number | null;
   mimeType: string;
   timelineStartMs: number;
   audioStartMs: number;
@@ -114,6 +119,7 @@ export class LiveAudioRecorder {
   private writeChain: Promise<void> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
   private cancelPendingInitWait: (() => void) | null = null;
+  private cancelInitSleep: (() => void) | null = null;
 
   constructor(options: LiveAudioRecorderOptions) {
     this.classroomId = options.classroomId;
@@ -143,11 +149,15 @@ export class LiveAudioRecorder {
 
   private disableWithWarning(message: string) {
     this.disabled = true;
+    this.cancelInitSleep?.();
     this.emitWarningOnce(message);
     const current = this.activeSession;
     if (current) {
       current.closed = true;
       this.activeSession = null;
+      if (current.handle) {
+        this.store.closeLiveSession?.(current.handle);
+      }
       try {
         if (current.recorder.state !== "inactive") {
           current.recorder.stop();
@@ -159,28 +169,60 @@ export class LiveAudioRecorder {
   }
 
   private ensureInitialized(): Promise<void> {
-    if (this.initialized) return Promise.resolve();
+    if (this.initialized || this.disabled || this.stopped) {
+      return Promise.resolve();
+    }
     if (!this.initPromise) {
-      this.initPromise = this.store
-        .getAudioMetadata(this.classroomId)
-        .then((meta) => {
-          if (this.stopped) return;
-          if (meta) {
-            const maxSession = meta.timelineSegments.reduce(
-              (max, s) => Math.max(max, s.sessionIndex),
-              -1,
-            );
-            this.sessionIndex = maxSession + 1;
-            this.audioBaseMs = Math.max(0, meta.durationMs);
-          } else {
-            this.sessionIndex = 0;
-            this.audioBaseMs = 0;
+      this.initPromise = readAudioMetadataWithRetry(
+        this.store,
+        this.classroomId,
+        {
+          maxAttempts: MAX_INIT_READ_ATTEMPTS,
+          retryDelayMs: this.retryDelayMs,
+          shouldCancel: () => this.stopped || this.disabled,
+          sleep: (ms) =>
+            new Promise<void>((resolve) => {
+              let settled = false;
+              const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (this.cancelInitSleep === done) {
+                  this.cancelInitSleep = null;
+                }
+                resolve();
+              };
+              const timer = setTimeout(done, ms);
+              this.cancelInitSleep = done;
+            }),
+        },
+      )
+        .then((result) => {
+          if (this.stopped || this.disabled) return;
+          if (result.ok) {
+            if (result.meta) {
+              const maxSession = result.meta.timelineSegments.reduce(
+                (max, s) => Math.max(max, s.sessionIndex),
+                -1,
+              );
+              this.sessionIndex = maxSession + 1;
+              this.audioBaseMs = Math.max(0, result.meta.durationMs);
+            } else {
+              this.sessionIndex = 0;
+              this.audioBaseMs = 0;
+            }
+            this.initialized = true;
+            return;
           }
-          this.initialized = true;
+          this.disableWithWarning(result.message);
         })
-        .catch(() => {
-          if (this.stopped) return;
-          this.initialized = true;
+        .catch((err) => {
+          if (this.stopped || this.disabled) return;
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : "本地音频元数据读取失败，转写与笔记不受影响。";
+          this.disableWithWarning(message);
         });
     }
     return this.initPromise;
@@ -296,10 +338,13 @@ export class LiveAudioRecorder {
       }
     }
 
+    const handle = this.store.openLiveSession?.(this.classroomId) ?? null;
     const session: ActiveRecorderSession = {
       recorder,
       stream,
+      handle,
       sessionIndex: this.sessionIndex++,
+      allocatedSessionIndex: null,
       mimeType: recorder.mimeType || mimeType || "audio/webm",
       timelineStartMs: Math.max(0, Math.round(timelineMs)),
       audioStartMs: Math.max(0, Math.round(this.audioBaseMs)),
@@ -332,20 +377,27 @@ export class LiveAudioRecorder {
         session.pendingPriorSegments.length > 0
           ? session.pendingPriorSegments.splice(0)
           : undefined;
-      const payload: AppendLiveChunkInput = {
-        classroomId: this.classroomId,
-        sessionIndex: session.sessionIndex,
-        blob,
-        mimeType: session.mimeType,
-        timelineStartMs,
-        timelineEndMs,
-        audioStartMs,
-        durationMs,
-        ...(priorSegments ? { priorSegments } : {}),
-      };
       this.writeChain = this.writeChain
         .then(async () => {
           if (this.disabled) return;
+          const payload: AppendLiveChunkInput = {
+            classroomId: this.classroomId,
+            ...(session.handle
+              ? {
+                  sessionToken: session.handle.sessionToken,
+                  ...(session.allocatedSessionIndex !== null
+                    ? { sessionIndex: session.allocatedSessionIndex }
+                    : {}),
+                }
+              : { sessionIndex: session.sessionIndex }),
+            blob,
+            mimeType: session.mimeType,
+            timelineStartMs,
+            timelineEndMs,
+            audioStartMs,
+            durationMs,
+            ...(priorSegments ? { priorSegments } : {}),
+          };
           for (
             let attempt = 1;
             attempt <= MAX_CONSECUTIVE_WRITE_ERRORS;
@@ -366,12 +418,20 @@ export class LiveAudioRecorder {
               };
             }
             if (result.ok) {
+              if (result.sessionIndex !== undefined) {
+                session.allocatedSessionIndex = result.sessionIndex;
+                this.sessionIndex = Math.max(
+                  this.sessionIndex,
+                  result.sessionIndex + 1,
+                );
+              }
               return;
             }
             if (
               result.reason === "quota" ||
               result.reason === "limit" ||
-              result.reason === "unsupported"
+              result.reason === "unsupported" ||
+              result.reason === "conflict"
             ) {
               this.disableWithWarning(result.message);
               return;
@@ -399,6 +459,9 @@ export class LiveAudioRecorder {
       recorder.start(this.timesliceMs);
     } catch {
       session.closed = true;
+      if (session.handle) {
+        this.store.closeLiveSession?.(session.handle);
+      }
       if (this.activeSession === session) {
         this.activeSession = null;
       }
@@ -550,6 +613,9 @@ export class LiveAudioRecorder {
       }
     }
     await this.writeChain;
+    if (session.handle) {
+      this.store.closeLiveSession?.(session.handle);
+    }
   }
 
   stop(): Promise<void> {
@@ -557,6 +623,7 @@ export class LiveAudioRecorder {
     this.generation++;
     this.activeStream = null;
     this.cancelPendingInitWait?.();
+    this.cancelInitSleep?.();
     const task = this.transitionChain
       .catch(() => undefined)
       .then(async () => {

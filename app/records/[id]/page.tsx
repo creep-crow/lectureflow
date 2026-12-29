@@ -37,7 +37,7 @@ import {
 import { RecordsShell } from "@/components/records-shell";
 import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
-import { LectureChatPanel } from "@/components/lecture-chat-panel";
+import { LectureChatContainer } from "@/components/lecture-chat-container";
 import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 import {
   TranscriptSearchBar,
@@ -49,7 +49,6 @@ import {
   SpeakerLabelRenameQueue,
 } from "@/lib/classroom-types";
 import { useRecordAudioPlayer } from "@/hooks/use-record-audio-player";
-import { useClassroomChat } from "@/hooks/use-classroom-chat";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
@@ -318,13 +317,11 @@ export default function RecordDetail() {
     : data.segments.length === 0
       ? "这堂课还没有已保存的转写内容，暂时无法进行 AI 问答。"
       : null;
-  const chat = useClassroomChat({
-    classroomId: data?.classroom.id,
-    canChat: chatDisabledReason === null,
-    settings,
-    configured,
-    onBeforeSend: () => notes.flush(),
-  });
+  const notesFlushRef = useRef(notes.flush);
+  useEffect(() => {
+    notesFlushRef.current = notes.flush;
+  }, [notes.flush]);
+  const handleChatBeforeSend = useCallback(() => notesFlushRef.current(), []);
   const triggerRowHighlight = useCallback(
     (segmentId: string, timestampMs: number | null) => {
       setActiveTimestampMs(timestampMs);
@@ -1370,10 +1367,6 @@ export default function RecordDetail() {
     visibleSegments,
     showTranslation: translation,
     enabled: Boolean(data) && !loadingMore && !summary.generating,
-    getExpectedSegmentsRevision: useCallback(
-      () => segmentsRevisionRef.current,
-      [],
-    ),
     settings,
     onApplyOptimistic: handleApplySegmentOptimistic,
     onCommitSuccess: handleSegmentCommitSuccess,
@@ -1762,7 +1755,7 @@ export default function RecordDetail() {
   const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
-  function openSettingsDialog(forSummary = false) {
+  const openSettingsDialog = useCallback((forSummary = false) => {
     try {
       setSettingsState(readConnectionSettings(localStorage, initialSettings));
     } catch {
@@ -1770,7 +1763,10 @@ export default function RecordDetail() {
     }
     setSummarySettingsIntent(forSummary);
     setSettingsOpen(true);
-  }
+  }, []);
+  const handleOpenChatSettings = useCallback(() => {
+    openSettingsDialog(true);
+  }, [openSettingsDialog]);
   return (
     <RecordsShell
       onBeforeNavigate={beforeNavigate}
@@ -2152,26 +2148,18 @@ export default function RecordDetail() {
                   </h2>
                   <span className="ai-label">带时间戳引用</span>
                 </div>
-                <LectureChatPanel
+                <LectureChatContainer
                   classroomId={data?.classroom.id ?? null}
                   layout="record"
-                  messages={chat.messages}
-                  loadingHistory={chat.loadingHistory}
-                  sending={chat.sending}
-                  clearing={chat.clearing}
-                  pendingQuestion={chat.pendingQuestion}
-                  streamingContent={chat.streamingContent}
-                  thinking={chat.thinking}
-                  disabled={chatDisabledReason !== null}
+                  enabled={true}
+                  canChat={chatDisabledReason === null}
                   disabledReason={chatDisabledReason}
-                  error={chat.error}
-                  missingKeyPrompt={chat.missingKeyPrompt}
+                  settings={settings}
+                  configured={configured}
                   activeTimestampMs={activeTimestampMs}
-                  onSend={(question) => chat.send(question)}
-                  onStop={chat.stop}
-                  onClear={() => void chat.clear()}
+                  onBeforeSend={handleChatBeforeSend}
                   onTimestampClick={onSummaryTimestampClick}
-                  onOpenSettings={() => openSettingsDialog(true)}
+                  onOpenSettings={handleOpenChatSettings}
                 />
               </section>
               <section
@@ -2186,6 +2174,7 @@ export default function RecordDetail() {
                   我的笔记
                 </h2>
                 <NotesEditor
+                  key={data.classroom.id}
                   value={notes.draft}
                   onChange={notes.setDraft}
                   saveState={notes.saveState}
@@ -2201,6 +2190,9 @@ export default function RecordDetail() {
                   getCurrentTimestampMs={getCurrentNotesTimestampMs}
                   bookmarkedSegments={bookmarkedSegments}
                   onBookmarkClick={handleTranscriptTimestampClick}
+                  onTimestampClick={onSummaryTimestampClick}
+                  activeTimestampMs={activeTimestampMs}
+                  defaultMode="auto"
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>

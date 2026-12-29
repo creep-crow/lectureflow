@@ -730,10 +730,17 @@ async function loadRecordsMediaImportForGuardTest() {
   const translationStreamUrl = asModule(
     await compileTs("../lib/translation-stream.ts"),
   );
+  const streamingClientUrl = asModule(
+    await compileTs("../lib/streaming-client.ts", [
+      ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
+      ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
+    ]),
+  );
   const translationClientUrl = asModule(
     await compileTs("../lib/translation-client.ts", [
       ['from "./classroom-client"', `from ${JSON.stringify(clientUrl)}`],
       ['from "./retry-after"', `from ${JSON.stringify(retryAfterUrl)}`],
+      ['from "./streaming-client"', `from ${JSON.stringify(streamingClientUrl)}`],
       ['from "./translation-stream"', `from ${JSON.stringify(translationStreamUrl)}`],
     ]),
   );

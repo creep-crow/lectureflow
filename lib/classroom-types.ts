@@ -174,11 +174,6 @@ export function parseClassroomTagsJson(raw: unknown): string[] {
   }
 }
 
-export function parseClassroomTagsInput(raw: string): string[] {
-  if (!raw.trim()) return [];
-  return sanitizeClassroomTags(raw.split(/[,，\n]+/));
-}
-
 export type ClassroomTagsValidation = {
   tags: string[];
   tooMany: boolean;
