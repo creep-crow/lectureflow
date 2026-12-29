@@ -19,6 +19,7 @@ type ScopedChatState = {
   classroomId: string | null;
   messages: ChatMessage[];
   loadingHistory: boolean;
+  historyError: RecoveryError | null;
   sending: boolean;
   clearing: boolean;
   pendingQuestion: string | null;
@@ -33,6 +34,7 @@ function emptyChatState(classroomId: string | null): ScopedChatState {
     classroomId,
     messages: [],
     loadingHistory: false,
+    historyError: null,
     sending: false,
     clearing: false,
     pendingQuestion: null,
@@ -84,6 +86,7 @@ export function useClassroomChat({
   const loadedClassroomIdRef = useRef<string | null>(null);
   const sendAbortRef = useRef<AbortController | null>(null);
   const clearAbortRef = useRef<AbortController | null>(null);
+  const historyRunIdRef = useRef(0);
   const runIdRef = useRef(0);
   const clearRunIdRef = useRef(0);
   const sendingRef = useRef(false);
@@ -147,6 +150,76 @@ export function useClassroomChat({
   const active =
     state.classroomId === normalizedId ? state : emptyChatState(normalizedId);
 
+  const reloadHistory = useCallback(async () => {
+    if (!normalizedId) {
+      loadedClassroomIdRef.current = null;
+      setState(emptyChatState(null));
+      return;
+    }
+
+    if (historyAbortRef.current) {
+      historyAbortRef.current.abort();
+      historyAbortRef.current = null;
+    }
+
+    loadedClassroomIdRef.current = normalizedId;
+    const historyRunId = ++historyRunIdRef.current;
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+
+    setState((prev) =>
+      prev.classroomId === normalizedId
+        ? { ...prev, loadingHistory: true, historyError: null }
+        : { ...emptyChatState(normalizedId), loadingHistory: true },
+    );
+
+    try {
+      const messages = await fetchClassroomChat(normalizedId, {
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        historyRunId !== historyRunIdRef.current
+      ) {
+        return;
+      }
+      setState((prev) =>
+        prev.classroomId === normalizedId
+          ? {
+              ...prev,
+              messages,
+              loadingHistory: false,
+              historyError: null,
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        historyRunId !== historyRunIdRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
+      if (loadedClassroomIdRef.current === normalizedId) {
+        loadedClassroomIdRef.current = null;
+      }
+      setState((prev) =>
+        prev.classroomId === normalizedId
+          ? {
+              ...prev,
+              loadingHistory: false,
+              historyError: toRecoveryError(err, "加载课堂对话记录失败。"),
+            }
+          : prev,
+      );
+    } finally {
+      if (historyRunId === historyRunIdRef.current) {
+        historyAbortRef.current = null;
+      }
+    }
+  }, [normalizedId]);
+
   // Reset state and abort in-flight work whenever classroomId changes or on unmount.
   useEffect(() => {
     loadedClassroomIdRef.current = null;
@@ -156,6 +229,7 @@ export function useClassroomChat({
         prev.classroomId === normalizedId &&
         prev.messages.length === 0 &&
         !prev.loadingHistory &&
+        prev.historyError === null &&
         !prev.sending &&
         !prev.clearing &&
         prev.pendingQuestion === null &&
@@ -172,6 +246,7 @@ export function useClassroomChat({
     return () => {
       loadedClassroomIdRef.current = null;
       cancelScheduledStreamFlush();
+      historyRunIdRef.current += 1;
       runIdRef.current += 1;
       clearRunIdRef.current += 1;
       sendingRef.current = false;
@@ -195,47 +270,8 @@ export function useClassroomChat({
   useEffect(() => {
     if (!normalizedId || !enabled) return;
     if (loadedClassroomIdRef.current === normalizedId) return;
-
-    loadedClassroomIdRef.current = normalizedId;
-    const controller = new AbortController();
-    historyAbortRef.current = controller;
-
-    setState((prev) =>
-      prev.classroomId === normalizedId
-        ? { ...prev, loadingHistory: true }
-        : { ...emptyChatState(normalizedId), loadingHistory: true },
-    );
-
-    void fetchClassroomChat(normalizedId, { signal: controller.signal })
-      .then((messages) => {
-        if (controller.signal.aborted) return;
-        setState((prev) =>
-          prev.classroomId === normalizedId
-            ? { ...prev, messages, loadingHistory: false }
-            : prev,
-        );
-      })
-      .catch((err) => {
-        if (controller.signal.aborted || isAbortError(err)) return;
-        if (loadedClassroomIdRef.current === normalizedId) {
-          loadedClassroomIdRef.current = null;
-        }
-        setState((prev) =>
-          prev.classroomId === normalizedId
-            ? {
-                ...prev,
-                loadingHistory: false,
-                error: toRecoveryError(err, "加载课堂对话记录失败。"),
-              }
-            : prev,
-        );
-      })
-      .finally(() => {
-        if (historyAbortRef.current === controller) {
-          historyAbortRef.current = null;
-        }
-      });
-  }, [normalizedId, enabled]);
+    void reloadHistory();
+  }, [normalizedId, enabled, reloadHistory]);
 
   const stop = useCallback(() => {
     cancelScheduledStreamFlush();
@@ -403,6 +439,7 @@ export function useClassroomChat({
           return {
             ...prev,
             messages: appended,
+            historyError: null,
             sending: false,
             pendingQuestion: null,
             streamingContent: "",
@@ -482,6 +519,7 @@ export function useClassroomChat({
           ? {
               ...prev,
               messages: [],
+              historyError: null,
               clearing: false,
               pendingQuestion: null,
               streamingContent: "",
@@ -518,6 +556,7 @@ export function useClassroomChat({
   return {
     messages: active.messages,
     loadingHistory: active.loadingHistory,
+    historyError: active.historyError,
     sending: active.sending,
     clearing: active.clearing,
     pendingQuestion: active.pendingQuestion,
@@ -529,6 +568,7 @@ export function useClassroomChat({
     send,
     stop,
     clear,
+    reloadHistory,
     clearError: () =>
       setState((prev) =>
         prev.classroomId === normalizedId ? { ...prev, error: null } : prev,

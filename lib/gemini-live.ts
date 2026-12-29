@@ -15,6 +15,7 @@ import {
   mergeTokenUsage,
   type NormalizedTokenUsage,
 } from "./provider-usage";
+import { shouldJoinEnglishBoundary } from "./semantic-translation";
 
 export type LiveFallbackHandoff = {
   mic?: MicCapture;
@@ -331,15 +332,13 @@ export function mergeIncremental(prev: string, next: string): string {
     }
   }
 
-  if (
-    /\s$/.test(prev) ||
-    /^[,.;:!?'"\])]/.test(next) ||
-    /['’\-]$/.test(prev) ||
-    (/(?:^|[\s\d])\.$/.test(prev) && /^\d/.test(next))
-  ) {
-    return prev + next;
+  let quoteOpen = false;
+  for (let i = 0; i < prev.length; i++) {
+    if (prev.charCodeAt(i) === 34) quoteOpen = !quoteOpen;
   }
-  return `${prev} ${next}`;
+  return shouldJoinEnglishBoundary(prev, next, quoteOpen)
+    ? prev + next
+    : `${prev} ${next}`;
 }
 
 type SocketTranscriptState = {

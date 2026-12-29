@@ -190,7 +190,8 @@ async function loadModules() {
   const geminiLiveUrl = asDataUrl(
     (await compileTs("lib/gemini-live.ts"))
       .replaceAll('"./mic-capture"', JSON.stringify(micUrl))
-      .replaceAll('"./provider-usage"', JSON.stringify(providerUsageUrl)),
+      .replaceAll('"./provider-usage"', JSON.stringify(providerUsageUrl))
+      .replaceAll('"./semantic-translation"', JSON.stringify(semanticUrl)),
   );
   const geminiChunksUrl = asDataUrl(
     (await compileTs("lib/gemini-chunks.ts"))

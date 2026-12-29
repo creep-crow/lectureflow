@@ -322,6 +322,18 @@ export default function RecordDetail() {
     notesFlushRef.current = notes.flush;
   }, [notes.flush]);
   const handleChatBeforeSend = useCallback(() => notesFlushRef.current(), []);
+  const notesSectionRef = useRef<HTMLElement>(null);
+  const revealNotesSection = useCallback(() => {
+    const section = notesSectionRef.current;
+    if (!section) return;
+    if (typeof section.scrollIntoView === "function") {
+      section.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    const textarea = section.querySelector("textarea");
+    if (textarea && typeof textarea.focus === "function") {
+      textarea.focus({ preventScroll: true });
+    }
+  }, []);
   const triggerRowHighlight = useCallback(
     (segmentId: string, timestampMs: number | null) => {
       setActiveTimestampMs(timestampMs);
@@ -2160,9 +2172,11 @@ export default function RecordDetail() {
                   onBeforeSend={handleChatBeforeSend}
                   onTimestampClick={onSummaryTimestampClick}
                   onOpenSettings={handleOpenChatSettings}
+                  onOpenNotes={revealNotesSection}
                 />
               </section>
               <section
+                ref={notesSectionRef}
                 className={
                   activeSearchPanel === "notes"
                     ? "record-detail-panel is-search-active"

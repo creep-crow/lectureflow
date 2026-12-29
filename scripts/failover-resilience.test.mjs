@@ -22,12 +22,19 @@ const micUrl = asModule(await compile("../lib/mic-capture.ts"));
 const abortableSleepUrl = asModule(await compile("../lib/abortable-sleep.ts"));
 const retryAfterUrl = asModule(await compile("../lib/retry-after.ts"));
 const providerUsageUrl = asModule(await compile("../lib/provider-usage.ts"));
+const semanticTranslationUrl = asModule(
+  await compile("../lib/semantic-translation.ts"),
+);
 const liveUrl = asModule(
   (await compile("../lib/gemini-live.ts"))
     .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
     .replace(
       'from "./provider-usage"',
       "from " + JSON.stringify(providerUsageUrl),
+    )
+    .replace(
+      'from "./semantic-translation"',
+      "from " + JSON.stringify(semanticTranslationUrl),
     ),
 );
 const classroomTypesUrl = asModule(await compile("../lib/classroom-types.ts"));
