@@ -11012,3 +11012,563 @@ test("useClassroom targeted refreshSegmentsForConflict prunes pending queue and 
   }
 });
 
+test("useClassroom start() resume refresh preserves pending/in-flight speaker assignments and advances elapsed base", async () => {
+  const env = setupBrowserEnv();
+  const heldPatches = [];
+  let patchMode = "hold";
+  const classroom = {
+    id: "cls-resume-speaker-guard",
+    title: "Resume Speaker Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+    speaker_labels: { speaker_1: "Dr. A", speaker_2: "Dr. B" },
+    speaker_labels_revision: 1,
+  };
+  const initialSeg = {
+    id: "seg-1",
+    offset_ms: 5000,
+    english: "Initial persisted segment.",
+    chinese: "初始已保存片段。",
+    translation_group: [],
+    speaker: "speaker_1",
+  };
+
+  const mounted = await mountUseClassroom({
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroom] };
+      }
+      if (reqPath === "/api/gemini/token") {
+        return { token: "tok", model: "gemini-live" };
+      }
+      if (
+        reqPath.startsWith(`/api/classrooms/${classroom.id}/segments/`) &&
+        method === "PATCH"
+      ) {
+        const body = JSON.parse(options.body);
+        if (patchMode === "hold") {
+          return new Promise((resolve, reject) => {
+            heldPatches.push({ reqPath, body, resolve, reject });
+          });
+        }
+        return {
+          segment: { ...initialSeg, speaker: body.speaker ?? undefined },
+          segments_revision: 3,
+        };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [initialSeg],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshClassroomIfStaleImpl: async () => ({
+      changed: true,
+      segmentsReloaded: true,
+      classroom: { ...classroom, segments_revision: 2 },
+      segments: [
+        { ...initialSeg, speaker: "speaker_1" },
+        {
+          id: "seg-remote-2",
+          offset_ms: 45000,
+          english: "Newer remote segment.",
+          chinese: "较新的远端片段。",
+          translation_group: [],
+          speaker: "speaker_1",
+        },
+      ],
+      analyses: [],
+    }),
+  });
+
+  try {
+    await tick(10);
+    mounted.flushRender();
+    await mounted.current.loadClassroom(classroom.id);
+    mounted.flushRender();
+    assert.equal(mounted.current.rawSegments.length, 1);
+    assert.equal(mounted.current.rawSegments[0].speaker, "speaker_1");
+
+    // Start speaker assignment and keep PATCH in-flight
+    const speakerPatchPromise = mounted.current.assignSegmentSpeaker(
+      mounted.current.rawSegments[0],
+      "speaker_2",
+    );
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(heldPatches.length, 1);
+    assert.equal(mounted.current.rawSegments[0].speaker, "speaker_2");
+
+    // Resume recording while speaker PATCH is still in-flight: must not block or overwrite speaker
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.rawSegments[0].speaker,
+      "speaker_2",
+      "start() resume refresh must preserve optimistic speaker assignment while patch is in flight",
+    );
+    assert.ok(
+      mounted.current.elapsedBase >= 46000,
+      `start() must advance elapsed timeline past newer remote segment offset (got ${mounted.current.elapsedBase})`,
+    );
+
+    // Settle held PATCH cleanly before stopping
+    heldPatches[0].resolve({
+      segment: { ...initialSeg, speaker: "speaker_2" },
+      segments_revision: 3,
+    });
+    await speakerPatchPromise;
+    mounted.flushRender();
+    assert.equal(mounted.current.rawSegments[0].speaker, "speaker_2");
+
+    await mounted.current.stop();
+    mounted.flushRender();
+  } finally {
+    for (const h of heldPatches) {
+      try {
+        h.resolve({
+          segment: { ...initialSeg, speaker: "speaker_2" },
+          segments_revision: 3,
+        });
+      } catch {}
+    }
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom isIdleForSegmentSync preserves optimistic bookmark toggles across polling, export, and resume refresh", async () => {
+  const env = setupBrowserEnv();
+  const origFetch = globalThis.fetch;
+  const heldBookmarkPatches = [];
+  let bookmarkPatchMode = "hold";
+  let readFullCalls = 0;
+  let serverSegmentsRevision = 1;
+  const classroom = {
+    id: "cls-bookmark-idle-guard",
+    title: "Bookmark Idle Guard",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "",
+    revision: 1,
+    segments_revision: 1,
+  };
+  const initialSeg = {
+    id: "seg-bm-1",
+    offset_ms: 5000,
+    english: "Bookmarkable segment.",
+    chinese: "可收藏片段。",
+    translation_group: [],
+    bookmarked: false,
+  };
+
+  globalThis.fetch = async (url, options = {}) => {
+    const reqPath = String(url);
+    const method = options?.method ?? "GET";
+    if (
+      reqPath.includes(`/api/classrooms/${classroom.id}/segments/`) &&
+      method === "PATCH"
+    ) {
+      const body = JSON.parse(options.body);
+      if (bookmarkPatchMode === "hold") {
+        return new Promise((resolve, reject) => {
+          heldBookmarkPatches.push({ reqPath, body, resolve, reject });
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          segment: { ...initialSeg, bookmarked: Boolean(body.bookmarked) },
+          segments_revision: serverSegmentsRevision + 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroom] };
+      }
+      if (reqPath === "/api/gemini/token") {
+        return { token: "tok", model: "gemini-live" };
+      }
+      if (
+        reqPath === `/api/classrooms/${classroom.id}` ||
+        reqPath.startsWith(`/api/classrooms/${classroom.id}/poll`)
+      ) {
+        return {
+          classroom: {
+            ...classroom,
+            segments_revision: serverSegmentsRevision,
+          },
+          analyses: [],
+        };
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => {
+      readFullCalls++;
+      return {
+        classroom: {
+          ...classroom,
+          segments_revision: serverSegmentsRevision,
+        },
+        segments: [
+          { ...initialSeg, bookmarked: false },
+          ...(serverSegmentsRevision > 1
+            ? [
+                {
+                  id: "seg-bm-remote",
+                  offset_ms: 30000,
+                  english: "Remote segment.",
+                  chinese: "远端片段。",
+                  translation_group: [],
+                  bookmarked: false,
+                },
+              ]
+            : []),
+        ],
+        analyses: [],
+        nextCursor: null,
+      };
+    },
+    refreshClassroomIfStaleImpl: async () => ({
+      changed: true,
+      segmentsReloaded: true,
+      classroom: {
+        ...classroom,
+        segments_revision: serverSegmentsRevision,
+      },
+      segments: [
+        { ...initialSeg, bookmarked: false },
+        {
+          id: "seg-bm-remote",
+          offset_ms: 30000,
+          english: "Remote segment.",
+          chinese: "远端片段。",
+          translation_group: [],
+          bookmarked: false,
+        },
+      ],
+      analyses: [],
+    }),
+  });
+
+  try {
+    await tick(10);
+    mounted.flushRender();
+    await mounted.current.loadClassroom(classroom.id);
+    mounted.flushRender();
+    const readFullAfterLoad = readFullCalls;
+    assert.equal(mounted.current.rawSegments[0].bookmarked, false);
+
+    // 1. In-flight bookmark PATCH (bookmarkPatchInFlightRef.size > 0)
+    serverSegmentsRevision = 2;
+    const bmPromise = mounted.current.toggleSegmentBookmark(
+      mounted.current.rawSegments[0],
+      true,
+    );
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(heldBookmarkPatches.length, 1);
+    assert.equal(mounted.current.rawSegments[0].bookmarked, true);
+
+    // Polling must NOT reload/clobber segments while bookmark patch is in flight
+    await mounted.triggerPoll();
+    mounted.flushRender();
+    assert.equal(
+      readFullCalls,
+      readFullAfterLoad,
+      "polling must skip readFullClassroom while bookmarkPatchInFlightRef is non-empty",
+    );
+    assert.equal(mounted.current.rawSegments[0].bookmarked, true);
+
+    // Export refresh must NOT clobber optimistic bookmark state
+    await mounted.current.exportClassroom(() => {});
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.rawSegments[0].bookmarked,
+      true,
+      "export refresh must preserve optimistic bookmark state while patch is in flight",
+    );
+
+    // Resume refresh must NOT clobber optimistic bookmark state and must advance elapsed base
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.rawSegments[0].bookmarked,
+      true,
+      "start() resume refresh must preserve optimistic bookmark state while patch is in flight",
+    );
+    assert.ok(
+      mounted.current.elapsedBase >= 31000,
+      `start() must advance elapsed timeline past remote segment offset (got ${mounted.current.elapsedBase})`,
+    );
+
+    // 2. Queue a second toggle while the first is still in flight (pendingBookmarkTogglesRef.size > 0)
+    await mounted.current.toggleSegmentBookmark(
+      mounted.current.rawSegments[0],
+      false,
+    );
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(Boolean(mounted.current.rawSegments[0].bookmarked), false);
+
+    // Resolve first PATCH, which dispatches the queued toggle and holds it
+    heldBookmarkPatches[0].resolve(
+      new Response(
+        JSON.stringify({
+          segment: { ...initialSeg, bookmarked: true },
+          segments_revision: 3,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await bmPromise;
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(heldBookmarkPatches.length, 2);
+    assert.equal(Boolean(mounted.current.rawSegments[0].bookmarked), false);
+
+    // Resolve second PATCH before stopping
+    bookmarkPatchMode = "resolve";
+    heldBookmarkPatches[1].resolve(
+      new Response(
+        JSON.stringify({
+          segment: { ...initialSeg, bookmarked: false },
+          segments_revision: 4,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await tick(20);
+    mounted.flushRender();
+
+    await mounted.current.stop();
+    mounted.flushRender();
+    assert.equal(Boolean(mounted.current.rawSegments[0].bookmarked), false);
+  } finally {
+    for (const h of heldBookmarkPatches) {
+      try {
+        h.resolve(
+          new Response(
+            JSON.stringify({
+              segment: { ...initialSeg, bookmarked: false },
+              segments_revision: 4,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      } catch {}
+    }
+    globalThis.fetch = origFetch;
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+test("useClassroom start() resume refresh preserves in-flight speaker label renames and applies decoupled speaker_labels_revision updates", async () => {
+  const env = setupBrowserEnv();
+  const heldSpeakerRenames = [];
+  let nextRefreshResult = null;
+  const classroom = {
+    id: "cls-resume-speaker-labels",
+    title: "Resume Speaker Labels",
+    created_at: "2026-01-01T00:00:00.000Z",
+    notes: "Initial notes",
+    revision: 1,
+    segments_revision: 1,
+    speaker_labels: { speaker_1: "Prof. Old" },
+    speaker_labels_revision: 1,
+  };
+  const initialSeg = {
+    id: "seg-sl-1",
+    offset_ms: 1000,
+    english: "Hello class.",
+    chinese: "同学们好。",
+    translation_group: [],
+    speaker: "speaker_1",
+  };
+
+  const mounted = await mountUseClassroom({
+    enablePollingControl: true,
+    useRealNotesAutosave: true,
+    apiImpl: async (reqPath, options) => {
+      const method = options?.method ?? "GET";
+      if (reqPath === "/api/classrooms" && method === "GET") {
+        return { classrooms: [classroom] };
+      }
+      if (reqPath === "/api/gemini/token") {
+        return { token: "tok", model: "gemini-live" };
+      }
+      if (
+        reqPath === `/api/classrooms/${classroom.id}/speakers` &&
+        method === "PATCH"
+      ) {
+        const body = JSON.parse(options.body);
+        return new Promise((resolve, reject) => {
+          heldSpeakerRenames.push({ body, resolve, reject });
+        });
+      }
+      return {};
+    },
+    readFullClassroomImpl: async () => ({
+      classroom,
+      segments: [initialSeg],
+      analyses: [],
+      nextCursor: null,
+    }),
+    refreshClassroomIfStaleImpl: async () => nextRefreshResult,
+  });
+
+  try {
+    await tick(10);
+    mounted.flushRender();
+    await mounted.current.loadClassroom(classroom.id);
+    mounted.flushRender();
+    assert.deepEqual(mounted.current.current.speaker_labels, {
+      speaker_1: "Prof. Old",
+    });
+
+    // 1. In-flight speaker rename + advancing classroom.revision on resume must preserve local speaker_labels
+    const renamePromise = mounted.current.renameSpeakerLabel(
+      "speaker_1",
+      "Prof. Local In-Flight",
+    );
+    await tick(10);
+    mounted.flushRender();
+    assert.equal(heldSpeakerRenames.length, 1);
+    assert.deepEqual(mounted.current.current.speaker_labels, {
+      speaker_1: "Prof. Local In-Flight",
+    });
+
+    nextRefreshResult = {
+      changed: true,
+      segmentsReloaded: true,
+      classroom: {
+        ...classroom,
+        revision: 2,
+        notes: "Updated notes from another tab",
+        segments_revision: 2,
+        speaker_labels: { speaker_1: "Prof. Stale Server" },
+        speaker_labels_revision: 1,
+      },
+      segments: [initialSeg],
+      analyses: [],
+    };
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.current.speaker_labels.speaker_1,
+      "Prof. Local In-Flight",
+      "start() must preserve in-flight local speaker_labels when classroom.revision advances",
+    );
+    assert.equal(mounted.current.current.revision, 2);
+    assert.equal(mounted.current.notes, "Updated notes from another tab");
+
+    await mounted.current.stop();
+    mounted.flushRender();
+
+    // Settle the in-flight speaker rename PATCH
+    heldSpeakerRenames[0].resolve({
+      speaker_labels: { speaker_1: "Prof. Local In-Flight" },
+      speaker_labels_revision: 2,
+    });
+    await renamePromise;
+    mounted.flushRender();
+    assert.equal(mounted.current.current.speaker_labels_revision, 2);
+
+    // 2. Decoupled speaker_labels_revision advance with unchanged revision & segmentsReloaded: false
+    nextRefreshResult = {
+      changed: true,
+      segmentsReloaded: false,
+      classroom: {
+        ...mounted.current.current,
+        revision: 2,
+        segments_revision: 2,
+        speaker_labels: { speaker_1: "Prof. Remote Meta Only" },
+        speaker_labels_revision: 3,
+      },
+      segments: [initialSeg],
+      analyses: [],
+    };
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.current.speaker_labels.speaker_1,
+      "Prof. Remote Meta Only",
+      "start() must apply decoupled speaker_labels_revision update when segmentsReloaded is false",
+    );
+    assert.equal(mounted.current.current.speaker_labels_revision, 3);
+    const listRowMetaOnly = mounted.current.classrooms.find(
+      (row) => row.id === classroom.id,
+    );
+    assert.equal(
+      listRowMetaOnly?.speaker_labels?.speaker_1,
+      "Prof. Remote Meta Only",
+    );
+    assert.equal(listRowMetaOnly?.speaker_labels_revision, 3);
+
+    await mounted.current.stop();
+    mounted.flushRender();
+
+    // 3. Decoupled speaker_labels_revision advance with unchanged revision & segmentsReloaded: true
+    nextRefreshResult = {
+      changed: true,
+      segmentsReloaded: true,
+      classroom: {
+        ...mounted.current.current,
+        revision: 2,
+        segments_revision: 3,
+        speaker_labels: { speaker_1: "Prof. Remote With Segments" },
+        speaker_labels_revision: 4,
+      },
+      segments: [initialSeg],
+      analyses: [],
+    };
+    await mounted.current.start();
+    mounted.flushRender();
+    assert.equal(
+      mounted.current.current.speaker_labels.speaker_1,
+      "Prof. Remote With Segments",
+      "start() must apply decoupled speaker_labels_revision update when segmentsReloaded is true",
+    );
+    assert.equal(mounted.current.current.speaker_labels_revision, 4);
+    assert.equal(mounted.current.current.segments_revision, 3);
+    const listRowWithSegs = mounted.current.classrooms.find(
+      (row) => row.id === classroom.id,
+    );
+    assert.equal(
+      listRowWithSegs?.speaker_labels?.speaker_1,
+      "Prof. Remote With Segments",
+    );
+    assert.equal(listRowWithSegs?.speaker_labels_revision, 4);
+
+    await mounted.current.stop();
+    mounted.flushRender();
+  } finally {
+    for (const h of heldSpeakerRenames) {
+      try {
+        h.resolve({
+          speaker_labels: { speaker_1: "Prof. Local In-Flight" },
+          speaker_labels_revision: 2,
+        });
+      } catch {}
+    }
+    mounted.unmount();
+    env.restore();
+  }
+});
+
+
