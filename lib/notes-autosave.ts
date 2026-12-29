@@ -415,6 +415,7 @@ export class NotesAutosaveController {
 
           const payloadNotes = this.draft;
           const payloadRevision = this.revision;
+          const payloadWriteId = this.activeJournalWriteId;
           this.saveState = "saving";
           this.error = "";
           this.errorInfo = null;
@@ -433,6 +434,9 @@ export class NotesAutosaveController {
               payloadRevision,
             );
             if (!this.isActiveLoad(activeId, activeLoadSeq)) {
+              if (this.options.journal && payloadWriteId !== undefined) {
+                void this.options.journal.clearDraft(activeId, payloadWriteId);
+              }
               return true;
             }
             this.savedNotes = saved.notes;
@@ -441,6 +445,12 @@ export class NotesAutosaveController {
             this.conflict = false;
             retriedMetadataConflict = false;
             this.options.onSaved?.(saved);
+            if (!this.isActiveLoad(activeId, activeLoadSeq)) {
+              if (this.options.journal && payloadWriteId !== undefined) {
+                void this.options.journal.clearDraft(activeId, payloadWriteId);
+              }
+              return true;
+            }
 
             if (this.draft === this.savedNotes) {
               this.saveState = "saved";
@@ -519,6 +529,9 @@ export class NotesAutosaveController {
       this.revision = latest.classroom.revision;
       this.savedNotesRevision = latest.classroom.revision;
       this.options.onConflictLoaded?.(latest);
+      if (!this.isActiveLoad(activeId, activeLoadSeq)) {
+        return true;
+      }
 
       if (
         allowMetadataRetry &&
@@ -624,5 +637,8 @@ export class NotesAutosaveController {
 
   dispose() {
     this.clearTimer();
+    this.loadSeq++;
+    this.journalWriteSeq++;
+    this.inFlight = null;
   }
 }

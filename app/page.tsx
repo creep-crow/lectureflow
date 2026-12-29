@@ -1861,6 +1861,7 @@ export default function Home() {
               <TabsContent value="notes">
                 {c.current && !c.demo ? (
                   <NotesEditor
+                    key={c.current.id}
                     value={c.notes}
                     onChange={c.setNotes}
                     saveState={c.notesSaveState}
