@@ -5168,6 +5168,178 @@ test("GeminiFailoverController resets probe attempt count and promotion timestam
   }
 });
 
+test("GeminiFailoverController default clock uses monotonic performance.now() and ignores forward Date.now() jumps", async () => {
+  const fake = setupFakeBrowser();
+  const realDateNow = Date.now;
+  const realPerformanceNow = performance.now.bind(performance);
+  let wallNow = 1_700_000_000_000;
+  let monoNow = 1_000;
+  Date.now = () => wallNow;
+  performance.now = () => monoNow;
 
+  const probeDelays = [];
+  let allowLiveConnect = false;
+  let tokenCalls = 0;
 
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLiveConnect) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `tok-mono-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        if (probeDelays.length === 1) {
+          allowLiveConnect = true;
+        }
+        monoNow += ms;
+        wallNow += ms;
+        await tick();
+      },
+    },
+  );
 
+  try {
+    await controller.start();
+
+    // Wait for first probe (15000ms) to promote to Live.
+    for (let i = 0; i < 40 && controller.isFallbackActive; i++) {
+      await tick();
+    }
+    assert.equal(controller.isFallbackActive, false);
+    assert.deepEqual(probeDelays, [15000]);
+
+    // Simulate an NTP wall-clock jump forward by 5 minutes while monotonic time advances only 1s.
+    wallNow += 300_000;
+    monoNow += 1_000;
+
+    // Fail Live immediately after the wall-clock jump; budget must NOT reset.
+    allowLiveConnect = false;
+    fake.sockets.at(-1).close();
+
+    for (
+      let i = 0;
+      i < 40 && controller.currentProbeState !== "exhausted";
+      i++
+    ) {
+      await tick();
+    }
+
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(
+      probeDelays,
+      [15000, 30000],
+      "default monotonic clock must not reset probe budget on a forward wall-clock Date.now() jump",
+    );
+  } finally {
+    Date.now = realDateNow;
+    performance.now = realPerformanceNow;
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController retryLiveNow emits consistent probeAttempt on manual_retrying, exhausted, and auth_failed", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  let failWithAuth = false;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (failWithAuth) {
+          const err = new Error("Gemini API Key 无效（401）。");
+          err.status = 401;
+          throw err;
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      sleep: async (_ms, signal) => {
+        if (signal.aborted) return;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    const deadline = Date.now() + 3000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < deadline
+    ) {
+      await tick();
+    }
+    assert.equal(controller.currentProbeState, "exhausted");
+
+    // 1) Transient failure during manual retry -> manual_retrying and exhausted both carry probeAttempt: 2.
+    modeEvents.length = 0;
+    const transientRetry = await controller.retryLiveNow();
+    assert.equal(transientRetry, false);
+    assert.equal(modeEvents.length, 2);
+    assert.equal(modeEvents[0].probeState, "manual_retrying");
+    assert.equal(modeEvents[0].probeAttempt, 2);
+    assert.equal(modeEvents[0].maxProbes, 2);
+    assert.equal(modeEvents[1].probeState, "exhausted");
+    assert.equal(modeEvents[1].probeAttempt, 2);
+    assert.equal(modeEvents[1].maxProbes, 2);
+
+    // 2) Auth failure during manual retry -> manual_retrying and auth_failed both carry probeAttempt: 2.
+    modeEvents.length = 0;
+    failWithAuth = true;
+    const authRetry = await controller.retryLiveNow();
+    assert.equal(authRetry, false);
+    assert.equal(modeEvents.length, 2);
+    assert.equal(modeEvents[0].probeState, "manual_retrying");
+    assert.equal(modeEvents[0].probeAttempt, 2);
+    assert.equal(modeEvents[0].maxProbes, 2);
+    assert.equal(modeEvents[1].probeState, "auth_failed");
+    assert.equal(modeEvents[1].probeAttempt, 2);
+    assert.equal(modeEvents[1].maxProbes, 2);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});

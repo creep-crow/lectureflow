@@ -135,7 +135,13 @@ export class GeminiFailoverController {
         ? options.liveStabilityWindowMs
         : DEFAULT_LIVE_STABILITY_WINDOW_MS,
     );
-    this.nowFn = options.now ?? (() => Date.now());
+    this.nowFn =
+      options.now ??
+      (() =>
+        typeof performance !== "undefined" &&
+        typeof performance.now === "function"
+          ? performance.now()
+          : Date.now());
     this.liveOptions = options.liveOptions;
     this.chunkOptions = options.chunkOptions;
     this.sleepFn = options.sleep ?? sleepUntilAbort;
@@ -848,6 +854,7 @@ export class GeminiFailoverController {
       fallbackActive: true,
       probeState: "manual_retrying",
       reason: this.fallbackReason,
+      probeAttempt: this.consumedProbeAttempts,
       maxProbes: this.maxProbes,
     });
 
@@ -869,6 +876,7 @@ export class GeminiFailoverController {
           fallbackActive: true,
           probeState: isAuthFailure(e) ? "auth_failed" : "exhausted",
           reason: this.fallbackReason,
+          probeAttempt: this.consumedProbeAttempts,
           maxProbes: this.maxProbes,
         });
         return false;
