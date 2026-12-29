@@ -40,6 +40,13 @@ const NO_SPACE_BEFORE =
   /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 const LEADING_DECIMAL = /^\.\d/;
 const TRAILING_DIGIT = /\d$/;
+const TRAILING_DIGIT_DOT = /\d\.$/;
+const LEADING_DIGIT = /^\d/;
+const BARE_NUMBERED_LIST_MARKER = /(?:^|\n)\s*[1-9]\d*\.$/;
+const TRAILING_REFERENCE_MARKER =
+  /\b(?:section|chapter|step|part|figure|fig|table|equation|eq|page|lesson|module|item|question|problem|example|slide|theorem|lemma|appendix|exercise|lecture|week|day|phase|stage)\s+\d+\.$/i;
+const TRAILING_THOUSANDS_COMMA = /(?:^|[^\d,.])\d{1,3}(?:,\d{3})*,$/;
+const LEADING_THOUSANDS_GROUP = /^\d{3}(?!\d)/;
 const TRAILING_WORD_APOSTROPHE = /\w['’]$/;
 const LEADING_CONTRACTION_SUFFIX = /^(?:t|s|re|ve|ll|d|m)\b/i;
 
@@ -56,6 +63,14 @@ export function joinEnglishFragments(parts: string[]): string {
       const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
       const isSplitDecimal =
         TRAILING_DIGIT.test(out) && LEADING_DECIMAL.test(part);
+      const isSplitTrailingDecimal =
+        TRAILING_DIGIT_DOT.test(out) &&
+        LEADING_DIGIT.test(part) &&
+        !BARE_NUMBERED_LIST_MARKER.test(out) &&
+        !TRAILING_REFERENCE_MARKER.test(out);
+      const isSplitThousandsComma =
+        TRAILING_THOUSANDS_COMMA.test(out) &&
+        LEADING_THOUSANDS_GROUP.test(part);
       const isSplitPostApostropheContraction =
         TRAILING_WORD_APOSTROPHE.test(out) &&
         LEADING_CONTRACTION_SUFFIX.test(part);
@@ -65,6 +80,8 @@ export function joinEnglishFragments(parts: string[]): string {
         noSpaceAfterQuote ||
         noSpaceBeforeQuote ||
         isSplitDecimal ||
+        isSplitTrailingDecimal ||
+        isSplitThousandsComma ||
         isSplitPostApostropheContraction
       ) {
         out += part;
