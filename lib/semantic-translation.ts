@@ -40,8 +40,47 @@ const NO_SPACE_BEFORE =
   /^(?:[,;:?!)\]\s%”’]|\.(?!\d)|-[a-z]|['’](?:s|t|re|ve|ll|d|m)\b|n['’]t\b)/i;
 const LEADING_DECIMAL = /^\.\d/;
 const TRAILING_DIGIT = /\d$/;
+const TRAILING_DECIMAL_DOT = /(?:^|[\s\d])\.$/;
+const LEADING_DIGIT = /^\d/;
+const BARE_NUMBERED_LIST_MARKER = /(?:^|\n)\s*[1-9]\d*\.$/;
+const TRAILING_REFERENCE_MARKER =
+  /\b(?:section|chapter|step|part|figure|fig\.?|table|equation|eq\.?|page|lesson|module|item|question|problem|example|slide|theorem|lemma|appendix|exercise|lecture|week|day|phase|stage)\s+\d+\.$/i;
+const TRAILING_THOUSANDS_COMMA = /(?:^|[^\d,.])[1-9]\d{0,2}(?:,\d{3})*,$/;
+const LEADING_THOUSANDS_GROUP = /^\d{3}(?!\d)/;
 const TRAILING_WORD_APOSTROPHE = /\w['’]$/;
 const LEADING_CONTRACTION_SUFFIX = /^(?:t|s|re|ve|ll|d|m)\b/i;
+
+/** Determine whether two adjacent non-empty English fragments should join without an inserted space. */
+export function shouldJoinEnglishBoundary(
+  prev: string,
+  next: string,
+  quoteOpen: boolean,
+): boolean {
+  const noSpaceAfterQuote = quoteOpen && prev.endsWith('"');
+  const noSpaceBeforeQuote = quoteOpen && next.startsWith('"');
+  const isSplitDecimal =
+    TRAILING_DIGIT.test(prev) && LEADING_DECIMAL.test(next);
+  const isSplitTrailingDecimal =
+    TRAILING_DECIMAL_DOT.test(prev) &&
+    LEADING_DIGIT.test(next) &&
+    !BARE_NUMBERED_LIST_MARKER.test(prev) &&
+    !TRAILING_REFERENCE_MARKER.test(prev);
+  const isSplitThousandsComma =
+    TRAILING_THOUSANDS_COMMA.test(prev) && LEADING_THOUSANDS_GROUP.test(next);
+  const isSplitPostApostropheContraction =
+    TRAILING_WORD_APOSTROPHE.test(prev) &&
+    LEADING_CONTRACTION_SUFFIX.test(next);
+  return (
+    NO_SPACE_AFTER.test(prev) ||
+    NO_SPACE_BEFORE.test(next) ||
+    noSpaceAfterQuote ||
+    noSpaceBeforeQuote ||
+    isSplitDecimal ||
+    isSplitTrailingDecimal ||
+    isSplitThousandsComma ||
+    isSplitPostApostropheContraction
+  );
+}
 
 /** Join grouped English fragments cleanly across hyphens, brackets, punctuation, quotes, and contractions. */
 export function joinEnglishFragments(parts: string[]): string {
@@ -51,26 +90,10 @@ export function joinEnglishFragments(parts: string[]): string {
     if (!part) continue;
     if (!out) {
       out = part;
+    } else if (shouldJoinEnglishBoundary(out, part, quoteOpen)) {
+      out += part;
     } else {
-      const noSpaceAfterQuote = quoteOpen && out.endsWith('"');
-      const noSpaceBeforeQuote = quoteOpen && part.startsWith('"');
-      const isSplitDecimal =
-        TRAILING_DIGIT.test(out) && LEADING_DECIMAL.test(part);
-      const isSplitPostApostropheContraction =
-        TRAILING_WORD_APOSTROPHE.test(out) &&
-        LEADING_CONTRACTION_SUFFIX.test(part);
-      if (
-        NO_SPACE_AFTER.test(out) ||
-        NO_SPACE_BEFORE.test(part) ||
-        noSpaceAfterQuote ||
-        noSpaceBeforeQuote ||
-        isSplitDecimal ||
-        isSplitPostApostropheContraction
-      ) {
-        out += part;
-      } else {
-        out += " " + part;
-      }
+      out += " " + part;
     }
     for (let i = 0; i < part.length; i++) {
       if (part.charCodeAt(i) === 34) quoteOpen = !quoteOpen;

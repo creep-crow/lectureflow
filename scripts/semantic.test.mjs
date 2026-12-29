@@ -1115,6 +1115,68 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
     ]),
     "He called it “gradient descent” and ‘SGD’ today.",
   );
+
+  // Trailing decimals join cleanly while preserving spaces after list markers, reference nouns, and sentence-final periods
+  assert.equal(joinEnglishFragments(["0.", "25"]), "0.25");
+  assert.equal(
+    joinEnglishFragments(["Do not exceed 0.", "25 mg."]),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The value is -0.", "5 units."]),
+    "The value is -0.5 units.",
+  );
+  assert.equal(
+    joinEnglishFragments(["Use .", "25 mg."]),
+    "Use .25 mg.",
+  );
+  assert.equal(joinEnglishFragments([".", "25"]), ".25");
+  assert.equal(
+    joinEnglishFragments(["1.", "25 students"]),
+    "1. 25 students",
+  );
+  assert.equal(
+    joinEnglishFragments(["See section 2.", "30 minutes later"]),
+    "See section 2. 30 minutes later",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Eq. 2.", "30 minutes"]),
+    "See Eq. 2. 30 minutes",
+  );
+  assert.equal(
+    joinEnglishFragments(["See Fig. 1.", "2 items"]),
+    "See Fig. 1. 2 items",
+  );
+  assert.equal(
+    joinEnglishFragments(["Read chapter 2.", "10 pages left."]),
+    "Read chapter 2. 10 pages left.",
+  );
+  assert.equal(
+    joinEnglishFragments(["Finish step 1.", "20 seconds later."]),
+    "Finish step 1. 20 seconds later.",
+  );
+  assert.equal(
+    joinEnglishFragments(["First sentence.", "25 students"]),
+    "First sentence. 25 students",
+  );
+
+  // Trailing thousands commas join 1-3 digit (or prior ,ddd) prefixes with exactly 3 digits
+  assert.equal(joinEnglishFragments(["1,", "000"]), "1,000");
+  assert.equal(
+    joinEnglishFragments(["We observed 1,", "000 samples."]),
+    "We observed 1,000 samples.",
+  );
+  assert.equal(joinEnglishFragments(["1,", "000,", "000"]), "1,000,000");
+  assert.equal(joinEnglishFragments(["$12,", "345.67"]), "$12,345.67");
+  assert.equal(joinEnglishFragments(["0,", "000"]), "0, 000");
+  assert.equal(
+    joinEnglishFragments(["In 2024,", "100 students"]),
+    "In 2024, 100 students",
+  );
+  assert.equal(
+    joinEnglishFragments(["Pick 1,", "2, or 3"]),
+    "Pick 1, 2, or 3",
+  );
 });
 
 test("checkTranslationFidelity joins split decimals and thousands before numeric extraction", () => {
@@ -1134,6 +1196,22 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
     ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 
+  const splitTrailingDecimalFragments = [
+    { id: "td1", text: "Do not exceed 0." },
+    { id: "td2", text: "25 mg." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitTrailingDecimalFragments, [
+      { ids: ["td1", "td2"], translation: "不要超过 0.25 毫克。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitTrailingDecimalFragments, [
+      { ids: ["td1", "td2"], translation: "不要超过 2.5 毫克。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
   const splitThousandsFragments = [
     { id: "t1", text: "We observed 1" },
     { id: "t2", text: ",000 samples." },
@@ -1143,6 +1221,22 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
       { ids: ["t1", "t2"], translation: "我们观察了 1,000 个样本。" },
     ]),
     [],
+  );
+
+  const splitTrailingThousandsFragments = [
+    { id: "tt1", text: "We observed 1," },
+    { id: "tt2", text: "000 samples." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(splitTrailingThousandsFragments, [
+      { ids: ["tt1", "tt2"], translation: "我们观察了 1,000 个样本。" },
+    ]),
+    [],
+  );
+  assert.ok(
+    checkTranslationFidelity(splitTrailingThousandsFragments, [
+      { ids: ["tt1", "tt2"], translation: "我们观察了 100 个样本。" },
+    ]).some((issue) => issue.code === "missing_numeric_token"),
   );
 
   // Signed integers and decimals remain separated from preceding words in fidelity source joining
