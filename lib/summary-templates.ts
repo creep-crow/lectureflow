@@ -428,10 +428,6 @@ export function saveSummaryTemplatePreferences(
   );
 }
 
-export function clearSummaryTemplatePreferences(storage: StorageAccess): void {
-  storage.removeItem(SUMMARY_TEMPLATES_STORAGE_KEY);
-}
-
 export function resolveActiveTemplateSelection(
   prefs: SummaryTemplatePreferences,
 ): SummaryTemplateSelection {

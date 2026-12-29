@@ -1370,10 +1370,6 @@ export default function RecordDetail() {
     visibleSegments,
     showTranslation: translation,
     enabled: Boolean(data) && !loadingMore && !summary.generating,
-    getExpectedSegmentsRevision: useCallback(
-      () => segmentsRevisionRef.current,
-      [],
-    ),
     settings,
     onApplyOptimistic: handleApplySegmentOptimistic,
     onCommitSuccess: handleSegmentCommitSuccess,

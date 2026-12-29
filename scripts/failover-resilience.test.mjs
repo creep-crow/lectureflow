@@ -4788,5 +4788,565 @@ test("GeminiFailoverController drains accepted bufferedPcm once on normal stop w
   }
 });
 
+test("GeminiFailoverController persists probe backoff across immediate post-handoff Live failures and exhausts at maxProbes", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const probeDelays = [];
+  let fakeNow = 1_000_000;
+  let tokenCalls = 0;
 
+  // Every WebSocket completes setupComplete and then immediately drops on the next tick.
+  const BaseWebSocket = globalThis.WebSocket;
+  class FlappingWebSocket extends BaseWebSocket {
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+          queueMicrotask(() => {
+            if (this.readyState === 1) {
+              this.close();
+            }
+          });
+        });
+      }
+    }
+  }
+  globalThis.WebSocket = FlappingWebSocket;
 
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        return {
+          token: `tok-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000, 60000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      now: () => fakeNow,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        fakeNow += ms;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    const deadline = Date.now() + 3000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < deadline
+    ) {
+      await tick();
+    }
+
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(
+      probeDelays,
+      [15000, 30000],
+      "must follow probeIntervalsMs in ascending order instead of resetting to 15000",
+    );
+
+    const socketsAtExhaustion = fake.sockets.length;
+    const lastMode = modeEvents.at(-1);
+    assert.equal(lastMode.activeMode, "chunks");
+    assert.equal(lastMode.fallbackActive, true);
+    assert.equal(lastMode.probeState, "exhausted");
+    assert.equal(lastMode.probeAttempt, 2);
+    assert.equal(lastMode.maxProbes, 2);
+
+    // Wait several ticks to confirm no further probes or sockets are opened.
+    for (let i = 0; i < 10; i++) await tick();
+    assert.equal(
+      fake.sockets.length,
+      socketsAtExhaustion,
+      "must stop opening new sockets once exhausted",
+    );
+    assert.deepEqual(probeDelays, [15000, 30000]);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController resets probe budget when a promoted Live session survives past the stability window", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const probeDelays = [];
+  let fakeNow = 10_000;
+  let allowLiveConnect = false;
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLiveConnect) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `tok-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000, 60000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      now: () => fakeNow,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        // Let the first probe succeed; later probes fail so we can observe full budget exhaustion.
+        if (probeDelays.length === 1) {
+          allowLiveConnect = true;
+        }
+        fakeNow += ms;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    // Wait for first probe (15000ms) to promote to Live.
+    const recoverDeadline = Date.now() + 3000;
+    while (controller.isFallbackActive && Date.now() < recoverDeadline) {
+      await tick();
+    }
+    assert.equal(controller.isFallbackActive, false);
+    assert.deepEqual(probeDelays, [15000]);
+
+    // Advance virtual clock past the 60000ms stability window while Live is healthy.
+    fakeNow += 60000;
+
+    // Now fail Live again and keep token failing so the controller exhausts its fresh budget.
+    allowLiveConnect = false;
+    fake.sockets.at(-1).close();
+
+    const exhaustDeadline = Date.now() + 3000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < exhaustDeadline
+    ) {
+      await tick();
+    }
+
+    // The fallback after stability window must start at probeAttempt = 0 and get full [15000, 30000] budget.
+    const probingEvents = modeEvents.filter(
+      (e) => e.activeMode === "chunks" && e.probeState === "probing",
+    );
+    assert.equal(probingEvents.length, 2);
+    assert.equal(probingEvents[1].probeAttempt, 0);
+    assert.equal(probingEvents[1].maxProbes, 2);
+    assert.deepEqual(probeDelays, [15000, 15000, 30000]);
+    assert.equal(modeEvents.at(-1).probeState, "exhausted");
+    assert.equal(modeEvents.at(-1).probeAttempt, 2);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController retryLiveNow from exhausted stays exhausted on immediate failure and resets budget after stability window", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  const probeDelays = [];
+  let fakeNow = 50_000;
+  let allowLiveConnect = false;
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLiveConnect) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `tok-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      now: () => fakeNow,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        fakeNow += ms;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    // Exhaust the 2 automatic probes.
+    const exhaustDeadline = Date.now() + 3000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < exhaustDeadline
+    ) {
+      await tick();
+    }
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(probeDelays, [15000, 30000]);
+
+    // 1) Manual retry succeeds, then promoted Live fails immediately (only 5s elapsed < 60s).
+    allowLiveConnect = true;
+    const firstRetry = await controller.retryLiveNow();
+    assert.equal(firstRetry, true);
+    assert.equal(controller.isFallbackActive, false);
+
+    fakeNow += 5000;
+    allowLiveConnect = false;
+    fake.sockets.at(-1).close();
+
+    const fallbackDeadline = Date.now() + 3000;
+    while (!controller.isFallbackActive && Date.now() < fallbackDeadline) {
+      await tick();
+    }
+    for (let i = 0; i < 10; i++) await tick();
+
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.equal(modeEvents.at(-1).activeMode, "chunks");
+    assert.equal(modeEvents.at(-1).probeState, "exhausted");
+    assert.equal(modeEvents.at(-1).probeAttempt, 2);
+    assert.deepEqual(
+      probeDelays,
+      [15000, 30000],
+      "immediate post-manual-retry failure must not restart automatic probe loop",
+    );
+
+    // 2) Manual retry succeeds again and stays healthy past the 60000ms stability window.
+    allowLiveConnect = true;
+    const secondRetry = await controller.retryLiveNow();
+    assert.equal(secondRetry, true);
+    assert.equal(controller.isFallbackActive, false);
+
+    fakeNow += 60000;
+    allowLiveConnect = false;
+    fake.sockets.at(-1).close();
+
+    const reExhaustDeadline = Date.now() + 3000;
+    while (
+      (!controller.isFallbackActive ||
+        controller.currentProbeState !== "exhausted") &&
+      Date.now() < reExhaustDeadline
+    ) {
+      await tick();
+    }
+
+    assert.deepEqual(
+      probeDelays,
+      [15000, 30000, 15000, 30000],
+      "manual retry that survives stability window must regain full automatic probe budget",
+    );
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController resets probe attempt count and promotion timestamp on stop, cleanup, and new start", async () => {
+  const fake = setupFakeBrowser();
+  const probeDelays = [];
+  let fakeNow = 100_000;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      now: () => fakeNow,
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        fakeNow += ms;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    // Session 1: exhaust probes then stop().
+    await controller.start();
+    const d1 = Date.now() + 3000;
+    while (controller.currentProbeState !== "exhausted" && Date.now() < d1) {
+      await tick();
+    }
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(probeDelays, [15000, 30000]);
+
+    await controller.stop();
+
+    // Session 2: start() must have a fresh probe budget starting at 15000ms again.
+    await controller.start();
+    const d2 = Date.now() + 3000;
+    while (controller.currentProbeState !== "exhausted" && Date.now() < d2) {
+      await tick();
+    }
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(probeDelays, [15000, 30000, 15000, 30000]);
+
+    await controller.cleanup();
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController default clock uses monotonic performance.now() and ignores forward Date.now() jumps", async () => {
+  const fake = setupFakeBrowser();
+  const realDateNow = Date.now;
+  const realPerformanceNow = performance.now.bind(performance);
+  let wallNow = 1_700_000_000_000;
+  let monoNow = 1_000;
+  Date.now = () => wallNow;
+  performance.now = () => monoNow;
+
+  const probeDelays = [];
+  let allowLiveConnect = false;
+  let tokenCalls = 0;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (!allowLiveConnect) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: `tok-mono-${tokenCalls}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      liveStabilityWindowMs: 60000,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+      sleep: async (ms, signal) => {
+        probeDelays.push(ms);
+        if (signal.aborted) return;
+        if (probeDelays.length === 1) {
+          allowLiveConnect = true;
+        }
+        monoNow += ms;
+        wallNow += ms;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    // Wait for first probe (15000ms) to promote to Live.
+    for (let i = 0; i < 40 && controller.isFallbackActive; i++) {
+      await tick();
+    }
+    assert.equal(controller.isFallbackActive, false);
+    assert.deepEqual(probeDelays, [15000]);
+
+    // Simulate an NTP wall-clock jump forward by 5 minutes while monotonic time advances only 1s.
+    wallNow += 300_000;
+    monoNow += 1_000;
+
+    // Fail Live immediately after the wall-clock jump; budget must NOT reset.
+    allowLiveConnect = false;
+    fake.sockets.at(-1).close();
+
+    for (
+      let i = 0;
+      i < 40 && controller.currentProbeState !== "exhausted";
+      i++
+    ) {
+      await tick();
+    }
+
+    assert.equal(controller.currentProbeState, "exhausted");
+    assert.deepEqual(
+      probeDelays,
+      [15000, 30000],
+      "default monotonic clock must not reset probe budget on a forward wall-clock Date.now() jump",
+    );
+  } finally {
+    Date.now = realDateNow;
+    performance.now = realPerformanceNow;
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController retryLiveNow emits consistent probeAttempt on manual_retrying, exhausted, and auth_failed", async () => {
+  const fake = setupFakeBrowser();
+  const modeEvents = [];
+  let failWithAuth = false;
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (failWithAuth) {
+          const err = new Error("Gemini API Key 无效（401）。");
+          err.status = 401;
+          throw err;
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [15000, 30000],
+      maxProbes: 2,
+      sleep: async (_ms, signal) => {
+        if (signal.aborted) return;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+
+    const deadline = Date.now() + 3000;
+    while (
+      controller.currentProbeState !== "exhausted" &&
+      Date.now() < deadline
+    ) {
+      await tick();
+    }
+    assert.equal(controller.currentProbeState, "exhausted");
+
+    // 1) Transient failure during manual retry -> manual_retrying and exhausted both carry probeAttempt: 2.
+    modeEvents.length = 0;
+    const transientRetry = await controller.retryLiveNow();
+    assert.equal(transientRetry, false);
+    assert.equal(modeEvents.length, 2);
+    assert.equal(modeEvents[0].probeState, "manual_retrying");
+    assert.equal(modeEvents[0].probeAttempt, 2);
+    assert.equal(modeEvents[0].maxProbes, 2);
+    assert.equal(modeEvents[1].probeState, "exhausted");
+    assert.equal(modeEvents[1].probeAttempt, 2);
+    assert.equal(modeEvents[1].maxProbes, 2);
+
+    // 2) Auth failure during manual retry -> manual_retrying and auth_failed both carry probeAttempt: 2.
+    modeEvents.length = 0;
+    failWithAuth = true;
+    const authRetry = await controller.retryLiveNow();
+    assert.equal(authRetry, false);
+    assert.equal(modeEvents.length, 2);
+    assert.equal(modeEvents[0].probeState, "manual_retrying");
+    assert.equal(modeEvents[0].probeAttempt, 2);
+    assert.equal(modeEvents[0].maxProbes, 2);
+    assert.equal(modeEvents[1].probeState, "auth_failed");
+    assert.equal(modeEvents[1].probeAttempt, 2);
+    assert.equal(modeEvents[1].maxProbes, 2);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});

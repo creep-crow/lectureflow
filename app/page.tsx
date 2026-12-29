@@ -384,7 +384,6 @@ export default function Home() {
       !c.busy &&
       !summary.generating,
     canEditSegment: canEditLiveSegment,
-    getExpectedSegmentsRevision: c.getExpectedSegmentsRevisionForEdit,
     settings: c.settings,
     onApplyOptimistic: c.applySegmentEditOptimistic,
     onCommitSuccess: c.commitSegmentEditResult,

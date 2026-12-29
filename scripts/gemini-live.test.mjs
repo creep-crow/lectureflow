@@ -1187,8 +1187,6 @@ async function mountUseClassroom({
         visibleSegments: latestHook.segments,
         showTranslation: true,
         enabled: !latestHook.demo && Boolean(latestHook.current) && !latestHook.busy,
-        getExpectedSegmentsRevision:
-          latestHook.getExpectedSegmentsRevisionForEdit,
         settings: latestHook.settings,
         onApplyOptimistic: latestHook.applySegmentEditOptimistic,
         onCommitSuccess: latestHook.commitSegmentEditResult,
