@@ -48,10 +48,10 @@ function findAnchorIndex(
 ) {
   const row = rows[index];
   if (!row) return -1;
-  if (row.chinese) return index;
+  if (row.chinese.trim()) return index;
   for (let k = index - 1; k >= 0; k--) {
     const candidate = rows[k];
-    if (!candidate.chinese) continue;
+    if (!candidate.chinese.trim()) continue;
     const ids = candidate.translation_group;
     if (ids?.length && ids[0] === candidate.id && ids.includes(row.id))
       return k;
@@ -185,7 +185,9 @@ function collectRefinementSlice(
     }
     if (selected.length > 0 && (unit.speaker ?? "") !== sliceSpeaker) break;
     if (failedRefines?.has(unit.id) || pinnedEdited?.has(unit.id)) break;
-    const unitChinese = unit.chinese || rejectedDrafts?.get(unit.id) || "";
+    const unitChinese = unit.chinese.trim()
+      ? unit.chinese
+      : rejectedDrafts?.get(unit.id) || "";
     if (!unitChinese) break;
     const ids = unit.translation_group?.length
       ? unit.translation_group
@@ -197,6 +199,8 @@ function collectRefinementSlice(
     let nextChineseSize = 0;
     let unitHasDirty = false;
     let complete = true;
+    const isMergedAnchor =
+      Boolean(unit.chinese.trim()) && ids.length > 1 && ids[0] === unit.id;
     for (const id of ids) {
       const src = byId.get(id);
       if (!src) {
@@ -205,7 +209,13 @@ function collectRefinementSlice(
       }
       sources.push(src);
       nextEnglishSize += src.english.length;
-      nextChineseSize += (src.chinese || rejectedDrafts?.get(src.id) || "").length;
+      const isCoveredMember = isMergedAnchor && src.id !== unit.id;
+      const srcChinese = src.chinese.trim()
+        ? src.chinese
+        : isCoveredMember
+          ? ""
+          : rejectedDrafts?.get(src.id) || "";
+      nextChineseSize += srcChinese.length;
       if (dirty.has(src.id)) unitHasDirty = true;
     }
     if (!complete) break;
@@ -386,7 +396,7 @@ export function refinementWindow(
     const coveredMembers = new Set<string>();
     for (const r of selected) {
       if (
-        r.chinese &&
+        r.chinese.trim() &&
         r.translation_group?.length &&
         r.translation_group[0] === r.id
       ) {
@@ -411,14 +421,16 @@ export function refinementWindow(
       drafts: selected
         .filter((r) =>
           Boolean(
-            r.chinese ||
+            r.chinese.trim() ||
               (!coveredMembers.has(r.id) && rejectedDrafts?.has(r.id)),
           ),
         )
         .map((r) => ({
           id: r.id,
           ids: r.translation_group?.length ? r.translation_group : [r.id],
-          translation: r.chinese || rejectedDrafts!.get(r.id)!,
+          translation: r.chinese.trim()
+            ? r.chinese
+            : rejectedDrafts!.get(r.id)!,
         })),
       context: completedContext(rows, selected[0].id),
     };
@@ -1148,6 +1160,10 @@ export class FastTranslator {
           return false;
         }
         for (const id of ids) {
+          // Safe to clear unconditionally after commit because the committed
+          // refinement covers the current expected.english; if a future path
+          // force-retranslates identical English and writes a new rejectedDraft
+          // while polish() is in flight, version rejectedDrafts like dirty.
           this.rejectedDrafts.delete(id);
           const version = dirtyVersions.get(id);
           if (version !== undefined && this.dirty.get(id) === version) {

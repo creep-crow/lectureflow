@@ -4379,3 +4379,78 @@ test("FastTranslator.polish preserves rejectedDrafts when onRefined throws so dr
     translator.dispose();
   }
 });
+
+test("refinementWindow treats whitespace-only chinese as empty and ignores covered non-anchor rejectedDrafts in slice budget", () => {
+  const rows = [
+    {
+      id: "ws_01",
+      english: "When atmospheric pressure drops",
+      chinese: "当大气压下降时，沸点降至 90 摄氏度。",
+      translation_group: ["ws_01", "ws_02", "ws_03"],
+    },
+    {
+      id: "ws_02",
+      english: "in high-altitude regions",
+      chinese: "   ",
+      translation_group: [],
+    },
+    {
+      id: "ws_03",
+      english: "the boiling point falls to 90 degrees Celsius.",
+      chinese: "\t\n ",
+      translation_group: [],
+    },
+    {
+      id: "ws_04",
+      english: "This unmerged clause has whitespace chinese and a rejected draft.",
+      chinese: "  ",
+      translation_group: [],
+    },
+  ];
+  const rejectedDrafts = new Map([
+    // Oversized stale rejected draft on a covered non-anchor member must not
+    // blow the 32,000-character chinese budget in collectRefinementSlice.
+    ["ws_03", "译".repeat(33000)],
+    ["ws_04", "这个未合并分句仍有有效草稿。"],
+  ]);
+
+  // Dirtying ws_03 (whitespace-only chinese) must walk past whitespace-only ws_02
+  // to owning anchor ws_01, ignore ws_03's oversized rejectedDrafts in the budget,
+  // and emit only ws_01's anchor draft.
+  const coveredWin = refinementWindow(rows, new Set(["ws_03"]), rejectedDrafts);
+  assert.ok(coveredWin);
+  assert.deepEqual(
+    coveredWin.fragments.map((f) => f.id),
+    ["ws_01", "ws_02", "ws_03"],
+  );
+  assert.deepEqual(coveredWin.drafts, [
+    {
+      id: "ws_01",
+      ids: ["ws_01", "ws_02", "ws_03"],
+      translation: "当大气压下降时，沸点降至 90 摄氏度。",
+    },
+  ]);
+  validateGroups(coveredWin.fragments, coveredWin.drafts, true);
+
+  // Dirtying unmerged ws_04 (whitespace-only chinese + rejectedDraft) must fall
+  // back to the rejectedDraft translation rather than emitting whitespace.
+  const unmergedWin = refinementWindow(
+    rows,
+    new Set(["ws_04"]),
+    rejectedDrafts,
+  );
+  assert.ok(unmergedWin);
+  assert.deepEqual(
+    unmergedWin.fragments.map((f) => f.id),
+    ["ws_04"],
+  );
+  assert.deepEqual(unmergedWin.drafts, [
+    {
+      id: "ws_04",
+      ids: ["ws_04"],
+      translation: "这个未合并分句仍有有效草稿。",
+    },
+  ]);
+  validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
+});
+
