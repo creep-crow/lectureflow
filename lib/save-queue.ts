@@ -1,4 +1,8 @@
-import type { PersistedSegment } from "./segment-journal";
+import type {
+  PersistedSegment,
+  QuarantinedSegment,
+  SegmentJournal,
+} from "./segment-journal";
 
 export const MAX_SEGMENT_OFFSET_MS = 86_400_000;
 export const MAX_SAVE_BATCH_SIZE = 50;
@@ -407,5 +411,71 @@ export async function drainSaves<T>(
     )
       return false;
   }
+  return true;
+}
+
+export async function quarantineQueuedSegment(options: {
+  queue: Map<string, QueuedSegmentItem>;
+  item: QueuedSegmentItem;
+  statusCode: number;
+  reason: string;
+  key: string;
+  quarantinePending: SegmentJournal["quarantinePending"];
+  deleteQuarantined: SegmentJournal["deleteQuarantined"];
+  onCommitted: (entry: QuarantinedSegment) => void;
+  onSyncQueue: () => void;
+  onCleanupError?: (error: unknown) => void;
+  now?: () => number;
+}): Promise<boolean | "superseded"> {
+  const {
+    queue,
+    item,
+    statusCode,
+    reason,
+    key,
+    quarantinePending,
+    deleteQuarantined,
+    onCommitted,
+    onSyncQueue,
+    onCleanupError,
+    now = Date.now,
+  } = options;
+  const isCurrentQueuedItem = () => {
+    const current = queue.get(item.segment.id);
+    return (
+      current?.classroomId === item.classroomId &&
+      current.version === item.version
+    );
+  };
+  if (!isCurrentQueuedItem()) {
+    return "superseded";
+  }
+  const entry: QuarantinedSegment = {
+    key,
+    classroomId: item.classroomId,
+    segment: item.segment,
+    status: statusCode,
+    reason,
+    quarantinedAt: now(),
+  };
+  const moved = await quarantinePending(entry, item.version);
+  if (!moved) {
+    if (!isCurrentQueuedItem()) {
+      return "superseded";
+    }
+    return false;
+  }
+  if (!isCurrentQueuedItem()) {
+    try {
+      await deleteQuarantined(item.classroomId, item.segment.id, item.version);
+    } catch (error) {
+      onCleanupError?.(error);
+    }
+    onSyncQueue();
+    return "superseded";
+  }
+  queue.delete(item.segment.id);
+  onCommitted(entry);
+  onSyncQueue();
   return true;
 }

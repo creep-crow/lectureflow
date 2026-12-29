@@ -12345,7 +12345,9 @@ async function createUseClassroomImportHarness({
   const translationClientStubUrl = asModule(`
     export function requestTranslation() { return Promise.resolve(""); }
   `);
+  const realSaveQueueUrl = asModule(await compile("../lib/save-queue.ts"));
   const saveQueueStubUrl = asModule(`
+    export { quarantineQueuedSegment } from ${JSON.stringify(realSaveQueueUrl)};
     export function clampSegmentOffset(n) { return Math.max(0, Math.round(n)); }
     export function normalizeSegmentForSave(s) { return s; }
     export function flushSegmentBatch(opts) {
@@ -12365,6 +12367,7 @@ async function createUseClassroomImportHarness({
         ackPending: async () => {},
         ackPendingBatch: async () => {},
         quarantinePending: async () => true,
+        deleteQuarantined: async () => {},
         deletePending: async () => {},
         listPending: async () => [],
         putPendingSpeaker: async () => {},
