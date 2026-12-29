@@ -2204,11 +2204,7 @@ export default function RecordDetail() {
                   onBookmarkClick={handleTranscriptTimestampClick}
                   onTimestampClick={onSummaryTimestampClick}
                   activeTimestampMs={activeTimestampMs}
-                  defaultMode={
-                    collectSummaryMarkdownTimestampOffsets(notes.draft).size > 0
-                      ? "preview"
-                      : "edit"
-                  }
+                  defaultMode="auto"
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />
               </section>

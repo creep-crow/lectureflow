@@ -19,8 +19,10 @@ import {
   type NotesLocalDraftState,
   type NotesSaveState,
 } from "@/lib/notes-autosave";
+import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
 
 export type NotesEditorMode = "edit" | "preview";
+export type NotesEditorDefaultMode = NotesEditorMode | "auto";
 
 export type NotesMatchSelection = {
   start: number;
@@ -51,7 +53,7 @@ export type NotesEditorProps = {
   onBookmarkClick?: (segment: Segment) => void;
   onTimestampClick?: (offsetMs: number) => void;
   activeTimestampMs?: number | null;
-  defaultMode?: NotesEditorMode;
+  defaultMode?: NotesEditorDefaultMode;
 };
 
 export function formatTimestampInsertion(
@@ -102,11 +104,18 @@ export function NotesEditor({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastAppliedSeqRef = useRef<number>(0);
   const lastSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const lastInternalValueRef = useRef<string>(value);
   const pendingCaretRef = useRef<number | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
-  const [mode, setMode] = useState<NotesEditorMode>(() =>
-    activeMatchRange ? "edit" : defaultMode,
-  );
+  const [mode, setMode] = useState<NotesEditorMode>(() => {
+    if (activeMatchRange) return "edit";
+    if (defaultMode === "auto") {
+      return collectSummaryMarkdownTimestampOffsets(value).size > 0
+        ? "preview"
+        : "edit";
+    }
+    return defaultMode;
+  });
   const [prevMatchSeq, setPrevMatchSeq] = useState<number>(
     activeMatchRange?.seq ?? 0,
   );
@@ -161,6 +170,7 @@ export function NotesEditor({
       offsetMs,
     );
     lastSelectionRef.current = { start: nextCaret, end: nextCaret };
+    lastInternalValueRef.current = nextValue;
     onChange(nextValue);
     if (mode !== "edit") {
       pendingCaretRef.current = nextCaret;
@@ -184,6 +194,13 @@ export function NotesEditor({
   };
 
   useEffect(() => {
+    if (value !== lastInternalValueRef.current) {
+      lastSelectionRef.current = null;
+      lastInternalValueRef.current = value;
+    }
+  }, [value]);
+
+  useEffect(() => {
     if (mode !== "edit" || pendingCaretRef.current === null) return;
     const caret = pendingCaretRef.current;
     pendingCaretRef.current = null;
@@ -196,7 +213,12 @@ export function NotesEditor({
       }
     };
     if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(applyCaret);
+      const frameId = requestAnimationFrame(applyCaret);
+      return () => {
+        if (typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(frameId);
+        }
+      };
     } else {
       applyCaret();
     }
@@ -310,7 +332,10 @@ export function NotesEditor({
           placeholder={placeholder}
           disabled={disabled}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            lastInternalValueRef.current = e.target.value;
+            onChange(e.target.value);
+          }}
           onSelect={recordTextareaSelection}
           onKeyUp={recordTextareaSelection}
           onBlur={recordTextareaSelection}
@@ -318,6 +343,7 @@ export function NotesEditor({
       ) : (
         <div
           className={isEmpty ? "notes-preview is-empty" : "notes-preview"}
+          role="region"
           aria-label={`${ariaLabel}预览`}
         >
           {isEmpty ? (
@@ -373,7 +399,10 @@ export function NotesEditor({
               type="button"
               className="outline-btn notes-discard-btn"
               disabled={disabled}
-              onClick={onDiscard}
+              onClick={() => {
+                lastSelectionRef.current = null;
+                onDiscard();
+              }}
             >
               <RotateCcw size={13} aria-hidden="true" />
               放弃更改

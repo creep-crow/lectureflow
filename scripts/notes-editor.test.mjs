@@ -70,6 +70,7 @@ const notesEditorUrl = asModule(
       ["@/components/summary-markdown", summaryMarkdownComponentUrl],
       ["@/lib/classroom-types", classroomTypesUrl],
       ["@/lib/notes-autosave", notesAutosaveStubUrl],
+      ["@/lib/summary-markdown", summaryMarkdownLibUrl],
     ],
     true,
   ),
@@ -303,6 +304,7 @@ function installFakeDom(dom) {
     Element: globalThis.Element,
     Node: globalThis.Node,
     requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
     IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
   };
   globalThis.window = dom.window;
@@ -314,6 +316,7 @@ function installFakeDom(dom) {
   globalThis.Element = dom.window.Element;
   globalThis.Node = dom.window.Node;
   globalThis.requestAnimationFrame = dom.window.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   return () => {
     for (const [k, v] of Object.entries(prev)) {
@@ -356,7 +359,7 @@ test("NotesEditor renders textarea in edit mode and SummaryMarkdown timestamp ch
     ),
   );
   assert.doesNotMatch(previewHtml, /<textarea/);
-  assert.match(previewHtml, /class="notes-preview"/);
+  assert.match(previewHtml, /class="notes-preview"[^>]*role="region"[^>]*aria-label="我的课堂笔记预览"/);
   assert.match(
     previewHtml,
     /<button[^>]*class="summary-timestamp-chip is-active"[^>]*data-timestamp-ms="28000"[^>]*>00:28<\/button>/,
@@ -585,7 +588,122 @@ test("NotesEditor dispatches onTimestampClick in preview mode and auto-switches 
   }
 });
 
-test("Source wiring connects onTimestampClick, activeTimestampMs, and defaultMode on both live and archive pages", async () => {
+test("NotesEditor defaultMode='auto' picks preview only when initial notes contain timestamps", () => {
+  const withTsHtml = renderToStaticMarkup(
+    React.createElement(
+      NotesEditor,
+      baseProps({ defaultMode: "auto", value: "要点 [00:28] 复习" }),
+    ),
+  );
+  assert.match(withTsHtml, /class="notes-preview"[^>]*role="region"/);
+  assert.doesNotMatch(withTsHtml, /<textarea/);
+
+  const withoutTsHtml = renderToStaticMarkup(
+    React.createElement(
+      NotesEditor,
+      baseProps({ defaultMode: "auto", value: "纯文本笔记，没有时间戳" }),
+    ),
+  );
+  assert.match(withoutTsHtml, /<textarea[^>]*class="notes-editor"/);
+  assert.doesNotMatch(withoutTsHtml, /class="notes-preview"/);
+});
+
+test("NotesEditor resets lastSelectionRef on external value replacement and cancels pending rAF on unmount", async () => {
+  const dom = createFakeDom();
+  const scheduled = new Map();
+  let nextFrameId = 1;
+  const cancelledIds = [];
+  dom.window.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    scheduled.set(id, cb);
+    return id;
+  };
+  dom.window.cancelAnimationFrame = (id) => {
+    cancelledIds.push(id);
+    scheduled.delete(id);
+  };
+  const restore = installFakeDom(dom);
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.document.createElement("div");
+  dom.document.body.appendChild(container);
+  let root;
+
+  let currentValue = "0123456789";
+
+  function Harness({ value }) {
+    return React.createElement(
+      NotesEditor,
+      baseProps({
+        value,
+        onChange: (next) => {
+          currentValue = next;
+        },
+        defaultMode: "edit",
+        getCurrentTimestampMs: () => 12_000,
+      }),
+    );
+  }
+
+  try {
+    root = createRoot(container);
+    await act(async () => {
+      root.render(React.createElement(Harness, { value: currentValue }));
+    });
+
+    // Place caret in the middle (offset 3), then switch to preview mode.
+    const textarea = dom.findAll(container, (n) => n.tagName === "TEXTAREA")[0];
+    textarea.selectionStart = 3;
+    textarea.selectionEnd = 3;
+    const previewBtn = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" &&
+        typeof n.className === "string" &&
+        n.className.includes("notes-mode-btn") &&
+        n.textContent === "预览",
+    )[0];
+    await act(async () => {
+      dom.reactPropsOf(previewBtn)?.onClick?.();
+    });
+
+    // External value replacement (e.g. conflict merge / discard) should clear stale selection.
+    currentValue = "外部替换后的新笔记";
+    await act(async () => {
+      root.render(React.createElement(Harness, { value: currentValue }));
+    });
+
+    // Insert timestamp from preview mode -> should append to the end, not offset 3.
+    const insertBtn = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" &&
+        typeof n.className === "string" &&
+        n.className.includes("notes-timestamp-btn"),
+    )[0];
+    await act(async () => {
+      dom.reactPropsOf(insertBtn)?.onClick?.();
+    });
+    assert.equal(currentValue, "外部替换后的新笔记 [00:12] ");
+    assert.equal(scheduled.size, 1, "expected rAF scheduled to focus textarea");
+    const pendingId = [...scheduled.keys()][0];
+
+    // Unmounting before the frame fires should cancel the scheduled rAF.
+    await act(async () => {
+      root.unmount();
+    });
+    root = null;
+    assert.deepEqual(cancelledIds, [pendingId]);
+  } finally {
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    restore();
+  }
+});
+
+test("Source wiring connects key, onTimestampClick, activeTimestampMs, and defaultMode on both live and archive pages", async () => {
   const [homeSrc, recordSrc] = await Promise.all([
     readFile(path.join(root, "app/page.tsx"), "utf8"),
     readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
@@ -593,10 +711,10 @@ test("Source wiring connects onTimestampClick, activeTimestampMs, and defaultMod
 
   assert.match(
     homeSrc,
-    /<NotesEditor[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode="edit"/,
+    /<NotesEditor[\s\S]*key=\{c\.current\.id\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode="edit"/,
   );
   assert.match(
     recordSrc,
-    /<NotesEditor[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode=\{\s*collectSummaryMarkdownTimestampOffsets\(notes\.draft\)\.size > 0\s*\?\s*"preview"\s*:\s*"edit"\s*\}/,
+    /<NotesEditor[\s\S]*key=\{data\.classroom\.id\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode="auto"/,
   );
 });
