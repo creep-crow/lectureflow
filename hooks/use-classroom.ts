@@ -3248,20 +3248,26 @@ export function useClassroom() {
           savedSegments: 0,
           queuedSegments: 0,
           quarantinedSegments: 0,
+          retryableQuarantinedSegments: 0,
           failedTranslations: 0,
         };
       }
       let queuedSegments = 0;
       let quarantinedSegments = 0;
+      let retryableQuarantinedSegments = 0;
       for (const id of importedSegmentIds) {
         if (queue.current.has(id)) {
           queuedSegments++;
-        } else if (
-          quarantinedRef.current.some(
+        } else {
+          const quarantinedEntry = quarantinedRef.current.find(
             (q) => q.classroomId === classroomId && q.segment.id === id,
-          )
-        ) {
-          quarantinedSegments++;
+          );
+          if (quarantinedEntry) {
+            quarantinedSegments++;
+            if (quarantinedEntry.status !== 404) {
+              retryableQuarantinedSegments++;
+            }
+          }
         }
       }
       const savedSegments = Math.max(
@@ -3278,6 +3284,7 @@ export function useClassroom() {
         savedSegments,
         queuedSegments,
         quarantinedSegments,
+        retryableQuarantinedSegments,
         failedTranslations,
       };
     };
@@ -3533,7 +3540,20 @@ export function useClassroom() {
             cleanup: async () => {
               if (!audioRetentionOp) return;
               await audioRetentionOp;
-              if (audioStore && retainedSessionIndex !== null) {
+              if (!audioStore) return;
+              const finalCounts = getImportCounts(classroomId);
+              if (
+                !isAppendingToCurrent &&
+                finalCounts.savedSegments === 0 &&
+                finalCounts.queuedSegments === 0 &&
+                finalCounts.retryableQuarantinedSegments === 0
+              ) {
+                try {
+                  await audioStore.deleteClassroomAudio(classroomId);
+                } catch {
+                  // Never mask the primary import error with cleanup failures.
+                }
+              } else if (retainedSessionIndex !== null) {
                 const finalDurationMs = Math.max(
                   0,
                   Math.round((getDurationSeconds() ?? 0) * 1000),
