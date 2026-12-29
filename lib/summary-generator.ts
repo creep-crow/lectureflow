@@ -31,6 +31,11 @@ import {
 
 export const MAX_SINGLE_PASS_CHARS = 28000;
 export const CHUNK_TARGET_CHARS = 18000;
+/**
+ * Default bounded worker count for multi-chunk summarization.
+ * Balances multi-hour latency reduction against provider rate limits (HTTP 429)
+ * and fail-fast cancellation; callers can override via `chunkConcurrency`.
+ */
 export const DEFAULT_CHUNK_CONCURRENCY = 3;
 export const MAX_NOTES_IN_PROMPT_CHARS = 8000;
 export const MAX_ANALYSIS_TITLE_CHARS = 160;
@@ -440,24 +445,37 @@ export async function generateClassroomSummary(
     systemPrompt: string,
     userPrompt: string,
     stage: "single" | "chunk" | "synthesize",
-    chunkIndex?: number | (() => number),
-    chunkTotal?: number,
-    callSignal: AbortSignal | undefined = signal,
+    callOptions: {
+      chunkIndex?: number | (() => number);
+      chunkTotal?: number;
+      callSignal?: AbortSignal;
+      emitInitialProgress?: boolean;
+      resolveThinking?: (isThinking: boolean) => boolean;
+    } = {},
   ): Promise<string> => {
+    const {
+      chunkIndex,
+      chunkTotal,
+      callSignal = signal,
+      emitInitialProgress = true,
+      resolveThinking,
+    } = callOptions;
     const resolveChunkIndex = () =>
       typeof chunkIndex === "function" ? chunkIndex() : chunkIndex;
     throwIfAborted(callSignal);
-    const initialChunkIndex = resolveChunkIndex();
-    progress?.({
-      type: "progress",
-      characters: 0,
-      thinking: false,
-      stage,
-      ...(initialChunkIndex !== undefined
-        ? { chunkIndex: initialChunkIndex }
-        : {}),
-      ...(chunkTotal !== undefined ? { chunkTotal } : {}),
-    });
+    if (emitInitialProgress) {
+      const initialChunkIndex = resolveChunkIndex();
+      progress?.({
+        type: "progress",
+        characters: 0,
+        thinking: false,
+        stage,
+        ...(initialChunkIndex !== undefined
+          ? { chunkIndex: initialChunkIndex }
+          : {}),
+        ...(chunkTotal !== undefined ? { chunkTotal } : {}),
+      });
+    }
     const data = await fetchFn(
       connection,
       "/chat/completions",
@@ -480,8 +498,12 @@ export async function generateClassroomSummary(
         ? (event) => {
             if (callSignal?.aborted) return;
             const currentChunkIndex = resolveChunkIndex();
+            const effectiveThinking = resolveThinking
+              ? resolveThinking(event.thinking)
+              : event.thinking;
             progress({
               ...event,
+              thinking: effectiveThinking,
               stage,
               ...(currentChunkIndex !== undefined
                 ? { chunkIndex: currentChunkIndex }
@@ -541,10 +563,39 @@ export async function generateClassroomSummary(
     let completedChunks = 0;
     let hasError = false;
     let firstError: unknown = null;
+    const workerThinking = new Array<boolean>(workerCount).fill(false);
+    let activeThinkingCount = 0;
+
+    const updateWorkerThinking = (
+      workerId: number,
+      isThinking: boolean,
+    ): boolean => {
+      if (workerThinking[workerId] !== isThinking) {
+        workerThinking[workerId] = isThinking;
+        activeThinkingCount += isThinking ? 1 : -1;
+      }
+      return activeThinkingCount > 0;
+    };
+
+    // Under concurrent execution, chunkIndex represents a monotonic 1-based
+    // progress counter (completedChunks + 1, clamped to chunks.length) rather
+    // than the specific chunk ID currently streaming, matching the `第 X/N 段`
+    // progress label in the UI.
     const getChunkProgressIndex = () =>
       Math.min(completedChunks + 1, chunks.length);
 
-    const runWorker = async () => {
+    if (!phaseController.signal.aborted) {
+      progress?.({
+        type: "progress",
+        characters: 0,
+        thinking: false,
+        stage: "chunk",
+        chunkIndex: getChunkProgressIndex(),
+        chunkTotal: chunks.length,
+      });
+    }
+
+    const runWorker = async (workerId: number) => {
       while (!phaseController.signal.aborted && !hasError) {
         const index = nextIndex++;
         if (index >= chunks.length) break;
@@ -558,23 +609,35 @@ export async function generateClassroomSummary(
               chunks.length,
             ),
             "chunk",
-            getChunkProgressIndex,
-            chunks.length,
-            phaseController.signal,
+            {
+              chunkIndex: getChunkProgressIndex,
+              chunkTotal: chunks.length,
+              callSignal: phaseController.signal,
+              emitInitialProgress: false,
+              resolveThinking: (isThinking) =>
+                updateWorkerThinking(workerId, isThinking),
+            },
           );
+          updateWorkerThinking(workerId, false);
           chunkSummaries[index] = chunkSummary;
           completedChunks += 1;
-          if (!phaseController.signal.aborted) {
+          // Skip the trailing 0-char chunk frame on the final chunk because
+          // stage "synthesize" immediately emits its own initial progress frame.
+          if (
+            !phaseController.signal.aborted &&
+            completedChunks < chunks.length
+          ) {
             progress?.({
               type: "progress",
               characters: 0,
-              thinking: false,
+              thinking: activeThinkingCount > 0,
               stage: "chunk",
               chunkIndex: getChunkProgressIndex(),
               chunkTotal: chunks.length,
             });
           }
         } catch (err) {
+          updateWorkerThinking(workerId, false);
           if (!hasError) {
             hasError = true;
             firstError = err;
@@ -588,7 +651,11 @@ export async function generateClassroomSummary(
     };
 
     try {
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      await Promise.all(
+        Array.from({ length: workerCount }, (_, workerId) =>
+          runWorker(workerId),
+        ),
+      );
     } finally {
       signal?.removeEventListener("abort", onCallerAbort);
     }
@@ -606,8 +673,10 @@ export async function generateClassroomSummary(
     prompts.synthesis,
     buildSynthesisUserPrompt(classroom.title, chunkSummaries, safeNotes),
     "synthesize",
-    chunks.length,
-    chunks.length,
+    {
+      chunkIndex: chunks.length,
+      chunkTotal: chunks.length,
+    },
   );
   const { title, content } = extractSummaryTitleAndContent(
     raw,

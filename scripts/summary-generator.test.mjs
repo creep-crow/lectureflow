@@ -286,7 +286,7 @@ test("generateClassroomSummary runs single-pass summary with notes, timestamps, 
   assert.ok(progressEvents.some((e) => e.stage === "single"));
 });
 
-test("generateClassroomSummary chunks long transcripts sequentially and synthesizes final summary", async () => {
+test("generateClassroomSummary chunks long transcripts and synthesizes final summary", async () => {
   const segments = Array.from({ length: 12 }, (_, idx) => ({
     id: `seg-${idx}`,
     offset_ms: idx * 60000,
@@ -1560,5 +1560,125 @@ test("generateClassroomSummary reports monotonic chunk progress across out-of-or
   const lastChunkPos = progressEvents.findLastIndex((e) => e.stage === "chunk");
   const firstSynthPos = progressEvents.findIndex((e) => e.stage === "synthesize");
   assert.ok(firstSynthPos > lastChunkPos);
+});
+
+test("generateClassroomSummary aggregates concurrent thinking state and avoids redundant 0-char chunk frames", async () => {
+  const segments = makeChunkedSegments(6);
+  const progressEvents = [];
+  const chunkGates = new Map();
+  const progressCallbacks = new Map();
+
+  const promise = summaryGen.generateClassroomSummary({
+    classroom: {
+      id: "00000000-0000-4000-8000-000000000024",
+      title: "Concurrent Thinking State Test",
+      notes: "",
+    },
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: true,
+    thinkingControl: true,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    progress: (ev) => progressEvents.push(ev),
+    fetchFn: async (_conn, _path, payload, progress) => {
+      const chunkNo = parseChunkNumber(payload);
+      if (chunkNo === null) {
+        progress?.({ type: "progress", characters: 30, thinking: false });
+        return {
+          choices: [
+            {
+              message: { content: "# 汇总\n\n## 核心\n- 完成 [00:00]" },
+              finish_reason: "stop",
+            },
+          ],
+        };
+      }
+      const gate = createDeferred();
+      chunkGates.set(chunkNo, gate);
+      progressCallbacks.set(chunkNo, progress);
+      await gate.promise;
+      return {
+        choices: [
+          {
+            message: { content: `- chunk ${chunkNo} [00:00]` },
+            finish_reason: "stop",
+          },
+        ],
+      };
+    },
+  });
+
+  await Promise.resolve();
+  assert.equal(chunkGates.size, 3);
+
+  // Only a single initial 0-char chunk progress frame should be emitted when 3 workers launch
+  assert.equal(progressEvents.length, 1);
+  assert.deepEqual(progressEvents[0], {
+    type: "progress",
+    characters: 0,
+    thinking: false,
+    stage: "chunk",
+    chunkIndex: 1,
+    chunkTotal: progressEvents[0].chunkTotal,
+  });
+
+  // Worker 1 starts thinking; worker 2 streams non-thinking output -> aggregated thinking stays true
+  progressCallbacks.get(1)?.({ type: "progress", characters: 5, thinking: true });
+  progressCallbacks.get(2)?.({ type: "progress", characters: 12, thinking: false });
+  assert.equal(progressEvents.at(-2).thinking, true);
+  assert.equal(progressEvents.at(-1).thinking, true);
+
+  // Worker 2 finishes its chunk while worker 1 is still thinking -> completion frame keeps thinking true
+  chunkGates.get(2).resolve();
+  chunkGates.delete(2);
+  await new Promise((r) => setImmediate(r));
+  const completionEvent = progressEvents.at(-1);
+  assert.equal(completionEvent.stage, "chunk");
+  assert.equal(completionEvent.characters, 0);
+  assert.equal(completionEvent.chunkIndex, 2);
+  assert.equal(completionEvent.thinking, true);
+
+  // Worker 1 stops thinking -> aggregated thinking transitions cleanly to false
+  progressCallbacks.get(1)?.({ type: "progress", characters: 15, thinking: false });
+  assert.equal(progressEvents.at(-1).thinking, false);
+
+  // Finish all chunks except the last one first, then stream and resolve the final chunk
+  for (let round = 0; round < 20; round++) {
+    const keys = [...chunkGates.keys()].sort((a, b) => a - b);
+    if (keys.length === 0) break;
+    // Keep the highest-numbered chunk pending until it is the sole remaining chunk
+    const toResolve = keys.length > 1 ? keys.slice(0, -1) : keys;
+    for (const k of toResolve) {
+      progressCallbacks.get(k)?.({ type: "progress", characters: 10, thinking: false });
+      chunkGates.get(k).resolve();
+      chunkGates.delete(k);
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const result = await promise;
+  const firstSynthPos = progressEvents.findIndex((e) => e.stage === "synthesize");
+  assert.ok(firstSynthPos > 0);
+  // The event right before synthesize must not be a redundant 0-char final chunk completion frame
+  const eventBeforeSynth = progressEvents[firstSynthPos - 1];
+  assert.equal(eventBeforeSynth.stage, "chunk");
+  assert.ok(
+    eventBeforeSynth.characters > 0,
+    `expected no redundant 0-char frame before synthesize, got ${JSON.stringify(eventBeforeSynth)}`,
+  );
+
+  // Exactly one initial 0-char frame at chunkIndex 1, and one 0-char frame per intermediate chunk completion
+  const zeroCharChunkEvents = progressEvents.filter(
+    (e) => e.stage === "chunk" && e.characters === 0,
+  );
+  assert.equal(zeroCharChunkEvents.length, result.chunks);
+  assert.deepEqual(
+    zeroCharChunkEvents.map((e) => e.chunkIndex),
+    Array.from({ length: result.chunks }, (_, i) => i + 1),
+  );
 });
 
