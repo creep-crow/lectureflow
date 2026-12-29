@@ -31,6 +31,7 @@ import {
 
 export const MAX_SINGLE_PASS_CHARS = 28000;
 export const CHUNK_TARGET_CHARS = 18000;
+export const DEFAULT_CHUNK_CONCURRENCY = 3;
 export const MAX_NOTES_IN_PROMPT_CHARS = 8000;
 export const MAX_ANALYSIS_TITLE_CHARS = 160;
 export const MAX_ANALYSIS_CONTENT_CHARS = 100000;
@@ -385,6 +386,7 @@ export interface GenerateSummaryOptions {
   transport?: TranslationTransportOptions;
   maxSinglePassChars?: number;
   chunkTargetChars?: number;
+  chunkConcurrency?: number;
   templateId?: BuiltInSummaryTemplateId;
   customTemplate?: CustomSummaryTemplateInput;
   fetchFn?: typeof translationFetch;
@@ -414,6 +416,7 @@ export async function generateClassroomSummary(
     transport,
     maxSinglePassChars = MAX_SINGLE_PASS_CHARS,
     chunkTargetChars = CHUNK_TARGET_CHARS,
+    chunkConcurrency = DEFAULT_CHUNK_CONCURRENCY,
     templateId,
     customTemplate,
     fetchFn = translationFetch,
@@ -437,16 +440,22 @@ export async function generateClassroomSummary(
     systemPrompt: string,
     userPrompt: string,
     stage: "single" | "chunk" | "synthesize",
-    chunkIndex?: number,
+    chunkIndex?: number | (() => number),
     chunkTotal?: number,
+    callSignal: AbortSignal | undefined = signal,
   ): Promise<string> => {
-    throwIfAborted(signal);
+    const resolveChunkIndex = () =>
+      typeof chunkIndex === "function" ? chunkIndex() : chunkIndex;
+    throwIfAborted(callSignal);
+    const initialChunkIndex = resolveChunkIndex();
     progress?.({
       type: "progress",
       characters: 0,
       thinking: false,
       stage,
-      ...(chunkIndex !== undefined ? { chunkIndex } : {}),
+      ...(initialChunkIndex !== undefined
+        ? { chunkIndex: initialChunkIndex }
+        : {}),
       ...(chunkTotal !== undefined ? { chunkTotal } : {}),
     });
     const data = await fetchFn(
@@ -468,18 +477,23 @@ export async function generateClassroomSummary(
         ),
       },
       progress
-        ? (event) =>
+        ? (event) => {
+            if (callSignal?.aborted) return;
+            const currentChunkIndex = resolveChunkIndex();
             progress({
               ...event,
               stage,
-              ...(chunkIndex !== undefined ? { chunkIndex } : {}),
+              ...(currentChunkIndex !== undefined
+                ? { chunkIndex: currentChunkIndex }
+                : {}),
               ...(chunkTotal !== undefined ? { chunkTotal } : {}),
-            })
+            });
+          }
         : undefined,
-      signal,
+      callSignal,
       transport,
     );
-    throwIfAborted(signal);
+    throwIfAborted(callSignal);
     const { text, usage } = completionResult(data);
     totalUsage = mergeTokenUsage(totalUsage, usage);
     return text.trim();
@@ -499,17 +513,92 @@ export async function generateClassroomSummary(
   }
 
   const chunks = chunkTranscriptEntries(entries, chunkTargetChars);
-  const chunkSummaries: string[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    throwIfAborted(signal);
-    const chunkSummary = await callLlm(
-      prompts.chunk,
-      buildChunkUserPrompt(classroom.title, chunks[i], i + 1, chunks.length),
-      "chunk",
-      i + 1,
-      chunks.length,
+  const chunkSummaries = new Array<string>(chunks.length);
+  if (chunks.length > 0) {
+    const normalizedConcurrency =
+      typeof chunkConcurrency === "number" && Number.isFinite(chunkConcurrency)
+        ? Math.floor(chunkConcurrency)
+        : DEFAULT_CHUNK_CONCURRENCY;
+    const workerCount = Math.max(
+      1,
+      Math.min(normalizedConcurrency, chunks.length),
     );
-    chunkSummaries.push(chunkSummary);
+    const phaseController = new AbortController();
+    const onCallerAbort = () => {
+      if (!phaseController.signal.aborted) {
+        phaseController.abort(signal?.reason);
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onCallerAbort();
+      } else {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+
+    let nextIndex = 0;
+    let completedChunks = 0;
+    let hasError = false;
+    let firstError: unknown = null;
+    const getChunkProgressIndex = () =>
+      Math.min(completedChunks + 1, chunks.length);
+
+    const runWorker = async () => {
+      while (!phaseController.signal.aborted && !hasError) {
+        const index = nextIndex++;
+        if (index >= chunks.length) break;
+        try {
+          const chunkSummary = await callLlm(
+            prompts.chunk,
+            buildChunkUserPrompt(
+              classroom.title,
+              chunks[index],
+              index + 1,
+              chunks.length,
+            ),
+            "chunk",
+            getChunkProgressIndex,
+            chunks.length,
+            phaseController.signal,
+          );
+          chunkSummaries[index] = chunkSummary;
+          completedChunks += 1;
+          if (!phaseController.signal.aborted) {
+            progress?.({
+              type: "progress",
+              characters: 0,
+              thinking: false,
+              stage: "chunk",
+              chunkIndex: getChunkProgressIndex(),
+              chunkTotal: chunks.length,
+            });
+          }
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+          if (!phaseController.signal.aborted) {
+            phaseController.abort(err);
+          }
+          break;
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      signal?.removeEventListener("abort", onCallerAbort);
+    }
+
+    if (signal?.aborted) {
+      throwIfAborted(signal);
+    }
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   throwIfAborted(signal);
