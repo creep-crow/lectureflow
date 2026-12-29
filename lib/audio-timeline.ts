@@ -105,10 +105,6 @@ export function nextPlaybackSpeed(current: number): PlaybackSpeed {
   return PLAYBACK_SPEEDS[(idx + 1) % PLAYBACK_SPEEDS.length];
 }
 
-export function formatPlaybackSpeed(speed: number): string {
-  return `${speed}x`;
-}
-
 export function totalAudioDurationMs(
   segments: readonly AudioTimelineSegment[],
   fallbackDurationMs = 0,
