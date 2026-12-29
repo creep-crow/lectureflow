@@ -1336,6 +1336,26 @@ function createChatFakeDom() {
     setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "value") this.value = String(v); if (k === "disabled") this.disabled = true; }
     getAttribute(k) { return this.attributes.get(k) ?? null; }
     removeAttribute(k) { this.attributes.delete(k); if (k === "disabled") this.disabled = false; }
+    querySelector(selector) {
+      const targetTag = String(selector || "").trim().toUpperCase();
+      for (const child of this.childNodes) {
+        if (child.tagName === targetTag) return child;
+        if (typeof child.querySelector === "function") {
+          const nested = child.querySelector(selector);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+    scrollIntoView(opts) {
+      this._scrollIntoViewCalls = this._scrollIntoViewCalls || [];
+      this._scrollIntoViewCalls.push(opts);
+    }
+    focus(opts) {
+      this._focusCalls = this._focusCalls || [];
+      this._focusCalls.push(opts);
+      if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    }
   }
   class FakeIFrameElement extends FakeElement {
     constructor() { super("iframe"); }
@@ -1554,13 +1574,102 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
   const summaryHookStubUrl = asModule(`
     export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
   `);
+  const alertDialogStubUrl = asModule(`
+    import React, { createContext, useContext } from ${JSON.stringify(reactUrl)};
+    const Ctx = createContext({ open: false, onOpenChange: () => {} });
+    export function AlertDialog({ open = false, onOpenChange = () => {}, children }) {
+      return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
+    }
+    export function AlertDialogTrigger({ asChild, children }) {
+      const { onOpenChange } = useContext(Ctx);
+      if (asChild && React.isValidElement(children)) {
+        const origOnClick = children.props?.onClick;
+        return React.cloneElement(children, {
+          onClick: (e) => {
+            origOnClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(true);
+          },
+        });
+      }
+      return React.createElement("button", { type: "button", onClick: () => onOpenChange(true) }, children);
+    }
+    export function AlertDialogContent({ children, ...props }) {
+      const { open, onOpenChange } = useContext(Ctx);
+      if (!open) return null;
+      return React.createElement(
+        "div",
+        {
+          role: "alertdialog",
+          "data-slot": "alert-dialog-content",
+          onKeyDown: (e) => {
+            if (e?.key === "Escape") onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogHeader({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children);
+    }
+    export function AlertDialogFooter({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children);
+    }
+    export function AlertDialogTitle({ children, ...props }) {
+      return React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children);
+    }
+    export function AlertDialogDescription({ children, ...props }) {
+      return React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children);
+    }
+    export function AlertDialogCancel({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-cancel",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogAction({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-action",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+  `);
+  const buttonStubUrl = asModule(`
+    export function buttonVariants({ variant = "default" } = {}) {
+      return "btn-" + variant;
+    }
+  `);
   const panelSource = (await readFile(path.join(root, "components/lecture-chat-panel.tsx"), "utf8"))
     .replace(/^"use client";\s*/m, "")
     .replaceAll('"react"', JSON.stringify(reactUrl))
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(summaryMarkdownLibUrl)}`)
     .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMarkdownStubUrl)}`)
-    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`);
+    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
+    .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
+    .replace('from "@/components/ui/button"', `from ${JSON.stringify(buttonStubUrl)}`);
 
   const panelUrl = asModule(
     `import React from ${JSON.stringify(reactUrl)};\n` +
@@ -1660,6 +1769,97 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
   assert.equal(getTextarea().value, "");
 });
 
+function createAlertDialogAndButtonStubs() {
+  const alertDialogStubUrl = asModule(`
+    import React, { createContext, useContext } from ${JSON.stringify(reactUrl)};
+    const Ctx = createContext({ open: false, onOpenChange: () => {} });
+    export function AlertDialog({ open = false, onOpenChange = () => {}, children }) {
+      return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
+    }
+    export function AlertDialogTrigger({ asChild, children }) {
+      const { onOpenChange } = useContext(Ctx);
+      if (asChild && React.isValidElement(children)) {
+        const origOnClick = children.props?.onClick;
+        return React.cloneElement(children, {
+          onClick: (e) => {
+            origOnClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(true);
+          },
+        });
+      }
+      return React.createElement("button", { type: "button", onClick: () => onOpenChange(true) }, children);
+    }
+    export function AlertDialogContent({ children, ...props }) {
+      const { open, onOpenChange } = useContext(Ctx);
+      if (!open) return null;
+      return React.createElement(
+        "div",
+        {
+          role: "alertdialog",
+          "data-slot": "alert-dialog-content",
+          onKeyDown: (e) => {
+            if (e?.key === "Escape") onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogHeader({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children);
+    }
+    export function AlertDialogFooter({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children);
+    }
+    export function AlertDialogTitle({ children, ...props }) {
+      return React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children);
+    }
+    export function AlertDialogDescription({ children, ...props }) {
+      return React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children);
+    }
+    export function AlertDialogCancel({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-cancel",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogAction({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-action",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+  `);
+  const buttonStubUrl = asModule(`
+    export function buttonVariants({ variant = "default" } = {}) {
+      return "btn-" + variant;
+    }
+  `);
+  return { alertDialogStubUrl, buttonStubUrl };
+}
+
 async function compileChatStackWithSpies() {
   const rawSummaryMarkdownLibUrl = asModule(
     await compileTs("lib/summary-markdown.ts"),
@@ -1740,6 +1940,7 @@ async function compileChatStackWithSpies() {
     }).outputText,
   );
 
+  const { alertDialogStubUrl, buttonStubUrl } = createAlertDialogAndButtonStubs();
   const panelSource = (
     await readFile(path.join(root, "components/lecture-chat-panel.tsx"), "utf8")
   )
@@ -1748,7 +1949,9 @@ async function compileChatStackWithSpies() {
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(instrumentedMarkdownLibUrl)}`)
     .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMdUrl)}`)
-    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`);
+    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
+    .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
+    .replace('from "@/components/ui/button"', `from ${JSON.stringify(buttonStubUrl)}`);
   const rawPanelUrl = asModule(
     `import React from ${JSON.stringify(reactUrl)};\n` +
       ts.transpileModule(panelSource, {
@@ -2573,3 +2776,831 @@ test("LectureChatPanel defers scroll-to-bottom while hidden (forceMount inactive
   assert.equal(scrollTopVal, 120);
 });
 
+test("useClassroomChat separates historyError, retries via reloadHistory, and cancels stale reloads on retry or classroom switch", async (t) => {
+  const dom = createChatFakeDom();
+
+  const fetchRequests = [];
+  let fetchImpl = () => Promise.resolve([]);
+
+  globalThis.__chatHistoryHookMock = {
+    fetchClassroomChat: (id, opts) => {
+      const req = { id, signal: opts?.signal };
+      fetchRequests.push(req);
+      return fetchImpl(id, opts, req);
+    },
+    clearClassroomChat: async () => ({ deleted: 0 }),
+    sendClassroomChatMessage: async () => {
+      throw new Error("not used");
+    },
+  };
+
+  const mockChatClientUrl = asModule(`
+    export function fetchClassroomChat(id, opts) { return globalThis.__chatHistoryHookMock.fetchClassroomChat(id, opts); }
+    export function clearClassroomChat(id, opts) { return globalThis.__chatHistoryHookMock.clearClassroomChat(id, opts); }
+    export function sendClassroomChatMessage(opts) { return globalThis.__chatHistoryHookMock.sendClassroomChatMessage(opts); }
+  `);
+  const summaryClientStubUrl = asModule(`
+    export function hasConfiguredSummaryKey(s, c) { return Boolean(s.deepseekKey || c.deepseek); }
+    export function isAbortError(e) { return Boolean(e && typeof e === "object" && e.name === "AbortError"); }
+  `);
+  const summaryHookStubUrl = asModule(`
+    export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
+  `);
+  const classroomClientStubUrl = asModule(`
+    export function toRecoveryError(err, fallback) {
+      return { message: err instanceof Error ? err.message : fallback };
+    }
+  `);
+
+  const useClassroomChatSource = (await readFile(path.join(root, "hooks/use-classroom-chat.ts"), "utf8"))
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replace('from "@/lib/classroom-client"', `from ${JSON.stringify(classroomClientStubUrl)}`)
+    .replace('from "@/lib/summary-client"', `from ${JSON.stringify(summaryClientStubUrl)}`)
+    .replace('from "@/lib/chat-client"', `from ${JSON.stringify(mockChatClientUrl)}`)
+    .replace('from "./use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`);
+
+  const useClassroomChatUrl = asModule(
+    ts.transpileModule(useClassroomChatSource, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+    }).outputText,
+  );
+  const { useClassroomChat } = await import(useClassroomChatUrl);
+  const { createRoot } = await import("react-dom/client");
+
+  let latestChat = null;
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  function Harness({ classroomId }) {
+    latestChat = useClassroomChat({
+      classroomId,
+      canChat: true,
+      settings,
+      configured: { deepseek: true },
+    });
+    return null;
+  }
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatHistoryHookMock;
+    dom.restore();
+  });
+
+  // 1. Initial load failure sets historyError (not error) and leaves messages empty
+  fetchImpl = async () => {
+    throw new Error("数据库连接超时");
+  };
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-a" }));
+  });
+  assert.equal(latestChat.loadingHistory, false);
+  assert.equal(latestChat.messages.length, 0);
+  assert.equal(latestChat.error, null);
+  assert.equal(latestChat.historyError?.message, "数据库连接超时");
+
+  // 2. reloadHistory recovers messages and clears historyError
+  fetchImpl = async (id) => [
+    { id: `${id}-m1`, classroom_id: id, role: "user", content: "Hello", created_at: "2026-01-01T00:00:00Z" },
+  ];
+  await act(async () => {
+    await latestChat.reloadHistory();
+  });
+  assert.equal(latestChat.loadingHistory, false);
+  assert.equal(latestChat.historyError, null);
+  assert.equal(latestChat.messages.length, 1);
+  assert.equal(latestChat.messages[0].id, "cls-a-m1");
+
+  // 3. Repeated reloadHistory aborts stale request and ignores its late response
+  let firstDeferred = null;
+  let secondDeferred = null;
+  let reloadCallCount = 0;
+  fetchImpl = () =>
+    new Promise((resolve, reject) => {
+      reloadCallCount += 1;
+      if (reloadCallCount === 1) firstDeferred = { resolve, reject };
+      else secondDeferred = { resolve, reject };
+    });
+
+  let reload1;
+  let reload2;
+  await act(async () => {
+    reload1 = latestChat.reloadHistory();
+  });
+  const firstSignal = fetchRequests[fetchRequests.length - 1].signal;
+  assert.equal(firstSignal.aborted, false);
+
+  await act(async () => {
+    reload2 = latestChat.reloadHistory();
+  });
+  assert.equal(firstSignal.aborted, true);
+
+  await act(async () => {
+    firstDeferred.resolve([
+      { id: "stale-msg", classroom_id: "cls-a", role: "user", content: "Stale", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    await reload1;
+  });
+  assert.equal(latestChat.loadingHistory, true);
+
+  await act(async () => {
+    secondDeferred.resolve([
+      { id: "fresh-msg", classroom_id: "cls-a", role: "user", content: "Fresh", created_at: "2026-01-01T00:00:01Z" },
+    ]);
+    await reload2;
+  });
+  assert.equal(latestChat.loadingHistory, false);
+  assert.equal(latestChat.messages[0].id, "fresh-msg");
+
+  // 4. Switching classroom during reloadHistory aborts previous fetch and ignores late response
+  let switchDeferred = null;
+  fetchImpl = (id) => {
+    if (id === "cls-a") {
+      return new Promise((resolve, reject) => {
+        switchDeferred = { resolve, reject };
+      });
+    }
+    return Promise.resolve([
+      { id: "cls-b-m1", classroom_id: "cls-b", role: "user", content: "Class B", created_at: "2026-01-01T00:00:02Z" },
+    ]);
+  };
+
+  let inFlightReload;
+  await act(async () => {
+    inFlightReload = latestChat.reloadHistory();
+  });
+  const clsASignal = fetchRequests[fetchRequests.length - 1].signal;
+  assert.equal(clsASignal.aborted, false);
+
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-b" }));
+  });
+  assert.equal(clsASignal.aborted, true);
+  assert.equal(latestChat.messages.length, 1);
+  assert.equal(latestChat.messages[0].id, "cls-b-m1");
+
+  await act(async () => {
+    switchDeferred.resolve([
+      { id: "cls-a-late", classroom_id: "cls-a", role: "user", content: "Late A", created_at: "2026-01-01T00:00:03Z" },
+    ]);
+    await inFlightReload;
+  });
+  assert.equal(latestChat.messages.length, 1);
+  assert.equal(latestChat.messages[0].id, "cls-b-m1");
+  assert.equal(latestChat.historyError, null);
+});
+
+test("LectureChatPanel confirms clear dialog, disables confirm while clearing, resets on classroom switch, and renders inline history recovery", async (t) => {
+  const { fakeDoc, restore } = createChatFakeDom();
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const summaryMarkdownLibUrl = asModule(await compileTs("lib/summary-markdown.ts"));
+  const summaryMarkdownStubUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function SummaryMarkdown({ content }) {
+      return React.createElement("div", { className: "mock-md" }, content);
+    }
+  `);
+  const summaryHookStubUrl = asModule(`
+    export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
+  `);
+  const { alertDialogStubUrl, buttonStubUrl } = createAlertDialogAndButtonStubs();
+  const panelSource = (await readFile(path.join(root, "components/lecture-chat-panel.tsx"), "utf8"))
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(summaryMarkdownLibUrl)}`)
+    .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMarkdownStubUrl)}`)
+    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
+    .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
+    .replace('from "@/components/ui/button"', `from ${JSON.stringify(buttonStubUrl)}`);
+
+  const panelUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(panelSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+  const { LectureChatPanel } = await import(panelUrl);
+  const { createRoot } = await import("react-dom/client");
+
+  let clearCalls = 0;
+  let clearDeferred = null;
+  let retryCalls = 0;
+  let openNotesCalls = 0;
+  const sampleMessages = [
+    { id: "m1", classroom_id: "cls-a", role: "user", content: "什么是梯度下降？", created_at: "2026-01-01T00:00:00Z" },
+    { id: "m2", classroom_id: "cls-a", role: "assistant", content: "梯度下降用于最小化损失函数 [00:15]。", created_at: "2026-01-01T00:00:01Z" },
+  ];
+
+  const baseProps = {
+    classroomId: "cls-a",
+    messages: sampleMessages,
+    loadingHistory: false,
+    historyError: null,
+    sending: false,
+    clearing: false,
+    pendingQuestion: null,
+    streamingContent: "",
+    thinking: false,
+    disabled: false,
+    disabledReason: null,
+    error: null,
+    missingKeyPrompt: false,
+    onSend: () => "sent",
+    onStop: () => {},
+    onClear: () => {
+      clearCalls += 1;
+      return new Promise((resolve) => {
+        clearDeferred = resolve;
+      });
+    },
+    onRetryHistory: () => {
+      retryCalls += 1;
+    },
+    onOpenSettings: () => {},
+    onOpenNotes: () => {
+      openNotesCalls += 1;
+    },
+  };
+
+  const container = fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    restore();
+  });
+
+  await act(async () => {
+    rootNode.render(React.createElement(LectureChatPanel, baseProps));
+  });
+
+  const getClearBtn = () =>
+    findAll(container, (n) => n.tagName === "BUTTON" && (n.getAttribute("class") || "").includes("lecture-chat-clear-btn"))[0];
+  const getDialog = () =>
+    findAll(container, (n) => n.getAttribute?.("role") === "alertdialog")[0];
+  const getCancelBtn = () =>
+    findAll(container, (n) => n.getAttribute?.("data-slot") === "alert-dialog-cancel")[0];
+  const getConfirmBtn = () =>
+    findAll(container, (n) => n.getAttribute?.("data-slot") === "alert-dialog-action")[0];
+
+  // 1. Clicking clear button opens confirmation dialog without calling onClear
+  assert.equal(getDialog(), undefined);
+  await act(async () => {
+    getReactProps(getClearBtn()).onClick({ defaultPrevented: false });
+  });
+  assert.equal(clearCalls, 0);
+  const dialog = getDialog();
+  assert.ok(dialog, "Expected confirmation dialog to open");
+  assert.match(dialog.textContent, /确认清空本堂课的 AI 对话？/);
+  assert.match(dialog.textContent, /2 条 AI/);
+  assert.match(dialog.textContent, /无法恢复/);
+
+  // 2. Canceling closes dialog without calling onClear and keeps composer enabled
+  await act(async () => {
+    getReactProps(getCancelBtn()).onClick({ defaultPrevented: false });
+  });
+  assert.equal(getDialog(), undefined);
+  assert.equal(clearCalls, 0);
+  const textarea = findAll(container, (n) => n.tagName === "TEXTAREA")[0];
+  assert.equal(textarea.disabled, false);
+
+  // 3. Pressing Escape closes dialog without calling onClear
+  await act(async () => {
+    getReactProps(getClearBtn()).onClick({ defaultPrevented: false });
+  });
+  assert.ok(getDialog());
+  await act(async () => {
+    getReactProps(getDialog()).onKeyDown({ key: "Escape" });
+  });
+  assert.equal(getDialog(), undefined);
+  assert.equal(clearCalls, 0);
+
+  // 4. Confirming calls onClear, disables confirm while in flight, and closes on completion
+  await act(async () => {
+    getReactProps(getClearBtn()).onClick({ defaultPrevented: false });
+  });
+  assert.ok(getDialog());
+  await act(async () => {
+    let prevented = false;
+    getReactProps(getConfirmBtn()).onClick({
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  });
+  assert.equal(clearCalls, 1);
+  assert.ok(getDialog(), "Dialog should remain open while clear is in flight");
+  assert.equal(getConfirmBtn().disabled, true);
+  assert.match(getConfirmBtn().textContent, /清空中/);
+  assert.equal(getCancelBtn().disabled, true);
+
+  await act(async () => {
+    clearDeferred();
+  });
+  assert.equal(getDialog(), undefined, "Dialog should close once clear completes");
+
+  // 5. Switching classroomId resets any open confirmation dialog automatically
+  await act(async () => {
+    getReactProps(getClearBtn()).onClick({ defaultPrevented: false });
+  });
+  assert.ok(getDialog());
+  await act(async () => {
+    rootNode.render(React.createElement(LectureChatPanel, { ...baseProps, classroomId: "cls-b" }));
+  });
+  assert.equal(getDialog(), undefined);
+
+  // 6. historyError hides starter prompts and renders inline error recovery card with retry button
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        messages: [],
+        historyError: { message: "加载课堂对话记录失败：服务暂时不可用" },
+      }),
+    );
+  });
+  const starterBtns = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-starter-btn"));
+  assert.equal(starterBtns.length, 0, "Starter prompts must be hidden when historyError is present");
+  const historyErrorCard = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-history-error"))[0];
+  assert.ok(historyErrorCard, "Expected inline history error card");
+  assert.match(historyErrorCard.textContent, /历史对话加载失败/);
+  assert.match(historyErrorCard.textContent, /服务暂时不可用/);
+  const retryBtn = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-retry-btn"))[0];
+  assert.ok(retryBtn, "Expected retry button");
+  await act(async () => {
+    getReactProps(retryBtn).onClick();
+  });
+  assert.equal(retryCalls, 1);
+
+  // 7. NOTES_SYNC_BLOCKED error renders notes jump button and invokes onOpenNotes
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        error: { code: "NOTES_SYNC_BLOCKED", message: "未能同步个人笔记" },
+      }),
+    );
+  });
+  const notesBtn = findAll(container, (n) => n.tagName === "BUTTON" && n.textContent.includes("前往我的笔记"))[0];
+  assert.ok(notesBtn, "Expected notes recovery button");
+  await act(async () => {
+    getReactProps(notesBtn).onClick();
+  });
+  assert.equal(openNotesCalls, 1);
+});
+
+test("LectureChatContainer forwards historyError retry, status dot transitions, and awaits clear confirmation", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatContainer } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  let fetchAttempt = 0;
+  let clearDeferred = null;
+  const statusHistory = [];
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async (id) => {
+      fetchAttempt += 1;
+      if (fetchAttempt === 1) {
+        throw new Error("历史接口暂时不可用");
+      }
+      return [
+        { id: "m1", classroom_id: id, role: "user", content: "什么是正则化？", created_at: "2026-01-01T00:00:00Z" },
+      ];
+    },
+    clearClassroomChat: () =>
+      new Promise((resolve) => {
+        clearDeferred = resolve;
+      }),
+    sendClassroomChatMessage: async () => {
+      throw new Error("not used");
+    },
+  };
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    dom.restore();
+  });
+
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatContainer, {
+        classroomId: "cls-container-recovery",
+        layout: "record",
+        enabled: true,
+        canChat: true,
+        disabledReason: null,
+        settings,
+        configured: { deepseek: true },
+        onOpenSettings: () => {},
+        onStatusChange: (status) => statusHistory.push(status),
+      }),
+    );
+  });
+
+  // 1. Initial history failure surfaces inline recovery card and reports hasError=true
+  assert.deepEqual(statusHistory[statusHistory.length - 1], {
+    sending: false,
+    hasError: true,
+  });
+  const retryBtn = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-retry-btn"))[0];
+  assert.ok(retryBtn, "Expected retry button in LectureChatContainer");
+
+  // 2. Clicking retry recovers messages and clears hasError
+  await act(async () => {
+    getReactProps(retryBtn).onClick();
+  });
+  assert.deepEqual(statusHistory[statusHistory.length - 1], {
+    sending: false,
+    hasError: false,
+  });
+  assert.ok(container.textContent.includes("什么是正则化？"));
+
+  // 3. Confirming clear awaits clearClassroomChat before closing the dialog
+  const clearBtn = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-clear-btn"))[0];
+  await act(async () => {
+    getReactProps(clearBtn).onClick({ defaultPrevented: false });
+  });
+  const getDialog = () =>
+    findAll(container, (n) => n.getAttribute?.("role") === "alertdialog")[0];
+  const getConfirmBtn = () =>
+    findAll(container, (n) => n.getAttribute?.("data-slot") === "alert-dialog-action")[0];
+  assert.ok(getDialog(), "Expected clear confirmation dialog to open");
+
+  await act(async () => {
+    let prevented = false;
+    getReactProps(getConfirmBtn()).onClick({
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  });
+  assert.ok(getDialog(), "Dialog must remain open while clearClassroomChat is in flight");
+  assert.equal(getConfirmBtn().disabled, true);
+
+  await act(async () => {
+    clearDeferred({ deleted: 1 });
+  });
+  assert.equal(getDialog(), undefined, "Dialog must close once clearClassroomChat resolves");
+});
+
+test("Archive detail page wires onOpenNotes to smoothly scroll to notes section and focus its textarea", async (t) => {
+  const { fakeDoc, restore } = createChatFakeDom();
+  const prevLocalStorage = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  globalThis.window.location = {
+    search: "",
+    pathname: "/records/cls-archive-1",
+    href: "http://127.0.0.1:5173/records/cls-archive-1",
+  };
+  globalThis.window.history = { replaceState() {} };
+  globalThis.localStorage = {
+    getItem() { return null; },
+    setItem() {},
+    removeItem() {},
+  };
+  globalThis.fetch = async () =>
+    Response.json({ ok: true, configured: { gemini: true, deepseek: true } });
+  let capturedChatProps = null;
+  globalThis.__archiveChatPropsSink = (props) => {
+    capturedChatProps = props;
+  };
+
+  async function compileTsx(relativePath, replacements = []) {
+    let source = (await readFile(path.join(root, relativePath), "utf8"))
+      .replace(/^"use client";\s*/m, "")
+      .replaceAll('"react"', JSON.stringify(reactUrl))
+      .replaceAll('"lucide-react"', JSON.stringify(lucideUrl));
+    for (const [from, to] of replacements) {
+      source = source.replaceAll(from, to);
+    }
+    return (
+      `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText
+    );
+  }
+
+  const noopComponent = asModule("export default function Noop() { return null; }");
+  const nextNavShimUrl = asModule(`
+    export function useParams() { return { id: "cls-archive-1" }; }
+    export function useRouter() { return { push() {}, replace() {} }; }
+    export function useSearchParams() { return new URLSearchParams(); }
+  `);
+  const shellShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function RecordsShell({ children }) { return React.createElement("div", null, children); }
+  `);
+  const notesEditorShimUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export function NotesEditor({ value }) {
+      return React.createElement("div", { className: "notes-editor-stub" }, React.createElement("textarea", { defaultValue: value }));
+    }
+  `);
+  const lectureChatContainerCaptureUrl = asModule(`
+    export function LectureChatContainer(props) {
+      globalThis.__archiveChatPropsSink(props);
+      return null;
+    }
+  `);
+  const classroomClientShimUrl = asModule(`
+    export async function readFullClassroom(_id, _signal, options) {
+      const payload = {
+        classroom: {
+          id: "cls-archive-1",
+          title: "CS229 Lecture 4",
+          created_at: "2026-01-01T00:00:00.000Z",
+          notes: "Draft note",
+          revision: 1,
+          segments_revision: 1,
+        },
+        segments: [
+          { id: "seg-1", classroom_id: "cls-archive-1", offset_ms: 15000, english: "Linear regression", chinese: "线性回归", bookmarked: false },
+        ],
+        analyses: [],
+        audio: null,
+        folder: null,
+      };
+      options?.onProgress?.(payload, { complete: true });
+      return payload;
+    }
+    export async function downloadClassroom() {}
+    export async function refreshClassroomIfStale() { return null; }
+    export function isAuthRecoveryError() { return false; }
+    export function toRecoveryError(err, fallback) { return { message: err instanceof Error ? err.message : fallback }; }
+  `);
+  const notesHookShimUrl = asModule(`
+    const noop = () => {};
+    const flushFalse = async () => false;
+    const hasPendingTrue = () => true;
+    export function useNotesAutosave() {
+      return {
+        draft: "Unsaved note",
+        setDraft: noop,
+        saveState: "dirty",
+        localDraftState: "saved",
+        dirty: true,
+        error: "",
+        conflict: false,
+        saveNow: flushFalse,
+        discard: noop,
+        flush: flushFalse,
+        hasPending: hasPendingTrue,
+        hasPendingWork: hasPendingTrue,
+        loadClassroom: noop,
+        syncServer: noop,
+      };
+    }
+  `);
+  const summaryHookShimUrl = asModule(`
+    export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
+    export function useClassroomSummary() {
+      return {
+        generating: false,
+        progress: null,
+        error: null,
+        missingKeyPrompt: false,
+        hasKey: true,
+        start: async () => {},
+        stop() {},
+      };
+    }
+  `);
+  const useClassroomShimUrl = asModule(`
+    export const initialSettings = {
+      geminiKey: "",
+      geminiKeys: [],
+      deepseekKey: "",
+      translationKeys: [],
+      translationUrl: "https://api.deepseek.com",
+      translationProtocol: "deepseek",
+      translationModel: "deepseek-chat",
+      translationThinking: false,
+      translationThinkingControl: false,
+    };
+  `);
+  const recordAudioHookShimUrl = asModule(`
+    export function useRecordAudioPlayer() {
+      return {
+        audioLoaded: false,
+        hasAudio: false,
+        currentSrc: "",
+        playing: false,
+        currentAudioMs: 0,
+        durationMs: 0,
+        playbackRate: 1,
+        playbackTimeStore: { subscribe: () => () => {}, getSnapshot: () => 0 },
+        activeAudioSegmentId: null,
+        deleting: false,
+        attaching: false,
+        warning: null,
+        playbackError: null,
+        dismissWarning() {},
+        togglePlay() {},
+        retryPlay() {},
+        seekToTimelineMs() {},
+        seekToAudioMs() {},
+        skipSeconds() {},
+        cycleSpeed() {},
+        downloadAudio() {},
+        async deleteAudio() {},
+        async attachLocalFile() {},
+        audioHandlers: {
+          onTimeUpdate() {},
+          onLoadedMetadata() {},
+          onDurationChange() {},
+          onCanPlay() {},
+          onPlay() {},
+          onPause() {},
+          onEnded() {},
+          onError() {},
+        },
+      };
+    }
+  `);
+  const recordAudioShimUrl = asModule(`
+    export function RecordAudioPlayer() { return null; }
+    export function MissingAudioPrompt() { return null; }
+  `);
+  const segmentEditorShimUrl = asModule(`
+    export function useSegmentEditor() {
+      return {
+        activeEdit: null,
+        retranslatePrompt: null,
+        isSegmentEditable: () => false,
+        startEdit() {},
+        updateDraft() {},
+        cancelEdit() {},
+        commitEdit: async () => true,
+        retryCommit: async () => true,
+        dismissError() {},
+        triggerRetranslate: async () => {},
+        dismissRetranslate() {},
+        hasActiveEdit: () => false,
+      };
+    }
+  `);
+  const segmentEditLibShimUrl = asModule(`
+    export function applyLocalSegmentEdit(rows) { return rows; }
+    export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; }
+    export function revertOptimisticSegmentEdit(rows) { return rows; }
+  `);
+  const exportRecoveryShimUrl = asModule(
+    (await compileTs("lib/export-recovery.ts")).replace(
+      'from "./classroom-client"',
+      `from ${JSON.stringify(classroomClientShimUrl)}`,
+    ),
+  );
+  const reauthShimUrl = asModule(`
+    export async function reauthenticateInline() { return false; }
+  `);
+  const summaryMarkdownLibUrl = asModule(await compileTs("lib/summary-markdown.ts"));
+  const transcriptSearchShimUrl = asModule(
+    (await compileTs("lib/transcript-search.ts"))
+      .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(summaryMarkdownLibUrl)}`)
+      .replace('from "./classroom-types"', `from ${JSON.stringify(classroomTypesUrl)}`)
+      .replace('from "./semantic-translation"', `from ${JSON.stringify(semanticTranslationUrl)}`),
+  );
+
+  const recordPageUrl = asModule(
+    await compileTsx("app/records/[id]/page.tsx", [
+      ['"next/navigation"', JSON.stringify(nextNavShimUrl)],
+      ['"@/components/classroom-link"', JSON.stringify(asModule("export default function Link({ children }) { return children || null; }"))],
+      ['"@/components/record-audio-player"', JSON.stringify(recordAudioShimUrl)],
+      ['"@/hooks/use-record-audio-player"', JSON.stringify(recordAudioHookShimUrl)],
+      ['"@/components/ui/switch"', JSON.stringify(asModule("export function Switch() { return null; }"))],
+      ['"@/components/ui/dialog"', JSON.stringify(asModule("export function Dialog() { return null; } export function DialogContent() { return null; } export function DialogHeader() { return null; } export function DialogTitle() { return null; } export function DialogDescription() { return null; } export function DialogFooter() { return null; }"))],
+      ['"@/components/classroom-export-dialog"', JSON.stringify(asModule("export function ClassroomExportDialog() { return null; }"))],
+      ['"@/components/connection-settings"', JSON.stringify(asModule("export function ConnectionSettings() { return null; }"))],
+      ['"@/components/copy-transcript-button"', JSON.stringify(asModule("export function CopyTranscriptButton() { return null; }"))],
+      ['"@/components/inline-title-rename"', JSON.stringify(asModule("export function InlineTitleRename() { return null; }"))],
+      ['"@/components/mcp-summary-dialog"', JSON.stringify(asModule("export function McpSummaryDialog() { return null; }"))],
+      ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
+      ['"@/components/recovery-banner"', JSON.stringify(asModule("export function RecoveryBanner() { return null; }"))],
+      ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
+      ['"@/components/summary-markdown"', JSON.stringify(asModule("export function SummaryMarkdown() { return null; }"))],
+      ['"@/components/summary-card"', JSON.stringify(asModule("export function SummaryCard() { return null; }"))],
+      ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownLibUrl)],
+      ['"@/components/summary-panel-actions"', JSON.stringify(asModule("export function SummaryActionControls() { return null; }"))],
+      ['"@/components/lecture-chat-container"', JSON.stringify(lectureChatContainerCaptureUrl)],
+      ['"@/components/transcript-search-bar"', JSON.stringify(asModule("export function TranscriptSearchBar() { return null; }"))],
+      ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
+      ['"@/hooks/use-classroom-summary"', JSON.stringify(summaryHookShimUrl)],
+      ['"@/hooks/use-segment-editor"', JSON.stringify(segmentEditorShimUrl)],
+      ['"@/lib/segment-edit"', JSON.stringify(segmentEditLibShimUrl)],
+      ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
+      ['"@/lib/connection-preferences"', JSON.stringify(connectionPreferencesUrl)],
+      ['"@/components/transcript-list"', JSON.stringify(asModule("export function TranscriptList() { return null; }"))],
+      ['"@/lib/classroom-client"', JSON.stringify(classroomClientShimUrl)],
+      ['"@/lib/classroom-polling"', JSON.stringify(classroomPollingUrl)],
+      ['"@/lib/export-recovery"', JSON.stringify(exportRecoveryShimUrl)],
+      ['"@/lib/reauth"', JSON.stringify(reauthShimUrl)],
+      ['"@/lib/semantic-translation"', JSON.stringify(semanticTranslationUrl)],
+      ['"@/lib/transcript-search"', JSON.stringify(transcriptSearchShimUrl)],
+      ['"@/lib/classroom-types"', JSON.stringify(classroomTypesUrl)],
+      ['"@/components/audio-import-dialog"', JSON.stringify(noopComponent)],
+    ]),
+  );
+
+  const { default: RecordDetailPage } = await import(recordPageUrl);
+  const { createRoot } = await import("react-dom/client");
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__archiveChatPropsSink;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.fetch = prevFetch;
+    restore();
+  });
+
+  await act(async () => {
+    rootNode.render(React.createElement(RecordDetailPage));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+  });
+
+  assert.ok(capturedChatProps, "Expected LectureChatContainer to be rendered on archive detail page");
+  assert.equal(capturedChatProps.enabled, true);
+  assert.equal(capturedChatProps.canChat, true);
+  assert.equal(typeof capturedChatProps.onOpenNotes, "function");
+
+  // Invoke onOpenNotes and verify smooth scroll on notes section + focus on notes textarea
+  await act(async () => {
+    capturedChatProps.onOpenNotes();
+  });
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  const scrolledSections = findAll(
+    container,
+    (n) => n.tagName === "SECTION" && Array.isArray(n._scrollIntoViewCalls) && n._scrollIntoViewCalls.length > 0,
+  );
+  assert.equal(scrolledSections.length, 1, "Expected notes section to receive scrollIntoView");
+  assert.deepEqual(scrolledSections[0]._scrollIntoViewCalls[0], {
+    behavior: "smooth",
+    block: "start",
+  });
+  const focusedTextarea = scrolledSections[0].querySelector("textarea");
+  assert.ok(focusedTextarea, "Expected textarea inside notes section");
+  assert.deepEqual(focusedTextarea._focusCalls?.[0], { preventScroll: true });
+});

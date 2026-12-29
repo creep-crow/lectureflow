@@ -91,6 +91,7 @@ export type ClassroomFilterOptions = {
 type SchemaFeature =
   | "speakers"
   | "folders"
+  | "classroomTags"
   | "bookmarked"
   | "speakerLabelsRevision";
 
@@ -120,6 +121,18 @@ const SCHEMA_FALLBACKS: Record<SchemaFeature, SchemaFallbackEntry> = {
         /no such table:\s*(?:main\.)?folders\b/i.test(msg) ||
         /no such column:\s*(?:[a-z_]+\.)?(?:folder_id|tags)\b/i.test(msg) ||
         /has no column named\s+(?:folder_id|tags)\b/i.test(msg)
+      );
+    },
+  },
+  classroomTags: {
+    missing: new WeakSet<object>(),
+    isMissingError(error) {
+      const msg = errorMessage(error);
+      return (
+        /no such table:\s*(?:main\.)?classroom_tags\b/i.test(msg) ||
+        /no such index:\s*idx_classrooms_owner_active_folder_created\b/i.test(
+          msg,
+        )
       );
     },
   },
@@ -296,11 +309,11 @@ function parseClassroomRecordRow(row: RawClassroomRecord): ClassroomRecord {
 function buildClassroomFilterSql(
   alias: string,
   filters: ClassroomFilterOptions,
-  withFolders: boolean,
+  options: { owner: string; withFolders: boolean; withTagsTable: boolean },
 ): { sql: string; params: string[] } {
   const folderId = (filters.folderId ?? "").trim();
   const cleanTag = sanitizeClassroomTag(filters.tag ?? "");
-  if (!withFolders) {
+  if (!options.withFolders) {
     if ((folderId && folderId !== UNFILED_FOLDER_ID) || cleanTag) {
       return { sql: " AND 1=0", params: [] };
     }
@@ -315,8 +328,13 @@ function buildClassroomFilterSql(
     params.push(folderId);
   }
   if (cleanTag) {
-    sql += ` AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${alias}.tags) AND json_type(${alias}.tags)='array' THEN ${alias}.tags ELSE '[]' END) WHERE LOWER(value) = LOWER(?))`;
-    params.push(cleanTag);
+    if (options.withTagsTable) {
+      sql += ` AND ${alias}.id IN (SELECT ct.classroom_id FROM classroom_tags AS ct WHERE ct.owner = ? AND ct.tag_lower = LOWER(?))`;
+      params.push(options.owner, cleanTag);
+    } else {
+      sql += ` AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${alias}.tags) AND json_type(${alias}.tags)='array' THEN ${alias}.tags ELSE '[]' END) WHERE LOWER(value) = LOWER(?))`;
+      params.push(cleanTag);
+    }
   }
   return { sql, params };
 }
@@ -491,21 +509,83 @@ async function batchWithFtsFallback(
     before?: PreparedStatement[];
     after?: PreparedStatement[];
   },
+  extraAfter: PreparedStatement[] = [],
 ) {
   const before = ftsStmts.before ?? [];
   const after = ftsStmts.after ?? [];
   if (!before.length && !after.length) {
-    return d1.batch(canonicalStmts);
+    const results = await d1.batch([...canonicalStmts, ...extraAfter]);
+    return results.slice(0, canonicalStmts.length);
   }
   try {
-    const results = await d1.batch([...before, ...canonicalStmts, ...after]);
+    const results = await d1.batch([
+      ...before,
+      ...canonicalStmts,
+      ...after,
+      ...extraAfter,
+    ]);
     return results.slice(before.length, before.length + canonicalStmts.length);
   } catch (error) {
     if (isMissingFtsTableError(error)) {
-      return d1.batch(canonicalStmts);
+      const results = await d1.batch([...canonicalStmts, ...extraAfter]);
+      return results.slice(0, canonicalStmts.length);
     }
     throw error;
   }
+}
+
+function buildCreateClassroomTagStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+  tags: readonly string[],
+): PreparedStatement[] {
+  if (!tags.length) return [];
+  return [
+    d1
+      .prepare(
+        `INSERT OR IGNORE INTO classroom_tags(owner,classroom_id,tag_lower,display_tag,is_active)
+        SELECT ?,?,LOWER(TRIM(value)),TRIM(value),1
+        FROM json_each(?)
+        WHERE type='text' AND LENGTH(TRIM(value))>0`,
+      )
+      .bind(owner, classroomId, JSON.stringify(tags)),
+  ];
+}
+
+function buildSyncClassroomTagsFromRowStmts(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  classroomId: string,
+): PreparedStatement[] {
+  return [
+    d1
+      .prepare(
+        `DELETE FROM classroom_tags
+        WHERE owner=? AND classroom_id=?
+          AND tag_lower NOT IN (
+            SELECT LOWER(TRIM(je.value))
+            FROM classrooms AS c,
+              json_each(CASE WHEN json_valid(c.tags) AND json_type(c.tags)='array' THEN c.tags ELSE '[]' END) AS je
+            WHERE c.id=? AND c.owner=? AND je.type='text' AND LENGTH(TRIM(je.value))>0
+          )`,
+      )
+      .bind(owner, classroomId, classroomId, owner),
+    d1
+      .prepare(
+        `INSERT INTO classroom_tags(owner,classroom_id,tag_lower,display_tag,is_active)
+        SELECT c.owner,c.id,LOWER(TRIM(je.value)),TRIM(je.value),CASE WHEN c.deleted_at IS NULL THEN 1 ELSE 0 END
+        FROM classrooms AS c,
+          json_each(CASE WHEN json_valid(c.tags) AND json_type(c.tags)='array' THEN c.tags ELSE '[]' END) AS je
+        WHERE c.id=? AND c.owner=? AND je.type='text' AND LENGTH(TRIM(je.value))>0
+        ON CONFLICT(owner,tag_lower,classroom_id) DO UPDATE SET
+          display_tag=excluded.display_tag,
+          is_active=excluded.is_active
+        WHERE classroom_tags.display_tag<>excluded.display_tag
+          OR classroom_tags.is_active<>excluded.is_active`,
+      )
+      .bind(classroomId, owner),
+  ];
 }
 
 function buildCreateClassroomFtsStmts(
@@ -1100,13 +1180,22 @@ async function searchClassroomsFts(
   scope: SearchScope,
   filters: ClassroomFilterOptions = {},
 ) {
-  return withSchemaFallback(d1, "folders", async (withFolders) => {
-    const ftsPhrase = escapeFtsPhrase(query);
-    const sources = scopeToSources(scope);
-    const sourcePlaceholders = sources.map(() => "?").join(",");
-    const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
-    const orderDate = trash ? "c.deleted_at" : "c.created_at";
-    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "classroomTags"],
+    async ({ folders: withFolders, classroomTags: withTagsTable }) => {
+      const ftsPhrase = escapeFtsPhrase(query);
+      const sources = scopeToSources(scope);
+      const sourcePlaceholders = sources.map(() => "?").join(",");
+      const deletedCond = trash
+        ? "c.deleted_at IS NOT NULL"
+        : "c.deleted_at IS NULL";
+      const orderDate = trash ? "c.deleted_at" : "c.created_at";
+      const extraFilter = buildClassroomFilterSql("c", filters, {
+        owner,
+        withFolders,
+        withTagsTable,
+      });
     const folderColsRanked = withFolders
       ? ",c.folder_id,f.name AS folder_name,c.tags"
       : "";
@@ -1239,7 +1328,8 @@ async function searchClassroomsFts(
       nextOffset:
         offset + classrooms.length < total ? offset + classrooms.length : null,
     };
-  });
+    },
+  );
 }
 
 async function searchClassroomsLike(
@@ -1251,11 +1341,20 @@ async function searchClassroomsLike(
   scope: SearchScope,
   filters: ClassroomFilterOptions = {},
 ) {
-  return withSchemaFallback(d1, "folders", async (withFolders) => {
-    const pattern = escapeLikePattern(query);
-    const deletedCond = trash ? "c.deleted_at IS NOT NULL" : "c.deleted_at IS NULL";
-    const orderDate = trash ? "c.deleted_at" : "c.created_at";
-    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "classroomTags"],
+    async ({ folders: withFolders, classroomTags: withTagsTable }) => {
+      const pattern = escapeLikePattern(query);
+      const deletedCond = trash
+        ? "c.deleted_at IS NOT NULL"
+        : "c.deleted_at IS NULL";
+      const orderDate = trash ? "c.deleted_at" : "c.created_at";
+      const extraFilter = buildClassroomFilterSql("c", filters, {
+        owner,
+        withFolders,
+        withTagsTable,
+      });
     const folderColsRanked = withFolders
       ? ",c.folder_id,f.name AS folder_name,c.tags"
       : "";
@@ -1512,7 +1611,8 @@ async function searchClassroomsLike(
       nextOffset:
         offset + classrooms.length < total ? offset + classrooms.length : null,
     };
-  });
+    },
+  );
 }
 
 export async function managedClassrooms(
@@ -1551,21 +1651,42 @@ export async function managedClassrooms(
       filters,
     );
   }
-  return withSchemaFallback(d1, "folders", async (withFolders) => {
-    const extraFilter = buildClassroomFilterSql("c", filters, withFolders);
-    const filter = `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL${extraFilter.sql}`;
-    const folderColsPage = withFolders ? ",c.folder_id,c.tags" : "";
-    const folderColsSelect = withFolders
-      ? ",folder_id,(SELECT name FROM folders WHERE id=page.folder_id AND owner=page.owner) AS folder_name,tags"
-      : "";
-    const countStmt = d1
-      .prepare(`SELECT COUNT(*) AS n FROM classrooms AS c WHERE ${filter}`)
-      .bind(owner, ...extraFilter.params);
-    const pageStmt = d1
-      .prepare(
-        `WITH page AS (
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "classroomTags"],
+    async ({ folders: withFolders, classroomTags: withTagsTable }) => {
+      const cleanTag = sanitizeClassroomTag(filters.tag ?? "");
+      const useTagJoin = Boolean(withFolders && withTagsTable && cleanTag);
+      const extraFilter = buildClassroomFilterSql(
+        "c",
+        useTagJoin ? { folderId: filters.folderId } : filters,
+        {
+          owner,
+          withFolders,
+          withTagsTable,
+        },
+      );
+      const fromClause = useTagJoin
+        ? "FROM classroom_tags AS ct CROSS JOIN classrooms AS c ON c.id = ct.classroom_id AND c.owner = ct.owner"
+        : "FROM classrooms AS c";
+      const filter = useTagJoin
+        ? `ct.owner=? AND ct.tag_lower=LOWER(?) AND c.deleted_at IS ${trash ? "NOT " : ""}NULL${extraFilter.sql}`
+        : `c.owner=? AND c.deleted_at IS ${trash ? "NOT " : ""}NULL${extraFilter.sql}`;
+      const baseParams = useTagJoin
+        ? [owner, cleanTag, ...extraFilter.params]
+        : [owner, ...extraFilter.params];
+      const folderColsPage = withFolders ? ",c.folder_id,c.tags" : "";
+      const folderColsSelect = withFolders
+        ? ",folder_id,(SELECT name FROM folders WHERE id=page.folder_id AND owner=page.owner) AS folder_name,tags"
+        : "";
+      const countStmt = d1
+        .prepare(`SELECT COUNT(*) AS n ${fromClause} WHERE ${filter}`)
+        .bind(...baseParams);
+      const pageStmt = d1
+        .prepare(
+          `WITH page AS (
           SELECT c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsPage},(length(c.notes)>0) AS has_notes
-          FROM classrooms AS c
+          ${fromClause}
           WHERE ${filter}
           ORDER BY ${trash ? "c.deleted_at" : "c.created_at"} DESC,c.id DESC
           LIMIT 30 OFFSET ?
@@ -1575,20 +1696,22 @@ export async function managedClassrooms(
           (SELECT COUNT(*) FROM analyses WHERE owner=page.owner AND classroom_id=page.id) AS analysis_count,
           (SELECT substr(english,1,220) FROM segments WHERE owner=page.owner AND classroom_id=page.id ORDER BY seq LIMIT 1) AS excerpt
         FROM page`,
-      )
-      .bind(owner, ...extraFilter.params, offset);
-    const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
-    const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
-    const classrooms = (rowsResult.results as RawClassroomRecord[]).map(
-      parseClassroomRecordRow,
-    );
-    return {
-      classrooms,
-      total,
-      nextOffset:
-        offset + classrooms.length < total ? offset + classrooms.length : null,
-    };
-  });
+        )
+        .bind(...baseParams, offset);
+      const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
+      const total =
+        (totalResult.results[0] as { n: number } | undefined)?.n || 0;
+      const classrooms = (rowsResult.results as RawClassroomRecord[]).map(
+        parseClassroomRecordRow,
+      );
+      return {
+        classrooms,
+        total,
+        nextOffset:
+          offset + classrooms.length < total ? offset + classrooms.length : null,
+      };
+    },
+  );
 }
 
 async function resolveOwnedFolder(
@@ -1613,67 +1736,97 @@ export async function listFolders(owner: string): Promise<{
   available_tags: string[];
 }> {
   const d1 = db();
-  return withSchemaFallback(d1, "folders", async (withFolders) => {
-    if (!withFolders) {
-      const countRow = await d1
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "classroomTags"],
+    async ({ folders: withFolders, classroomTags: withTagsTable }) => {
+      if (!withFolders) {
+        const countRow = await d1
+          .prepare(
+            "SELECT COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL",
+          )
+          .bind(owner)
+          .first<{ n: number }>();
+        return {
+          folders: [],
+          unfiled_count: Number(countRow?.n ?? 0),
+          available_tags: [],
+        };
+      }
+      const foldersStmt = d1
         .prepare(
-          "SELECT COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL",
+          `SELECT
+            id,
+            name,
+            created_at,
+            updated_at
+          FROM folders
+          WHERE owner=?
+          ORDER BY name COLLATE NOCASE ASC, created_at ASC`,
         )
-        .bind(owner)
-        .first<{ n: number }>();
+        .bind(owner);
+      const countsStmt = d1
+        .prepare(
+          withTagsTable
+            ? "SELECT folder_id, COUNT(*) AS n FROM classrooms INDEXED BY idx_classrooms_owner_active_folder_created WHERE owner=? AND deleted_at IS NULL GROUP BY folder_id"
+            : "SELECT folder_id, COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL GROUP BY folder_id",
+        )
+        .bind(owner);
+      const tagsStmt = withTagsTable
+        ? d1
+            .prepare(
+              "SELECT MAX(display_tag) AS display_tag FROM classroom_tags WHERE owner=? AND is_active=1 GROUP BY tag_lower",
+            )
+            .bind(owner)
+        : d1
+            .prepare(
+              "SELECT tags FROM classrooms WHERE owner=? AND deleted_at IS NULL AND tags <> '[]' ORDER BY created_at DESC LIMIT ?",
+            )
+            .bind(owner, MAX_TAG_SCAN_CLASSROOMS);
+      const [foldersResult, countsResult, tagsResult] = await d1.batch([
+        foldersStmt,
+        countsStmt,
+        tagsStmt,
+      ]);
+      const countsByFolderId = new Map<string, number>();
+      let unfiledCount = 0;
+      for (const row of countsResult.results as {
+        folder_id: string | null;
+        n: number;
+      }[]) {
+        const count = Number(row.n ?? 0);
+        if (row.folder_id === null) {
+          unfiledCount = count;
+        } else {
+          countsByFolderId.set(row.folder_id, count);
+        }
+      }
+      const folders = (
+        foldersResult.results as Omit<Folder, "classroom_count">[]
+      ).map((f) => ({
+        id: f.id,
+        name: f.name,
+        created_at: f.created_at,
+        updated_at: f.updated_at,
+        classroom_count: countsByFolderId.get(f.id) ?? 0,
+      }));
+      const availableTags = withTagsTable
+        ? (tagsResult.results as { display_tag: string }[])
+            .map((r) => r.display_tag)
+            .filter((t) => typeof t === "string" && t.length > 0)
+            .sort((a, b) =>
+              a.localeCompare(b, undefined, { sensitivity: "base" }),
+            )
+        : extractSortedUniqueTags(
+            tagsResult.results as { tags: string | null }[],
+          );
       return {
-        folders: [],
-        unfiled_count: Number(countRow?.n ?? 0),
-        available_tags: [],
+        folders,
+        unfiled_count: unfiledCount,
+        available_tags: availableTags,
       };
-    }
-    const foldersStmt = d1
-      .prepare(
-        `SELECT
-          f.id,
-          f.name,
-          f.created_at,
-          f.updated_at,
-          (SELECT COUNT(*) FROM classrooms AS c WHERE c.owner=f.owner AND c.folder_id=f.id AND c.deleted_at IS NULL) AS classroom_count
-        FROM folders AS f
-        WHERE f.owner=?
-        ORDER BY f.name COLLATE NOCASE ASC, f.created_at ASC`,
-      )
-      .bind(owner);
-    const unfiledStmt = d1
-      .prepare(
-        "SELECT COUNT(*) AS n FROM classrooms WHERE owner=? AND deleted_at IS NULL AND folder_id IS NULL",
-      )
-      .bind(owner);
-    const tagsStmt = d1
-      .prepare(
-        "SELECT tags FROM classrooms WHERE owner=? AND deleted_at IS NULL AND tags <> '[]' ORDER BY created_at DESC LIMIT ?",
-      )
-      .bind(owner, MAX_TAG_SCAN_CLASSROOMS);
-    const [foldersResult, unfiledResult, tagsResult] = await d1.batch([
-      foldersStmt,
-      unfiledStmt,
-      tagsStmt,
-    ]);
-    const folders = (foldersResult.results as Folder[]).map((f) => ({
-      id: f.id,
-      name: f.name,
-      created_at: f.created_at,
-      updated_at: f.updated_at,
-      classroom_count: Number(f.classroom_count ?? 0),
-    }));
-    const unfiledCount = Number(
-      (unfiledResult.results[0] as { n: number } | undefined)?.n ?? 0,
-    );
-    const availableTags = extractSortedUniqueTags(
-      tagsResult.results as { tags: string | null }[],
-    );
-    return {
-      folders,
-      unfiled_count: unfiledCount,
-      available_tags: availableTags,
-    };
-  });
+    },
+  );
 }
 
 export async function createFolder(owner: string, rawName: string): Promise<Folder> {
@@ -1863,10 +2016,18 @@ export async function renameClassroom(
         `UPDATE classrooms SET ${setClauses.join(",")} WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?`,
       )
       .bind(...params);
-    const [result] = await batchWithFtsFallback(
+    const [result] = await withSchemaFallback(
       d1,
-      [updateStmt],
-      buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+      "classroomTags",
+      async (withTagsTable) =>
+        batchWithFtsFallback(
+          d1,
+          [updateStmt],
+          buildClassroomFieldFtsStmts(d1, owner, id, "title", title),
+          withTagsTable && hasTagsUpdate
+            ? buildSyncClassroomTagsFromRowStmts(d1, owner, id)
+            : [],
+        ),
     );
     if (!result.meta.changes)
       throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
@@ -1879,23 +2040,56 @@ export async function deleteClassroom(
   revision: number,
 ) {
   await classroom(owner, id);
-  const result = await db()
-    .prepare(
-      "UPDATE classrooms SET deleted_at=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
-    )
-    .bind(new Date().toISOString(), id, owner, revision)
-    .run();
+  const d1 = db();
+  const deletedAt = new Date().toISOString();
+  const result = await withSchemaFallback(
+    d1,
+    "classroomTags",
+    async (withTagsTable) => {
+      const updateStmt = d1
+        .prepare(
+          "UPDATE classrooms SET deleted_at=?,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NULL AND revision=?",
+        )
+        .bind(deletedAt, id, owner, revision);
+      if (!withTagsTable) {
+        return updateStmt.run();
+      }
+      const tagStmt = d1
+        .prepare(
+          "UPDATE classroom_tags SET is_active=0 WHERE owner=? AND classroom_id=? AND changes()>0",
+        )
+        .bind(owner, id);
+      const [updateResult] = await d1.batch([updateStmt, tagStmt]);
+      return updateResult;
+    },
+  );
   if (!result.meta.changes)
     throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
   return { deleted: true };
 }
 export async function restoreClassroom(owner: string, id: string) {
-  const result = await db()
-    .prepare(
-      "UPDATE classrooms SET deleted_at=NULL,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NOT NULL",
-    )
-    .bind(id, owner)
-    .run();
+  const d1 = db();
+  const result = await withSchemaFallback(
+    d1,
+    "classroomTags",
+    async (withTagsTable) => {
+      const updateStmt = d1
+        .prepare(
+          "UPDATE classrooms SET deleted_at=NULL,revision=revision+1 WHERE id=? AND owner=? AND deleted_at IS NOT NULL",
+        )
+        .bind(id, owner);
+      if (!withTagsTable) {
+        return updateStmt.run();
+      }
+      const tagStmt = d1
+        .prepare(
+          "UPDATE classroom_tags SET is_active=1 WHERE owner=? AND classroom_id=? AND changes()>0",
+        )
+        .bind(owner, id);
+      const [updateResult] = await d1.batch([updateStmt, tagStmt]);
+      return updateResult;
+    },
+  );
   if (!result.meta.changes) throw new HttpError(404, "回收站中未找到课堂。");
   return classroom(owner, id);
 }
@@ -2030,10 +2224,15 @@ export async function createClassroom(
         row.folder_id,
         JSON.stringify(sanitizedTags),
       );
-    await batchWithFtsFallback(
-      d1,
-      [insertStmt],
-      buildCreateClassroomFtsStmts(d1, owner, row.id, title),
+    await withSchemaFallback(d1, "classroomTags", async (withTagsTable) =>
+      batchWithFtsFallback(
+        d1,
+        [insertStmt],
+        buildCreateClassroomFtsStmts(d1, owner, row.id, title),
+        withTagsTable
+          ? buildCreateClassroomTagStmts(d1, owner, row.id, sanitizedTags)
+          : [],
+      ),
     );
     return row;
   });
