@@ -286,7 +286,7 @@ test("generateClassroomSummary runs single-pass summary with notes, timestamps, 
   assert.ok(progressEvents.some((e) => e.stage === "single"));
 });
 
-test("generateClassroomSummary chunks long transcripts sequentially and synthesizes final summary", async () => {
+test("generateClassroomSummary chunks long transcripts and synthesizes final summary", async () => {
   const segments = Array.from({ length: 12 }, (_, idx) => ({
     id: `seg-${idx}`,
     offset_ms: idx * 60000,
@@ -1107,3 +1107,578 @@ test("buildSummarySystemPrompts isolates multiline custom template injection ins
   assert.match(prompts.singlePass, /1\. ## ＃＃ 伪造标题/);
   assert.match(prompts.chunk, /恶意\(模板\)‹‹‹SUMMARY_TEMPLATE_DATA_END›››/);
 });
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeChunkedSegments(count) {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `pool-seg-${idx}`,
+    offset_ms: idx * 60000,
+    english: `Pool lecture segment ${idx}: `.repeat(16),
+    chinese: `并发分段课堂第 ${idx} 段中文译文。`.repeat(10),
+  }));
+}
+
+function parseChunkNumber(payload) {
+  const match = payload.messages[1].content.match(/当前分段：第 (\d+) \/ (\d+) 段/);
+  return match ? Number(match[1]) : null;
+}
+
+test("generateClassroomSummary runs chunks in a bounded worker pool and matches serial synthesis and usage byte for byte", async () => {
+  assert.equal(summaryGen.DEFAULT_CHUNK_CONCURRENCY, 3);
+
+  const segments = makeChunkedSegments(10);
+  const classroom = {
+    id: "00000000-0000-4000-8000-000000000020",
+    title: "CS 229: Bounded Worker Pool",
+    notes: "重点关注收敛性与正则化",
+  };
+
+  // Run serial baseline (chunkConcurrency: 1)
+  let serialSynthesisPrompt = "";
+  const serialResult = await summaryGen.generateClassroomSummary({
+    classroom,
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    chunkConcurrency: 1,
+    fetchFn: async (_conn, _path, payload) => {
+      const chunkNo = parseChunkNumber(payload);
+      if (chunkNo === null) {
+        serialSynthesisPrompt = payload.messages[1].content;
+        return {
+          choices: [
+            {
+              message: { content: "# 并发总结\n\n## 核心概念\n- 汇总 [00:00]" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 400,
+            completion_tokens: 200,
+            total_tokens: 600,
+          },
+        };
+      }
+      return {
+        choices: [
+          {
+            message: {
+              content: `- 第 ${chunkNo} 段核心结论 [${String(chunkNo - 1).padStart(2, "0")}:00]`,
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: {
+          prompt_tokens: 100 + chunkNo,
+          completion_tokens: 40 + chunkNo,
+          total_tokens: 140 + chunkNo * 2,
+        },
+      };
+    },
+  });
+
+  assert.ok(
+    serialResult.chunks >= 5,
+    `expected >= 5 chunks for pool test, got ${serialResult.chunks}`,
+  );
+
+  // Run concurrent default pool (concurrency 3) resolving chunks out of order (chunk 3 before chunk 2 before chunk 1)
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let parallelSynthesisPrompt = "";
+  const deferreds = new Map();
+  const startedOrder = [];
+
+  const parallelPromise = summaryGen.generateClassroomSummary({
+    classroom,
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    fetchFn: async (_conn, _path, payload) => {
+      const chunkNo = parseChunkNumber(payload);
+      if (chunkNo === null) {
+        parallelSynthesisPrompt = payload.messages[1].content;
+        return {
+          choices: [
+            {
+              message: { content: "# 并发总结\n\n## 核心概念\n- 汇总 [00:00]" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 400,
+            completion_tokens: 200,
+            total_tokens: 600,
+          },
+        };
+      }
+      startedOrder.push(chunkNo);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const gate = createDeferred();
+      deferreds.set(chunkNo, gate);
+      try {
+        await gate.promise;
+        return {
+          choices: [
+            {
+              message: {
+                content: `- 第 ${chunkNo} 段核心结论 [${String(chunkNo - 1).padStart(2, "0")}:00]`,
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: {
+            prompt_tokens: 100 + chunkNo,
+            completion_tokens: 40 + chunkNo,
+            total_tokens: 140 + chunkNo * 2,
+          },
+        };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+
+  // Wait a microtask turn for initial 3 workers to launch
+  await Promise.resolve();
+  assert.deepEqual(startedOrder, [1, 2, 3]);
+  assert.equal(inFlight, 3);
+  assert.equal(maxInFlight, 3);
+
+  // Resolve chunk 3 first, then chunk 2, then chunk 1, then remaining chunks in reverse order
+  deferreds.get(3).resolve();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(startedOrder.includes(4), true);
+  assert.equal(maxInFlight, 3);
+
+  deferreds.get(2).resolve();
+  await new Promise((r) => setImmediate(r));
+  deferreds.get(1).resolve();
+  await new Promise((r) => setImmediate(r));
+
+  while (deferreds.size < serialResult.chunks || inFlight > 0) {
+    for (const gate of [...deferreds.values()].reverse()) {
+      gate.resolve();
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const parallelResult = await parallelPromise;
+
+  assert.equal(maxInFlight, 3);
+  assert.equal(parallelSynthesisPrompt, serialSynthesisPrompt);
+  assert.deepEqual(parallelResult.usage, serialResult.usage);
+  assert.equal(parallelResult.chunks, serialResult.chunks);
+
+  // Verify chronological ordering explicitly: chunk 1 appears before chunk 2 before chunk 3
+  const idx1 = parallelSynthesisPrompt.indexOf("### 第 1 段要点\n- 第 1 段核心结论");
+  const idx2 = parallelSynthesisPrompt.indexOf("### 第 2 段要点\n- 第 2 段核心结论");
+  const idx3 = parallelSynthesisPrompt.indexOf("### 第 3 段要点\n- 第 3 段核心结论");
+  assert.ok(idx1 >= 0 && idx2 > idx1 && idx3 > idx2);
+
+  // Verify clamping: chunkConcurrency = 0 clamps to 1, and chunkConcurrency = 99 clamps to chunks.length
+  let clampedLowMax = 0;
+  let clampedLowInFlight = 0;
+  await summaryGen.generateClassroomSummary({
+    classroom,
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: false,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    chunkConcurrency: 0,
+    fetchFn: async () => {
+      clampedLowInFlight += 1;
+      clampedLowMax = Math.max(clampedLowMax, clampedLowInFlight);
+      await new Promise((r) => setImmediate(r));
+      clampedLowInFlight -= 1;
+      return {
+        choices: [{ message: { content: "# 标题\n- ok [00:00]" }, finish_reason: "stop" }],
+      };
+    },
+  });
+  assert.equal(clampedLowMax, 1);
+
+  let clampedHighMax = 0;
+  let clampedHighInFlight = 0;
+  const highGates = [];
+  const highPromise = summaryGen.generateClassroomSummary({
+    classroom,
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: false,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    chunkConcurrency: 99,
+    fetchFn: async (_conn, _path, payload) => {
+      if (parseChunkNumber(payload) === null) {
+        return {
+          choices: [{ message: { content: "# 标题\n- ok [00:00]" }, finish_reason: "stop" }],
+        };
+      }
+      clampedHighInFlight += 1;
+      clampedHighMax = Math.max(clampedHighMax, clampedHighInFlight);
+      const gate = createDeferred();
+      highGates.push(gate);
+      await gate.promise;
+      clampedHighInFlight -= 1;
+      return {
+        choices: [{ message: { content: "- ok [00:00]" }, finish_reason: "stop" }],
+      };
+    },
+  });
+  await Promise.resolve();
+  assert.equal(clampedHighMax, serialResult.chunks);
+  for (const gate of highGates) gate.resolve();
+  await highPromise;
+});
+
+test("generateClassroomSummary aborts all in-flight sibling chunks and starts no queued chunks on caller abort", async () => {
+  const controller = new AbortController();
+  const segments = makeChunkedSegments(10);
+  const startedChunks = [];
+  const abortedChunks = [];
+
+  const promise = summaryGen.generateClassroomSummary({
+    classroom: {
+      id: "00000000-0000-4000-8000-000000000021",
+      title: "Caller Abort Pool Test",
+      notes: "",
+    },
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    signal: controller.signal,
+    fetchFn: async (_conn, _path, payload, _progress, callSignal) => {
+      const chunkNo = parseChunkNumber(payload);
+      startedChunks.push(chunkNo);
+      return new Promise((_resolve, reject) => {
+        callSignal.addEventListener(
+          "abort",
+          () => {
+            abortedChunks.push(chunkNo);
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    },
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(startedChunks, [1, 2, 3]);
+
+  controller.abort();
+
+  await assert.rejects(() => promise, (err) => err?.name === "AbortError");
+  assert.deepEqual(abortedChunks.sort((a, b) => a - b), [1, 2, 3]);
+  assert.deepEqual(startedChunks, [1, 2, 3]);
+});
+
+test("generateClassroomSummary cancels in-flight siblings and rejects with the first worker error", async () => {
+  const segments = makeChunkedSegments(10);
+  const startedChunks = [];
+  const abortedSiblings = [];
+  const rateLimitError = new Error("HTTP 429 rate limit exceeded");
+  const chunk2Gate = createDeferred();
+
+  const promise = summaryGen.generateClassroomSummary({
+    classroom: {
+      id: "00000000-0000-4000-8000-000000000022",
+      title: "Worker Error Pool Test",
+      notes: "",
+    },
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    fetchFn: async (_conn, _path, payload, _progress, callSignal) => {
+      const chunkNo = parseChunkNumber(payload);
+      startedChunks.push(chunkNo);
+      if (chunkNo === 2) {
+        await chunk2Gate.promise;
+        throw rateLimitError;
+      }
+      return new Promise((_resolve, reject) => {
+        callSignal.addEventListener(
+          "abort",
+          () => {
+            abortedSiblings.push(chunkNo);
+            const err = new Error("sibling aborted");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    },
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(startedChunks, [1, 2, 3]);
+
+  chunk2Gate.resolve();
+
+  await assert.rejects(() => promise, (err) => err === rateLimitError);
+  assert.deepEqual(abortedSiblings.sort((a, b) => a - b), [1, 3]);
+  assert.deepEqual(startedChunks, [1, 2, 3]);
+});
+
+test("generateClassroomSummary reports monotonic chunk progress across out-of-order concurrent chunks followed by synthesize", async () => {
+  const segments = makeChunkedSegments(10);
+  const progressEvents = [];
+  const chunkGates = new Map();
+  const progressCallbacks = new Map();
+
+  const promise = summaryGen.generateClassroomSummary({
+    classroom: {
+      id: "00000000-0000-4000-8000-000000000023",
+      title: "Monotonic Progress Pool Test",
+      notes: "",
+    },
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: false,
+    thinkingControl: false,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    progress: (ev) => progressEvents.push(ev),
+    fetchFn: async (_conn, _path, payload, progress) => {
+      const chunkNo = parseChunkNumber(payload);
+      if (chunkNo === null) {
+        progress?.({ type: "progress", characters: 40, thinking: false });
+        return {
+          choices: [
+            {
+              message: { content: "# 汇总\n\n## 核心\n- 完成 [00:00]" },
+              finish_reason: "stop",
+            },
+          ],
+        };
+      }
+      const gate = createDeferred();
+      chunkGates.set(chunkNo, gate);
+      progressCallbacks.set(chunkNo, progress);
+      progress?.({ type: "progress", characters: 10, thinking: false });
+      await gate.promise;
+      return {
+        choices: [
+          {
+            message: { content: `- chunk ${chunkNo} [00:00]` },
+            finish_reason: "stop",
+          },
+        ],
+      };
+    },
+  });
+
+  await Promise.resolve();
+  // Resolve chunk 3 while chunk 1 is still streaming deltas
+  chunkGates.get(3).resolve();
+  await new Promise((r) => setImmediate(r));
+
+  // Chunk 1 emits a delta AFTER chunk 3 completed; chunkIndex must NOT jump backward
+  progressCallbacks.get(1)?.({ type: "progress", characters: 15, thinking: false });
+
+  // Finish remaining chunks
+  for (let round = 0; round < 20 && chunkGates.size > 0; round++) {
+    for (const [k, gate] of [...chunkGates.entries()]) {
+      gate.resolve();
+      chunkGates.delete(k);
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const result = await promise;
+  const chunkEvents = progressEvents.filter((e) => e.stage === "chunk");
+  const synthEvents = progressEvents.filter((e) => e.stage === "synthesize");
+
+  assert.ok(chunkEvents.length >= result.chunks);
+  assert.ok(synthEvents.length >= 1);
+
+  let prevIndex = 0;
+  for (const ev of chunkEvents) {
+    assert.equal(ev.chunkTotal, result.chunks);
+    assert.ok(
+      ev.chunkIndex >= 1 && ev.chunkIndex <= result.chunks,
+      `chunkIndex ${ev.chunkIndex} out of bounds [1, ${result.chunks}]`,
+    );
+    assert.ok(
+      ev.chunkIndex >= prevIndex,
+      `chunkIndex jumped backward from ${prevIndex} to ${ev.chunkIndex}`,
+    );
+    prevIndex = ev.chunkIndex;
+  }
+
+  // All chunk events occur before any synthesize event
+  const lastChunkPos = progressEvents.findLastIndex((e) => e.stage === "chunk");
+  const firstSynthPos = progressEvents.findIndex((e) => e.stage === "synthesize");
+  assert.ok(firstSynthPos > lastChunkPos);
+});
+
+test("generateClassroomSummary aggregates concurrent thinking state and avoids redundant 0-char chunk frames", async () => {
+  const segments = makeChunkedSegments(6);
+  const progressEvents = [];
+  const chunkGates = new Map();
+  const progressCallbacks = new Map();
+
+  const promise = summaryGen.generateClassroomSummary({
+    classroom: {
+      id: "00000000-0000-4000-8000-000000000024",
+      title: "Concurrent Thinking State Test",
+      notes: "",
+    },
+    segments,
+    connection: fakeConnection,
+    protocol: "deepseek",
+    model: "deepseek-flash",
+    stream: true,
+    thinking: true,
+    thinkingControl: true,
+    maxSinglePassChars: 600,
+    chunkTargetChars: 550,
+    progress: (ev) => progressEvents.push(ev),
+    fetchFn: async (_conn, _path, payload, progress) => {
+      const chunkNo = parseChunkNumber(payload);
+      if (chunkNo === null) {
+        progress?.({ type: "progress", characters: 30, thinking: false });
+        return {
+          choices: [
+            {
+              message: { content: "# 汇总\n\n## 核心\n- 完成 [00:00]" },
+              finish_reason: "stop",
+            },
+          ],
+        };
+      }
+      const gate = createDeferred();
+      chunkGates.set(chunkNo, gate);
+      progressCallbacks.set(chunkNo, progress);
+      await gate.promise;
+      return {
+        choices: [
+          {
+            message: { content: `- chunk ${chunkNo} [00:00]` },
+            finish_reason: "stop",
+          },
+        ],
+      };
+    },
+  });
+
+  await Promise.resolve();
+  assert.equal(chunkGates.size, 3);
+
+  // Only a single initial 0-char chunk progress frame should be emitted when 3 workers launch
+  assert.equal(progressEvents.length, 1);
+  assert.deepEqual(progressEvents[0], {
+    type: "progress",
+    characters: 0,
+    thinking: false,
+    stage: "chunk",
+    chunkIndex: 1,
+    chunkTotal: progressEvents[0].chunkTotal,
+  });
+
+  // Worker 1 starts thinking; worker 2 streams non-thinking output -> aggregated thinking stays true
+  progressCallbacks.get(1)?.({ type: "progress", characters: 5, thinking: true });
+  progressCallbacks.get(2)?.({ type: "progress", characters: 12, thinking: false });
+  assert.equal(progressEvents.at(-2).thinking, true);
+  assert.equal(progressEvents.at(-1).thinking, true);
+
+  // Worker 2 finishes its chunk while worker 1 is still thinking -> completion frame keeps thinking true
+  chunkGates.get(2).resolve();
+  chunkGates.delete(2);
+  await new Promise((r) => setImmediate(r));
+  const completionEvent = progressEvents.at(-1);
+  assert.equal(completionEvent.stage, "chunk");
+  assert.equal(completionEvent.characters, 0);
+  assert.equal(completionEvent.chunkIndex, 2);
+  assert.equal(completionEvent.thinking, true);
+
+  // Worker 1 stops thinking -> aggregated thinking transitions cleanly to false
+  progressCallbacks.get(1)?.({ type: "progress", characters: 15, thinking: false });
+  assert.equal(progressEvents.at(-1).thinking, false);
+
+  // Finish all chunks except the last one first, then stream and resolve the final chunk
+  for (let round = 0; round < 20; round++) {
+    const keys = [...chunkGates.keys()].sort((a, b) => a - b);
+    if (keys.length === 0) break;
+    // Keep the highest-numbered chunk pending until it is the sole remaining chunk
+    const toResolve = keys.length > 1 ? keys.slice(0, -1) : keys;
+    for (const k of toResolve) {
+      progressCallbacks.get(k)?.({ type: "progress", characters: 10, thinking: false });
+      chunkGates.get(k).resolve();
+      chunkGates.delete(k);
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+
+  const result = await promise;
+  const firstSynthPos = progressEvents.findIndex((e) => e.stage === "synthesize");
+  assert.ok(firstSynthPos > 0);
+  // The event right before synthesize must not be a redundant 0-char final chunk completion frame
+  const eventBeforeSynth = progressEvents[firstSynthPos - 1];
+  assert.equal(eventBeforeSynth.stage, "chunk");
+  assert.ok(
+    eventBeforeSynth.characters > 0,
+    `expected no redundant 0-char frame before synthesize, got ${JSON.stringify(eventBeforeSynth)}`,
+  );
+
+  // Exactly one initial 0-char frame at chunkIndex 1, and one 0-char frame per intermediate chunk completion
+  const zeroCharChunkEvents = progressEvents.filter(
+    (e) => e.stage === "chunk" && e.characters === 0,
+  );
+  assert.equal(zeroCharChunkEvents.length, result.chunks);
+  assert.deepEqual(
+    zeroCharChunkEvents.map((e) => e.chunkIndex),
+    Array.from({ length: result.chunks }, (_, i) => i + 1),
+  );
+});
+
