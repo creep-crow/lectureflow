@@ -55,9 +55,11 @@ import { QuarantineRecoveryDrawer } from "@/components/quarantine-recovery-drawe
 import { RecoveryBanner } from "@/components/recovery-banner";
 import { SummaryCard } from "@/components/summary-card";
 import { SummaryActionControls } from "@/components/summary-panel-actions";
-import { LectureChatPanel } from "@/components/lecture-chat-panel";
+import {
+  LectureChatContainer,
+  type LectureChatStatus,
+} from "@/components/lecture-chat-container";
 import { collectSummaryMarkdownTimestampOffsets } from "@/lib/summary-markdown";
-import { useClassroomChat } from "@/hooks/use-classroom-chat";
 import { useClassroomSummary } from "@/hooks/use-classroom-summary";
 import { useSegmentEditor } from "@/hooks/use-segment-editor";
 import {
@@ -126,6 +128,10 @@ export default function Home() {
     [newFolderId, setNewFolderId] = useState(""),
     [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
+    [chatStatus, setChatStatus] = useState<LectureChatStatus>({
+      sending: false,
+      hasError: false,
+    }),
     [translation, setTranslation] = useState(true),
     [follow, setFollow] = useState(true),
     [assistantCollapsed, setAssistantCollapsed] = useState(false),
@@ -252,7 +258,7 @@ export default function Home() {
       prev === decision.nextFollow ? prev : decision.nextFollow,
     );
   }
-  function startLayoutShiftGuard() {
+  const startLayoutShiftGuard = useCallback(() => {
     const [firstFrame, secondFrame] = layoutShiftFrames.current;
     if (firstFrame !== null) cancelAnimationFrame(firstFrame);
     if (secondFrame !== null) cancelAnimationFrame(secondFrame);
@@ -272,7 +278,7 @@ export default function Home() {
         }
       });
     });
-  }
+  }, []);
   function toggleAssistantPanel() {
     const next = !assistantCollapsedRef.current;
     assistantCollapsedRef.current = next;
@@ -291,6 +297,13 @@ export default function Home() {
     setRecoveryDrawerOpen(false);
     setActiveTab("notes");
   }
+  const revealNotesPanelRef = useRef(revealNotesPanel);
+  useEffect(() => {
+    revealNotesPanelRef.current = revealNotesPanel;
+  });
+  const handleOpenNotes = useCallback(() => {
+    revealNotesPanelRef.current();
+  }, []);
   function revealSummaryPanel() {
     if (assistantCollapsedRef.current) {
       assistantCollapsedRef.current = false;
@@ -340,13 +353,20 @@ export default function Home() {
         : savedSegmentCount === 0
           ? "转写内容正在同步，保存完成后即可提问。"
           : null;
-  const chat = useClassroomChat({
-    classroomId: c.demo ? null : c.current?.id,
-    canChat: chatDisabledReason === null,
-    settings: c.settings,
-    configured,
-    onBeforeSend: () => c.flushNotes(),
-  });
+  const flushNotesRef = useRef(c.flushNotes);
+  const refreshDevicesRef = useRef(c.refreshDevices);
+  useEffect(() => {
+    flushNotesRef.current = c.flushNotes;
+    refreshDevicesRef.current = c.refreshDevices;
+  }, [c.flushNotes, c.refreshDevices]);
+  const handleChatBeforeSend = useCallback(() => flushNotesRef.current(), []);
+  const handleChatStatusChange = useCallback((next: LectureChatStatus) => {
+    setChatStatus((prev) =>
+      prev.sending === next.sending && prev.hasError === next.hasError
+        ? prev
+        : next,
+    );
+  }, []);
   const segmentEditGuardMessage =
     "有未保存的转写片段编辑，请先保存或按 Esc 取消后再切换课堂或离开当前页面。";
   const { unpersistedSegmentIds, refiningSegmentIds } = c;
@@ -384,7 +404,6 @@ export default function Home() {
       !c.busy &&
       !summary.generating,
     canEditSegment: canEditLiveSegment,
-    getExpectedSegmentsRevision: c.getExpectedSegmentsRevisionForEdit,
     settings: c.settings,
     onApplyOptimistic: c.applySegmentEditOptimistic,
     onCommitSuccess: c.commitSegmentEditResult,
@@ -843,12 +862,12 @@ export default function Home() {
     setSettingsOpen(true);
     void c.refreshDevices();
   }
-  function openSummarySettings() {
+  const openSummarySettings = useCallback(() => {
     setStartPrompt(null);
     setSummarySettingsIntent(true);
     setSettingsOpen(true);
-    void c.refreshDevices();
-  }
+    void refreshDevicesRef.current();
+  }, []);
   const importMissingKeys = resolveMissingConnectionKeys(c.settings, configured);
   function begin() {
     const missing = resolveMissingConnectionKeys(c.settings, configured);
@@ -1716,7 +1735,7 @@ export default function Home() {
                 </TabsTrigger>
                 <TabsTrigger value="chat">
                   AI 问答
-                  {chat.sending ? (
+                  {chatStatus.sending ? (
                     <>
                       <span
                         className="unsaved-dot summary-tab-dot is-generating"
@@ -1724,7 +1743,7 @@ export default function Home() {
                       />
                       <span className="sr-only">（正在回答）</span>
                     </>
-                  ) : chat.error ? (
+                  ) : chatStatus.hasError ? (
                     <>
                       <span
                         className="unsaved-dot summary-tab-dot is-error"
@@ -1834,35 +1853,31 @@ export default function Home() {
                   </div>
                 )}
               </TabsContent>
-              <TabsContent value="chat" className="assistant-chat-tab">
-                <LectureChatPanel
+              <TabsContent
+                value="chat"
+                forceMount
+                className="assistant-chat-tab data-[state=inactive]:hidden"
+              >
+                <LectureChatContainer
                   classroomId={c.demo ? null : (c.current?.id ?? null)}
                   layout="sidebar"
-                  messages={chat.messages}
-                  loadingHistory={chat.loadingHistory}
-                  historyError={chat.historyError}
-                  sending={chat.sending}
-                  clearing={chat.clearing}
-                  pendingQuestion={chat.pendingQuestion}
-                  streamingContent={chat.streamingContent}
-                  thinking={chat.thinking}
-                  disabled={chatDisabledReason !== null}
+                  enabled={activeTab === "chat" && !assistantCollapsed}
+                  canChat={chatDisabledReason === null}
                   disabledReason={chatDisabledReason}
-                  error={chat.error}
-                  missingKeyPrompt={chat.missingKeyPrompt}
+                  settings={c.settings}
+                  configured={configured}
                   activeTimestampMs={activeTimestampMs}
-                  onSend={(question) => chat.send(question)}
-                  onStop={chat.stop}
-                  onClear={() => chat.clear()}
-                  onRetryHistory={() => chat.reloadHistory()}
+                  onBeforeSend={handleChatBeforeSend}
                   onTimestampClick={onSummaryTimestampClick}
                   onOpenSettings={openSummarySettings}
-                  onOpenNotes={revealNotesPanel}
+                  onOpenNotes={handleOpenNotes}
+                  onStatusChange={handleChatStatusChange}
                 />
               </TabsContent>
               <TabsContent value="notes">
                 {c.current && !c.demo ? (
                   <NotesEditor
+                    key={c.current.id}
                     value={c.notes}
                     onChange={c.setNotes}
                     saveState={c.notesSaveState}
@@ -1878,6 +1893,9 @@ export default function Home() {
                     getCurrentTimestampMs={getCurrentNotesTimestampMs}
                     bookmarkedSegments={bookmarkedSegments}
                     onBookmarkClick={handleNotesBookmarkClick}
+                    onTimestampClick={onSummaryTimestampClick}
+                    activeTimestampMs={activeTimestampMs}
+                    defaultMode="edit"
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />
                 ) : (

@@ -376,6 +376,23 @@ const connectionPreferencesUrl = asModule(
       "from " + JSON.stringify(translationConfigUrl),
     ),
 );
+const streamingAiRequestUrl = asModule(
+  (await compileTs("lib/streaming-ai-request.ts")).replace(
+    'from "./connection-preferences"',
+    "from " + JSON.stringify(connectionPreferencesUrl),
+  ),
+);
+const streamingClientUrl = asModule(
+  (await compileTs("lib/streaming-client.ts"))
+    .replace(
+      'from "./classroom-client"',
+      "from " + JSON.stringify(classroomClientUrl),
+    )
+    .replace(
+      'from "./translation-stream"',
+      "from " + JSON.stringify(translationStreamUrl),
+    ),
+);
 const summaryClientUrl = asModule(
   (await compileTs("lib/summary-client.ts"))
     .replace(
@@ -389,6 +406,14 @@ const summaryClientUrl = asModule(
     .replace(
       'from "./connection-preferences"',
       "from " + JSON.stringify(connectionPreferencesUrl),
+    )
+    .replace(
+      'from "./streaming-ai-request"',
+      "from " + JSON.stringify(streamingAiRequestUrl),
+    )
+    .replace(
+      'from "./streaming-client"',
+      "from " + JSON.stringify(streamingClientUrl),
     )
     .replace(
       'from "./translation-config"',
@@ -412,6 +437,14 @@ const chatClientUrl = asModule(
     .replace(
       'from "./connection-preferences"',
       "from " + JSON.stringify(connectionPreferencesUrl),
+    )
+    .replace(
+      'from "./streaming-ai-request"',
+      "from " + JSON.stringify(streamingAiRequestUrl),
+    )
+    .replace(
+      'from "./streaming-client"',
+      "from " + JSON.stringify(streamingClientUrl),
     )
     .replace(
       'from "./summary-client"',
@@ -1529,6 +1562,9 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
     return key ? el[key] : null;
   }
 
+  const summaryMarkdownLibUrl = asModule(
+    await compileTs("lib/summary-markdown.ts"),
+  );
   const summaryMarkdownStubUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function SummaryMarkdown({ content }) {
@@ -1629,6 +1665,7 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
     .replace(/^"use client";\s*/m, "")
     .replaceAll('"react"', JSON.stringify(reactUrl))
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(summaryMarkdownLibUrl)}`)
     .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMarkdownStubUrl)}`)
     .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
     .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
@@ -1730,6 +1767,1013 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
     getReactProps(getForm()).onSubmit({ preventDefault() {} });
   });
   assert.equal(getTextarea().value, "");
+});
+
+function createAlertDialogAndButtonStubs() {
+  const alertDialogStubUrl = asModule(`
+    import React, { createContext, useContext } from ${JSON.stringify(reactUrl)};
+    const Ctx = createContext({ open: false, onOpenChange: () => {} });
+    export function AlertDialog({ open = false, onOpenChange = () => {}, children }) {
+      return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
+    }
+    export function AlertDialogTrigger({ asChild, children }) {
+      const { onOpenChange } = useContext(Ctx);
+      if (asChild && React.isValidElement(children)) {
+        const origOnClick = children.props?.onClick;
+        return React.cloneElement(children, {
+          onClick: (e) => {
+            origOnClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(true);
+          },
+        });
+      }
+      return React.createElement("button", { type: "button", onClick: () => onOpenChange(true) }, children);
+    }
+    export function AlertDialogContent({ children, ...props }) {
+      const { open, onOpenChange } = useContext(Ctx);
+      if (!open) return null;
+      return React.createElement(
+        "div",
+        {
+          role: "alertdialog",
+          "data-slot": "alert-dialog-content",
+          onKeyDown: (e) => {
+            if (e?.key === "Escape") onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogHeader({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children);
+    }
+    export function AlertDialogFooter({ children, ...props }) {
+      return React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children);
+    }
+    export function AlertDialogTitle({ children, ...props }) {
+      return React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children);
+    }
+    export function AlertDialogDescription({ children, ...props }) {
+      return React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children);
+    }
+    export function AlertDialogCancel({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-cancel",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+    export function AlertDialogAction({ children, onClick, disabled, ...props }) {
+      const { onOpenChange } = useContext(Ctx);
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-slot": "alert-dialog-action",
+          disabled,
+          onClick: (e) => {
+            onClick?.(e);
+            if (!e?.defaultPrevented) onOpenChange(false);
+          },
+          ...props,
+        },
+        children,
+      );
+    }
+  `);
+  const buttonStubUrl = asModule(`
+    export function buttonVariants({ variant = "default" } = {}) {
+      return "btn-" + variant;
+    }
+  `);
+  return { alertDialogStubUrl, buttonStubUrl };
+}
+
+async function compileChatStackWithSpies() {
+  const rawSummaryMarkdownLibUrl = asModule(
+    await compileTs("lib/summary-markdown.ts"),
+  );
+  const instrumentedMarkdownLibUrl = asModule(`
+    export * from ${JSON.stringify(rawSummaryMarkdownLibUrl)};
+    import { parseSummaryMarkdown as _parseSummaryMarkdown } from ${JSON.stringify(rawSummaryMarkdownLibUrl)};
+    export function parseSummaryMarkdown(content) {
+      globalThis.__chatPerfSpy?.onParse?.();
+      return _parseSummaryMarkdown(content);
+    }
+  `);
+  const transcriptSearchUrl = asModule(
+    (await compileTs("lib/transcript-search.ts")).replaceAll(
+      '"@/lib/summary-markdown"',
+      JSON.stringify(instrumentedMarkdownLibUrl),
+    ),
+  );
+  const rawSummaryMd = await readFile(
+    path.join(root, "components/summary-markdown.tsx"),
+    "utf8",
+  );
+  const summaryMdSource = rawSummaryMd
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"@/lib/summary-markdown"', JSON.stringify(instrumentedMarkdownLibUrl))
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl));
+  const rawSummaryMdUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(summaryMdSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+  const summaryMdUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export * from ${JSON.stringify(rawSummaryMdUrl)};
+    import { SummaryMarkdown as _SummaryMarkdown } from ${JSON.stringify(rawSummaryMdUrl)};
+    export const SummaryMarkdown = React.memo(function InstrumentedSummaryMarkdown(props) {
+      globalThis.__chatPerfSpy?.onSummaryMarkdownRender?.(props.content);
+      return React.createElement(_SummaryMarkdown, props);
+    });
+  `);
+
+  const mockChatClientUrl = asModule(`
+    export function fetchClassroomChat(id, opts) { return globalThis.__chatPerfMock.fetchClassroomChat(id, opts); }
+    export function clearClassroomChat(id, opts) { return globalThis.__chatPerfMock.clearClassroomChat(id, opts); }
+    export function sendClassroomChatMessage(opts) { return globalThis.__chatPerfMock.sendClassroomChatMessage(opts); }
+  `);
+  const summaryClientStubUrl = asModule(`
+    export function hasConfiguredSummaryKey(s, c) { return Boolean(s.deepseekKey || c.deepseek); }
+    export function isAbortError(e) { return Boolean(e && typeof e === "object" && e.name === "AbortError"); }
+  `);
+  const summaryHookStubUrl = asModule(`
+    export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
+  `);
+  const classroomClientStubUrl = asModule(`
+    export function toRecoveryError(err, fallback) {
+      return { message: err instanceof Error ? err.message : fallback };
+    }
+  `);
+
+  const useChatSource = (
+    await readFile(path.join(root, "hooks/use-classroom-chat.ts"), "utf8")
+  )
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replace('from "@/lib/classroom-client"', `from ${JSON.stringify(classroomClientStubUrl)}`)
+    .replace('from "@/lib/summary-client"', `from ${JSON.stringify(summaryClientStubUrl)}`)
+    .replace('from "@/lib/chat-client"', `from ${JSON.stringify(mockChatClientUrl)}`)
+    .replace('from "./use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`);
+  const useChatUrl = asModule(
+    ts.transpileModule(useChatSource, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+    }).outputText,
+  );
+
+  const { alertDialogStubUrl, buttonStubUrl } = createAlertDialogAndButtonStubs();
+  const panelSource = (
+    await readFile(path.join(root, "components/lecture-chat-panel.tsx"), "utf8")
+  )
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(instrumentedMarkdownLibUrl)}`)
+    .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMdUrl)}`)
+    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
+    .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
+    .replace('from "@/components/ui/button"', `from ${JSON.stringify(buttonStubUrl)}`);
+  const rawPanelUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(panelSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+  const panelUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export * from ${JSON.stringify(rawPanelUrl)};
+    import { LectureChatPanel as _LectureChatPanel } from ${JSON.stringify(rawPanelUrl)};
+    export const LectureChatPanel = React.memo(function InstrumentedLectureChatPanel(props) {
+      globalThis.__chatPerfSpy?.onPanelRender?.();
+      return React.createElement(_LectureChatPanel, props);
+    });
+  `);
+
+  const containerSource = (
+    await readFile(path.join(root, "components/lecture-chat-container.tsx"), "utf8")
+  )
+    .replace(/^"use client";\s*/m, "")
+    .replaceAll('"react"', JSON.stringify(reactUrl))
+    .replace('from "@/hooks/use-classroom-chat"', `from ${JSON.stringify(useChatUrl)}`)
+    .replace('from "./lecture-chat-panel"', `from ${JSON.stringify(panelUrl)}`);
+  const containerUrl = asModule(
+    `import React from ${JSON.stringify(reactUrl)};\n` +
+      ts.transpileModule(containerSource, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          jsx: ts.JsxEmit.React,
+        },
+      }).outputText,
+  );
+
+  const [{ useClassroomChat }, { LectureChatPanel }, { LectureChatContainer }] =
+    await Promise.all([
+      import(useChatUrl),
+      import(panelUrl),
+      import(containerUrl),
+    ]);
+  return { useClassroomChat, LectureChatPanel, LectureChatContainer };
+}
+
+test("LectureChatContainer isolates streaming state from page root, batches 500 deltas into <=100 frames, and commits exact server payload", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatContainer } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  // Manual deterministic RAF queue to verify frame-level coalescing.
+  let nextFrameId = 1;
+  const scheduledFrames = new Map();
+  let cancelledFrames = 0;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    scheduledFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    if (scheduledFrames.delete(id)) {
+      cancelledFrames += 1;
+    }
+  };
+  function flushOneFrame() {
+    const entries = [...scheduledFrames.entries()];
+    scheduledFrames.clear();
+    for (const [, cb] of entries) cb(Date.now());
+  }
+
+  let sendOpts = null;
+  let sendDeferred = null;
+  let fetchCount = 0;
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async () => {
+      fetchCount += 1;
+      return [];
+    },
+    clearClassroomChat: async () => ({ deleted: 0 }),
+    sendClassroomChatMessage: (opts) => {
+      sendOpts = opts;
+      return new Promise((resolve, reject) => {
+        sendDeferred = { resolve, reject };
+      });
+    },
+  };
+
+  let parseCount = 0;
+  let panelRenderCount = 0;
+  globalThis.__chatPerfSpy = {
+    onParse() {
+      parseCount += 1;
+    },
+    onPanelRender() {
+      panelRenderCount += 1;
+    },
+  };
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  const configured = { deepseek: true };
+
+  let parentRenders = 0;
+  const statusHistory = [];
+  let setEnabledExternally = null;
+
+  function SimulatedHome() {
+    parentRenders += 1;
+    const [enabled, setEnabled] = React.useState(false);
+    const [chatStatus, setChatStatus] = React.useState({
+      sending: false,
+      hasError: false,
+    });
+    const onOpenSettings = React.useCallback(() => {}, []);
+    const onStatusChange = React.useCallback((next) => {
+      statusHistory.push(next);
+      setChatStatus((prev) =>
+        prev.sending === next.sending && prev.hasError === next.hasError
+          ? prev
+          : next,
+      );
+    }, []);
+    React.useEffect(() => {
+      setEnabledExternally = setEnabled;
+    }, []);
+
+    return React.createElement(
+      "div",
+      { "data-sending": String(chatStatus.sending), "data-error": String(chatStatus.hasError) },
+      React.createElement(LectureChatContainer, {
+        classroomId: "cls-stream",
+        layout: "sidebar",
+        enabled,
+        canChat: true,
+        disabledReason: null,
+        settings,
+        configured,
+        onOpenSettings,
+        onStatusChange,
+      }),
+    );
+  }
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    delete globalThis.__chatPerfSpy;
+    dom.restore();
+  });
+
+  // 1. Initial mount with enabled=false issues 0 GET /chat requests
+  await act(async () => {
+    rootNode.render(React.createElement(SimulatedHome));
+  });
+  assert.equal(fetchCount, 0, "hidden chat tab must issue 0 history fetches");
+
+  // 2. Activating chat tab fetches history once
+  await act(async () => {
+    setEnabledExternally(true);
+  });
+  assert.equal(fetchCount, 1, "opening chat tab must fetch history once");
+
+  // Instrument scrollTop writes on the message list container
+  const listEl = findAll(container, (n) => n.getAttribute?.("role") === "log")[0];
+  assert.ok(listEl, "expected chat log element");
+  let scrollWrites = 0;
+  let scrollTopVal = 0;
+  Object.defineProperty(listEl, "scrollTop", {
+    get() {
+      return scrollTopVal;
+    },
+    set(v) {
+      scrollWrites += 1;
+      scrollTopVal = v;
+    },
+    configurable: true,
+  });
+
+  // 3. Submit a question and stream 500 tokens at 5 tokens per animation frame
+  const textarea = findAll(container, (n) => n.tagName === "TEXTAREA")[0];
+  const form = findAll(container, (n) => n.tagName === "FORM")[0];
+  await act(async () => {
+    getReactProps(textarea).onChange({ target: { value: "请总结核心公式" } });
+  });
+  await act(async () => {
+    getReactProps(form).onSubmit({ preventDefault() {} });
+  });
+  assert.ok(sendOpts, "expected sendClassroomChatMessage to be invoked");
+  assert.equal(statusHistory[statusHistory.length - 1]?.sending, true);
+
+  const parentRendersAfterStart = parentRenders;
+  const parseCountBeforeStream = parseCount;
+  const panelRendersBeforeStream = panelRenderCount;
+  const scrollWritesBeforeStream = scrollWrites;
+
+  let fullContent = "";
+  for (let frame = 0; frame < 100; frame++) {
+    await act(async () => {
+      for (let tIdx = 0; tIdx < 5; tIdx++) {
+        const token = `tok${frame * 5 + tIdx} `;
+        fullContent += token;
+        sendOpts.onProgress({
+          characters: fullContent.length,
+          thinking: false,
+          delta: token,
+        });
+      }
+      flushOneFrame();
+    });
+  }
+
+  // Zero root parent re-renders across all 500 streamed tokens!
+  assert.equal(
+    parentRenders - parentRendersAfterStart,
+    0,
+    "streaming 500 tokens must trigger 0 Home root re-renders",
+  );
+  // At most 100 batched updates instead of 500 (80% reduction)
+  assert.equal(
+    panelRenderCount - panelRendersBeforeStream,
+    100,
+    "500 tokens at 5/frame must render LectureChatPanel 100 times",
+  );
+  assert.equal(
+    parseCount - parseCountBeforeStream,
+    100,
+    "500 tokens at 5/frame must invoke parseSummaryMarkdown 100 times",
+  );
+  assert.equal(
+    scrollWrites - scrollWritesBeforeStream,
+    100,
+    "500 tokens at 5/frame must write scrollTop 100 times",
+  );
+
+  // Switch tab away (enabled=false) mid-stream -> stream is NOT aborted and keeps running
+  await act(async () => {
+    setEnabledExternally(false);
+  });
+  assert.equal(sendOpts.signal.aborted, false, "switching tabs must not abort active stream");
+
+  // Queue one trailing delta without flushing its RAF, then resolve with authoritative server payload
+  const parentRendersBeforeComplete = parentRenders;
+  const finalPayload = fullContent + "FINAL_SERVER_TEXT [01:23]";
+  await act(async () => {
+    sendOpts.onProgress({
+      characters: fullContent.length + 5,
+      thinking: false,
+      delta: "STALE",
+    });
+    assert.equal(scheduledFrames.size, 1, "expected 1 pending RAF before completion");
+    sendDeferred.resolve({
+      userMessage: {
+        id: "u-500",
+        classroom_id: "cls-stream",
+        role: "user",
+        content: "请总结核心公式",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      assistantMessage: {
+        id: "a-500",
+        classroom_id: "cls-stream",
+        role: "assistant",
+        content: finalPayload,
+        created_at: "2026-01-01T00:00:01Z",
+      },
+    });
+  });
+
+  // Pending RAF was cancelled on completion, and Home received exactly 1 final status transition
+  assert.equal(scheduledFrames.size, 0, "pending RAF must be cancelled on completion");
+  assert.ok(cancelledFrames >= 1, "cancelAnimationFrame must be called on completion");
+  assert.equal(
+    parentRenders - parentRendersBeforeComplete,
+    1,
+    "stream completion must trigger exactly 1 Home status transition render",
+  );
+  assert.deepEqual(statusHistory[statusHistory.length - 1], {
+    sending: false,
+    hasError: false,
+  });
+  assert.ok(
+    container.textContent.includes("FINAL_SERVER_TEXT"),
+    "committed assistant message must match complete server payload",
+  );
+
+  // Returning to chat tab (enabled=true) must NOT refetch history for the same classroom
+  await act(async () => {
+    setEnabledExternally(true);
+  });
+  assert.equal(fetchCount, 1, "returning to chat tab must not issue duplicate GET /chat");
+});
+
+test("useClassroomChat cancels scheduled RAF on stop, error, classroom switch, and unmount, and defers history when enabled=false", async (t) => {
+  const dom = createChatFakeDom();
+  const { useClassroomChat } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  let nextFrameId = 1;
+  const scheduledFrames = new Map();
+  let cancelledCount = 0;
+  let lastCallback = null;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    lastCallback = cb;
+    scheduledFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    if (scheduledFrames.delete(id)) {
+      cancelledCount += 1;
+    }
+  };
+
+  let fetchIds = [];
+  let sendOpts = null;
+  let sendDeferred = null;
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async (id) => {
+      fetchIds.push(id);
+      return [];
+    },
+    clearClassroomChat: async () => ({ deleted: 0 }),
+    sendClassroomChatMessage: (opts) => {
+      sendOpts = opts;
+      return new Promise((resolve, reject) => {
+        sendDeferred = { resolve, reject };
+      });
+    },
+  };
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+
+  let latest = null;
+  function Harness({ classroomId, enabled }) {
+    latest = useClassroomChat({
+      classroomId,
+      canChat: true,
+      enabled,
+      settings,
+      configured: { deepseek: true },
+    });
+    return null;
+  }
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    dom.restore();
+  });
+
+  // 1. Switching classrooms while enabled=false issues 0 fetches
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-1", enabled: false }));
+  });
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-2", enabled: false }));
+  });
+  assert.deepEqual(fetchIds, []);
+
+  // 2. Enabling fetches cls-2 once
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-2", enabled: true }));
+  });
+  assert.deepEqual(fetchIds, ["cls-2"]);
+
+  // 3. stop() cancels pending RAF and ignores stale callback
+  let p1;
+  await act(async () => {
+    p1 = latest.send("Q stop");
+  });
+  sendOpts.onProgress({ characters: 5, thinking: false, delta: "stale-stop" });
+  assert.equal(scheduledFrames.size, 1);
+  const staleStopCb = lastCallback;
+  const cancelsBeforeStop = cancelledCount;
+  await act(async () => {
+    latest.stop();
+  });
+  assert.equal(scheduledFrames.size, 0);
+  assert.equal(cancelledCount, cancelsBeforeStop + 1);
+  // Even if stale RAF callback fires anyway, streamingContent must remain empty
+  await act(async () => {
+    staleStopCb(Date.now());
+  });
+  assert.equal(latest.streamingContent, "");
+  assert.equal(latest.sending, false);
+  await act(async () => {
+    const abortErr = new Error("aborted");
+    abortErr.name = "AbortError";
+    sendDeferred.reject(abortErr);
+    assert.equal(await p1, "aborted");
+  });
+
+  // 4. Stream error cancels pending RAF
+  let p2;
+  await act(async () => {
+    p2 = latest.send("Q err");
+  });
+  sendOpts.onProgress({ characters: 5, thinking: false, delta: "stale-err" });
+  assert.equal(scheduledFrames.size, 1);
+  const cancelsBeforeErr = cancelledCount;
+  await act(async () => {
+    sendDeferred.reject(new Error("network boom"));
+    assert.equal(await p2, "failed");
+  });
+  assert.equal(scheduledFrames.size, 0);
+  assert.equal(cancelledCount, cancelsBeforeErr + 1);
+  assert.equal(latest.streamingContent, "");
+  assert.ok(latest.error);
+
+  // 5. Classroom switch cancels pending RAF
+  let p3;
+  await act(async () => {
+    p3 = latest.send("Q switch");
+  });
+  sendOpts.onProgress({ characters: 5, thinking: false, delta: "stale-switch" });
+  assert.equal(scheduledFrames.size, 1);
+  const cancelsBeforeSwitch = cancelledCount;
+  await act(async () => {
+    rootNode.render(React.createElement(Harness, { classroomId: "cls-3", enabled: false }));
+  });
+  assert.equal(scheduledFrames.size, 0);
+  assert.equal(cancelledCount, cancelsBeforeSwitch + 1);
+  assert.deepEqual(fetchIds, ["cls-2"], "switching to cls-3 with enabled=false must not fetch");
+  await act(async () => {
+    const abortErr = new Error("aborted");
+    abortErr.name = "AbortError";
+    sendDeferred.reject(abortErr);
+    assert.equal(await p3, "aborted");
+  });
+
+  // 6. Unmount cancels pending RAF
+  await act(async () => {
+    latest.send("Q unmount");
+  });
+  sendOpts.onProgress({ characters: 5, thinking: false, delta: "stale-unmount" });
+  assert.equal(scheduledFrames.size, 1);
+  const cancelsBeforeUnmount = cancelledCount;
+  await act(async () => {
+    rootNode.unmount();
+  });
+  assert.equal(scheduledFrames.size, 0);
+  assert.equal(cancelledCount, cancelsBeforeUnmount + 1);
+});
+
+test("LectureChatPanel scopes activeTimestampMs per historical assistant message (2 renders across click + clear for 10 messages)", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatPanel } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  const rendersByContent = new Map();
+  let totalMdRenders = 0;
+  globalThis.__chatPerfSpy = {
+    onSummaryMarkdownRender(content) {
+      totalMdRenders += 1;
+      rendersByContent.set(content, (rendersByContent.get(content) ?? 0) + 1);
+    },
+  };
+
+  const messages = Array.from({ length: 10 }, (_, idx) => {
+    const mm = String(idx + 1).padStart(2, "0");
+    return {
+      id: `a-${idx}`,
+      classroom_id: "cls-ts",
+      role: "assistant",
+      content: `第 ${idx + 1} 条历史回答，参见 [${mm}:00]。`,
+      created_at: "2026-01-01T00:00:00Z",
+    };
+  });
+
+  const onSend = () => "sent";
+  const onStop = () => {};
+  const onClear = () => {};
+  const onTimestampClick = () => {};
+  const onOpenSettings = () => {};
+
+  const baseProps = {
+    classroomId: "cls-ts",
+    messages,
+    loadingHistory: false,
+    sending: false,
+    clearing: false,
+    pendingQuestion: null,
+    streamingContent: "",
+    thinking: false,
+    disabled: false,
+    disabledReason: null,
+    error: null,
+    missingKeyPrompt: false,
+    activeTimestampMs: null,
+    onSend,
+    onStop,
+    onClear,
+    onTimestampClick,
+    onOpenSettings,
+  };
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfSpy;
+    dom.restore();
+  });
+
+  await act(async () => {
+    rootNode.render(React.createElement(LectureChatPanel, baseProps));
+  });
+  assert.equal(totalMdRenders, 10, "initial mount renders all 10 assistant messages once");
+
+  // Click [03:00] (180_000ms) -> only message #3 re-renders (1 render instead of 10)
+  const rendersBeforeClick = totalMdRenders;
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        activeTimestampMs: 3 * 60 * 1000,
+      }),
+    );
+  });
+  assert.equal(
+    totalMdRenders - rendersBeforeClick,
+    1,
+    "highlighting [03:00] must re-render only the 1 message containing [03:00]",
+  );
+
+  // 3.5s auto-clear (activeTimestampMs -> null) -> only message #3 re-renders (1 render instead of 10)
+  const rendersBeforeClear = totalMdRenders;
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        activeTimestampMs: null,
+      }),
+    );
+  });
+  assert.equal(
+    totalMdRenders - rendersBeforeClear,
+    1,
+    "clearing activeTimestampMs must re-render only the 1 previously active message",
+  );
+  assert.equal(
+    totalMdRenders - rendersBeforeClick,
+    2,
+    "click + auto-clear across 10 historical assistant messages must total 2 renders",
+  );
+
+  // Streaming a new reply must trigger 0 re-renders of the 10 historical assistant messages
+  const historicalBeforeStream = new Map(rendersByContent);
+  for (let i = 1; i <= 5; i++) {
+    await act(async () => {
+      rootNode.render(
+        React.createElement(LectureChatPanel, {
+          ...baseProps,
+          sending: true,
+          pendingQuestion: "新问题",
+          streamingContent: `流式内容 ${i}`,
+        }),
+      );
+    });
+  }
+  for (const msg of messages) {
+    assert.equal(
+      rendersByContent.get(msg.content),
+      historicalBeforeStream.get(msg.content),
+      `historical message ${msg.id} must not re-render during streaming`,
+    );
+  }
+
+  // Streaming bubble also scopes activeTimestampMs to timestamps it contains
+  const streamingText = "流式回答提到 [12:00] 的内容。";
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: null,
+      }),
+    );
+  });
+  const streamRendersBeforeUnrelated = rendersByContent.get(streamingText) ?? 0;
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: 3 * 60 * 1000,
+      }),
+    );
+  });
+  assert.equal(
+    rendersByContent.get(streamingText),
+    streamRendersBeforeUnrelated,
+    "streaming bubble must not re-render for an unrelated activeTimestampMs",
+  );
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: 12 * 60 * 1000,
+      }),
+    );
+  });
+  assert.equal(
+    rendersByContent.get(streamingText),
+    streamRendersBeforeUnrelated + 1,
+    "streaming bubble must re-render when activeTimestampMs matches its own citation",
+  );
+});
+
+test("LectureChatPanel defers scroll-to-bottom while hidden (forceMount inactive) and catches up when becoming visible", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatContainer } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  let nextFrameId = 1;
+  const scheduledFrames = new Map();
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    scheduledFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    scheduledFrames.delete(id);
+  };
+  function flushFrames() {
+    const entries = [...scheduledFrames.entries()];
+    scheduledFrames.clear();
+    for (const [, cb] of entries) cb(Date.now());
+  }
+
+  let sendOpts = null;
+  let sendDeferred = null;
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async () => [],
+    clearClassroomChat: async () => ({ deleted: 0 }),
+    sendClassroomChatMessage: (opts) => {
+      sendOpts = opts;
+      return new Promise((resolve, reject) => {
+        sendDeferred = { resolve, reject };
+      });
+    },
+  };
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  const configured = { deepseek: true };
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    dom.restore();
+  });
+
+  const renderWithEnabled = (enabled) =>
+    React.createElement(LectureChatContainer, {
+      classroomId: "cls-scroll",
+      layout: "sidebar",
+      enabled,
+      canChat: true,
+      disabledReason: null,
+      settings,
+      configured,
+      onOpenSettings: () => {},
+    });
+
+  // 1. Mount visible and start a stream
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  const listEl = findAll(container, (n) => n.getAttribute?.("role") === "log")[0];
+  assert.ok(listEl, "expected chat log element");
+  listEl.scrollHeight = 400;
+
+  let scrollWrites = 0;
+  let scrollTopVal = 0;
+  Object.defineProperty(listEl, "scrollTop", {
+    get() {
+      return scrollTopVal;
+    },
+    set(v) {
+      scrollWrites += 1;
+      scrollTopVal = v;
+    },
+    configurable: true,
+  });
+
+  const textarea = findAll(container, (n) => n.tagName === "TEXTAREA")[0];
+  const form = findAll(container, (n) => n.tagName === "FORM")[0];
+  await act(async () => {
+    getReactProps(textarea).onChange({ target: { value: "请总结本堂课" } });
+  });
+  await act(async () => {
+    getReactProps(form).onSubmit({ preventDefault() {} });
+  });
+  await act(async () => {
+    sendOpts.onProgress({ characters: 4, thinking: false, delta: "开始回答" });
+    flushFrames();
+  });
+  assert.equal(scrollTopVal, 400, "visible stream should scroll to bottom");
+
+  // 2. Switch to another tab (display: none -> scrollHeight === 0, enabled=false)
+  listEl.scrollHeight = 0;
+  const writesBeforeHidden = scrollWrites;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(false));
+  });
+
+  // Stream updates and final message commit while hidden must NOT write scrollTop = 0
+  await act(async () => {
+    sendOpts.onProgress({ characters: 8, thinking: false, delta: "继续输出" });
+    flushFrames();
+  });
+  await act(async () => {
+    sendDeferred.resolve({
+      userMessage: {
+        id: "u-scroll",
+        classroom_id: "cls-scroll",
+        role: "user",
+        content: "请总结本堂课",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      assistantMessage: {
+        id: "a-scroll",
+        classroom_id: "cls-scroll",
+        role: "assistant",
+        content: "开始回答继续输出，完整结论。",
+        created_at: "2026-01-01T00:00:01Z",
+      },
+    });
+  });
+  assert.equal(
+    scrollWrites,
+    writesBeforeHidden,
+    "hidden tab updates must skip writing scrollTop = 0",
+  );
+  assert.equal(scrollTopVal, 400);
+
+  // 3. Switch back to chat tab (display restored -> scrollHeight === 900, enabled=true)
+  listEl.scrollHeight = 900;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  assert.equal(
+    scrollTopVal,
+    900,
+    "returning to chat tab must catch up scrollTop to latest bottom",
+  );
+
+  // 4. Switching away and back while idle (no new messages) preserves user scroll position
+  scrollTopVal = 120;
+  const writesBeforeIdleSwitch = scrollWrites;
+  listEl.scrollHeight = 0;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(false));
+  });
+  listEl.scrollHeight = 900;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  assert.equal(
+    scrollWrites,
+    writesBeforeIdleSwitch,
+    "idle tab switch with no new messages must not overwrite user scroll position",
+  );
+  assert.equal(scrollTopVal, 120);
 });
 
 test("useClassroomChat separates historyError, retries via reloadHistory, and cancels stale reloads on retry or classroom switch", async (t) => {
@@ -1928,6 +2972,7 @@ test("LectureChatPanel confirms clear dialog, disables confirm while clearing, r
     return key ? el[key] : null;
   }
 
+  const summaryMarkdownLibUrl = asModule(await compileTs("lib/summary-markdown.ts"));
   const summaryMarkdownStubUrl = asModule(`
     import React from ${JSON.stringify(reactUrl)};
     export function SummaryMarkdown({ content }) {
@@ -1937,97 +2982,12 @@ test("LectureChatPanel confirms clear dialog, disables confirm while clearing, r
   const summaryHookStubUrl = asModule(`
     export const NOTES_SYNC_BLOCKED_CODE = "NOTES_SYNC_BLOCKED";
   `);
-  const alertDialogStubUrl = asModule(`
-    import React, { createContext, useContext } from ${JSON.stringify(reactUrl)};
-    const Ctx = createContext({ open: false, onOpenChange: () => {} });
-    export function AlertDialog({ open = false, onOpenChange = () => {}, children }) {
-      return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
-    }
-    export function AlertDialogTrigger({ asChild, children }) {
-      const { onOpenChange } = useContext(Ctx);
-      if (asChild && React.isValidElement(children)) {
-        const origOnClick = children.props?.onClick;
-        return React.cloneElement(children, {
-          onClick: (e) => {
-            origOnClick?.(e);
-            if (!e?.defaultPrevented) onOpenChange(true);
-          },
-        });
-      }
-      return React.createElement("button", { type: "button", onClick: () => onOpenChange(true) }, children);
-    }
-    export function AlertDialogContent({ children, ...props }) {
-      const { open, onOpenChange } = useContext(Ctx);
-      if (!open) return null;
-      return React.createElement(
-        "div",
-        {
-          role: "alertdialog",
-          "data-slot": "alert-dialog-content",
-          onKeyDown: (e) => {
-            if (e?.key === "Escape") onOpenChange(false);
-          },
-          ...props,
-        },
-        children,
-      );
-    }
-    export function AlertDialogHeader({ children, ...props }) {
-      return React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children);
-    }
-    export function AlertDialogFooter({ children, ...props }) {
-      return React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children);
-    }
-    export function AlertDialogTitle({ children, ...props }) {
-      return React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children);
-    }
-    export function AlertDialogDescription({ children, ...props }) {
-      return React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children);
-    }
-    export function AlertDialogCancel({ children, onClick, disabled, ...props }) {
-      const { onOpenChange } = useContext(Ctx);
-      return React.createElement(
-        "button",
-        {
-          type: "button",
-          "data-slot": "alert-dialog-cancel",
-          disabled,
-          onClick: (e) => {
-            onClick?.(e);
-            if (!e?.defaultPrevented) onOpenChange(false);
-          },
-          ...props,
-        },
-        children,
-      );
-    }
-    export function AlertDialogAction({ children, onClick, disabled, ...props }) {
-      const { onOpenChange } = useContext(Ctx);
-      return React.createElement(
-        "button",
-        {
-          type: "button",
-          "data-slot": "alert-dialog-action",
-          disabled,
-          onClick: (e) => {
-            onClick?.(e);
-            if (!e?.defaultPrevented) onOpenChange(false);
-          },
-          ...props,
-        },
-        children,
-      );
-    }
-  `);
-  const buttonStubUrl = asModule(`
-    export function buttonVariants({ variant = "default" } = {}) {
-      return "btn-" + variant;
-    }
-  `);
+  const { alertDialogStubUrl, buttonStubUrl } = createAlertDialogAndButtonStubs();
   const panelSource = (await readFile(path.join(root, "components/lecture-chat-panel.tsx"), "utf8"))
     .replace(/^"use client";\s*/m, "")
     .replaceAll('"react"', JSON.stringify(reactUrl))
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
+    .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(summaryMarkdownLibUrl)}`)
     .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMarkdownStubUrl)}`)
     .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
     .replace('from "@/components/ui/alert-dialog"', `from ${JSON.stringify(alertDialogStubUrl)}`)
@@ -2215,6 +3175,125 @@ test("LectureChatPanel confirms clear dialog, disables confirm while clearing, r
   assert.equal(openNotesCalls, 1);
 });
 
+test("LectureChatContainer forwards historyError retry, status dot transitions, and awaits clear confirmation", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatContainer } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  let fetchAttempt = 0;
+  let clearDeferred = null;
+  const statusHistory = [];
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async (id) => {
+      fetchAttempt += 1;
+      if (fetchAttempt === 1) {
+        throw new Error("历史接口暂时不可用");
+      }
+      return [
+        { id: "m1", classroom_id: id, role: "user", content: "什么是正则化？", created_at: "2026-01-01T00:00:00Z" },
+      ];
+    },
+    clearClassroomChat: () =>
+      new Promise((resolve) => {
+        clearDeferred = resolve;
+      }),
+    sendClassroomChatMessage: async () => {
+      throw new Error("not used");
+    },
+  };
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    dom.restore();
+  });
+
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatContainer, {
+        classroomId: "cls-container-recovery",
+        layout: "record",
+        enabled: true,
+        canChat: true,
+        disabledReason: null,
+        settings,
+        configured: { deepseek: true },
+        onOpenSettings: () => {},
+        onStatusChange: (status) => statusHistory.push(status),
+      }),
+    );
+  });
+
+  // 1. Initial history failure surfaces inline recovery card and reports hasError=true
+  assert.deepEqual(statusHistory[statusHistory.length - 1], {
+    sending: false,
+    hasError: true,
+  });
+  const retryBtn = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-retry-btn"))[0];
+  assert.ok(retryBtn, "Expected retry button in LectureChatContainer");
+
+  // 2. Clicking retry recovers messages and clears hasError
+  await act(async () => {
+    getReactProps(retryBtn).onClick();
+  });
+  assert.deepEqual(statusHistory[statusHistory.length - 1], {
+    sending: false,
+    hasError: false,
+  });
+  assert.ok(container.textContent.includes("什么是正则化？"));
+
+  // 3. Confirming clear awaits clearClassroomChat before closing the dialog
+  const clearBtn = findAll(container, (n) => (n.getAttribute?.("class") || "").includes("lecture-chat-clear-btn"))[0];
+  await act(async () => {
+    getReactProps(clearBtn).onClick({ defaultPrevented: false });
+  });
+  const getDialog = () =>
+    findAll(container, (n) => n.getAttribute?.("role") === "alertdialog")[0];
+  const getConfirmBtn = () =>
+    findAll(container, (n) => n.getAttribute?.("data-slot") === "alert-dialog-action")[0];
+  assert.ok(getDialog(), "Expected clear confirmation dialog to open");
+
+  await act(async () => {
+    let prevented = false;
+    getReactProps(getConfirmBtn()).onClick({
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  });
+  assert.ok(getDialog(), "Dialog must remain open while clearClassroomChat is in flight");
+  assert.equal(getConfirmBtn().disabled, true);
+
+  await act(async () => {
+    clearDeferred({ deleted: 1 });
+  });
+  assert.equal(getDialog(), undefined, "Dialog must close once clearClassroomChat resolves");
+});
+
 test("Archive detail page wires onOpenNotes to smoothly scroll to notes section and focus its textarea", async (t) => {
   const { fakeDoc, restore } = createChatFakeDom();
   const prevLocalStorage = globalThis.localStorage;
@@ -2273,8 +3352,8 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
       return React.createElement("div", { className: "notes-editor-stub" }, React.createElement("textarea", { defaultValue: value }));
     }
   `);
-  const lectureChatPanelCaptureUrl = asModule(`
-    export function LectureChatPanel(props) {
+  const lectureChatContainerCaptureUrl = asModule(`
+    export function LectureChatContainer(props) {
       globalThis.__archiveChatPropsSink(props);
       return null;
     }
@@ -2339,28 +3418,6 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
         hasKey: true,
         start: async () => {},
         stop() {},
-      };
-    }
-  `);
-  const chatHookShimUrl = asModule(`
-    export function useClassroomChat() {
-      return {
-        messages: [],
-        loadingHistory: false,
-        historyError: { message: "历史记录读取失败" },
-        sending: false,
-        clearing: false,
-        pendingQuestion: null,
-        streamingContent: "",
-        thinking: false,
-        error: { code: "NOTES_SYNC_BLOCKED", message: "未能同步个人笔记" },
-        missingKeyPrompt: false,
-        hasKey: true,
-        send: async () => "failed",
-        stop() {},
-        clear: async () => {},
-        reloadHistory: async () => {},
-        clearError() {},
       };
     }
   `);
@@ -2480,11 +3537,10 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
       ['"@/components/summary-card"', JSON.stringify(asModule("export function SummaryCard() { return null; }"))],
       ['"@/lib/summary-markdown"', JSON.stringify(summaryMarkdownLibUrl)],
       ['"@/components/summary-panel-actions"', JSON.stringify(asModule("export function SummaryActionControls() { return null; }"))],
-      ['"@/components/lecture-chat-panel"', JSON.stringify(lectureChatPanelCaptureUrl)],
+      ['"@/components/lecture-chat-container"', JSON.stringify(lectureChatContainerCaptureUrl)],
       ['"@/components/transcript-search-bar"', JSON.stringify(asModule("export function TranscriptSearchBar() { return null; }"))],
       ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
       ['"@/hooks/use-classroom-summary"', JSON.stringify(summaryHookShimUrl)],
-      ['"@/hooks/use-classroom-chat"', JSON.stringify(chatHookShimUrl)],
       ['"@/hooks/use-segment-editor"', JSON.stringify(segmentEditorShimUrl)],
       ['"@/lib/segment-edit"', JSON.stringify(segmentEditLibShimUrl)],
       ['"@/hooks/use-classroom"', JSON.stringify(useClassroomShimUrl)],
@@ -2521,16 +3577,15 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
     await new Promise((r) => setTimeout(r, 10));
   });
 
-  assert.ok(capturedChatProps, "Expected LectureChatPanel to be rendered on archive detail page");
-  assert.equal(capturedChatProps.historyError?.message, "历史记录读取失败");
-  assert.equal(typeof capturedChatProps.onRetryHistory, "function");
+  assert.ok(capturedChatProps, "Expected LectureChatContainer to be rendered on archive detail page");
+  assert.equal(capturedChatProps.enabled, true);
+  assert.equal(capturedChatProps.canChat, true);
   assert.equal(typeof capturedChatProps.onOpenNotes, "function");
 
   // Invoke onOpenNotes and verify smooth scroll on notes section + focus on notes textarea
   await act(async () => {
     capturedChatProps.onOpenNotes();
   });
-
   function findAll(node, predicate, out = []) {
     if (predicate(node)) out.push(node);
     for (const child of node.childNodes || []) findAll(child, predicate, out);

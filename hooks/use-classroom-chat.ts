@@ -63,6 +63,7 @@ export type ChatSendOutcome = "sent" | "failed" | "aborted";
 export interface UseClassroomChatOptions {
   classroomId: string | null | undefined;
   canChat: boolean;
+  enabled?: boolean;
   settings: SummarySettingsInput;
   configured: { deepseek: boolean };
   onBeforeSend?: () => Promise<boolean | void> | boolean | void;
@@ -71,6 +72,7 @@ export interface UseClassroomChatOptions {
 export function useClassroomChat({
   classroomId,
   canChat,
+  enabled = true,
   settings,
   configured,
   onBeforeSend,
@@ -81,6 +83,7 @@ export function useClassroomChat({
   );
 
   const historyAbortRef = useRef<AbortController | null>(null);
+  const loadedClassroomIdRef = useRef<string | null>(null);
   const sendAbortRef = useRef<AbortController | null>(null);
   const clearAbortRef = useRef<AbortController | null>(null);
   const historyRunIdRef = useRef(0);
@@ -89,10 +92,59 @@ export function useClassroomChat({
   const sendingRef = useRef(false);
   const clearingRef = useRef(false);
   const onBeforeSendRef = useRef(onBeforeSend);
+  const pendingDeltaRef = useRef("");
+  const pendingThinkingRef = useRef<boolean | null>(null);
+  const frameIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     onBeforeSendRef.current = onBeforeSend;
   }, [onBeforeSend]);
+
+  const cancelScheduledStreamFlush = useCallback(() => {
+    if (frameIdRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frameIdRef.current);
+      } else {
+        clearTimeout(frameIdRef.current);
+      }
+      frameIdRef.current = null;
+    }
+    pendingDeltaRef.current = "";
+    pendingThinkingRef.current = null;
+  }, []);
+
+  const flushBufferedStreamProgress = useCallback(
+    (expectedRunId: number, expectedClassroomId: string) => {
+      frameIdRef.current = null;
+      const delta = pendingDeltaRef.current;
+      const thinking = pendingThinkingRef.current;
+      pendingDeltaRef.current = "";
+      pendingThinkingRef.current = null;
+      if (expectedRunId !== runIdRef.current) return;
+      if (!delta && thinking === null) return;
+      setState((prev) => {
+        if (prev.classroomId !== expectedClassroomId || !prev.sending) {
+          return prev;
+        }
+        const nextContent = delta
+          ? prev.streamingContent + delta
+          : prev.streamingContent;
+        const nextThinking = thinking !== null ? thinking : prev.thinking;
+        if (
+          prev.thinking === nextThinking &&
+          nextContent === prev.streamingContent
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          thinking: nextThinking,
+          streamingContent: nextContent,
+        };
+      });
+    },
+    [],
+  );
 
   const hasKey = hasConfiguredSummaryKey(settings, configured);
   const active =
@@ -100,6 +152,7 @@ export function useClassroomChat({
 
   const reloadHistory = useCallback(async () => {
     if (!normalizedId) {
+      loadedClassroomIdRef.current = null;
       setState(emptyChatState(null));
       return;
     }
@@ -109,6 +162,7 @@ export function useClassroomChat({
       historyAbortRef.current = null;
     }
 
+    loadedClassroomIdRef.current = normalizedId;
     const historyRunId = ++historyRunIdRef.current;
     const controller = new AbortController();
     historyAbortRef.current = controller;
@@ -147,6 +201,9 @@ export function useClassroomChat({
       ) {
         return;
       }
+      if (loadedClassroomIdRef.current === normalizedId) {
+        loadedClassroomIdRef.current = null;
+      }
       setState((prev) =>
         prev.classroomId === normalizedId
           ? {
@@ -163,28 +220,41 @@ export function useClassroomChat({
     }
   }, [normalizedId]);
 
-  // Load persisted chat history whenever classroomId changes.
+  // Reset state and abort in-flight work whenever classroomId changes or on unmount.
   useEffect(() => {
-    if (!normalizedId) {
-      setState(emptyChatState(null));
-    } else {
-      setState({
-        ...emptyChatState(normalizedId),
-        loadingHistory: true,
-      });
-      void reloadHistory();
-    }
+    loadedClassroomIdRef.current = null;
+    cancelScheduledStreamFlush();
+    setState((prev) => {
+      if (
+        prev.classroomId === normalizedId &&
+        prev.messages.length === 0 &&
+        !prev.loadingHistory &&
+        prev.historyError === null &&
+        !prev.sending &&
+        !prev.clearing &&
+        prev.pendingQuestion === null &&
+        prev.streamingContent === "" &&
+        !prev.thinking &&
+        prev.error === null &&
+        !prev.missingKeyPrompt
+      ) {
+        return prev;
+      }
+      return emptyChatState(normalizedId);
+    });
 
     return () => {
+      loadedClassroomIdRef.current = null;
+      cancelScheduledStreamFlush();
       historyRunIdRef.current += 1;
-      if (historyAbortRef.current) {
-        historyAbortRef.current.abort();
-        historyAbortRef.current = null;
-      }
       runIdRef.current += 1;
       clearRunIdRef.current += 1;
       sendingRef.current = false;
       clearingRef.current = false;
+      if (historyAbortRef.current) {
+        historyAbortRef.current.abort();
+        historyAbortRef.current = null;
+      }
       if (sendAbortRef.current) {
         sendAbortRef.current.abort();
         sendAbortRef.current = null;
@@ -194,9 +264,17 @@ export function useClassroomChat({
         clearAbortRef.current = null;
       }
     };
-  }, [normalizedId, reloadHistory]);
+  }, [normalizedId, cancelScheduledStreamFlush]);
+
+  // Lazily load persisted chat history once enabled for the current classroomId.
+  useEffect(() => {
+    if (!normalizedId || !enabled) return;
+    if (loadedClassroomIdRef.current === normalizedId) return;
+    void reloadHistory();
+  }, [normalizedId, enabled, reloadHistory]);
 
   const stop = useCallback(() => {
+    cancelScheduledStreamFlush();
     runIdRef.current += 1;
     sendingRef.current = false;
     if (sendAbortRef.current) {
@@ -214,7 +292,7 @@ export function useClassroomChat({
           }
         : prev,
     );
-  }, [normalizedId]);
+  }, [normalizedId, cancelScheduledStreamFlush]);
 
   const send = useCallback(
     async (
@@ -255,6 +333,7 @@ export function useClassroomChat({
       const controller = new AbortController();
       sendAbortRef.current = controller;
       sendingRef.current = true;
+      cancelScheduledStreamFlush();
 
       setState((prev) =>
         prev.classroomId === normalizedId
@@ -324,25 +403,24 @@ export function useClassroomChat({
           signal: controller.signal,
           onProgress: (event) => {
             if (controller.signal.aborted || runId !== runIdRef.current) return;
-            setState((prev) => {
-              if (prev.classroomId !== normalizedId) return prev;
-              const nextContent = event.delta
-                ? prev.streamingContent + event.delta
-                : prev.streamingContent;
-              if (
-                prev.thinking === event.thinking &&
-                nextContent === prev.streamingContent
-              ) {
-                return prev;
-              }
-              return {
-                ...prev,
-                thinking: event.thinking,
-                streamingContent: nextContent,
-              };
-            });
+            if (event.delta) {
+              pendingDeltaRef.current += event.delta;
+            }
+            pendingThinkingRef.current = event.thinking;
+            if (frameIdRef.current === null) {
+              const schedule =
+                typeof requestAnimationFrame === "function"
+                  ? requestAnimationFrame
+                  : (cb: FrameRequestCallback) =>
+                      setTimeout(() => cb(Date.now()), 16) as unknown as number;
+              frameIdRef.current = schedule(() => {
+                flushBufferedStreamProgress(runId, normalizedId);
+              });
+            }
           },
         });
+
+        cancelScheduledStreamFlush();
 
         if (controller.signal.aborted || runId !== runIdRef.current) {
           return "aborted";
@@ -371,6 +449,7 @@ export function useClassroomChat({
         });
         return "sent";
       } catch (err) {
+        cancelScheduledStreamFlush();
         if (
           controller.signal.aborted ||
           runId !== runIdRef.current ||
@@ -393,12 +472,22 @@ export function useClassroomChat({
         return "failed";
       } finally {
         if (runId === runIdRef.current) {
+          cancelScheduledStreamFlush();
           sendAbortRef.current = null;
           sendingRef.current = false;
         }
       }
     },
-    [normalizedId, canChat, active.sending, active.clearing, settings, configured],
+    [
+      normalizedId,
+      canChat,
+      active.sending,
+      active.clearing,
+      settings,
+      configured,
+      cancelScheduledStreamFlush,
+      flushBufferedStreamProgress,
+    ],
   );
 
   const clear = useCallback(async () => {

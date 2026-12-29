@@ -55,12 +55,27 @@ export type LoadedClassroomAudio = {
 };
 
 export type AudioWriteResult =
-  | { ok: true; totalBytes: number; chunkIndex: number; sessionIndex?: number }
+  | {
+      ok: true;
+      totalBytes: number;
+      chunkIndex: number;
+      sessionIndex?: number;
+      audioStartMs?: number;
+    }
   | {
       ok: false;
-      reason: "quota" | "limit" | "unsupported" | "error";
+      reason: "quota" | "limit" | "unsupported" | "conflict" | "error";
       message: string;
     };
+
+export type AudioMetadataReadResult =
+  | { ok: true; meta: ClassroomAudioMeta | null }
+  | { ok: false; reason: "unsupported" | "error"; message: string };
+
+export type LiveAudioSessionHandle = {
+  classroomId: string;
+  sessionToken: string;
+};
 
 export type AppendLiveChunkSegmentRange = {
   timelineStartMs: number;
@@ -71,7 +86,10 @@ export type AppendLiveChunkSegmentRange = {
 
 export type AppendLiveChunkInput = {
   classroomId: string;
-  sessionIndex: number;
+  /** Optional when `sessionToken` is provided (allocated atomically on first chunk). */
+  sessionIndex?: number;
+  /** Store-issued live session token from `openLiveSession(classroomId)`. */
+  sessionToken?: string;
   blob: Blob;
   mimeType: string;
   timelineStartMs: number;
@@ -94,6 +112,8 @@ export type SaveMediaBlobInput = {
 };
 
 export interface ClassroomAudioStore {
+  openLiveSession?(classroomId: string): LiveAudioSessionHandle;
+  closeLiveSession?(handle: LiveAudioSessionHandle): void;
   appendLiveChunk(input: AppendLiveChunkInput): Promise<AudioWriteResult>;
   saveMediaBlob(input: SaveMediaBlobInput): Promise<AudioWriteResult>;
   updateSessionDuration?(
@@ -101,6 +121,7 @@ export interface ClassroomAudioStore {
     sessionIndex: number,
     durationMs: number,
   ): Promise<void>;
+  readAudioMetadata?(classroomId: string): Promise<AudioMetadataReadResult>;
   getAudioMetadata(classroomId: string): Promise<ClassroomAudioMeta | null>;
   getClassroomAudio(classroomId: string): Promise<LoadedClassroomAudio | null>;
   deleteClassroomAudio(classroomId: string): Promise<void>;
@@ -139,6 +160,410 @@ function toWriteFailure(error: unknown): AudioWriteResult {
   return { ok: false, reason: "error", message: msg };
 }
 
+function toMetadataReadFailure(error: unknown): AudioMetadataReadResult {
+  const msg =
+    error instanceof Error && error.message
+      ? error.message
+      : "本地音频元数据读取失败，转写与笔记不受影响。";
+  return { ok: false, reason: "error", message: msg };
+}
+
+const UNSUPPORTED_STORAGE_MESSAGE =
+  "当前浏览器环境不支持本地 IndexedDB 音频存储。";
+const SESSION_CONFLICT_MESSAGE =
+  "本地录音会话状态已变更或存在冲突，为避免覆盖已有录音已停止本地保存（转写与笔记不受影响）。";
+
+type AllocatedLiveSession = {
+  sessionIndex: number;
+  audioStartMs: number;
+  audioShiftMs: number;
+};
+
+type LiveSessionRecord = {
+  classroomId: string;
+  sessionToken: string;
+  allocated: AllocatedLiveSession | null;
+  closed: boolean;
+};
+
+function createLiveSessionRegistry() {
+  let seq = 0;
+  const sessionsByToken = new Map<string, LiveSessionRecord>();
+  const ownerTokenByClassroomSession = new Map<string, Map<number, string>>();
+
+  const getClassroomOwners = (classroomId: string) => {
+    let map = ownerTokenByClassroomSession.get(classroomId);
+    if (!map) {
+      map = new Map<number, string>();
+      ownerTokenByClassroomSession.set(classroomId, map);
+    }
+    return map;
+  };
+
+  return {
+    open(classroomId: string): LiveAudioSessionHandle {
+      seq += 1;
+      const sessionToken = `live-${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 8)}`;
+      sessionsByToken.set(sessionToken, {
+        classroomId,
+        sessionToken,
+        allocated: null,
+        closed: false,
+      });
+      return { classroomId, sessionToken };
+    },
+    get(sessionToken: string): LiveSessionRecord | undefined {
+      return sessionsByToken.get(sessionToken);
+    },
+    getOwnerToken(classroomId: string, sessionIndex: number): string | undefined {
+      return ownerTokenByClassroomSession.get(classroomId)?.get(sessionIndex);
+    },
+    commitAllocation(
+      record: LiveSessionRecord,
+      allocated: AllocatedLiveSession,
+    ) {
+      record.allocated = allocated;
+      getClassroomOwners(record.classroomId).set(
+        allocated.sessionIndex,
+        record.sessionToken,
+      );
+    },
+    close(handle: LiveAudioSessionHandle) {
+      const record = sessionsByToken.get(handle.sessionToken);
+      if (record && record.classroomId === handle.classroomId) {
+        record.closed = true;
+        sessionsByToken.delete(handle.sessionToken);
+      }
+    },
+    invalidateClassroom(classroomId: string) {
+      for (const [token, record] of sessionsByToken.entries()) {
+        if (record.classroomId === classroomId) {
+          record.closed = true;
+          sessionsByToken.delete(token);
+        }
+      }
+      ownerTokenByClassroomSession.delete(classroomId);
+    },
+    clearAll() {
+      for (const record of sessionsByToken.values()) {
+        record.closed = true;
+      }
+      sessionsByToken.clear();
+      ownerTokenByClassroomSession.clear();
+    },
+  };
+}
+
+type ResolvedLiveChunkWrite =
+  | {
+      ok: true;
+      sessionIndex: number;
+      audioStartMs: number;
+      priorSegments?: readonly AppendLiveChunkSegmentRange[];
+      sessionBaseAudioStartMs: number;
+      pendingAllocation?: {
+        record: LiveSessionRecord;
+        allocated: AllocatedLiveSession;
+      };
+    }
+  | {
+      ok: false;
+      reason: "conflict";
+      message: string;
+    };
+
+function maxSessionIndex(segments: readonly AudioTimelineSegment[]): number {
+  return segments.reduce((max, s) => Math.max(max, s.sessionIndex), -1);
+}
+
+function callerBaseAudioStartMs(input: AppendLiveChunkInput): number {
+  let base = Math.max(0, Math.round(input.audioStartMs));
+  for (const seg of input.priorSegments ?? []) {
+    if (Math.max(0, Math.round(seg.durationMs)) <= 0) continue;
+    const segStart = Math.max(0, Math.round(seg.audioStartMs));
+    if (segStart < base) base = segStart;
+  }
+  return base;
+}
+
+function shiftLiveChunkSegments(
+  input: AppendLiveChunkInput,
+  audioShiftMs: number,
+): {
+  audioStartMs: number;
+  priorSegments?: readonly AppendLiveChunkSegmentRange[];
+} {
+  const shiftedAudioStartMs = Math.max(
+    0,
+    Math.round(input.audioStartMs + audioShiftMs),
+  );
+  if (!input.priorSegments?.length) {
+    return { audioStartMs: shiftedAudioStartMs };
+  }
+  const shiftedPrior = input.priorSegments.map((seg) => ({
+    ...seg,
+    audioStartMs: Math.max(0, Math.round(seg.audioStartMs + audioShiftMs)),
+  }));
+  return {
+    audioStartMs: shiftedAudioStartMs,
+    priorSegments: shiftedPrior,
+  };
+}
+
+function resolveLiveChunkWrite(
+  registry: ReturnType<typeof createLiveSessionRegistry>,
+  existing: ClassroomAudioMeta | undefined,
+  input: AppendLiveChunkInput,
+): ResolvedLiveChunkWrite {
+  const existingSegments = existing?.timelineSegments ?? [];
+  const existingMaxSession = maxSessionIndex(existingSegments);
+  const existingDurationMs = existing
+    ? computeMetaDurationMs(existingSegments, existing.durationMs)
+    : 0;
+
+  if (input.sessionToken !== undefined) {
+    const record = registry.get(input.sessionToken);
+    if (!record || record.closed || record.classroomId !== input.classroomId) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+
+    if (!record.allocated) {
+      const allocatedSessionIndex = existing ? existingMaxSession + 1 : 0;
+      const allocatedAudioStartMs = existingDurationMs;
+      const audioShiftMs = allocatedAudioStartMs - callerBaseAudioStartMs(input);
+      const shifted = shiftLiveChunkSegments(input, audioShiftMs);
+      return {
+        ok: true,
+        sessionIndex: allocatedSessionIndex,
+        audioStartMs: shifted.audioStartMs,
+        priorSegments: shifted.priorSegments,
+        sessionBaseAudioStartMs: allocatedAudioStartMs,
+        pendingAllocation: {
+          record,
+          allocated: {
+            sessionIndex: allocatedSessionIndex,
+            audioStartMs: allocatedAudioStartMs,
+            audioShiftMs,
+          },
+        },
+      };
+    }
+
+    const bound = record.allocated;
+    if (
+      input.sessionIndex !== undefined &&
+      input.sessionIndex !== bound.sessionIndex
+    ) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    if (!existing || existingMaxSession !== bound.sessionIndex) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    const shifted = shiftLiveChunkSegments(input, bound.audioShiftMs);
+    return {
+      ok: true,
+      sessionIndex: bound.sessionIndex,
+      audioStartMs: shifted.audioStartMs,
+      priorSegments: shifted.priorSegments,
+      sessionBaseAudioStartMs: bound.audioStartMs,
+    };
+  }
+
+  // Legacy/direct caller without a store-issued sessionToken.
+  const targetSessionIndex = input.sessionIndex ?? 0;
+  if (!Number.isInteger(targetSessionIndex) || targetSessionIndex < 0) {
+    return {
+      ok: false,
+      reason: "conflict",
+      message: SESSION_CONFLICT_MESSAGE,
+    };
+  }
+
+  const incomingTimelineStartMs = Math.max(0, Math.round(input.timelineStartMs));
+  const incomingAudioStartMs = Math.max(0, Math.round(input.audioStartMs));
+  const incomingDurationMs = Math.max(0, Math.round(input.durationMs));
+
+  if (!existing || existingSegments.length === 0) {
+    if (targetSessionIndex !== 0) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    return {
+      ok: true,
+      sessionIndex: 0,
+      audioStartMs: incomingAudioStartMs,
+      priorSegments: input.priorSegments,
+      sessionBaseAudioStartMs: callerBaseAudioStartMs(input),
+    };
+  }
+
+  if (targetSessionIndex < existingMaxSession) {
+    return {
+      ok: false,
+      reason: "conflict",
+      message: SESSION_CONFLICT_MESSAGE,
+    };
+  }
+
+  if (targetSessionIndex === existingMaxSession) {
+    // Reject if a store-issued live session owns this sessionIndex.
+    if (registry.getOwnerToken(input.classroomId, targetSessionIndex)) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    if (existing.source !== "live") {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    const lastSeg = existingSegments[existingSegments.length - 1];
+    const lastAudioEndMs =
+      Math.max(0, lastSeg.audioStartMs) + Math.max(0, lastSeg.durationMs);
+    const lastTimelineEndMs = Math.max(
+      lastSeg.timelineEndMs,
+      lastSeg.timelineStartMs + Math.max(0, lastSeg.durationMs),
+    );
+    const extendsLastSegment =
+      lastSeg.sessionIndex === targetSessionIndex &&
+      lastSeg.timelineStartMs === incomingTimelineStartMs &&
+      lastSeg.audioStartMs === incomingAudioStartMs &&
+      incomingDurationMs >= lastSeg.durationMs &&
+      (!input.priorSegments || input.priorSegments.length === 0);
+    const appendsAfterLastSegment =
+      lastSeg.sessionIndex === targetSessionIndex &&
+      incomingAudioStartMs >= lastAudioEndMs &&
+      incomingTimelineStartMs >= lastTimelineEndMs &&
+      (input.priorSegments ?? []).every(
+        (seg) => Math.max(0, Math.round(seg.audioStartMs)) >= lastSeg.audioStartMs,
+      );
+    if (!extendsLastSegment && !appendsAfterLastSegment) {
+      return {
+        ok: false,
+        reason: "conflict",
+        message: SESSION_CONFLICT_MESSAGE,
+      };
+    }
+    return {
+      ok: true,
+      sessionIndex: targetSessionIndex,
+      audioStartMs: incomingAudioStartMs,
+      priorSegments: input.priorSegments,
+      sessionBaseAudioStartMs: lastSeg.audioStartMs,
+    };
+  }
+
+  // targetSessionIndex > existingMaxSession: starting a newer session directly.
+  if (callerBaseAudioStartMs(input) < existingDurationMs) {
+    return {
+      ok: false,
+      reason: "conflict",
+      message: SESSION_CONFLICT_MESSAGE,
+    };
+  }
+  return {
+    ok: true,
+    sessionIndex: targetSessionIndex,
+    audioStartMs: incomingAudioStartMs,
+    priorSegments: input.priorSegments,
+    sessionBaseAudioStartMs: callerBaseAudioStartMs(input),
+  };
+}
+
+export async function readAudioMetadataWithRetry(
+  store: Pick<ClassroomAudioStore, "getAudioMetadata" | "readAudioMetadata">,
+  classroomId: string,
+  options?: {
+    maxAttempts?: number;
+    retryDelayMs?: number;
+    shouldCancel?: () => boolean;
+    signal?: AbortSignal;
+    sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<AudioMetadataReadResult> {
+  const maxAttempts = Math.max(1, Math.round(options?.maxAttempts ?? 3));
+  const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 50);
+  const signal = options?.signal;
+  const isCancelled = () => Boolean(signal?.aborted || options?.shouldCancel?.());
+  const sleep =
+    options?.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        if (isCancelled()) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        signal?.addEventListener("abort", finish, { once: true });
+      }));
+
+  let lastResult: AudioMetadataReadResult = {
+    ok: false,
+    reason: "error",
+    message: "本地音频元数据读取失败，转写与笔记不受影响。",
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (isCancelled()) {
+      return lastResult;
+    }
+    let result: AudioMetadataReadResult;
+    if (typeof store.readAudioMetadata === "function") {
+      try {
+        result = await store.readAudioMetadata(classroomId);
+      } catch (err) {
+        result = toMetadataReadFailure(err);
+      }
+    } else {
+      try {
+        const meta = await store.getAudioMetadata(classroomId);
+        result = { ok: true, meta };
+      } catch (err) {
+        result = toMetadataReadFailure(err);
+      }
+    }
+    if (result.ok || result.reason === "unsupported") {
+      return result;
+    }
+    lastResult = result;
+    if (attempt >= maxAttempts || isCancelled()) {
+      return lastResult;
+    }
+    const delayMs = retryDelayMs * attempt;
+    if (delayMs > 0) {
+      await sleep(delayMs);
+    }
+  }
+  return lastResult;
+}
+
 function mergeTimelineSegment(
   existing: readonly AudioTimelineSegment[],
   incoming: AudioTimelineSegment,
@@ -167,11 +592,15 @@ function mergeTimelineSegment(
 function mergeLiveChunkTimelineSegments(
   existing: readonly AudioTimelineSegment[],
   input: AppendLiveChunkInput,
+  resolved: Pick<
+    Extract<ResolvedLiveChunkWrite, { ok: true }>,
+    "sessionIndex" | "audioStartMs" | "priorSegments"
+  >,
   chunkIndex: number,
   mimeType: string,
 ): AudioTimelineSegment[] {
   let timelineSegments = [...existing];
-  const prior = input.priorSegments ?? [];
+  const prior = resolved.priorSegments ?? [];
   for (const seg of prior) {
     const durationMs = Math.max(0, Math.round(seg.durationMs));
     if (durationMs <= 0) continue;
@@ -185,7 +614,7 @@ function mergeLiveChunkTimelineSegments(
       timelineEndMs,
       audioStartMs: Math.max(0, Math.round(seg.audioStartMs)),
       durationMs,
-      sessionIndex: input.sessionIndex,
+      sessionIndex: resolved.sessionIndex,
       mimeType,
       startChunkIndex: chunkIndex,
       endChunkIndex: chunkIndex,
@@ -196,9 +625,9 @@ function mergeLiveChunkTimelineSegments(
     timelineSegments = mergeTimelineSegment(timelineSegments, {
       timelineStartMs: Math.max(0, Math.round(input.timelineStartMs)),
       timelineEndMs: Math.max(0, Math.round(input.timelineEndMs)),
-      audioStartMs: Math.max(0, Math.round(input.audioStartMs)),
+      audioStartMs: Math.max(0, Math.round(resolved.audioStartMs)),
       durationMs: incomingDurationMs,
-      sessionIndex: input.sessionIndex,
+      sessionIndex: resolved.sessionIndex,
       mimeType,
       startChunkIndex: chunkIndex,
       endChunkIndex: chunkIndex,
@@ -401,6 +830,7 @@ export function createClassroomAudioStore(options?: {
   const maxBytes = options?.maxBytes ?? MAX_AUDIO_STORE_BYTES;
   let dbPromise: Promise<IDBDatabase> | null = null;
   let closed = false;
+  const liveSessions = createLiveSessionRegistry();
 
   const invalidateDbPromise = (target: Promise<IDBDatabase> | null) => {
     if (target && dbPromise === target) {
@@ -461,7 +891,47 @@ export function createClassroomAudioStore(options?: {
     return onUnavailable();
   }
 
-  return {
+  const readMetadataStrictFromDb = async (
+    classroomId: string,
+  ): Promise<AudioMetadataReadResult> => {
+    try {
+      return await withDb<AudioMetadataReadResult>(
+        async (db) => {
+          const tx = db.transaction(META_STORE, "readonly");
+          const meta = (await requestToPromise(
+            tx.objectStore(META_STORE).get(classroomId),
+          )) as ClassroomAudioMeta | undefined;
+          await transactionDone(tx);
+          return { ok: true, meta: meta ?? null };
+        },
+        () => ({
+          ok: false,
+          reason: "unsupported",
+          message: UNSUPPORTED_STORAGE_MESSAGE,
+        }),
+        { throwOnFactoryError: true },
+      );
+    } catch (err) {
+      return toMetadataReadFailure(err);
+    }
+  };
+
+  const defaultGetAudioMetadata = async (
+    classroomId: string,
+  ): Promise<ClassroomAudioMeta | null> => {
+    const result = await readMetadataStrictFromDb(classroomId);
+    return result.ok ? result.meta : null;
+  };
+
+  const store: ClassroomAudioStore = {
+    openLiveSession(classroomId) {
+      return liveSessions.open(classroomId);
+    },
+
+    closeLiveSession(handle) {
+      liveSessions.close(handle);
+    },
+
     async appendLiveChunk(input) {
       if (!input.blob || input.blob.size === 0) {
         return { ok: true, totalBytes: 0, chunkIndex: 0 };
@@ -475,6 +945,16 @@ export function createClassroomAudioStore(options?: {
             const existing = (await requestToPromise(
               metaStore.get(input.classroomId),
             )) as ClassroomAudioMeta | undefined;
+
+            const resolved = resolveLiveChunkWrite(
+              liveSessions,
+              existing,
+              input,
+            );
+            if (!resolved.ok) {
+              tx.abort();
+              return resolved;
+            }
 
             const prevBytes = existing?.totalBytes ?? 0;
             const nextBytes = prevBytes + input.blob.size;
@@ -492,7 +972,7 @@ export function createClassroomAudioStore(options?: {
             const chunkRecord: AudioChunkRecord = {
               classroomId: input.classroomId,
               chunkIndex,
-              sessionIndex: input.sessionIndex,
+              sessionIndex: resolved.sessionIndex,
               blob: input.blob,
               byteLength: input.blob.size,
               createdAt: now,
@@ -503,6 +983,7 @@ export function createClassroomAudioStore(options?: {
             const timelineSegments = mergeLiveChunkTimelineSegments(
               existing?.timelineSegments ?? [],
               input,
+              resolved,
               chunkIndex,
               resolvedMime,
             );
@@ -520,12 +1001,24 @@ export function createClassroomAudioStore(options?: {
             };
             metaStore.put(nextMeta);
             await transactionDone(tx);
-            return { ok: true, totalBytes: nextBytes, chunkIndex };
+            if (resolved.pendingAllocation) {
+              liveSessions.commitAllocation(
+                resolved.pendingAllocation.record,
+                resolved.pendingAllocation.allocated,
+              );
+            }
+            return {
+              ok: true,
+              totalBytes: nextBytes,
+              chunkIndex,
+              sessionIndex: resolved.sessionIndex,
+              audioStartMs: resolved.sessionBaseAudioStartMs,
+            };
           },
           () => ({
             ok: false,
             reason: "unsupported",
-            message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+            message: UNSUPPORTED_STORAGE_MESSAGE,
           }),
         );
       } catch (err) {
@@ -666,6 +1159,7 @@ export function createClassroomAudioStore(options?: {
               updatedAt: now,
             } satisfies ClassroomAudioMeta);
             await transactionDone(tx);
+            liveSessions.invalidateClassroom(input.classroomId);
             return {
               ok: true,
               totalBytes: input.blob.size,
@@ -716,23 +1210,19 @@ export function createClassroomAudioStore(options?: {
       }
     },
 
-    async getAudioMetadata(classroomId) {
-      try {
-        return await withDb<ClassroomAudioMeta | null>(
-          async (db) => {
-            const tx = db.transaction(META_STORE, "readonly");
-            const meta = (await requestToPromise(
-              tx.objectStore(META_STORE).get(classroomId),
-            )) as ClassroomAudioMeta | undefined;
-            await transactionDone(tx);
-            return meta ?? null;
-          },
-          () => null,
-        );
-      } catch {
-        return null;
+    async readAudioMetadata(classroomId) {
+      if (this.getAudioMetadata !== defaultGetAudioMetadata) {
+        try {
+          const meta = await this.getAudioMetadata(classroomId);
+          return { ok: true, meta };
+        } catch (err) {
+          return toMetadataReadFailure(err);
+        }
       }
+      return readMetadataStrictFromDb(classroomId);
     },
+
+    getAudioMetadata: defaultGetAudioMetadata,
 
     async getClassroomAudio(classroomId) {
       try {
@@ -773,6 +1263,7 @@ export function createClassroomAudioStore(options?: {
           metaStore.delete(classroomId);
           await deleteAllChunksForClassroom(chunksStore, classroomId);
           await transactionDone(tx);
+          liveSessions.invalidateClassroom(classroomId);
         },
         () => undefined,
         { throwOnFactoryError: true },
@@ -781,6 +1272,7 @@ export function createClassroomAudioStore(options?: {
 
     close() {
       closed = true;
+      liveSessions.clearAll();
       if (dbPromise) {
         const pending = dbPromise;
         dbPromise = null;
@@ -790,6 +1282,7 @@ export function createClassroomAudioStore(options?: {
       }
     },
   };
+  return store;
 }
 
 /**
@@ -804,6 +1297,7 @@ export function createMemoryAudioStore(options?: {
   const quotaLimitBytes = options?.quotaLimitBytes ?? Number.POSITIVE_INFINITY;
   const metas = new Map<string, ClassroomAudioMeta>();
   const chunksByClassroom = new Map<string, AudioChunkRecord[]>();
+  const liveSessions = createLiveSessionRegistry();
 
   const totalStoredBytes = () => {
     let sum = 0;
@@ -812,11 +1306,23 @@ export function createMemoryAudioStore(options?: {
   };
 
   return {
+    openLiveSession(classroomId) {
+      return liveSessions.open(classroomId);
+    },
+
+    closeLiveSession(handle) {
+      liveSessions.close(handle);
+    },
+
     async appendLiveChunk(input) {
       if (!input.blob || input.blob.size === 0) {
         return { ok: true, totalBytes: 0, chunkIndex: 0 };
       }
       const existing = metas.get(input.classroomId);
+      const resolved = resolveLiveChunkWrite(liveSessions, existing, input);
+      if (!resolved.ok) {
+        return resolved;
+      }
       const prevBytes = existing?.totalBytes ?? 0;
       const nextBytes = prevBytes + input.blob.size;
       if (nextBytes > maxBytes) {
@@ -837,7 +1343,7 @@ export function createMemoryAudioStore(options?: {
       list.push({
         classroomId: input.classroomId,
         chunkIndex,
-        sessionIndex: input.sessionIndex,
+        sessionIndex: resolved.sessionIndex,
         blob: input.blob,
         byteLength: input.blob.size,
         createdAt: now,
@@ -848,6 +1354,7 @@ export function createMemoryAudioStore(options?: {
       const timelineSegments = mergeLiveChunkTimelineSegments(
         existing?.timelineSegments ?? [],
         input,
+        resolved,
         chunkIndex,
         resolvedMime,
       );
@@ -863,7 +1370,19 @@ export function createMemoryAudioStore(options?: {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       });
-      return { ok: true, totalBytes: nextBytes, chunkIndex };
+      if (resolved.pendingAllocation) {
+        liveSessions.commitAllocation(
+          resolved.pendingAllocation.record,
+          resolved.pendingAllocation.allocated,
+        );
+      }
+      return {
+        ok: true,
+        totalBytes: nextBytes,
+        chunkIndex,
+        sessionIndex: resolved.sessionIndex,
+        audioStartMs: resolved.sessionBaseAudioStartMs,
+      };
     },
 
     async saveMediaBlob(input) {
@@ -986,6 +1505,7 @@ export function createMemoryAudioStore(options?: {
         createdAt: now,
         updatedAt: now,
       });
+      liveSessions.invalidateClassroom(input.classroomId);
       return {
         ok: true,
         totalBytes: input.blob.size,
@@ -1009,6 +1529,15 @@ export function createMemoryAudioStore(options?: {
       }
     },
 
+    async readAudioMetadata(classroomId) {
+      try {
+        const meta = await this.getAudioMetadata(classroomId);
+        return { ok: true, meta };
+      } catch (err) {
+        return toMetadataReadFailure(err);
+      }
+    },
+
     async getAudioMetadata(classroomId) {
       return metas.get(classroomId) ?? null;
     },
@@ -1026,9 +1555,12 @@ export function createMemoryAudioStore(options?: {
     async deleteClassroomAudio(classroomId) {
       metas.delete(classroomId);
       chunksByClassroom.delete(classroomId);
+      liveSessions.invalidateClassroom(classroomId);
     },
 
-    close() {},
+    close() {
+      liveSessions.clearAll();
+    },
   };
 }
 
