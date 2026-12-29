@@ -51,7 +51,7 @@ export const LectureChatContainer = memo(function LectureChatContainer({
     onBeforeSend,
   });
 
-  const hasError = chat.error !== null;
+  const hasError = chat.error !== null || chat.historyError !== null;
   const onStatusChangeRef = useRef(onStatusChange);
   const lastStatusRef = useRef<LectureChatStatus | null>(null);
 
@@ -79,10 +79,12 @@ export const LectureChatContainer = memo(function LectureChatContainer({
     };
   }, []);
 
-  const { clear } = chat;
-  const handleClear = useCallback(() => {
-    void clear();
-  }, [clear]);
+  const { clear, reloadHistory } = chat;
+  const handleClear = useCallback(() => clear(), [clear]);
+  const handleRetryHistory = useCallback(
+    () => reloadHistory(),
+    [reloadHistory],
+  );
 
   return (
     <LectureChatPanel
@@ -91,6 +93,7 @@ export const LectureChatContainer = memo(function LectureChatContainer({
       visible={enabled}
       messages={chat.messages}
       loadingHistory={chat.loadingHistory}
+      historyError={chat.historyError}
       sending={chat.sending}
       clearing={chat.clearing}
       pendingQuestion={chat.pendingQuestion}
@@ -104,6 +107,7 @@ export const LectureChatContainer = memo(function LectureChatContainer({
       onSend={chat.send}
       onStop={chat.stop}
       onClear={handleClear}
+      onRetryHistory={handleRetryHistory}
       onTimestampClick={onTimestampClick}
       onOpenSettings={onOpenSettings}
       onOpenNotes={onOpenNotes}

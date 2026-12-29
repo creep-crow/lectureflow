@@ -54,6 +54,7 @@ const {
   clampSegmentOffset,
   drainSaves,
   flushSegmentBatch,
+  quarantineQueuedSegment,
 } = await import(saveQueueUrl);
 
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
@@ -5892,6 +5893,370 @@ test("SegmentJournal reconnects closed IDB handle on putPendingBookmark, ackPend
   assert.equal(fakeIdb.openCount, opensAfterClose);
 });
 
+test("deleteQuarantined honors optional expectedSourceVersion guard in both IndexedDB and memory fallback modes", async () => {
+  const blockedIdb = {
+    open() {
+      throw new Error("SecurityError: IndexedDB is disabled");
+    },
+  };
+
+  for (const [mode, createJournal] of [
+    ["indexeddb", () => createSegmentJournal(createFakeIndexedDB())],
+    ["memory", () => createSegmentJournal(blockedIdb)],
+  ]) {
+    const journal = createJournal();
+    const classroomId = `cls-del-guard-${mode}`;
+    const segId = "seg-guard-1";
+    const key = journalKey(classroomId, segId);
+
+    // 1. Quarantine v1 (stores sourceVersion: 1)
+    await journal.putPending({
+      key,
+      classroomId,
+      segment: { id: segId, offset_ms: 1000, english: "Draft v1", chinese: "" },
+      version: 1,
+      seq: 1,
+      updatedAt: 100,
+    });
+    const movedV1 = await journal.quarantinePending(
+      {
+        key,
+        classroomId,
+        segment: {
+          id: segId,
+          offset_ms: 1000,
+          english: "Draft v1",
+          chinese: "",
+        },
+        status: 422,
+        reason: "v1 invalid",
+        quarantinedAt: 110,
+      },
+      1,
+    );
+    assert.equal(movedV1, true, `${mode}: v1 should quarantine`);
+
+    // Mismatched expectedSourceVersion must NOT delete v1
+    await journal.deleteQuarantined(classroomId, segId, 2);
+    let rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: mismatched expectedSourceVersion must preserve row`,
+    );
+    assert.equal(rows[0].sourceVersion, 1);
+
+    // Matching expectedSourceVersion deletes v1
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: matching expectedSourceVersion must delete row`,
+    );
+
+    // 2. Newer quarantine v2 must survive stale deleteQuarantined(..., 1)
+    await journal.putPending({
+      key,
+      classroomId,
+      segment: {
+        id: segId,
+        offset_ms: 1000,
+        english: "Draft v2",
+        chinese: "版本二",
+      },
+      version: 2,
+      seq: 2,
+      updatedAt: 200,
+    });
+    const movedV2 = await journal.quarantinePending(
+      {
+        key,
+        classroomId,
+        segment: {
+          id: segId,
+          offset_ms: 1000,
+          english: "Draft v2",
+          chinese: "版本二",
+        },
+        status: 422,
+        reason: "v2 invalid",
+        quarantinedAt: 210,
+      },
+      2,
+    );
+    assert.equal(movedV2, true, `${mode}: v2 should quarantine`);
+
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: stale expectedSourceVersion=1 must not delete sourceVersion=2`,
+    );
+    assert.equal(rows[0].sourceVersion, 2);
+    assert.equal(rows[0].segment.english, "Draft v2");
+
+    // 3. Omitting expectedSourceVersion deletes unconditionally
+    await journal.deleteQuarantined(classroomId, segId);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: omitted expectedSourceVersion must delete unconditionally`,
+    );
+
+    // 4. Legacy quarantine row with sourceVersion === undefined is preserved when
+    // expectedSourceVersion is specified, and deleted when omitted.
+    await journal.putQuarantined({
+      key,
+      classroomId,
+      segment: {
+        id: segId,
+        offset_ms: 1000,
+        english: "Legacy without sourceVersion",
+        chinese: "",
+      },
+      status: 422,
+      reason: "legacy quarantine",
+      quarantinedAt: 300,
+    });
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: legacy row with sourceVersion === undefined must be preserved when expectedSourceVersion is specified`,
+    );
+    assert.equal(rows[0].sourceVersion, undefined);
+
+    await journal.deleteQuarantined(classroomId, segId);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: legacy row must be deleted when expectedSourceVersion is omitted`,
+    );
+
+    journal.close();
+  }
+});
+
+test("Concurrent enqueue during in-flight quarantinePending removes superseded quarantine, skips UI alert, and lets v2 save cleanly", async () => {
+  const fakeIdb = createFakeIndexedDB();
+  const journal = createSegmentJournal(fakeIdb);
+  const classroomId = "cls-race-superseded";
+  const segId = "seg-race-1";
+
+  const v1Seg = {
+    id: segId,
+    offset_ms: 1000,
+    english: "Stale v1 bad payload",
+    chinese: "",
+  };
+  const v2Seg = {
+    id: segId,
+    offset_ms: 1000,
+    english: "Fresh v2 valid payload",
+    chinese: "版本二译文",
+  };
+
+  const queue = new Map();
+  let quarantinedUI = [];
+  let syncQueueCalls = 0;
+
+  const enqueue = (cid, segment, version, seq) => {
+    const k = journalKey(cid, segment.id);
+    queue.set(segment.id, { classroomId: cid, segment, version, seq });
+    if (quarantinedUI.some((q) => q.key === k)) {
+      quarantinedUI = quarantinedUI.filter((q) => q.key !== k);
+      void journal.deleteQuarantined(cid, segment.id).catch(() => undefined);
+    }
+    syncQueueCalls += 1;
+    void journal
+      .putPending({
+        key: k,
+        classroomId: cid,
+        segment,
+        version,
+        seq,
+        updatedAt: Date.now(),
+      })
+      .catch(() => undefined);
+  };
+
+  enqueue(classroomId, v1Seg, 1, 1);
+  // Ensure v1 putPending settles before flush starts
+  await journal.listAllPending();
+
+  // Wrap quarantinePending so we can deterministically trigger enqueue(v2)
+  // while journal.quarantinePending(v1) is in flight (after IDB write finishes,
+  // before onQuarantine resumes).
+  let releaseQuarantinePending;
+  const quarantineInFlight = new Promise((resolve) => {
+    releaseQuarantinePending = resolve;
+  });
+  let markQuarantineEntered;
+  const quarantineEntered = new Promise((resolve) => {
+    markQuarantineEntered = resolve;
+  });
+
+  const wrappedJournal = {
+    ...journal,
+    quarantinePending: async (entry, expectedVersion) => {
+      const moved = await journal.quarantinePending(entry, expectedVersion);
+      markQuarantineEntered();
+      await quarantineInFlight;
+      return moved;
+    },
+  };
+
+  // Exercise the shared production helper directly
+  const makeOnQuarantine = (activeJournal, onWarn) => (
+    item,
+    statusCode,
+    reason,
+  ) =>
+    quarantineQueuedSegment({
+      queue,
+      item,
+      statusCode,
+      reason,
+      key: journalKey(item.classroomId, item.segment.id),
+      quarantinePending: (entry, expectedVersion) =>
+        activeJournal.quarantinePending(entry, expectedVersion),
+      deleteQuarantined: (cid, segmentId, expectedVersion) =>
+        activeJournal.deleteQuarantined(cid, segmentId, expectedVersion),
+      onCommitted: (entry) => {
+        quarantinedUI = [
+          ...quarantinedUI.filter((q) => q.key !== entry.key),
+          entry,
+        ];
+      },
+      onSyncQueue: () => {
+        syncQueueCalls += 1;
+      },
+      onCleanupError: onWarn,
+    });
+
+  const savedOnServer = [];
+  const flush1Promise = flushSegmentBatch({
+    queue,
+    postBatch: async (_cid, batch) => {
+      if (batch.some((s) => s.english === v1Seg.english)) {
+        throw new ApiError(422, "Invalid v1 payload");
+      }
+      savedOnServer.push(...batch);
+    },
+    onAck: async (item) => {
+      await journal.ackPending(item.classroomId, item.segment.id, item.version);
+      if (queue.get(item.segment.id)?.version === item.version) {
+        queue.delete(item.segment.id);
+      }
+    },
+    onQuarantine: makeOnQuarantine(wrappedJournal),
+  });
+
+  // Wait until v1 is quarantined in IDB, then enqueue v2 before onQuarantine resumes
+  await quarantineEntered;
+  enqueue(classroomId, v2Seg, 2, 1);
+  releaseQuarantinePending();
+
+  const flush1 = await flush1Promise;
+  assert.equal(flush1.ok, true);
+  assert.equal(flush1.quarantinedCount, 0);
+  assert.equal(flush1.pauseSync, false);
+  assert.equal(quarantinedUI.length, 0);
+  assert.equal(queue.get(segId)?.version, 2);
+  assert.deepEqual(await journal.listAllQuarantined(), []);
+
+  // Second flush saves v2 cleanly
+  const flush2 = await flushSegmentBatch({
+    queue,
+    postBatch: async (_cid, batch) => {
+      savedOnServer.push(...batch);
+    },
+    onAck: async (item) => {
+      await journal.ackPending(item.classroomId, item.segment.id, item.version);
+      if (queue.get(item.segment.id)?.version === item.version) {
+        queue.delete(item.segment.id);
+      }
+    },
+    onQuarantine: makeOnQuarantine(journal),
+  });
+
+  assert.equal(flush2.ok, true);
+  assert.equal(flush2.quarantinedCount, 0);
+  assert.equal(queue.size, 0);
+  assert.equal(quarantinedUI.length, 0);
+  assert.deepEqual(await journal.listAllPending(), []);
+  assert.deepEqual(await journal.listAllQuarantined(), []);
+  assert.deepEqual(
+    savedOnServer.map((s) => [s.id, s.english, s.chinese]),
+    [[segId, v2Seg.english, v2Seg.chinese]],
+  );
+
+  // Edge case: if deleteQuarantined throws during superseded cleanup,
+  // log warning, keep stale entry out of UI state, and still return "superseded".
+  const warnings = [];
+  const segId2 = "seg-race-2";
+  queue.set(segId2, {
+    classroomId,
+    segment: { id: segId2, offset_ms: 2000, english: "Old v1", chinese: "" },
+    version: 1,
+    seq: 2,
+  });
+  const throwingJournal = {
+    quarantinePending: async () => {
+      // Simulate concurrent classroom switch / newer version arriving during await
+      queue.set(segId2, {
+        classroomId: "cls-other",
+        segment: {
+          id: segId2,
+          offset_ms: 2000,
+          english: "Other classroom",
+          chinese: "",
+        },
+        version: 1,
+        seq: 3,
+      });
+      return true;
+    },
+    deleteQuarantined: async () => {
+      throw new Error("Simulated IDB delete failure");
+    },
+  };
+  const syncBefore = syncQueueCalls;
+  const onQ = makeOnQuarantine(throwingJournal, (err) => warnings.push(err));
+  const outcome = await onQ(
+    {
+      classroomId,
+      segment: { id: segId2, offset_ms: 2000, english: "Old v1", chinese: "" },
+      version: 1,
+      seq: 2,
+    },
+    400,
+    "Bad request",
+  );
+  assert.equal(outcome, "superseded");
+  assert.equal(warnings.length, 1);
+  assert.equal(quarantinedUI.length, 0);
+  assert.equal(syncQueueCalls, syncBefore + 1);
+  assert.equal(queue.get(segId2)?.classroomId, "cls-other");
+
+  // Source wiring check on hooks/use-classroom.ts
+  const hookSource = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    hookSource,
+    /onQuarantine:\s*\(item,\s*statusCode,\s*reason\)\s*=>\s*quarantineQueuedSegment\(\{/,
+  );
+
+  journal.close();
+});
+
 test("SegmentJournal recovers from transient AbortError in listAllPending and backfills dirty pending segments and speaker edits across reload", async () => {
   const fakeIdb = createClosableFakeIndexedDB();
   let now = 10_000;
@@ -6713,6 +7078,79 @@ test("SegmentJournal quarantinePendingForClassroom atomically cleans up pending_
     [],
   );
   reloaded2.close();
+});
+
+test("deleteQuarantined preserves expectedSourceVersion guard across degraded-mode dirty backfill", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 20_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  const classroomId = "cls-quarantine-backfill";
+  const keyMatch = journalKey(classroomId, "seg-match");
+  const keyMismatch = journalKey(classroomId, "seg-mismatch");
+
+  // Pre-fault: quarantine seg-match (v1) and seg-mismatch (v2) durably in IDB
+  await journal.putQuarantined({
+    key: keyMatch,
+    classroomId,
+    segment: { id: "seg-match", offset_ms: 1000, english: "Match v1", chinese: "" },
+    status: 422,
+    reason: "v1 invalid",
+    quarantinedAt: now,
+    sourceVersion: 1,
+  });
+  await journal.putQuarantined({
+    key: keyMismatch,
+    classroomId,
+    segment: { id: "seg-mismatch", offset_ms: 2000, english: "Mismatch v2", chinese: "" },
+    status: 422,
+    reason: "v2 invalid",
+    quarantinedAt: now + 1,
+    sourceVersion: 2,
+  });
+
+  // Trigger degraded mode via transient AbortError
+  const abortErr = new Error("Transient IDB abort");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("quarantine", "getAll", abortErr);
+  await journal.listAllQuarantined();
+  assert.equal(await journal.isDurable(), false);
+
+  // While degraded: delete seg-match with matching expectedSourceVersion=1,
+  // and attempt to delete seg-mismatch with stale expectedSourceVersion=1.
+  await journal.deleteQuarantined(classroomId, "seg-match", 1);
+  await journal.deleteQuarantined(classroomId, "seg-mismatch", 1);
+
+  const degradedRows = await journal.listAllQuarantined();
+  assert.deepEqual(
+    degradedRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+
+  // Advance past cooldown and verify backfill applies only the matching delete to IDB
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  const recoveredRows = await journal.listAllQuarantined();
+  assert.deepEqual(
+    recoveredRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+  assert.equal(recoveredRows[0].sourceVersion, 2);
+
+  // Reopen a fresh journal against the same IDB to prove durable state persisted
+  journal.close();
+  const reloaded = createSegmentJournal(fakeIdb);
+  const reloadedRows = await reloaded.listAllQuarantined();
+  assert.deepEqual(
+    reloadedRows.map((row) => row.segment.id),
+    ["seg-mismatch"],
+  );
+  assert.equal(reloadedRows[0].sourceVersion, 2);
+  reloaded.close();
 });
 
 

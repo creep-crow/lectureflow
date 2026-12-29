@@ -18,11 +18,18 @@ async function compileTs(relativePath) {
 
 const micUrl = asModule(await compileTs("../lib/mic-capture.ts"));
 const providerUsageUrl = asModule(await compileTs("../lib/provider-usage.ts"));
+const semanticTranslationUrl = asModule(
+  await compileTs("../lib/semantic-translation.ts"),
+);
 const geminiLiveCode = (await compileTs("../lib/gemini-live.ts"))
   .replace('from "./mic-capture"', "from " + JSON.stringify(micUrl))
   .replace(
     'from "./provider-usage"',
     "from " + JSON.stringify(providerUsageUrl),
+  )
+  .replace(
+    'from "./semantic-translation"',
+    "from " + JSON.stringify(semanticTranslationUrl),
   );
 const geminiLiveUrl = asModule(geminiLiveCode);
 const { GeminiLive, mergeIncremental } = await import(geminiLiveUrl);
@@ -691,6 +698,7 @@ async function mountUseClassroom({
       return { ok: true, pauseSync: false, quarantinedCount: 0 };
     }
     export function normalizeSegmentForSave(s) { return s; }
+    export async function quarantineQueuedSegment() { return false; }
   `);
 
   const segmentJournalStubUrl = asModule(`
@@ -3201,6 +3209,107 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     mergeIncremental("First sentence.", "25 students arrived."),
     "First sentence. 25 students arrived.",
   );
+});
+
+test("mergeIncremental aligns boundary spacing for leading/trailing decimals, contractions, quotes, thousands commas, and list/reference guards", () => {
+  // Leading decimals keep space after words, attach after digits or opening delimiters
+  assert.equal(mergeIncremental("Use", ".25 mg."), "Use .25 mg.");
+  assert.equal(mergeIncremental("0", ".25"), "0.25");
+  assert.equal(
+    mergeIncremental("Do not exceed 0", ".25 mg."),
+    "Do not exceed 0.25 mg.",
+  );
+  assert.equal(mergeIncremental("(", ".25 mg)"), "(.25 mg)");
+  assert.equal(mergeIncremental("-", ".25"), "-.25");
+  assert.equal(mergeIncremental('"', ".25"), '".25');
+  assert.equal(mergeIncremental("Wait", "..."), "Wait...");
+  assert.equal(mergeIncremental("We say hello", "."), "We say hello.");
+
+  // Trailing decimals join cleanly while preserving spaces after list markers and reference nouns
+  assert.equal(mergeIncremental("0.", "25"), "0.25");
+  assert.equal(
+    mergeIncremental("The value is -0.", "5 units."),
+    "The value is -0.5 units.",
+  );
+  assert.equal(mergeIncremental("Use .", "25 mg."), "Use .25 mg.");
+  assert.equal(mergeIncremental(".", "25"), ".25");
+  assert.equal(mergeIncremental("1.", "25 students"), "1. 25 students");
+  assert.equal(
+    mergeIncremental("See section 2.", "30 minutes later"),
+    "See section 2. 30 minutes later",
+  );
+  assert.equal(
+    mergeIncremental("See Eq. 2.", "30 minutes"),
+    "See Eq. 2. 30 minutes",
+  );
+  assert.equal(
+    mergeIncremental("See Fig. 1.", "2 items"),
+    "See Fig. 1. 2 items",
+  );
+  assert.equal(
+    mergeIncremental("Read chapter 2.", "10 pages left."),
+    "Read chapter 2. 10 pages left.",
+  );
+  assert.equal(
+    mergeIncremental("Finish step 1.", "20 seconds later."),
+    "Finish step 1. 20 seconds later.",
+  );
+  assert.equal(
+    mergeIncremental("First sentence.", "25 students"),
+    "First sentence. 25 students",
+  );
+
+  // Contractions (ASCII and curly apostrophes, pre- and post-apostrophe, n't / n’t)
+  assert.equal(mergeIncremental("do", "n't"), "don't");
+  assert.equal(mergeIncremental("do", "n’t"), "don’t");
+  assert.equal(mergeIncremental("don", "'t"), "don't");
+  assert.equal(mergeIncremental("don", "’t"), "don’t");
+  assert.equal(mergeIncremental("Don’", "t exceed 0.25 mg."), "Don’t exceed 0.25 mg.");
+  assert.equal(mergeIncremental("we", "'re"), "we're");
+  assert.equal(mergeIncremental("I", "'ve"), "I've");
+  assert.equal(mergeIncremental("it", "'ll"), "it'll");
+  assert.equal(mergeIncremental("they", "'d"), "they'd");
+  assert.equal(mergeIncremental("I", "'m"), "I'm");
+  assert.equal(mergeIncremental("Newton", "'s"), "Newton's");
+  assert.equal(
+    mergeIncremental("He said 'hi'", "then left."),
+    "He said 'hi' then left.",
+  );
+
+  // ASCII double-quote parity: opening quotes keep leading space, closing quotes attach
+  assert.equal(mergeIncremental("He said", '"hello"'), 'He said "hello"');
+  assert.equal(mergeIncremental('He said "', "hello"), 'He said "hello');
+  assert.equal(mergeIncremental('He said "hello', '"'), 'He said "hello"');
+  assert.equal(mergeIncremental('He said "hello', '",'), 'He said "hello",');
+  assert.equal(
+    mergeIncremental('He said "hello"', "today."),
+    'He said "hello" today.',
+  );
+  assert.equal(
+    mergeIncremental('Compare "a" and', '"b"'),
+    'Compare "a" and "b"',
+  );
+
+  // Trailing thousands commas join 1-3 digit (or prior ,ddd) prefixes with exactly 3 digits
+  assert.equal(mergeIncremental("1,", "000"), "1,000");
+  assert.equal(
+    mergeIncremental("We observed 1,", "000 samples."),
+    "We observed 1,000 samples.",
+  );
+  assert.equal(mergeIncremental("1,000,", "000"), "1,000,000");
+  assert.equal(mergeIncremental("0,", "000"), "0, 000");
+  assert.equal(
+    mergeIncremental("In 2024,", "100 students"),
+    "In 2024, 100 students",
+  );
+  assert.equal(mergeIncremental("Pick 1,", "2, or 3"), "Pick 1, 2, or 3");
+
+  // Signed numbers and hyphenated suffixes
+  assert.equal(
+    mergeIncremental("The temperature is", "-5 degrees."),
+    "The temperature is -5 degrees.",
+  );
+  assert.equal(mergeIncremental("real", "-time"), "real-time");
 });
 
 test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {
@@ -7801,6 +7910,7 @@ test("useClassroom advances segments_revision on contiguous save/refine writes, 
       }
       return true;
     }
+    export async function quarantineQueuedSegment() { return false; }
   `);
 
   const customFastTranslationUrl = asModule(`

@@ -513,7 +513,18 @@ export interface SegmentJournal {
     classroomId: string,
   ): Promise<PendingBookmarkEntry[]>;
   putQuarantined(entry: QuarantinedSegment): Promise<void>;
-  deleteQuarantined(classroomId: string, segmentId: string): Promise<void>;
+  /**
+   * Removes a quarantined segment record.
+   * When `expectedSourceVersion` is provided, deletion only proceeds if the stored
+   * record has `sourceVersion === expectedSourceVersion` (preserving newer versions
+   * as well as legacy entries with `sourceVersion === undefined`). Omit
+   * `expectedSourceVersion` to delete unconditionally.
+   */
+  deleteQuarantined(
+    classroomId: string,
+    segmentId: string,
+    expectedSourceVersion?: number,
+  ): Promise<void>;
   listAllQuarantined(): Promise<QuarantinedSegment[]>;
   listQuarantinedForClassroom(
     classroomId: string,
@@ -537,7 +548,7 @@ type DirtyPendingBookmarkOp =
 
 type DirtyQuarantineOp =
   | { kind: "put"; classroomId: string }
-  | { kind: "delete"; classroomId: string };
+  | { kind: "delete"; classroomId: string; expectedSourceVersion?: number };
 
 type DirtyClassroomQuarantine = {
   status: number;
@@ -670,9 +681,26 @@ export function createSegmentJournal(
     dirtyQuarantine.set(key, { kind: "put", classroomId });
   };
 
-  const markDirtyQuarantineDelete = (key: string, classroomId: string) => {
+  const markDirtyQuarantineDelete = (
+    key: string,
+    classroomId: string,
+    expectedSourceVersion?: number,
+  ) => {
     if (!canTrackDirty()) return;
-    dirtyQuarantine.set(key, { kind: "delete", classroomId });
+    const existing = dirtyQuarantine.get(key);
+    if (
+      existing?.kind === "delete" &&
+      expectedSourceVersion !== undefined &&
+      (existing.expectedSourceVersion === undefined ||
+        existing.expectedSourceVersion > expectedSourceVersion)
+    ) {
+      return;
+    }
+    dirtyQuarantine.set(key, {
+      kind: "delete",
+      classroomId,
+      expectedSourceVersion,
+    });
   };
 
   const hasDirtyEntries = (classroomId?: string): boolean => {
@@ -1213,8 +1241,21 @@ export function createSegmentJournal(
                 const memEntry = memoryQuarantine.get(key);
                 if (!memEntry) continue;
                 quarantineStore.put(memEntry);
-              } else {
+              } else if (op.expectedSourceVersion === undefined) {
                 quarantineStore.delete(key);
+              } else {
+                const getReq = quarantineStore.get(key);
+                getReq.onsuccess = guard(() => {
+                  const existing = getReq.result as
+                    | QuarantinedSegment
+                    | undefined;
+                  if (
+                    existing &&
+                    existing.sourceVersion === op.expectedSourceVersion
+                  ) {
+                    quarantineStore.delete(key);
+                  }
+                });
               }
             }
           },
@@ -2241,22 +2282,64 @@ export function createSegmentJournal(
       });
     },
 
-    deleteQuarantined(classroomId, segmentId) {
+    deleteQuarantined(classroomId, segmentId, expectedSourceVersion) {
       const key = journalKey(classroomId, segmentId);
       scheduleDirtyBackfill();
       return runSerializedForKey(key, classroomId, async () => {
         await withDbWrite(
           async (db) => {
-            const tx = db.transaction(QUARANTINE_STORE, "readwrite");
-            const done = transactionDone(tx);
-            tx.objectStore(QUARANTINE_STORE).delete(key);
-            await done;
-            memoryQuarantine.delete(key);
-            dirtyQuarantine.delete(key);
+            if (expectedSourceVersion === undefined) {
+              const tx = db.transaction(QUARANTINE_STORE, "readwrite");
+              const done = transactionDone(tx);
+              tx.objectStore(QUARANTINE_STORE).delete(key);
+              await done;
+              memoryQuarantine.delete(key);
+              dirtyQuarantine.delete(key);
+              return;
+            }
+            let deletedInDb = false;
+            await runReadWriteTransaction(db, QUARANTINE_STORE, (tx, guard) => {
+              const store = tx.objectStore(QUARANTINE_STORE);
+              const getReq = store.get(key);
+              getReq.onsuccess = guard(() => {
+                const stored = getReq.result as QuarantinedSegment | undefined;
+                if (stored && stored.sourceVersion === expectedSourceVersion) {
+                  store.delete(key);
+                  deletedInDb = true;
+                }
+              });
+            });
+            const existingMem = memoryQuarantine.get(key);
+            if (
+              existingMem &&
+              existingMem.sourceVersion === expectedSourceVersion
+            ) {
+              memoryQuarantine.delete(key);
+              dirtyQuarantine.delete(key);
+            } else if (deletedInDb && dirtyQuarantine.get(key)?.kind !== "put") {
+              dirtyQuarantine.delete(key);
+            }
           },
           () => {
-            memoryQuarantine.delete(key);
-            markDirtyQuarantineDelete(key, classroomId);
+            if (expectedSourceVersion === undefined) {
+              memoryQuarantine.delete(key);
+              markDirtyQuarantineDelete(key, classroomId);
+              return;
+            }
+            const existingMem = memoryQuarantine.get(key);
+            if (
+              existingMem &&
+              existingMem.sourceVersion !== expectedSourceVersion
+            ) {
+              return;
+            }
+            if (
+              existingMem &&
+              existingMem.sourceVersion === expectedSourceVersion
+            ) {
+              memoryQuarantine.delete(key);
+            }
+            markDirtyQuarantineDelete(key, classroomId, expectedSourceVersion);
           },
         );
       });
