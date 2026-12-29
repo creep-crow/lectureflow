@@ -111,16 +111,16 @@ function isAlreadyRefinedInRows(rows: Segment[], targetId: string): boolean {
   }
   if (targetIndex < 0) return false;
   const target = rows[targetIndex];
-  if (target.translation_group?.length) return true;
-  const anchorIndex = findAnchorIndex(rows, targetIndex);
-  if (anchorIndex < 0 || anchorIndex === targetIndex) return false;
-  const anchor = rows[anchorIndex];
-  return Boolean(
-    anchor.chinese &&
-      anchor.translation_group?.length &&
-      anchor.translation_group[0] === anchor.id &&
-      anchor.translation_group.includes(targetId),
-  );
+  if (target.translation_group?.length && target.chinese.trim()) return true;
+  for (let k = targetIndex - 1; k >= 0; k--) {
+    const candidate = rows[k];
+    if (!candidate.chinese.trim()) continue;
+    const ids = candidate.translation_group;
+    return Boolean(
+      ids?.length && ids[0] === candidate.id && ids.includes(targetId),
+    );
+  }
+  return false;
 }
 
 function nextDisplayUnit(rows: Segment[], targetId: string) {
@@ -1000,6 +1000,12 @@ export class FastTranslator {
                 [item.fragment],
                 [{ ids: [item.fragment.id], translation }],
               ).some((issue) => issue.code !== "untranslated_passthrough"));
+          const preDraftRows = this.callbacks.snapshot();
+          if (isAlreadyRefinedInRows(preDraftRows, item.fragment.id)) {
+            this.pending.delete(item.fragment.id);
+            this.rejectedDrafts.delete(item.fragment.id);
+            return;
+          }
           if (draftFidelityFailed) {
             // Withhold fidelity-rejected drafts from normal saves, UI display, and exports
             // until /api/translate/segments produces a validated translation.
