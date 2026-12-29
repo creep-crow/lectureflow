@@ -1316,6 +1316,7 @@ export function useClassroom() {
       semantic.current = new FastTranslator({
         concurrency: () => poolFor(settingsRef.current).concurrency,
         snapshot: () => segmentsRef.current,
+        glossary: () => settingsRef.current.customVocabulary,
         translate,
         refine,
         onDraft: (fragment, translation) => {

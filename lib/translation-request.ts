@@ -49,6 +49,7 @@ export function createTranslationCallbacks<
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
+    glossary?: string,
   ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
 } {
@@ -56,6 +57,7 @@ export function createTranslationCallbacks<
     path: string,
     payload: Record<string, unknown>,
     stage: TranslationStage,
+    glossaryOverride?: string,
   ) {
     const config = getConfig();
     const { thinking, thinkingControl } = translationStageOptions(
@@ -64,7 +66,9 @@ export function createTranslationCallbacks<
       config.translationThinkingControl,
     );
     const signal = getSignal?.();
-    const glossary = config.customVocabulary?.trim();
+    const glossary = (
+      glossaryOverride !== undefined ? glossaryOverride : config.customVocabulary
+    )?.trim();
     return getPool(config).run((key) =>
       translationApi<T>(
         path,
@@ -92,7 +96,7 @@ export function createTranslationCallbacks<
   }
 
   return {
-    translate: async (fragment, context, lookback) => {
+    translate: async (fragment, context, lookback, glossary) => {
       const result = await requestTranslation<{
         translation: string;
         fidelityPassed?: boolean;
@@ -104,6 +108,7 @@ export function createTranslationCallbacks<
           ...(lookback.length ? { lookback } : {}),
         },
         "draft",
+        glossary,
       );
       return result.fidelityPassed === false
         ? { translation: result.translation, fidelityPassed: false }

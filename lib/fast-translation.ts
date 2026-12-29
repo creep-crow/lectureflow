@@ -274,8 +274,15 @@ export function completedContext(rows: Segment[], beforeId: string) {
   return result.reverse();
 }
 
+// Kept in sync with RETRANSLATE_CONTEXT_BUDGET in lib/segment-edit.ts (server cap: 12000).
+export const DRAFT_CONTEXT_BUDGET = 11000;
+
 /** Collect recent completed bilingual pairs and in-flight English lookback in source order within a shared budget. */
-export function draftContext(rows: Segment[], beforeId: string): DraftContext {
+export function draftContext(
+  rows: Segment[],
+  beforeId: string,
+  glossary?: string,
+): DraftContext {
   let before = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     if (rows[i].id === beforeId) {
@@ -284,6 +291,11 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
     }
   }
   if (before <= 0) return { completed: [], lookback: [] };
+  const trimmedGlossary = glossary?.trim() || "";
+  const glossarySize = trimmedGlossary
+    ? JSON.stringify(trimmedGlossary).length
+    : 0;
+  const budget = Math.max(0, DRAFT_CONTEXT_BUDGET - glossarySize);
   const visited = new Map<string, Segment>();
   const covered = new Set<string>();
   const completed: CompletedTranslation[] = [];
@@ -309,7 +321,7 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
       const english = row.english.trim();
       if (!english) continue;
       const length = JSON.stringify(english).length + 1;
-      if (size + length > 11000 || completed.length + lookback.length === 8)
+      if (size + length > budget || completed.length + lookback.length === 8)
         break;
       lookback.push(english);
       size += length;
@@ -323,7 +335,7 @@ export function draftContext(rows: Segment[], beforeId: string): DraftContext {
         : row.english;
     const item = { english, chinese: row.chinese };
     const length = JSON.stringify(item).length + 1;
-    if (size + length > 11000 || completed.length + lookback.length === 8)
+    if (size + length > budget || completed.length + lookback.length === 8)
       break;
     completed.push(item);
     size += length;
@@ -517,10 +529,12 @@ export type DraftTranslationResult =
 type Callbacks = {
   concurrency: () => number;
   snapshot: () => Segment[];
+  glossary?: () => string | undefined;
   translate: (
     fragment: Fragment,
     context: CompletedTranslation[],
     lookback: string[],
+    glossary?: string,
   ) => Promise<DraftTranslationResult>;
   refine: (window: RefinementWindow) => Promise<TranslationGroup[]>;
   onDraft: (fragment: Fragment, translation: string) => void;
@@ -950,15 +964,18 @@ export class FastTranslator {
       if (item.state !== "queued") continue;
       item.state = "active";
       const attempt = ++item.attempt;
+      const glossary = this.callbacks.glossary?.();
       const { completed, lookback } = draftContext(
         this.callbacks.snapshot(),
         item.fragment.id,
+        glossary,
       );
       // Invocation precedes any segmentation timer, including for unfinished clauses.
       const request = this.callbacks.translate(
         item.fragment,
         completed,
         lookback,
+        glossary,
       );
       const isStale = () =>
         this.disposed ||
