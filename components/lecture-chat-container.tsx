@@ -88,6 +88,7 @@ export const LectureChatContainer = memo(function LectureChatContainer({
     <LectureChatPanel
       classroomId={normalizedClassroomId}
       layout={layout}
+      visible={enabled}
       messages={chat.messages}
       loadingHistory={chat.loadingHistory}
       sending={chat.sending}

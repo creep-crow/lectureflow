@@ -1628,13 +1628,17 @@ test("LectureChatPanel scopes draft by classroomId and does not leak aborted dra
 });
 
 async function compileChatStackWithSpies() {
-  const summaryMarkdownLibSource = await compileTs("lib/summary-markdown.ts");
-  const instrumentedMarkdownLibUrl = asModule(
-    summaryMarkdownLibSource.replace(
-      "const blocks = [];",
-      `globalThis.__chatPerfSpy?.onParse?.();\n  const blocks = [];`,
-    ),
+  const rawSummaryMarkdownLibUrl = asModule(
+    await compileTs("lib/summary-markdown.ts"),
   );
+  const instrumentedMarkdownLibUrl = asModule(`
+    export * from ${JSON.stringify(rawSummaryMarkdownLibUrl)};
+    import { parseSummaryMarkdown as _parseSummaryMarkdown } from ${JSON.stringify(rawSummaryMarkdownLibUrl)};
+    export function parseSummaryMarkdown(content) {
+      globalThis.__chatPerfSpy?.onParse?.();
+      return _parseSummaryMarkdown(content);
+    }
+  `);
   const transcriptSearchUrl = asModule(
     (await compileTs("lib/transcript-search.ts")).replaceAll(
       '"@/lib/summary-markdown"',
@@ -1649,12 +1653,8 @@ async function compileChatStackWithSpies() {
     .replace(/^"use client";\s*/m, "")
     .replaceAll('"react"', JSON.stringify(reactUrl))
     .replaceAll('"@/lib/summary-markdown"', JSON.stringify(instrumentedMarkdownLibUrl))
-    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl))
-    .replace(
-      "const rootRef = useRef<HTMLDivElement>(null);",
-      `globalThis.__chatPerfSpy?.onSummaryMarkdownRender?.(content);\n  const rootRef = useRef<HTMLDivElement>(null);`,
-    );
-  const summaryMdUrl = asModule(
+    .replaceAll('"@/lib/transcript-search"', JSON.stringify(transcriptSearchUrl));
+  const rawSummaryMdUrl = asModule(
     `import React from ${JSON.stringify(reactUrl)};\n` +
       ts.transpileModule(summaryMdSource, {
         compilerOptions: {
@@ -1664,6 +1664,15 @@ async function compileChatStackWithSpies() {
         },
       }).outputText,
   );
+  const summaryMdUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export * from ${JSON.stringify(rawSummaryMdUrl)};
+    import { SummaryMarkdown as _SummaryMarkdown } from ${JSON.stringify(rawSummaryMdUrl)};
+    export const SummaryMarkdown = React.memo(function InstrumentedSummaryMarkdown(props) {
+      globalThis.__chatPerfSpy?.onSummaryMarkdownRender?.(props.content);
+      return React.createElement(_SummaryMarkdown, props);
+    });
+  `);
 
   const mockChatClientUrl = asModule(`
     export function fetchClassroomChat(id, opts) { return globalThis.__chatPerfMock.fetchClassroomChat(id, opts); }
@@ -1706,12 +1715,8 @@ async function compileChatStackWithSpies() {
     .replaceAll('"lucide-react"', JSON.stringify(lucideUrl))
     .replace('from "@/lib/summary-markdown"', `from ${JSON.stringify(instrumentedMarkdownLibUrl)}`)
     .replace('from "./summary-markdown"', `from ${JSON.stringify(summaryMdUrl)}`)
-    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`)
-    .replace(
-      "const normalizedClassroomId = classroomId ?? null;",
-      `globalThis.__chatPerfSpy?.onPanelRender?.();\n  const normalizedClassroomId = classroomId ?? null;`,
-    );
-  const panelUrl = asModule(
+    .replace('from "@/hooks/use-classroom-summary"', `from ${JSON.stringify(summaryHookStubUrl)}`);
+  const rawPanelUrl = asModule(
     `import React from ${JSON.stringify(reactUrl)};\n` +
       ts.transpileModule(panelSource, {
         compilerOptions: {
@@ -1721,6 +1726,15 @@ async function compileChatStackWithSpies() {
         },
       }).outputText,
   );
+  const panelUrl = asModule(`
+    import React from ${JSON.stringify(reactUrl)};
+    export * from ${JSON.stringify(rawPanelUrl)};
+    import { LectureChatPanel as _LectureChatPanel } from ${JSON.stringify(rawPanelUrl)};
+    export const LectureChatPanel = React.memo(function InstrumentedLectureChatPanel(props) {
+      globalThis.__chatPerfSpy?.onPanelRender?.();
+      return React.createElement(_LectureChatPanel, props);
+    });
+  `);
 
   const containerSource = (
     await readFile(path.join(root, "components/lecture-chat-container.tsx"), "utf8")
@@ -2300,5 +2314,229 @@ test("LectureChatPanel scopes activeTimestampMs per historical assistant message
       `historical message ${msg.id} must not re-render during streaming`,
     );
   }
+
+  // Streaming bubble also scopes activeTimestampMs to timestamps it contains
+  const streamingText = "流式回答提到 [12:00] 的内容。";
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: null,
+      }),
+    );
+  });
+  const streamRendersBeforeUnrelated = rendersByContent.get(streamingText) ?? 0;
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: 3 * 60 * 1000,
+      }),
+    );
+  });
+  assert.equal(
+    rendersByContent.get(streamingText),
+    streamRendersBeforeUnrelated,
+    "streaming bubble must not re-render for an unrelated activeTimestampMs",
+  );
+  await act(async () => {
+    rootNode.render(
+      React.createElement(LectureChatPanel, {
+        ...baseProps,
+        sending: true,
+        pendingQuestion: "新问题",
+        streamingContent: streamingText,
+        activeTimestampMs: 12 * 60 * 1000,
+      }),
+    );
+  });
+  assert.equal(
+    rendersByContent.get(streamingText),
+    streamRendersBeforeUnrelated + 1,
+    "streaming bubble must re-render when activeTimestampMs matches its own citation",
+  );
+});
+
+test("LectureChatPanel defers scroll-to-bottom while hidden (forceMount inactive) and catches up when becoming visible", async (t) => {
+  const dom = createChatFakeDom();
+  const { LectureChatContainer } = await compileChatStackWithSpies();
+  const { createRoot } = await import("react-dom/client");
+
+  let nextFrameId = 1;
+  const scheduledFrames = new Map();
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    scheduledFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    scheduledFrames.delete(id);
+  };
+  function flushFrames() {
+    const entries = [...scheduledFrames.entries()];
+    scheduledFrames.clear();
+    for (const [, cb] of entries) cb(Date.now());
+  }
+
+  let sendOpts = null;
+  let sendDeferred = null;
+  globalThis.__chatPerfMock = {
+    fetchClassroomChat: async () => [],
+    clearClassroomChat: async () => ({ deleted: 0 }),
+    sendClassroomChatMessage: (opts) => {
+      sendOpts = opts;
+      return new Promise((resolve, reject) => {
+        sendDeferred = { resolve, reject };
+      });
+    },
+  };
+
+  const settings = {
+    deepseekKey: "sk-test",
+    translationKeys: [],
+    translationUrl: "https://api.deepseek.com",
+    translationProtocol: "deepseek",
+    translationModel: "deepseek-chat",
+    translationThinking: false,
+    translationThinkingControl: false,
+  };
+  const configured = { deepseek: true };
+
+  function findAll(node, predicate, out = []) {
+    if (predicate(node)) out.push(node);
+    for (const child of node.childNodes || []) findAll(child, predicate, out);
+    return out;
+  }
+  function getReactProps(el) {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return key ? el[key] : null;
+  }
+
+  const container = dom.fakeDoc.createElement("div");
+  const rootNode = createRoot(container);
+  t.after(() => {
+    act(() => rootNode.unmount());
+    delete globalThis.__chatPerfMock;
+    dom.restore();
+  });
+
+  const renderWithEnabled = (enabled) =>
+    React.createElement(LectureChatContainer, {
+      classroomId: "cls-scroll",
+      layout: "sidebar",
+      enabled,
+      canChat: true,
+      disabledReason: null,
+      settings,
+      configured,
+      onOpenSettings: () => {},
+    });
+
+  // 1. Mount visible and start a stream
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  const listEl = findAll(container, (n) => n.getAttribute?.("role") === "log")[0];
+  assert.ok(listEl, "expected chat log element");
+  listEl.scrollHeight = 400;
+
+  let scrollWrites = 0;
+  let scrollTopVal = 0;
+  Object.defineProperty(listEl, "scrollTop", {
+    get() {
+      return scrollTopVal;
+    },
+    set(v) {
+      scrollWrites += 1;
+      scrollTopVal = v;
+    },
+    configurable: true,
+  });
+
+  const textarea = findAll(container, (n) => n.tagName === "TEXTAREA")[0];
+  const form = findAll(container, (n) => n.tagName === "FORM")[0];
+  await act(async () => {
+    getReactProps(textarea).onChange({ target: { value: "请总结本堂课" } });
+  });
+  await act(async () => {
+    getReactProps(form).onSubmit({ preventDefault() {} });
+  });
+  await act(async () => {
+    sendOpts.onProgress({ characters: 4, thinking: false, delta: "开始回答" });
+    flushFrames();
+  });
+  assert.equal(scrollTopVal, 400, "visible stream should scroll to bottom");
+
+  // 2. Switch to another tab (display: none -> scrollHeight === 0, enabled=false)
+  listEl.scrollHeight = 0;
+  const writesBeforeHidden = scrollWrites;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(false));
+  });
+
+  // Stream updates and final message commit while hidden must NOT write scrollTop = 0
+  await act(async () => {
+    sendOpts.onProgress({ characters: 8, thinking: false, delta: "继续输出" });
+    flushFrames();
+  });
+  await act(async () => {
+    sendDeferred.resolve({
+      userMessage: {
+        id: "u-scroll",
+        classroom_id: "cls-scroll",
+        role: "user",
+        content: "请总结本堂课",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      assistantMessage: {
+        id: "a-scroll",
+        classroom_id: "cls-scroll",
+        role: "assistant",
+        content: "开始回答继续输出，完整结论。",
+        created_at: "2026-01-01T00:00:01Z",
+      },
+    });
+  });
+  assert.equal(
+    scrollWrites,
+    writesBeforeHidden,
+    "hidden tab updates must skip writing scrollTop = 0",
+  );
+  assert.equal(scrollTopVal, 400);
+
+  // 3. Switch back to chat tab (display restored -> scrollHeight === 900, enabled=true)
+  listEl.scrollHeight = 900;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  assert.equal(
+    scrollTopVal,
+    900,
+    "returning to chat tab must catch up scrollTop to latest bottom",
+  );
+
+  // 4. Switching away and back while idle (no new messages) preserves user scroll position
+  scrollTopVal = 120;
+  const writesBeforeIdleSwitch = scrollWrites;
+  listEl.scrollHeight = 0;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(false));
+  });
+  listEl.scrollHeight = 900;
+  await act(async () => {
+    rootNode.render(renderWithEnabled(true));
+  });
+  assert.equal(
+    scrollWrites,
+    writesBeforeIdleSwitch,
+    "idle tab switch with no new messages must not overwrite user scroll position",
+  );
+  assert.equal(scrollTopVal, 120);
 });
 

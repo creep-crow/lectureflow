@@ -1862,7 +1862,7 @@ export default function Home() {
                 <LectureChatContainer
                   classroomId={c.demo ? null : (c.current?.id ?? null)}
                   layout="sidebar"
-                  enabled={activeTab === "chat"}
+                  enabled={activeTab === "chat" && !assistantCollapsed}
                   canChat={chatDisabledReason === null}
                   disabledReason={chatDisabledReason}
                   settings={c.settings}

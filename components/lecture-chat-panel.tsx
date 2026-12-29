@@ -37,6 +37,7 @@ export const LECTURE_CHAT_DISCLOSURE =
 export interface LectureChatPanelProps {
   classroomId?: string | null;
   layout?: "sidebar" | "record";
+  visible?: boolean;
   messages: ChatMessage[];
   loadingHistory: boolean;
   sending: boolean;
@@ -98,6 +99,7 @@ const LectureChatMessageItem = memo(function LectureChatMessageItem({
 export const LectureChatPanel = memo(function LectureChatPanel({
   classroomId = null,
   layout = "sidebar",
+  visible = true,
   messages,
   loadingHistory,
   sending,
@@ -124,6 +126,8 @@ export const LectureChatPanel = memo(function LectureChatPanel({
   }>(() => ({ classroomId: normalizedClassroomId, value: "" }));
   const activeClassroomIdRef = useRef<string | null>(normalizedClassroomId);
   const listRef = useRef<HTMLDivElement>(null);
+  const pendingScrollToBottomRef = useRef(false);
+  const visibleRef = useRef(visible);
 
   useEffect(() => {
     activeClassroomIdRef.current = normalizedClassroomId;
@@ -133,8 +137,22 @@ export const LectureChatPanel = memo(function LectureChatPanel({
     draftState.classroomId === normalizedClassroomId ? draftState.value : "";
 
   useEffect(() => {
+    visibleRef.current = visible;
+    if (!visible || !pendingScrollToBottomRef.current) return;
+    const el = listRef.current;
+    if (!el || el.scrollHeight === 0) return;
+    pendingScrollToBottomRef.current = false;
+    el.scrollTop = el.scrollHeight;
+  }, [visible]);
+
+  useEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    if (!visibleRef.current || el.scrollHeight === 0) {
+      pendingScrollToBottomRef.current = true;
+      return;
+    }
+    pendingScrollToBottomRef.current = false;
     el.scrollTop = el.scrollHeight;
   }, [messages.length, pendingQuestion, streamingContent, thinking]);
 
@@ -180,6 +198,18 @@ export const LectureChatPanel = memo(function LectureChatPanel({
     }
     return map;
   }, [messages]);
+  const streamingTimestampOffsets = useMemo(
+    () =>
+      sending && streamingContent
+        ? collectSummaryMarkdownTimestampOffsets(streamingContent)
+        : null,
+    [sending, streamingContent],
+  );
+  const streamingActiveTimestampMs =
+    activeTimestampMs !== null &&
+    streamingTimestampOffsets?.has(activeTimestampMs)
+      ? activeTimestampMs
+      : null;
 
   return (
     <div
@@ -289,7 +319,7 @@ export const LectureChatPanel = memo(function LectureChatPanel({
                     content={streamingContent}
                     className="lecture-chat-markdown"
                     onTimestampClick={onTimestampClick}
-                    activeTimestampMs={activeTimestampMs}
+                    activeTimestampMs={streamingActiveTimestampMs}
                   />
                 ) : (
                   <p className="lecture-chat-stream-placeholder">
