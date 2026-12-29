@@ -1444,7 +1444,9 @@ export default function RecordDetail() {
     return (async () => {
       const notesOk = hasPendingNotesWork ? await notes.flush() : true;
       const speakerLabelsOk = hasPendingSpeakerLabels
-        ? ((await speakerLabelQueueRef.current?.flushPending(id)) ?? true)
+        ? ((await speakerLabelQueueRef.current?.flushPending(id, {
+            waitForInFlight: true,
+          })) ?? true)
         : true;
       return notesOk && speakerLabelsOk;
     })();

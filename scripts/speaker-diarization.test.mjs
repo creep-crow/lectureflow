@@ -1303,6 +1303,10 @@ test("use-classroom.ts and refine route wire journaled speaker edits, retryOnCon
   assert.match(archiveGuardSlice, /speakerLabelQueueRef\.current\?\.flushPending\(id\)/);
   assert.match(
     archiveGuardSlice,
+    /speakerLabelQueueRef\.current\?\.flushPending\(id,\s*\{\s*waitForInFlight:\s*true,?\s*\}\)/,
+  );
+  assert.match(
+    archiveGuardSlice,
     /speakerLabelQueueRef\.current\.flushPending\(id,\s*\{\s*background:\s*true,?\s*\}\)/,
   );
 });
@@ -2232,6 +2236,106 @@ test("SpeakerLabelRenameQueue treats HTTP 401 as retryable, pauses background po
       speaker_1: "Prof. Lin",
       speaker_2: "Dr. Wu",
     });
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("SpeakerLabelRenameQueue flushPending skips in-flight enqueue requests by default and awaits them with waitForInFlight", async () => {
+  const { store, types } = await loadModules();
+  const sqlite = new DatabaseSync(":memory:");
+  await applyMigrations(sqlite);
+  activeDb = createD1Adapter(sqlite);
+
+  try {
+    const owner = "user-in-flight-guard";
+    const roomA = await store.createClassroom(owner, "In-Flight Guard Room A");
+    const roomB = await store.createClassroom(owner, "In-Flight Guard Room B");
+    let classroomA = { ...roomA, speaker_labels: {}, speaker_labels_revision: 0 };
+    let classroomB = { ...roomB, speaker_labels: {}, speaker_labels_revision: 0 };
+    const queue = new types.SpeakerLabelRenameQueue();
+
+    const applyUpdate = (classroomId, patch) => {
+      if (classroomId === roomA.id) {
+        classroomA = { ...classroomA, ...patch };
+      } else if (classroomId === roomB.id) {
+        classroomB = { ...classroomB, ...patch };
+      }
+    };
+
+    // Room B has a failed retryable rename waiting in pendingByKey
+    let roomBHealthy = false;
+    await queue.enqueue({
+      classroomId: roomB.id,
+      speakerId: "speaker_1",
+      displayName: "Dr. Queued",
+      getClassroom: () => classroomB,
+      sendPatch: async (classroomId, labels, expectedRevision) => {
+        if (!roomBHealthy) {
+          throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+        }
+        return store.saveSpeakerLabels(owner, classroomId, labels, expectedRevision);
+      },
+      applyUpdate,
+      onError: () => {},
+    });
+    assert.equal(queue.hasPending(roomB.id), true);
+
+    // Room A has an in-flight enqueue() PATCH that is currently hanging
+    let resolveRoomAPatch;
+    const roomAEnqueuePromise = queue.enqueue({
+      classroomId: roomA.id,
+      speakerId: "speaker_1",
+      displayName: "Prof. Hanging",
+      getClassroom: () => classroomA,
+      sendPatch: (classroomId, labels, expectedRevision) =>
+        new Promise((resolve) => {
+          resolveRoomAPatch = () =>
+            resolve(
+              store.saveSpeakerLabels(owner, classroomId, labels, expectedRevision),
+            );
+        }),
+      applyUpdate,
+      onError: () => {},
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(typeof resolveRoomAPatch, "function");
+    assert.equal(queue.hasPending(roomA.id), true);
+
+    // Default flushPending() (used by drainAllSaves/stop) must NOT deadlock on roomA's in-flight PATCH,
+    // while still flushing roomB's failed retryable entry and returning false because roomA is in-flight.
+    roomBHealthy = true;
+    const unscopedFlushResult = await queue.flushPending();
+    assert.equal(unscopedFlushResult, false);
+    assert.equal(queue.hasPending(roomB.id), false);
+    assert.equal(classroomB.speaker_labels_revision, 1);
+    assert.deepEqual(classroomB.speaker_labels, { speaker_1: "Dr. Queued" });
+    assert.equal(queue.hasPending(roomA.id), true);
+
+    // Scoped default flushPending(roomA.id) also returns false immediately without blocking
+    assert.equal(await queue.flushPending(roomA.id), false);
+    assert.equal(queue.hasPending(roomA.id), true);
+
+    // Explicit waitForInFlight: true (used by beforeNavigate) waits until roomA's in-flight PATCH settles
+    let waitResolved = false;
+    const waitPromise = queue
+      .flushPending(roomA.id, { waitForInFlight: true })
+      .then((ok) => {
+        waitResolved = true;
+        return ok;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(waitResolved, false);
+
+    resolveRoomAPatch();
+    const waitOk = await waitPromise;
+    await roomAEnqueuePromise;
+    assert.equal(waitOk, true);
+    assert.equal(queue.hasPending(roomA.id), false);
+    assert.equal(queue.hasPending(), false);
+    assert.equal(classroomA.speaker_labels_revision, 1);
+    assert.deepEqual(classroomA.speaker_labels, { speaker_1: "Prof. Hanging" });
   } finally {
     sqlite.close();
   }

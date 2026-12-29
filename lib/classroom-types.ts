@@ -465,6 +465,7 @@ type ClassroomSpeakerQueueState = {
   latestTokenByKey: Map<string, number>;
   nextToken: number;
   inFlightCount: number;
+  enqueueInFlightCount: number;
   flushPromise: Promise<boolean> | null;
   flushTargetToken: number;
   retryBackoffMs: number;
@@ -482,6 +483,7 @@ export type SpeakerLabelRenameQueueOptions = {
 
 export type FlushSpeakerLabelPendingOptions = {
   background?: boolean;
+  waitForInFlight?: boolean;
 };
 
 const DEFAULT_MAX_CONFLICT_RETRIES = 3;
@@ -603,6 +605,7 @@ export class SpeakerLabelRenameQueue {
       latestTokenByKey: new Map(),
       nextToken: 0,
       inFlightCount: 0,
+      enqueueInFlightCount: 0,
       flushPromise: null,
       flushTargetToken: 0,
       retryBackoffMs: 0,
@@ -870,12 +873,14 @@ export class SpeakerLabelRenameQueue {
     });
 
     state.inFlightCount += 1;
+    state.enqueueInFlightCount += 1;
     const task = state.chain.then(async () => {
       try {
         await this.runRenameAttempt(state, req, nextValue, token, {
           rejectOnError: Boolean(req.rejectOnError),
         });
       } finally {
+        state.enqueueInFlightCount = Math.max(0, state.enqueueInFlightCount - 1);
         state.inFlightCount = Math.max(0, state.inFlightCount - 1);
       }
     });
@@ -890,6 +895,9 @@ export class SpeakerLabelRenameQueue {
   ): Promise<boolean> {
     if (state.pendingByKey.size === 0 && state.inFlightCount === 0) {
       return Promise.resolve(true);
+    }
+    if (!options.waitForInFlight && state.enqueueInFlightCount > 0) {
+      return Promise.resolve(false);
     }
     if (options.background) {
       if (
