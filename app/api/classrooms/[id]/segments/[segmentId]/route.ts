@@ -16,6 +16,8 @@ function parseExtraMemberIds(req: Request, segmentId: string): string[] {
   const parsed: string[] = [];
   const seen = new Set<string>([segmentId]);
   for (const raw of rawValues) {
+    // Stop parsing once the per-request cap is reached so excess query values
+    // never consume validation work or enter SQL.
     if (parsed.length >= MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS) break;
     const memberId = identifier.parse(raw);
     if (seen.has(memberId)) continue;

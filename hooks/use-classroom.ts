@@ -108,6 +108,7 @@ import {
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  collectConnectedSegmentGroupIds,
   reconcileConflictSegment,
   revertOptimisticSegmentEdit,
   type SegmentEditOptimisticPatch,
@@ -116,6 +117,7 @@ import {
 import {
   EMPTY_SPEAKER_LABELS,
   LIVE_MODEL,
+  MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS,
   TRANSLATION_MODEL,
   deserializeAvailableSpeakers,
   serializeAvailableSpeakers,
@@ -3841,33 +3843,12 @@ export function useClassroom() {
       if (!active || demoRef.current) return null;
       const idleBeforeFetch = isIdleForSegmentSync();
       if (!idleBeforeFetch && conflictSegmentId) {
-        const localGroupIds = new Set<string>([conflictSegmentId]);
-        let grew = true;
-        while (grew) {
-          grew = false;
-          for (const row of segmentsRef.current) {
-            const group = row.translation_group;
-            if (!group?.length) continue;
-            if (
-              localGroupIds.has(row.id) ||
-              group.some((memberId) => localGroupIds.has(memberId))
-            ) {
-              if (!localGroupIds.has(row.id)) {
-                localGroupIds.add(row.id);
-                grew = true;
-              }
-              for (const memberId of group) {
-                if (!localGroupIds.has(memberId)) {
-                  localGroupIds.add(memberId);
-                  grew = true;
-                }
-              }
-            }
-          }
-        }
-        const extraMemberIds = Array.from(localGroupIds)
+        const extraMemberIds = collectConnectedSegmentGroupIds(
+          segmentsRef.current,
+          conflictSegmentId,
+        )
           .filter((memberId) => memberId !== conflictSegmentId)
-          .slice(0, 32);
+          .slice(0, MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS);
         const queriedSegmentIds = [conflictSegmentId, ...extraMemberIds];
         const query =
           extraMemberIds.length > 0

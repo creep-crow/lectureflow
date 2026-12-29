@@ -12384,6 +12384,7 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
   const segmentEditStubUrl = asModule(`
     export function applyLocalSegmentEdit(rows) { return rows; }
     export function applyOptimisticSegmentEdit(rows) { return { rows, patch: null }; }
+    export function collectConnectedSegmentGroupIds(_rows, id) { return [id]; }
     export function reconcileConflictSegment(rows) { return rows; }
     export function revertOptimisticSegmentEdit(rows) { return rows; }
   `);
