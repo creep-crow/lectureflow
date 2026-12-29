@@ -7999,3 +7999,246 @@ test("Pre-0017 (0015/0016) database fallback preserves folder counts, tag discov
   }
 });
 
+test("withSchemaFallbacks caches each missing feature independently on a partially migrated database", async () => {
+  const files = await migrationFiles();
+  const upTo0012 = files.filter((f) => f.name <= "0012_retired_segments.sql");
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0012) {
+    await execMigration(sqlite, file.fullPath);
+  }
+
+  const owner = "owner-fallback-0012";
+  const roomId = crypto.randomUUID();
+  const segId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms (id, owner, title, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .run(roomId, owner, "Pre-0013 Partial Legacy", "2026-01-01T00:00:00.000Z");
+  sqlite
+    .prepare(
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group, speaker) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      segId,
+      roomId,
+      owner,
+      1000,
+      "Hello partial legacy schema.",
+      "你好，部分旧架构。",
+      "[]",
+      "speaker_1",
+    );
+
+  let queries = [];
+  let errorCount = 0;
+  const baseAdapter = createD1Adapter(sqlite, (sql) => {
+    queries.push(sql);
+  });
+  const trackingDb = {
+    prepare(sql) {
+      const stmt = baseAdapter.prepare(sql);
+      const origFirst = stmt.first.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const origRun = stmt.run.bind(stmt);
+      stmt.first = async () => {
+        try {
+          return await origFirst();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      stmt.all = async () => {
+        try {
+          return await origAll();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      stmt.run = async () => {
+        try {
+          return await origRun();
+        } catch (error) {
+          errorCount += 1;
+          throw error;
+        }
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      try {
+        return await baseAdapter.batch(stmts);
+      } catch (error) {
+        errorCount += 1;
+        throw error;
+      }
+    },
+  };
+  activeDb = trackingDb;
+
+  try {
+    const firstRead = await store.readClassroom(owner, roomId);
+    assert.equal(firstRead.classroom.id, roomId);
+    assert.deepEqual(firstRead.classroom.speaker_labels, {});
+    assert.equal(firstRead.classroom.speaker_labels_revision, undefined);
+    assert.equal(firstRead.classroom.folder_id, null);
+    assert.deepEqual(firstRead.classroom.tags, []);
+    assert.equal(firstRead.segments.length, 1);
+    assert.equal(firstRead.segments[0].speaker, "speaker_1");
+    assert.equal(firstRead.segments[0].bookmarked, undefined);
+    assert.ok(
+      errorCount >= 3,
+      `Expected at least 3 fallback discoveries on 0012 DB, got ${errorCount}`,
+    );
+
+    // Second read on the same D1 handle should execute with zero retries and keep speakers enabled
+    queries = [];
+    errorCount = 0;
+    const secondRead = await store.readClassroom(owner, roomId);
+    assert.equal(errorCount, 0);
+    assert.equal(secondRead.segments[0].speaker, "speaker_1");
+    const joinedSql = queries.join("\n");
+    assert.match(joinedSql, /\bspeaker_labels\b/);
+    assert.match(joinedSql, /\bspeaker\b/);
+    assert.doesNotMatch(joinedSql, /\bfolder_id\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels_revision\b/);
+    assert.doesNotMatch(joinedSql, /\bbookmarked\b/);
+
+    // Subsequent readSegmentGroup shares the same cached feature state (speakers=true, bookmarked=false)
+    queries = [];
+    errorCount = 0;
+    const groupRes = await store.readSegmentGroup(owner, roomId, segId);
+    assert.equal(errorCount, 0);
+    assert.equal(groupRes.segments.length, 1);
+    assert.equal(groupRes.segments[0].speaker, "speaker_1");
+    assert.equal(groupRes.segments[0].bookmarked, undefined);
+    const groupSql = queries.join("\n");
+    assert.match(groupSql, /\bspeaker\b/);
+    assert.doesNotMatch(groupSql, /\bbookmarked\b/);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("withSchemaFallbacks caches all four missing features on pre-0011 DB and rethrows errors for already-cached flags", async () => {
+  const files = await migrationFiles();
+  const upTo0010 = files.filter(
+    (f) => f.name <= "0010_segments_manually_edited.sql",
+  );
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of upTo0010) {
+    await execMigration(sqlite, file.fullPath);
+  }
+
+  const owner = "owner-fallback-0010";
+  const roomId = crypto.randomUUID();
+  const segId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms (id, owner, title, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .run(roomId, owner, "Pre-0011 Legacy", "2026-01-01T00:00:00.000Z");
+  sqlite
+    .prepare(
+      "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      segId,
+      roomId,
+      owner,
+      500,
+      "Hello pre-0011 legacy schema.",
+      "你好，0011 之前的旧架构。",
+      "[]",
+    );
+
+  let queries = [];
+  let errors = [];
+  let injectFolderError = false;
+  const baseAdapter = createD1Adapter(sqlite, (sql) => {
+    queries.push(sql);
+  });
+  const trackingDb = {
+    prepare(sql) {
+      const stmt = baseAdapter.prepare(sql);
+      const origFirst = stmt.first.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const origRun = stmt.run.bind(stmt);
+      stmt.first = async () => {
+        if (injectFolderError) {
+          const err = new Error("no such table: folders");
+          errors.push(err.message);
+          throw err;
+        }
+        try {
+          return await origFirst();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      stmt.all = async () => {
+        try {
+          return await origAll();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      stmt.run = async () => {
+        try {
+          return await origRun();
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      try {
+        return await baseAdapter.batch(stmts);
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+  };
+  activeDb = trackingDb;
+
+  try {
+    const firstRead = await store.readClassroom(owner, roomId);
+    assert.equal(firstRead.classroom.id, roomId);
+    assert.equal(firstRead.segments.length, 1);
+    assert.equal(firstRead.segments[0].speaker, undefined);
+    assert.equal(firstRead.segments[0].bookmarked, undefined);
+
+    // Second read should have all four features cached as missing (no retries for those columns/tables)
+    queries = [];
+    errors = [];
+    const secondRead = await store.readClassroom(owner, roomId);
+    assert.deepEqual(
+      errors.filter((msg) => !/retired_segments/i.test(msg)),
+      [],
+    );
+    assert.equal(secondRead.classroom.id, roomId);
+    const joinedSql = queries.join("\n");
+    assert.doesNotMatch(joinedSql, /\bfolder_id\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels\b/);
+    assert.doesNotMatch(joinedSql, /\bspeaker_labels_revision\b/);
+    assert.doesNotMatch(joinedSql, /\bbookmarked\b/);
+
+    // Error matching an already-cached false flag must rethrow immediately without retrying
+    errors = [];
+    injectFolderError = true;
+    await assert.rejects(
+      () => store.classroom(owner, roomId),
+      /no such table: folders/,
+    );
+    assert.equal(errors.length, 1);
+  } finally {
+    sqlite.close();
+  }
+});
