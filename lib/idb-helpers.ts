@@ -26,3 +26,39 @@ export function isClosedConnectionError(error: unknown): boolean {
   }
   return /database connection is closing|connection.*closed/i.test(message);
 }
+
+export function isPermanentStorageError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  return name === "SecurityError" || err.code === 18;
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  return name === "QuotaExceededError" || err.code === 22;
+}
+
+export function isTransientStorageError(error: unknown): boolean {
+  if (isPermanentStorageError(error) || isQuotaExceededError(error)) {
+    return false;
+  }
+  if (isClosedConnectionError(error)) return true;
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  if (
+    name === "AbortError" ||
+    err.code === 20 ||
+    name === "UnknownError" ||
+    name === "TransactionInactiveError"
+  ) {
+    return true;
+  }
+  return /transaction aborted|transaction failed|indexeddb request failed/i.test(
+    message,
+  );
+}
