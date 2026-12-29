@@ -691,6 +691,7 @@ async function mountUseClassroom({
       return { ok: true, pauseSync: false, quarantinedCount: 0 };
     }
     export function normalizeSegmentForSave(s) { return s; }
+    export async function quarantineQueuedSegment() { return false; }
   `);
 
   const segmentJournalStubUrl = asModule(`
@@ -7769,6 +7770,7 @@ test("useClassroom advances segments_revision on contiguous save/refine writes, 
       }
       return true;
     }
+    export async function quarantineQueuedSegment() { return false; }
   `);
 
   const customFastTranslationUrl = asModule(`

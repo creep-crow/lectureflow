@@ -12333,6 +12333,7 @@ test("useClassroom importMedia sets audioStorageWarning for quota, limit, error,
     export function normalizeSegmentForSave(s) { return s; }
     export function flushSegmentBatch() { return Promise.resolve({ ok: true }); }
     export function drainSaves() { return Promise.resolve(true); }
+    export async function quarantineQueuedSegment() { return false; }
   `);
   const segmentJournalStubUrl = asModule(`
     export function applyPendingSpeakerEdits(rows) { return rows; }

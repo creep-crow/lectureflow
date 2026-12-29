@@ -53,6 +53,7 @@ const {
   clampSegmentOffset,
   drainSaves,
   flushSegmentBatch,
+  quarantineQueuedSegment,
 } = await import(saveQueueUrl);
 
 const navGuardUrl = asModule(await compileTs("../lib/navigation-guard.ts"));
@@ -5723,6 +5724,38 @@ test("deleteQuarantined honors optional expectedSourceVersion guard in both Inde
       `${mode}: omitted expectedSourceVersion must delete unconditionally`,
     );
 
+    // 4. Legacy quarantine row with sourceVersion === undefined is preserved when
+    // expectedSourceVersion is specified, and deleted when omitted.
+    await journal.putQuarantined({
+      key,
+      classroomId,
+      segment: {
+        id: segId,
+        offset_ms: 1000,
+        english: "Legacy without sourceVersion",
+        chinese: "",
+      },
+      status: 422,
+      reason: "legacy quarantine",
+      quarantinedAt: 300,
+    });
+    await journal.deleteQuarantined(classroomId, segId, 1);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      1,
+      `${mode}: legacy row with sourceVersion === undefined must be preserved when expectedSourceVersion is specified`,
+    );
+    assert.equal(rows[0].sourceVersion, undefined);
+
+    await journal.deleteQuarantined(classroomId, segId);
+    rows = await journal.listQuarantinedForClassroom(classroomId);
+    assert.equal(
+      rows.length,
+      0,
+      `${mode}: legacy row must be deleted when expectedSourceVersion is omitted`,
+    );
+
     journal.close();
   }
 });
@@ -5796,58 +5829,33 @@ test("Concurrent enqueue during in-flight quarantinePending removes superseded q
     },
   };
 
-  // Mirror hooks/use-classroom.ts onQuarantine implementation
-  const makeOnQuarantine = (activeJournal, onWarn) => async (
+  // Exercise the shared production helper directly
+  const makeOnQuarantine = (activeJournal, onWarn) => (
     item,
     statusCode,
     reason,
-  ) => {
-    const isCurrentQueuedItem = () => {
-      const current = queue.get(item.segment.id);
-      return (
-        current?.classroomId === item.classroomId &&
-        current.version === item.version
-      );
-    };
-    if (!isCurrentQueuedItem()) {
-      return "superseded";
-    }
-    const entry = {
-      key: journalKey(item.classroomId, item.segment.id),
-      classroomId: item.classroomId,
-      segment: item.segment,
-      status: statusCode,
+  ) =>
+    quarantineQueuedSegment({
+      queue,
+      item,
+      statusCode,
       reason,
-      quarantinedAt: Date.now(),
-    };
-    const moved = await activeJournal.quarantinePending(entry, item.version);
-    if (!moved) {
-      if (!isCurrentQueuedItem()) {
-        return "superseded";
-      }
-      return false;
-    }
-    if (!isCurrentQueuedItem()) {
-      try {
-        await activeJournal.deleteQuarantined(
-          item.classroomId,
-          item.segment.id,
-          item.version,
-        );
-      } catch (error) {
-        onWarn?.(error);
-      }
-      syncQueueCalls += 1;
-      return "superseded";
-    }
-    queue.delete(item.segment.id);
-    quarantinedUI = [
-      ...quarantinedUI.filter((q) => q.key !== entry.key),
-      entry,
-    ];
-    syncQueueCalls += 1;
-    return true;
-  };
+      key: journalKey(item.classroomId, item.segment.id),
+      quarantinePending: (entry, expectedVersion) =>
+        activeJournal.quarantinePending(entry, expectedVersion),
+      deleteQuarantined: (cid, segmentId, expectedVersion) =>
+        activeJournal.deleteQuarantined(cid, segmentId, expectedVersion),
+      onCommitted: (entry) => {
+        quarantinedUI = [
+          ...quarantinedUI.filter((q) => q.key !== entry.key),
+          entry,
+        ];
+      },
+      onSyncQueue: () => {
+        syncQueueCalls += 1;
+      },
+      onCleanupError: onWarn,
+    });
 
   const savedOnServer = [];
   const flush1Promise = flushSegmentBatch({
@@ -5961,11 +5969,7 @@ test("Concurrent enqueue during in-flight quarantinePending removes superseded q
   );
   assert.match(
     hookSource,
-    /current\?\.classroomId === item\.classroomId &&[\s\S]*?current\.version === item\.version/,
-  );
-  assert.match(
-    hookSource,
-    /journal\.deleteQuarantined\(\s*item\.classroomId,\s*item\.segment\.id,\s*item\.version,?\s*\)/,
+    /onQuarantine:\s*\(item,\s*statusCode,\s*reason\)\s*=>\s*quarantineQueuedSegment\(\{/,
   );
 
   journal.close();

@@ -67,6 +67,7 @@ import {
   drainSaves,
   flushSegmentBatch,
   normalizeSegmentForSave,
+  quarantineQueuedSegment,
   type QueuedSegmentItem,
 } from "@/lib/save-queue";
 import {
@@ -1050,57 +1051,36 @@ export function useClassroom() {
             }
             syncQueueState();
           },
-          onQuarantine: async (item, statusCode, reason) => {
-            const isCurrentQueuedItem = () => {
-              const current = queue.current.get(item.segment.id);
-              return (
-                current?.classroomId === item.classroomId &&
-                current.version === item.version
-              );
-            };
-            if (!isCurrentQueuedItem()) {
-              return "superseded";
-            }
-            const entry: QuarantinedSegment = {
-              key: journalKey(item.classroomId, item.segment.id),
-              classroomId: item.classroomId,
-              segment: item.segment,
-              status: statusCode,
+          onQuarantine: (item, statusCode, reason) =>
+            quarantineQueuedSegment({
+              queue: queue.current,
+              item,
+              statusCode,
               reason,
-              quarantinedAt: Date.now(),
-            };
-            const moved = await journal.quarantinePending(entry, item.version);
-            if (!moved) {
-              if (!isCurrentQueuedItem()) {
-                return "superseded";
-              }
-              return false;
-            }
-            if (!isCurrentQueuedItem()) {
-              try {
-                await journal.deleteQuarantined(
-                  item.classroomId,
-                  item.segment.id,
-                  item.version,
-                );
-              } catch (error) {
+              key: journalKey(item.classroomId, item.segment.id),
+              quarantinePending: (entry, expectedVersion) =>
+                journal.quarantinePending(entry, expectedVersion),
+              deleteQuarantined: (classroomId, segmentId, expectedVersion) =>
+                journal.deleteQuarantined(
+                  classroomId,
+                  segmentId,
+                  expectedVersion,
+                ),
+              onCommitted: (entry) => {
+                const nextQuarantined = [
+                  ...quarantinedRef.current.filter((q) => q.key !== entry.key),
+                  entry,
+                ];
+                syncQuarantinedState(nextQuarantined);
+              },
+              onSyncQueue: syncQueueState,
+              onCleanupError: (error) => {
                 console.warn(
                   "[use-classroom] Failed to remove superseded quarantine entry:",
                   error,
                 );
-              }
-              syncQueueState();
-              return "superseded";
-            }
-            queue.current.delete(item.segment.id);
-            const nextQuarantined = [
-              ...quarantinedRef.current.filter((q) => q.key !== entry.key),
-              entry,
-            ];
-            syncQuarantinedState(nextQuarantined);
-            syncQueueState();
-            return true;
-          },
+              },
+            }),
         });
         if (pendingSpeakerAssignmentsRef.current.size > 0) {
           void flushPendingSpeakerAssignmentsRef.current();

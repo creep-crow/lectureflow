@@ -447,6 +447,13 @@ export interface SegmentJournal {
     classroomId: string,
   ): Promise<PendingSpeakerEntry[]>;
   putQuarantined(entry: QuarantinedSegment): Promise<void>;
+  /**
+   * Removes a quarantined segment record.
+   * When `expectedSourceVersion` is provided, deletion only proceeds if the stored
+   * record has `sourceVersion === expectedSourceVersion` (preserving newer versions
+   * as well as legacy entries with `sourceVersion === undefined`). Omit
+   * `expectedSourceVersion` to delete unconditionally.
+   */
   deleteQuarantined(
     classroomId: string,
     segmentId: string,
