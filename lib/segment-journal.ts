@@ -590,11 +590,44 @@ export function createSegmentJournal(
     dirtyQuarantine.set(key, { kind: "delete", classroomId });
   };
 
-  const hasDirtyEntries = (): boolean =>
-    dirtyPending.size > 0 ||
-    dirtyPendingSpeaker.size > 0 ||
-    dirtyQuarantine.size > 0 ||
-    dirtyClassroomQuarantines.size > 0;
+  const hasDirtyEntries = (classroomId?: string): boolean => {
+    if (classroomId === undefined) {
+      return (
+        dirtyPending.size > 0 ||
+        dirtyPendingSpeaker.size > 0 ||
+        dirtyQuarantine.size > 0 ||
+        dirtyClassroomQuarantines.size > 0
+      );
+    }
+    if (dirtyClassroomQuarantines.has(classroomId)) return true;
+    for (const op of dirtyPending.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    for (const op of dirtyPendingSpeaker.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    for (const op of dirtyQuarantine.values()) {
+      if (op.classroomId === classroomId) return true;
+    }
+    return false;
+  };
+
+  const clearDirtyTracking = () => {
+    dirtyPending.clear();
+    dirtyPendingSpeaker.clear();
+    dirtyQuarantine.clear();
+    dirtyClassroomQuarantines.clear();
+  };
+
+  const disablePermanently = (
+    target?: Promise<IDBDatabase | null> | null,
+  ) => {
+    permanentlyDisabled = true;
+    clearDirtyTracking();
+    if (target) {
+      invalidateDbPromise(target);
+    }
+  };
 
   const collectDirtyClassroomIds = (): Set<string> => {
     const classroomIds = new Set<string>();
@@ -713,7 +746,7 @@ export function createSegmentJournal(
     if (dbPromise) return dbPromise;
     const factory = getFactory();
     if (!factory) {
-      permanentlyDisabled = true;
+      disablePermanently();
       return Promise.resolve(null);
     }
     let currentPromise: Promise<IDBDatabase | null> | null = null;
@@ -785,11 +818,11 @@ export function createSegmentJournal(
           settled = true;
           failedOrBlocked = true;
           if (isPermanentStorageError(request.error)) {
-            permanentlyDisabled = true;
+            disablePermanently(currentPromise);
           } else {
             enterDegradedCooldown();
+            invalidateDbPromise(currentPromise);
           }
-          invalidateDbPromise(currentPromise);
           resolve(null);
         };
         request.onblocked = () => {
@@ -804,11 +837,11 @@ export function createSegmentJournal(
         settled = true;
         failedOrBlocked = true;
         if (isPermanentStorageError(err)) {
-          permanentlyDisabled = true;
+          disablePermanently(currentPromise);
         } else {
           enterDegradedCooldown();
+          invalidateDbPromise(currentPromise);
         }
-        invalidateDbPromise(currentPromise);
         resolve(null);
       }
     });
@@ -1026,6 +1059,7 @@ export function createSegmentJournal(
         ) {
           dirtyClassroomQuarantines.delete(classroomId);
         }
+        resetDegradedCooldown();
         return;
       } catch (err) {
         if (attempt === 0 && !closed && isClosedConnectionError(err)) {
@@ -1038,15 +1072,16 @@ export function createSegmentJournal(
           continue;
         }
         if (isPermanentStorageError(err)) {
-          permanentlyDisabled = true;
-          invalidateDbPromise(entry.promise);
-        } else if (!isQuotaExceededError(err)) {
-          invalidateDbPromise(entry.promise);
-          if (isClosedConnectionError(err)) {
-            try {
-              entry.db.close();
-            } catch {
-              // Ignore close failures on an already-closed handle.
+          disablePermanently(entry.promise);
+        } else {
+          if (!isQuotaExceededError(err)) {
+            invalidateDbPromise(entry.promise);
+            if (isClosedConnectionError(err)) {
+              try {
+                entry.db.close();
+              } catch {
+                // Ignore close failures on an already-closed handle.
+              }
             }
           }
           enterDegradedCooldown();
@@ -1081,7 +1116,11 @@ export function createSegmentJournal(
   const withDb = async <T>(
     run: (db: IDBDatabase) => Promise<T>,
     fallback: () => T,
+    classroomId?: string,
   ): Promise<T> => {
+    if (hasDirtyEntries(classroomId)) {
+      return fallback();
+    }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const entry = await getDbEntry();
       if (!entry) return fallback();
@@ -1097,7 +1136,6 @@ export function createSegmentJournal(
           }
           continue;
         }
-        invalidateDbPromise(entry.promise);
         if (isClosedConnectionError(err)) {
           try {
             entry.db.close();
@@ -1106,9 +1144,12 @@ export function createSegmentJournal(
           }
         }
         if (isPermanentStorageError(err)) {
-          permanentlyDisabled = true;
-        } else if (!closed) {
-          enterDegradedCooldown();
+          disablePermanently(entry.promise);
+        } else {
+          invalidateDbPromise(entry.promise);
+          if (!closed) {
+            enterDegradedCooldown();
+          }
         }
         return fallback();
       }
@@ -1133,8 +1174,7 @@ export function createSegmentJournal(
         return await run(entry.db);
       } catch (err) {
         if (isPermanentStorageError(err)) {
-          permanentlyDisabled = true;
-          invalidateDbPromise(entry.promise);
+          disablePermanently(entry.promise);
           throw err;
         }
         if (isClosedConnectionError(err)) {
@@ -1612,6 +1652,7 @@ export function createSegmentJournal(
           [...memoryPending.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.seq - b.seq),
+        classroomId,
       );
     },
 
@@ -1758,6 +1799,7 @@ export function createSegmentJournal(
           [...memoryPendingSpeaker.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.token - b.token || a.updatedAt - b.updatedAt),
+        classroomId,
       );
     },
 
@@ -1840,6 +1882,7 @@ export function createSegmentJournal(
           [...memoryQuarantine.values()]
             .filter((item) => item.classroomId === classroomId)
             .sort((a, b) => a.quarantinedAt - b.quarantinedAt),
+        classroomId,
       );
     },
 
@@ -1847,6 +1890,9 @@ export function createSegmentJournal(
       scheduleDirtyBackfill();
       if (backfillInFlight.size > 0) {
         await Promise.all([...backfillInFlight.values()]);
+      }
+      if (hasDirtyEntries()) {
+        return false;
       }
       return Boolean(await getDbEntry());
     },

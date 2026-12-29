@@ -5997,6 +5997,114 @@ test("SegmentJournal latches permanent fallback on missing indexedDB and Securit
   assert.equal(await syncSecJournal.isDurable(), false);
   assert.equal(syncOpens, 1);
   syncSecJournal.close();
+
+  // 4. VersionError via request.onerror also latches permanent fallback without reopen loops
+  const verIdb = createClosableFakeIndexedDB();
+  const verErr = new Error("The requested version is less than the existing version.");
+  verErr.name = "VersionError";
+  verIdb.queueOpenBehavior({ type: "error", error: verErr });
+  const verJournal = createSegmentJournal(verIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+  assert.equal(await verJournal.isDurable(), false);
+  assert.equal(verIdb.openCount, 1);
+  now += 60_000;
+  assert.equal(await verJournal.isDurable(), false);
+  assert.equal(verIdb.openCount, 1);
+  verJournal.close();
+});
+
+test("SegmentJournal preserves dirty memory reads and reports isDurable() === false when backfill hits QuotaExceededError, then recovers after cooldown", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 50_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  // Persist initial entry to IDB
+  await journal.putPending({
+    key: journalKey("cls-quota", "seg-1"),
+    classroomId: "cls-quota",
+    segment: { id: "seg-1", offset_ms: 1000, english: "On disk", chinese: "磁盘" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  assert.equal(await journal.isDurable(), true);
+
+  // Trigger transient AbortError to enter degraded cooldown
+  const abortErr = new Error("Transaction aborted");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("pending", "getAll", abortErr);
+  const degradedList = await journal.listAllPending();
+  assert.equal(degradedList.length, 1);
+  assert.equal(await journal.isDurable(), false);
+
+  // Perform dirty mutations during degraded cooldown
+  await journal.putPending({
+    key: journalKey("cls-quota", "seg-2"),
+    classroomId: "cls-quota",
+    segment: { id: "seg-2", offset_ms: 2000, english: "Dirty pending", chinese: "脏内存" },
+    version: 1,
+    seq: 2,
+    updatedAt: now + 10,
+  });
+  await journal.putPendingSpeaker({
+    key: journalKey("cls-quota", "seg-2"),
+    classroomId: "cls-quota",
+    anchorId: "seg-2",
+    targetIds: ["seg-2"],
+    speaker: "speaker_quota",
+    token: 1,
+    updatedAt: now + 10,
+  });
+
+  // Advance past cooldown, but fail the backfill transaction with QuotaExceededError
+  now += 1_000;
+  const quotaErr = new Error("Storage quota exceeded");
+  quotaErr.name = "QuotaExceededError";
+  fakeIdb.failNext("pending", "put", quotaErr);
+
+  // Read paths must NOT silently drop dirty seg-2, and isDurable() must stay false
+  const pendingAfterQuota = await journal.listPendingForClassroom("cls-quota");
+  assert.deepEqual(
+    pendingAfterQuota.map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  const allPendingAfterQuota = await journal.listAllPending();
+  assert.deepEqual(
+    allPendingAfterQuota.map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  const speakersAfterQuota = await journal.listPendingSpeakersForClassroom("cls-quota");
+  assert.deepEqual(
+    speakersAfterQuota.map((r) => [r.anchorId, r.speaker]),
+    [["seg-2", "speaker_quota"]],
+  );
+  assert.equal(await journal.isDurable(), false);
+
+  // Once cooldown elapses and quota is available, backfill succeeds and persists to IDB
+  now += 1_000;
+  assert.equal(await journal.isDurable(), true);
+  journal.close();
+
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom("cls-quota")).map((r) => r.segment.id),
+    ["seg-1", "seg-2"],
+  );
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom("cls-quota")).map((r) => [
+      r.anchorId,
+      r.speaker,
+    ]),
+    [["seg-2", "speaker_quota"]],
+  );
+  reloaded.close();
 });
 
 test("quarantinePendingForClassroom atomically cleans PENDING_SPEAKER_STORE and memoryPendingSpeaker across IDB, rollback, reload, and fallback modes", async () => {
