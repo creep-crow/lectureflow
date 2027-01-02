@@ -10684,6 +10684,10 @@ test("runRecordsMediaImport defers saveMediaBlob until first non-empty transcrip
       const mock = makeMockAudioStore();
       const abort = new AbortController();
       let transcribeCalls = 0;
+      let resolveChunk0Produced;
+      const chunk0Produced = new Promise((resolve) => {
+        resolveChunk0Produced = resolve;
+      });
       try {
         globalThis.fetch = async (url, init) => {
           const path = String(url);
@@ -10701,6 +10705,7 @@ test("runRecordsMediaImport defers saveMediaBlob until first non-empty transcrip
                 { status: 200, headers: { "Content-Type": "application/json" } },
               );
             }
+            await chunk0Produced;
             abort.abort();
             const err = new Error("Aborted on chunk 2");
             err.name = "AbortError";
@@ -10721,7 +10726,11 @@ test("runRecordsMediaImport defers saveMediaBlob until first non-empty transcrip
           settings: { ...baseImportSettings, retainLocalAudio: true },
           retainLocalAudio: true,
           signal: abort.signal,
-          onProgress: () => {},
+          onProgress: (ev) => {
+            if ((ev.transcribedSegments ?? 0) > 0) {
+              resolveChunk0Produced();
+            }
+          },
           journal,
           audioStore: mock.store,
         });
@@ -14367,5 +14376,395 @@ test("runRecordsMediaImport drainWithRetry re-checks cooldown when cooldownWakeT
     journal.close();
     globalThis.fetch = origFetch;
     env.restore();
+  }
+});
+
+test("transcribeMediaChunks overlaps slow calls up to concurrency=3, commits out-of-order results in ascending order with overlap trimming, silence reset, and monotonic progress", async () => {
+  const makeChunk = (index, total, hasOverlap) => ({
+    index,
+    total,
+    startSample: index * 1600,
+    endSample: (index + 1) * 1600,
+    offsetMs: index * 17000,
+    hasOverlap,
+    pcm: new Uint8Array(3200).fill(index + 1),
+  });
+  const chunks = Array.from({ length: 6 }, (_, i) =>
+    makeChunk(i, 6, i > 0),
+  );
+
+  // Staggered delays force out-of-order completion (e.g. 2 before 1 before 0, 5 before 4 before 3)
+  const delaysMs = [60, 35, 10, 55, 25, 10];
+  const responses = [
+    {
+      text: "Alpha beta gamma.",
+      turns: [{ speaker: "speaker_1", text: "Alpha beta gamma." }],
+    },
+    {
+      text: "beta gamma. Delta epsilon.",
+      turns: [
+        { speaker: "speaker_1", text: "beta gamma." },
+        { speaker: "speaker_2", text: "Delta epsilon." },
+      ],
+    },
+    {
+      text: "Delta epsilon. Zeta eta.",
+      turns: [{ speaker: "speaker_2", text: "Delta epsilon. Zeta eta." }],
+    },
+    // Chunk 3 is silence -> must invalidate overlapAnchor and overlapAnchorTurns
+    { text: "", turns: [] },
+    // Chunk 4 repeats "Zeta eta." after silence -> must NOT be trimmed
+    {
+      text: "Zeta eta. Theta iota.",
+      turns: [{ speaker: "speaker_2", text: "Zeta eta. Theta iota." }],
+    },
+    // Chunk 5 overlaps with chunk 4 -> must trim "Theta iota."
+    {
+      text: "Theta iota. Kappa lambda.",
+      turns: [{ speaker: "speaker_2", text: "Theta iota. Kappa lambda." }],
+    },
+  ];
+
+  // Map each encoded chunk back to its index via unique PCM fill byte
+  const b64ToIndex = new Map(
+    chunks.map((c, idx) => [wavBase64([c.pcm], IMPORT_SAMPLE_RATE), idx]),
+  );
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const finishOrder = [];
+  const emitted = [];
+  const progressEvents = [];
+
+  const summary = await transcribeMediaChunks({
+    chunks,
+    transcribe: async (audioBase64) => {
+      const idx = b64ToIndex.get(audioBase64);
+      assert.notEqual(idx, undefined);
+      inFlight++;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      try {
+        await new Promise((r) => setTimeout(r, delaysMs[idx]));
+        finishOrder.push(idx);
+        return responses[idx];
+      } finally {
+        inFlight--;
+      }
+    },
+    onChunkTranscript: (result) => {
+      emitted.push(result);
+    },
+    onProgress: (info) => {
+      progressEvents.push(info);
+    },
+  });
+
+  // Fails if transcribeMediaChunks reverts to serial execution
+  assert.equal(
+    peakInFlight,
+    3,
+    `expected peak in-flight concurrency of 3 for 6-chunk input, got ${peakInFlight}`,
+  );
+  // Confirm responses actually finished out of order
+  assert.notDeepEqual(finishOrder, [0, 1, 2, 3, 4, 5]);
+  assert.equal(summary.cancelled, false);
+  assert.equal(summary.completedChunks, 6);
+  assert.equal(summary.totalChunks, 6);
+  assert.equal(summary.emittedCount, 5);
+
+  // Strict ascending chunkIndex order with accurate overlap trimming and silence invalidation
+  assert.deepEqual(
+    emitted.map((e) => ({
+      chunkIndex: e.chunkIndex,
+      offsetMs: e.offsetMs,
+      text: e.text,
+    })),
+    [
+      { chunkIndex: 1, offsetMs: 0, text: "Alpha beta gamma." },
+      { chunkIndex: 2, offsetMs: 17000, text: "Delta epsilon." },
+      { chunkIndex: 3, offsetMs: 34000, text: "Zeta eta." },
+      { chunkIndex: 5, offsetMs: 68000, text: "Zeta eta. Theta iota." },
+      { chunkIndex: 6, offsetMs: 85000, text: "Kappa lambda." },
+    ],
+  );
+
+  // Monotonic onProgress updates
+  assert.ok(progressEvents.length >= 6);
+  for (let i = 1; i < progressEvents.length; i++) {
+    assert.ok(
+      progressEvents[i].completedChunks >= progressEvents[i - 1].completedChunks,
+      "completedChunks must be monotonic",
+    );
+    assert.ok(
+      progressEvents[i].currentChunk >= progressEvents[i - 1].currentChunk,
+      "currentChunk must be monotonic",
+    );
+    assert.ok(
+      progressEvents[i].totalChunks >= progressEvents[i - 1].totalChunks,
+      "totalChunks must be monotonic",
+    );
+  }
+  const lastProgress = progressEvents[progressEvents.length - 1];
+  assert.equal(lastProgress.completedChunks, 6);
+  assert.equal(lastProgress.currentChunk, 6);
+  assert.equal(lastProgress.totalChunks, 6);
+});
+
+test("transcribeMediaChunks aborts sibling in-flight calls and stops pulling on fatal error or AbortSignal, shares 429 cooldown, enforces buffer backpressure, and clamps concurrency", async () => {
+  const makeChunk = (index, total) => ({
+    index,
+    total,
+    startSample: index * 1600,
+    endSample: (index + 1) * 1600,
+    offsetMs: index * 17000,
+    hasOverlap: index > 0,
+    pcm: new Uint8Array(3200).fill((index % 250) + 1),
+  });
+
+  // 1. Fatal non-retryable error aborts sibling in-flight requests and stops pulling new chunks
+  {
+    let pulled = 0;
+    async function* lazyChunks() {
+      for (let i = 0; i < 6; i++) {
+        pulled++;
+        yield makeChunk(i, 6);
+      }
+    }
+    const siblingSignals = [];
+    let callIdx = 0;
+    let emittedCount = 0;
+
+    await assert.rejects(
+      () =>
+        transcribeMediaChunks({
+          chunks: lazyChunks(),
+          concurrency: 3,
+          transcribe: async (_b64, _prev, reqSignal) => {
+            const myIdx = callIdx++;
+            siblingSignals.push(reqSignal);
+            if (myIdx === 1) {
+              await new Promise((r) => setTimeout(r, 15));
+              const err = new Error("Forbidden");
+              err.status = 401;
+              throw err;
+            }
+            // Wait until aborted by sibling fatal error
+            await new Promise((resolve, reject) => {
+              if (reqSignal?.aborted) {
+                reject(new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              reqSignal?.addEventListener(
+                "abort",
+                () => reject(new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            });
+            return `Chunk ${myIdx}`;
+          },
+          onChunkTranscript: () => {
+            emittedCount++;
+          },
+        }),
+      /Forbidden/,
+    );
+
+    assert.equal(pulled, 3, "must not pull additional chunks after fatal error");
+    assert.equal(emittedCount, 0, "must not leak partial commits after fatal error");
+    assert.equal(siblingSignals.length, 3);
+    assert.ok(
+      siblingSignals.every((s) => s?.aborted === true),
+      "all sibling signals must be aborted on fatal error",
+    );
+  }
+
+  // 2. Caller AbortSignal aborts all sibling in-flight requests immediately
+  {
+    let pulled = 0;
+    async function* lazyChunks() {
+      for (let i = 0; i < 6; i++) {
+        pulled++;
+        yield makeChunk(i, 6);
+      }
+    }
+    const controller = new AbortController();
+    const siblingSignals = [];
+    let resolveThreeInFlight;
+    const threeInFlight = new Promise((r) => {
+      resolveThreeInFlight = r;
+    });
+    let emittedCount = 0;
+
+    const runPromise = transcribeMediaChunks({
+      chunks: lazyChunks(),
+      concurrency: 3,
+      signal: controller.signal,
+      transcribe: async (_b64, _prev, reqSignal) => {
+        siblingSignals.push(reqSignal);
+        if (siblingSignals.length === 3) {
+          resolveThreeInFlight();
+        }
+        await new Promise((resolve, reject) => {
+          if (reqSignal?.aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          reqSignal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+        return "Should not commit";
+      },
+      onChunkTranscript: () => {
+        emittedCount++;
+      },
+    });
+
+    await threeInFlight;
+    controller.abort();
+    const summary = await runPromise;
+
+    assert.equal(summary.cancelled, true);
+    assert.equal(pulled, 3, "must stop pulling new chunks immediately on caller abort");
+    assert.equal(emittedCount, 0, "must not leak partial transcripts after abort");
+    assert.ok(
+      siblingSignals.every((s) => s?.aborted === true),
+      "all sibling in-flight signals must be aborted on caller abort",
+    );
+  }
+
+  // 3. Shared 429 Retry-After cooldown makes sibling slots wait before dispatching new requests
+  {
+    const chunks = Array.from({ length: 4 }, (_, i) => makeChunk(i, 4));
+    const b64ToIndex = new Map(
+      chunks.map((c, idx) => [wavBase64([c.pcm], IMPORT_SAMPLE_RATE), idx]),
+    );
+    const sleepCalls = [];
+    let chunk0Attempts = 0;
+    const emitted = [];
+
+    const summary = await transcribeMediaChunks({
+      chunks,
+      concurrency: 2,
+      random: () => 0,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        await new Promise((r) => setTimeout(r, 15));
+      },
+      transcribe: async (b64) => {
+        const idx = b64ToIndex.get(b64);
+        if (idx === 0 && chunk0Attempts === 0) {
+          chunk0Attempts++;
+          const err = new Error("Rate limited");
+          err.status = 429;
+          err.retryAfter = "1";
+          throw err;
+        }
+        if (idx === 0) {
+          chunk0Attempts++;
+          return "Chunk 0 recovered.";
+        }
+        if (idx === 1) {
+          // Finishes quickly so slot 2 pulls chunk 2 while chunk 0's 429 cooldown is active
+          await new Promise((r) => setTimeout(r, 5));
+          return "Chunk 1 done.";
+        }
+        return `Chunk ${idx} done.`;
+      },
+      onChunkTranscript: (r) => emitted.push(r),
+    });
+
+    assert.equal(summary.cancelled, false);
+    assert.equal(summary.completedChunks, 4);
+    assert.deepEqual(
+      emitted.map((e) => e.chunkIndex),
+      [1, 2, 3, 4],
+    );
+    // Both chunk 0 retry (1000ms) and sibling chunk 2 dispatch (~995ms) must honor the shared cooldown
+    assert.ok(
+      sleepCalls.length >= 2,
+      `expected sibling slot to wait for shared 429 cooldown, saw sleepCalls=${JSON.stringify(sleepCalls)}`,
+    );
+    assert.equal(sleepCalls[0], 1000);
+    assert.ok(sleepCalls[1] > 0 && sleepCalls[1] <= 1000);
+  }
+
+  // 4. Lazy pull backpressure caps pending reorder buffer at concurrency * 2
+  {
+    let pulled = 0;
+    async function* lazyChunks() {
+      for (let i = 0; i < 8; i++) {
+        pulled++;
+        yield makeChunk(i, 8);
+      }
+    }
+    let releaseChunk0;
+    const chunk0Gate = new Promise((r) => {
+      releaseChunk0 = r;
+    });
+    let callIdx = 0;
+    const emitted = [];
+
+    const runPromise = transcribeMediaChunks({
+      chunks: lazyChunks(),
+      concurrency: 2, // maxBufferSize = 4
+      transcribe: async () => {
+        const idx = callIdx++;
+        if (idx === 0) {
+          await chunk0Gate;
+        } else {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        return `Chunk ${idx}`;
+      },
+      onChunkTranscript: (r) => emitted.push(r),
+    });
+
+    // Give workers time to finish chunks 1..4 into completedBuffer (size 4 === concurrency * 2)
+    await new Promise((r) => setTimeout(r, 40));
+    // Chunk 0 is active (1 slot) and chunks 1..4 fill the 4-entry reorder buffer -> total pulled = 5
+    assert.equal(
+      pulled,
+      5,
+      `expected lazy pull to pause once reorder buffer reaches concurrency*2 (4), pulled=${pulled}`,
+    );
+
+    releaseChunk0();
+    const summary = await runPromise;
+    assert.equal(summary.completedChunks, 8);
+    assert.equal(pulled, 8);
+    assert.deepEqual(
+      emitted.map((e) => e.chunkIndex),
+      [1, 2, 3, 4, 5, 6, 7, 8],
+    );
+  }
+
+  // 5. concurrency <= 1 clamps to 1 and preserves strict serial execution
+  {
+    const chunks = Array.from({ length: 3 }, (_, i) => makeChunk(i, 3));
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const seenPrev = [];
+
+    const summary = await transcribeMediaChunks({
+      chunks,
+      concurrency: 0, // must clamp to 1
+      transcribe: async (_b64, prev) => {
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        seenPrev.push(prev);
+        await new Promise((r) => setTimeout(r, 10));
+        inFlight--;
+        return `Segment ${seenPrev.length}.`;
+      },
+    });
+
+    assert.equal(summary.completedChunks, 3);
+    assert.equal(peakInFlight, 1, "concurrency: 0 must clamp to serial (1)");
+    assert.equal(seenPrev[0], undefined);
+    assert.match(seenPrev[1] ?? "", /Segment 1/);
+    assert.match(seenPrev[2] ?? "", /Segment 2/);
   }
 });

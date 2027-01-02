@@ -1116,6 +1116,7 @@ export type TranscribeMediaChunksOptions = {
   estimatedTotalChunks?: number;
   sampleRate?: number;
   signal?: AbortSignal;
+  concurrency?: number;
   transcribe: (
     audioBase64: string,
     previousTranscript: string | undefined,
@@ -1146,6 +1147,53 @@ export type TranscribeMediaChunksSummary = {
   cancelled: boolean;
 };
 
+const DEFAULT_TRANSCRIBE_CONCURRENCY = 3;
+
+type PendingChunkCommit = {
+  index: number;
+  offsetMs: number;
+  hasOverlap: boolean;
+  totalChunks: number;
+  rawResult: TranscribeChunkResponse | undefined;
+};
+
+function createChunkIterator(
+  chunks: TranscribeMediaChunksOptions["chunks"],
+): {
+  next: () => Promise<IteratorResult<MediaPcmChunk>>;
+  return?: () => Promise<unknown>;
+} {
+  if (
+    typeof (chunks as AsyncIterable<MediaPcmChunk>)[Symbol.asyncIterator] ===
+    "function"
+  ) {
+    const it = (chunks as AsyncIterable<MediaPcmChunk>)[Symbol.asyncIterator]();
+    return {
+      next: () => it.next(),
+      return: it.return ? () => it.return!() : undefined,
+    };
+  }
+  const it = (chunks as Iterable<MediaPcmChunk>)[Symbol.iterator]();
+  return {
+    next: () => {
+      try {
+        return Promise.resolve(it.next());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    return: it.return
+      ? () => {
+          try {
+            return Promise.resolve(it.return!());
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        }
+      : undefined,
+  };
+}
+
 export async function transcribeMediaChunks(
   options: TranscribeMediaChunksOptions,
 ): Promise<TranscribeMediaChunksSummary> {
@@ -1154,6 +1202,7 @@ export async function transcribeMediaChunks(
     estimatedTotalChunks = 0,
     sampleRate = IMPORT_SAMPLE_RATE,
     signal,
+    concurrency = DEFAULT_TRANSCRIBE_CONCURRENCY,
     transcribe,
     onProgress,
     onChunkTranscript,
@@ -1168,6 +1217,12 @@ export async function transcribeMediaChunks(
     now = Date.now,
   } = options;
 
+  const maxConcurrency = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : DEFAULT_TRANSCRIBE_CONCURRENCY;
+  const maxBufferSize = maxConcurrency * 2;
+  const effectiveMaxAttempts = Math.max(1, maxAttempts);
+
   let lastTranscript = "";
   let overlapAnchor = "";
   let overlapAnchorTurns: ChunkTranscriptTurn[] = [];
@@ -1176,88 +1231,280 @@ export async function transcribeMediaChunks(
   let emittedCount = 0;
   const knownArrayLength = Array.isArray(chunks) ? chunks.length : undefined;
   let lastReportedTotal = knownArrayLength ?? Math.max(0, estimatedTotalChunks);
-  let i = 0;
-  let inOnChunkTranscript = false;
 
-  try {
-    for await (const chunk of chunks) {
-      if (signal?.aborted) {
-        return {
+  const poolAbortController = new AbortController();
+  const poolSignal = poolAbortController.signal;
+
+  let cancelled = false;
+  let hasFatalError = false;
+  let fatalError: unknown = undefined;
+  let rateLimitCooldownUntil = 0;
+
+  let wakeResolver: (() => void) | null = null;
+  const notify = () => {
+    const resolve = wakeResolver;
+    wakeResolver = null;
+    resolve?.();
+  };
+  const waitForChange = () =>
+    new Promise<void>((resolve) => {
+      wakeResolver = resolve;
+    });
+
+  const triggerCancel = () => {
+    if (!cancelled) {
+      cancelled = true;
+      poolAbortController.abort(signal?.reason);
+      notify();
+    }
+  };
+
+  const failFatal = (err: unknown) => {
+    if (!hasFatalError) {
+      hasFatalError = true;
+      fatalError = err;
+      poolAbortController.abort(err);
+      notify();
+    }
+  };
+
+  const onCallerAbort = () => {
+    triggerCancel();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      triggerCancel();
+    } else {
+      signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const onPoolAbort = () => {
+    notify();
+  };
+  poolSignal.addEventListener("abort", onPoolAbort, { once: true });
+
+  const iterator = createChunkIterator(chunks);
+  let iteratorDone = false;
+  let nextPullIndex = 0;
+  let nextCommitIndex = 0;
+  let activeCount = 0;
+  let committing = false;
+  let commitPromise: Promise<void> | null = null;
+  const completedBuffer = new Map<number, PendingChunkCommit>();
+
+  const drainCommits = async (): Promise<void> => {
+    if (committing) return;
+    committing = true;
+    try {
+      while (completedBuffer.has(nextCommitIndex)) {
+        if (hasFatalError || cancelled || signal?.aborted) {
+          if (signal?.aborted) triggerCancel();
+          return;
+        }
+        const entry = completedBuffer.get(nextCommitIndex)!;
+        completedBuffer.delete(nextCommitIndex);
+        nextCommitIndex++;
+
+        const currentChunkNumber = entry.index + 1;
+        const totalChunks =
+          lastReportedTotal > 0
+            ? Math.max(lastReportedTotal, entry.totalChunks, currentChunkNumber)
+            : entry.totalChunks;
+        if (totalChunks > lastReportedTotal) {
+          lastReportedTotal = totalChunks;
+        }
+
+        completedChunks++;
+        const rawResult = entry.rawResult;
+        const rawText = (
+          typeof rawResult === "string" ? rawResult : (rawResult?.text ?? "")
+        ).trim();
+        const rawTurns =
+          typeof rawResult === "string" || !Array.isArray(rawResult?.turns)
+            ? undefined
+            : rawResult.turns
+                .map((turn) => ({
+                  ...(typeof turn.speaker === "string" && turn.speaker.trim()
+                    ? { speaker: turn.speaker.trim() }
+                    : {}),
+                  text: typeof turn.text === "string" ? turn.text.trim() : "",
+                }))
+                .filter((turn) => turn.text.length > 0);
+
+        if (rawTurns && rawTurns.length > 0) {
+          const dedupedTurns =
+            entry.hasOverlap &&
+            (overlapAnchorTurns.length > 0 || overlapAnchor)
+              ? trimTurnOverlap(overlapAnchorTurns, rawTurns, overlapAnchor)
+              : rawTurns;
+          const deduped = dedupedTurns.map((t) => t.text).join(" ");
+          if (deduped) {
+            const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
+            lastTranscript = fullRaw;
+            overlapAnchor = fullRaw;
+            overlapAnchorTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
+            for (const turn of dedupedTurns) {
+              if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
+                recentSpeakers.push({
+                  speaker: turn.speaker,
+                  text: turn.text.slice(0, 180),
+                });
+              }
+            }
+            if (recentSpeakers.length > MAX_PREVIOUS_SPEAKERS) {
+              recentSpeakers = recentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS);
+            }
+            emittedCount++;
+            await onChunkTranscript?.({
+              text: deduped,
+              turns: dedupedTurns,
+              offsetMs: entry.offsetMs,
+              chunkIndex: currentChunkNumber,
+              totalChunks,
+            });
+          } else {
+            overlapAnchor = "";
+            overlapAnchorTurns = [];
+          }
+        } else if (!rawText) {
+          // Silence invalidates boundary overlap with subsequent speech windows.
+          overlapAnchor = "";
+          overlapAnchorTurns = [];
+        } else {
+          const deduped =
+            entry.hasOverlap && overlapAnchor
+              ? trimOverlap(overlapAnchor, rawText)
+              : rawText;
+          overlapAnchorTurns = [];
+          if (deduped) {
+            lastTranscript = rawText;
+            overlapAnchor = rawText;
+            emittedCount++;
+            await onChunkTranscript?.({
+              text: deduped,
+              offsetMs: entry.offsetMs,
+              chunkIndex: currentChunkNumber,
+              totalChunks,
+            });
+          } else {
+            overlapAnchor = "";
+          }
+        }
+
+        if (hasFatalError || cancelled || signal?.aborted) {
+          if (signal?.aborted) triggerCancel();
+          return;
+        }
+
+        onProgress?.({
           completedChunks,
-          totalChunks: lastReportedTotal,
-          emittedCount,
-          cancelled: true,
-        };
+          currentChunk: currentChunkNumber,
+          totalChunks,
+        });
+        notify();
       }
+    } catch (err) {
+      failFatal(err);
+    } finally {
+      committing = false;
+      notify();
+    }
+  };
 
-      const currentChunkNumber = i + 1;
-      const chunkTotalHint =
-        knownArrayLength !== undefined
-          ? knownArrayLength
-          : Math.max(chunk.total || 0, estimatedTotalChunks || 0);
-      const totalChunks =
-        chunkTotalHint > 0 ? Math.max(chunkTotalHint, currentChunkNumber) : 0;
-      lastReportedTotal = totalChunks;
+  const launchWorker = (
+    chunkIndex: number,
+    chunk: MediaPcmChunk,
+    totalChunks: number,
+  ) => {
+    activeCount++;
+    // Encode immediately so the worker does not retain the raw PCM buffer while in flight.
+    const audioBase64 = wavBase64([chunk.pcm], sampleRate);
+    const offsetMs = chunk.offsetMs;
+    const hasOverlap = chunk.hasOverlap;
 
-      onProgress?.({
-        completedChunks,
-        currentChunk: currentChunkNumber,
-        totalChunks,
-      });
-
-      const audioBase64 = wavBase64([chunk.pcm], sampleRate);
-      const previousTranscript = lastTranscript
-        ? formatPreviousTranscript(lastTranscript)
-        : undefined;
-      const validRecentSpeakers = recentSpeakers.filter((item) =>
-        SPEAKER_ID_RE.test(item.speaker),
-      );
-      const previousSpeakers =
-        validRecentSpeakers.length > 0
-          ? validRecentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
-          : undefined;
-
+    const run = async () => {
       let rawResult: TranscribeChunkResponse | undefined;
       let lastError: unknown;
+      let waitedCooldownUntil = 0;
 
-      for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
-        if (signal?.aborted) {
-          return {
-            completedChunks,
-            totalChunks,
-            emittedCount,
-            cancelled: true,
-          };
+      for (let attempt = 0; attempt < effectiveMaxAttempts; attempt++) {
+        if (hasFatalError || cancelled || signal?.aborted) {
+          if (signal?.aborted) triggerCancel();
+          return;
         }
+
+        if (rateLimitCooldownUntil > waitedCooldownUntil) {
+          const remaining = rateLimitCooldownUntil - now();
+          waitedCooldownUntil = rateLimitCooldownUntil;
+          if (remaining > 0) {
+            try {
+              await sleep(remaining, poolSignal);
+            } catch (sleepErr) {
+              if (hasFatalError) return;
+              if (signal?.aborted || (!signal && isAbortError(sleepErr))) {
+                triggerCancel();
+                return;
+              }
+              failFatal(sleepErr);
+              return;
+            }
+            if (hasFatalError || cancelled || signal?.aborted) {
+              if (signal?.aborted) triggerCancel();
+              return;
+            }
+          }
+        }
+
+        const previousTranscript = lastTranscript
+          ? formatPreviousTranscript(lastTranscript)
+          : undefined;
+        const validRecentSpeakers = recentSpeakers.filter((item) =>
+          SPEAKER_ID_RE.test(item.speaker),
+        );
+        const previousSpeakers =
+          validRecentSpeakers.length > 0
+            ? validRecentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS)
+            : undefined;
+
         try {
           rawResult = await transcribe(
             audioBase64,
             previousTranscript,
-            signal,
+            poolSignal,
             previousSpeakers,
           );
+          if (
+            waitedCooldownUntil > 0 &&
+            rateLimitCooldownUntil <= waitedCooldownUntil
+          ) {
+            rateLimitCooldownUntil = 0;
+          }
           lastError = undefined;
           break;
         } catch (err) {
+          if (hasFatalError) return;
           if (signal?.aborted || (!signal && isAbortError(err))) {
-            return {
-              completedChunks,
-              totalChunks,
-              emittedCount,
-              cancelled: true,
-            };
+            triggerCancel();
+            return;
           }
           lastError = err;
           if (
             !isRetryableImportChunkError(err) ||
-            attempt + 1 >= Math.max(1, maxAttempts)
+            attempt + 1 >= effectiveMaxAttempts
           ) {
-            throw err;
+            failFatal(err);
+            return;
           }
+          const retryingCurrentChunk = Math.min(
+            lastReportedTotal > 0
+              ? lastReportedTotal
+              : Math.max(completedChunks + 1, chunkIndex + 1),
+            completedChunks + 1,
+          );
           onProgress?.({
             completedChunks,
-            currentChunk: currentChunkNumber,
-            totalChunks,
+            currentChunk: retryingCurrentChunk,
+            totalChunks: lastReportedTotal,
             retrying: true,
           });
           const backoff = computeBackoffDelay(attempt, {
@@ -1266,131 +1513,187 @@ export async function transcribeMediaChunks(
             jitterRatio,
             random,
           });
-          const status = (err as { status?: number } | null | undefined)?.status;
+          const status = (err as { status?: number } | null | undefined)
+            ?.status;
           const retryAfterMs =
             status === 429 ? parseRetryAfterMs(err, now()) : undefined;
-          const delay =
+          const clampedRetryAfterMs =
             retryAfterMs !== undefined
-              ? Math.max(backoff, Math.min(retryAfterMaxMs, retryAfterMs))
+              ? Math.min(retryAfterMaxMs, retryAfterMs)
+              : undefined;
+          if (clampedRetryAfterMs !== undefined && clampedRetryAfterMs > 0) {
+            const candidateUntil = now() + clampedRetryAfterMs;
+            if (candidateUntil > rateLimitCooldownUntil) {
+              rateLimitCooldownUntil = candidateUntil;
+            }
+            waitedCooldownUntil = Math.max(waitedCooldownUntil, candidateUntil);
+          }
+          const delay =
+            clampedRetryAfterMs !== undefined
+              ? Math.max(backoff, clampedRetryAfterMs)
               : backoff;
           try {
-            await sleep(delay, signal);
+            await sleep(delay, poolSignal);
           } catch (sleepErr) {
+            if (hasFatalError) return;
             if (signal?.aborted || (!signal && isAbortError(sleepErr))) {
-              return {
-                completedChunks,
-                totalChunks,
-                emittedCount,
-                cancelled: true,
-              };
+              triggerCancel();
+              return;
             }
-            throw sleepErr;
+            failFatal(sleepErr);
+            return;
           }
         }
+      }
+
+      if (hasFatalError || cancelled || signal?.aborted) {
+        if (signal?.aborted) triggerCancel();
+        return;
       }
 
       if (lastError !== undefined) {
-        throw lastError;
+        failFatal(lastError);
+        return;
       }
 
-      completedChunks++;
-      const rawText = (
-        typeof rawResult === "string" ? rawResult : (rawResult?.text ?? "")
-      ).trim();
-      const rawTurns =
-        typeof rawResult === "string" || !Array.isArray(rawResult?.turns)
-          ? undefined
-          : rawResult.turns
-              .map((turn) => ({
-                ...(typeof turn.speaker === "string" && turn.speaker.trim()
-                  ? { speaker: turn.speaker.trim() }
-                  : {}),
-                text: typeof turn.text === "string" ? turn.text.trim() : "",
-              }))
-              .filter((turn) => turn.text.length > 0);
-      if (rawTurns && rawTurns.length > 0) {
-        const dedupedTurns =
-          chunk.hasOverlap && (overlapAnchorTurns.length > 0 || overlapAnchor)
-            ? trimTurnOverlap(overlapAnchorTurns, rawTurns, overlapAnchor)
-            : rawTurns;
-        const deduped = dedupedTurns.map((t) => t.text).join(" ");
-        if (deduped) {
-          const fullRaw = rawText || rawTurns.map((t) => t.text).join(" ");
-          lastTranscript = fullRaw;
-          overlapAnchor = fullRaw;
-          overlapAnchorTurns = rawTurns.slice(-MAX_PREVIOUS_SPEAKERS);
-          for (const turn of dedupedTurns) {
-            if (turn.speaker && SPEAKER_ID_RE.test(turn.speaker)) {
-              recentSpeakers.push({
-                speaker: turn.speaker,
-                text: turn.text.slice(0, 180),
-              });
-            }
-          }
-          if (recentSpeakers.length > MAX_PREVIOUS_SPEAKERS) {
-            recentSpeakers = recentSpeakers.slice(-MAX_PREVIOUS_SPEAKERS);
-          }
-          emittedCount++;
-          inOnChunkTranscript = true;
-          await onChunkTranscript?.({
-            text: deduped,
-            turns: dedupedTurns,
-            offsetMs: chunk.offsetMs,
-            chunkIndex: currentChunkNumber,
-            totalChunks,
-          });
-          inOnChunkTranscript = false;
-        } else {
-          overlapAnchor = "";
-          overlapAnchorTurns = [];
-        }
-      } else if (!rawText) {
-        // Silence invalidates boundary overlap with subsequent speech windows.
-        overlapAnchor = "";
-        overlapAnchorTurns = [];
-      } else {
-        const deduped =
-          chunk.hasOverlap && overlapAnchor
-            ? trimOverlap(overlapAnchor, rawText)
-            : rawText;
-        overlapAnchorTurns = [];
-        if (deduped) {
-          lastTranscript = rawText;
-          overlapAnchor = rawText;
-          emittedCount++;
-          inOnChunkTranscript = true;
-          await onChunkTranscript?.({
-            text: deduped,
-            offsetMs: chunk.offsetMs,
-            chunkIndex: currentChunkNumber,
-            totalChunks,
-          });
-          inOnChunkTranscript = false;
-        } else {
-          overlapAnchor = "";
-        }
-      }
-
-      onProgress?.({
-        completedChunks,
-        currentChunk: currentChunkNumber,
+      completedBuffer.set(chunkIndex, {
+        index: chunkIndex,
+        offsetMs,
+        hasOverlap,
         totalChunks,
+        rawResult,
       });
-      i++;
+
+      if (!committing && completedBuffer.has(nextCommitIndex)) {
+        commitPromise = drainCommits();
+      }
+    };
+
+    void run().finally(() => {
+      activeCount--;
+      notify();
+    });
+  };
+
+  try {
+    while (true) {
+      if (hasFatalError) {
+        break;
+      }
+      if (cancelled || signal?.aborted) {
+        triggerCancel();
+        break;
+      }
+
+      if (!committing && completedBuffer.has(nextCommitIndex)) {
+        commitPromise = drainCommits();
+      }
+
+      if (
+        iteratorDone &&
+        activeCount === 0 &&
+        !committing &&
+        !completedBuffer.has(nextCommitIndex)
+      ) {
+        break;
+      }
+
+      const canPull =
+        !iteratorDone &&
+        activeCount < maxConcurrency &&
+        completedBuffer.size < maxBufferSize &&
+        (maxConcurrency > 1 || !committing);
+
+      if (canPull) {
+        let nextResult: IteratorResult<MediaPcmChunk>;
+        try {
+          const waited = await waitWithAbort(iterator.next(), poolSignal);
+          if (waited.aborted) {
+            if (hasFatalError) break;
+            triggerCancel();
+            break;
+          }
+          nextResult = waited.value;
+        } catch (iterErr) {
+          if (hasFatalError) break;
+          if (signal?.aborted || (!signal && isAbortError(iterErr))) {
+            triggerCancel();
+            break;
+          }
+          failFatal(iterErr);
+          break;
+        }
+
+        if (hasFatalError) break;
+        if (cancelled || signal?.aborted) {
+          triggerCancel();
+          break;
+        }
+
+        if (nextResult.done) {
+          iteratorDone = true;
+          continue;
+        }
+
+        const chunk = nextResult.value;
+        const chunkIndex = nextPullIndex++;
+        const currentChunkNumber = chunkIndex + 1;
+        const chunkTotalHint =
+          knownArrayLength !== undefined
+            ? knownArrayLength
+            : Math.max(chunk.total || 0, estimatedTotalChunks || 0);
+        const totalChunks =
+          chunkTotalHint > 0
+            ? Math.max(chunkTotalHint, currentChunkNumber, lastReportedTotal)
+            : lastReportedTotal;
+        lastReportedTotal = totalChunks;
+
+        if (maxConcurrency === 1 || chunkIndex === 0) {
+          onProgress?.({
+            completedChunks,
+            currentChunk:
+              maxConcurrency === 1 ? currentChunkNumber : completedChunks + 1,
+            totalChunks,
+          });
+        }
+
+        launchWorker(chunkIndex, chunk, totalChunks);
+        continue;
+      }
+
+      await waitForChange();
     }
-  } catch (err) {
-    if (
-      !inOnChunkTranscript &&
-      (signal?.aborted || (!signal && isAbortError(err)))
-    ) {
-      return {
-        completedChunks,
-        totalChunks: lastReportedTotal,
-        emittedCount,
-        cancelled: true,
-      };
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onCallerAbort);
     }
-    throw err;
+    poolSignal.removeEventListener("abort", onPoolAbort);
+    if (hasFatalError || cancelled || signal?.aborted) {
+      poolAbortController.abort(hasFatalError ? fatalError : signal?.reason);
+    }
+    if (!iteratorDone && iterator.return) {
+      try {
+        await iterator.return();
+      } catch {
+        // Preserve primary error/cancellation result on iterator cleanup.
+      }
+    }
+    if (commitPromise) {
+      await commitPromise.catch(() => {});
+    }
+  }
+
+  if (hasFatalError) {
+    throw fatalError;
+  }
+
+  if (cancelled || signal?.aborted) {
+    return {
+      completedChunks,
+      totalChunks: lastReportedTotal,
+      emittedCount,
+      cancelled: true,
+    };
   }
 
   const finalTotalChunks =
