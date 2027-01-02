@@ -667,19 +667,193 @@ type GroupEnglishFtsSync = {
   removedIds: string[];
 };
 
+type GroupedFtsCommittedRow = {
+  id: string;
+  english?: string;
+  chinese: string;
+  translation_group: string;
+  translation_anchor_id: string | null;
+  speaker?: string | null;
+};
+
+type GroupedSegmentFtsOptions = {
+  d1: ReturnType<typeof db>;
+  owner: string;
+  classroomId: string;
+  segmentIds: string[];
+  groupEnglish: GroupEnglishFtsSync;
+  withSpeakers?: boolean;
+  includeUngroupedEnglish: boolean;
+} & (
+  | {
+      checkEnglishInCommittedGuard: true;
+      committedRows: (GroupedFtsCommittedRow & { english: string })[];
+    }
+  | {
+      checkEnglishInCommittedGuard: false;
+      committedRows?: GroupedFtsCommittedRow[];
+    }
+);
+
+function buildGroupedSegmentFtsStmts({
+  d1,
+  owner,
+  classroomId,
+  segmentIds,
+  groupEnglish,
+  committedRows,
+  withSpeakers = false,
+  checkEnglishInCommittedGuard,
+  includeUngroupedEnglish,
+}: GroupedSegmentFtsOptions): PreparedStatement[] {
+  if (!segmentIds.length) return [];
+  const idsJson = JSON.stringify(segmentIds);
+  const overridesJson = JSON.stringify(groupEnglish.overrides);
+  const removedJson = JSON.stringify(groupEnglish.removedIds);
+  const hasCommittedGuard = Boolean(committedRows?.length);
+  const committedJson = hasCommittedGuard ? JSON.stringify(committedRows) : "";
+  const committedCte = hasCommittedGuard
+    ? `WITH committed AS MATERIALIZED (
+      SELECT 1 FROM classrooms
+      WHERE id=? AND owner=? AND deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1
+          FROM json_each(?) AS c
+          LEFT JOIN segments AS s
+            ON s.id=json_extract(c.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+          WHERE s.id IS NULL${
+            checkEnglishInCommittedGuard
+              ? "\n            OR s.english IS NOT json_extract(c.value,'$.english')"
+              : ""
+          }
+            OR s.chinese IS NOT json_extract(c.value,'$.chinese')
+            OR s.translation_group IS NOT json_extract(c.value,'$.translation_group')
+            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')${
+              withSpeakers
+                ? "\n            OR s.speaker IS NOT json_extract(c.value,'$.speaker')"
+                : ""
+            }
+        )
+    )
+    `
+    : "";
+  const committedPrefix = hasCommittedGuard
+    ? [classroomId, owner, committedJson, owner, classroomId]
+    : [];
+  const committedCond = hasCommittedGuard
+    ? "EXISTS (SELECT 1 FROM committed) AND "
+    : "";
+  const ungroupedEnglishKeySql = includeUngroupedEnglish
+    ? `SELECT owner,classroom_id,'english',id
+        FROM segments
+        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
+        UNION ALL
+        `
+    : "";
+  const ungroupedEnglishFtsSql = includeUngroupedEnglish
+    ? `SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
+        UNION ALL
+        `
+    : "";
+  const ungroupedEnglishParams = includeUngroupedEnglish
+    ? [idsJson, owner, classroomId]
+    : [];
+  return [
+    d1
+      .prepare(
+        `${committedCte}DELETE FROM classroom_search_fts
+        WHERE ${committedCond}rowid IN (
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND length(trim(s.chinese))=0
+          UNION ALL
+          SELECT k.doc_id
+          FROM segments AS s
+          JOIN classroom_search_fts_keys AS k
+            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+          WHERE s.id IN (SELECT value FROM json_each(?))
+            AND +s.owner=? AND +s.classroom_id=?
+            AND s.translation_anchor_id IS NOT NULL
+            AND s.translation_anchor_id<>s.id
+        )`,
+      )
+      .bind(
+        ...committedPrefix,
+        idsJson,
+        owner,
+        classroomId,
+        removedJson,
+        owner,
+        classroomId,
+      ),
+    d1
+      .prepare(
+        `${committedCte}INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
+        ${ungroupedEnglishKeySql}SELECT s.owner,s.classroom_id,'english',s.id
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
+        SELECT owner,classroom_id,'chinese',id
+        FROM segments
+        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
+      )
+      .bind(
+        ...committedPrefix,
+        ...ungroupedEnglishParams,
+        overridesJson,
+        owner,
+        classroomId,
+        idsJson,
+        owner,
+        classroomId,
+      ),
+    d1
+      .prepare(
+        `${committedCte}INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
+        ${ungroupedEnglishFtsSql}SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
+        FROM json_each(?) AS ov
+        JOIN segments AS s
+          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
+        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
+        UNION ALL
+        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
+        FROM segments AS s
+        JOIN classroom_search_fts_keys AS k
+          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
+        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
+      )
+      .bind(
+        ...committedPrefix,
+        ...ungroupedEnglishParams,
+        overridesJson,
+        owner,
+        classroomId,
+        idsJson,
+        owner,
+        classroomId,
+      ),
+  ];
+}
+
 function buildSegmentUpsertFtsStmts(
   d1: ReturnType<typeof db>,
   owner: string,
   classroomId: string,
   segmentIds: string[],
   groupEnglish?: GroupEnglishFtsSync,
-  committedRows?: {
-    id: string;
-    chinese: string;
-    translation_group: string;
-    translation_anchor_id: string | null;
-    speaker?: string | null;
-  }[],
+  committedRows?: GroupedFtsCommittedRow[],
   withSpeakers = false,
 ): PreparedStatement[] {
   if (!segmentIds.length) return [];
@@ -716,277 +890,17 @@ function buildSegmentUpsertFtsStmts(
         .bind(idsJson, owner, classroomId, idsJson, owner, classroomId),
     ];
   }
-  const overridesJson = JSON.stringify(groupEnglish.overrides);
-  const removedJson = JSON.stringify(groupEnglish.removedIds);
-  const hasCommittedGuard = Boolean(committedRows?.length);
-  const committedJson = hasCommittedGuard ? JSON.stringify(committedRows) : "";
-  const committedCte = hasCommittedGuard
-    ? `WITH committed AS MATERIALIZED (
-      SELECT 1 FROM classrooms
-      WHERE id=? AND owner=? AND deleted_at IS NULL
-        AND NOT EXISTS (
-          SELECT 1
-          FROM json_each(?) AS c
-          LEFT JOIN segments AS s
-            ON s.id=json_extract(c.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-          WHERE s.id IS NULL
-            OR s.chinese IS NOT json_extract(c.value,'$.chinese')
-            OR s.translation_group IS NOT json_extract(c.value,'$.translation_group')
-            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')${
-              withSpeakers
-                ? "\n            OR s.speaker IS NOT json_extract(c.value,'$.speaker')"
-                : ""
-            }
-        )
-    )
-    `
-    : "";
-  const committedPrefix = hasCommittedGuard
-    ? [classroomId, owner, committedJson, owner, classroomId]
-    : [];
-  const committedCond = hasCommittedGuard
-    ? "EXISTS (SELECT 1 FROM committed) AND "
-    : "";
-  return [
-    d1
-      .prepare(
-        `${committedCte}DELETE FROM classroom_search_fts
-        WHERE ${committedCond}rowid IN (
-          SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND length(trim(s.chinese))=0
-          UNION ALL
-          SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND s.translation_anchor_id IS NOT NULL
-            AND s.translation_anchor_id<>s.id
-        )`,
-      )
-      .bind(
-        ...committedPrefix,
-        idsJson,
-        owner,
-        classroomId,
-        removedJson,
-        owner,
-        classroomId,
-      ),
-    d1
-      .prepare(
-        `${committedCte}INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
-        SELECT owner,classroom_id,'english',id
-        FROM segments
-        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND translation_anchor_id IS NULL AND length(trim(english))>0
-        UNION ALL
-        SELECT s.owner,s.classroom_id,'english',s.id
-        FROM json_each(?) AS ov
-        JOIN segments AS s
-          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
-        UNION ALL
-        SELECT owner,classroom_id,'chinese',id
-        FROM segments
-        WHERE ${committedCond}id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
-      )
-      .bind(
-        ...committedPrefix,
-        idsJson,
-        owner,
-        classroomId,
-        overridesJson,
-        owner,
-        classroomId,
-        idsJson,
-        owner,
-        classroomId,
-      ),
-    d1
-      .prepare(
-        `${committedCte}INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
-        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,s.english
-        FROM segments AS s
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND s.translation_anchor_id IS NULL AND length(trim(s.english))>0
-        UNION ALL
-        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
-        FROM json_each(?) AS ov
-        JOIN segments AS s
-          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE ${committedCond}s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
-        UNION ALL
-        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
-        FROM segments AS s
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-        WHERE ${committedCond}s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
-      )
-      .bind(
-        ...committedPrefix,
-        idsJson,
-        owner,
-        classroomId,
-        overridesJson,
-        owner,
-        classroomId,
-        idsJson,
-        owner,
-        classroomId,
-      ),
-  ];
-}
-
-function buildRefineChineseFtsStmts(
-  d1: ReturnType<typeof db>,
-  owner: string,
-  classroomId: string,
-  segmentIds: string[],
-  groupEnglish: GroupEnglishFtsSync,
-  committedRows: {
-    id: string;
-    english: string;
-    chinese: string;
-    translation_group: string;
-    translation_anchor_id: string | null;
-    speaker?: string | null;
-  }[],
-  withSpeakers = false,
-): PreparedStatement[] {
-  if (!segmentIds.length) return [];
-  const idsJson = JSON.stringify(segmentIds);
-  const overridesJson = JSON.stringify(groupEnglish.overrides);
-  const removedJson = JSON.stringify(groupEnglish.removedIds);
-  const committedJson = JSON.stringify(committedRows);
-  const committedCte = `WITH committed AS MATERIALIZED (
-      SELECT 1 FROM classrooms
-      WHERE id=? AND owner=? AND deleted_at IS NULL
-        AND NOT EXISTS (
-          SELECT 1
-          FROM json_each(?) AS c
-          LEFT JOIN segments AS s
-            ON s.id=json_extract(c.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-          WHERE s.id IS NULL
-            OR s.english IS NOT json_extract(c.value,'$.english')
-            OR s.chinese IS NOT json_extract(c.value,'$.chinese')
-            OR s.translation_group IS NOT json_extract(c.value,'$.translation_group')
-            OR s.translation_anchor_id IS NOT json_extract(c.value,'$.translation_anchor_id')${
-              withSpeakers
-                ? "\n            OR s.speaker IS NOT json_extract(c.value,'$.speaker')"
-                : ""
-            }
-        )
-    )`;
-  return [
-    d1
-      .prepare(
-        `${committedCte}
-        DELETE FROM classroom_search_fts
-        WHERE EXISTS (SELECT 1 FROM committed)
-          AND rowid IN (
-          SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND length(trim(s.chinese))=0
-          UNION ALL
-          SELECT k.doc_id
-          FROM segments AS s
-          JOIN classroom_search_fts_keys AS k
-            ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-          WHERE s.id IN (SELECT value FROM json_each(?))
-            AND +s.owner=? AND +s.classroom_id=?
-            AND s.translation_anchor_id IS NOT NULL
-            AND s.translation_anchor_id<>s.id
-        )`,
-      )
-      .bind(
-        classroomId,
-        owner,
-        committedJson,
-        owner,
-        classroomId,
-        idsJson,
-        owner,
-        classroomId,
-        removedJson,
-        owner,
-        classroomId,
-      ),
-    d1
-      .prepare(
-        `${committedCte}
-        INSERT OR IGNORE INTO classroom_search_fts_keys(owner,classroom_id,source_type,source_id)
-        SELECT s.owner,s.classroom_id,'english',s.id
-        FROM json_each(?) AS ov
-        JOIN segments AS s
-          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-        WHERE EXISTS (SELECT 1 FROM committed)
-          AND s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
-        UNION ALL
-        SELECT owner,classroom_id,'chinese',id
-        FROM segments
-        WHERE EXISTS (SELECT 1 FROM committed)
-          AND id IN (SELECT value FROM json_each(?)) AND +owner=? AND +classroom_id=? AND length(trim(chinese))>0`,
-      )
-      .bind(
-        classroomId,
-        owner,
-        committedJson,
-        owner,
-        classroomId,
-        overridesJson,
-        owner,
-        classroomId,
-        idsJson,
-        owner,
-        classroomId,
-      ),
-    d1
-      .prepare(
-        `${committedCte}
-        INSERT OR REPLACE INTO classroom_search_fts(rowid,owner,classroom_id,source_type,source_id,offset_ms,content)
-        SELECT k.doc_id,s.owner,s.classroom_id,'english',s.id,s.offset_ms,json_extract(ov.value,'$.content')
-        FROM json_each(?) AS ov
-        JOIN segments AS s
-          ON s.id=json_extract(ov.value,'$.id') AND +s.owner=? AND +s.classroom_id=?
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='english'
-        WHERE EXISTS (SELECT 1 FROM committed)
-          AND s.translation_anchor_id=s.id AND s.translation_group=json_extract(ov.value,'$.translation_group') AND length(trim(json_extract(ov.value,'$.content')))>0
-        UNION ALL
-        SELECT k.doc_id,s.owner,s.classroom_id,'chinese',s.id,s.offset_ms,s.chinese
-        FROM segments AS s
-        JOIN classroom_search_fts_keys AS k
-          ON k.owner=s.owner AND k.classroom_id=s.classroom_id AND k.source_id=s.id AND k.source_type='chinese'
-        WHERE EXISTS (SELECT 1 FROM committed)
-          AND s.id IN (SELECT value FROM json_each(?)) AND +s.owner=? AND +s.classroom_id=? AND length(trim(s.chinese))>0`,
-      )
-      .bind(
-        classroomId,
-        owner,
-        committedJson,
-        owner,
-        classroomId,
-        overridesJson,
-        owner,
-        classroomId,
-        idsJson,
-        owner,
-        classroomId,
-      ),
-  ];
+  return buildGroupedSegmentFtsStmts({
+    d1,
+    owner,
+    classroomId,
+    segmentIds,
+    groupEnglish,
+    committedRows,
+    withSpeakers,
+    checkEnglishInCommittedGuard: false,
+    includeUngroupedEnglish: true,
+  });
 }
 
 function buildSingleSegmentEditFtsStmts(
@@ -3664,18 +3578,20 @@ export async function refineTranslations(
     d1,
     [updateStmt, bumpRevStmt, readRevStmt],
     {
-      after: buildRefineChineseFtsStmts(
+      after: buildGroupedSegmentFtsStmts({
         d1,
         owner,
-        id,
-        ids,
-        {
+        classroomId: id,
+        segmentIds: ids,
+        groupEnglish: {
           overrides: englishOverrides,
           removedIds: removedEnglishIds,
         },
         committedRows,
         withSpeakers,
-      ),
+        checkEnglishInCommittedGuard: true,
+        includeUngroupedEnglish: false,
+      }),
     },
   );
   if (result.meta.changes !== ids.length)
