@@ -24,6 +24,7 @@ import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import { ConnectionSettings } from "@/components/connection-settings";
 import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
+import { ClassroomMetadataControls } from "@/components/classroom-metadata-controls";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
 import {
   NotesEditor,
@@ -44,6 +45,7 @@ import {
   type TranscriptSearchPanelCount,
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import { useFolderCatalog } from "@/hooks/use-folder-catalog";
 import {
   mergeClassroomPreservingSpeakers,
   SpeakerLabelRenameQueue,
@@ -148,6 +150,7 @@ export default function RecordDetail() {
     [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
     [settings, setSettingsState] = useState<Settings>(initialSettings),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
+  const folderCatalog = useFolderCatalog({ enabled: Boolean(data) });
   useEffect(() => {
     const abort = new AbortController();
     void Promise.resolve().then(() => {
@@ -1415,6 +1418,34 @@ export default function RecordDetail() {
     }
     return revisionRef.current;
   }
+  const handleClassroomMetadataUpdated = useCallback(
+    (updated: Classroom) => {
+      revisionRef.current = updated.revision;
+      const hasPendingSpeakers = Boolean(
+        speakerLabelQueueRef.current?.hasPending(updated.id),
+      );
+      speakerLabelsRevisionRef.current = Math.max(
+        speakerLabelsRevisionRef.current,
+        updated.speaker_labels_revision ?? 0,
+      );
+      if (!hasPendingSpeakers) {
+        speakerLabelQueueRef.current?.syncClassroom(updated);
+      }
+      notes.syncFromServer(updated);
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== updated.id) return prev;
+        return {
+          ...prev,
+          classroom: mergeClassroomPreservingSpeakers(
+            prev.classroom,
+            updated,
+            hasPendingSpeakers,
+          ),
+        };
+      });
+    },
+    [notes],
+  );
   async function handleReauth() {
     if (reauthenticating) return;
     setReauthenticating(true);
@@ -1432,6 +1463,9 @@ export default function RecordDetail() {
       }
       if (data) {
         void notes.retryPending();
+      }
+      if (folderCatalog.error) {
+        folderCatalog.retry();
       }
     } finally {
       setReauthenticating(false);
@@ -1898,6 +1932,23 @@ export default function RecordDetail() {
                     ? " · 仅加载部分原文"
                     : ""}
               </p>
+              <ClassroomMetadataControls
+                classroom={data.classroom}
+                folders={folderCatalog.folders}
+                availableTags={folderCatalog.availableTags}
+                foldersLoading={folderCatalog.loading}
+                foldersReady={folderCatalog.ready}
+                foldersError={folderCatalog.error}
+                onRetryFolders={folderCatalog.retry}
+                reconnectHref={reconnectHref}
+                onBeforeUpdate={prepareRename}
+                onUpdated={(updated) => {
+                  handleClassroomMetadataUpdated(updated);
+                  if (folderCatalog.ready) {
+                    folderCatalog.refresh();
+                  }
+                }}
+              />
             </div>
             <div className="record-detail-actions">
               <button

@@ -55,6 +55,7 @@ import {
   type RecordListView,
 } from "@/lib/transcript-search";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
+import { useFolderCatalog } from "@/hooks/use-folder-catalog";
 import {
   clearConnectionSettings,
   readConnectionSettings,
@@ -74,11 +75,6 @@ type Page = {
   classrooms: ClassroomRecord[];
   total: number;
   nextOffset: number | null;
-};
-type FoldersResponse = {
-  folders: Folder[];
-  unfiled_count: number;
-  available_tags?: string[];
 };
 const SCOPE_OPTIONS: { value: SearchScope; label: string }[] = [
   { value: "all", label: "全部" },
@@ -139,11 +135,6 @@ export default function RecordsPage() {
     [scope, setScope] = useState<SearchScope>("all"),
     [folderId, setFolderId] = useState(""),
     [tag, setTag] = useState(""),
-    [folders, setFolders] = useState<Folder[]>([]),
-    [foldersLoaded, setFoldersLoaded] = useState(false),
-    [unfiledCount, setUnfiledCount] = useState(0),
-    [availableTags, setAvailableTags] = useState<string[]>([]),
-    [foldersRefresh, setFoldersRefresh] = useState(0),
     [query, setQuery] = useState(""),
     [search, setSearch] = useState(""),
     [offset, setOffset] = useState(0),
@@ -206,12 +197,23 @@ export default function RecordsPage() {
     folderId,
     tag,
   });
+  const folderCatalog = useFolderCatalog({ enabled: urlHydrated });
+  const {
+    folders,
+    unfiledCount,
+    availableTags,
+    loading: foldersLoading,
+    ready: foldersReady,
+    error: foldersError,
+    retry: retryFolders,
+    refresh: refreshFolders,
+  } = folderCatalog;
   function reload() {
     setLoading(true);
     setRefresh((v) => v + 1);
   }
   function reloadAll() {
-    setFoldersRefresh((v) => v + 1);
+    refreshFolders();
     reload();
   }
   function clearSearch() {
@@ -271,25 +273,6 @@ export default function RecordsPage() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
-  useEffect(() => {
-    if (!urlHydrated) return;
-    const abort = new AbortController();
-    void api<FoldersResponse>("/api/folders", { signal: abort.signal })
-      .then((data) => {
-        if (!abort.signal.aborted) {
-          setFolders(data.folders);
-          setUnfiledCount(data.unfiled_count);
-          setAvailableTags(data.available_tags ?? []);
-          setFoldersLoaded(true);
-        }
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) {
-          setFoldersLoaded(true);
-        }
-      });
-    return () => abort.abort();
-  }, [urlHydrated, foldersRefresh]);
   const activeQueryScope: SearchScope = search ? scope : "all";
   useEffect(() => {
     if (!urlHydrated) return;
@@ -665,6 +648,16 @@ export default function RecordsPage() {
                   新建课程
                 </button>
               </div>
+              {foldersError && (
+                <RecoveryBanner
+                  error={foldersError}
+                  className="records-folder-error-banner"
+                  reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+                  retryLabel={foldersLoading ? "重试中…" : "重试"}
+                  retryDisabled={foldersLoading}
+                  onRetry={retryFolders}
+                />
+              )}
             </div>
             {tagChoices.length > 0 && (
               <div
@@ -1067,7 +1060,7 @@ export default function RecordsPage() {
           {(() => {
             const editTagsValidation = validateClassroomTagsInput(editTagsInput);
             const hasUnloadedSelectedFolder =
-              !foldersLoaded &&
+              !foldersReady &&
               Boolean(editFolderId) &&
               !folders.some((f) => f.id === editFolderId);
             return (
@@ -1075,16 +1068,24 @@ export default function RecordsPage() {
             onSubmit={(e) => {
               e.preventDefault();
               if (edit && !editTagsValidation.error) {
+                const payload: {
+                  title: string;
+                  revision: number;
+                  folder_id?: string | null;
+                  tags: string[];
+                } = {
+                  title: title.trim(),
+                  revision: edit.revision,
+                  tags: editTagsValidation.tags,
+                };
+                if (foldersReady) {
+                  payload.folder_id = editFolderId || null;
+                }
                 void mutate(
                   () =>
                     api(`/api/classrooms/${edit.id}`, {
                       method: "PUT",
-                      body: JSON.stringify({
-                        title: title.trim(),
-                        revision: edit.revision,
-                        folder_id: editFolderId || null,
-                        tags: editTagsValidation.tags,
-                      }),
+                      body: JSON.stringify(payload),
                     }),
                   "课堂信息已更新。",
                   { inDialog: true },
@@ -1109,15 +1110,20 @@ export default function RecordsPage() {
                 className="field-select"
                 value={editFolderId}
                 onChange={(e) => setEditFolderId(e.target.value)}
-                disabled={action || !foldersLoaded}
+                disabled={action || !foldersReady}
               >
                 {hasUnloadedSelectedFolder && (
                   <option value={editFolderId}>
-                    {edit?.folder_name || "加载课程中..."}
+                    {edit?.folder_name ||
+                      (foldersError ? "当前课程（加载失败）" : "加载课程中...")}
                   </option>
                 )}
                 <option value="">
-                  {foldersLoaded ? "未归类" : "加载课程中..."}
+                  {foldersReady
+                    ? "未归类"
+                    : foldersError
+                      ? "未归类（课程列表加载失败）"
+                      : "加载课程中..."}
                 </option>
                 {folders.map((folder) => (
                   <option key={folder.id} value={folder.id}>
@@ -1126,6 +1132,16 @@ export default function RecordsPage() {
                 ))}
               </select>
             </label>
+            {foldersError && (
+              <RecoveryBanner
+                error={foldersError}
+                className="dialog-error-banner"
+                reconnectHref="/signin-with-chatgpt?return_to=%2Frecords"
+                retryLabel={foldersLoading ? "重试中…" : "重试"}
+                retryDisabled={foldersLoading}
+                onRetry={retryFolders}
+              />
+            )}
             <label className="field">
               标签（逗号分隔，最多 {MAX_CLASSROOM_TAGS_COUNT} 个，每个不超过{" "}
               {MAX_CLASSROOM_TAG_LENGTH} 字）

@@ -906,6 +906,10 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
     .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
+    .replaceAll(
+      '"@/components/classroom-metadata-controls"',
+      JSON.stringify(asModule("export function ClassroomMetadataControls() { return null; }")),
+    )
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
     .replaceAll(
@@ -936,6 +940,14 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-folder-catalog"',
+      JSON.stringify(
+        asModule(
+          'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -1668,6 +1680,10 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
     .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(realInlineRenameUrl))
+    .replaceAll(
+      '"@/components/classroom-metadata-controls"',
+      JSON.stringify(asModule("export function ClassroomMetadataControls() { return null; }")),
+    )
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl))
     .replaceAll(
@@ -1698,6 +1714,14 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(realNotesHookUrl))
+    .replaceAll(
+      '"@/hooks/use-folder-catalog"',
+      JSON.stringify(
+        asModule(
+          'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -2122,6 +2146,10 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl))
     .replaceAll('"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl))
     .replaceAll('"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl))
+    .replaceAll(
+      '"@/components/classroom-metadata-controls"',
+      JSON.stringify(asModule("export function ClassroomMetadataControls() { return null; }")),
+    )
     .replaceAll('"@/components/mcp-summary-dialog"', JSON.stringify(mcpShimUrl))
     .replaceAll('"@/components/summary-markdown"', JSON.stringify(summaryShimUrl))
     .replaceAll(
@@ -2152,6 +2180,14 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-folder-catalog"',
+      JSON.stringify(
+        asModule(
+          'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+        ),
+      ),
+    )
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -4663,6 +4699,10 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
       JSON.stringify(inlineTitleRenameShimUrl),
     )
     .replaceAll(
+      '"@/components/classroom-metadata-controls"',
+      JSON.stringify(asModule("export function ClassroomMetadataControls() { return null; }")),
+    )
+    .replaceAll(
       '"@/components/mcp-summary-dialog"',
       JSON.stringify(mcpDialogShimUrl),
     )
@@ -4705,6 +4745,14 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
     )
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-folder-catalog"',
+      JSON.stringify(
+        asModule(
+          'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+        ),
+      ),
+    )
     .replaceAll(
       '"@/hooks/use-classroom-summary"',
       JSON.stringify(classroomSummaryHookShimUrl),
