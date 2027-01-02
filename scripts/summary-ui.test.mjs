@@ -798,6 +798,7 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
         ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
+        ['"@/components/quarantine-recovery-drawer"', JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }"))],
         ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
         ['"@/components/summary-markdown"', JSON.stringify(summaryMarkdownShimUrl)],
         ['"@/components/summary-card"', JSON.stringify(summaryCardUrl)],
@@ -813,6 +814,8 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
+        ['"@/hooks/use-archive-journal"', JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }"))],
+        ['"@/lib/archive-journal"', JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }"))],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
         [
           '"@/hooks/use-classroom-chat"',

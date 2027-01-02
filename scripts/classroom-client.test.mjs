@@ -641,6 +641,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     export function downloadClassroom(data, options) {
       return globalThis.__testRecordDetail.recordDownload(data, options);
     }
+    export function downloadGroupedClassroomBackup() {}
     export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
       if (error && typeof error === "object") {
         return {
@@ -934,8 +935,11 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
+    .replaceAll('"@/components/quarantine-recovery-drawer"', JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }")))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/hooks/use-archive-journal"', JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }")))
+    .replaceAll('"@/lib/archive-journal"', JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }")))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -1392,6 +1396,7 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     export function downloadClassroom(data, options) {
       return globalThis.__testArchRename.recordDownload(data, options);
     }
+    export function downloadGroupedClassroomBackup() {}
     export function toRecoveryError(error, fallback = "操作未完成，请重试。") {
       if (error && typeof error === "object") {
         return {
@@ -1696,8 +1701,11 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryBannerUrl))
+    .replaceAll('"@/components/quarantine-recovery-drawer"', JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }")))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(realNotesHookUrl))
+    .replaceAll('"@/hooks/use-archive-journal"', JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }")))
+    .replaceAll('"@/lib/archive-journal"', JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }")))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -1925,6 +1933,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
       return globalThis.__testDeepLink.readImpl(...args);
     }
     export function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export async function refreshClassroomIfStale(x) { return { ...x, changed: false, segmentsReloaded: false }; }
     export function isAuthRecoveryError() { return false; }
     export function toRecoveryError(e) { return { message: String(e?.message || e) }; }
@@ -2150,8 +2159,11 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
     .replaceAll('"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl))
     .replaceAll('"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl))
     .replaceAll('"@/components/recovery-banner"', JSON.stringify(recoveryShimUrl))
+    .replaceAll('"@/components/quarantine-recovery-drawer"', JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }")))
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll('"@/hooks/use-archive-journal"', JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }")))
+    .replaceAll('"@/lib/archive-journal"', JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }")))
     .replaceAll('"@/hooks/use-classroom-summary"', JSON.stringify(classroomSummaryHookShimUrl))
     .replaceAll(
       '"@/hooks/use-classroom-chat"',
@@ -4413,6 +4425,7 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
       return globalThis.__testRecordDetailGap.refresh(params);
     }
     export function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export function isAuthRecoveryError(error) {
       return Boolean(error && error.status === 401);
     }
@@ -4703,8 +4716,20 @@ test("RecordDetail edit and retranslation paths do not advance cached segments_r
       '"@/components/recovery-banner"',
       JSON.stringify(recoveryBannerShimUrl),
     )
+    .replaceAll(
+      '"@/components/quarantine-recovery-drawer"',
+      JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }")),
+    )
     .replaceAll('"@/components/records-shell"', JSON.stringify(shellShimUrl))
     .replaceAll('"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl))
+    .replaceAll(
+      '"@/hooks/use-archive-journal"',
+      JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }")),
+    )
+    .replaceAll(
+      '"@/lib/archive-journal"',
+      JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }")),
+    )
     .replaceAll(
       '"@/hooks/use-classroom-summary"',
       JSON.stringify(classroomSummaryHookShimUrl),

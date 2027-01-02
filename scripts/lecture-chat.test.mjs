@@ -3380,6 +3380,7 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
       return payload;
     }
     export async function downloadClassroom() {}
+    export function downloadGroupedClassroomBackup() {}
     export async function refreshClassroomIfStale() { return null; }
     export function isAuthRecoveryError() { return false; }
     export function toRecoveryError(err, fallback) { return { message: err instanceof Error ? err.message : fallback }; }
@@ -3532,6 +3533,7 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
       ['"@/components/mcp-summary-dialog"', JSON.stringify(asModule("export function McpSummaryDialog() { return null; }"))],
       ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
       ['"@/components/recovery-banner"', JSON.stringify(asModule("export function RecoveryBanner() { return null; }"))],
+      ['"@/components/quarantine-recovery-drawer"', JSON.stringify(asModule("export function QuarantineRecoveryDrawer() { return null; }"))],
       ['"@/components/records-shell"', JSON.stringify(shellShimUrl)],
       ['"@/components/summary-markdown"', JSON.stringify(asModule("export function SummaryMarkdown() { return null; }"))],
       ['"@/components/summary-card"', JSON.stringify(asModule("export function SummaryCard() { return null; }"))],
@@ -3540,6 +3542,8 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
       ['"@/components/lecture-chat-container"', JSON.stringify(lectureChatContainerCaptureUrl)],
       ['"@/components/transcript-search-bar"', JSON.stringify(asModule("export function TranscriptSearchBar() { return null; }"))],
       ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
+      ['"@/hooks/use-archive-journal"', JSON.stringify(asModule("export function useArchiveJournal() { return { hydrated: true, replaying: false, replayError: null, pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [], pendingCount: 0, quarantinedCount: 0, retryableQuarantined: [], orphaned404Quarantined: [], getLatestSnapshot: () => ({ pendingEntries: [], quarantinedEntries: [], pendingSpeakers: [] }), pruneSuperseded: async () => 0, retrySync: async () => true, retryQuarantinedItem: async () => true, retryAllRetryableQuarantined: async () => true, dismissQuarantinedItem: async () => {}, dismissOrphaned404: async () => {}, clearReplayError() {} }; }"))],
+      ['"@/lib/archive-journal"', JSON.stringify(asModule("export function mergeArchiveSegments(segs) { return segs; } export function mergeSyncedSegmentsIntoServer(segs) { return segs; }"))],
       ['"@/hooks/use-classroom-summary"', JSON.stringify(summaryHookShimUrl)],
       ['"@/hooks/use-segment-editor"', JSON.stringify(segmentEditorShimUrl)],
       ['"@/lib/segment-edit"', JSON.stringify(segmentEditLibShimUrl)],
