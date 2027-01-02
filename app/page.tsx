@@ -43,7 +43,10 @@ import {
 import { AppShell } from "@/components/app-shell";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
 import Link from "@/components/classroom-link";
-import { ConnectionSettings } from "@/components/connection-settings";
+import {
+  ConnectionSettings,
+  type SettingsEntryIntent,
+} from "@/components/connection-settings";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
@@ -113,7 +116,8 @@ export default function Home() {
     [startPrompt, setStartPrompt] = useState<MissingConnectionKeys | null>(
       null,
     ),
-    [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
+    [settingsIntent, setSettingsIntent] =
+      useState<SettingsEntryIntent>("manual"),
     [mcpOpen, setMcpOpen] = useState(false),
     [importOpen, setImportOpen] = useState(false),
     [exportDialog, setExportDialog] = useState<{
@@ -858,22 +862,34 @@ export default function Home() {
   }
   function openConnectionSettings() {
     setStartPrompt(null);
-    setSummarySettingsIntent(false);
+    setSettingsIntent("manual");
     setSettingsOpen(true);
     void c.refreshDevices();
   }
   const openSummarySettings = useCallback(() => {
     setStartPrompt(null);
-    setSummarySettingsIntent(true);
+    setSettingsIntent("summary");
+    setSettingsOpen(true);
+    void refreshDevicesRef.current();
+  }, []);
+  const openChatSettings = useCallback(() => {
+    setStartPrompt(null);
+    setSettingsIntent("chat");
     setSettingsOpen(true);
     void refreshDevicesRef.current();
   }, []);
   const importMissingKeys = resolveMissingConnectionKeys(c.settings, configured);
+  function openImportSettings() {
+    setStartPrompt(importMissingKeys);
+    setSettingsIntent("import");
+    setSettingsOpen(true);
+    void c.refreshDevices();
+  }
   function begin() {
     const missing = resolveMissingConnectionKeys(c.settings, configured);
     if (missing) {
-      setSummarySettingsIntent(false);
       setStartPrompt(missing);
+      setSettingsIntent("live-start");
       setSettingsOpen(true);
       void c.refreshDevices();
       return;
@@ -1869,7 +1885,7 @@ export default function Home() {
                   activeTimestampMs={activeTimestampMs}
                   onBeforeSend={handleChatBeforeSend}
                   onTimestampClick={onSummaryTimestampClick}
-                  onOpenSettings={openSummarySettings}
+                  onOpenSettings={openChatSettings}
                   onOpenNotes={handleOpenNotes}
                   onStatusChange={handleChatStatusChange}
                 />
@@ -1947,7 +1963,7 @@ export default function Home() {
           setSettingsOpen(open);
           if (!open) {
             setStartPrompt(null);
-            setSummarySettingsIntent(false);
+            setSettingsIntent("manual");
           }
         }}
       >
@@ -1957,7 +1973,7 @@ export default function Home() {
               settings={c.settings}
               configured={configured}
               missingKeys={startPrompt}
-              summaryIntent={summarySettingsIntent}
+              entryIntent={settingsIntent}
               onClear={c.clearSettings}
               devices={c.devices}
               locked={recording}
@@ -1969,7 +1985,7 @@ export default function Home() {
                     : null
               }
               geminiKeyRecovery={geminiKeyRecovery}
-              onApply={(nextSettings, shouldStart) => {
+              onApply={(nextSettings, shouldContinue) => {
                 if (geminiKeyRecovery) {
                   c.setSettings({
                     ...c.settings,
@@ -1977,18 +1993,19 @@ export default function Home() {
                   });
                   setSettingsOpen(false);
                   setStartPrompt(null);
+                  setSettingsIntent("manual");
                   void c.retryLiveNow();
                   return;
                 }
+                const activeIntent = settingsIntent;
                 c.setSettings(nextSettings);
                 setSettingsOpen(false);
-                const resumeSummary = summarySettingsIntent;
                 setStartPrompt(null);
-                setSummarySettingsIntent(false);
-                if (shouldStart) {
-                  if (resumeSummary) {
+                setSettingsIntent("manual");
+                if (shouldContinue) {
+                  if (activeIntent === "summary") {
                     void summary.start(nextSettings);
-                  } else {
+                  } else if (activeIntent === "live-start") {
                     void c.start();
                   }
                 }
@@ -2007,7 +2024,7 @@ export default function Home() {
         createNewDisabledReason={importTransitionDisabledReason}
         missingConnectionKeys={importMissingKeys}
         defaultRetainLocalAudio={c.settings.retainLocalAudio}
-        onOpenSettings={openConnectionSettings}
+        onOpenSettings={openImportSettings}
         onOpenClassroom={(classroomId) => {
           if (c.current?.id !== classroomId || c.demo) {
             void c.loadClassroom(classroomId);
