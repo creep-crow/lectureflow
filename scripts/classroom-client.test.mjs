@@ -3428,6 +3428,110 @@ test("CopyTranscriptButton copies filtered transcript to clipboard and announces
     });
     assert.equal(copiedTexts.length, 2, "cancelled resolve must not write to clipboard");
     assert.deepEqual(errors, [], "cancelled resolve must not trigger onError");
+
+    // Bookmark-scoped copy with non-empty bookmarked segments
+    const bookmarkedSegs = [
+      {
+        id: "b1",
+        offset_ms: 4000,
+        english: "Key formula",
+        chinese: "核心公式",
+        bookmarked: true,
+      },
+      {
+        id: "b2",
+        offset_ms: 12000,
+        english: "Exam tip",
+        chinese: "考试提示",
+        bookmarked: true,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: bookmarkedSegs,
+          scope: "bookmarks",
+          showTranslation: true,
+        }),
+      );
+    });
+    assert.equal(btn.disabled, false);
+    assert.equal(btn.textContent, "复制收藏转写 (2)");
+    assert.equal(btn.getAttribute("aria-label"), "复制收藏转写 (2)");
+    assert.equal(btn.getAttribute("title"), "复制当前筛选的 2 条收藏片段");
+
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(copiedTexts.length, 3);
+    assert.equal(
+      copiedTexts[2],
+      "[00:04] Key formula\n核心公式\n\n[00:12] Exam tip\n考试提示",
+    );
+    assert.equal(btn.textContent, "已复制");
+    assert.equal(btn.getAttribute("aria-label"), "已复制收藏转写");
+    assert.equal(btn.getAttribute("title"), "已复制 2 条收藏片段");
+    assert.match(btn.className, /\bis-copied\b/);
+    assert.equal(statusRegion.textContent, "已复制 2 条收藏的双语转写内容");
+
+    // Toggling scope resets copied confirmation and announcement immediately
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: segs,
+          scope: "all",
+          showTranslation: true,
+        }),
+      );
+    });
+    assert.equal(btn.textContent, "复制转写");
+    assert.equal(btn.getAttribute("aria-label"), "复制转写");
+    assert.doesNotMatch(btn.className, /\bis-copied\b/);
+    assert.equal(statusRegion.textContent, "");
+
+    // Toggling back to bookmarks stays reset and announces English-only bookmark copy
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: bookmarkedSegs,
+          scope: "bookmarks",
+          showTranslation: false,
+        }),
+      );
+    });
+    assert.equal(btn.textContent, "复制收藏转写 (2)");
+    assert.doesNotMatch(btn.className, /\bis-copied\b/);
+
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(copiedTexts.length, 4);
+    assert.equal(copiedTexts[3], "[00:04] Key formula\n\n[00:12] Exam tip");
+    assert.equal(statusRegion.textContent, "已复制 2 条收藏的英文转写内容");
+
+    // Zero-bookmark state disables button with clear label, aria-label, and tooltip
+    await act(async () => {
+      root.render(
+        h(CopyTranscriptButton, {
+          segments: [],
+          scope: "bookmarks",
+          showTranslation: true,
+        }),
+      );
+    });
+    assert.equal(btn.disabled, true);
+    assert.equal(btn.textContent, "复制收藏转写");
+    assert.equal(btn.getAttribute("title"), "当前没有收藏的片段可复制");
+    assert.match(btn.getAttribute("aria-label") ?? "", /当前没有收藏的片段可复制/);
+
+    await act(async () => {
+      btn.click();
+    });
+    assert.equal(
+      copiedTexts.length,
+      4,
+      "disabled zero-bookmark copy button must not write to clipboard",
+    );
   } finally {
     if (root) {
       await act(async () => {

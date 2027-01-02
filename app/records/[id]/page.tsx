@@ -1985,7 +1985,8 @@ export default function RecordDetail() {
                     </span>
                   </button>
                   <CopyTranscriptButton
-                    segments={data.segments}
+                    segments={displayedTranscriptSegments}
+                    scope={bookmarksOnly ? "bookmarks" : "all"}
                     showTranslation={translation}
                     speakerLabels={speakerLabels}
                     disabled={loadingMore}
