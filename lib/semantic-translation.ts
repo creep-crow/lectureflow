@@ -325,11 +325,13 @@ const CN_DIGIT_CLASS = "零〇一壹二两兩俩贰貳三叁參四肆五伍六�
 const CN_UNIT_CLASS = "十拾百佰千仟万萬亿億";
 const CN_INT_CLASS = `${CN_DIGIT_CLASS}${CN_UNIT_CLASS}`;
 
+const SIGN_PREFIX_LOOKBEHIND = "(?<![a-zA-Z0-9_.)\\]%％‰℃℉°ΩΩ⁰¹²³⁴⁵⁶⁷⁸⁹])";
+
 const SIGNED_ARABIC_BODY =
-  "(?:(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?)";
+  `(?:(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?)`;
 
 const CN_FRACTION_RE = new RegExp(
-  `((?:负|負|(?<![a-zA-Z0-9_.)\\]])-)?)(?:\\s*)([${CN_INT_CLASS}]+|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)分之([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
+  `((?:负|負|${SIGN_PREFIX_LOOKBEHIND}-)?)(?:\\s*)([${CN_INT_CLASS}]+|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)分之([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
   "g",
 );
 
@@ -353,29 +355,33 @@ const MIXED_SCALE_RE = new RegExp(
   "g",
 );
 
-const SCIENTIFIC_TEN_POWER_RE =
-  /(?<![a-zA-Z0-9_.])((?:负|負|零下)?\s*(?:(?<![a-zA-Z0-9_.)\]])[+-])?(?:\d+(?:\.\d+)?|\.\d+))\s*[×xX*]\s*10(?:\^([+-]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))/g;
+const SCIENTIFIC_TEN_POWER_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)?\\s*(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
+  "g",
+);
 
-const BARE_TEN_POWER_RE =
-  /(?<![a-zA-Z0-9_.])((?:(?:负|負|零下)\s*)?(?:(?<![a-zA-Z0-9_.)\]])[+-])?)10(?:\^([+-]?\d+)(?!\d|\.\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\.\d)/g;
+const BARE_TEN_POWER_RE = new RegExp(
+  `(?<![a-zA-Z0-9_.])((?:(?:负|負|零下)\\s*)?(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?)10(?:\\^([+-]?\\d+)(?!\\d|\\.\\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\\.\\d)`,
+  "g",
+);
 
 const SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE = new RegExp(
-  `((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.])(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?))\\s*(?:乘以|乘上|乘|[×xX*])\\s*(?:10|十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
+  `((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.])(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?))\\s*(?:乘以|乘上|乘|[×xX*])\\s*(?:10|十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
   "g",
 );
 
 const SPOKEN_CN_BARE_TEN_POWER_RE = new RegExp(
-  `((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?)(?:(?<![a-zA-Z0-9_.])10|(?<![${CN_INT_CLASS}])十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
+  `((?:(?:负|負|零下)\\s*)?(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?)(?:(?<![a-zA-Z0-9_.])10|(?<![${CN_INT_CLASS}])十)\\s*的\\s*(负|負|正|[+-])?\\s*(\\d+|[${CN_INT_CLASS}]+)\\s*(?:次方|次幂|次冪)`,
   "g",
 );
 
 const ARABIC_FRACTION_RE = new RegExp(
-  `(?<![a-zA-Z0-9_./／^])((?:(?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
+  `(?<![a-zA-Z0-9_./／^])((?:(?:负|負|零下)\\s*)?(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
   "g",
 );
 
 const ARABIC_NUMBER_RE = new RegExp(
-  `(?<![a-zA-Z0-9_.])((?:负|負|零下)\\s*)?(?:(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)`,
+  `(?<![a-zA-Z0-9_.])((?:负|負|零下)\\s*)?(?:${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)`,
   "g",
 );
 
@@ -399,22 +405,22 @@ const SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX =
   "(?<![a-zA-Z0-9_.-])(?:(?<!(?:[\\d⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉)\\]]|(?<![a-zA-Z'’])[b-zB-Z])\\s+)minus|negative)\\s+";
 
 const SOURCE_SCIENTIFIC_TEN_POWER_RE = new RegExp(
-  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
+  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:\\d+(?:\\.\\d+)?|\\.\\d+))\\s*[×xX*]\\s*10(?:\\^([+-]?\\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))`,
   "gi",
 );
 
 const SOURCE_BARE_TEN_POWER_RE = new RegExp(
-  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?)10(?:\\^([+-]?\\d+)(?!\\d|\\.\\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\\.\\d)`,
+  `(?<![a-zA-Z0-9_.])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|${SIGN_PREFIX_LOOKBEHIND}[+-])?)10(?:\\^([+-]?\\d+)(?!\\d|\\.\\d)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?!\\.\\d)`,
   "gi",
 );
 
 const SOURCE_FRACTION_RE = new RegExp(
-  `(?<![a-zA-Z0-9_./／^])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
+  `(?<![a-zA-Z0-9_./／^])((?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+))[/／]((?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)(?!\\.\\d)(?![/／]\\d)(?![a-zA-Z]*[_\\d])`,
   "gi",
 );
 
 const SOURCE_NUMERIC_RE = new RegExp(
-  `(?<![a-zA-Z0-9_.])(?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|(?<![a-zA-Z0-9_.)\\]])[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)(?:\\s+(hundred|thousand|million|billion|trillion)\\b)?`,
+  `(?<![a-zA-Z0-9_.])(?:${SPOKEN_NEGATIVE_LOOKBEHIND_PREFIX}|${SIGN_PREFIX_LOOKBEHIND}[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|(?<![a-zA-Z0-9_])\\.\\d+)(?:[eE][+-]?\\d+)?(?!\\.\\d)(?![a-zA-Z]*[_\\d])(?![xX][0-9a-fA-F]+\\b)(?:\\s+(hundred|thousand|million|billion|trillion)\\b)?`,
   "gi",
 );
 
@@ -947,7 +953,7 @@ const PREFIX_PER_COMPOUND_RULES: readonly PrefixPerCompoundRule[] = (
 }));
 
 const CN_PERCENT_PREFIX_RE = new RegExp(
-  `((?:负|負|(?<![a-zA-Z0-9_.)\\]])-)?)\\s*百分之\\s*([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
+  `((?:负|負|${SIGN_PREFIX_LOOKBEHIND}-)?)\\s*百分之\\s*([${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?)`,
   "g",
 );
 
@@ -996,6 +1002,98 @@ function normalizeFullWidthDigits(text: string): string {
     .replace(/(?<![a-zA-Z0-9_.])．(?=\d)/g, ".")
     .replace(/(?<=\d)，(?=\d{3}(?!\d))/g, ",")
     .replace(/[−－](?=\d|\.\d)/g, "-");
+}
+
+const RANGE_UNIT_SYMBOL_START_RE = /^(?:[%％‰℃℉ΩΩ]|°[CFcf]?)/;
+
+const RANGE_MIXED_CN_SCALE_START_RE = new RegExp(
+  `^(?:${Object.keys(MIXED_CN_SCALES)
+    .sort((a, b) => b.length - a.length)
+    .join("|")})`,
+);
+
+const RANGE_LOWER_BOUND_END_RE = new RegExp(
+  `(?:\\d|[⁰¹²³⁴⁵⁶⁷⁸⁹]|[${CN_INT_CLASS}])`,
+  "g",
+);
+
+const RANGE_UPPER_BOUND_START_RE = new RegExp(
+  `^(?:(?:负|負|零下)\\s*|[+-])?(?:(?:\\d+(?:,\\d{3})*(?:\\.\\d+)?|\\.\\d+)|[${CN_INT_CLASS}]+(?:[点點][${CN_DIGIT_CLASS}]+)?|百分之\\s*(?:\\d|[${CN_INT_CLASS}]))`,
+);
+
+function matchRangeUnitAtStart(trimmed: string): number {
+  if (!trimmed) return 0;
+  for (const spec of UNIT_SPECS) {
+    const zhMatch = spec.zhPattern.exec(trimmed);
+    if (zhMatch) {
+      const afterMatch = trimmed.slice(zhMatch[0].length);
+      if (!TRAILING_UNIT_EXPONENT_RE.test(afterMatch)) {
+        return zhMatch[0].length;
+      }
+    }
+    const enMatch = spec.enPattern.exec(trimmed);
+    if (enMatch) {
+      const afterMatch = trimmed.slice(enMatch[0].length);
+      if (!TRAILING_UNIT_EXPONENT_RE.test(afterMatch)) {
+        return enMatch[0].length;
+      }
+    }
+  }
+  const metricMatch = CN_METRIC_UNIT_START_RE.exec(trimmed);
+  if (metricMatch) return metricMatch[0].length;
+  const symbolMatch = RANGE_UNIT_SYMBOL_START_RE.exec(trimmed);
+  if (symbolMatch) return symbolMatch[0].length;
+  return 0;
+}
+
+function matchRangeUnitOrScaleAtStart(tail: string): number {
+  const leadingWs = /^[ \t]*/.exec(tail)?.[0].length ?? 0;
+  const trimmed = tail.slice(leadingWs);
+  if (!trimmed) return 0;
+
+  const directUnitLen = matchRangeUnitAtStart(trimmed);
+  if (directUnitLen > 0) return leadingWs + directUnitLen;
+
+  const scaleMatch = RANGE_MIXED_CN_SCALE_START_RE.exec(trimmed);
+  if (scaleMatch) {
+    const afterScale = trimmed.slice(scaleMatch[0].length);
+    const wsAfterScale = /^[ \t]*/.exec(afterScale)?.[0].length ?? 0;
+    const trailingUnitLen = matchRangeUnitAtStart(afterScale.slice(wsAfterScale));
+    if (trailingUnitLen > 0) {
+      return leadingWs + scaleMatch[0].length + wsAfterScale + trailingUnitLen;
+    }
+    return leadingWs + scaleMatch[0].length;
+  }
+
+  return 0;
+}
+
+function normalizeUnitScaleRangeHyphens(text: string): string {
+  if (!text.includes("-")) return text;
+
+  let chars: string[] | null = null;
+  for (const match of text.matchAll(RANGE_LOWER_BOUND_END_RE)) {
+    const afterNum = (match.index ?? 0) + match[0].length;
+    const unitOrScaleLen = matchRangeUnitOrScaleAtStart(text.slice(afterNum));
+    if (unitOrScaleLen === 0) continue;
+
+    const afterUnit = afterNum + unitOrScaleLen;
+    const rest = text.slice(afterUnit);
+    const hyphenMatch = /^(?:(-)[ \t]*|([ \t]+)-([ \t]+))/.exec(rest);
+    if (!hyphenMatch) continue;
+
+    const afterHyphen = rest.slice(hyphenMatch[0].length);
+    if (!RANGE_UPPER_BOUND_START_RE.test(afterHyphen)) continue;
+
+    const hyphenOffset =
+      hyphenMatch[1] !== undefined
+        ? afterUnit
+        : afterUnit + hyphenMatch[2].length;
+    if (!chars) chars = text.split("");
+    chars[hyphenOffset] = "–";
+  }
+
+  return chars ? chars.join("") : text;
 }
 
 function stripCodeAndLatex(text: string): string {
@@ -1579,7 +1677,9 @@ function extractSourceNumericExpectations(
 ): SourceNumericExpectation[] {
   const results: SourceNumericExpectation[] = [];
   const seen = new Set<string>();
-  const normalized = normalizeFullWidthDigits(text);
+  const normalized = normalizeUnitScaleRangeHyphens(
+    normalizeFullWidthDigits(text),
+  );
   const consumedSpans: [number, number][] = [];
 
   for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
@@ -1738,7 +1838,9 @@ type SourceUnitExpectation = {
 function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   const results: SourceUnitExpectation[] = [];
   const seen = new Set<string>();
-  const normalized = normalizeFullWidthDigits(stripCodeAndLatex(text));
+  const normalized = normalizeUnitScaleRangeHyphens(
+    normalizeFullWidthDigits(stripCodeAndLatex(text)),
+  );
   const consumedSpans: [number, number][] = [];
 
   for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
@@ -2107,7 +2209,9 @@ function matchRangeUpperUnit(afterConn: string): RangeUpperMatch | null {
 
 function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   const pairs: TranslationUnitPair[] = [];
-  let remaining = normalizeFullWidthDigits(stripCodeAndLatex(text));
+  let remaining = normalizeUnitScaleRangeHyphens(
+    normalizeFullWidthDigits(stripCodeAndLatex(text)),
+  );
 
   // 0. Prefix-per Chinese compound units (e.g. 每公斤5毫克 -> 5 mg/kg, 每秒300米 -> 300 m/s)
   for (const rule of PREFIX_PER_COMPOUND_RULES) {
@@ -2589,7 +2693,7 @@ function extractTranslationNumbers(text: string): NumericValue[] {
   // while preserving standalone algebraic exponents (e.g. m^2, m²).
   // Then extract explicit scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 / 10的n次方 before stripping superscripts
   let remaining = maskMeasurementExponentUnitSpans(
-    normalizeFullWidthDigits(text),
+    normalizeUnitScaleRangeHyphens(normalizeFullWidthDigits(text)),
   )
     .replace(STANDALONE_SI_EXPONENT_UNIT_RE, " ")
     .replace(STANDALONE_ZH_EXPONENT_UNIT_RE, " ")

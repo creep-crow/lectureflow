@@ -3342,5 +3342,175 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
   }
 });
 
+test("Fidelity check disambiguates unit and scale range hyphens while preserving explicit negative signs and Chinese prose negatives", () => {
+  const validRangeCases = [
+    {
+      english: "The share is 10%-20%.",
+      chinese: "占比为10%-20%。",
+    },
+    {
+      english: "The share is 10% to 20%.",
+      chinese: "占比为10%-20%。",
+    },
+    {
+      english: "The share is 10%-20%.",
+      chinese: "占比为10%到20%。",
+    },
+    {
+      english: "The share is 10% to 20%.",
+      chinese: "占比为10% - 20%。",
+    },
+    {
+      english: "The share is 10% to 20%.",
+      chinese: "占比为10%－20%。",
+    },
+    {
+      english: "Administer 10 mg to 20 mg of the compound.",
+      chinese: "给予10毫克-20毫克该化合物。",
+    },
+    {
+      english: "Administer 10 mg-20 mg of the compound.",
+      chinese: "给予10毫克-20毫克该化合物。",
+    },
+    {
+      english: "The sample size is 100,000 to 200,000.",
+      chinese: "样本量为10万-20万。",
+    },
+    {
+      english: "The distance is 100,000 m to 200,000 m.",
+      chinese: "距离为10万米-20万米。",
+    },
+    {
+      english: "Keep the temperature between 10℃ and 20℃.",
+      chinese: "将温度保持在10℃-20℃。",
+    },
+    {
+      english: "Keep the temperature at 10℃-20℃.",
+      chinese: "将温度保持在10℃到20℃。",
+    },
+    {
+      english: "The area is 10 m² to 20 m².",
+      chinese: "面积为10m²-20m²。",
+    },
+    {
+      english: "The area is 10m²-20m².",
+      chinese: "面积为10平方米到20平方米。",
+    },
+    {
+      english: "The distance spans 10 km to 20 m.",
+      chinese: "距离跨越10千米-20米。",
+    },
+    {
+      english: "The salinity is 10‰ to 20‰.",
+      chinese: "盐度为10‰-20‰。",
+    },
+    {
+      english: "The resistance is 10Ω to 20Ω.",
+      chinese: "电阻为10Ω-20Ω。",
+    },
+    {
+      english: "The angle is 10° to 20°.",
+      chinese: "角度为10°-20°。",
+    },
+    {
+      english: "The temperature ranges from -10℃ to 20℃.",
+      chinese: "温度范围为-10℃-20℃。",
+    },
+    {
+      english: "The temperature ranges from -10℃-20℃.",
+      chinese: "温度范围为零下10℃到20℃。",
+    },
+    {
+      english: "The temperature dropped from 10℃ to -5℃.",
+      chinese: "温度从10℃--5℃变化。",
+    },
+    {
+      english: "The temperature dropped from 10℃--5℃.",
+      chinese: "温度从10℃降到-5℃。",
+    },
+    {
+      english: "We have a minus 5 percent return.",
+      chinese: "回报率为-5%。",
+    },
+    {
+      english: "The pulse lasts 10⁻³ s.",
+      chinese: "脉冲持续10的-3次方秒。",
+    },
+    {
+      english: "The offset is -10^4.",
+      chinese: "偏移量是-10的4次方。",
+    },
+  ];
+
+  for (let i = 0; i < validRangeCases.length; i++) {
+    const { english, chinese } = validRangeCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `unit-range-ok-${i}`, text: english }],
+        [{ ids: [`unit-range-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected unit/scale range case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Sign-inverted translations must be caught even when the source uses hyphenated unit ranges
+  const signInvertedGuards = [
+    {
+      english: "The share is 10%-20%.",
+      chinese: "占比为10% 到 -20%。",
+      expectUnitMismatch: true,
+    },
+    {
+      english: "The share is 10%-20%.",
+      chinese: "占比为10% -20%。",
+      expectUnitMismatch: true,
+    },
+    {
+      english: "Administer 10 mg to 20 mg of the compound.",
+      chinese: "给予10毫克到-20毫克该化合物。",
+      expectUnitMismatch: true,
+    },
+    {
+      english: "The sample size is 100,000 to 200,000.",
+      chinese: "样本量为10万到-20万。",
+      expectUnitMismatch: false,
+    },
+    {
+      english: "Keep the temperature at 10℃-20℃.",
+      chinese: "将温度保持在10℃到-20℃。",
+      expectUnitMismatch: false,
+    },
+    {
+      english: "The area is 10m²-20m².",
+      chinese: "面积为10m²到-20m²。",
+      expectUnitMismatch: true,
+    },
+    {
+      english: "The temperature dropped from 10℃ to -5℃.",
+      chinese: "温度范围为10℃-5℃。",
+      expectUnitMismatch: false,
+    },
+  ];
+
+  for (let i = 0; i < signInvertedGuards.length; i++) {
+    const { english, chinese, expectUnitMismatch } = signInvertedGuards[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `unit-range-bad-${i}`, text: english }],
+      [{ ids: [`unit-range-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "missing_numeric_token"),
+      `expected missing_numeric_token for "${english}" -> "${chinese}", got: ${JSON.stringify(issues)}`,
+    );
+    if (expectUnitMismatch) {
+      assert.ok(
+        issues.some((issue) => issue.code === "unit_mismatch"),
+        `expected unit_mismatch for "${english}" -> "${chinese}", got: ${JSON.stringify(issues)}`,
+      );
+    }
+  }
+});
+
 
 
