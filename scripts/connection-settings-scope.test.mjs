@@ -813,18 +813,30 @@ test("Records and record detail routes wire RecordsShell settings trigger and sc
     readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
   ]);
 
-  // /records wires RecordsShell + ImportMediaDialog to openSettingsDialog and mounts scope="import"
-  assert.match(recordsSrc, /<RecordsShell[\s\S]*onOpenSettings=\{openSettingsDialog\}/);
-  assert.match(recordsSrc, /<ImportMediaDialog[\s\S]*onOpenSettings=\{openSettingsDialog\}/);
+  // /records wires RecordsShell + ImportMediaDialog to openSettingsDialog with explicit intents and mounts scope="import"
+  assert.match(
+    recordsSrc,
+    /<RecordsShell[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\("manual"\)\}/,
+  );
+  assert.match(
+    recordsSrc,
+    /<ImportMediaDialog[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\("import"\)\}/,
+  );
   assert.doesNotMatch(recordsSrc, /onOpenSettings=\{\(\) => router\.push\("\/"\)\}/);
   assert.match(
     recordsSrc,
-    /<ConnectionSettings[\s\S]*scope="import"[\s\S]*saveConnectionSettings\(localStorage, nextSettings\)[\s\S]*setImportSettings\(nextSettings\)/,
+    /<ConnectionSettings[\s\S]*scope="import"[\s\S]*entryIntent=\{settingsIntent\}[\s\S]*resolveMissingConnectionKeys\(importSettings, configured\)[\s\S]*saveConnectionSettings\(localStorage, nextSettings\)[\s\S]*setImportSettings\(nextSettings\)/,
   );
 
-  // /records/[id] wires RecordsShell to openSettingsDialog and mounts scope="summary"
-  assert.match(detailSrc, /<RecordsShell[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\(false\)\}/);
-  assert.match(detailSrc, /<ConnectionSettings[\s\S]*scope="summary"/);
+  // /records/[id] wires RecordsShell to openSettingsDialog("manual") and mounts scope="summary"
+  assert.match(
+    detailSrc,
+    /<RecordsShell[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\("manual"\)\}/,
+  );
+  assert.match(
+    detailSrc,
+    /<ConnectionSettings[\s\S]*scope="summary"[\s\S]*entryIntent=\{settingsIntent\}/,
+  );
 });
 
 test("ImportMediaDialog renders saved and queued counts separately on mid-run error without double-counting an overlapping segment", async () => {
@@ -1133,4 +1145,322 @@ test("ConnectionSettings renders custom vocabulary input in live, import, and su
   } finally {
     restore();
   }
+});
+
+test("ConnectionSettings maps all five SettingsEntryIntent values to dedicated banners, labels, icons, and shouldContinue flags", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+
+  const cases = [
+    {
+      entryIntent: "live-start",
+      scope: "live",
+      missingKeys: { gemini: true, translation: true },
+      bannerPattern:
+        /开始听讲前，请先填写 Google AI Studio API Key（Gemini 转写） 和 翻译与总结 API Key。保存后将立即开始听讲。/,
+      submitLabel: "保存并开始听讲",
+      iconClass: "lucide-play",
+      shouldContinue: true,
+    },
+    {
+      entryIntent: "import",
+      scope: "import",
+      missingKeys: { gemini: true, translation: true },
+      bannerPattern:
+        /导入音视频前，请先填写 Google AI Studio API Key（Gemini 转写） 和 翻译与总结 API Key。保存后将返回导入窗口。/,
+      submitLabel: "保存并返回导入",
+      iconClass: "lucide-check",
+      shouldContinue: false,
+    },
+    {
+      entryIntent: "summary",
+      scope: "summary",
+      missingKeys: null,
+      bannerPattern:
+        /生成课堂总结前，请先填写翻译与总结 API Key。保存后将立即开始生成总结。/,
+      submitLabel: "保存并生成总结",
+      iconClass: "lucide-sparkles",
+      shouldContinue: true,
+    },
+    {
+      entryIntent: "chat",
+      scope: "summary",
+      missingKeys: null,
+      bannerPattern:
+        /使用课堂 AI 问答前，请先填写翻译与总结 API Key。保存后将返回 AI 问答。/,
+      submitLabel: "保存并返回问答",
+      iconClass: "lucide-check",
+      shouldContinue: false,
+    },
+    {
+      entryIntent: "manual",
+      scope: "live",
+      missingKeys: null,
+      bannerPattern: null,
+      submitLabel: "保存并应用",
+      iconClass: "lucide-check",
+      shouldContinue: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const html = renderToStaticMarkup(
+      React.createElement(ConnectionSettings, {
+        scope: tc.scope,
+        entryIntent: tc.entryIntent,
+        settings: baseSettings,
+        configured: { gemini: false, deepseek: false },
+        missingKeys: tc.missingKeys,
+        devices: [],
+        locked: false,
+        onApply: () => {},
+        onClear: () => baseSettings,
+      }),
+    );
+
+    if (tc.bannerPattern) {
+      assert.match(html, /class="setup-banner" role="alert"/);
+      assert.match(html, tc.bannerPattern);
+    } else {
+      assert.doesNotMatch(html, /class="setup-banner"/);
+    }
+    assert.match(html, new RegExp(tc.submitLabel));
+    assert.match(
+      html,
+      new RegExp(
+        `<button type="submit" class="primary-btn">[\\s\\S]*${tc.iconClass}[\\s\\S]*${tc.submitLabel}`,
+      ),
+    );
+  }
+
+  // Interactive submit verifies shouldContinue for all 5 intents
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  try {
+    const { createRoot } = await import("react-dom/client");
+    for (const tc of cases) {
+      const container = fakeDoc.createElement("div");
+      fakeDoc.body.appendChild(container);
+      const rootNode = createRoot(container);
+
+      let received = null;
+      await act(async () => {
+        rootNode.render(
+          React.createElement(ConnectionSettings, {
+            scope: tc.scope,
+            entryIntent: tc.entryIntent,
+            settings: baseSettings,
+            configured: { gemini: false, deepseek: false },
+            missingKeys: tc.missingKeys,
+            devices: [],
+            locked: false,
+            onApply: (next, shouldContinue) => {
+              received = { next, shouldContinue };
+            },
+            onClear: () => baseSettings,
+          }),
+        );
+      });
+
+      const form = findAll(container, (n) => n.tagName === "FORM")[0];
+      await act(async () => {
+        getReactProps(form).onSubmit({ preventDefault() {} });
+      });
+
+      assert.ok(received, `onApply should be called for intent=${tc.entryIntent}`);
+      assert.equal(
+        received.shouldContinue,
+        tc.shouldContinue,
+        `shouldContinue mismatch for intent=${tc.entryIntent}`,
+      );
+
+      await act(async () => {
+        rootNode.unmount();
+      });
+      fakeDoc.body.removeChild(container);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("ConnectionSettings enforces Gemini key validation for import and live-start intents while allowing chat and summary intents to save translation-only keys", async () => {
+  const { ConnectionSettings } = await loadConnectionSettings();
+  const { fakeDoc, findAll, restore } = createFakeDom();
+
+  try {
+    const { createRoot } = await import("react-dom/client");
+
+    // 1. Import intent blocks empty Gemini key, focuses input, then saves with shouldContinue=false once filled
+    const importContainer = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(importContainer);
+    const importRoot = createRoot(importContainer);
+
+    let importApply = null;
+    await act(async () => {
+      importRoot.render(
+        React.createElement(ConnectionSettings, {
+          scope: "import",
+          entryIntent: "import",
+          settings: { ...baseSettings, geminiKey: "" },
+          configured: { gemini: false, deepseek: false },
+          missingKeys: { gemini: true, translation: false },
+          devices: [],
+          locked: false,
+          onApply: (next, shouldContinue) => {
+            importApply = { next, shouldContinue };
+          },
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+
+    const importForm = findAll(importContainer, (n) => n.tagName === "FORM")[0];
+    const importGeminiInput = findAll(
+      importContainer,
+      (n) => n.tagName === "INPUT" && n.getAttribute("id")?.endsWith("-gemini-key"),
+    )[0];
+    assert.ok(importGeminiInput, "Gemini key input should render for import intent");
+
+    fakeDoc.activeElement = null;
+    await act(async () => {
+      getReactProps(importForm).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(importApply, null, "Import intent must block empty Gemini key");
+    assert.match(importContainer.textContent, /请填写 Google AI Studio API Key（Gemini）。/);
+    assert.equal(fakeDoc.activeElement, importGeminiInput);
+
+    await act(async () => {
+      getReactProps(importGeminiInput).onChange({ target: { value: "gm-import-valid" } });
+    });
+    await act(async () => {
+      getReactProps(importForm).onSubmit({ preventDefault() {} });
+    });
+    assert.ok(importApply, "Import intent should submit once Gemini key is provided");
+    assert.equal(importApply.next.geminiKey, "gm-import-valid");
+    assert.equal(importApply.shouldContinue, false);
+
+    await act(async () => {
+      importRoot.unmount();
+    });
+    fakeDoc.body.removeChild(importContainer);
+
+    // 2. Live-start intent blocks empty Gemini key and calls onApply(..., true) once filled
+    const liveContainer = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(liveContainer);
+    const liveRoot = createRoot(liveContainer);
+
+    let liveApply = null;
+    await act(async () => {
+      liveRoot.render(
+        React.createElement(ConnectionSettings, {
+          scope: "live",
+          entryIntent: "live-start",
+          settings: { ...baseSettings, geminiKey: "" },
+          configured: { gemini: false, deepseek: false },
+          missingKeys: { gemini: true, translation: false },
+          devices: [],
+          locked: false,
+          onApply: (next, shouldContinue) => {
+            liveApply = { next, shouldContinue };
+          },
+          onClear: () => baseSettings,
+        }),
+      );
+    });
+
+    const liveForm = findAll(liveContainer, (n) => n.tagName === "FORM")[0];
+    const liveGeminiInput = findAll(
+      liveContainer,
+      (n) => n.tagName === "INPUT" && n.getAttribute("id")?.endsWith("-gemini-key"),
+    )[0];
+
+    await act(async () => {
+      getReactProps(liveForm).onSubmit({ preventDefault() {} });
+    });
+    assert.equal(liveApply, null, "Live-start intent must block empty Gemini key");
+
+    await act(async () => {
+      getReactProps(liveGeminiInput).onChange({ target: { value: "gm-live-valid" } });
+    });
+    await act(async () => {
+      getReactProps(liveForm).onSubmit({ preventDefault() {} });
+    });
+    assert.ok(liveApply, "Live-start intent should submit once Gemini key is provided");
+    assert.equal(liveApply.next.geminiKey, "gm-live-valid");
+    assert.equal(liveApply.shouldContinue, true);
+
+    await act(async () => {
+      liveRoot.unmount();
+    });
+    fakeDoc.body.removeChild(liveContainer);
+
+    // 3. Chat and summary intents in scope="live" do NOT require Gemini key when missingKeys is null
+    for (const intent of ["chat", "summary"]) {
+      const container = fakeDoc.createElement("div");
+      fakeDoc.body.appendChild(container);
+      const rootNode = createRoot(container);
+
+      let applied = null;
+      await act(async () => {
+        rootNode.render(
+          React.createElement(ConnectionSettings, {
+            scope: "live",
+            entryIntent: intent,
+            settings: { ...baseSettings, geminiKey: "" },
+            configured: { gemini: false, deepseek: false },
+            missingKeys: null,
+            devices: [],
+            locked: false,
+            onApply: (next, shouldContinue) => {
+              applied = { next, shouldContinue };
+            },
+            onClear: () => baseSettings,
+          }),
+        );
+      });
+
+      const form = findAll(container, (n) => n.tagName === "FORM")[0];
+      await act(async () => {
+        getReactProps(form).onSubmit({ preventDefault() {} });
+      });
+      assert.ok(applied, `${intent} intent should allow saving without Gemini key`);
+      assert.equal(applied.shouldContinue, intent === "summary");
+
+      await act(async () => {
+        rootNode.unmount();
+      });
+      fakeDoc.body.removeChild(container);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("Route pages wire explicit SettingsEntryIntent for chat, import, summary, live-start, and manual flows and reset state on close/apply", async () => {
+  const [liveSrc, recordsSrc, detailSrc] = await Promise.all([
+    readFile(path.join(root, "app/page.tsx"), "utf8"),
+    readFile(path.join(root, "app/records/page.tsx"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  // Live classroom page (/)
+  assert.match(liveSrc, /<LectureChatContainer[\s\S]*onOpenSettings=\{openChatSettings\}/);
+  assert.match(liveSrc, /const openChatSettings = useCallback\(\(\) => \{\s*setStartPrompt\(null\);\s*setSettingsIntent\("chat"\);/);
+  assert.match(liveSrc, /<ImportMediaDialog[\s\S]*onOpenSettings=\{openImportSettings\}/);
+  assert.match(liveSrc, /function openImportSettings\(\) \{\s*setStartPrompt\(importMissingKeys\);\s*setSettingsIntent\("import"\);/);
+  assert.match(liveSrc, /setSettingsIntent\("live-start"\)/);
+  assert.match(
+    liveSrc,
+    /if \(shouldContinue\) \{\s*if \(activeIntent === "summary"\) \{\s*void summary\.start\(nextSettings\);\s*\} else if \(activeIntent === "live-start"\) \{\s*void c\.start\(\);\s*\}\s*\}/,
+  );
+
+  // Records list page (/records)
+  assert.match(recordsSrc, /setSettingsIntent\("manual"\);\s*setSettingsMissingKeys\(null\);/);
+
+  // Record detail page (/records/[id])
+  assert.match(detailSrc, /const handleOpenChatSettings = useCallback\(\(\) => \{\s*openSettingsDialog\("chat"\);/);
+  assert.match(detailSrc, /<SummaryActionControls[\s\S]*onOpenSettings=\{\(\) => openSettingsDialog\("summary"\)\}/);
+  assert.match(
+    detailSrc,
+    /if \(shouldContinue && activeIntent === "summary"\) \{\s*void summary\.start\(nextSettings\);\s*\}/,
+  );
 });

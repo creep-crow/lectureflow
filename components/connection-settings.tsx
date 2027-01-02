@@ -63,6 +63,12 @@ const PRESET_URLS = {
 
 export type ProviderLockReason = "translation" | "summary" | null;
 export type ConnectionSettingsScope = "live" | "summary" | "import";
+export type SettingsEntryIntent =
+  | "live-start"
+  | "import"
+  | "summary"
+  | "chat"
+  | "manual";
 
 type FieldErrorKey =
   | "geminiKey"
@@ -71,11 +77,71 @@ type FieldErrorKey =
   | "translationModel"
   | "customVocabulary";
 
-function missingKeysMessage(missing: MissingConnectionKeys) {
+type SettingsIntentIcon = "play" | "sparkles" | "check";
+
+type SettingsIntentConfig = {
+  bannerMessage: string | null;
+  submitLabel: string;
+  submitIcon: SettingsIntentIcon;
+  shouldContinue: boolean;
+};
+
+function missingKeyLabels(missing?: MissingConnectionKeys | null): string[] {
+  if (!missing) return [];
   const items: string[] = [];
   if (missing.gemini) items.push("Google AI Studio API Key（Gemini 转写）");
   if (missing.translation) items.push("翻译与总结 API Key");
-  return `开始听讲前，请先填写 ${items.join(" 和 ")}。保存后将立即开始听讲。`;
+  return items;
+}
+
+function resolveSettingsIntentConfig(
+  entryIntent: SettingsEntryIntent,
+  missing?: MissingConnectionKeys | null,
+): SettingsIntentConfig {
+  const missingItems = missingKeyLabels(missing);
+  switch (entryIntent) {
+    case "live-start":
+      return {
+        bannerMessage: missingItems.length
+          ? `开始听讲前，请先填写 ${missingItems.join(" 和 ")}。保存后将立即开始听讲。`
+          : "开始听讲前，请先填写所需 API Key。保存后将立即开始听讲。",
+        submitLabel: "保存并开始听讲",
+        submitIcon: "play",
+        shouldContinue: true,
+      };
+    case "import":
+      return {
+        bannerMessage: missingItems.length
+          ? `导入音视频前，请先填写 ${missingItems.join(" 和 ")}。保存后将返回导入窗口。`
+          : "导入音视频前，请先填写所需 API Key。保存后将返回导入窗口。",
+        submitLabel: "保存并返回导入",
+        submitIcon: "check",
+        shouldContinue: false,
+      };
+    case "summary":
+      return {
+        bannerMessage:
+          "生成课堂总结前，请先填写翻译与总结 API Key。保存后将立即开始生成总结。",
+        submitLabel: "保存并生成总结",
+        submitIcon: "sparkles",
+        shouldContinue: true,
+      };
+    case "chat":
+      return {
+        bannerMessage:
+          "使用课堂 AI 问答前，请先填写翻译与总结 API Key。保存后将返回 AI 问答。",
+        submitLabel: "保存并返回问答",
+        submitIcon: "check",
+        shouldContinue: false,
+      };
+    case "manual":
+      return {
+        bannerMessage: null,
+        submitLabel: "保存并应用",
+        submitIcon: "check",
+        shouldContinue: false,
+      };
+  }
 }
 
 function joinDescribedBy(...ids: Array<string | false | undefined>) {
@@ -93,7 +159,7 @@ export function ConnectionSettings({
   settings,
   configured,
   missingKeys,
-  summaryIntent = false,
+  entryIntent = "manual",
   scope = "live",
   devices,
   locked,
@@ -105,13 +171,13 @@ export function ConnectionSettings({
   settings: Settings;
   configured: { gemini: boolean; deepseek: boolean };
   missingKeys?: MissingConnectionKeys | null;
-  summaryIntent?: boolean;
+  entryIntent?: SettingsEntryIntent;
   scope?: ConnectionSettingsScope;
   devices: MediaDeviceInfo[];
   locked: boolean;
   providerLockReason?: ProviderLockReason;
   geminiKeyRecovery?: boolean;
-  onApply: (settings: Settings, shouldStart?: boolean) => void;
+  onApply: (settings: Settings, shouldContinue?: boolean) => void;
   onClear: () => Settings;
 }) {
   const recoveryMode = Boolean(geminiKeyRecovery && locked);
@@ -132,16 +198,10 @@ export function ConnectionSettings({
     ? null
     : providerLockReason;
   const translationDisabled = locked || effectiveProviderLockReason !== null;
-  const showSummaryIntent = Boolean(
-    summaryIntent && !missingKeys && !recoveryMode,
-  );
+  const intentConfig = resolveSettingsIntentConfig(entryIntent, missingKeys);
   const submitLabel = recoveryMode
     ? "保存密钥并重试实时转写"
-    : missingKeys
-      ? "保存并开始听讲"
-      : showSummaryIntent
-        ? "保存并生成总结"
-      : "保存并应用";
+    : intentConfig.submitLabel;
   const idPrefix = useId();
   const geminiKeyId = `${idPrefix}-gemini-key`;
   const geminiKeyErrorId = `${idPrefix}-gemini-key-error`;
@@ -329,17 +389,10 @@ export function ConnectionSettings({
             Key，保存后将立即重试 Gemini Live 实时转写，无需停止听讲。
           </span>
         </div>
-      ) : missingKeys ? (
+      ) : intentConfig.bannerMessage ? (
         <div className="setup-banner" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
-          <span>{missingKeysMessage(missingKeys)}</span>
-        </div>
-      ) : showSummaryIntent ? (
-        <div className="setup-banner" role="alert">
-          <AlertTriangle size={16} aria-hidden="true" />
-          <span>
-            生成课堂总结前，请先填写翻译与总结 API Key。保存后将立即开始生成总结。
-          </span>
+          <span>{intentConfig.bannerMessage}</span>
         </div>
       ) : null}
       <form
@@ -374,7 +427,12 @@ export function ConnectionSettings({
             }
             return;
           }
-          if (showGeminiKeyField && missingKeys && !geminiKey && !configured.gemini) {
+          const requiresGeminiKey =
+            showGeminiKeyField &&
+            (Boolean(missingKeys?.gemini) ||
+              entryIntent === "live-start" ||
+              entryIntent === "import");
+          if (requiresGeminiKey && !geminiKey && !configured.gemini) {
             nextErrors.geminiKey = "请填写 Google AI Studio API Key（Gemini）。";
           }
 
@@ -455,7 +513,7 @@ export function ConnectionSettings({
                 deepseekKey: keys[0] || "",
                 translationKeys: keys.slice(1),
               },
-              Boolean(missingKeys) || showSummaryIntent,
+              intentConfig.shouldContinue,
             );
           } catch {
             setError(
@@ -1030,9 +1088,9 @@ export function ConnectionSettings({
           >
             {recoveryMode ? (
               <RefreshCw size={15} aria-hidden="true" />
-            ) : missingKeys ? (
+            ) : intentConfig.submitIcon === "play" ? (
               <Play size={15} aria-hidden="true" />
-            ) : showSummaryIntent ? (
+            ) : intentConfig.submitIcon === "sparkles" ? (
               <Sparkles size={15} aria-hidden="true" />
             ) : (
               <Check size={15} aria-hidden="true" />

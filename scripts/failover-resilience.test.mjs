@@ -2965,10 +2965,10 @@ test("app/page.tsx wires geminiKeyRecovery, shared openConnectionSettings helper
     pageSource,
     /geminiKeyRecovery\s*=\s*c\.status === "live"\s*&&\s*c\.fallbackActive\s*&&\s*c\.failoverProbeState === "auth_failed"/,
   );
-  // Shared helper clears startPrompt, opens settings, and refreshes devices
+  // Shared helper clears startPrompt, resets settingsIntent, opens settings, and refreshes devices
   assert.match(
     pageSource,
-    /function openConnectionSettings\(\)\s*\{\s*setStartPrompt\(null\);(?:\s*setSummarySettingsIntent\(false\);)?\s*setSettingsOpen\(true\);\s*void c\.refreshDevices\(\);\s*\}/,
+    /function openConnectionSettings\(\)\s*\{\s*setStartPrompt\(null\);\s*setSettingsIntent\("manual"\);\s*setSettingsOpen\(true\);\s*void c\.refreshDevices\(\);\s*\}/,
   );
   // Header settings button and both failover recovery buttons use openConnectionSettings
   const openHelperMatches = pageSource.match(/onClick=\{openConnectionSettings\}/g) || [];
@@ -2980,7 +2980,7 @@ test("app/page.tsx wires geminiKeyRecovery, shared openConnectionSettings helper
   // ConnectionSettings receives geminiKeyRecovery and recovery submit updates only geminiKey + retries Live
   assert.match(
     pageSource,
-    /<ConnectionSettings[\s\S]*geminiKeyRecovery=\{geminiKeyRecovery\}[\s\S]*if \(geminiKeyRecovery\)\s*\{\s*c\.setSettings\(\{\s*\.\.\.c\.settings,\s*geminiKey:\s*nextSettings\.geminiKey,\s*\}\);\s*setSettingsOpen\(false\);\s*setStartPrompt\(null\);\s*void c\.retryLiveNow\(\);\s*return;\s*\}/,
+    /<ConnectionSettings[\s\S]*geminiKeyRecovery=\{geminiKeyRecovery\}[\s\S]*if \(geminiKeyRecovery\)\s*\{\s*c\.setSettings\(\{\s*\.\.\.c\.settings,\s*geminiKey:\s*nextSettings\.geminiKey,\s*\}\);\s*setSettingsOpen\(false\);\s*setStartPrompt\(null\);\s*setSettingsIntent\("manual"\);\s*void c\.retryLiveNow\(\);\s*return;\s*\}/,
   );
 });
 

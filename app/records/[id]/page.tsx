@@ -21,7 +21,10 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
-import { ConnectionSettings } from "@/components/connection-settings";
+import {
+  ConnectionSettings,
+  type SettingsEntryIntent,
+} from "@/components/connection-settings";
 import { CopyTranscriptButton } from "@/components/copy-transcript-button";
 import { InlineTitleRename } from "@/components/inline-title-rename";
 import { McpSummaryDialog } from "@/components/mcp-summary-dialog";
@@ -145,7 +148,8 @@ export default function RecordDetail() {
       stale?: boolean;
     }>({ classroomId: null, data: null }),
     [settingsOpen, setSettingsOpen] = useState(false),
-    [summarySettingsIntent, setSummarySettingsIntent] = useState(false),
+    [settingsIntent, setSettingsIntent] =
+      useState<SettingsEntryIntent>("manual"),
     [settings, setSettingsState] = useState<Settings>(initialSettings),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false });
   useEffect(() => {
@@ -1767,17 +1771,20 @@ export default function RecordDetail() {
   const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
-  const openSettingsDialog = useCallback((forSummary = false) => {
-    try {
-      setSettingsState(readConnectionSettings(localStorage, initialSettings));
-    } catch {
-      // Ignore storage read errors when localStorage is unavailable.
-    }
-    setSummarySettingsIntent(forSummary);
-    setSettingsOpen(true);
-  }, []);
+  const openSettingsDialog = useCallback(
+    (intent: SettingsEntryIntent = "manual") => {
+      try {
+        setSettingsState(readConnectionSettings(localStorage, initialSettings));
+      } catch {
+        // Ignore storage read errors when localStorage is unavailable.
+      }
+      setSettingsIntent(intent);
+      setSettingsOpen(true);
+    },
+    [],
+  );
   const handleOpenChatSettings = useCallback(() => {
-    openSettingsDialog(true);
+    openSettingsDialog("chat");
   }, [openSettingsDialog]);
   return (
     <RecordsShell
@@ -1787,7 +1794,7 @@ export default function RecordDetail() {
         summary.generating ? summaryLeaveBlockedReason : undefined
       }
       onLockedNavigate={() => setError({ message: summaryLeaveBlockedReason })}
-      onOpenSettings={() => openSettingsDialog(false)}
+      onOpenSettings={() => openSettingsDialog("manual")}
     >
       <Link href={backHref} className="record-back">
         {hasSearchReturn ? "← 返回课堂记录（保留搜索结果）" : "← 返回课堂记录"}
@@ -2088,7 +2095,7 @@ export default function RecordDetail() {
                     void summary.start(undefined, template)
                   }
                   onStop={summary.stop}
-                  onOpenSettings={() => openSettingsDialog(true)}
+                  onOpenSettings={() => openSettingsDialog("summary")}
                   onOpenMcp={() => setMcpOpen(true)}
                   layout="record"
                 />
@@ -2282,7 +2289,7 @@ export default function RecordDetail() {
         open={settingsOpen}
         onOpenChange={(open) => {
           setSettingsOpen(open);
-          if (!open) setSummarySettingsIntent(false);
+          if (!open) setSettingsIntent("manual");
         }}
       >
         <DialogContent className="settings-dialog">
@@ -2292,7 +2299,7 @@ export default function RecordDetail() {
               settings={settings}
               configured={configured}
               missingKeys={null}
-              summaryIntent={summarySettingsIntent}
+              entryIntent={settingsIntent}
               devices={[]}
               locked={false}
               providerLockReason={summary.generating ? "summary" : null}
@@ -2302,13 +2309,13 @@ export default function RecordDetail() {
                 setSettingsState(reset);
                 return reset;
               }}
-              onApply={(nextSettings, shouldStart) => {
+              onApply={(nextSettings, shouldContinue) => {
                 saveConnectionSettings(localStorage, nextSettings);
                 setSettingsState(nextSettings);
                 setSettingsOpen(false);
-                const resumeSummary = summarySettingsIntent;
-                setSummarySettingsIntent(false);
-                if (shouldStart && resumeSummary) {
+                const activeIntent = settingsIntent;
+                setSettingsIntent("manual");
+                if (shouldContinue && activeIntent === "summary") {
                   void summary.start(nextSettings);
                 }
               }}

@@ -18,7 +18,10 @@ import {
 } from "lucide-react";
 import { ImportMediaDialog } from "@/components/import-media-dialog";
 import { ClassroomExportDialog } from "@/components/classroom-export-dialog";
-import { ConnectionSettings } from "@/components/connection-settings";
+import {
+  ConnectionSettings,
+  type SettingsEntryIntent,
+} from "@/components/connection-settings";
 import { RecordsShell } from "@/components/records-shell";
 import { LiveStatusRegion } from "@/components/live-status-region";
 import { RecoveryBanner } from "@/components/recovery-banner";
@@ -60,6 +63,7 @@ import {
   readConnectionSettings,
   resolveMissingConnectionKeys,
   saveConnectionSettings,
+  type MissingConnectionKeys,
 } from "@/lib/connection-preferences";
 import { runRecordsMediaImport } from "@/lib/records-media-import";
 import {
@@ -169,6 +173,10 @@ export default function RecordsPage() {
     [retryingAudioCleanup, setRetryingAudioCleanup] = useState(false),
     [importOpen, setImportOpen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
+    [settingsIntent, setSettingsIntent] =
+      useState<SettingsEntryIntent>("manual"),
+    [settingsMissingKeys, setSettingsMissingKeys] =
+      useState<MissingConnectionKeys | null>(null),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [importSettings, setImportSettings] = useState<Settings>(initialSettings);
   useEffect(() => {
@@ -190,12 +198,20 @@ export default function RecordsPage() {
     setImportAudioWarning("");
     setImportOpen(true);
   }
-  function openSettingsDialog() {
+  function openSettingsDialog(intent: SettingsEntryIntent = "manual") {
+    let latestSettings = initialSettings;
     try {
-      setImportSettings(readConnectionSettings(localStorage, initialSettings));
+      latestSettings = readConnectionSettings(localStorage, initialSettings);
     } catch {
-      setImportSettings(initialSettings);
+      latestSettings = initialSettings;
     }
+    setImportSettings(latestSettings);
+    setSettingsIntent(intent);
+    setSettingsMissingKeys(
+      intent === "import"
+        ? resolveMissingConnectionKeys(latestSettings, configured)
+        : null,
+    );
     setSettingsOpen(true);
   }
   const currentListUrl = buildRecordListUrl({
@@ -453,7 +469,7 @@ export default function RecordsPage() {
       navigationLocked={importing}
       navigationLockedReason={importing ? importLeaveBlockedReason : undefined}
       onLockedNavigate={() => setError({ message: importLeaveBlockedReason })}
-      onOpenSettings={openSettingsDialog}
+      onOpenSettings={() => openSettingsDialog("manual")}
     >
       <div className="records-heading">
         <div>
@@ -1422,7 +1438,7 @@ export default function RecordsPage() {
         )}
         defaultRetainLocalAudio={importSettings.retainLocalAudio}
         audioWarning={importAudioWarning}
-        onOpenSettings={openSettingsDialog}
+        onOpenSettings={() => openSettingsDialog("import")}
         onRunImport={async ({
           file,
           title: nextTitle,
@@ -1511,14 +1527,29 @@ export default function RecordsPage() {
         }}
         data={exportData}
       />
-      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+      <Dialog
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) {
+            setSettingsIntent("manual");
+            setSettingsMissingKeys(null);
+          }
+        }}
+      >
         <DialogContent className="settings-dialog">
           {settingsOpen && (
             <ConnectionSettings
               scope="import"
               settings={importSettings}
               configured={configured}
-              missingKeys={null}
+              entryIntent={settingsIntent}
+              missingKeys={
+                settingsIntent === "import"
+                  ? (settingsMissingKeys ??
+                    resolveMissingConnectionKeys(importSettings, configured))
+                  : null
+              }
               devices={[]}
               locked={importing}
               onClear={() => {
@@ -1531,6 +1562,8 @@ export default function RecordsPage() {
                 saveConnectionSettings(localStorage, nextSettings);
                 setImportSettings(nextSettings);
                 setSettingsOpen(false);
+                setSettingsIntent("manual");
+                setSettingsMissingKeys(null);
               }}
             />
           )}
