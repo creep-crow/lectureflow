@@ -358,6 +358,93 @@ const useSummaryTemplatesUrl = asModule(
     ['"@/lib/summary-templates"', JSON.stringify(summaryTemplatesUrl)],
   ]),
 );
+const summaryAlertDialogShimUrl = asModule(`
+  import React, { createContext, useContext } from ${JSON.stringify(reactUrl)};
+  const Ctx = createContext({ open: false, onOpenChange: () => {} });
+  export function AlertDialog({ open = false, onOpenChange = () => {}, children }) {
+    return React.createElement(Ctx.Provider, { value: { open, onOpenChange } }, children);
+  }
+  export function AlertDialogTrigger({ asChild, children }) {
+    const { onOpenChange } = useContext(Ctx);
+    if (asChild && React.isValidElement(children)) {
+      const origOnClick = children.props?.onClick;
+      return React.cloneElement(children, {
+        onClick: (e) => {
+          origOnClick?.(e);
+          if (!e?.defaultPrevented) onOpenChange(true);
+        },
+      });
+    }
+    return React.createElement("button", { type: "button", onClick: () => onOpenChange(true) }, children);
+  }
+  export function AlertDialogContent({ children, ...props }) {
+    const { open, onOpenChange } = useContext(Ctx);
+    if (!open) return null;
+    return React.createElement(
+      "div",
+      {
+        role: "alertdialog",
+        "data-slot": "alert-dialog-content",
+        onKeyDown: (e) => {
+          if (e?.key === "Escape") onOpenChange(false);
+        },
+        ...props,
+      },
+      children,
+    );
+  }
+  export function AlertDialogHeader({ children, ...props }) {
+    return React.createElement("div", { "data-slot": "alert-dialog-header", ...props }, children);
+  }
+  export function AlertDialogFooter({ children, ...props }) {
+    return React.createElement("div", { "data-slot": "alert-dialog-footer", ...props }, children);
+  }
+  export function AlertDialogTitle({ children, ...props }) {
+    return React.createElement("h2", { "data-slot": "alert-dialog-title", ...props }, children);
+  }
+  export function AlertDialogDescription({ children, ...props }) {
+    return React.createElement("p", { "data-slot": "alert-dialog-description", ...props }, children);
+  }
+  export function AlertDialogCancel({ children, onClick, disabled, ...props }) {
+    const { onOpenChange } = useContext(Ctx);
+    return React.createElement(
+      "button",
+      {
+        type: "button",
+        "data-slot": "alert-dialog-cancel",
+        disabled,
+        onClick: (e) => {
+          onClick?.(e);
+          if (!e?.defaultPrevented) onOpenChange(false);
+        },
+        ...props,
+      },
+      children,
+    );
+  }
+  export function AlertDialogAction({ children, onClick, disabled, ...props }) {
+    const { onOpenChange } = useContext(Ctx);
+    return React.createElement(
+      "button",
+      {
+        type: "button",
+        "data-slot": "alert-dialog-action",
+        disabled,
+        onClick: (e) => {
+          onClick?.(e);
+          if (!e?.defaultPrevented) onOpenChange(false);
+        },
+        ...props,
+      },
+      children,
+    );
+  }
+`);
+const summaryButtonShimUrl = asModule(`
+  export function buttonVariants({ variant = "default" } = {}) {
+    return "btn-" + variant;
+  }
+`);
 const summaryDialogShimUrl = asModule(`
   import React from ${JSON.stringify(reactUrl)};
   export function Dialog({ open = true, children }) {
@@ -387,6 +474,8 @@ const summaryPanelActionsUrl = asModule(
   await compileModule(
     "components/summary-panel-actions.tsx",
     [
+      ['"@/components/ui/alert-dialog"', JSON.stringify(summaryAlertDialogShimUrl)],
+      ['"@/components/ui/button"', JSON.stringify(summaryButtonShimUrl)],
       ['"@/components/ui/dialog"', JSON.stringify(summaryDialogShimUrl)],
       ['"@/lib/classroom-client"', JSON.stringify(classroomClientUrl)],
       ['"@/lib/summary-templates"', JSON.stringify(summaryTemplatesUrl)],
@@ -1640,7 +1729,7 @@ test("SummaryActionControls selects built-in presets and persists custom templat
       },
     });
 
-    // 4. Open edit dialog for the custom template and delete it
+    // 4. Open edit dialog for the custom template and confirm deletion
     const editBtn = findAll(
       liveView,
       (n) => n.tagName === "BUTTON" && n.textContent.includes("编辑"),
@@ -1656,6 +1745,22 @@ test("SummaryActionControls selects built-in presets and persists custom templat
     assert.ok(deleteBtn, "delete button should appear inside custom template edit dialog");
     await act(async () => {
       deleteBtn.click();
+    });
+
+    // Clicking 删除模板 must open confirmation dialog without deleting yet
+    assert.equal(
+      summaryTemplatesMod.readSummaryTemplatePreferences(globalThis.localStorage)
+        .customTemplates.length,
+      1,
+      "clicking 删除模板 should require confirmation before deleting",
+    );
+    const confirmDeleteBtn = findAll(
+      liveView,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-action",
+    )[0];
+    assert.ok(confirmDeleteBtn, "confirmation dialog should render confirm button");
+    await act(async () => {
+      confirmDeleteBtn.click();
     });
 
     const afterDelete = summaryTemplatesMod.readSummaryTemplatePreferences(
@@ -1978,7 +2083,20 @@ test("SummaryActionControls editor form saves custom templates, surfaces localSt
     await act(async () => {
       deleteBtn.click();
     });
+    const confirmDeleteBtn = findAll(
+      container,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-action",
+    )[0];
+    assert.ok(confirmDeleteBtn, "expected confirmation action button before delete");
+    await act(async () => {
+      confirmDeleteBtn.click();
+    });
 
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "confirmation dialog must close after failed delete attempt",
+    );
     assert.equal(
       changedEventCount,
       eventsBeforeFail,
@@ -2022,6 +2140,365 @@ test("SummaryActionControls editor form saves custom templates, surfaces localSt
         .customTemplates.length,
       0,
       "must not silently recreate a duplicate template after cross-tab deletion",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    restore();
+  }
+});
+
+test("SummaryActionControls requires AlertDialog confirmation before deleting custom templates, preserves draft on cancel or Escape, and resets confirmation state when editor closes", async () => {
+  const { fakeDoc, findAll, restore } = createFakeDom();
+  const { createRoot } = await import("react-dom/client");
+
+  const backingStore = new Map();
+  let failWritesWith = null;
+  globalThis.localStorage = {
+    getItem: (k) => (backingStore.has(k) ? backingStore.get(k) : null),
+    setItem: (k, v) => {
+      if (failWritesWith) throw failWritesWith;
+      backingStore.set(k, String(v));
+    },
+    removeItem: (k) => backingStore.delete(k),
+  };
+
+  const windowListeners = new Map();
+  globalThis.window.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+    windowListeners.get(type).add(fn);
+  };
+  globalThis.window.removeEventListener = (type, fn) => {
+    windowListeners.get(type)?.delete(fn);
+  };
+  globalThis.window.dispatchEvent = (event) => {
+    const set = windowListeners.get(event.type);
+    if (set) {
+      for (const fn of set) fn(event);
+    }
+    return true;
+  };
+
+  summaryTemplatesMod.saveSummaryTemplatePreferences(globalThis.localStorage, {
+    selectedTemplateId: "custom-lit-1",
+    customTemplates: [
+      {
+        id: "custom-lit-1",
+        name: "文学研讨课 · 论文精读",
+        sections: [
+          { title: "核心论点与文献脉络", instruction: "提炼研究问题与理论前提。" },
+          { title: "关键文本细读", instruction: "拆解原文段落与修辞特征。" },
+          { title: "延伸讨论", instruction: "记录研讨反驳与待查文献。" },
+        ],
+        guidance: "保留英文术语对照。",
+      },
+    ],
+  });
+
+  function setInputValue(el, value) {
+    el.value = value;
+    const propsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    if (propsKey && typeof el[propsKey]?.onChange === "function") {
+      el[propsKey].onChange({ target: el, currentTarget: el });
+      return;
+    }
+    el.dispatchEvent({
+      type: "input",
+      bubbles: true,
+      target: el,
+      currentTarget: el,
+    });
+  }
+
+  function Harness() {
+    return React.createElement(SummaryActionControls, {
+      hasAnalyses: false,
+      generating: false,
+      disabled: false,
+      progress: { characters: 0, thinking: false },
+      error: null,
+      missingKeyPrompt: false,
+      onGenerate: () => {},
+      onStop: () => {},
+      onOpenSettings: () => {},
+      onOpenMcp: () => {},
+      layout: "sidebar",
+    });
+  }
+
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(Harness));
+    });
+
+    // Open edit dialog for the custom template
+    const editBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("编辑"),
+    )[0];
+    assert.ok(editBtn);
+    await act(async () => {
+      editBtn.click();
+    });
+
+    // Make unsaved edits to the draft
+    const nameInput = findAll(
+      container,
+      (n) => n.tagName === "INPUT" && (n.getAttribute("id") || "").endsWith("-name"),
+    )[0];
+    const sec1Title = findAll(
+      container,
+      (n) => n.tagName === "INPUT" && n.getAttribute("aria-label") === "第 1 节标题",
+    )[0];
+    const guidanceInput = findAll(
+      container,
+      (n) =>
+        n.tagName === "TEXTAREA" &&
+        (n.getAttribute("id") || "").endsWith("-guidance"),
+    )[0];
+    await act(async () => {
+      setInputValue(nameInput, "未保存的新标题草稿");
+      setInputValue(sec1Title, "未保存的章节草稿");
+      setInputValue(guidanceInput, "未保存的格式要求草稿");
+    });
+
+    // 1. Clicking 删除模板 opens AlertDialog with template name, section count, and destructive confirm button
+    const deleteBtn = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("删除模板"),
+    )[0];
+    await act(async () => {
+      deleteBtn.click();
+    });
+
+    const alertDialog = findAll(
+      container,
+      (n) => n.getAttribute?.("role") === "alertdialog",
+    )[0];
+    assert.ok(alertDialog, "clicking 删除模板 must open AlertDialog");
+    assert.ok(
+      alertDialog.textContent.includes("确认删除自定义模板「文学研讨课 · 论文精读」？"),
+      "AlertDialog title must display active template name",
+    );
+    assert.ok(
+      alertDialog.textContent.includes("3 个自定义章节与格式要求"),
+      "AlertDialog description must display section count",
+    );
+    assert.ok(
+      alertDialog.textContent.includes("通用课堂（默认）"),
+      "AlertDialog description must state fallback to default template",
+    );
+    assert.ok(
+      alertDialog.textContent.includes("已生成的课堂总结不受影响"),
+      "AlertDialog description must clarify saved lecture summaries are unaffected",
+    );
+    const confirmAction = findAll(
+      alertDialog,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-action",
+    )[0];
+    assert.ok(confirmAction);
+    assert.equal(confirmAction.textContent.trim(), "确认删除");
+    assert.ok(
+      confirmAction.className.includes("btn-destructive"),
+      "confirm button must use destructive variant",
+    );
+    assert.equal(
+      summaryTemplatesMod.readSummaryTemplatePreferences(globalThis.localStorage)
+        .customTemplates.length,
+      1,
+      "template must NOT be deleted before confirmation",
+    );
+
+    // 2. Clicking 取消 closes only AlertDialog and preserves unsaved draft edits
+    const cancelAction = findAll(
+      alertDialog,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-cancel",
+    )[0];
+    assert.ok(cancelAction);
+    assert.equal(cancelAction.textContent.trim(), "取消");
+    await act(async () => {
+      cancelAction.click();
+    });
+
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "AlertDialog must close on cancel",
+    );
+    assert.ok(
+      container.textContent.includes("编辑自定义总结模板"),
+      "editor dialog must remain open on cancel",
+    );
+    assert.equal(
+      findAll(
+        container,
+        (n) => n.tagName === "INPUT" && (n.getAttribute("id") || "").endsWith("-name"),
+      )[0].value,
+      "未保存的新标题草稿",
+      "unsaved name draft must be preserved after cancel",
+    );
+    assert.equal(
+      findAll(
+        container,
+        (n) => n.tagName === "INPUT" && n.getAttribute("aria-label") === "第 1 节标题",
+      )[0].value,
+      "未保存的章节草稿",
+      "unsaved section title draft must be preserved after cancel",
+    );
+    assert.equal(
+      findAll(
+        container,
+        (n) =>
+          n.tagName === "TEXTAREA" &&
+          (n.getAttribute("id") || "").endsWith("-guidance"),
+      )[0].value,
+      "未保存的格式要求草稿",
+      "unsaved guidance draft must be preserved after cancel",
+    );
+
+    // 3. Re-open AlertDialog and press Escape: closes only AlertDialog and preserves unsaved draft
+    await act(async () => {
+      deleteBtn.click();
+    });
+    const alertDialog2 = findAll(
+      container,
+      (n) => n.getAttribute?.("role") === "alertdialog",
+    )[0];
+    assert.ok(alertDialog2);
+    const propsKey = Object.keys(alertDialog2).find((k) =>
+      k.startsWith("__reactProps$"),
+    );
+    assert.ok(propsKey && typeof alertDialog2[propsKey]?.onKeyDown === "function");
+    await act(async () => {
+      alertDialog2[propsKey].onKeyDown({ key: "Escape" });
+    });
+
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "AlertDialog must close on Escape",
+    );
+    assert.ok(
+      container.textContent.includes("编辑自定义总结模板"),
+      "editor dialog must remain open on Escape",
+    );
+    assert.equal(
+      findAll(
+        container,
+        (n) => n.tagName === "INPUT" && (n.getAttribute("id") || "").endsWith("-name"),
+      )[0].value,
+      "未保存的新标题草稿",
+      "unsaved draft must be preserved after Escape",
+    );
+
+    // 4. Closing parent editor dialog resets AlertDialog open state on re-open
+    await act(async () => {
+      deleteBtn.click();
+    });
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      1,
+    );
+    const editorCancelBtn = findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" &&
+        n.textContent.trim() === "取消" &&
+        n.getAttribute?.("data-slot") !== "alert-dialog-cancel",
+    )[0];
+    assert.ok(editorCancelBtn);
+    await act(async () => {
+      editorCancelBtn.click();
+    });
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("data-dialog") === "true").length,
+      0,
+    );
+    await act(async () => {
+      editBtn.click();
+    });
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "re-opening editor must start with confirmation dialog closed",
+    );
+
+    // 5. Re-open AlertDialog and fail storage write on confirm: closes AlertDialog, keeps editor open with inline error
+    const storageErr = new Error("SecurityError");
+    storageErr.name = "SecurityError";
+    failWritesWith = storageErr;
+    const deleteBtnAfterReopen = findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent.includes("删除模板"),
+    )[0];
+    await act(async () => {
+      deleteBtnAfterReopen.click();
+    });
+    const confirmOnError = findAll(
+      container,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-action",
+    )[0];
+    await act(async () => {
+      confirmOnError.click();
+    });
+
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "AlertDialog must close after storage write error",
+    );
+    assert.ok(
+      container.textContent.includes("编辑自定义总结模板"),
+      "editor dialog must stay open on storage write error",
+    );
+    assert.ok(
+      findAll(container, (n) => n.getAttribute?.("role") === "alert").some((n) =>
+        n.textContent.includes("无法写入浏览器本地存储"),
+      ),
+      "inline error alert must explain storage write failure",
+    );
+    assert.equal(
+      summaryTemplatesMod.readSummaryTemplatePreferences(globalThis.localStorage)
+        .customTemplates.length,
+      1,
+      "template must remain intact on storage error",
+    );
+
+    // 6. Re-open AlertDialog and confirm deletion with working storage: closes both dialogs and resets to default template
+    failWritesWith = null;
+    await act(async () => {
+      deleteBtnAfterReopen.click();
+    });
+    const confirmSuccess = findAll(
+      container,
+      (n) => n.getAttribute?.("data-slot") === "alert-dialog-action",
+    )[0];
+    await act(async () => {
+      confirmSuccess.click();
+    });
+
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("role") === "alertdialog").length,
+      0,
+      "AlertDialog must close after successful deletion",
+    );
+    assert.equal(
+      findAll(container, (n) => n.getAttribute?.("data-dialog") === "true").length,
+      0,
+      "editor dialog must close after successful deletion",
+    );
+    const prefsAfter = summaryTemplatesMod.readSummaryTemplatePreferences(
+      globalThis.localStorage,
+    );
+    assert.equal(prefsAfter.customTemplates.length, 0);
+    assert.equal(
+      prefsAfter.selectedTemplateId,
+      summaryTemplatesMod.DEFAULT_SUMMARY_TEMPLATE_ID,
     );
   } finally {
     await act(async () => {

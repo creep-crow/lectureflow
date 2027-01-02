@@ -17,6 +17,18 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { buttonVariants } from "@/components/ui/button";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -26,6 +38,7 @@ import type { RecoveryError } from "@/lib/classroom-client";
 import {
   BUILT_IN_SUMMARY_TEMPLATES,
   calculateCustomTemplateChars,
+  DEFAULT_SUMMARY_TEMPLATE_ID,
   MAX_CUSTOM_TEMPLATE_TOTAL_CHARS,
   MAX_CUSTOM_TEMPLATES,
   MAX_SECTION_INSTRUCTION_CHARS,
@@ -120,18 +133,41 @@ export function SummaryActionControls({
   );
   const [draftGuidance, setDraftGuidance] = useState("");
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   const selectedCustomTemplate: CustomSummaryTemplate | null =
     templates.customTemplates.find(
       (item) => item.id === templates.selectedTemplateId,
     ) ?? null;
 
+  const editingTemplate: CustomSummaryTemplate | null = editingId
+    ? (templates.customTemplates.find((item) => item.id === editingId) ?? null)
+    : null;
+
+  const defaultTemplateName =
+    BUILT_IN_SUMMARY_TEMPLATES.find(
+      (item) => item.id === DEFAULT_SUMMARY_TEMPLATE_ID,
+    )?.name ?? "通用课堂（默认）";
+
+  const deleteTargetName =
+    editingTemplate?.name ?? (draftName.trim() || "未命名模板");
+  const deleteTargetSectionCount =
+    editingTemplate?.sections.length ?? draftSections.length;
+
   const isEmpty = !hasAnalyses;
   const barClass = isEmpty
     ? `summary-action-stack ${layout === "record" ? "is-record" : ""}`
     : `summary-action-bar ${layout === "record" ? "is-record" : ""}`;
 
+  const handleEditorOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setDeleteConfirmOpen(false);
+    }
+    setEditorOpen(nextOpen);
+  };
+
   const openCreateEditor = () => {
+    setDeleteConfirmOpen(false);
     setEditingId(null);
     setDraftName("");
     setDraftSections(emptyDraftSections());
@@ -141,6 +177,7 @@ export function SummaryActionControls({
   };
 
   const openEditEditor = (template: CustomSummaryTemplate) => {
+    setDeleteConfirmOpen(false);
     setEditingId(template.id);
     setDraftName(template.name);
     setDraftSections(
@@ -221,11 +258,13 @@ export function SummaryActionControls({
       setEditorError(result.error);
       return;
     }
+    setDeleteConfirmOpen(false);
     setEditorOpen(false);
     setEditorError(null);
   };
 
-  const handleDeleteTemplate = () => {
+  const handleConfirmDeleteTemplate = () => {
+    setDeleteConfirmOpen(false);
     if (!editingId) return;
     const result = templates.deleteCustomTemplate(editingId);
     if (!result.ok) {
@@ -409,7 +448,7 @@ export function SummaryActionControls({
       )}
 
       {editorOpen && (
-        <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+        <Dialog open={editorOpen} onOpenChange={handleEditorOpenChange}>
           <DialogContent className="summary-template-dialog">
             <DialogTitle className="summary-template-dialog-title">
               {editingId ? "编辑自定义总结模板" : "新建自定义总结模板"}
@@ -579,14 +618,41 @@ export function SummaryActionControls({
 
             <div className="summary-template-dialog-footer">
               {editingId ? (
-                <button
-                  type="button"
-                  className="outline-btn summary-template-delete-btn"
-                  onClick={handleDeleteTemplate}
+                <AlertDialog
+                  open={Boolean(editingId && deleteConfirmOpen)}
+                  onOpenChange={setDeleteConfirmOpen}
                 >
-                  <Trash2 size={13} aria-hidden="true" />
-                  删除模板
-                </button>
+                  <AlertDialogTrigger asChild>
+                    <button
+                      type="button"
+                      className="outline-btn summary-template-delete-btn"
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                      删除模板
+                    </button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>
+                        确认删除自定义模板「{deleteTargetName}」？
+                      </AlertDialogTitle>
+                      <AlertDialogDescription>
+                        删除后将永久移除该模板的 {deleteTargetSectionCount}{" "}
+                        个自定义章节与格式要求，且无法恢复。当前选择将恢复为「
+                        {defaultTemplateName}」，已生成的课堂总结不受影响。
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>取消</AlertDialogCancel>
+                      <AlertDialogAction
+                        className={buttonVariants({ variant: "destructive" })}
+                        onClick={handleConfirmDeleteTemplate}
+                      >
+                        确认删除
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               ) : (
                 <span />
               )}
@@ -594,7 +660,7 @@ export function SummaryActionControls({
                 <button
                   type="button"
                   className="outline-btn"
-                  onClick={() => setEditorOpen(false)}
+                  onClick={() => handleEditorOpenChange(false)}
                 >
                   取消
                 </button>
