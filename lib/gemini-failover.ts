@@ -96,7 +96,12 @@ export class GeminiFailoverController {
   private stoppingChunks: GeminiChunks | null = null;
   private probingLive: GeminiLive | null = null;
   private manualRetryingLive: GeminiLive | null = null;
+  private manualRetryAbort: AbortController | null = null;
   private manualRetryPromise?: Promise<boolean>;
+  private activeRebind: {
+    target: GeminiLive | GeminiChunks;
+    promise: Promise<boolean>;
+  } | null = null;
   private outputQueue: OrderedStage[] = [];
   private probeAbort: AbortController | null = null;
   private state: FailoverLifecycleState = "idle";
@@ -182,12 +187,50 @@ export class GeminiFailoverController {
       : true;
   }
 
+  private isChunksMicRebinding(chunks: GeminiChunks | null): boolean {
+    if (!chunks) return false;
+    return typeof chunks.isMicRebinding === "function"
+      ? chunks.isMicRebinding()
+      : false;
+  }
+
+  private async waitForActiveRebind(signal?: AbortSignal): Promise<void> {
+    while (
+      this.activeRebind &&
+      this.activeChunks &&
+      this.activeRebind.target === this.activeChunks
+    ) {
+      if (signal?.aborted) return;
+      const pending = this.activeRebind.promise;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener("abort", finish);
+          resolve();
+        };
+        if (signal) {
+          if (signal.aborted) {
+            finish();
+            return;
+          }
+          signal.addEventListener("abort", finish, { once: true });
+        }
+        void pending.then(finish, finish);
+      });
+      if (signal?.aborted) return;
+    }
+  }
+
   private resetProbeBudget() {
     this.consumedProbeAttempts = 0;
     this.livePromotedAt = null;
   }
 
   private cancelManualRetry() {
+    this.manualRetryAbort?.abort();
+    this.manualRetryAbort = null;
     const manualRetry = this.manualRetryingLive;
     this.manualRetryingLive = null;
     if (manualRetry) void manualRetry.cleanup();
@@ -325,6 +368,7 @@ export class GeminiFailoverController {
   private handleInternalStop(emitModeReset: boolean) {
     this.activeLive = null;
     this.activeChunks = null;
+    this.activeRebind = null;
     this.fallbackCaptureReady = false;
     this.fallbackReason = undefined;
     this.probeState = "idle";
@@ -594,6 +638,7 @@ export class GeminiFailoverController {
     }
     this.livePromotedAt = null;
     this.activeLive = null;
+    this.activeRebind = null;
     this.state = "fallback";
     this.fallbackCaptureReady = false;
     this.fallbackReason = handoff.reason;
@@ -674,7 +719,8 @@ export class GeminiFailoverController {
       this.state !== "fallback" ||
       !previousChunks ||
       !this.fallbackCaptureReady ||
-      !this.isChunksCaptureActive(previousChunks)
+      !this.isChunksCaptureActive(previousChunks) ||
+      this.isChunksMicRebinding(previousChunks)
     ) {
       void candidate.cleanup();
       return false;
@@ -790,6 +836,18 @@ export class GeminiFailoverController {
           return;
         }
 
+        await this.waitForActiveRebind(signal);
+        if (
+          signal.aborted ||
+          !this.canPromoteLive() ||
+          this.manualRetryPromise
+        ) {
+          return;
+        }
+        if (this.isChunksMicRebinding(this.activeChunks)) {
+          continue;
+        }
+
         this.consumedProbeAttempts += 1;
         const candidate = this.createLiveInstance();
         this.probingLive = candidate;
@@ -816,15 +874,39 @@ export class GeminiFailoverController {
           continue;
         }
 
+        await this.waitForActiveRebind(signal);
         if (signal.aborted || !this.canPromoteLive()) {
           if (this.probingLive === candidate) this.probingLive = null;
           await candidate.cleanup();
           return;
         }
+        if (this.isChunksMicRebinding(this.activeChunks)) {
+          if (this.probingLive === candidate) this.probingLive = null;
+          await candidate.cleanup();
+          this.consumedProbeAttempts = Math.max(
+            0,
+            this.consumedProbeAttempts - 1,
+          );
+          continue;
+        }
 
         this.probingLive = null;
+        if (this.completeLiveHandoff(candidate)) {
+          if (this.probeAbort === abort) this.probeAbort = null;
+          return;
+        }
+        if (
+          !signal.aborted &&
+          this.canPromoteLive() &&
+          this.isChunksMicRebinding(this.activeChunks)
+        ) {
+          this.consumedProbeAttempts = Math.max(
+            0,
+            this.consumedProbeAttempts - 1,
+          );
+          continue;
+        }
         if (this.probeAbort === abort) this.probeAbort = null;
-        this.completeLiveHandoff(candidate);
         return;
       }
 
@@ -858,6 +940,9 @@ export class GeminiFailoverController {
       maxProbes: this.maxProbes,
     });
 
+    const abort = new AbortController();
+    this.manualRetryAbort = abort;
+    const signal = abort.signal;
     const candidate = this.createLiveInstance();
     this.manualRetryingLive = candidate;
     const run = (async (): Promise<boolean> => {
@@ -868,7 +953,7 @@ export class GeminiFailoverController {
           this.manualRetryingLive = null;
         }
         await candidate.cleanup();
-        if (!this.canPromoteLive()) {
+        if (signal.aborted || !this.canPromoteLive()) {
           return false;
         }
         this.emitModeChange({
@@ -882,16 +967,35 @@ export class GeminiFailoverController {
         return false;
       }
 
+      await this.waitForActiveRebind(signal);
+
       if (this.manualRetryingLive === candidate) {
         this.manualRetryingLive = null;
       }
-      if (!this.canPromoteLive()) {
+      if (
+        signal.aborted ||
+        !this.canPromoteLive() ||
+        this.isChunksMicRebinding(this.activeChunks)
+      ) {
         await candidate.cleanup();
+        if (!signal.aborted && this.canPromoteLive()) {
+          this.emitModeChange({
+            activeMode: "chunks",
+            fallbackActive: true,
+            probeState: "exhausted",
+            reason: this.fallbackReason,
+            probeAttempt: this.consumedProbeAttempts,
+            maxProbes: this.maxProbes,
+          });
+        }
         return false;
       }
 
       return this.completeLiveHandoff(candidate);
     })().finally(() => {
+      if (this.manualRetryAbort === abort) {
+        this.manualRetryAbort = null;
+      }
       if (this.manualRetryPromise === run) {
         this.manualRetryPromise = undefined;
       }
@@ -923,11 +1027,77 @@ export class GeminiFailoverController {
     return false;
   }
 
-  async rebindMic(deviceId = ""): Promise<boolean> {
+  rebindMic(deviceId = ""): Promise<boolean> {
     this.lastDeviceId = deviceId;
-    if (this.activeLive) return this.activeLive.rebindMic(deviceId);
-    if (this.activeChunks) return this.activeChunks.rebindMic(deviceId);
-    return false;
+    const target = this.activeLive ?? this.activeChunks;
+    if (!target) return Promise.resolve(false);
+    const isChunksTarget = target === this.activeChunks;
+    const run = target.rebindMic(deviceId).then(
+      (rebound) => {
+        if (
+          rebound &&
+          isChunksTarget &&
+          this.state === "fallback" &&
+          this.activeChunks === target &&
+          this.isChunksCaptureActive(target)
+        ) {
+          this.fallbackCaptureReady = true;
+          if (
+            this.preferredMode === "live" &&
+            this.consumedProbeAttempts < this.maxProbes &&
+            !this.probeAbort &&
+            !this.manualRetryPromise
+          ) {
+            this.emitModeChange({
+              activeMode: "chunks",
+              fallbackActive: true,
+              probeState: "probing",
+              reason: this.fallbackReason,
+              probeAttempt: this.consumedProbeAttempts,
+              maxProbes: this.maxProbes,
+            });
+            this.startProbeLoop();
+          }
+        }
+        return rebound;
+      },
+      (error) => {
+        if (
+          isChunksTarget &&
+          this.activeChunks === target &&
+          !this.isChunksCaptureActive(target)
+        ) {
+          this.fallbackCaptureReady = false;
+          this.cancelProbes();
+          this.cancelManualRetry();
+          if (
+            this.state === "fallback" &&
+            (this.probeState === "probing" ||
+              this.probeState === "manual_retrying")
+          ) {
+            this.emitModeChange({
+              activeMode: "chunks",
+              fallbackActive: true,
+              probeState: "idle",
+              reason: this.fallbackReason,
+              probeAttempt: this.consumedProbeAttempts,
+              maxProbes: this.maxProbes,
+            });
+          }
+        }
+        throw error;
+      },
+    );
+    const entry = {
+      target,
+      promise: run.finally(() => {
+        if (this.activeRebind === entry) {
+          this.activeRebind = null;
+        }
+      }),
+    };
+    this.activeRebind = entry;
+    return entry.promise;
   }
 
   stop(): Promise<void> {
@@ -945,7 +1115,10 @@ export class GeminiFailoverController {
 
   private async performStop() {
     this.state = "stopping";
+    this.activeRebind = null;
     this.cancelProbes();
+    this.manualRetryAbort?.abort();
+    this.manualRetryAbort = null;
     const manualRetry = this.manualRetryingLive;
     this.manualRetryingLive = null;
     const live = this.activeLive;
@@ -1001,7 +1174,10 @@ export class GeminiFailoverController {
 
   private async performCleanup(reason?: string) {
     this.state = "disposed";
+    this.activeRebind = null;
     this.cancelProbes();
+    this.manualRetryAbort?.abort();
+    this.manualRetryAbort = null;
     const manualRetry = this.manualRetryingLive;
     this.manualRetryingLive = null;
     const liveInstances = new Set<GeminiLive>();

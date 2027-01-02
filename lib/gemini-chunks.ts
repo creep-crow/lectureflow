@@ -455,13 +455,23 @@ export class GeminiChunks {
     return this.backpressurePaused;
   }
 
+  isMicRebinding(): boolean {
+    return (
+      this.active &&
+      !this.stopping &&
+      !this.detached &&
+      !this.stopped &&
+      this.mic.isRebinding()
+    );
+  }
+
   isCaptureActive(): boolean {
     return (
       this.active &&
       !this.stopping &&
       !this.detached &&
       !this.stopped &&
-      this.mic.isRunning()
+      this.mic.isCaptureActive()
     );
   }
 
@@ -953,10 +963,19 @@ export class GeminiChunks {
   }
 
   async rebindMic(deviceId = ""): Promise<boolean> {
-    if (!this.active) return false;
+    if (!this.active || this.stopping || this.detached) return false;
     try {
-      return await this.mic.rebind(deviceId);
+      const rebound = await this.mic.rebind(deviceId);
+      if (!this.active || this.stopping || this.detached) {
+        await this.mic.release();
+        return false;
+      }
+      return rebound;
     } catch (e) {
+      if (!this.active || this.stopping || this.detached) {
+        await this.mic.release();
+        return false;
+      }
       throw mapMicError(e);
     }
   }

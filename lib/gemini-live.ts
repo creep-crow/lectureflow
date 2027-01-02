@@ -1014,8 +1014,13 @@ export class GeminiLive {
       .flatMap((entry) => (entry.pcm ? [entry.pcm] : []));
     if (extraPcm) bufferedPcm.push(extraPcm);
     this.clearTeardownState();
+    const handoffMic =
+      this.mic.isRunning() && !this.mic.isRebinding() ? this.mic : undefined;
+    if (!handoffMic) {
+      void this.mic.release();
+    }
     const result = this.callbacks.onFallback({
-      mic: this.mic.isRunning() ? this.mic : undefined,
+      mic: handoffMic,
       bufferedPcm,
       reason,
       error,
@@ -2255,11 +2260,20 @@ export class GeminiLive {
   }
 
   async rebindMic(deviceId = ""): Promise<boolean> {
-    if (!this.active || this.stopping) return false;
+    if (!this.active || this.stopping || this.detached) return false;
     this.resetSilenceGate();
     try {
-      return await this.mic.rebind(deviceId);
+      const rebound = await this.mic.rebind(deviceId);
+      if (!this.active || this.stopping || this.detached) {
+        await this.mic.release();
+        return false;
+      }
+      return rebound;
     } catch (e) {
+      if (!this.active || this.stopping || this.detached) {
+        await this.mic.release();
+        return false;
+      }
       throw mapMicError(e);
     }
   }
@@ -2268,7 +2282,7 @@ export class GeminiLive {
     if (this.stopPromise) return this.stopPromise;
     if (this.cleanupPromise) return this.cleanupPromise;
     if (!this.active) {
-      if (!this.detached && !this.stopped && this.mic.isRunning()) {
+      if (!this.detached && !this.stopped && this.mic.isCaptureActive()) {
         return this.cleanup();
       }
       return Promise.resolve();

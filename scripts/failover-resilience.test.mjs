@@ -5350,3 +5350,785 @@ test("GeminiFailoverController retryLiveNow emits consistent probeAttempt on man
     fake.restore();
   }
 });
+
+function setupTrackedFakeBrowser({ getUserMediaImpl } = {}) {
+  const tracks = [];
+  const contexts = [];
+  const sockets = [];
+  let getUserMediaCalls = 0;
+
+  function createTrackedStream(label) {
+    const track = {
+      label,
+      stopped: false,
+      readyState: "live",
+      onended: null,
+      onmute: null,
+      onunmute: null,
+      getSettings: () => ({ deviceId: label }),
+      stop() {
+        this.stopped = true;
+        this.readyState = "ended";
+      },
+    };
+    tracks.push(track);
+    return {
+      label,
+      track,
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    };
+  }
+
+  class AudioContext {
+    constructor() {
+      this.state = "running";
+      this.sampleRate = 16000;
+      this.destination = {};
+      this.audioWorklet = { addModule: async () => {} };
+      contexts.push(this);
+    }
+    createMediaStreamSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {} };
+    }
+    async resume() {
+      if (this.state !== "closed") this.state = "running";
+    }
+    async close() {
+      this.state = "closed";
+    }
+  }
+
+  class AudioWorkletNode {
+    constructor() {
+      this.port = { postMessage() {}, onmessage: null };
+    }
+    connect() {}
+    disconnect() {}
+  }
+
+  class WebSocket {
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      sockets.push(this);
+      queueMicrotask(() => {
+        if (this.readyState === 1) this.onopen?.();
+      });
+    }
+    send(data) {
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      if (parsed.setup) {
+        queueMicrotask(() => {
+          if (this.readyState === 1) {
+            this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+          }
+        });
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  const originals = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    WebSocket: globalThis.WebSocket,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+  Object.assign(globalThis, { AudioContext, AudioWorkletNode, WebSocket });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async (constraints) => {
+          const callIndex = ++getUserMediaCalls;
+          if (getUserMediaImpl) {
+            return getUserMediaImpl(callIndex, constraints, createTrackedStream);
+          }
+          return createTrackedStream(`stream-${callIndex}`);
+        },
+      },
+    },
+  });
+
+  return {
+    tracks,
+    contexts,
+    sockets,
+    createTrackedStream,
+    get getUserMediaCalls() {
+      return getUserMediaCalls;
+    },
+    openTracks() {
+      return tracks.filter((t) => !t.stopped);
+    },
+    openContexts() {
+      return contexts.filter((c) => c.state !== "closed");
+    },
+    restore() {
+      Object.assign(globalThis, {
+        AudioContext: originals.AudioContext,
+        AudioWorkletNode: originals.AudioWorkletNode,
+        WebSocket: originals.WebSocket,
+      });
+      if (originals.navigator)
+        Object.defineProperty(globalThis, "navigator", originals.navigator);
+      else delete globalThis.navigator;
+    },
+  };
+}
+
+test("Scenario A: tryFallback during GeminiLive.rebindMic releases detached capture and leaves zero open streams or AudioContexts after stop", async () => {
+  let resolveDeferredLiveRebind;
+  const fake = setupTrackedFakeBrowser({
+    getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+      if (callIndex === 2) {
+        return new Promise((resolve) => {
+          resolveDeferredLiveRebind = () =>
+            resolve(createTrackedStream("stream-2(detached-rebind)"));
+        });
+      }
+      return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+    },
+  });
+
+  let tokenCalls = 0;
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        if (tokenCalls === 1) {
+          return {
+            token: "initial-live-token",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          };
+        }
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+      liveOptions: {
+        sleep: async () => {
+          await tick();
+        },
+      },
+    },
+  );
+
+  try {
+    await controller.start("mic-1");
+    assert.equal(controller.lifecycleState, "live");
+    assert.equal(fake.openTracks().length, 1);
+    assert.equal(fake.openContexts().length, 1);
+
+    // Start rebinding Live mic; getUserMedia(callIndex=2) stays pending.
+    const liveMic = controller.activeLive.mic;
+    const rebindPromise = controller.rebindMic("mic-2");
+    await tick();
+    assert.equal(liveMic.isRebinding(), true);
+    assert.equal(liveMic.isCaptureActive(), true);
+    assert.equal(liveMic.isRunning(), false);
+    assert.equal(typeof resolveDeferredLiveRebind, "function");
+
+    // Force Live WebSocket drop while rebind is awaiting getUserMedia -> exhausts reconnects -> tryFallback().
+    fake.sockets[0].close();
+    const deadline = Date.now() + 3000;
+    while (!controller.isFallbackActive && Date.now() < deadline) {
+      await tick();
+    }
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(liveMic.isRebinding(), false, "tryFallback must invalidate detached Live mic rebind");
+    assert.equal(liveMic.isCaptureActive(), false);
+    assert.equal(fake.getUserMediaCalls, 3, "Chunks opens a fresh stream for mic-2");
+
+    // Resolve the detached Live instance's stale getUserMedia now.
+    const contextsBeforeStaleResolve = fake.contexts.length;
+    resolveDeferredLiveRebind();
+    const rebound = await rebindPromise;
+    assert.equal(rebound, false, "detached Live rebind must return false");
+
+    const staleTrack = fake.tracks.find(
+      (t) => t.label === "stream-2(detached-rebind)",
+    );
+    assert.ok(staleTrack, "stale rebind track should be created and tracked");
+    assert.equal(
+      staleTrack.stopped,
+      true,
+      "stale detached rebind stream must be stopped immediately",
+    );
+    assert.equal(
+      fake.contexts.length,
+      contextsBeforeStaleResolve,
+      "stale detached rebind must not create a leaked AudioContext",
+    );
+
+    // Stop the controller and verify zero leaked MediaStream tracks or AudioContexts remain.
+    await controller.stop();
+    assert.deepEqual(
+      fake.openTracks().map((t) => t.label),
+      [],
+      "zero active MediaStream tracks must remain after stop()",
+    );
+    assert.equal(
+      fake.openContexts().length,
+      0,
+      "zero open AudioContext instances must remain after stop()",
+    );
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("GeminiFailoverController.stop() does not block on a pending getUserMedia prompt and releases late-resolving tracks", async () => {
+  let resolveHangingRebind;
+  const fake = setupTrackedFakeBrowser({
+    getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+      if (callIndex === 2) {
+        return new Promise((resolve) => {
+          resolveHangingRebind = () =>
+            resolve(createTrackedStream("stream-2(late-after-stop)"));
+        });
+      }
+      return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+    },
+  });
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [10],
+      maxProbes: 2,
+      sleep: async (_ms, signal) => {
+        if (signal.aborted) return;
+        await tick();
+      },
+    },
+  );
+
+  try {
+    await controller.start("mic-1");
+    assert.equal(controller.isFallbackActive, true);
+
+    const rebindPromise = controller.rebindMic("mic-2");
+    await tick();
+    assert.equal(typeof resolveHangingRebind, "function");
+
+    // stop() must resolve immediately without waiting for getUserMedia().
+    await controller.stop();
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.equal(fake.openTracks().length, 0);
+    assert.equal(fake.openContexts().length, 0);
+
+    // Late getUserMedia resolution after stop() must immediately stop its track and return false.
+    resolveHangingRebind();
+    assert.equal(await rebindPromise, false);
+    assert.equal(fake.openTracks().length, 0);
+    assert.equal(fake.openContexts().length, 0);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Scenario B1: waking startProbeLoop while GeminiChunks.rebindMic awaits getUserMedia defers promotion and recovers to Live after rebind completes", async () => {
+  let resolveRebindStream;
+  const fake = setupTrackedFakeBrowser({
+    getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+      if (callIndex === 2) {
+        return new Promise((resolve) => {
+          resolveRebindStream = () =>
+            resolve(createTrackedStream("stream-2(rebound-chunks)"));
+        });
+      }
+      return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+    },
+  });
+
+  let allowLiveRecovery = false;
+  let wakeProbeSleep;
+  const modeEvents = [];
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (!allowLiveRecovery) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "recovered-live-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+      onModeChange: (m) => modeEvents.push(m),
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [10, 20],
+      maxProbes: 2,
+      sleep: (_ms, signal) =>
+        new Promise((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          const finish = () => {
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          wakeProbeSleep = finish;
+          signal.addEventListener("abort", finish, { once: true });
+        }),
+    },
+  );
+
+  try {
+    await controller.start("mic-1");
+    assert.equal(controller.isFallbackActive, true);
+    assert.equal(controller.currentProbeState, "probing");
+    assert.equal(typeof wakeProbeSleep, "function");
+
+    // Start rebinding mic while in chunked fallback.
+    const rebindPromise = controller.rebindMic("mic-2");
+    await tick();
+    assert.equal(controller.activeChunks.isMicRebinding(), true);
+    assert.equal(controller.activeChunks.isCaptureActive(), true);
+    assert.equal(typeof resolveRebindStream, "function");
+
+    // Wake the probe sleep while rebind is still awaiting getUserMedia.
+    allowLiveRecovery = true;
+    wakeProbeSleep();
+    await tick();
+    await tick();
+
+    // Controller must still be in fallback/probing (neither stopped nor prematurely handed off).
+    assert.equal(controller.lifecycleState, "fallback");
+    assert.equal(controller.currentProbeState, "probing");
+    assert.equal(fake.sockets.length, 0, "probe should wait for rebind before connecting");
+
+    // Resolve rebind -> deferred probe immediately connects and promotes to Live.
+    resolveRebindStream();
+    assert.equal(await rebindPromise, true);
+
+    const deadline = Date.now() + 3000;
+    while (controller.lifecycleState !== "live" && Date.now() < deadline) {
+      await tick();
+    }
+    assert.equal(controller.lifecycleState, "live");
+    assert.equal(controller.isFallbackActive, false);
+    assert.equal(controller.currentProbeState, "idle");
+    assert.equal(modeEvents.at(-1).activeMode, "live");
+    assert.equal(fake.getUserMediaCalls, 2, "rebound mic is handed off to Live without reopening");
+
+    await controller.stop();
+    assert.equal(fake.openTracks().length, 0);
+    assert.equal(fake.openContexts().length, 0);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Scenario B2: completing candidate.connectOnly during controller.rebindMic or direct chunks.rebindMic defers handoff without handleInternalStop and promotes to Live", async () => {
+  // Part 1: controller.rebindMic() starts while candidate.connectOnly() is in-flight.
+  {
+    let resolveRebindStream;
+    const fake = setupTrackedFakeBrowser({
+      getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+        if (callIndex === 2) {
+          return new Promise((resolve) => {
+            resolveRebindStream = () =>
+              resolve(createTrackedStream("stream-2(rebind-during-connect)"));
+          });
+        }
+        return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+      },
+    });
+
+    let tokenCalls = 0;
+    let resolveProbeToken;
+    const states = [];
+    const controller = new GeminiFailoverController(
+      {
+        token: () => {
+          tokenCalls++;
+          if (tokenCalls === 1) {
+            const err = new Error("Gemini：服务暂时不可用（503）。");
+            err.status = 503;
+            return Promise.reject(err);
+          }
+          return new Promise((resolve) => {
+            resolveProbeToken = () =>
+              resolve({
+                token: "probe-token",
+                model: "gemini-3.5-transcribe-live",
+                config: {},
+              });
+          });
+        },
+        transcribe: async () => "",
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError() {},
+      },
+      {
+        preferredMode: "live",
+        probeIntervalsMs: [1],
+        maxProbes: 2,
+        sleep: async (_ms, signal) => {
+          if (signal.aborted) return;
+          await tick();
+        },
+      },
+    );
+
+    try {
+      await controller.start("mic-1");
+      const d1 = Date.now() + 2000;
+      while (!resolveProbeToken && Date.now() < d1) await tick();
+      assert.equal(typeof resolveProbeToken, "function");
+
+      // Begin rebind while probe connectOnly() is in-flight.
+      const rebindPromise = controller.rebindMic("mic-2");
+      await tick();
+      assert.equal(typeof resolveRebindStream, "function");
+
+      // Finish candidate.connectOnly() while rebind is still awaiting getUserMedia.
+      resolveProbeToken();
+      await tick();
+      await tick();
+      assert.equal(controller.lifecycleState, "fallback");
+      assert.equal(states.includes("stopped"), false, "must not call handleInternalStop during rebind");
+
+      // Finish rebind -> already-connected candidate promotes to Live.
+      resolveRebindStream();
+      assert.equal(await rebindPromise, true);
+      const d2 = Date.now() + 2000;
+      while (controller.lifecycleState !== "live" && Date.now() < d2) await tick();
+      assert.equal(controller.lifecycleState, "live");
+      assert.equal(controller.currentProbeState, "idle");
+
+      await controller.stop();
+      assert.equal(fake.openTracks().length, 0);
+      assert.equal(fake.openContexts().length, 0);
+    } finally {
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+
+  // Part 2: direct activeChunks.rebindMic() while candidate.connectOnly() completes.
+  {
+    let resolveDirectRebind;
+    const fake = setupTrackedFakeBrowser({
+      getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+        if (callIndex === 2) {
+          return new Promise((resolve) => {
+            resolveDirectRebind = () =>
+              resolve(createTrackedStream("stream-2(direct-chunks-rebind)"));
+          });
+        }
+        return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+      },
+    });
+
+    let tokenCalls = 0;
+    let resolveFirstProbeToken;
+    let wakeSecondSleep;
+    let sleepCalls = 0;
+    const states = [];
+    const controller = new GeminiFailoverController(
+      {
+        token: () => {
+          tokenCalls++;
+          if (tokenCalls === 1) {
+            const err = new Error("Gemini：服务暂时不可用（503）。");
+            err.status = 503;
+            return Promise.reject(err);
+          }
+          if (tokenCalls === 2) {
+            return new Promise((resolve) => {
+              resolveFirstProbeToken = () =>
+                resolve({
+                  token: "probe-token-1",
+                  model: "gemini-3.5-transcribe-live",
+                  config: {},
+                });
+            });
+          }
+          return Promise.resolve({
+            token: "probe-token-2",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        },
+        transcribe: async () => "",
+        onFinal() {},
+        onInterim() {},
+        onState: (s) => states.push(s),
+        onLevel() {},
+        onError() {},
+      },
+      {
+        preferredMode: "live",
+        probeIntervalsMs: [1],
+        maxProbes: 1,
+        sleep: (_ms, signal) => {
+          sleepCalls++;
+          if (sleepCalls === 1) return tick();
+          return new Promise((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            const finish = () => {
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            wakeSecondSleep = finish;
+            signal.addEventListener("abort", finish, { once: true });
+          });
+        },
+      },
+    );
+
+    try {
+      await controller.start("mic-1");
+      const d1 = Date.now() + 2000;
+      while (!resolveFirstProbeToken && Date.now() < d1) await tick();
+
+      // Call activeChunks.rebindMic directly (bypassing controller.rebindMic).
+      const directRebind = controller.activeChunks.rebindMic("mic-2");
+      await tick();
+      assert.equal(typeof resolveDirectRebind, "function");
+
+      // Complete connectOnly() while direct rebind is in progress.
+      resolveFirstProbeToken();
+      const d2 = Date.now() + 2000;
+      while (!wakeSecondSleep && Date.now() < d2) await tick();
+      assert.equal(controller.lifecycleState, "fallback");
+      assert.equal(controller.currentProbeState, "probing");
+      assert.equal(states.includes("stopped"), false);
+      assert.equal(fake.sockets[0].readyState, 3, "deferred candidate must be cleaned up");
+
+      // Finish direct rebind, then wake next probe -> promotes to Live even with maxProbes: 1.
+      resolveDirectRebind();
+      assert.equal(await directRebind, true);
+      wakeSecondSleep();
+      const d3 = Date.now() + 2000;
+      while (controller.lifecycleState !== "live" && Date.now() < d3) await tick();
+      assert.equal(controller.lifecycleState, "live");
+      assert.equal(controller.currentProbeState, "idle");
+
+      await controller.stop();
+      assert.equal(fake.openTracks().length, 0);
+      assert.equal(fake.openContexts().length, 0);
+    } finally {
+      await controller.cleanup();
+      fake.restore();
+    }
+  }
+});
+
+test("Scenario B3: retryLiveNow waits for an active rebindMic and promotes to Live once rebind resolves", async () => {
+  let resolveRebindStream;
+  const fake = setupTrackedFakeBrowser({
+    getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+      if (callIndex === 2) {
+        return new Promise((resolve) => {
+          resolveRebindStream = () =>
+            resolve(createTrackedStream("stream-2(manual-retry-rebind)"));
+        });
+      }
+      return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+    },
+  });
+
+  let allowLive = false;
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        if (!allowLive) {
+          const err = new Error("Gemini：服务暂时不可用（503）。");
+          err.status = 503;
+          throw err;
+        }
+        return {
+          token: "manual-retry-token",
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        };
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 0,
+    },
+  );
+
+  try {
+    await controller.start("mic-1");
+    assert.equal(controller.currentProbeState, "exhausted");
+
+    const rebindPromise = controller.rebindMic("mic-2");
+    await tick();
+    assert.equal(typeof resolveRebindStream, "function");
+
+    allowLive = true;
+    const retryPromise = controller.retryLiveNow();
+    await tick();
+    await tick();
+    assert.equal(controller.lifecycleState, "fallback");
+
+    resolveRebindStream();
+    assert.equal(await rebindPromise, true);
+    assert.equal(await retryPromise, true);
+    assert.equal(controller.lifecycleState, "live");
+    assert.equal(controller.currentProbeState, "idle");
+
+    await controller.stop();
+    assert.equal(fake.openTracks().length, 0);
+    assert.equal(fake.openContexts().length, 0);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Scenario B4: microphone error during GeminiChunks.rebindMic cancels probes cleanly and rejects without hanging", async () => {
+  let rejectRebindStream;
+  const fake = setupTrackedFakeBrowser({
+    getUserMediaImpl: (callIndex, _constraints, createTrackedStream) => {
+      if (callIndex === 2) {
+        return new Promise((_resolve, reject) => {
+          rejectRebindStream = () =>
+            reject(Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }));
+        });
+      }
+      return Promise.resolve(createTrackedStream(`stream-${callIndex}`));
+    },
+  });
+
+  let wakeProbeSleep;
+  let tokenCalls = 0;
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        tokenCalls++;
+        const err = new Error("Gemini：服务暂时不可用（503）。");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: async () => "",
+      onFinal() {},
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError() {},
+    },
+    {
+      preferredMode: "live",
+      probeIntervalsMs: [10],
+      maxProbes: 2,
+      sleep: (_ms, signal) =>
+        new Promise((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          const finish = () => {
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          wakeProbeSleep = finish;
+          signal.addEventListener("abort", finish, { once: true });
+        }),
+    },
+  );
+
+  try {
+    await controller.start("mic-1");
+    assert.equal(controller.currentProbeState, "probing");
+    assert.equal(tokenCalls, 1);
+
+    const rebindPromise = controller.rebindMic("mic-denied");
+    await tick();
+    assert.equal(typeof rejectRebindStream, "function");
+
+    // Wake probe loop so it awaits the active rebind.
+    wakeProbeSleep();
+    await tick();
+
+    // Fail rebind with NotAllowedError.
+    rejectRebindStream();
+    await assert.rejects(() => rebindPromise, /麦克风权限被拒绝/);
+    await tick();
+    await tick();
+
+    assert.equal(
+      controller.currentProbeState,
+      "idle",
+      "probes must be cancelled cleanly and not remain stuck in probing",
+    );
+    assert.equal(tokenCalls, 1, "must not launch Live probe after mic rebind failure");
+    assert.equal(controller.activeChunks.isCaptureActive(), false);
+
+    await controller.stop();
+    assert.equal(fake.openTracks().length, 0);
+    assert.equal(fake.openContexts().length, 0);
+  } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
