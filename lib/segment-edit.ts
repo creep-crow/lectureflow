@@ -521,6 +521,177 @@ export function patchSegment(
   );
 }
 
+export const SEGMENT_BOOKMARK_PATCH_ERROR = "更新收藏状态失败。";
+export const SEGMENT_SPEAKER_PATCH_ERROR = "更新发言人失败。";
+
+export type PendingSegmentPatchEntry = {
+  classroomId: string;
+  targetIds: readonly string[];
+  token: number;
+};
+
+export function patchRowBookmark(row: Segment, nextBookmarked: boolean): Segment {
+  if (nextBookmarked) {
+    return row.bookmarked ? row : { ...row, bookmarked: true };
+  }
+  if (!row.bookmarked) return row;
+  const rest = { ...row };
+  delete rest.bookmarked;
+  return rest;
+}
+
+export function patchRowSpeaker(
+  row: Segment,
+  nextSpeaker: string | null | undefined,
+): Segment {
+  const cleaned = nextSpeaker?.trim() || null;
+  if (cleaned) {
+    return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
+  }
+  if (row.speaker === undefined) return row;
+  const rest = { ...row };
+  delete rest.speaker;
+  return rest;
+}
+
+export function resolveSegmentGroupTargetIds(
+  segment: Pick<Segment, "id" | "translation_group">,
+  currentSegments?: readonly Pick<Segment, "id" | "translation_group">[],
+): string[] {
+  const currentAnchor = currentSegments?.find((row) => row.id === segment.id);
+  return [
+    ...new Set<string>([
+      segment.id,
+      ...(segment.translation_group ?? []),
+      ...(currentAnchor?.translation_group ?? []),
+    ]),
+  ];
+}
+
+export function patchSegmentRows(
+  rows: readonly Segment[],
+  targetIds: ReadonlySet<string>,
+  patchRow: (row: Segment) => Segment,
+): Segment[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    if (!targetIds.has(row.id)) return row;
+    const updated = patchRow(row);
+    if (updated !== row) changed = true;
+    return updated;
+  });
+  return changed ? next : (rows as Segment[]);
+}
+
+export function applyTokenGuardedSegmentPatch(
+  rows: readonly Segment[],
+  classroomId: string,
+  targetIds: ReadonlySet<string>,
+  token: number,
+  tokenBySegKey: ReadonlyMap<string, number>,
+  patchRow: (row: Segment) => Segment,
+): Segment[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    if (
+      !targetIds.has(row.id) ||
+      tokenBySegKey.get(`${classroomId}:${row.id}`) !== token
+    ) {
+      return row;
+    }
+    const updated = patchRow(row);
+    if (updated !== row) changed = true;
+    return updated;
+  });
+  return changed ? next : (rows as Segment[]);
+}
+
+export function snapshotConfirmedSegmentValues<T>(
+  classroomId: string,
+  targetIds: readonly string[],
+  confirmedBySegKey: ReadonlyMap<string, T>,
+): Map<string, T> {
+  const snapshot = new Map<string, T>();
+  for (const segId of targetIds) {
+    const segKey = `${classroomId}:${segId}`;
+    if (confirmedBySegKey.has(segKey)) {
+      snapshot.set(segKey, confirmedBySegKey.get(segKey) as T);
+    }
+  }
+  return snapshot;
+}
+
+export function rollbackTokenGuardedSegmentPatch<T>(
+  rows: readonly Segment[],
+  classroomId: string,
+  targetIds: ReadonlySet<string>,
+  token: number,
+  tokenBySegKey: ReadonlyMap<string, number>,
+  confirmedBySegKey: ReadonlyMap<string, T>,
+  patchRow: (row: Segment, confirmedValue: T) => Segment,
+): Segment[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    const segKey = `${classroomId}:${row.id}`;
+    if (
+      !targetIds.has(row.id) ||
+      tokenBySegKey.get(segKey) !== token ||
+      !confirmedBySegKey.has(segKey)
+    ) {
+      return row;
+    }
+    const reverted = patchRow(row, confirmedBySegKey.get(segKey) as T);
+    if (reverted !== row) changed = true;
+    return reverted;
+  });
+  return changed ? next : (rows as Segment[]);
+}
+
+export function pruneSupersededPendingEntries<
+  T extends PendingSegmentPatchEntry,
+>(
+  pendingMap: Map<string, T>,
+  classroomId: string,
+  targetIds: ReadonlySet<string>,
+  tokenBySegKey: ReadonlyMap<string, number>,
+): T[] {
+  const removed: T[] = [];
+  for (const [key, existing] of [...pendingMap]) {
+    if (existing.classroomId !== classroomId) continue;
+    if (
+      existing.targetIds.some((id) => targetIds.has(id)) &&
+      !existing.targetIds.some(
+        (id) => tokenBySegKey.get(`${classroomId}:${id}`) === existing.token,
+      )
+    ) {
+      pendingMap.delete(key);
+      removed.push(existing);
+    }
+  }
+  return removed;
+}
+
+export function patchSegmentBookmark(
+  classroomId: string,
+  segmentId: string,
+  bookmarked: boolean,
+  expectedSegmentsRevision?: number,
+): Promise<SegmentEditPatchResult> {
+  return api<SegmentEditPatchResult>(
+    `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(segmentId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        bookmarked,
+        ...(expectedSegmentsRevision !== undefined
+          ? { expected_segments_revision: expectedSegmentsRevision }
+          : {}),
+      }),
+      httpErrorMessage: SEGMENT_BOOKMARK_PATCH_ERROR,
+    },
+  );
+}
+
 export function patchSegmentSpeaker(
   classroomId: string,
   segmentId: string,
@@ -537,6 +708,7 @@ export function patchSegmentSpeaker(
           ? { expected_segments_revision: expectedSegmentsRevision }
           : {}),
       }),
+      httpErrorMessage: SEGMENT_SPEAKER_PATCH_ERROR,
     },
   );
 }

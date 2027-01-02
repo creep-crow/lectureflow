@@ -112,8 +112,17 @@ import {
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  applyTokenGuardedSegmentPatch,
+  patchRowBookmark,
+  patchRowSpeaker,
+  patchSegmentBookmark,
+  patchSegmentRows,
+  patchSegmentSpeaker,
+  pruneSupersededPendingEntries,
   reconcileConflictSegment,
+  resolveSegmentGroupTargetIds,
   revertOptimisticSegmentEdit,
+  rollbackTokenGuardedSegmentPatch,
   type SegmentEditOptimisticPatch,
   type SegmentEditPatchResult,
 } from "@/lib/segment-edit";
@@ -4038,19 +4047,6 @@ export function useClassroom() {
       const isRowCurrent = (rowId: string) =>
         speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
         token;
-      const patchRowSpeaker = (
-        row: Segment,
-        nextSpeaker: string | null | undefined,
-      ): Segment => {
-        const cleaned = nextSpeaker?.trim() || null;
-        if (cleaned) {
-          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
-        }
-        if (row.speaker === undefined) return row;
-        const rest = { ...row };
-        delete rest.speaker;
-        return rest;
-      };
       const clearPendingIfMatchingToken = async () => {
         const queued = pendingSpeakerAssignmentsRef.current.get(pendingKey);
         if (queued && queued.token === token) {
@@ -4061,18 +4057,7 @@ export function useClassroom() {
           .catch(() => undefined);
       };
       const sendRequest = (expectedRev: number | undefined) =>
-        api<SegmentEditPatchResult>(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify({
-              speaker,
-              ...(expectedRev !== undefined
-                ? { expected_segments_revision: expectedRev }
-                : {}),
-            }),
-          },
-        );
+        patchSegmentSpeaker(classroomId, anchorId, speaker, expectedRev);
       try {
         const expectedRev =
           currentRef.current?.id === classroomId
@@ -4105,16 +4090,16 @@ export function useClassroom() {
         }
         await clearPendingIfMatchingToken();
         if (currentRef.current?.id !== classroomId) return true;
-        updateSegments((rows) => {
-          let changed = false;
-          const next = rows.map((row) => {
-            if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
-            const updated = patchRowSpeaker(row, savedSpeaker);
-            if (updated !== row) changed = true;
-            return updated;
-          });
-          return changed ? next : rows;
-        });
+        updateSegments((rows) =>
+          applyTokenGuardedSegmentPatch(
+            rows,
+            classroomId,
+            targetIdSet,
+            token,
+            speakerAssignTokenBySegRef.current,
+            (row) => patchRowSpeaker(row, savedSpeaker),
+          ),
+        );
         return true;
       } catch (e) {
         const status = (e as { status?: unknown } | null | undefined)?.status;
@@ -4126,26 +4111,17 @@ export function useClassroom() {
         }
         await clearPendingIfMatchingToken();
         if (currentRef.current?.id === classroomId) {
-          updateSegments((rows) => {
-            let changed = false;
-            const next = rows.map((row) => {
-              const segKey = `${classroomId}:${row.id}`;
-              if (
-                !targetIdSet.has(row.id) ||
-                !isRowCurrent(row.id) ||
-                !confirmedSpeakerBySegRef.current.has(segKey)
-              ) {
-                return row;
-              }
-              const reverted = patchRowSpeaker(
-                row,
-                confirmedSpeakerBySegRef.current.get(segKey),
-              );
-              if (reverted !== row) changed = true;
-              return reverted;
-            });
-            return changed ? next : rows;
-          });
+          updateSegments((rows) =>
+            rollbackTokenGuardedSegmentPatch(
+              rows,
+              classroomId,
+              targetIdSet,
+              token,
+              speakerAssignTokenBySegRef.current,
+              confirmedSpeakerBySegRef.current,
+              patchRowSpeaker,
+            ),
+          );
         }
         if (status === 409) {
           void refreshSegmentsForConflict(anchorId).catch(() => {});
@@ -4314,16 +4290,10 @@ export function useClassroom() {
   const assignSegmentSpeaker = useCallback(
     async (segment: Segment, speaker: string | null) => {
       const normalized = speaker?.trim() || null;
-      const currentAnchor = segmentsRef.current.find(
-        (row) => row.id === segment.id,
+      const targetIds = resolveSegmentGroupTargetIds(
+        segment,
+        segmentsRef.current,
       );
-      const targetIds = [
-        ...new Set<string>([
-          segment.id,
-          ...(segment.translation_group ?? []),
-          ...(currentAnchor?.translation_group ?? []),
-        ]),
-      ];
       const targetIdSet = new Set(targetIds);
       const active = currentRef.current;
       const scopeKey = active?.id ?? "__demo__";
@@ -4344,18 +4314,9 @@ export function useClassroom() {
         }
       }
       updateSegments((rows) =>
-        rows.map((row) => {
-          if (!targetIdSet.has(row.id)) return row;
-          if (normalized) {
-            return row.speaker === normalized
-              ? row
-              : { ...row, speaker: normalized };
-          }
-          if (row.speaker === undefined) return row;
-          const rest = { ...row };
-          delete rest.speaker;
-          return rest;
-        }),
+        patchSegmentRows(rows, targetIdSet, (row) =>
+          patchRowSpeaker(row, normalized),
+        ),
       );
       if (active && semantic.current && semanticId.current === active.id) {
         semantic.current.invalidateSpeakers?.(targetIds);
@@ -4363,25 +4324,20 @@ export function useClassroom() {
 
       if (!active || demo) return;
 
-      for (const [key, existing] of [...pendingSpeakerAssignmentsRef.current]) {
-        if (existing.classroomId !== active.id) continue;
-        if (
-          existing.targetIds.some((id) => targetIdSet.has(id)) &&
-          !existing.targetIds.some(
-            (id) =>
-              speakerAssignTokenBySegRef.current.get(`${active.id}:${id}`) ===
-              existing.token,
+      const supersededEntries = pruneSupersededPendingEntries(
+        pendingSpeakerAssignmentsRef.current,
+        active.id,
+        targetIdSet,
+        speakerAssignTokenBySegRef.current,
+      );
+      for (const existing of supersededEntries) {
+        void getJournal()
+          .ackPendingSpeaker(
+            existing.classroomId,
+            existing.anchorId,
+            existing.token,
           )
-        ) {
-          pendingSpeakerAssignmentsRef.current.delete(key);
-          void getJournal()
-            .ackPendingSpeaker(
-              existing.classroomId,
-              existing.anchorId,
-              existing.token,
-            )
-            .catch(() => undefined);
-        }
+          .catch(() => undefined);
       }
 
       const pendingKey = journalKey(active.id, segment.id);
@@ -4474,51 +4430,8 @@ export function useClassroom() {
       retryOnConflict?: boolean;
     }) => {
       const targetIdSet = new Set(targetIds);
-      const isRowCurrent = (rowId: string) =>
-        bookmarkToggleTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
-        token;
-      const patchRowBookmark = (row: Segment, nextFlag: boolean): Segment => {
-        if (nextFlag) {
-          return row.bookmarked ? row : { ...row, bookmarked: true };
-        }
-        if (!row.bookmarked) return row;
-        const rest = { ...row };
-        delete rest.bookmarked;
-        return rest;
-      };
-      const sendPatch = async (expectedRevision: number | undefined) => {
-        const resp = await fetch(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              bookmarked,
-              ...(expectedRevision !== undefined
-                ? { expected_segments_revision: expectedRevision }
-                : {}),
-            }),
-          },
-        );
-        const body = (await resp.json().catch(() => ({}))) as Record<
-          string,
-          unknown
-        >;
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(
-              typeof body.error === "string"
-                ? body.error
-                : "更新收藏状态失败。",
-            ),
-            {
-              status: resp.status,
-              code: typeof body.code === "string" ? body.code : undefined,
-            },
-          );
-        }
-        return body as unknown as SegmentEditPatchResult;
-      };
+      const sendPatch = (expectedRevision: number | undefined) =>
+        patchSegmentBookmark(classroomId, anchorId, bookmarked, expectedRevision);
 
       try {
         const expectedRev =
@@ -4548,39 +4461,30 @@ export function useClassroom() {
           );
         }
         if (currentRef.current?.id === classroomId) {
-          updateSegments((rows) => {
-            let changed = false;
-            const next = rows.map((row) => {
-              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
-              const updated = patchRowBookmark(row, savedBookmarked);
-              if (updated !== row) changed = true;
-              return updated;
-            });
-            return changed ? next : rows;
-          });
+          updateSegments((rows) =>
+            applyTokenGuardedSegmentPatch(
+              rows,
+              classroomId,
+              targetIdSet,
+              token,
+              bookmarkToggleTokenBySegRef.current,
+              (row) => patchRowBookmark(row, savedBookmarked),
+            ),
+          );
         }
       } catch (e) {
         if (currentRef.current?.id === classroomId) {
-          updateSegments((rows) => {
-            let changed = false;
-            const next = rows.map((row) => {
-              const segKey = `${classroomId}:${row.id}`;
-              if (
-                !targetIdSet.has(row.id) ||
-                !isRowCurrent(row.id) ||
-                !confirmedBookmarkBySegRef.current.has(segKey)
-              ) {
-                return row;
-              }
-              const reverted = patchRowBookmark(
-                row,
-                Boolean(confirmedBookmarkBySegRef.current.get(segKey)),
-              );
-              if (reverted !== row) changed = true;
-              return reverted;
-            });
-            return changed ? next : rows;
-          });
+          updateSegments((rows) =>
+            rollbackTokenGuardedSegmentPatch(
+              rows,
+              classroomId,
+              targetIdSet,
+              token,
+              bookmarkToggleTokenBySegRef.current,
+              confirmedBookmarkBySegRef.current,
+              (row, confirmed) => patchRowBookmark(row, Boolean(confirmed)),
+            ),
+          );
         }
         const status = (e as { status?: number } | null | undefined)?.status;
         if (status === 409) {
@@ -4718,16 +4622,10 @@ export function useClassroom() {
 
   const toggleSegmentBookmark = useCallback(
     async (segment: Segment, nextBookmarked: boolean) => {
-      const currentAnchor = segmentsRef.current.find(
-        (row) => row.id === segment.id,
+      const targetIds = resolveSegmentGroupTargetIds(
+        segment,
+        segmentsRef.current,
       );
-      const targetIds = [
-        ...new Set<string>([
-          segment.id,
-          ...(segment.translation_group ?? []),
-          ...(currentAnchor?.translation_group ?? []),
-        ]),
-      ];
       const targetIdSet = new Set(targetIds);
       const active = currentRef.current;
       const scopeKey = active?.id ?? "__demo__";
@@ -4748,33 +4646,19 @@ export function useClassroom() {
         }
       }
       updateSegments((rows) =>
-        rows.map((row) => {
-          if (!targetIdSet.has(row.id)) return row;
-          if (nextBookmarked) {
-            return row.bookmarked ? row : { ...row, bookmarked: true };
-          }
-          if (!row.bookmarked) return row;
-          const rest = { ...row };
-          delete rest.bookmarked;
-          return rest;
-        }),
+        patchSegmentRows(rows, targetIdSet, (row) =>
+          patchRowBookmark(row, nextBookmarked),
+        ),
       );
 
       if (!active || demo) return;
 
-      for (const [key, existing] of [...pendingBookmarkTogglesRef.current]) {
-        if (existing.classroomId !== active.id) continue;
-        if (
-          existing.targetIds.some((id) => targetIdSet.has(id)) &&
-          !existing.targetIds.some(
-            (id) =>
-              bookmarkToggleTokenBySegRef.current.get(`${active.id}:${id}`) ===
-              existing.token,
-          )
-        ) {
-          pendingBookmarkTogglesRef.current.delete(key);
-        }
-      }
+      pruneSupersededPendingEntries(
+        pendingBookmarkTogglesRef.current,
+        active.id,
+        targetIdSet,
+        bookmarkToggleTokenBySegRef.current,
+      );
 
       const hasUnpersisted = targetIds.some(
         (id) =>

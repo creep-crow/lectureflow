@@ -2755,3 +2755,46 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
     ["m-2", "m-3"],
   );
 });
+
+test("live and archive speaker handlers share patchSegmentSpeaker and pure row helpers without inline duplicates or raw fetch PATCHes", async () => {
+  const [hookSrc, recordPageSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  const liveApplyIdx = hookSrc.indexOf("const applySpeakerPatch = useCallback(");
+  const liveLaunchIdx = hookSrc.indexOf("const launchSpeakerPatch = useCallback(");
+  const liveApplySlice = hookSrc.slice(liveApplyIdx, liveLaunchIdx);
+  assert.match(liveApplySlice, /patchSegmentSpeaker\(/);
+  assert.match(liveApplySlice, /applyTokenGuardedSegmentPatch\(/);
+  assert.match(liveApplySlice, /rollbackTokenGuardedSegmentPatch\(/);
+  assert.doesNotMatch(liveApplySlice, /const patchRowSpeaker\s*=/);
+  assert.doesNotMatch(liveApplySlice, /\bfetch\(/);
+
+  const liveAssignIdx = hookSrc.indexOf("const assignSegmentSpeaker = useCallback(");
+  const liveBookmarkHelperIdx = hookSrc.indexOf("const hasPendingBookmarkForSeg = useCallback(");
+  const liveAssignSlice = hookSrc.slice(liveAssignIdx, liveBookmarkHelperIdx);
+  assert.match(liveAssignSlice, /resolveSegmentGroupTargetIds\(/);
+  assert.match(liveAssignSlice, /patchSegmentRows\(/);
+  assert.match(liveAssignSlice, /pruneSupersededPendingEntries\(/);
+  assert.doesNotMatch(liveAssignSlice, /const patchRowSpeaker\s*=/);
+
+  const archiveRunIdx = recordPageSrc.indexOf("const runArchiveSpeakerPatch = useCallback(");
+  const archiveFlushIdx = recordPageSrc.indexOf("const flushPendingArchiveSpeaker = useCallback(");
+  const archiveRunSlice = recordPageSrc.slice(archiveRunIdx, archiveFlushIdx);
+  assert.match(archiveRunSlice, /patchSegmentSpeaker\(/);
+  assert.match(archiveRunSlice, /applyTokenGuardedSegmentPatch\(/);
+  assert.match(archiveRunSlice, /snapshotConfirmedSegmentValues\(/);
+  assert.match(archiveRunSlice, /rollbackTokenGuardedSegmentPatch\(/);
+  assert.doesNotMatch(archiveRunSlice, /const patchRowSpeaker\s*=/);
+  assert.doesNotMatch(archiveRunSlice, /\bfetch\(/);
+
+  const archiveAssignIdx = recordPageSrc.indexOf("const handleAssignSpeaker = useCallback(");
+  const archiveRenameIdx = recordPageSrc.indexOf("const handleRenameSpeaker = useCallback(");
+  const archiveAssignSlice = recordPageSrc.slice(archiveAssignIdx, archiveRenameIdx);
+  assert.match(archiveAssignSlice, /resolveSegmentGroupTargetIds\(/);
+  assert.match(archiveAssignSlice, /patchSegmentRows\(/);
+  assert.match(archiveAssignSlice, /pruneSupersededPendingEntries\(/);
+  assert.doesNotMatch(archiveAssignSlice, /const patchRowSpeaker\s*=/);
+});
+

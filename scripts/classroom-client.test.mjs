@@ -957,7 +957,7 @@ test("RecordDetail disables export while loading pages, distinguishes partial ex
       '"@/lib/segment-edit"',
       JSON.stringify(
         asModule(
-          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; } export function applyTokenGuardedSegmentPatch(rows) { return rows; } export function patchRowBookmark(row) { return row; } export function patchRowSpeaker(row) { return row; } export async function patchSegmentBookmark() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function patchSegmentRows(rows) { return rows; } export async function patchSegmentSpeaker() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function pruneSupersededPendingEntries() { return []; } export function resolveSegmentGroupTargetIds(seg) { return [seg.id]; } export function rollbackTokenGuardedSegmentPatch(rows) { return rows; } export function snapshotConfirmedSegmentValues() { return new Map(); }",
         ),
       ),
     )
@@ -1719,7 +1719,7 @@ test("RecordDetail archived view preserves local segments_revision on PUT and 40
       '"@/lib/segment-edit"',
       JSON.stringify(
         asModule(
-          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; } export function applyTokenGuardedSegmentPatch(rows) { return rows; } export function patchRowBookmark(row) { return row; } export function patchRowSpeaker(row) { return row; } export async function patchSegmentBookmark() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function patchSegmentRows(rows) { return rows; } export async function patchSegmentSpeaker() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function pruneSupersededPendingEntries() { return []; } export function resolveSegmentGroupTargetIds(seg) { return [seg.id]; } export function rollbackTokenGuardedSegmentPatch(rows) { return rows; } export function snapshotConfirmedSegmentValues() { return new Map(); }",
         ),
       ),
     )
@@ -2173,7 +2173,7 @@ test("RecordDetail reads q and t query params on load, pre-fills search input, a
       '"@/lib/segment-edit"',
       JSON.stringify(
         asModule(
-          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; }",
+          "export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; } export function applyTokenGuardedSegmentPatch(rows) { return rows; } export function patchRowBookmark(row) { return row; } export function patchRowSpeaker(row) { return row; } export async function patchSegmentBookmark() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function patchSegmentRows(rows) { return rows; } export async function patchSegmentSpeaker() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; } export function pruneSupersededPendingEntries() { return []; } export function resolveSegmentGroupTargetIds(seg) { return [seg.id]; } export function rollbackTokenGuardedSegmentPatch(rows) { return rows; } export function snapshotConfirmedSegmentValues() { return new Map(); }",
         ),
       ),
     )
@@ -5108,4 +5108,76 @@ test("readFullClassroom with prefetchedMeta sends meta=0 on cursor=0 and refresh
     globalThis.fetch = origFetch;
   }
 });
+
+test("api() preserves custom httpErrorMessage fallback string/function while preferring server body.error", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Non-JSON 500 uses custom string fallback
+    globalThis.fetch = async () =>
+      new Response("upstream gateway error", {
+        status: 500,
+        headers: { "Content-Type": "text/plain" },
+      });
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/c1/segments/s1", {
+          method: "PATCH",
+          body: JSON.stringify({ bookmarked: true }),
+          httpErrorMessage: "更新收藏状态失败。",
+        }),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 500);
+        assert.equal(err.message, "更新收藏状态失败。");
+        return true;
+      },
+    );
+
+    // 2. JSON without error field uses custom function fallback
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: "CONFLICT" }), {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/c1/segments/s1", {
+          method: "PATCH",
+          body: JSON.stringify({ speaker: "speaker_1" }),
+          httpErrorMessage: (status) => `自定义失败（${status}）`,
+        }),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 409);
+        assert.equal(err.code, "CONFLICT");
+        assert.equal(err.message, "自定义失败（409）");
+        return true;
+      },
+    );
+
+    // 3. Server body.error takes precedence over custom fallback
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "服务器明确错误信息" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(
+      () =>
+        api("/api/classrooms/c1/segments/s1", {
+          method: "PATCH",
+          body: JSON.stringify({ speaker: "bad" }),
+          httpErrorMessage: "更新发言人失败。",
+        }),
+      (err) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 400);
+        assert.equal(err.message, "服务器明确错误信息");
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

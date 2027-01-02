@@ -665,3 +665,49 @@ test("BilingualTranscriptRow wraps row actions in .segment-row-actions and globa
   );
 });
 
+test("live and archive bookmark handlers share patchSegmentBookmark and pure row helpers without inline duplicates or raw fetch PATCHes", async () => {
+  const [hookSrc, recordPageSrc] = await Promise.all([
+    readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+    readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
+  ]);
+
+  const liveApplyIdx = hookSrc.indexOf("const applyBookmarkPatch = useCallback(");
+  const liveLaunchIdx = hookSrc.indexOf("const launchBookmarkPatch = useCallback(");
+  const liveApplySlice = hookSrc.slice(liveApplyIdx, liveLaunchIdx);
+  assert.match(liveApplySlice, /patchSegmentBookmark\(/);
+  assert.match(liveApplySlice, /applyTokenGuardedSegmentPatch\(/);
+  assert.match(liveApplySlice, /rollbackTokenGuardedSegmentPatch\(/);
+  assert.doesNotMatch(liveApplySlice, /const patchRowBookmark\s*=/);
+  assert.doesNotMatch(liveApplySlice, /\bfetch\(/);
+
+  const liveToggleIdx = hookSrc.indexOf("const toggleSegmentBookmark = useCallback(");
+  const liveToggleEnd = hookSrc.indexOf("const assignSegmentSpeaker =", liveToggleIdx);
+  const liveToggleSlice = hookSrc.slice(
+    liveToggleIdx,
+    liveToggleEnd > liveToggleIdx ? liveToggleEnd : liveToggleIdx + 2500,
+  );
+  assert.match(liveToggleSlice, /resolveSegmentGroupTargetIds\(/);
+  assert.match(liveToggleSlice, /patchSegmentRows\(/);
+  assert.match(liveToggleSlice, /pruneSupersededPendingEntries\(/);
+  assert.doesNotMatch(liveToggleSlice, /const patchRowBookmark\s*=/);
+
+  const archiveRunIdx = recordPageSrc.indexOf("const runArchiveBookmarkPatch = useCallback(");
+  const archiveFlushIdx = recordPageSrc.indexOf("const flushPendingArchiveBookmark = useCallback(");
+  const archiveRunSlice = recordPageSrc.slice(archiveRunIdx, archiveFlushIdx);
+  assert.match(archiveRunSlice, /patchSegmentBookmark\(/);
+  assert.match(archiveRunSlice, /applyTokenGuardedSegmentPatch\(/);
+  assert.match(archiveRunSlice, /snapshotConfirmedSegmentValues\(/);
+  assert.match(archiveRunSlice, /rollbackTokenGuardedSegmentPatch\(/);
+  assert.doesNotMatch(archiveRunSlice, /const patchRowBookmark\s*=/);
+  assert.doesNotMatch(archiveRunSlice, /\bfetch\(/);
+
+  const archiveToggleIdx = recordPageSrc.indexOf("const handleToggleBookmark = useCallback(");
+  const archiveSpeakerLabelsIdx = recordPageSrc.indexOf("const speakerLabels: SpeakerLabels = useMemo(");
+  const archiveToggleSlice = recordPageSrc.slice(archiveToggleIdx, archiveSpeakerLabelsIdx);
+  assert.match(archiveToggleSlice, /resolveSegmentGroupTargetIds\(/);
+  assert.match(archiveToggleSlice, /patchSegmentRows\(/);
+  assert.match(archiveToggleSlice, /pruneSupersededPendingEntries\(/);
+  assert.doesNotMatch(archiveToggleSlice, /const patchRowBookmark\s*=/);
+});
+
+

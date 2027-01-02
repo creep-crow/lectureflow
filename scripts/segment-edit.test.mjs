@@ -86,8 +86,16 @@ const bilingualRowUrl = await compileTsToDataUrl(
 const {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  applyTokenGuardedSegmentPatch,
+  patchRowBookmark,
+  patchRowSpeaker,
+  patchSegmentRows,
+  pruneSupersededPendingEntries,
   reconcileConflictSegment,
+  resolveSegmentGroupTargetIds,
   revertOptimisticSegmentEdit,
+  rollbackTokenGuardedSegmentPatch,
+  snapshotConfirmedSegmentValues,
   buildRetranslateContext,
   resolveNextEditableTarget,
   hasActiveTextSelection,
@@ -2394,3 +2402,202 @@ test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, 
   assert.equal(ok, true);
   assert.equal(cancelCalls.length, 3);
 });
+
+test("patchRowBookmark, patchRowSpeaker, and patchSegmentRows preserve object identity when unchanged and clean fields when cleared", () => {
+  const baseRow = {
+    id: "seg-1",
+    offset_ms: 1000,
+    english: "Hello world.",
+    chinese: "你好世界。",
+    translation_group: [],
+  };
+
+  // Bookmark set / no-op / clear
+  assert.equal(patchRowBookmark(baseRow, false), baseRow);
+  const bookmarkedRow = patchRowBookmark(baseRow, true);
+  assert.equal(bookmarkedRow.bookmarked, true);
+  assert.equal(patchRowBookmark(bookmarkedRow, true), bookmarkedRow);
+  const unbookmarkedRow = patchRowBookmark(bookmarkedRow, false);
+  assert.equal("bookmarked" in unbookmarkedRow, false);
+
+  // Speaker set / trim / no-op / clear
+  assert.equal(patchRowSpeaker(baseRow, null), baseRow);
+  assert.equal(patchRowSpeaker(baseRow, "   "), baseRow);
+  const speakerRow = patchRowSpeaker(baseRow, " speaker_1 ");
+  assert.equal(speakerRow.speaker, "speaker_1");
+  assert.equal(patchRowSpeaker(speakerRow, "speaker_1"), speakerRow);
+  const clearedRow = patchRowSpeaker(speakerRow, "  ");
+  assert.equal("speaker" in clearedRow, false);
+
+  // patchSegmentRows returns original array reference when nothing changes
+  const otherRow = { ...speakerRow, id: "seg-2" };
+  const rows = [baseRow, otherRow];
+  assert.equal(
+    patchSegmentRows(rows, new Set(["seg-1"]), (row) => patchRowBookmark(row, false)),
+    rows,
+  );
+  const patched = patchSegmentRows(rows, new Set(["seg-1"]), (row) =>
+    patchRowBookmark(row, true),
+  );
+  assert.notEqual(patched, rows);
+  assert.equal(patched[0].bookmarked, true);
+  assert.equal(patched[1], otherRow);
+});
+
+test("applyTokenGuardedSegmentPatch, snapshotConfirmedSegmentValues, rollbackTokenGuardedSegmentPatch, resolveSegmentGroupTargetIds, and pruneSupersededPendingEntries handle grouped rapid edits", () => {
+  const rows = [
+    {
+      id: "seg-a",
+      offset_ms: 1000,
+      english: "First part",
+      chinese: "第一部分",
+      translation_group: ["seg-a", "seg-b"],
+      bookmarked: true,
+      speaker: "speaker_2",
+    },
+    {
+      id: "seg-b",
+      offset_ms: 2000,
+      english: "second part",
+      chinese: "",
+      translation_group: [],
+      bookmarked: true,
+      speaker: "speaker_2",
+    },
+    {
+      id: "seg-c",
+      offset_ms: 3000,
+      english: "Other",
+      chinese: "其他",
+      translation_group: [],
+      bookmarked: false,
+      speaker: "speaker_1",
+    },
+  ];
+
+  // resolveSegmentGroupTargetIds deduplicates anchor, segment group, and current anchor group
+  const targetIds = resolveSegmentGroupTargetIds(
+    { id: "seg-a", translation_group: ["seg-a", "seg-x"] },
+    rows,
+  );
+  assert.deepEqual(targetIds, ["seg-a", "seg-x", "seg-b"]);
+
+  // Token guard skips rows superseded by a newer token
+  const tokens = new Map([
+    ["cls-1:seg-a", 1],
+    ["cls-1:seg-b", 2],
+  ]);
+  const updated = applyTokenGuardedSegmentPatch(
+    rows,
+    "cls-1",
+    new Set(["seg-a", "seg-b"]),
+    1,
+    tokens,
+    (row) => patchRowSpeaker(row, "speaker_3"),
+  );
+  assert.equal(updated[0].speaker, "speaker_3");
+  assert.equal(updated[1].speaker, "speaker_2");
+  assert.equal(updated[2].speaker, "speaker_1");
+
+  // Snapshot isolates rollback baseline even if live confirmed map is cleared before updater runs
+  const confirmed = new Map([
+    ["cls-1:seg-a", "speaker_1"],
+    ["cls-1:seg-b", null],
+  ]);
+  const snapshot = snapshotConfirmedSegmentValues(
+    "cls-1",
+    ["seg-a", "seg-b"],
+    confirmed,
+  );
+  confirmed.clear();
+
+  const reverted = rollbackTokenGuardedSegmentPatch(
+    updated,
+    "cls-1",
+    new Set(["seg-a", "seg-b"]),
+    1,
+    tokens,
+    snapshot,
+    patchRowSpeaker,
+  );
+  assert.equal(reverted[0].speaker, "speaker_1");
+  assert.equal(reverted[1].speaker, "speaker_2");
+  assert.equal(reverted[2].speaker, "speaker_1");
+
+  // pruneSupersededPendingEntries removes only fully superseded entries in the matching classroom
+  const pending = new Map([
+    [
+      "cls-1:seg-a",
+      { classroomId: "cls-1", targetIds: ["seg-a", "seg-b"], token: 1 },
+    ],
+    [
+      "cls-1:seg-b",
+      { classroomId: "cls-1", targetIds: ["seg-b"], token: 2 },
+    ],
+    [
+      "cls-2:seg-a",
+      { classroomId: "cls-2", targetIds: ["seg-a"], token: 1 },
+    ],
+  ]);
+  tokens.set("cls-1:seg-a", 3);
+  const removed = pruneSupersededPendingEntries(
+    pending,
+    "cls-1",
+    new Set(["seg-a", "seg-b"]),
+    tokens,
+  );
+  assert.deepEqual(
+    removed.map((entry) => `${entry.classroomId}:${entry.token}`),
+    ["cls-1:1"],
+  );
+  assert.equal(pending.has("cls-1:seg-a"), false);
+  assert.equal(pending.has("cls-1:seg-b"), true);
+  assert.equal(pending.has("cls-2:seg-a"), true);
+});
+
+test("patchSegmentBookmark and patchSegmentSpeaker route through api() with Chinese HTTP fallback messages", async () => {
+  const calls = [];
+  const captureClientUrl =
+    "data:text/javascript;base64," +
+    Buffer.from(
+      `export const calls = [];
+export async function api(path, options) {
+  calls.push({ path, options });
+  return { segment: { id: "seg-1" }, cleared_segment_ids: [], segments_revision: 5 };
+}`,
+    ).toString("base64");
+  const wiredSegmentEditUrl = await compileTsToDataUrl("../lib/segment-edit.ts", [
+    ['"./classroom-client"', JSON.stringify(captureClientUrl)],
+    ['"./connection-preferences"', JSON.stringify(stubPrefsUrl)],
+    ['"./translation-config"', JSON.stringify(stubConfigUrl)],
+  ]);
+  const clientMod = await import(captureClientUrl);
+  const segEditMod = await import(wiredSegmentEditUrl);
+
+  await segEditMod.patchSegmentBookmark("cls/1", "seg 1", true, 4);
+  await segEditMod.patchSegmentBookmark("cls/1", "seg 1", false);
+  await segEditMod.patchSegmentSpeaker("cls/1", "seg 1", "speaker_2", 5);
+  await segEditMod.patchSegmentSpeaker("cls/1", "seg 1", null);
+
+  calls.push(...clientMod.calls);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].path, "/api/classrooms/cls%2F1/segments/seg%201");
+  assert.equal(calls[0].options.method, "PATCH");
+  assert.equal(calls[0].options.httpErrorMessage, "更新收藏状态失败。");
+  assert.deepEqual(JSON.parse(calls[0].options.body), {
+    bookmarked: true,
+    expected_segments_revision: 4,
+  });
+  assert.deepEqual(JSON.parse(calls[1].options.body), {
+    bookmarked: false,
+  });
+  assert.equal(calls[2].options.httpErrorMessage, "更新发言人失败。");
+  assert.deepEqual(JSON.parse(calls[2].options.body), {
+    speaker: "speaker_2",
+    expected_segments_revision: 5,
+  });
+  assert.deepEqual(JSON.parse(calls[3].options.body), {
+    speaker: null,
+  });
+});
+

@@ -1026,31 +1026,31 @@ async function mountUseClassroom({
   let resolvedSegmentEditUrl = segmentEditModuleUrl;
   let runSegmentEditorHook = null;
   let latestEditor = null;
-  if (withSegmentEditor) {
-    if (!resolvedSegmentEditUrl) {
-      const stubPrefsUrl = asModule(`export function translationKeys() { return []; }`);
-      const stubConfigUrl = asModule(
-        `export function translationStageOptions() { return {}; }`,
+  if (!resolvedSegmentEditUrl) {
+    const stubPrefsUrl = asModule(`export function translationKeys() { return []; }`);
+    const stubConfigUrl = asModule(
+      `export function translationStageOptions() { return {}; }`,
+    );
+    const segEditCode = (await compileTs("../lib/segment-edit.ts"))
+      .replaceAll(
+        'from "./classroom-client"',
+        `from ${JSON.stringify(clientStubUrl)}`,
+      )
+      .replaceAll(
+        'from "./connection-preferences"',
+        `from ${JSON.stringify(stubPrefsUrl)}`,
+      )
+      .replaceAll(
+        'from "./translation-config"',
+        `from ${JSON.stringify(stubConfigUrl)}`,
+      )
+      .replaceAll(
+        'from "./classroom-types"',
+        `from ${JSON.stringify(typesStubUrl)}`,
       );
-      const segEditCode = (await compileTs("../lib/segment-edit.ts"))
-        .replaceAll(
-          'from "./classroom-client"',
-          `from ${JSON.stringify(clientStubUrl)}`,
-        )
-        .replaceAll(
-          'from "./connection-preferences"',
-          `from ${JSON.stringify(stubPrefsUrl)}`,
-        )
-        .replaceAll(
-          'from "./translation-config"',
-          `from ${JSON.stringify(stubConfigUrl)}`,
-        )
-        .replaceAll(
-          'from "./classroom-types"',
-          `from ${JSON.stringify(typesStubUrl)}`,
-        );
-      resolvedSegmentEditUrl = asModule(segEditCode);
-    }
+    resolvedSegmentEditUrl = asModule(segEditCode);
+  }
+  if (withSegmentEditor) {
     const editorCode = (await compileTs("../hooks/use-segment-editor.ts"))
       .replaceAll('from "react"', `from ${JSON.stringify(reactStubUrl)}`)
       .replaceAll(
@@ -1125,7 +1125,7 @@ async function mountUseClassroom({
     ],
     [
       'from "@/lib/segment-edit"',
-      `from ${JSON.stringify(resolvedSegmentEditUrl ?? asModule("export function applyLocalSegmentEdit(rows) { return rows; } export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; } export function revertOptimisticSegmentEdit(rows) { return rows; } export function reconcileConflictSegment(rows) { return rows; }"))}`,
+      `from ${JSON.stringify(resolvedSegmentEditUrl)}`,
     ],
     ['from "@/lib/classroom-types"', `from ${JSON.stringify(typesStubUrl)}`],
   ];
@@ -9719,27 +9719,6 @@ test("/api/gemini/transcribe builds sanitized <custom_vocabulary> prompt, omits 
 test("useClassroom delayed failed speaker PATCH rolls back only affected speaker field and preserves appended rows, text edits, and newer assignments", async () => {
   const env = setupBrowserEnv();
   const realSaveQueueUrl = asModule(await compileTs("../lib/save-queue.ts"));
-  const stubSegmentClientUrl = asModule(
-    `export async function api() { throw new Error("unexpected api"); }`,
-  );
-  const stubSegmentPrefsUrl = asModule(
-    `export function translationKeys() { return []; }`,
-  );
-  const stubSegmentConfigUrl = asModule(
-    `export function translationStageOptions() { return { thinking: false, thinkingControl: false }; }`,
-  );
-  const realSegmentEditUrl = asModule(
-    (await compileTs("../lib/segment-edit.ts"))
-      .replaceAll('from "./classroom-client"', `from ${JSON.stringify(stubSegmentClientUrl)}`)
-      .replaceAll(
-        'from "./connection-preferences"',
-        `from ${JSON.stringify(stubSegmentPrefsUrl)}`,
-      )
-      .replaceAll(
-        'from "./translation-config"',
-        `from ${JSON.stringify(stubSegmentConfigUrl)}`,
-      ),
-  );
   const controllableLiveUrl = asModule(`
     let latestCb = null;
     export function __emitFinal(text, speaker) {
@@ -9778,7 +9757,6 @@ test("useClassroom delayed failed speaker PATCH rolls back only affected speaker
   const mounted = await mountUseClassroom({
     geminiLiveModuleUrl: controllableLiveUrl,
     saveQueueModuleUrl: realSaveQueueUrl,
-    segmentEditModuleUrl: realSegmentEditUrl,
     apiImpl: async (reqPath, options) => {
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
@@ -11324,6 +11302,26 @@ test("useClassroom isIdleForSegmentSync preserves optimistic bookmark toggles ac
           },
           analyses: [],
         };
+      }
+      if (
+        reqPath.includes(`/api/classrooms/${classroom.id}/segments/`) &&
+        method === "PATCH"
+      ) {
+        const resp = await globalThis.fetch(reqPath, options);
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw Object.assign(
+            new Error(
+              typeof body.error === "string"
+                ? body.error
+                : (typeof options?.httpErrorMessage === "string"
+                    ? options.httpErrorMessage
+                    : "请求失败"),
+            ),
+            { status: resp.status, code: body.code },
+          );
+        }
+        return body;
       }
       return {};
     },

@@ -12411,6 +12411,15 @@ async function createUseClassroomImportHarness({
     export function applyOptimisticSegmentEdit(rows) { return { rows, patch: null }; }
     export function reconcileConflictSegment(rows) { return rows; }
     export function revertOptimisticSegmentEdit(rows) { return rows; }
+    export function applyTokenGuardedSegmentPatch(rows) { return rows; }
+    export function patchRowBookmark(row) { return row; }
+    export function patchRowSpeaker(row) { return row; }
+    export async function patchSegmentBookmark() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; }
+    export function patchSegmentRows(rows) { return rows; }
+    export async function patchSegmentSpeaker() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; }
+    export function pruneSupersededPendingEntries() { return []; }
+    export function resolveSegmentGroupTargetIds(seg) { return [seg.id]; }
+    export function rollbackTokenGuardedSegmentPatch(rows) { return rows; }
   `);
 
   let hookCode = await compile("../hooks/use-classroom.ts");
