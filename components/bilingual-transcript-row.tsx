@@ -19,6 +19,7 @@ import {
   Pencil,
   Play,
   RefreshCw,
+  UserPlus,
   X,
 } from "lucide-react";
 import {
@@ -333,6 +334,8 @@ type SpeakerPopoverError = {
   retryAction: SpeakerPopoverRetryAction;
 };
 
+const pendingAutoOpenRenameSegments = new Set<string>();
+
 function SpeakerBadgeControl({
   segment,
   speakerLabels,
@@ -354,8 +357,17 @@ function SpeakerBadgeControl({
     label: string,
   ) => void | Promise<void>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [renameDraft, setRenameDraft] = useState("");
+  const currentSpeaker = segment.speaker?.trim() || null;
+  const shouldAutoOpenRename = Boolean(
+    currentSpeaker && pendingAutoOpenRenameSegments.has(segment.id),
+  );
+  const [open, setOpen] = useState(shouldAutoOpenRename);
+  const [renameDraft, setRenameDraft] = useState(() =>
+    currentSpeaker
+      ? (speakerLabels?.[currentSpeaker] ??
+        resolveSpeakerDisplayName(currentSpeaker, speakerLabels))
+      : "",
+  );
   const [busy, setBusy] = useState(false);
   const [errorState, setErrorState] = useState<SpeakerPopoverError | null>(
     null,
@@ -363,9 +375,8 @@ function SpeakerBadgeControl({
   const [focusRenameSeq, setFocusRenameSeq] = useState(0);
   const busyRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const pendingFocusRenameRef = useRef(false);
+  const pendingFocusRenameRef = useRef(shouldAutoOpenRename);
 
-  const currentSpeaker = segment.speaker?.trim() || null;
   const displayName = currentSpeaker
     ? resolveSpeakerDisplayName(currentSpeaker, speakerLabels)
     : "";
@@ -381,9 +392,10 @@ function SpeakerBadgeControl({
     const input = renameInputRef.current;
     if (!input) return;
     pendingFocusRenameRef.current = false;
+    pendingAutoOpenRenameSegments.delete(segment.id);
     input.focus();
     input.select();
-  }, [open, busy, currentSpeaker, focusRenameSeq]);
+  }, [open, busy, currentSpeaker, focusRenameSeq, segment.id]);
 
   if (!currentSpeaker && !canEdit) {
     return null;
@@ -413,6 +425,7 @@ function SpeakerBadgeControl({
     if (nextOpen) {
       setErrorState(null);
       pendingFocusRenameRef.current = false;
+      pendingAutoOpenRenameSegments.delete(segment.id);
       if (currentSpeaker) {
         setRenameDraft(
           speakerLabels?.[currentSpeaker] ??
@@ -425,6 +438,7 @@ function SpeakerBadgeControl({
       return;
     }
     pendingFocusRenameRef.current = false;
+    pendingAutoOpenRenameSegments.delete(segment.id);
     setErrorState(null);
     setOpen(false);
   }
@@ -454,6 +468,10 @@ function SpeakerBadgeControl({
     busyRef.current = true;
     setBusy(true);
     setErrorState(null);
+    const handoffToAssignedBadge = !currentSpeaker;
+    if (handoffToAssignedBadge) {
+      pendingAutoOpenRenameSegments.add(segment.id);
+    }
     try {
       await onAssignSpeaker(segment, nextId);
       setRenameDraft(
@@ -463,6 +481,9 @@ function SpeakerBadgeControl({
       pendingFocusRenameRef.current = true;
       setFocusRenameSeq((prev) => prev + 1);
     } catch (error) {
+      if (handoffToAssignedBadge) {
+        pendingAutoOpenRenameSegments.delete(segment.id);
+      }
       setErrorState({
         message: resolveSpeakerSaveError(error),
         retryAction: { kind: "add", speakerId: nextId },
@@ -516,40 +537,40 @@ function SpeakerBadgeControl({
     await handleRenameSubmit();
   }
 
-  return (
-    <div className="speaker-control-wrap" data-segment-edit-control="true">
-      <Popover open={open} onOpenChange={handleOpenChange}>
-        <PopoverTrigger asChild>
-          {currentSpeaker ? (
-            <button
-              type="button"
-              className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
-              title="点击更改本段发言人或全局重命名"
-            >
-              {displayName}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="speaker-add-trigger"
-              title="为本段指定发言人"
-            >
-              <span aria-hidden="true">+</span>
-              <span>发言人</span>
-            </button>
-          )}
-        </PopoverTrigger>
+  const popoverNode = (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        {currentSpeaker ? (
+          <button
+            type="button"
+            className={`speaker-badge is-speaker-${colorIdx} is-interactive`}
+            title="点击更改本段发言人或全局重命名"
+          >
+            {displayName}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="speaker-add-trigger"
+            aria-label="为本段指定发言人"
+            title="为本段指定发言人"
+            data-segment-edit-control="true"
+          >
+            <UserPlus size={14} aria-hidden="true" />
+          </button>
+        )}
+      </PopoverTrigger>
 
-        <PopoverContent
-          side="bottom"
-          align="start"
-          sideOffset={6}
-          collisionPadding={8}
-          avoidCollisions={true}
-          className="speaker-popover"
-          aria-label="发言人设置"
-          data-segment-edit-control="true"
-        >
+      <PopoverContent
+        side="bottom"
+        align={currentSpeaker ? "start" : "end"}
+        sideOffset={6}
+        collisionPadding={8}
+        avoidCollisions={true}
+        className="speaker-popover"
+        aria-label="发言人设置"
+        data-segment-edit-control="true"
+      >
           {onAssignSpeaker && (
             <div className="speaker-popover-section">
               <div className="speaker-popover-title">本段发言人</div>
@@ -674,6 +695,15 @@ function SpeakerBadgeControl({
           )}
         </PopoverContent>
       </Popover>
+  );
+
+  if (!currentSpeaker) {
+    return popoverNode;
+  }
+
+  return (
+    <div className="speaker-control-wrap" data-segment-edit-control="true">
+      {popoverNode}
     </div>
   );
 }
@@ -707,6 +737,10 @@ export function BilingualTranscriptRow({
   bookmarkable = false,
   onToggleBookmark,
 }: BilingualTranscriptRowProps) {
+  const currentSpeaker = segment.speaker?.trim() || null;
+  const canEditSpeaker = Boolean(
+    speakerEditable && (onAssignSpeaker || onRenameSpeaker),
+  );
   const isBookmarked = Boolean(segment.bookmarked);
   const canBookmark = bookmarkable && Boolean(onToggleBookmark);
   const bookmarkButton = canBookmark ? (
@@ -799,14 +833,26 @@ export function BilingualTranscriptRow({
       <Pencil size={14} aria-hidden="true" />
     </button>
   ) : null;
+  const speakerActionButton =
+    !currentSpeaker && canEditSpeaker ? (
+      <SpeakerBadgeControl
+        segment={segment}
+        speakerLabels={speakerLabels}
+        availableSpeakers={availableSpeakers}
+        speakerEditable={speakerEditable}
+        onAssignSpeaker={onAssignSpeaker}
+        onRenameSpeaker={onRenameSpeaker}
+      />
+    ) : null;
   const rowActions =
-    bookmarkButton || editTriggerButton ? (
+    speakerActionButton || bookmarkButton || editTriggerButton ? (
       <div className="segment-row-actions">
+        {speakerActionButton}
         {bookmarkButton}
         {editTriggerButton}
       </div>
     ) : null;
-  const hasRowActions = canBookmark;
+  const hasRowActions = Boolean(rowActions);
 
   const editStatusBar = isEditingHere ? (
     <div className="segment-edit-meta" data-segment-edit-control="true">
@@ -897,8 +943,6 @@ export function BilingualTranscriptRow({
     ]
       .filter(Boolean)
       .join(" ");
-    const showSpeakerControl =
-      Boolean(segment.speaker?.trim()) || speakerEditable;
     const archiveEnglishNode =
       isEditingEnglish && onDraftChange && onCommitEdit && onCancelEdit ? (
         <InlineSegmentTextarea
@@ -1034,7 +1078,7 @@ export function BilingualTranscriptRow({
           ) : null}
           <span>{timeLabel}</span>
         </button>
-        {showSpeakerControl ? (
+        {currentSpeaker ? (
           <div className="segment-row-content">
             <SpeakerBadgeControl
               segment={segment}
@@ -1083,14 +1127,16 @@ export function BilingualTranscriptRow({
     >
       <span className="timestamp">{timeLabel}</span>
       <div className="segment-row-content">
-        <SpeakerBadgeControl
-          segment={segment}
-          speakerLabels={speakerLabels}
-          availableSpeakers={availableSpeakers}
-          speakerEditable={speakerEditable}
-          onAssignSpeaker={onAssignSpeaker}
-          onRenameSpeaker={onRenameSpeaker}
-        />
+        {currentSpeaker && (
+          <SpeakerBadgeControl
+            segment={segment}
+            speakerLabels={speakerLabels}
+            availableSpeakers={availableSpeakers}
+            speakerEditable={speakerEditable}
+            onAssignSpeaker={onAssignSpeaker}
+            onRenameSpeaker={onRenameSpeaker}
+          />
+        )}
         {isEditingEnglish && onDraftChange && onCommitEdit && onCancelEdit ? (
           <InlineSegmentTextarea
             key={`${segment.id}:english`}
