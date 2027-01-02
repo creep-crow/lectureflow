@@ -24,6 +24,11 @@ const PREFERRED_MIME_TYPES = [
   "audio/mp4",
 ] as const;
 
+const RECORDER_RUNTIME_ERROR_WARNING =
+  "本地音频录制异常中断，转写与笔记不受影响。";
+const RECORDER_START_ERROR_WARNING =
+  "本地音频录制启动失败，转写与笔记不受影响。";
+
 export type MediaRecorderLike = {
   state: string;
   mimeType: string;
@@ -156,7 +161,9 @@ export class LiveAudioRecorder {
       current.closed = true;
       this.activeSession = null;
       if (current.handle) {
-        this.store.closeLiveSession?.(current.handle);
+        const handle = current.handle;
+        current.handle = null;
+        this.store.closeLiveSession?.(handle);
       }
       try {
         if (current.recorder.state !== "inactive") {
@@ -166,6 +173,42 @@ export class LiveAudioRecorder {
         // Ignore stop failures after disabling.
       }
     }
+  }
+
+  private handleUnexpectedRecorderStop(session: ActiveRecorderSession) {
+    if (session.stopping || session.closed || this.stopped || this.disabled) {
+      return;
+    }
+    session.closed = true;
+    const finalDuration = this.sessionDurationMs(session);
+    this.audioBaseMs = session.audioStartMs + finalDuration;
+    session.activeDurationMs = finalDuration;
+    session.startedWallMs = 0;
+    session.paused = false;
+    if (this.activeSession === session) {
+      this.activeSession = null;
+    }
+    if (this.activeStream === session.stream) {
+      this.activeStream = null;
+    }
+    try {
+      if (session.recorder.state !== "inactive") {
+        session.recorder.stop();
+      }
+    } catch {
+      // Ignore stop failures after recorder error.
+    }
+    const handle = session.handle;
+    if (handle) {
+      session.handle = null;
+      const pendingWrites = this.writeChain;
+      this.writeChain = pendingWrites
+        .catch(() => undefined)
+        .then(() => {
+          this.store.closeLiveSession?.(handle);
+        });
+    }
+    this.emitWarningOnce(RECORDER_RUNTIME_ERROR_WARNING);
   }
 
   private ensureInitialized(): Promise<void> {
@@ -290,7 +333,8 @@ export class LiveAudioRecorder {
       stream &&
       this.activeSession &&
       !this.activeSession.closed &&
-      this.activeSession.stream === stream
+      this.activeSession.stream === stream &&
+      this.activeSession.recorder.state !== "inactive"
     ) {
       return;
     }
@@ -333,7 +377,10 @@ export class LiveAudioRecorder {
       try {
         recorder = new this.recorderCtor(stream);
       } catch {
-        this.disabled = true;
+        if (this.activeStream === stream) {
+          this.activeStream = null;
+        }
+        this.emitWarningOnce(RECORDER_START_ERROR_WARNING);
         return;
       }
     }
@@ -452,7 +499,25 @@ export class LiveAudioRecorder {
     };
 
     recorder.onerror = () => {
-      // Never propagate MediaRecorder errors to live transcription.
+      if (
+        !session.stopping &&
+        !session.closed &&
+        !this.stopped &&
+        !this.disabled
+      ) {
+        this.handleUnexpectedRecorderStop(session);
+      }
+    };
+
+    recorder.onstop = () => {
+      if (
+        !session.stopping &&
+        !session.closed &&
+        !this.stopped &&
+        !this.disabled
+      ) {
+        this.handleUnexpectedRecorderStop(session);
+      }
     };
 
     try {
@@ -460,12 +525,17 @@ export class LiveAudioRecorder {
     } catch {
       session.closed = true;
       if (session.handle) {
-        this.store.closeLiveSession?.(session.handle);
+        const handle = session.handle;
+        session.handle = null;
+        this.store.closeLiveSession?.(handle);
       }
       if (this.activeSession === session) {
         this.activeSession = null;
       }
-      this.disabled = true;
+      if (this.activeStream === stream) {
+        this.activeStream = null;
+      }
+      this.emitWarningOnce(RECORDER_START_ERROR_WARNING);
     }
   }
 
@@ -614,7 +684,9 @@ export class LiveAudioRecorder {
     }
     await this.writeChain;
     if (session.handle) {
-      this.store.closeLiveSession?.(session.handle);
+      const handle = session.handle;
+      session.handle = null;
+      this.store.closeLiveSession?.(handle);
     }
   }
 

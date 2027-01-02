@@ -6455,3 +6455,390 @@ test("readAudioMetadataWithRetry and hooks/use-classroom.ts retry transient meta
   );
 });
 
+test("LiveAudioRecorder surfaces MediaRecorder onerror/onstop warnings, drains writes once, and recovers on same-stream reattach", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  const instances = [];
+  class RecoverableMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === "audio/webm;codecs=opus";
+    }
+    constructor(stream, options) {
+      this.stream = stream;
+      this.options = options;
+      this.mimeType = options?.mimeType || "audio/webm;codecs=opus";
+      this.state = "inactive";
+      this.ondataavailable = null;
+      this.onerror = null;
+      this.onstop = null;
+      instances.push(this);
+    }
+    start() {
+      this.state = "recording";
+    }
+    emitChunk(label) {
+      this.ondataavailable?.({
+        data: new Blob([label], { type: this.mimeType }),
+      });
+    }
+    simulateFatalError() {
+      this.state = "inactive";
+      // W3C MediaStream Recording spec: fatal error fires onerror followed by onstop.
+      this.onerror?.({ error: new Error("encoder failure") });
+      this.onstop?.();
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({
+        data: new Blob(["|tail"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    }
+  }
+
+  const baseStore = audioStore.createMemoryAudioStore();
+  let releasePendingWrite = null;
+  let markFirstWriteStarted = null;
+  const firstWriteStarted = new Promise((resolve) => {
+    markFirstWriteStarted = resolve;
+  });
+  let blockFirstWrite = true;
+  const closedTokens = [];
+  const events = [];
+  const store = {
+    ...baseStore,
+    openLiveSession(classroomId) {
+      return baseStore.openLiveSession(classroomId);
+    },
+    closeLiveSession(handle) {
+      closedTokens.push(handle.sessionToken);
+      events.push(`close:${handle.sessionToken}`);
+      baseStore.closeLiveSession(handle);
+    },
+    async appendLiveChunk(input) {
+      if (blockFirstWrite) {
+        blockFirstWrite = false;
+        await new Promise((resolve) => {
+          releasePendingWrite = resolve;
+          markFirstWriteStarted();
+        });
+      }
+      const res = await baseStore.appendLiveChunk(input);
+      events.push(`write:${input.sessionToken ?? input.sessionIndex}`);
+      return res;
+    },
+  };
+
+  let wallMs = 1_000;
+  const warnings = [];
+  const live = new recorder.LiveAudioRecorder({
+    classroomId: "cls-onerror-recover",
+    store,
+    recorderCtor: RecoverableMediaRecorder,
+    now: () => wallMs,
+    onWarning: (msg) => warnings.push(msg),
+  });
+
+  const sharedStream = { id: "mic-shared" };
+  await live.attachStream(sharedStream, 0);
+  assert.equal(instances.length, 1);
+
+  // Record 6s, start an async write, then hit a fatal MediaRecorder error + onstop.
+  wallMs = 7_000;
+  instances[0].emitChunk("before-error");
+  await firstWriteStarted;
+  instances[0].simulateFatalError();
+
+  // Warning emitted once; handle must NOT be closed before pending write finishes.
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /转写与笔记不受影响/);
+  assert.equal(closedTokens.length, 0);
+
+  // Release the in-flight write and reattach the SAME MediaStream at timeline 10s.
+  releasePendingWrite();
+  wallMs = 11_000;
+  await live.attachStream(sharedStream, 10_000);
+  assert.equal(instances.length, 2);
+  assert.equal(closedTokens.length, 1);
+  assert.equal(events[0].startsWith("write:"), true);
+  assert.equal(events[1].startsWith("close:"), true);
+
+  // Record 4s on the recovered session and stop intentionally.
+  wallMs = 15_000;
+  instances[1].emitChunk("after-recover");
+  await live.stop();
+
+  assert.equal(warnings.length, 1);
+  assert.equal(closedTokens.length, 2);
+  assert.notEqual(closedTokens[0], closedTokens[1]);
+
+  const loaded = await baseStore.getClassroomAudio("cls-onerror-recover");
+  assert.ok(loaded);
+  assert.equal(loaded.sessions.length, 2);
+  assert.equal(await loaded.sessions[0].blob.text(), "before-error");
+  assert.equal(await loaded.sessions[1].blob.text(), "after-recover|tail");
+  assert.equal(loaded.meta.timelineSegments.length, 2);
+  // audioBaseMs must advance once (6000ms), not double-advance from paired onerror + onstop.
+  assert.equal(loaded.meta.timelineSegments[0].durationMs, 6_000);
+  assert.equal(loaded.meta.timelineSegments[1].timelineStartMs, 10_000);
+  assert.equal(loaded.meta.timelineSegments[1].audioStartMs, 6_000);
+  assert.equal(loaded.meta.timelineSegments[1].durationMs, 4_000);
+});
+
+test("LiveAudioRecorder recovers from unexpected onstop, inactive recorder state, transient start() throw, and constructor throw without affecting intentional stop()", async () => {
+  const { audioStore, recorder } = await loadAudioModules();
+
+  // 1. Unexpected onstop without onerror + silent inactive state reattach
+  {
+    const instances = [];
+    class StoppableMediaRecorder {
+      static isTypeSupported(mime) {
+        return mime === "audio/webm";
+      }
+      constructor(stream, options) {
+        this.stream = stream;
+        this.mimeType = options?.mimeType || "audio/webm";
+        this.state = "inactive";
+        this.ondataavailable = null;
+        this.onerror = null;
+        this.onstop = null;
+        instances.push(this);
+      }
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob(["ok"], { type: this.mimeType }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    const store = audioStore.createMemoryAudioStore();
+    const warnings = [];
+    let wallMs = 0;
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-onstop-inactive",
+      store,
+      recorderCtor: StoppableMediaRecorder,
+      now: () => wallMs,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    const stream = { id: "same-stream" };
+    await live.attachStream(stream, 0);
+    assert.equal(instances.length, 1);
+
+    // Unexpected onstop without onerror
+    wallMs = 2_000;
+    instances[0].state = "inactive";
+    instances[0].onstop?.();
+    assert.equal(warnings.length, 1);
+
+    // Same-stream reattach recovers
+    wallMs = 3_000;
+    await live.attachStream(stream, 3_000);
+    assert.equal(instances.length, 2);
+
+    // Recorder silently becomes inactive without firing events -> same-stream reattach still restarts
+    wallMs = 5_000;
+    instances[1].state = "inactive";
+    await live.attachStream(stream, 5_000);
+    assert.equal(instances.length, 3);
+
+    wallMs = 7_000;
+    await live.stop();
+    assert.equal(warnings.length, 1);
+    const loaded = await store.getClassroomAudio("cls-onstop-inactive");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 1);
+    assert.equal(await loaded.sessions[0].blob.text(), "ok");
+  }
+
+  // 2. Transient recorder.start() throw warns and recovers on a subsequent healthy stream
+  {
+    let startAttempts = 0;
+    const instances = [];
+    class TransientStartErrorRecorder {
+      static isTypeSupported(mime) {
+        return mime === "audio/webm";
+      }
+      constructor(stream, options) {
+        this.stream = stream;
+        this.mimeType = options?.mimeType || "audio/webm";
+        this.state = "inactive";
+        this.ondataavailable = null;
+        this.onerror = null;
+        this.onstop = null;
+        instances.push(this);
+      }
+      start() {
+        startAttempts += 1;
+        if (startAttempts === 1) {
+          throw new Error("Transient start failure");
+        }
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob(["recovered-after-start-throw"], { type: this.mimeType }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    const baseStore = audioStore.createMemoryAudioStore();
+    const closedTokens = [];
+    const store = {
+      ...baseStore,
+      openLiveSession(classroomId) {
+        return baseStore.openLiveSession(classroomId);
+      },
+      closeLiveSession(handle) {
+        closedTokens.push(handle.sessionToken);
+        baseStore.closeLiveSession(handle);
+      },
+    };
+    const warnings = [];
+    let wallMs = 0;
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-start-throw",
+      store,
+      recorderCtor: TransientStartErrorRecorder,
+      now: () => wallMs,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    await live.attachStream({ id: "bad-stream" }, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /转写与笔记不受影响/);
+    assert.equal(closedTokens.length, 1);
+
+    wallMs = 5_000;
+    await live.attachStream({ id: "healthy-stream" }, 5_000);
+    assert.equal(instances.length, 2);
+    wallMs = 9_000;
+    await live.stop();
+
+    assert.equal(warnings.length, 1);
+    assert.equal(closedTokens.length, 2);
+    const loaded = await baseStore.getClassroomAudio("cls-start-throw");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 1);
+    assert.equal(
+      await loaded.sessions[0].blob.text(),
+      "recovered-after-start-throw",
+    );
+  }
+
+  // 3. Constructor throw warns and recovers on a subsequent healthy stream
+  {
+    const instances = [];
+    class TransientCtorErrorRecorder {
+      static isTypeSupported(mime) {
+        return mime === "audio/webm";
+      }
+      constructor(stream, options) {
+        if (stream.id === "broken-ctor-stream") {
+          throw new Error("Unsupported track configuration");
+        }
+        this.stream = stream;
+        this.mimeType = options?.mimeType || "audio/webm";
+        this.state = "inactive";
+        this.ondataavailable = null;
+        this.onerror = null;
+        this.onstop = null;
+        instances.push(this);
+      }
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob(["recovered-after-ctor-throw"], { type: this.mimeType }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    const store = audioStore.createMemoryAudioStore();
+    const warnings = [];
+    let wallMs = 0;
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-ctor-throw",
+      store,
+      recorderCtor: TransientCtorErrorRecorder,
+      now: () => wallMs,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    await live.attachStream({ id: "broken-ctor-stream" }, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /转写与笔记不受影响/);
+    assert.equal(instances.length, 0);
+
+    wallMs = 4_000;
+    await live.attachStream({ id: "healthy-ctor-stream" }, 4_000);
+    assert.equal(instances.length, 1);
+    wallMs = 8_000;
+    await live.stop();
+
+    assert.equal(warnings.length, 1);
+    const loaded = await store.getClassroomAudio("cls-ctor-throw");
+    assert.ok(loaded);
+    assert.equal(loaded.sessions.length, 1);
+    assert.equal(
+      await loaded.sessions[0].blob.text(),
+      "recovered-after-ctor-throw",
+    );
+  }
+
+  // 4. Intentional stop() and attachStream(null) do not emit warnings
+  {
+    class CleanMediaRecorder {
+      static isTypeSupported(mime) {
+        return mime === "audio/webm";
+      }
+      constructor(stream, options) {
+        this.stream = stream;
+        this.mimeType = options?.mimeType || "audio/webm";
+        this.state = "inactive";
+        this.ondataavailable = null;
+        this.onerror = null;
+        this.onstop = null;
+      }
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob(["clean-stop"], { type: this.mimeType }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    const store = audioStore.createMemoryAudioStore();
+    const warnings = [];
+    const live = new recorder.LiveAudioRecorder({
+      classroomId: "cls-clean-stop",
+      store,
+      recorderCtor: CleanMediaRecorder,
+      now: () => 1_000,
+      onWarning: (msg) => warnings.push(msg),
+    });
+
+    await live.attachStream({ id: "clean-1" }, 0);
+    await live.attachStream(null, 2_000);
+    await live.attachStream({ id: "clean-2" }, 4_000);
+    await live.stop();
+    assert.equal(warnings.length, 0);
+  }
+});
+
+
