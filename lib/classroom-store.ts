@@ -3690,20 +3690,23 @@ export async function refineTranslations(
   return { saved: ids.length, segments_revision: revRow.segments_revision };
   });
 }
-export async function readClassroomTranscriptForSummary(
+function buildClassroomAndSegmentStatements(
+  d1: D1Database,
   owner: string,
   id: string,
-): Promise<{ classroom: Classroom; segments: Segment[] }> {
-  const d1 = db();
-  return withSchemaFallbacks(
-    d1,
-    ["folders", "speakers", "speakerLabelsRevision", "bookmarked"],
-    async ({
-      folders: withFolders,
-      speakers: withSpeakers,
-      speakerLabelsRevision: withSpeakerLabelsRevision,
-      bookmarked: withBookmarked,
-    }) => {
+  flags: {
+    withFolders: boolean;
+    withSpeakers: boolean;
+    withSpeakerLabelsRevision: boolean;
+    withBookmarked: boolean;
+  },
+) {
+  const {
+    withFolders,
+    withSpeakers,
+    withSpeakerLabelsRevision,
+    withBookmarked,
+  } = flags;
   const classroomCols = classroomSelectColumns({
     withSpeakers,
     withSpeakerLabelsRevision,
@@ -3717,28 +3720,27 @@ export async function readClassroomTranscriptForSummary(
         : `SELECT ${classroomCols} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
     )
     .bind(id, owner);
-  const buildSummarySegmentsStmt = (
-    cursor: number,
-    includeManuallyEdited: boolean,
-  ) =>
+  const buildSegmentsStmt = (cursor: number, includeManuallyEdited: boolean) =>
     d1
       .prepare(
         `SELECT ${segmentSelectColumns(withSpeakers, includeManuallyEdited, withBookmarked)} FROM segments WHERE owner=? AND classroom_id=? AND seq>? ORDER BY seq LIMIT ?`,
       )
       .bind(owner, id, cursor, SAFE_SEGMENT_QUERY_LIMIT + 1);
-  const firstBatch = await runWithManuallyEditedFallback(
-    (includeManuallyEdited) =>
-      d1.batch([
-        classroomStmt,
-        buildSummarySegmentsStmt(0, includeManuallyEdited),
-      ]),
-  );
-  const rawClassroom = firstBatch[0].results[0] as RawClassroom | undefined;
-  if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
-  const c = parseClassroomRow(rawClassroom);
+  return { classroomStmt, buildSegmentsStmt };
+}
 
+async function paginateClassroomSegments(
+  d1: D1Database,
+  owner: string,
+  id: string,
+  firstPageRows: RawSegment[],
+  buildSegmentsStmt: (
+    cursor: number,
+    includeManuallyEdited: boolean,
+  ) => D1PreparedStatement,
+): Promise<Segment[]> {
   const segments: Segment[] = [];
-  let rawRows = firstBatch[1].results as RawSegment[];
+  let rawRows = firstPageRows;
 
   while (true) {
     const hasMore = rawRows.length > SAFE_SEGMENT_QUERY_LIMIT;
@@ -3761,7 +3763,7 @@ export async function readClassroomTranscriptForSummary(
       (includeManuallyEdited) =>
         d1.batch([
           existsStmt,
-          buildSummarySegmentsStmt(cursor, includeManuallyEdited),
+          buildSegmentsStmt(cursor, includeManuallyEdited),
         ]),
     );
     if (!nextBatch[0].results[0]) {
@@ -3770,7 +3772,45 @@ export async function readClassroomTranscriptForSummary(
     rawRows = nextBatch[1].results as RawSegment[];
   }
 
-  return { classroom: c, segments };
+  return segments;
+}
+
+export async function readClassroomTranscriptForSummary(
+  owner: string,
+  id: string,
+): Promise<{ classroom: Classroom; segments: Segment[] }> {
+  const d1 = db();
+  return withSchemaFallbacks(
+    d1,
+    ["folders", "speakers", "speakerLabelsRevision", "bookmarked"],
+    async ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+      bookmarked: withBookmarked,
+    }) => {
+      const { classroomStmt, buildSegmentsStmt } =
+        buildClassroomAndSegmentStatements(d1, owner, id, {
+          withFolders,
+          withSpeakers,
+          withSpeakerLabelsRevision,
+          withBookmarked,
+        });
+      const firstBatch = await runWithManuallyEditedFallback(
+        (includeManuallyEdited) =>
+          d1.batch([classroomStmt, buildSegmentsStmt(0, includeManuallyEdited)]),
+      );
+      const rawClassroom = firstBatch[0].results[0] as RawClassroom | undefined;
+      if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+      const c = parseClassroomRow(rawClassroom);
+      const segments = await paginateClassroomSegments(
+        d1,
+        owner,
+        id,
+        firstBatch[1].results as RawSegment[],
+        buildSegmentsStmt,
+      );
+      return { classroom: c, segments };
     },
   );
 }
@@ -4515,33 +4555,68 @@ export async function saveAnalysis(
 
 const DEFAULT_CHAT_HISTORY_LIMIT = 200;
 
+function buildClassroomExistsStmt(
+  d1: D1Database,
+  classroomId: string,
+  owner: string,
+): D1PreparedStatement {
+  return d1
+    .prepare(
+      "SELECT 1 AS found FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+    )
+    .bind(classroomId, owner);
+}
+
+function buildChatHistoryStmt(
+  d1: D1Database,
+  owner: string,
+  classroomId: string,
+  boundedLimit: number,
+): D1PreparedStatement {
+  return d1
+    .prepare(
+      `SELECT seq, id, classroom_id, role, content, model, created_at
+       FROM (
+         SELECT seq, id, classroom_id, role, content, model, created_at
+         FROM chat_messages
+         WHERE owner=? AND classroom_id=?
+         ORDER BY seq DESC
+         LIMIT ?
+       )
+       ORDER BY seq ASC`,
+    )
+    .bind(owner, classroomId, boundedLimit);
+}
+
 export async function listChatMessages(
   owner: string,
   classroomId: string,
   limit = DEFAULT_CHAT_HISTORY_LIMIT,
 ): Promise<ChatMessage[]> {
-  await classroom(owner, classroomId);
   const d1 = db();
   const boundedLimit = Math.max(1, Math.min(limit, 500));
   return withChatMessagesFallback(
     async () => {
-      const result = await d1
-        .prepare(
-          `SELECT seq, id, classroom_id, role, content, model, created_at
-           FROM (
-             SELECT seq, id, classroom_id, role, content, model, created_at
-             FROM chat_messages
-             WHERE owner=? AND classroom_id=?
-             ORDER BY seq DESC
-             LIMIT ?
-           )
-           ORDER BY seq ASC`,
-        )
-        .bind(owner, classroomId, boundedLimit)
-        .all<ChatMessage>();
-      return result.results ?? [];
+      const [existsResult, messagesResult] = await d1.batch([
+        buildClassroomExistsStmt(d1, classroomId, owner),
+        buildChatHistoryStmt(d1, owner, classroomId, boundedLimit),
+      ]);
+      if (!existsResult.results[0]) {
+        throw new HttpError(404, "未找到课堂。");
+      }
+      return (messagesResult.results as ChatMessage[] | undefined) ?? [];
     },
-    () => [],
+    async () => {
+      const exists = await buildClassroomExistsStmt(
+        d1,
+        classroomId,
+        owner,
+      ).first<{ found: number }>();
+      if (!exists) {
+        throw new HttpError(404, "未找到课堂。");
+      }
+      return [];
+    },
   );
 }
 
@@ -4555,51 +4630,74 @@ export async function readClassroomContextForChat(
   latestAnalysis: Analysis | null;
   history: ChatMessage[];
 }> {
-  const { classroom: c, segments } = await readClassroomTranscriptForSummary(
-    owner,
-    classroomId,
-  );
   const d1 = db();
   const boundedLimit = Math.max(1, Math.min(historyLimit, 500));
-  const [analysisResult, historyResult] = await withChatMessagesFallback(
+  const analysisStmt = d1
+    .prepare(
+      `SELECT id, classroom_id, title, content, created_at
+       FROM analyses
+       WHERE owner=? AND classroom_id=?
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .bind(owner, classroomId);
+  const historyStmt = buildChatHistoryStmt(d1, owner, classroomId, boundedLimit);
+
+  return withChatMessagesFallback(
     () =>
-      d1.batch([
-        d1
-          .prepare(
-            `SELECT id, classroom_id, title, content, created_at
-             FROM analyses
-             WHERE owner=? AND classroom_id=?
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT 1`,
-          )
-          .bind(owner, classroomId),
-        d1
-          .prepare(
-            `SELECT seq, id, classroom_id, role, content, model, created_at
-             FROM (
-               SELECT seq, id, classroom_id, role, content, model, created_at
-               FROM chat_messages
-               WHERE owner=? AND classroom_id=?
-               ORDER BY seq DESC
-               LIMIT ?
-             )
-             ORDER BY seq ASC`,
-          )
-          .bind(owner, classroomId, boundedLimit),
-      ]),
+      withSchemaFallbacks(
+        d1,
+        ["folders", "speakers", "speakerLabelsRevision", "bookmarked"],
+        async ({
+          folders: withFolders,
+          speakers: withSpeakers,
+          speakerLabelsRevision: withSpeakerLabelsRevision,
+          bookmarked: withBookmarked,
+        }) => {
+          const { classroomStmt, buildSegmentsStmt } =
+            buildClassroomAndSegmentStatements(d1, owner, classroomId, {
+              withFolders,
+              withSpeakers,
+              withSpeakerLabelsRevision,
+              withBookmarked,
+            });
+          const firstBatch = await runWithManuallyEditedFallback(
+            (includeManuallyEdited) =>
+              d1.batch([
+                classroomStmt,
+                buildSegmentsStmt(0, includeManuallyEdited),
+                analysisStmt,
+                historyStmt,
+              ]),
+          );
+          const rawClassroom = firstBatch[0].results[0] as
+            | RawClassroom
+            | undefined;
+          if (!rawClassroom) throw new HttpError(404, "未找到课堂。");
+          const c = parseClassroomRow(rawClassroom);
+          const segments = await paginateClassroomSegments(
+            d1,
+            owner,
+            classroomId,
+            firstBatch[1].results as RawSegment[],
+            buildSegmentsStmt,
+          );
+          const latestAnalysis =
+            (firstBatch[2].results[0] as Analysis | undefined) ?? null;
+          const history =
+            (firstBatch[3].results as ChatMessage[] | undefined) ?? [];
+          return {
+            classroom: c,
+            segments,
+            latestAnalysis,
+            history,
+          };
+        },
+      ),
     () => {
       throw new HttpError(503, CHAT_MESSAGES_TABLE_UNAVAILABLE_MESSAGE);
     },
   );
-  const latestAnalysis =
-    (analysisResult.results[0] as Analysis | undefined) ?? null;
-  const history = (historyResult.results as ChatMessage[] | undefined) ?? [];
-  return {
-    classroom: c,
-    segments,
-    latestAnalysis,
-    history,
-  };
 }
 
 export interface SaveChatTurnInput {
@@ -4617,15 +4715,18 @@ export async function saveChatTurn(
   classroomId: string,
   turn: SaveChatTurnInput,
 ): Promise<{ userMessage: ChatMessage; assistantMessage: ChatMessage }> {
-  await classroom(owner, classroomId);
   const d1 = db();
   return withChatMessagesFallback(
     async () => {
-      await d1.batch([
+      const [existsResult, , , saved] = await d1.batch([
+        buildClassroomExistsStmt(d1, classroomId, owner),
         d1
           .prepare(
             `INSERT INTO chat_messages (id, classroom_id, owner, role, content, model, created_at)
-             VALUES (?, ?, ?, 'user', ?, NULL, ?)
+             SELECT ?, ?, ?, 'user', ?, NULL, ?
+             WHERE EXISTS (
+               SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL
+             )
              ON CONFLICT(id) DO NOTHING`,
           )
           .bind(
@@ -4634,11 +4735,16 @@ export async function saveChatTurn(
             owner,
             turn.userContent,
             turn.userCreatedAt,
+            classroomId,
+            owner,
           ),
         d1
           .prepare(
             `INSERT INTO chat_messages (id, classroom_id, owner, role, content, model, created_at)
-             VALUES (?, ?, ?, 'assistant', ?, ?, ?)
+             SELECT ?, ?, ?, 'assistant', ?, ?, ?
+             WHERE EXISTS (
+               SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL
+             )
              ON CONFLICT(id) DO NOTHING`,
           )
           .bind(
@@ -4648,18 +4754,22 @@ export async function saveChatTurn(
             turn.assistantContent,
             turn.model,
             turn.assistantCreatedAt,
+            classroomId,
+            owner,
           ),
+        d1
+          .prepare(
+            `SELECT seq, id, classroom_id, role, content, model, created_at
+             FROM chat_messages
+             WHERE owner=? AND classroom_id=? AND id IN (?, ?)
+             ORDER BY seq ASC`,
+          )
+          .bind(owner, classroomId, turn.userMessageId, turn.assistantMessageId),
       ]);
-      const saved = await d1
-        .prepare(
-          `SELECT seq, id, classroom_id, role, content, model, created_at
-           FROM chat_messages
-           WHERE owner=? AND classroom_id=? AND id IN (?, ?)
-           ORDER BY seq ASC`,
-        )
-        .bind(owner, classroomId, turn.userMessageId, turn.assistantMessageId)
-        .all<ChatMessage>();
-      const rows = saved.results ?? [];
+      if (!existsResult.results[0]) {
+        throw new HttpError(404, "未找到课堂。");
+      }
+      const rows = (saved.results as ChatMessage[] | undefined) ?? [];
       const userMessage = rows.find((m) => m.id === turn.userMessageId);
       const assistantMessage = rows.find(
         (m) => m.id === turn.assistantMessageId,
@@ -4689,15 +4799,25 @@ export async function clearChatMessages(
   owner: string,
   classroomId: string,
 ): Promise<{ deleted: number }> {
-  await classroom(owner, classroomId);
   const d1 = db();
   return withChatMessagesFallback(
     async () => {
-      const res = await d1
-        .prepare("DELETE FROM chat_messages WHERE owner=? AND classroom_id=?")
-        .bind(owner, classroomId)
-        .run();
-      return { deleted: Number(res.meta?.changes ?? 0) };
+      const [existsResult, deleteResult] = await d1.batch([
+        buildClassroomExistsStmt(d1, classroomId, owner),
+        d1
+          .prepare(
+            `DELETE FROM chat_messages
+             WHERE owner=? AND classroom_id=?
+               AND EXISTS (
+                 SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL
+               )`,
+          )
+          .bind(owner, classroomId, classroomId, owner),
+      ]);
+      if (!existsResult.results[0]) {
+        throw new HttpError(404, "未找到课堂。");
+      }
+      return { deleted: Number(deleteResult.meta?.changes ?? 0) };
     },
     () => {
       throw new HttpError(503, CHAT_MESSAGES_TABLE_UNAVAILABLE_MESSAGE);

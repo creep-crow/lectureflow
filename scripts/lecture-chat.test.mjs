@@ -459,6 +459,7 @@ const chatClientUrl = asModule(
 const { formatTranscriptEntries } = await import(summaryGeneratorUrl);
 const {
   CHAT_SYSTEM_PROMPT,
+  MAX_CHAT_HISTORY_MESSAGES,
   MAX_LEXICAL_TOKENS,
   escapeLectureContextTag,
   tokenizeForLexicalMatch,
@@ -1221,6 +1222,284 @@ test("saveChatTurn handles duplicate requestId idempotently and rejects conflict
       model: "deepseek-chat",
     }),
     (err) => err?.status === 409,
+  );
+});
+
+function createInstrumentedD1Adapter(sqlite) {
+  const base = createD1Adapter(sqlite);
+  const events = [];
+  const wrapStmt = (rawStmt, sql) => ({
+    _raw: rawStmt,
+    _sql: sql,
+    bind(...args) {
+      return wrapStmt(rawStmt.bind(...args), sql);
+    },
+    async first() {
+      const row = await rawStmt.first();
+      events.push({
+        kind: "first",
+        sqls: [sql],
+        rowsPerStmt: [row ? 1 : 0],
+      });
+      return row;
+    },
+    async all() {
+      const res = await rawStmt.all();
+      events.push({
+        kind: "all",
+        sqls: [sql],
+        rowsPerStmt: [res.results?.length ?? 0],
+      });
+      return res;
+    },
+    async run() {
+      const res = await rawStmt.run();
+      events.push({
+        kind: "run",
+        sqls: [sql],
+        rowsPerStmt: [0],
+      });
+      return res;
+    },
+  });
+  return {
+    events,
+    reset() {
+      events.length = 0;
+    },
+    db: {
+      prepare(sql) {
+        return wrapStmt(base.prepare(sql), sql);
+      },
+      async batch(stmts) {
+        const results = await base.batch(stmts.map((s) => s._raw));
+        events.push({
+          kind: "batch",
+          sqls: stmts.map((s) => s._sql),
+          rowsPerStmt: results.map((r) => r.results?.length ?? 0),
+        });
+        return results;
+      },
+    },
+  };
+}
+
+test("Chat store helpers batch D1 roundtrips, bound POST history to MAX_CHAT_HISTORY_MESSAGES, prevent orphan writes, and enforce pre-0016 auth", async (t) => {
+  const sqlite = await createMigratedSqliteDb();
+  const instrumented = createInstrumentedD1Adapter(sqlite);
+  activeD1 = instrumented.db;
+  const savedFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+    sqlite.close();
+    activeD1 = null;
+  });
+
+  const now = "2026-01-01T00:00:00.000Z";
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision) VALUES (?,?,?,?,?,?,?)",
+    )
+    .run("cls-batch", "owner-1", "Batched Chat", now, "N".repeat(8704), 1, 1);
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision,deleted_at) VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .run(
+      "cls-deleted",
+      "owner-1",
+      "Deleted Class",
+      now,
+      "",
+      1,
+      1,
+      "2026-01-02T00:00:00.000Z",
+    );
+  sqlite
+    .prepare(
+      "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
+    )
+    .run("seg-b1", "cls-batch", "owner-1", 5000, "Gradient descent.", "梯度下降。");
+  sqlite
+    .prepare(
+      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?)",
+    )
+    .run("an-b1", "cls-batch", "owner-1", "Summary", "## 梯度下降 [00:05]", now);
+
+  const insertMsg = sqlite.prepare(
+    "INSERT INTO chat_messages(id,classroom_id,owner,role,content,model,created_at) VALUES (?,?,?,?,?,?,?)",
+  );
+  for (let i = 1; i <= 200; i += 1) {
+    const role = i % 2 === 1 ? "user" : "assistant";
+    insertMsg.run(
+      `hist-${i}`,
+      "cls-batch",
+      "owner-1",
+      role,
+      `Message ${i}`,
+      role === "assistant" ? "deepseek-chat" : null,
+      now,
+    );
+  }
+
+  // 1. POST /api/classrooms/[id]/chat uses at most 2 D1 roundtrips and reads <= 12 chat_messages rows
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: { content: "梯度下降用于最小化损失 [00:05]。" },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+
+  instrumented.reset();
+  const postRes = await POST(
+    new Request("http://127.0.0.1:5173/api/classrooms/cls-batch/chat", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "oai-authenticated-user-id": "owner-1",
+        "x-translation-key": "sk-test-key",
+      },
+      body: JSON.stringify({
+        question: "什么是梯度下降？",
+        requestId: "req-batch-1",
+        protocol: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        model: "deepseek-chat",
+        stream: false,
+      }),
+    }),
+    { params: Promise.resolve({ id: "cls-batch" }) },
+  );
+  assert.equal(postRes.status, 200);
+  const postChatRoundtrips = instrumented.events.filter(
+    (e) => !e.sqls.every((sql) => sql.includes("provider_usage")),
+  );
+  assert.equal(
+    postChatRoundtrips.length,
+    2,
+    "POST must execute at most 2 chat-store D1 roundtrips (context read + turn save)",
+  );
+  assert.equal(postChatRoundtrips[0].kind, "batch");
+  assert.equal(postChatRoundtrips[1].kind, "batch");
+  const historyStmtIdx = postChatRoundtrips[0].sqls.findIndex((sql) =>
+    sql.includes("FROM chat_messages"),
+  );
+  assert.notEqual(historyStmtIdx, -1);
+  assert.ok(
+    postChatRoundtrips[0].rowsPerStmt[historyStmtIdx] <=
+      MAX_CHAT_HISTORY_MESSAGES,
+    `readClassroomContextForChat returned ${postChatRoundtrips[0].rowsPerStmt[historyStmtIdx]} history rows, expected <= ${MAX_CHAT_HISTORY_MESSAGES}`,
+  );
+  assert.equal(
+    postChatRoundtrips[0].rowsPerStmt[historyStmtIdx],
+    MAX_CHAT_HISTORY_MESSAGES,
+  );
+
+  // 2. GET /api/classrooms/[id]/chat uses 1 D1 roundtrip and preserves 200-message UI limit without reading notes
+  instrumented.reset();
+  const getRes = await GET(
+    new Request("http://127.0.0.1:5173/api/classrooms/cls-batch/chat", {
+      method: "GET",
+      headers: { "oai-authenticated-user-id": "owner-1" },
+    }),
+    { params: Promise.resolve({ id: "cls-batch" }) },
+  );
+  assert.equal(getRes.status, 200);
+  const getBody = await getRes.json();
+  assert.equal(getBody.messages.length, 200);
+  assert.equal(instrumented.events.length, 1);
+  assert.equal(instrumented.events[0].kind, "batch");
+  assert.equal(
+    instrumented.events[0].sqls.some((sql) => /\bnotes\b|LEFT JOIN folders/i.test(sql)),
+    false,
+  );
+
+  // 3. DELETE /api/classrooms/[id]/chat uses 1 D1 roundtrip
+  instrumented.reset();
+  const delRes = await DELETE(
+    new Request("http://127.0.0.1:5173/api/classrooms/cls-batch/chat", {
+      method: "DELETE",
+      headers: { "oai-authenticated-user-id": "owner-1" },
+    }),
+    { params: Promise.resolve({ id: "cls-batch" }) },
+  );
+  assert.equal(delRes.status, 200);
+  const delBody = await delRes.json();
+  assert.equal(delBody.deleted, 202);
+  assert.equal(instrumented.events.length, 1);
+  assert.equal(instrumented.events[0].kind, "batch");
+
+  // 4. saveChatTurn writes zero orphan rows for missing, soft-deleted, or foreign classrooms
+  for (const [ownerId, targetId, reqId] of [
+    ["owner-1", "cls-missing", "orphan-missing"],
+    ["owner-1", "cls-deleted", "orphan-deleted"],
+    ["owner-2", "cls-batch", "orphan-foreign"],
+  ]) {
+    await assert.rejects(
+      saveChatTurn(ownerId, targetId, {
+        userMessageId: `${reqId}:user`,
+        userContent: "Should not be written",
+        userCreatedAt: now,
+        assistantMessageId: `${reqId}:assistant`,
+        assistantContent: "Should not be written",
+        assistantCreatedAt: now,
+        model: "deepseek-chat",
+      }),
+      (err) => err?.status === 404 && err?.message === "未找到课堂。",
+    );
+  }
+  const orphanCount = sqlite
+    .prepare("SELECT COUNT(*) AS cnt FROM chat_messages")
+    .get().cnt;
+  assert.equal(orphanCount, 0, "saveChatTurn must never insert orphan rows");
+
+  // 5. readClassroomContextForChat preserves >400 segment pagination across batches
+  sqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision) VALUES (?,?,?,?,?,?,?)",
+    )
+    .run("cls-long", "owner-1", "Long Lecture", now, "", 1, 1);
+  const insertSeg = sqlite.prepare(
+    "INSERT INTO segments(id,classroom_id,owner,offset_ms,english,chinese) VALUES (?,?,?,?,?,?)",
+  );
+  for (let i = 1; i <= 405; i += 1) {
+    insertSeg.run(`seg-long-${i}`, "cls-long", "owner-1", i * 1000, `En ${i}`, `中 ${i}`);
+  }
+  instrumented.reset();
+  const longCtx = await readClassroomContextForChat(
+    "owner-1",
+    "cls-long",
+    MAX_CHAT_HISTORY_MESSAGES,
+  );
+  assert.equal(longCtx.segments.length, 405);
+  assert.equal(instrumented.events.length, 2);
+
+  // 6. Pre-0016 listChatMessages returns 404 for unauthorized owner and [] for authorized owner
+  const preSqlite = await createMigratedSqliteDb({
+    stopBeforeTag: "0016_chat_messages",
+  });
+  t.after(() => preSqlite.close());
+  preSqlite
+    .prepare(
+      "INSERT INTO classrooms(id,owner,title,created_at,notes,revision,segments_revision) VALUES (?,?,?,?,?,?,?)",
+    )
+    .run("cls-pre-auth", "owner-1", "Pre-0016 Auth Class", now, "", 1, 1);
+  activeD1 = createD1Adapter(preSqlite);
+  assert.deepEqual(await listChatMessages("owner-1", "cls-pre-auth"), []);
+  await assert.rejects(
+    listChatMessages("owner-2", "cls-pre-auth"),
+    (err) => err?.status === 404 && err?.message === "未找到课堂。",
+  );
+  await assert.rejects(
+    listChatMessages("owner-1", "cls-does-not-exist"),
+    (err) => err?.status === 404 && err?.message === "未找到课堂。",
   );
 });
 

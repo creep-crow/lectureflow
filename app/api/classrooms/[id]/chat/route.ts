@@ -21,6 +21,7 @@ import {
 } from "@/lib/classroom-store";
 import {
   generateLectureChatReply,
+  MAX_CHAT_HISTORY_MESSAGES,
   MAX_CHAT_QUESTION_CHARS,
 } from "@/lib/lecture-chat";
 import { scheduleProviderUsage } from "@/lib/usage-store";
@@ -60,7 +61,7 @@ export const POST = (
     const input = chatPostSchema.parse(await body(req));
     const connection = translationConnection(req, input);
     const { classroom, segments, latestAnalysis, history } =
-      await readClassroomContextForChat(owner, id);
+      await readClassroomContextForChat(owner, id, MAX_CHAT_HISTORY_MESSAGES);
     if (!segments.length) {
       throw new HttpError(
         400,
