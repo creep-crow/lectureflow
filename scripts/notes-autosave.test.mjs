@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
-async function loadModule(relativePath, replacements = []) {
+async function compileToDataUrl(relativePath, replacements = []) {
   let source = await readFile(new URL(relativePath, import.meta.url), "utf8");
   for (const [pattern, replacement] of replacements) {
     source = source.replace(pattern, replacement);
@@ -14,9 +14,13 @@ async function loadModule(relativePath, replacements = []) {
       module: ts.ModuleKind.ES2022,
     },
   }).outputText;
-  return await import(
+  return (
     "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
   );
+}
+
+async function loadModule(relativePath, replacements = []) {
+  return await import(await compileToDataUrl(relativePath, replacements));
 }
 
 // Inline minimal ApiError shim so lib/notes-autosave.ts loads standalone in Node tests.
@@ -50,6 +54,11 @@ const { NotesAutosaveController, MAX_NOTES_LENGTH } = await loadModule(
 );
 const { handleGuardedNavigation } = await loadModule(
   "../lib/navigation-guard.ts",
+);
+const idbHelpersUrl = await compileToDataUrl("../lib/idb-helpers.ts");
+const { createIndexedDbBackend, LocalJournal } = await loadModule(
+  "../lib/local-journal.ts",
+  [[/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`]],
 );
 
 function classroom(overrides = {}) {
@@ -1067,6 +1076,295 @@ test("Stale PATCH settlement clears journal only with its captured payloadWriteI
   // Only firstWriteId is passed to clearDraft, so the journal backend preserves secondWriteId.
   assert.deepEqual(cleared, [{ id: "cls-1", writeId: firstWriteId }]);
   controller.dispose();
+});
+
+function createFakeJournalIndexedDB() {
+  const rows = new Map();
+  const handles = [];
+  let openCount = 0;
+  let closeNewlyOpenedCount = 0;
+  let nextTransactionError = null;
+  let nextOpenMode = null;
+
+  const makeClosedError = () =>
+    Object.assign(new Error("The database connection is closing."), {
+      name: "InvalidStateError",
+      code: 11,
+    });
+
+  const createHandle = () => {
+    const handle = {
+      isClosed: false,
+      closeCalls: 0,
+      throwOnClose: false,
+      onclose: null,
+      onversionchange: null,
+      objectStoreNames: {
+        contains: () => true,
+      },
+      createObjectStore: () => ({}),
+      close() {
+        handle.closeCalls += 1;
+        handle.isClosed = true;
+        if (handle.throwOnClose) {
+          throw new Error("close failed");
+        }
+      },
+      simulateAbnormalClose({ emitOnClose = true } = {}) {
+        handle.isClosed = true;
+        if (emitOnClose) {
+          handle.onclose?.();
+        }
+      },
+      simulateVersionChange({ throwOnClose = false } = {}) {
+        handle.throwOnClose = throwOnClose;
+        handle.onversionchange?.();
+      },
+      transaction() {
+        if (nextTransactionError) {
+          const err = nextTransactionError;
+          nextTransactionError = null;
+          throw err;
+        }
+        if (handle.isClosed) {
+          throw makeClosedError();
+        }
+        const tx = {
+          error: null,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore() {
+            return {
+              get(key) {
+                const req = {
+                  result: undefined,
+                  error: null,
+                  onsuccess: null,
+                  onerror: null,
+                };
+                queueMicrotask(() => {
+                  const found = rows.get(key);
+                  req.result = found ? { ...found } : undefined;
+                  req.onsuccess?.();
+                });
+                return req;
+              },
+              put(entry) {
+                rows.set(entry.classroomId, { ...entry });
+                return {};
+              },
+              delete(key) {
+                rows.delete(key);
+                return {};
+              },
+            };
+          },
+        };
+        setTimeout(() => {
+          tx.oncomplete?.();
+        }, 0);
+        return tx;
+      },
+    };
+    handles.push(handle);
+    return handle;
+  };
+
+  const factory = {
+    open() {
+      openCount += 1;
+      const mode = nextOpenMode;
+      nextOpenMode = null;
+      const handle = createHandle();
+      if (closeNewlyOpenedCount > 0) {
+        closeNewlyOpenedCount -= 1;
+        handle.isClosed = true;
+      }
+      const req = {
+        result: handle,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        if (mode === "blocked-then-late-success") {
+          req.onblocked?.();
+          queueMicrotask(() => {
+            req.onsuccess?.();
+          });
+          return;
+        }
+        if (mode === "error-then-late-success") {
+          req.error = Object.assign(new Error("open failed"), {
+            name: "UnknownError",
+          });
+          req.onerror?.();
+          queueMicrotask(() => {
+            req.onsuccess?.();
+          });
+          return;
+        }
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  return {
+    factory,
+    handles,
+    rows,
+    getOpenCount: () => openCount,
+    setCloseNewlyOpenedCount: (n) => {
+      closeNewlyOpenedCount = n;
+    },
+    setNextTransactionError: (err) => {
+      nextTransactionError = err;
+    },
+    setNextOpenMode: (mode) => {
+      nextOpenMode = mode;
+    },
+  };
+}
+
+test("createIndexedDbBackend reopens after db.onclose and db.onversionchange while ignoring stale handle callbacks", async () => {
+  const idb = createFakeJournalIndexedDB();
+  const backend = createIndexedDbBackend(idb.factory);
+
+  await backend.putNote({
+    classroomId: "cls-1",
+    draft: "draft v1",
+    baseRevision: 1,
+    updatedAt: 100,
+    writeId: "w-1",
+  });
+  assert.equal(idb.getOpenCount(), 1);
+  assert.equal(typeof idb.handles[0].onclose, "function");
+
+  // Browser closes the connection and fires onclose -> next op transparently reopens.
+  idb.handles[0].simulateAbnormalClose({ emitOnClose: true });
+  const loaded = await backend.getNote("cls-1");
+  assert.equal(idb.getOpenCount(), 2);
+  assert.equal(loaded?.draft, "draft v1");
+
+  // Stale onclose from handle[0] must NOT invalidate active handle[1].
+  idb.handles[0].onclose?.();
+  assert.equal((await backend.getNote("cls-1"))?.draft, "draft v1");
+  assert.equal(idb.getOpenCount(), 2);
+
+  // db.onversionchange closes handle[1] safely (even if close() throws) and reopens on next op.
+  idb.handles[1].simulateVersionChange({ throwOnClose: true });
+  assert.equal(idb.handles[1].closeCalls, 1);
+  await backend.putNote({
+    classroomId: "cls-1",
+    draft: "draft v2",
+    baseRevision: 2,
+    updatedAt: 200,
+    writeId: "w-2",
+  });
+  assert.equal(idb.getOpenCount(), 3);
+  assert.equal((await backend.getNote("cls-1"))?.draft, "draft v2");
+
+  // Stale onversionchange from handle[0] must NOT invalidate active handle[2].
+  idb.handles[0].simulateVersionChange();
+  assert.equal((await backend.getNote("cls-1"))?.draft, "draft v2");
+  assert.equal(idb.getOpenCount(), 3);
+});
+
+test("createIndexedDbBackend retries once on InvalidStateError across putNote, getNote, and deleteNote (including expectedWriteId)", async () => {
+  const idb = createFakeJournalIndexedDB();
+  const backend = createIndexedDbBackend(idb.factory);
+  const journal = new LocalJournal(backend);
+
+  assert.equal(await journal.saveNoteDraft("cls-1", "initial", 1, "w-1"), true);
+  assert.equal(journal.getStorageState(), "available");
+  assert.equal(idb.getOpenCount(), 1);
+
+  // 1. Silent close before putNote -> retries once and succeeds.
+  idb.handles[0].simulateAbnormalClose({ emitOnClose: false });
+  assert.equal(await journal.saveNoteDraft("cls-1", "updated", 2, "w-2"), true);
+  assert.equal(idb.getOpenCount(), 2);
+  assert.equal(idb.handles[0].closeCalls, 1);
+  assert.equal(journal.getStorageState(), "available");
+
+  // 2. Silent close before getNote -> retries once and returns saved entry.
+  idb.handles[1].simulateAbnormalClose({ emitOnClose: false });
+  const loaded = await journal.loadNoteDraft("cls-1");
+  assert.equal(idb.getOpenCount(), 3);
+  assert.equal(loaded?.draft, "updated");
+  assert.equal(loaded?.writeId, "w-2");
+  assert.equal(journal.getStorageState(), "available");
+
+  // 3. Silent close before conditional deleteNote with non-matching expectedWriteId -> preserves newer entry.
+  idb.handles[2].simulateAbnormalClose({ emitOnClose: false });
+  assert.equal(await journal.clearNoteDraft("cls-1", "w-1"), true);
+  assert.equal(idb.getOpenCount(), 4);
+  assert.equal((await backend.getNote("cls-1"))?.writeId, "w-2");
+
+  // 4. Silent close before conditional deleteNote with matching expectedWriteId -> deletes entry.
+  idb.handles[3].simulateAbnormalClose({ emitOnClose: false });
+  assert.equal(await journal.clearNoteDraft("cls-1", "w-2"), true);
+  assert.equal(idb.getOpenCount(), 5);
+  assert.equal(await backend.getNote("cls-1"), null);
+
+  // 5. Persistent InvalidStateError across both attempts stops after one retry and marks unavailable.
+  idb.handles[4].simulateAbnormalClose({ emitOnClose: false });
+  idb.setCloseNewlyOpenedCount(1);
+  assert.equal(await journal.saveNoteDraft("cls-1", "fails", 3, "w-3"), false);
+  assert.equal(idb.getOpenCount(), 6);
+  assert.equal(journal.getStorageState(), "unavailable");
+});
+
+test("createIndexedDbBackend closes leaked handles on late onsuccess after onblocked/onerror and propagates non-closed errors without retry", async () => {
+  const idb = createFakeJournalIndexedDB();
+  const backend = createIndexedDbBackend(idb.factory);
+
+  // 1. onblocked followed by late onsuccess closes the leaked handle and allows recovery.
+  idb.setNextOpenMode("blocked-then-late-success");
+  await assert.rejects(() => backend.getNote("cls-1"), /blocked/i);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(idb.handles[0].closeCalls, 1);
+  assert.equal(idb.handles[0].isClosed, true);
+
+  // 2. onerror followed by late onsuccess also closes the leaked handle.
+  idb.setNextOpenMode("error-then-late-success");
+  await assert.rejects(() => backend.getNote("cls-1"), /open failed/i);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(idb.handles[1].closeCalls, 1);
+  assert.equal(idb.handles[1].isClosed, true);
+
+  // 3. Subsequent open succeeds cleanly.
+  await backend.putNote({
+    classroomId: "cls-1",
+    draft: "recovered",
+    baseRevision: 1,
+    updatedAt: 300,
+  });
+  assert.equal(idb.getOpenCount(), 3);
+  assert.equal((await backend.getNote("cls-1"))?.draft, "recovered");
+
+  // 4. Non-closed error (QuotaExceededError) propagates immediately without reopening.
+  const quotaError = Object.assign(new Error("Storage quota exceeded"), {
+    name: "QuotaExceededError",
+    code: 22,
+  });
+  idb.setNextTransactionError(quotaError);
+  await assert.rejects(
+    () =>
+      backend.putNote({
+        classroomId: "cls-1",
+        draft: "too big",
+        baseRevision: 1,
+        updatedAt: 400,
+      }),
+    (err) => err === quotaError,
+  );
+  assert.equal(idb.getOpenCount(), 3);
+  assert.equal(idb.handles[2].closeCalls, 0);
 });
 
 
