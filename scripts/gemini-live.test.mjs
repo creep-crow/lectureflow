@@ -3306,6 +3306,212 @@ test("mergeIncremental aligns boundary spacing for leading/trailing decimals, co
   assert.equal(mergeIncremental("real", "-time"), "real-time");
 });
 
+test("deduplicateFinal preserves sign, percent, and operator contrasts while deduplicating punctuation-only reconnect overlaps", () => {
+  const live = new GeminiLive({
+    token: async () => ({
+      token: "dedupe-token",
+      model: "gemini-3.5-transcribe-live",
+      config: {},
+    }),
+    onFinal() {},
+    onInterim() {},
+    onState() {},
+    onLevel() {},
+    onError() {},
+    now: () => 1000,
+  });
+
+  const runDedupe = (prev, next) => {
+    live.lastFinalText = prev;
+    live.dedupeUntil = Date.now() + 60_000;
+    return live.deduplicateFinal(next);
+  };
+
+  // Sign contrasts must not be dropped or prefix-truncated.
+  assert.deepEqual(
+    runDedupe("The temperature is -5°C.", "The temperature is +5°C."),
+    { emitted: "The temperature is +5°C.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("The temperature is -5°C.", "The temperature is 5°C."),
+    { emitted: "The temperature is 5°C.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Tolerance is ±0.5.", "Tolerance is +0.5."),
+    { emitted: "Tolerance is +0.5.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Set temperature to -5°C.", "to +5°C and hold steady."),
+    { emitted: "to +5°C and hold steady.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Value reached -5°C.", "reached +5°C quickly."),
+    { emitted: "reached +5°C quickly.", hadOverlap: false },
+  );
+
+  // Unicode minus normalizes to ASCII minus without collapsing onto + or unsigned values.
+  assert.deepEqual(
+    runDedupe("Set temperature to −5°C.", "Set temperature to -5°C"),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("Set temperature to −5°C.", "Set temperature to +5°C."),
+    { emitted: "Set temperature to +5°C.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Set temperature to −5°C.", "Set temperature to 5°C."),
+    { emitted: "Set temperature to 5°C.", hadOverlap: false },
+  );
+
+  // Wrapped outer punctuation strips cleanly while preserving signs and percent.
+  assert.deepEqual(
+    runDedupe("Set temperature to (-5°C),", "Set temperature to -5°C."),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("Set temperature to (-5°C),", "Set temperature to (+5°C),"),
+    { emitted: "Set temperature to (+5°C),", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Error margin is (±5%),", "Error margin is ±5%."),
+    { emitted: "", hadOverlap: true },
+  );
+
+  // Comparison and math operator contrasts must not collide.
+  assert.deepEqual(
+    runDedupe("Check if x = 5.", "Check if x != 5."),
+    { emitted: "Check if x != 5.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Check if x = 5.", "Check if x ≠ 5."),
+    { emitted: "Check if x ≠ 5.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Check if x < 5.", "Check if x > 5."),
+    { emitted: "Check if x > 5.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Check if x ≤ 5.", "Check if x ≥ 5."),
+    { emitted: "Check if x ≥ 5.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("Check if x != 5.", "Check if x (!=), 5."),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("When x = 5.", "x != 5 we exit."),
+    { emitted: "x != 5 we exit.", hadOverlap: false },
+  );
+
+  // Percent contrasts must not collide, while trailing punctuation differences still dedupe.
+  assert.deepEqual(
+    runDedupe("The rate is 5.", "The rate is 5%."),
+    { emitted: "The rate is 5%.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("The rate is 5.", "is 5% higher."),
+    { emitted: "is 5% higher.", hadOverlap: false },
+  );
+  assert.deepEqual(
+    runDedupe("The rate is 5%", "The rate is 5%."),
+    { emitted: "", hadOverlap: true },
+  );
+
+  // Genuine prose punctuation and dash differences still deduplicate.
+  assert.deepEqual(
+    runDedupe("Hello world", "Hello world!"),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("Hello — world", "Hello world."),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("Hello – world", "Hello world."),
+    { emitted: "", hadOverlap: true },
+  );
+  assert.deepEqual(
+    runDedupe("Set temperature to -5°C.", "to -5°C and hold steady."),
+    { emitted: "and hold steady.", hadOverlap: true },
+  );
+
+  // Pure punctuation finals preserve the nextTokens.length === 0 fallback.
+  assert.deepEqual(runDedupe("...", "..."), { emitted: "", hadOverlap: true });
+  assert.deepEqual(runDedupe("...", "!!!"), {
+    emitted: "!!!",
+    hadOverlap: false,
+  });
+  assert.deepEqual(runDedupe("—", "—"), { emitted: "", hadOverlap: true });
+});
+
+test("mergeIncremental preserves contrasting sign, percent, and operator clauses while retaining localized numeric revisions", () => {
+  // Contrasting completed STEM clauses must append rather than overwrite.
+  assert.equal(
+    mergeIncremental("In trial A we got -5°C.", "In trial B we got +5°C."),
+    "In trial A we got -5°C. In trial B we got +5°C.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "Keep value at -5°C.",
+      "Keep value at +5°C and log it.",
+    ),
+    "Keep value at -5°C. Keep value at +5°C and log it.",
+  );
+  assert.equal(
+    mergeIncremental("For case A, x = 5.", "For case B, x != 5."),
+    "For case A, x = 5. For case B, x != 5.",
+  );
+  assert.equal(
+    mergeIncremental("Keep x = 5.", "Keep x != 5 and stop."),
+    "Keep x = 5. Keep x != 5 and stop.",
+  );
+  assert.equal(
+    mergeIncremental("When x < 5.", "When x > 5 we branch."),
+    "When x < 5. When x > 5 we branch.",
+  );
+  assert.equal(
+    mergeIncremental("For case A, x ≤ 5.", "For case B, x ≥ 5."),
+    "For case A, x ≤ 5. For case B, x ≥ 5.",
+  );
+  assert.equal(
+    mergeIncremental("For case A, x = 5.", "For case B, x ≠ 5."),
+    "For case A, x = 5. For case B, x ≠ 5.",
+  );
+  assert.equal(
+    mergeIncremental("In test A error is 5.", "In test B error is 5%."),
+    "In test A error is 5. In test B error is 5%.",
+  );
+  assert.equal(
+    mergeIncremental(
+      "Target error is 5.",
+      "Target error is 5% in the second run.",
+    ),
+    "Target error is 5. Target error is 5% in the second run.",
+  );
+
+  // Localized numeric revisions and punctuation-only cumulative updates still replace cleanly.
+  assert.equal(
+    mergeIncremental("We need 5 liters.", "We need 50 liters."),
+    "We need 50 liters.",
+  );
+  assert.equal(
+    mergeIncremental("Target error is 5.", "Target error is 5%."),
+    "Target error is 5%.",
+  );
+  assert.equal(
+    mergeIncremental("The rate is 5%", "The rate is 5%."),
+    "The rate is 5%.",
+  );
+  assert.equal(
+    mergeIncremental("Set temperature to −5°C", "Set temperature to -5°C."),
+    "Set temperature to -5°C.",
+  );
+  assert.equal(
+    mergeIncremental("Check if x != 5", "Check if x != 5."),
+    "Check if x != 5.",
+  );
+});
+
 test("GeminiLive merges revised clauses, preserves delta clauses and repetitions across finished:false -> finished:true, and promotes interim-only turns", async () => {
   const env = setupBrowserEnv();
   const finals = [];
