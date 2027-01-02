@@ -3091,9 +3091,15 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     mergeIncremental("Hello world today.", "Hello world"),
     "Hello world today.",
   );
-  // Single-word cumulative growth and punctuation revision replace cleanly.
+  // Single-word cumulative growth, capitalization, and punctuation revisions replace cleanly,
+  // while stale shorter unpunctuated prefixes keep the punctuated text.
   assert.equal(mergeIncremental("Hello", "Hello world"), "Hello world");
   assert.equal(mergeIncremental("Hello", "Hello."), "Hello.");
+  assert.equal(mergeIncremental("hello", "Hello"), "Hello");
+  assert.equal(mergeIncremental("hello", "Hello."), "Hello.");
+  assert.equal(mergeIncremental("okay,", "Okay."), "Okay.");
+  assert.equal(mergeIncremental("Hello,", "Hello."), "Hello.");
+  assert.equal(mergeIncremental("Hello.", "Hello"), "Hello.");
 
   // Incoming deltas with leading whitespace must always append rather than overwrite.
   assert.equal(
@@ -3157,6 +3163,17 @@ test("mergeIncremental replaces revised clauses while preserving delta-streamed 
     mergeIncremental("We won't exceed 0.25 mg.", "We will not exceed 0.25 mg."),
     "We will not exceed 0.25 mg.",
   );
+  // Standalone contraction revisions replace cleanly in both directions, while
+  // identical repeats and leading-whitespace deltas still append.
+  assert.equal(mergeIncremental("Don't.", "Do not."), "Do not.");
+  assert.equal(mergeIncremental("Do not.", "Don't."), "Don't.");
+  assert.equal(mergeIncremental("I'm", "I am"), "I am");
+  assert.equal(mergeIncremental("I am", "I'm"), "I'm");
+  assert.equal(mergeIncremental("Can't.", "Cannot."), "Cannot.");
+  assert.equal(mergeIncremental("Cannot.", "Can't."), "Can't.");
+  assert.equal(mergeIncremental("Won't", "Will not"), "Will not");
+  assert.equal(mergeIncremental("Don't", "Don't"), "Don't Don't");
+  assert.equal(mergeIncremental("Don't.", " Do not."), "Don't. Do not.");
   assert.equal(
     mergeIncremental("It is true.", "It is not true."),
     "It is not true.",
