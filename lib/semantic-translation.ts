@@ -530,7 +530,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "speed",
     siFactor: 1e-2,
     enPattern:
-      /^(?:cm\/s(?:ec)?(?![a-zA-Z/／])|cm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z/／])|[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[pP][eE][rR]\s+[sS][eE][cC][oO][nN][dD](?![a-zA-Z]))/,
+      /^(?:cm\/s(?:ec)?|cm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|(?:cm|[cC][eE][nN][tT][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?)\s+[pP][eE][rR]\s+(?:[sS][eE][cC][oO][nN][dD]|s(?:ec)?))(?![a-zA-Z/／])/,
     zhPattern:
       /^(?:(?:厘米|公分)(?:每秒|[\/／]秒)|(?:cm\/s(?:ec)?|cm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z/／]))/,
   },
@@ -539,7 +539,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "speed",
     siFactor: 1e-3,
     enPattern:
-      /^(?:mm\/s(?:ec)?(?![a-zA-Z/／])|mm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))(?![a-zA-Z/／])|[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[pP][eE][rR]\s+[sS][eE][cC][oO][nN][dD](?![a-zA-Z]))/,
+      /^(?:mm\/s(?:ec)?|mm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|(?:mm|[mM][iI][lL][lL][iI][mM][eE][tT](?:[eE][rR]|[rR][eE])[sS]?)\s+[pP][eE][rR]\s+(?:[sS][eE][cC][oO][nN][dD]|s(?:ec)?))(?![a-zA-Z/／])/,
     zhPattern:
       /^(?:毫米(?:每秒|[\/／]秒)|(?:mm\/s(?:ec)?|mm[·⋅]s(?:\^-1(?!\d|\.\d|\/\d)|⁻¹(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z/／]))/,
   },
@@ -547,7 +547,8 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "mg/mL",
     dimension: "concentration",
     siFactor: 1,
-    enPattern: /^(?:mg\/m[lL])(?![a-zA-Z/／])/,
+    enPattern:
+      /^(?:mg\/m[lL]|(?:mg|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:m[lL]|[mM][iI][lL][lL][iI][lL][iI][tT](?:[eE][rR]|[rR][eE])))(?![a-zA-Z/／])/,
     zhPattern: /^(?:毫克每毫升|毫克[\/／]毫升|mg\/m[lL](?![a-zA-Z/／]))/,
   },
   {
@@ -555,7 +556,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "concentration",
     siFactor: 1e-3,
     enPattern:
-      /^(?:mg\/[lL](?![a-zA-Z/／])|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?\s+[pP][eE][rR]\s+[lL][iI][tT](?:[eE][rR]|[rR][eE])(?![a-zA-Z]))/,
+      /^(?:mg\/[lL]|(?:mg|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:[lL][iI][tT](?:[eE][rR]|[rR][eE])|[lL]))(?![a-zA-Z/／])/,
     zhPattern: /^(?:毫克每升|毫克[\/／]升|mg\/[lL](?![a-zA-Z/／]))/,
   },
   {
@@ -563,7 +564,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "concentration",
     siFactor: 1e-3,
     enPattern:
-      /^(?:(?:[uμµ]g|mcg)\/m[lL](?![a-zA-Z/／])|[mM][iI][cC][rR][oO][gG][rR][aA][mM][sS]?\s+[pP][eE][rR]\s+[mM][iI][lL][lL][iI][lL][iI][tT](?:[eE][rR]|[rR][eE])(?![a-zA-Z]))/,
+      /^(?:(?:[uμµ]g|mcg)\/m[lL]|(?:[uμµ]g|mcg|[mM][iI][cC][rR][oO][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:m[lL]|[mM][iI][lL][lL][iI][lL][iI][tT](?:[eE][rR]|[rR][eE])))(?![a-zA-Z/／])/,
     zhPattern: /^(?:微克每毫升|微克[\/／]毫升|(?:[uμµ]g|mcg)\/m[lL](?![a-zA-Z/／]))/,
   },
   {
@@ -571,7 +572,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "flow_rate",
     siFactor: 1,
     enPattern:
-      /^(?:m[lL]\/mins?(?![a-zA-Z/／])|[mM][iI][lL][lL][iI][lL][iI][tT](?:[eE][rR]|[rR][eE])[sS]?\s+[pP][eE][rR]\s+[mM][iI][nN][uU][tT][eE](?![a-zA-Z]))/,
+      /^(?:m[lL]\/mins?|(?:m[lL]|[mM][iI][lL][lL][iI][lL][iI][tT](?:[eE][rR]|[rR][eE])[sS]?)\s+[pP][eE][rR]\s+(?:[mM][iI][nN][uU][tT][eE]|mins?))(?![a-zA-Z/／])/,
     zhPattern: /^(?:毫升每分钟?|毫升[\/／]分钟?|m[lL]\/mins?(?![a-zA-Z/／]))/,
   },
   {
@@ -579,7 +580,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "density",
     siFactor: 1,
     enPattern:
-      /^(?:kg\/m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|kg[·⋅]m(?:\^-3(?!\d|\.\d|\/\d)|⁻³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|[kK][iI][lL][oO][gG][rR][aA][mM][sS]?\s+[pP][eE][rR]\s+[cC][uU][bB][iI][cC]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE]))(?![a-zA-Z/／])/,
+      /^(?:kg\/m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|kg[·⋅]m(?:\^-3(?!\d|\.\d|\/\d)|⁻³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|(?:kg|[kK][iI][lL][oO][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:[cC][uU][bB][iI][cC]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE])|[mM][eE][tT](?:[eE][rR]|[rR][eE])\s+[cC][uU][bB][eE][dD]|m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[cC][uU][bB][eE][dD])))(?![a-zA-Z/／])/,
     zhPattern:
       /^(?:(?:千克|公斤)(?:每立方米|[\/／]立方米|[\/／]米(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|每米(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))|(?:kg\/m(?:\^3(?!\d|\.\d|\/\d)|³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|kg[·⋅]m(?:\^-3(?!\d|\.\d|\/\d)|⁻³(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z/／]))/,
   },
@@ -588,7 +589,7 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     dimension: "surface_density",
     siFactor: 1,
     enPattern:
-      /^(?:mg\/m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|mg[·⋅]m(?:\^-2(?!\d|\.\d|\/\d)|⁻²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?\s+[pP][eE][rR]\s+[sS][qQ][uU][aA][rR][eE]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE]))(?![a-zA-Z/／])/,
+      /^(?:mg\/m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|mg[·⋅]m(?:\^-2(?!\d|\.\d|\/\d)|⁻²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|(?:mg|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:[sS][qQ][uU][aA][rR][eE]\s+[mM][eE][tT](?:[eE][rR]|[rR][eE])|[mM][eE][tT](?:[eE][rR]|[rR][eE])\s+[sS][qQ][uU][aA][rR][eE][dD]|m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)|\s+[sS][qQ][uU][aA][rR][eE][dD])))(?![a-zA-Z/／])/,
     zhPattern:
       /^(?:毫克(?:每平方米|每平米|[\/／]平方米|[\/／]平米|[\/／]米(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|每米(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))|(?:mg\/m(?:\^2(?!\d|\.\d|\/\d)|²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d))|mg[·⋅]m(?:\^-2(?!\d|\.\d|\/\d)|⁻²(?![⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)))(?![a-zA-Z/／]))/,
   },
@@ -596,7 +597,8 @@ const UNIT_SPECS: readonly UnitSpec[] = [
     id: "mg/kg",
     dimension: "dosage",
     siFactor: 1,
-    enPattern: /^(?:mg\/kg)(?![a-zA-Z/／])/,
+    enPattern:
+      /^(?:mg\/kg|(?:mg|[mM][iI][lL][lL][iI][gG][rR][aA][mM][sS]?)\s+[pP][eE][rR]\s+(?:kg|[kK][iI][lL][oO][gG][rR][aA][mM]))(?![a-zA-Z/／])/,
     zhPattern: /^(?:毫克每千克|毫克[\/／]千克|毫克每公斤|毫克[\/／]公斤|mg\/kg(?![a-zA-Z/／]))/,
   },
   {

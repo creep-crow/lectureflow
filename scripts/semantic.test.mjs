@@ -3342,5 +3342,246 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
   }
 });
 
+test("Fidelity check supports spoken and mixed English per forms in compound units while preserving boundary guards", () => {
+  const validSpokenAndMixedCases = [
+    // syn-sc-01 .. syn-sc-05 core spoken and mixed per forms
+    {
+      english: "The concentration is 5 milligrams per milliliter.",
+      chinese: "浓度为5毫克每毫升。",
+    },
+    {
+      english: "The concentration is 5 milligrams per milliliter.",
+      chinese: "浓度为每毫升5毫克。",
+    },
+    {
+      english: "The concentration is 0.5 mg per mL.",
+      chinese: "浓度是0.5毫克每毫升。",
+    },
+    {
+      english: "The concentration is 0.5 mg per mL.",
+      chinese: "浓度是每毫升0.5毫克。",
+    },
+    {
+      english: "The concentration is 5 mg per milliliter.",
+      chinese: "浓度是5毫克每毫升。",
+    },
+    {
+      english: "The concentration is 5 milligrams per mL.",
+      chinese: "浓度是每毫升5毫克。",
+    },
+    {
+      english: "Do not exceed 2 milligrams per kilogram.",
+      chinese: "不要超过每公斤2毫克。",
+    },
+    {
+      english: "Do not exceed 2 milligrams per kilogram.",
+      chinese: "不要超过2毫克每千克。",
+    },
+    {
+      english: "Do not exceed 2 mg per kg.",
+      chinese: "不要超过每公斤2毫克。",
+    },
+    {
+      english: "Do not exceed 2 mg per kilogram.",
+      chinese: "不要超过2毫克每千克。",
+    },
+    {
+      english: "Do not exceed 2 milligrams per kg.",
+      chinese: "不要超过每千克2毫克。",
+    },
+    {
+      english: "The concentration is 10 mg per liter.",
+      chinese: "浓度是10毫克每升。",
+    },
+    {
+      english: "The concentration is 10 mg per L.",
+      chinese: "浓度是每升10毫克。",
+    },
+    {
+      english: "The concentration is 1000 mg per liter.",
+      chinese: "浓度是1毫克每毫升。",
+    },
+    {
+      english: "The concentration is 500 ug per mL.",
+      chinese: "浓度是0.5毫克每毫升。",
+    },
+    {
+      english: "The concentration is 500 μg per milliliter.",
+      chinese: "浓度是500微克每毫升。",
+    },
+    {
+      english: "The concentration is 500 mcg per mL.",
+      chinese: "浓度是每毫升500微克。",
+    },
+    {
+      english: "The concentration is 500 micrograms per mL.",
+      chinese: "浓度是500微克每毫升。",
+    },
+    {
+      english: "The flow rate is 5 mL per minute.",
+      chinese: "流速是每分钟5毫升。",
+    },
+    {
+      english: "The flow rate is 5 mL per min.",
+      chinese: "流速是5毫升每分钟。",
+    },
+    {
+      english: "The flow rate is 5 milliliters per min.",
+      chinese: "流速是每分钟5毫升。",
+    },
+    // Adjacent compound specs with mixed per forms
+    {
+      english: "The speed is 50 cm per second.",
+      chinese: "速度是每秒50厘米。",
+    },
+    {
+      english: "The speed is 50 cm per s.",
+      chinese: "速度是0.5米每秒。",
+    },
+    {
+      english: "The speed is 50 centimeters per sec.",
+      chinese: "速度是50厘米每秒。",
+    },
+    {
+      english: "The speed is 20 mm per second.",
+      chinese: "速度是每秒20毫米。",
+    },
+    {
+      english: "The speed is 20 mm per s.",
+      chinese: "速度是2厘米每秒。",
+    },
+    {
+      english: "The density is 1000 kg per cubic meter.",
+      chinese: "密度是1000千克每立方米。",
+    },
+    {
+      english: "The density is 1000 kg per m^3.",
+      chinese: "密度是每立方米1000公斤。",
+    },
+    {
+      english: "The density is 1000 kilograms per m³.",
+      chinese: "密度是1000千克每立方米。",
+    },
+    {
+      english: "The density is 1000 kg per meter cubed.",
+      chinese: "密度是1000千克每立方米。",
+    },
+    {
+      english: "The dose is 50 mg per square meter.",
+      chinese: "剂量是50毫克每平方米。",
+    },
+    {
+      english: "The dose is 50 mg per m^2.",
+      chinese: "剂量是每平方米50毫克。",
+    },
+    {
+      english: "The dose is 50 milligrams per m².",
+      chinese: "剂量是50毫克每平方米。",
+    },
+    {
+      english: "The dose is 50 mg per meter squared.",
+      chinese: "剂量是50毫克每平方米。",
+    },
+    // Non-unit per phrase must still fall through to simple mg
+    {
+      english: "Use 5 mg per dose.",
+      chinese: "每次5毫克。",
+    },
+  ];
+
+  for (let i = 0; i < validSpokenAndMixedCases.length; i++) {
+    const { english, chinese } = validSpokenAndMixedCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `spoken-cmp-ok-${i}`, text: english }],
+        [{ ids: [`spoken-cmp-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected spoken/mixed compound unit translation to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  const invalidSpokenAndMixedCases = [
+    {
+      english: "The concentration is 5 milligrams per milliliter.",
+      chinese: "浓度为5毫克。",
+      reason: "dropped denominator on spoken mg/mL must fail",
+    },
+    {
+      english: "The concentration is 0.5 mg per mL.",
+      chinese: "浓度是每升0.5毫克。",
+      reason: "wrong denominator on mixed mg/mL must fail",
+    },
+    {
+      english: "Do not exceed 2 milligrams per kilogram.",
+      chinese: "不要超过每公斤2克。",
+      reason: "1000x mass error on spoken mg/kg must fail",
+    },
+    {
+      english: "Do not exceed 2 mg per kg.",
+      chinese: "不要超过每次2毫克。",
+      reason: "non-compound substitute on mixed mg/kg must fail",
+    },
+    {
+      english: "The concentration is 10 mg per liter.",
+      chinese: "浓度是10毫克每毫升。",
+      reason: "1000x concentration error on mixed mg/L must fail",
+    },
+    {
+      english: "The concentration is 500 ug per mL.",
+      chinese: "浓度是500毫克每毫升。",
+      reason: "1000x concentration error on mixed ug/mL must fail",
+    },
+    {
+      english: "The flow rate is 5 mL per minute.",
+      chinese: "流速是5毫升。",
+      reason: "dropped denominator on mixed mL/min must fail",
+    },
+    {
+      english: "The speed is 50 cm per second.",
+      chinese: "速度是50米每秒。",
+      reason: "100x speed error on mixed cm/s must fail",
+    },
+    {
+      english: "The density is 1000 kg per m^3.",
+      chinese: "密度是1000千克。",
+      reason: "dropped denominator on mixed kg/m^3 must fail",
+    },
+    {
+      english: "The dose is 50 mg per m^2.",
+      chinese: "剂量是50毫克。",
+      reason: "dropped denominator on mixed mg/m^2 must fail",
+    },
+    // Boundary and case-sensitivity guards
+    {
+      english: "The rate is 5 mg per mL/s.",
+      chinese: "速率是5毫克每毫升。",
+      reason: "mg per mL/s must not match mg/mL due to trailing slash lookahead",
+    },
+    {
+      english: "The factor is 5 mg per mL^2.",
+      chinese: "系数是5毫克每毫升。",
+      reason: "mg per mL^2 must not match mg/mL due to trailing exponent guard",
+    },
+    {
+      english: "The concentration is 5 mg per ML.",
+      chinese: "浓度是5毫克每毫升。",
+      reason: "case-sensitive ML must not match mg/mL",
+    },
+  ];
+
+  for (let i = 0; i < invalidSpokenAndMixedCases.length; i++) {
+    const { english, chinese, reason } = invalidSpokenAndMixedCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `spoken-cmp-bad-${i}`, text: english }],
+      [{ ids: [`spoken-cmp-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `${reason}: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
 
 
