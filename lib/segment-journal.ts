@@ -3,6 +3,7 @@ import {
   isClosedConnectionError,
   isPermanentStorageError,
   isQuotaExceededError,
+  isTransientTransactionError,
   requestToPromise,
   transactionDone,
 } from "./idb-helpers";
@@ -1201,12 +1202,21 @@ export function createSegmentJournal(
   const withDbWrite = async <T>(
     run: (db: IDBDatabase) => Promise<T>,
     fallback: () => T,
+    options?: { fallbackOnTransientFailure?: boolean },
   ): Promise<T> => {
+    const fallbackOnTransientFailure =
+      options?.fallbackOnTransientFailure ?? false;
     let lastClosedErr: unknown;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const entry = await getDbEntry();
       if (!entry) {
         if (attempt > 0 && !closed) {
+          if (fallbackOnTransientFailure) {
+            if (!permanentlyDisabled && !isInCooldown()) {
+              enterDegradedCooldown();
+            }
+            return fallback();
+          }
           throw lastClosedErr;
         }
         return fallback();
@@ -1229,6 +1239,23 @@ export function createSegmentJournal(
             lastClosedErr = err;
             continue;
           }
+          if (fallbackOnTransientFailure) {
+            if (!closed && !isInCooldown()) {
+              enterDegradedCooldown();
+            }
+            return fallback();
+          }
+        }
+        if (
+          fallbackOnTransientFailure &&
+          !isQuotaExceededError(err) &&
+          isTransientTransactionError(err)
+        ) {
+          invalidateDbPromise(entry.promise);
+          if (!closed) {
+            enterDegradedCooldown();
+          }
+          return fallback();
         }
         throw err;
       }
@@ -1320,6 +1347,7 @@ export function createSegmentJournal(
             memoryPending.set(entry.key, nextEntry);
             markDirtyPendingPut(entry.key, entry.classroomId);
           },
+          { fallbackOnTransientFailure: true },
         );
       });
     },
@@ -1738,6 +1766,7 @@ export function createSegmentJournal(
             memoryPendingSpeaker.set(entry.key, entry);
             markDirtyPendingSpeakerPut(entry.key, entry.classroomId);
           },
+          { fallbackOnTransientFailure: true },
         );
       });
     },
@@ -1860,6 +1889,7 @@ export function createSegmentJournal(
             memoryQuarantine.set(entry.key, entry);
             markDirtyQuarantinePut(entry.key, entry.classroomId);
           },
+          { fallbackOnTransientFailure: true },
         );
       });
     },
