@@ -55,9 +55,18 @@ import { initialSettings, type Settings } from "@/hooks/use-classroom";
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  applyTokenGuardedSegmentPatch,
+  patchRowBookmark,
+  patchRowSpeaker,
+  patchSegmentBookmark,
+  patchSegmentRows,
+  patchSegmentSpeaker,
+  pruneSupersededPendingEntries,
+  resolveSegmentGroupTargetIds,
   revertOptimisticSegmentEdit,
+  rollbackTokenGuardedSegmentPatch,
+  snapshotConfirmedSegmentValues,
   type SegmentEditOptimisticPatch,
-  type SegmentEditPatchResult,
 } from "@/lib/segment-edit";
 import {
   clearConnectionSettings,
@@ -664,51 +673,16 @@ export default function RecordDetail() {
     }) => {
       const { classroomId, anchorId, targetIds, bookmarked, token } = entry;
       const targetIdSet = new Set(targetIds);
-      const isRowCurrent = (rowId: string) =>
-        bookmarkToggleTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
-        token;
-      const patchRowBookmark = (row: Segment, nextFlag: boolean): Segment => {
-        if (nextFlag) {
-          return row.bookmarked ? row : { ...row, bookmarked: true };
-        }
-        if (!row.bookmarked) return row;
-        const rest = { ...row };
-        delete rest.bookmarked;
-        return rest;
-      };
       for (const segId of targetIds) {
         inFlightBookmarkTargetsRef.current.add(`${classroomId}:${segId}`);
       }
       try {
-        const resp = await fetch(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              bookmarked,
-              expected_segments_revision: segmentsRevisionRef.current,
-            }),
-          },
+        const res = await patchSegmentBookmark(
+          classroomId,
+          anchorId,
+          bookmarked,
+          segmentsRevisionRef.current,
         );
-        const body = (await resp.json().catch(() => ({}))) as Record<
-          string,
-          unknown
-        >;
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(
-              typeof body.error === "string"
-                ? body.error
-                : "更新收藏状态失败。",
-            ),
-            {
-              status: resp.status,
-              code: typeof body.code === "string" ? body.code : undefined,
-            },
-          );
-        }
-        const res = body as unknown as SegmentEditPatchResult;
         segmentsRevisionRef.current = res.segments_revision;
         const savedBookmarked = Boolean(res.segment.bookmarked);
         for (const segId of targetIds) {
@@ -725,42 +699,36 @@ export default function RecordDetail() {
               ...prev.classroom,
               segments_revision: res.segments_revision,
             },
-            segments: prev.segments.map((row) => {
-              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
-              return patchRowBookmark(row, savedBookmarked);
-            }),
+            segments: applyTokenGuardedSegmentPatch(
+              prev.segments,
+              classroomId,
+              targetIdSet,
+              token,
+              bookmarkToggleTokenBySegRef.current,
+              (row) => patchRowBookmark(row, savedBookmarked),
+            ),
           };
         });
       } catch (e) {
-        const rollbackFlags = new Map<string, boolean>();
-        for (const segId of targetIds) {
-          const segKey = `${classroomId}:${segId}`;
-          if (confirmedBookmarkBySegRef.current.has(segKey)) {
-            rollbackFlags.set(
-              segId,
-              Boolean(confirmedBookmarkBySegRef.current.get(segKey)),
-            );
-          }
-        }
+        const rollbackFlags = snapshotConfirmedSegmentValues(
+          classroomId,
+          targetIds,
+          confirmedBookmarkBySegRef.current,
+        );
         setData((prev) => {
           if (!prev || prev.classroom.id !== classroomId) return prev;
-          let changed = false;
-          const nextSegments = prev.segments.map((row) => {
-            if (
-              !targetIdSet.has(row.id) ||
-              !isRowCurrent(row.id) ||
-              !rollbackFlags.has(row.id)
-            ) {
-              return row;
-            }
-            const reverted = patchRowBookmark(
-              row,
-              Boolean(rollbackFlags.get(row.id)),
-            );
-            if (reverted !== row) changed = true;
-            return reverted;
-          });
-          return changed ? { ...prev, segments: nextSegments } : prev;
+          const nextSegments = rollbackTokenGuardedSegmentPatch(
+            prev.segments,
+            classroomId,
+            targetIdSet,
+            token,
+            bookmarkToggleTokenBySegRef.current,
+            rollbackFlags,
+            (row, confirmed) => patchRowBookmark(row, Boolean(confirmed)),
+          );
+          return nextSegments !== prev.segments
+            ? { ...prev, segments: nextSegments }
+            : prev;
         });
         setError(toRecoveryError(e));
       } finally {
@@ -822,9 +790,7 @@ export default function RecordDetail() {
       const currentData = dataRef.current;
       if (!currentData) return;
       const classroomId = currentData.classroom.id;
-      const targetIds = [
-        ...new Set<string>([segment.id, ...(segment.translation_group ?? [])]),
-      ];
+      const targetIds = resolveSegmentGroupTargetIds(segment);
       const targetIdSet = new Set(targetIds);
       const token = ++bookmarkToggleSeqRef.current;
       for (const segId of targetIds) {
@@ -837,39 +803,21 @@ export default function RecordDetail() {
           confirmedBookmarkBySegRef.current.set(segKey, Boolean(row.bookmarked));
         }
       }
-      const patchRowBookmark = (row: Segment, nextFlag: boolean): Segment => {
-        if (nextFlag) {
-          return row.bookmarked ? row : { ...row, bookmarked: true };
-        }
-        if (!row.bookmarked) return row;
-        const rest = { ...row };
-        delete rest.bookmarked;
-        return rest;
-      };
       setData((prev) => {
         if (!prev || prev.classroom.id !== classroomId) return prev;
-        return {
-          ...prev,
-          segments: prev.segments.map((row) => {
-            if (!targetIdSet.has(row.id)) return row;
-            return patchRowBookmark(row, nextBookmarked);
-          }),
-        };
+        const nextSegments = patchSegmentRows(prev.segments, targetIdSet, (row) =>
+          patchRowBookmark(row, nextBookmarked),
+        );
+        return nextSegments !== prev.segments
+          ? { ...prev, segments: nextSegments }
+          : prev;
       });
-      for (const [key, existing] of [...pendingBookmarkTogglesRef.current]) {
-        if (existing.classroomId !== classroomId) continue;
-        if (
-          existing.targetIds.some((segId) => targetIdSet.has(segId)) &&
-          !existing.targetIds.some(
-            (segId) =>
-              bookmarkToggleTokenBySegRef.current.get(
-                `${classroomId}:${segId}`,
-              ) === existing.token,
-          )
-        ) {
-          pendingBookmarkTogglesRef.current.delete(key);
-        }
-      }
+      pruneSupersededPendingEntries(
+        pendingBookmarkTogglesRef.current,
+        classroomId,
+        targetIdSet,
+        bookmarkToggleTokenBySegRef.current,
+      );
       const hasInFlight = targetIds.some((segId) =>
         inFlightBookmarkTargetsRef.current.has(`${classroomId}:${segId}`),
       );
@@ -929,53 +877,16 @@ export default function RecordDetail() {
     }) => {
       const { classroomId, anchorId, targetIds, speaker, token } = entry;
       const targetIdSet = new Set(targetIds);
-      const isRowCurrent = (rowId: string) =>
-        speakerAssignTokenBySegRef.current.get(`${classroomId}:${rowId}`) ===
-        token;
-      const patchRowSpeaker = (
-        row: Segment,
-        nextSpeaker: string | null | undefined,
-      ): Segment => {
-        const cleaned = nextSpeaker?.trim() || null;
-        if (cleaned) {
-          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
-        }
-        if (row.speaker === undefined) return row;
-        const rest = { ...row };
-        delete rest.speaker;
-        return rest;
-      };
       for (const segId of targetIds) {
         inFlightSpeakerTargetsRef.current.add(`${classroomId}:${segId}`);
       }
       try {
-        const resp = await fetch(
-          `/api/classrooms/${encodeURIComponent(classroomId)}/segments/${encodeURIComponent(anchorId)}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              speaker,
-              expected_segments_revision: segmentsRevisionRef.current,
-            }),
-          },
+        const res = await patchSegmentSpeaker(
+          classroomId,
+          anchorId,
+          speaker,
+          segmentsRevisionRef.current,
         );
-        const body = (await resp.json().catch(() => ({}))) as Record<
-          string,
-          unknown
-        >;
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(
-              typeof body.error === "string" ? body.error : "更新发言人失败。",
-            ),
-            {
-              status: resp.status,
-              code: typeof body.code === "string" ? body.code : undefined,
-            },
-          );
-        }
-        const res = body as unknown as SegmentEditPatchResult;
         segmentsRevisionRef.current = res.segments_revision;
         const savedSpeaker = res.segment.speaker?.trim() || null;
         for (const segId of targetIds) {
@@ -992,39 +903,36 @@ export default function RecordDetail() {
               ...prev.classroom,
               segments_revision: res.segments_revision,
             },
-            segments: prev.segments.map((row) => {
-              if (!targetIdSet.has(row.id) || !isRowCurrent(row.id)) return row;
-              return patchRowSpeaker(row, savedSpeaker);
-            }),
+            segments: applyTokenGuardedSegmentPatch(
+              prev.segments,
+              classroomId,
+              targetIdSet,
+              token,
+              speakerAssignTokenBySegRef.current,
+              (row) => patchRowSpeaker(row, savedSpeaker),
+            ),
           };
         });
       } catch (e) {
-        const rollbackSpeakers = new Map<string, string | null>();
-        for (const segId of targetIds) {
-          const segKey = `${classroomId}:${segId}`;
-          if (confirmedSpeakerBySegRef.current.has(segKey)) {
-            rollbackSpeakers.set(
-              segId,
-              confirmedSpeakerBySegRef.current.get(segKey) ?? null,
-            );
-          }
-        }
+        const rollbackSpeakers = snapshotConfirmedSegmentValues(
+          classroomId,
+          targetIds,
+          confirmedSpeakerBySegRef.current,
+        );
         setData((prev) => {
           if (!prev || prev.classroom.id !== classroomId) return prev;
-          let changed = false;
-          const nextSegments = prev.segments.map((row) => {
-            if (
-              !targetIdSet.has(row.id) ||
-              !isRowCurrent(row.id) ||
-              !rollbackSpeakers.has(row.id)
-            ) {
-              return row;
-            }
-            const reverted = patchRowSpeaker(row, rollbackSpeakers.get(row.id));
-            if (reverted !== row) changed = true;
-            return reverted;
-          });
-          return changed ? { ...prev, segments: nextSegments } : prev;
+          const nextSegments = rollbackTokenGuardedSegmentPatch(
+            prev.segments,
+            classroomId,
+            targetIdSet,
+            token,
+            speakerAssignTokenBySegRef.current,
+            rollbackSpeakers,
+            patchRowSpeaker,
+          );
+          return nextSegments !== prev.segments
+            ? { ...prev, segments: nextSegments }
+            : prev;
         });
         setError(toRecoveryError(e));
         throw e;
@@ -1094,9 +1002,7 @@ export default function RecordDetail() {
       if (!data) return;
       const classroomId = data.classroom.id;
       const normalized = speaker?.trim() || null;
-      const targetIds = [
-        ...new Set<string>([segment.id, ...(segment.translation_group ?? [])]),
-      ];
+      const targetIds = resolveSegmentGroupTargetIds(segment);
       const targetIdSet = new Set(targetIds);
       const token = ++speakerAssignSeqRef.current;
       for (const segId of targetIds) {
@@ -1112,43 +1018,21 @@ export default function RecordDetail() {
           );
         }
       }
-      const patchRowSpeaker = (
-        row: Segment,
-        nextSpeaker: string | null | undefined,
-      ): Segment => {
-        const cleaned = nextSpeaker?.trim() || null;
-        if (cleaned) {
-          return row.speaker === cleaned ? row : { ...row, speaker: cleaned };
-        }
-        if (row.speaker === undefined) return row;
-        const rest = { ...row };
-        delete rest.speaker;
-        return rest;
-      };
       setData((prev) => {
         if (!prev || prev.classroom.id !== classroomId) return prev;
-        return {
-          ...prev,
-          segments: prev.segments.map((row) => {
-            if (!targetIdSet.has(row.id)) return row;
-            return patchRowSpeaker(row, normalized);
-          }),
-        };
+        const nextSegments = patchSegmentRows(prev.segments, targetIdSet, (row) =>
+          patchRowSpeaker(row, normalized),
+        );
+        return nextSegments !== prev.segments
+          ? { ...prev, segments: nextSegments }
+          : prev;
       });
-      for (const [key, existing] of [...pendingSpeakerAssignmentsRef.current]) {
-        if (existing.classroomId !== classroomId) continue;
-        if (
-          existing.targetIds.some((segId) => targetIdSet.has(segId)) &&
-          !existing.targetIds.some(
-            (segId) =>
-              speakerAssignTokenBySegRef.current.get(
-                `${classroomId}:${segId}`,
-              ) === existing.token,
-          )
-        ) {
-          pendingSpeakerAssignmentsRef.current.delete(key);
-        }
-      }
+      pruneSupersededPendingEntries(
+        pendingSpeakerAssignmentsRef.current,
+        classroomId,
+        targetIdSet,
+        speakerAssignTokenBySegRef.current,
+      );
       const hasInFlightTarget = targetIds.some((segId) =>
         inFlightSpeakerTargetsRef.current.has(`${classroomId}:${segId}`),
       );

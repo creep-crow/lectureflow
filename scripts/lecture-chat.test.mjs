@@ -3499,6 +3499,16 @@ test("Archive detail page wires onOpenNotes to smoothly scroll to notes section 
     export function applyLocalSegmentEdit(rows) { return rows; }
     export function applyOptimisticSegmentEdit(rows) { return { segments: rows, patch: null }; }
     export function revertOptimisticSegmentEdit(rows) { return rows; }
+    export function applyTokenGuardedSegmentPatch(rows) { return rows; }
+    export function patchRowBookmark(row) { return row; }
+    export function patchRowSpeaker(row) { return row; }
+    export async function patchSegmentBookmark() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; }
+    export function patchSegmentRows(rows) { return rows; }
+    export async function patchSegmentSpeaker() { return { segment: {}, cleared_segment_ids: [], segments_revision: 0 }; }
+    export function pruneSupersededPendingEntries() { return []; }
+    export function resolveSegmentGroupTargetIds(seg) { return [seg.id]; }
+    export function rollbackTokenGuardedSegmentPatch(rows) { return rows; }
+    export function snapshotConfirmedSegmentValues() { return new Map(); }
   `);
   const exportRecoveryShimUrl = asModule(
     (await compileTs("lib/export-recovery.ts")).replace(

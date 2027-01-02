@@ -164,6 +164,7 @@ export const API_TIMEOUT_MESSAGE = "请求超时，请检查网络后重试。";
 
 export type ApiRequestInit = RequestInit & {
   timeoutMs?: number;
+  httpErrorMessage?: string | ((status: number) => string);
 };
 
 export function resolveTimeoutMs(
@@ -259,7 +260,6 @@ export type FetchApiResponseOptions = ApiRequestInit & {
   defaultTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   networkErrorMessage?: string;
-  httpErrorMessage?: string | ((status: number) => string);
   createAbortError?: (signal: AbortSignal | null | undefined) => Error;
   isAbortError?: (error: unknown) => boolean;
 };
