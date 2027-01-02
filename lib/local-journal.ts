@@ -1,4 +1,8 @@
-import { requestToPromise, transactionDone } from "./idb-helpers";
+import {
+  isClosedConnectionError,
+  requestToPromise,
+  transactionDone,
+} from "./idb-helpers";
 
 export const JOURNAL_DB_NAME = "lectureflow-journal";
 export const JOURNAL_DB_VERSION = 1;
@@ -23,94 +27,169 @@ export type JournalBackend = {
   ): Promise<void>;
 };
 
+function openJournalDb(
+  factory: IDBFactory,
+  dbName: string,
+  onInvalidate: () => void,
+): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(dbName, JOURNAL_DB_VERSION);
+    } catch (error) {
+      settled = true;
+      onInvalidate();
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(NOTES_STORE_NAME)) {
+        db.createObjectStore(NOTES_STORE_NAME, { keyPath: "classroomId" });
+      }
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close failures on late success after onblocked/onerror.
+        }
+        return;
+      }
+      settled = true;
+      db.onclose = () => {
+        onInvalidate();
+      };
+      db.onversionchange = () => {
+        onInvalidate();
+        try {
+          db.close();
+        } catch {
+          // Ignore close failures during version change.
+        }
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (settled) return;
+      settled = true;
+      onInvalidate();
+      reject(request.error ?? new Error("Failed to open IndexedDB"));
+    };
+    request.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      onInvalidate();
+      reject(new Error("IndexedDB open blocked"));
+    };
+  });
+}
+
 export function createIndexedDbBackend(
   factory?: IDBFactory,
   dbName = JOURNAL_DB_NAME,
 ): JournalBackend {
   let dbPromise: Promise<IDBDatabase> | null = null;
 
-  const openDb = (): Promise<IDBDatabase> => {
+  const invalidateDbPromise = (target: Promise<IDBDatabase> | null) => {
+    if (target && dbPromise === target) {
+      dbPromise = null;
+    }
+  };
+
+  const getDbEntry = async (): Promise<{
+    db: IDBDatabase;
+    promise: Promise<IDBDatabase>;
+  }> => {
     const idb =
       factory ??
       (typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined);
     if (!idb) {
-      return Promise.reject(new Error("IndexedDB is unavailable"));
+      throw new Error("IndexedDB is unavailable");
     }
-    if (dbPromise) return dbPromise;
-    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      let request: IDBOpenDBRequest;
-      try {
-        request = idb.open(dbName, JOURNAL_DB_VERSION);
-      } catch (error) {
-        dbPromise = null;
-        reject(error);
-        return;
-      }
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(NOTES_STORE_NAME)) {
-          db.createObjectStore(NOTES_STORE_NAME, { keyPath: "classroomId" });
-        }
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          dbPromise = null;
-        };
-        resolve(db);
-      };
-      request.onerror = () => {
-        dbPromise = null;
-        reject(request.error ?? new Error("Failed to open IndexedDB"));
-      };
-      request.onblocked = () => {
-        dbPromise = null;
-        reject(new Error("IndexedDB open blocked"));
-      };
-    });
-    return dbPromise;
+    if (!dbPromise) {
+      let currentPromise: Promise<IDBDatabase> | null = null;
+      currentPromise = openJournalDb(idb, dbName, () => {
+        invalidateDbPromise(currentPromise);
+      }).catch((err) => {
+        invalidateDbPromise(currentPromise);
+        throw err;
+      });
+      dbPromise = currentPromise;
+    }
+    const promise = dbPromise;
+    const db = await promise;
+    return { db, promise };
   };
+
+  async function withDb<T>(
+    operation: (db: IDBDatabase) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const entry = await getDbEntry();
+      try {
+        return await operation(entry.db);
+      } catch (err) {
+        if (attempt === 0 && isClosedConnectionError(err)) {
+          invalidateDbPromise(entry.promise);
+          try {
+            entry.db.close();
+          } catch {
+            // Ignore close failures on an already-closed handle.
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("IndexedDB operation failed");
+  }
 
   return {
     async getNote(classroomId) {
-      const db = await openDb();
-      const tx = db.transaction(NOTES_STORE_NAME, "readonly");
-      const result = await requestToPromise<JournalNoteEntry | undefined>(
-        tx.objectStore(NOTES_STORE_NAME).get(classroomId),
-      );
-      await transactionDone(tx);
-      return result ?? null;
+      return withDb(async (db) => {
+        const tx = db.transaction(NOTES_STORE_NAME, "readonly");
+        const result = await requestToPromise<JournalNoteEntry | undefined>(
+          tx.objectStore(NOTES_STORE_NAME).get(classroomId),
+        );
+        await transactionDone(tx);
+        return result ?? null;
+      });
     },
     async putNote(entry) {
-      const db = await openDb();
-      const tx = db.transaction(NOTES_STORE_NAME, "readwrite");
-      tx.objectStore(NOTES_STORE_NAME).put(entry);
-      await transactionDone(tx);
+      return withDb(async (db) => {
+        const tx = db.transaction(NOTES_STORE_NAME, "readwrite");
+        tx.objectStore(NOTES_STORE_NAME).put(entry);
+        await transactionDone(tx);
+      });
     },
     async deleteNote(classroomId, expectedWriteId) {
-      const db = await openDb();
-      const tx = db.transaction(NOTES_STORE_NAME, "readwrite");
-      const store = tx.objectStore(NOTES_STORE_NAME);
-      if (expectedWriteId === undefined) {
-        store.delete(classroomId);
-      } else {
-        const getRequest = store.get(classroomId) as IDBRequest<
-          JournalNoteEntry | undefined
-        >;
-        getRequest.onsuccess = () => {
-          const existing = getRequest.result;
-          if (!existing) return;
-          if (
-            expectedWriteId === null
-              ? existing.writeId === undefined
-              : existing.writeId === expectedWriteId
-          ) {
-            store.delete(classroomId);
-          }
-        };
-      }
-      await transactionDone(tx);
+      return withDb(async (db) => {
+        const tx = db.transaction(NOTES_STORE_NAME, "readwrite");
+        const store = tx.objectStore(NOTES_STORE_NAME);
+        if (expectedWriteId === undefined) {
+          store.delete(classroomId);
+        } else {
+          const getRequest = store.get(classroomId) as IDBRequest<
+            JournalNoteEntry | undefined
+          >;
+          getRequest.onsuccess = () => {
+            const existing = getRequest.result;
+            if (!existing) return;
+            if (
+              expectedWriteId === null
+                ? existing.writeId === undefined
+                : existing.writeId === expectedWriteId
+            ) {
+              store.delete(classroomId);
+            }
+          };
+        }
+        await transactionDone(tx);
+      });
     },
   };
 }
