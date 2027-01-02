@@ -124,6 +124,7 @@ export const MAX_SPEAKER_LABELS_COUNT = 50;
 export const MAX_FOLDER_NAME_LENGTH = 80;
 export const MAX_CLASSROOM_TAG_LENGTH = 32;
 export const MAX_CLASSROOM_TAGS_COUNT = 12;
+export const MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS = 32;
 
 export function sanitizeFolderName(raw: unknown): string {
   if (typeof raw !== "string") return "";

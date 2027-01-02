@@ -2394,3 +2394,161 @@ test("useSegmentEditor invokes onCancelSegmentEdit on cancel, unchanged commit, 
   assert.equal(ok, true);
   assert.equal(cancelCalls.length, 3);
 });
+
+test("reconcileConflictSegment preserves split group siblings, removes retired/absent queried siblings, and guards unqueried local siblings", () => {
+  // 1. [s1, s2] split on server into [s1] and [s2] -> both updated and preserved
+  const localPair = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "First part",
+      chinese: "旧合并译文。",
+      translation_group: ["s1", "s2"],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "second part.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "sLive",
+      offset_ms: 3000,
+      english: "Live speech.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const serverSplitPair = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "First part.",
+      chinese: "第一部分。",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "Second part.",
+      chinese: "第二部分。",
+      translation_group: [],
+    },
+  ];
+  const reconciledPair = reconcileConflictSegment(
+    localPair,
+    serverSplitPair,
+    "s1",
+    { queriedSegmentIds: ["s1", "s2"] },
+  );
+  assert.deepEqual(
+    reconciledPair.map((s) => s.id),
+    ["s1", "s2", "sLive"],
+  );
+  assert.equal(reconciledPair[0].chinese, "第一部分。");
+  assert.equal(reconciledPair[1].chinese, "第二部分。");
+  assert.equal(displaySegments(reconciledPair).length, 3);
+
+  // 2. [s1, s2, s3] split on server into [s1] and [s2, s3] -> none dropped
+  const localTriple = [
+    {
+      id: "s1",
+      offset_ms: 1000,
+      english: "One",
+      chinese: "一二三。",
+      translation_group: ["s1", "s2", "s3"],
+    },
+    { id: "s2", offset_ms: 2000, english: "Two", chinese: "", translation_group: [] },
+    { id: "s3", offset_ms: 3000, english: "Three", chinese: "", translation_group: [] },
+  ];
+  const serverSplitTriple = [
+    { id: "s1", offset_ms: 1000, english: "One.", chinese: "一。", translation_group: [] },
+    {
+      id: "s2",
+      offset_ms: 2000,
+      english: "Two",
+      chinese: "二和三。",
+      translation_group: ["s2", "s3"],
+    },
+    { id: "s3", offset_ms: 3000, english: "Three.", chinese: "", translation_group: [] },
+  ];
+  const reconciledTriple = reconcileConflictSegment(
+    localTriple,
+    serverSplitTriple,
+    "s1",
+    { queriedSegmentIds: ["s1", "s2", "s3"] },
+  );
+  assert.deepEqual(
+    reconciledTriple.map((s) => s.id),
+    ["s1", "s2", "s3"],
+  );
+  assert.deepEqual(reconciledTriple[1].translation_group, ["s2", "s3"]);
+  assert.deepEqual(
+    displaySegments(reconciledTriple).map((s) => s.id),
+    ["s1", "s2"],
+  );
+
+  // 3. Retired sibling cleanup: server dissolved [s1, s2] and retired s2
+  const reconciledRetired = reconcileConflictSegment(
+    localPair,
+    [
+      {
+        id: "s1",
+        offset_ms: 1000,
+        english: "Merged edited sentence.",
+        chinese: "编辑后的完整句子。",
+        translation_group: [],
+        manually_edited: true,
+      },
+    ],
+    "s1",
+    {
+      queriedSegmentIds: ["s1", "s2"],
+      retiredSegmentIds: ["s2"],
+    },
+  );
+  assert.deepEqual(
+    reconciledRetired.map((s) => s.id),
+    ["s1", "sLive"],
+  );
+  assert.equal(reconciledRetired[0].english, "Merged edited sentence.");
+
+  // 4. Unqueried sibling preservation: stale group beyond 32-ID cap or concurrent local member
+  const reconciledGuarded = reconcileConflictSegment(
+    localTriple,
+    [
+      { id: "s1", offset_ms: 1000, english: "One.", chinese: "一。", translation_group: [] },
+      { id: "s2", offset_ms: 2000, english: "Two.", chinese: "二。", translation_group: [] },
+    ],
+    "s1",
+    {
+      // s3 was NOT queried (e.g. exceeded 32-ID cap or joined locally while request was in flight)
+      queriedSegmentIds: ["s1", "s2"],
+    },
+  );
+  assert.deepEqual(
+    reconciledGuarded.map((s) => s.id),
+    ["s1", "s2", "s3"],
+  );
+  assert.equal(reconciledGuarded[2].english, "Three");
+
+  // 5. Omitted options (full classroom snapshot caller) preserves existing deletion behavior
+  const reconciledFullSnapshot = reconcileConflictSegment(
+    localPair,
+    [
+      {
+        id: "s1",
+        offset_ms: 1000,
+        english: "Only s1 remains.",
+        chinese: "仅剩 s1。",
+        translation_group: [],
+      },
+    ],
+    "s1",
+  );
+  assert.deepEqual(
+    reconciledFullSnapshot.map((s) => s.id),
+    ["s1", "sLive"],
+  );
+});

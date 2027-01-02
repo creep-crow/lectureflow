@@ -2,7 +2,30 @@ import { z } from "zod";
 import { body, handle, identifier, json, sameOrigin, user } from "@/lib/server";
 import { readSegmentGroup, updateSegment } from "@/lib/classroom-store";
 
-import { SPEAKER_ID_RE } from "@/lib/classroom-types";
+import {
+  MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS,
+  SPEAKER_ID_RE,
+} from "@/lib/classroom-types";
+
+function parseExtraMemberIds(req: Request, segmentId: string): string[] {
+  const rawValues = new URL(req.url).searchParams
+    .getAll("member_ids")
+    .flatMap((value) => value.split(","))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const parsed: string[] = [];
+  const seen = new Set<string>([segmentId]);
+  for (const raw of rawValues) {
+    // Stop parsing once the per-request cap is reached so excess query values
+    // never consume validation work or enter SQL.
+    if (parsed.length >= MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS) break;
+    const memberId = identifier.parse(raw);
+    if (seen.has(memberId)) continue;
+    seen.add(memberId);
+    parsed.push(memberId);
+  }
+  return parsed;
+}
 
 export const GET = (
   req: Request,
@@ -13,7 +36,8 @@ export const GET = (
     const params = await ctx.params;
     const id = identifier.parse(params.id);
     const segmentId = identifier.parse(params.segmentId);
-    return json(await readSegmentGroup(owner, id, segmentId));
+    const extraMemberIds = parseExtraMemberIds(req, segmentId);
+    return json(await readSegmentGroup(owner, id, segmentId, extraMemberIds));
   });
 
 const patchSegmentSchema = z

@@ -7581,6 +7581,223 @@ test("readSegmentGroup handles corrupted/non-array translation_group JSON and re
   }
 });
 
+test("readSegmentGroup resolves split groups, retired extra siblings, 32-ID cap, and indexed query plans", async () => {
+  const executed = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql) => executed.push(sql),
+    (batch) => batches.push(batch),
+  );
+  const owner = "owner-split-groups";
+  try {
+    const room = await store.createClassroom(owner, "Split Group Lecture");
+    const s1 = crypto.randomUUID();
+    const s2 = crypto.randomUUID();
+    const s3 = crypto.randomUUID();
+    const sAnchorOther = crypto.randomUUID();
+    const sAnchorOtherFollower = crypto.randomUUID();
+    const sRetiredIntoOther = crypto.randomUUID();
+    const sRetiredIntoS1 = crypto.randomUUID();
+    const sUnrelated = crypto.randomUUID();
+
+    // Initially [s1, s2, s3] were grouped locally on a stale client, while server split them:
+    // Case 1: [s1] standalone and [s2] standalone (with s3 adjacent after s2)
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s1,
+        offset_ms: 1000,
+        english: "First split sentence.",
+        chinese: "第一句（已拆分）。",
+        translation_group: [],
+      },
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "Second split sentence.",
+        chinese: "第二句（已拆分）。",
+        translation_group: [],
+      },
+      {
+        id: s3,
+        offset_ms: 3000,
+        english: "and third part.",
+        chinese: "第三句。",
+        translation_group: [],
+      },
+      {
+        id: sUnrelated,
+        offset_ms: 9000,
+        english: "Unrelated tail.",
+        chinese: "无关结尾。",
+        translation_group: [],
+      },
+    ]);
+
+    executed.length = 0;
+    batches.length = 0;
+    const splitTwoRes = await store.readSegmentGroup(owner, room.id, s1, [s2]);
+    assert.equal(batches.length, 1, "expected 1 D1 batch for live split pair");
+    assert.equal(executed.length, 2, "expected 2 SQL statements for live split pair");
+    assert.deepEqual(
+      splitTwoRes.segments.map((s) => s.id),
+      [s1, s2],
+    );
+    assert.equal(splitTwoRes.retired_segment_ids, undefined);
+
+    // Verify multi-ID buildSegmentGroupQuery does not full-scan segments
+    const multiIdSql = executed[1];
+    const multiIdPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + multiIdSql)
+      .all()
+      .map((r) => r.detail);
+    for (const line of multiIdPlan) {
+      assert.ok(
+        !/\bSCAN\s+segments\b/i.test(line),
+        `multi-ID readSegmentGroup must not full-scan segments: ${multiIdPlan.join(" | ")}`,
+      );
+    }
+
+    // Case 2: [s1, s2, s3] split into [s1] and [s2, s3]
+    await store.saveSegments(owner, room.id, [
+      {
+        id: s2,
+        offset_ms: 2000,
+        english: "Second part",
+        chinese: "第二和第三句。",
+        translation_group: [s2, s3],
+      },
+      {
+        id: s3,
+        offset_ms: 3000,
+        english: "and third part.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+
+    const splitThreeAllIds = await store.readSegmentGroup(owner, room.id, s1, [
+      s2,
+      s3,
+    ]);
+    assert.deepEqual(
+      splitThreeAllIds.segments.map((s) => s.id),
+      [s1, s2, s3],
+    );
+    // Querying with just [s2] also discovers s3 via s2's server group
+    const splitThreeViaS2 = await store.readSegmentGroup(owner, room.id, s1, [
+      s2,
+    ]);
+    assert.deepEqual(
+      splitThreeViaS2.segments.map((s) => s.id),
+      [s1, s2, s3],
+    );
+
+    // Case 3: Retired extra siblings (one retired into already-fetched s1, another into separate anchor group)
+    await store.saveSegments(owner, room.id, [
+      {
+        id: sAnchorOther,
+        offset_ms: 4000,
+        english: "Other surviving anchor",
+        chinese: "另一个存活锚点。",
+        translation_group: [sAnchorOther, sAnchorOtherFollower],
+      },
+      {
+        id: sAnchorOtherFollower,
+        offset_ms: 5000,
+        english: "with follower.",
+        chinese: "",
+        translation_group: [],
+      },
+    ]);
+    sqlite
+      .prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES (?, ?, ?, ?)",
+      )
+      .run(sRetiredIntoS1, room.id, owner, s1);
+    sqlite
+      .prepare(
+        "INSERT INTO retired_segments (id, classroom_id, owner, anchor_id) VALUES (?, ?, ?, ?)",
+      )
+      .run(sRetiredIntoOther, room.id, owner, sAnchorOther);
+
+    // When retired sibling points to already-fetched s1, no extra anchor query is needed
+    executed.length = 0;
+    const retiredIntoS1Res = await store.readSegmentGroup(owner, room.id, s1, [
+      sRetiredIntoS1,
+    ]);
+    assert.equal(executed.length, 3, "expected classroom + group + retired lookup only");
+    assert.deepEqual(
+      retiredIntoS1Res.segments.map((s) => s.id),
+      [s1],
+    );
+    assert.deepEqual(retiredIntoS1Res.retired_segment_ids, [sRetiredIntoS1]);
+
+    // When retired sibling points to unfetched anchor group, its anchor group is also fetched
+    executed.length = 0;
+    const retiredMixedRes = await store.readSegmentGroup(owner, room.id, s1, [
+      sRetiredIntoS1,
+      sRetiredIntoOther,
+    ]);
+    assert.deepEqual(
+      retiredMixedRes.segments.map((s) => s.id),
+      [s1, sAnchorOther, sAnchorOtherFollower],
+    );
+    assert.deepEqual(
+      new Set(retiredMixedRes.retired_segment_ids),
+      new Set([sRetiredIntoS1, sRetiredIntoOther]),
+    );
+
+    // Verify multi-ID retired_segments lookup uses index (no SCAN retired_segments)
+    const retiredSql = executed.find((sql) =>
+      /FROM retired_segments/i.test(sql),
+    );
+    assert.ok(retiredSql, "expected retired_segments query to be executed");
+    const retiredPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + retiredSql)
+      .all()
+      .map((r) => r.detail);
+    for (const line of retiredPlan) {
+      assert.ok(
+        !/\bSCAN\s+retired_segments\b/i.test(line),
+        `retired_segments lookup must not full-scan: ${retiredPlan.join(" | ")}`,
+      );
+    }
+
+    // Case 4: Extra member IDs are deduplicated and capped at 32
+    const extraRoom = await store.createClassroom(owner, "Cap Test Lecture");
+    const rootId = crypto.randomUUID();
+    const extraIds = Array.from({ length: 35 }, () => crypto.randomUUID());
+    await store.saveSegments(owner, extraRoom.id, [
+      {
+        id: rootId,
+        offset_ms: 0,
+        english: "Root",
+        chinese: "根",
+        translation_group: [],
+      },
+      ...extraIds.map((id, idx) => ({
+        id,
+        offset_ms: (idx + 1) * 1000,
+        english: `Extra ${idx + 1}`,
+        chinese: `额外 ${idx + 1}`,
+        translation_group: [],
+      })),
+    ]);
+    const cappedRes = await store.readSegmentGroup(owner, extraRoom.id, rootId, [
+      rootId,
+      extraIds[0],
+      ...extraIds,
+    ]);
+    assert.equal(cappedRes.segments.length, 33, "root + at most 32 extra IDs");
+    assert.deepEqual(
+      cappedRes.segments.map((s) => s.id),
+      [rootId, ...extraIds.slice(0, 32)],
+    );
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("Drizzle migration 0017 creates partial folder index, classroom_tags table/indexes, backfills active and trashed tags idempotently, and enforces ON DELETE CASCADE", async () => {
   const files = await migrationFiles();
   const pre0017 = files.filter((f) => f.name < "0017_");
@@ -8120,6 +8337,111 @@ test("withSchemaFallbacks caches each missing feature independently on a partial
   } finally {
     sqlite.close();
   }
+});
+
+test("GET /api/classrooms/[id]/segments/[segmentId] validates and caps member_ids query parameter", async () => {
+  const { z } = await import("zod");
+  const routeSrc = await readFile(
+    path.join(root, "app/api/classrooms/[id]/segments/[segmentId]/route.ts"),
+    "utf8",
+  );
+  const calls = [];
+  globalThis.__TEST_ROUTE_READ_SEG_GROUP__ = async (
+    owner,
+    id,
+    segmentId,
+    extraMemberIds,
+  ) => {
+    calls.push({ owner, id, segmentId, extraMemberIds });
+    return {
+      classroom: { id, title: "T", segments_revision: 1 },
+      segments: [],
+    };
+  };
+  globalThis.__TEST_ROUTE_ZOD__ = z;
+
+  const serverStub = `
+    const z = globalThis.__TEST_ROUTE_ZOD__;
+    export const identifier = z.string().uuid();
+    export function user(req) { return req.headers.get("oai-authenticated-user-id") || "u1"; }
+    export function sameOrigin() {}
+    export async function body(req) { return req.json(); }
+    export function json(data, status = 200) { return Response.json(data, { status }); }
+    export async function handle(fn) {
+      try { return await fn(); }
+      catch (e) {
+        if (e instanceof z.ZodError) return json({ error: "invalid" }, 400);
+        return json({ error: String(e) }, 500);
+      }
+    }
+  `;
+  const storeStub = `
+    export const readSegmentGroup = (...args) => globalThis.__TEST_ROUTE_READ_SEG_GROUP__(...args);
+    export const updateSegment = async () => ({});
+  `;
+  const typesSrc = await readFile(
+    path.join(root, "lib/classroom-types.ts"),
+    "utf8",
+  );
+  const typesJs = ts.transpileModule(typesSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  const toDataUrl = (js) =>
+    "data:text/javascript;base64," + Buffer.from(js).toString("base64");
+  const patchedRoute = routeSrc
+    .replaceAll('"@/lib/server"', JSON.stringify(toDataUrl(serverStub)))
+    .replaceAll('"@/lib/classroom-store"', JSON.stringify(toDataUrl(storeStub)))
+    .replaceAll('"@/lib/classroom-types"', JSON.stringify(toDataUrl(typesJs)))
+    .replaceAll('"zod"', JSON.stringify(import.meta.resolve("zod")));
+  const routeJs = ts.transpileModule(patchedRoute, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+    },
+  }).outputText;
+  const { GET } = await import(toDataUrl(routeJs));
+
+  const cid = crypto.randomUUID();
+  const sid = crypto.randomUUID();
+  const m1 = crypto.randomUUID();
+  const m2 = crypto.randomUUID();
+
+  // Valid comma-separated + repeated member_ids, deduplicated and excluding segmentId
+  const okRes = await GET(
+    new Request(
+      `http://localhost/api/classrooms/${cid}/segments/${sid}?member_ids=${sid},${m1}&member_ids=${m2},${m1}`,
+      { headers: { "oai-authenticated-user-id": "owner-1" } },
+    ),
+    { params: Promise.resolve({ id: cid, segmentId: sid }) },
+  );
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(calls.at(-1).extraMemberIds, [m1, m2]);
+
+  // Invalid member_id fails identifier.parse -> 400
+  const badRes = await GET(
+    new Request(
+      `http://localhost/api/classrooms/${cid}/segments/${sid}?member_ids=not-a-uuid`,
+      { headers: { "oai-authenticated-user-id": "owner-1" } },
+    ),
+    { params: Promise.resolve({ id: cid, segmentId: sid }) },
+  );
+  assert.equal(badRes.status, 400);
+
+  // >32 extra IDs are capped at 32
+  const manyIds = Array.from({ length: 40 }, () => crypto.randomUUID());
+  const capRes = await GET(
+    new Request(
+      `http://localhost/api/classrooms/${cid}/segments/${sid}?member_ids=${manyIds.join(",")}`,
+      { headers: { "oai-authenticated-user-id": "owner-1" } },
+    ),
+    { params: Promise.resolve({ id: cid, segmentId: sid }) },
+  );
+  assert.equal(capRes.status, 200);
+  assert.equal(calls.at(-1).extraMemberIds.length, 32);
+  assert.deepEqual(calls.at(-1).extraMemberIds, manyIds.slice(0, 32));
 });
 
 test("withSchemaFallbacks caches all four missing features on pre-0011 DB and rethrows errors for already-cached flags", async () => {

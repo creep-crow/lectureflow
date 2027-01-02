@@ -112,6 +112,7 @@ import {
 import {
   applyLocalSegmentEdit,
   applyOptimisticSegmentEdit,
+  collectConnectedSegmentGroupIds,
   reconcileConflictSegment,
   revertOptimisticSegmentEdit,
   type SegmentEditOptimisticPatch,
@@ -120,6 +121,7 @@ import {
 import {
   EMPTY_SPEAKER_LABELS,
   LIVE_MODEL,
+  MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS,
   TRANSLATION_MODEL,
   deserializeAvailableSpeakers,
   serializeAvailableSpeakers,
@@ -3869,10 +3871,21 @@ export function useClassroom() {
       if (!active || demoRef.current) return null;
       const idleBeforeFetch = isIdleForSegmentSync();
       if (!idleBeforeFetch && conflictSegmentId) {
+        const extraMemberIds = collectConnectedSegmentGroupIds(
+          segmentsRef.current,
+          conflictSegmentId,
+        )
+          .filter((memberId) => memberId !== conflictSegmentId)
+          .slice(0, MAX_SEGMENT_GROUP_QUERY_MEMBER_IDS);
+        const queriedSegmentIds = [conflictSegmentId, ...extraMemberIds];
+        const query =
+          extraMemberIds.length > 0
+            ? `?member_ids=${encodeURIComponent(extraMemberIds.join(","))}`
+            : "";
         let targeted: SegmentGroupResponse | null = null;
         try {
           targeted = await api<SegmentGroupResponse>(
-            `/api/classrooms/${encodeURIComponent(active.id)}/segments/${encodeURIComponent(conflictSegmentId)}`,
+            `/api/classrooms/${encodeURIComponent(active.id)}/segments/${encodeURIComponent(conflictSegmentId)}${query}`,
           );
         } catch (err) {
           const status = (err as { status?: number } | null | undefined)?.status;
@@ -3901,6 +3914,10 @@ export function useClassroom() {
               rows,
               targeted.segments,
               conflictSegmentId,
+              {
+                retiredSegmentIds: targeted.retired_segment_ids,
+                queriedSegmentIds,
+              },
             );
             return reconciledSegments;
           });
