@@ -1574,12 +1574,15 @@ function matchSourceRangeUpperUnit(
   return undefined;
 }
 
-function extractSourceNumericExpectations(
-  text: string,
-): SourceNumericExpectation[] {
-  const results: SourceNumericExpectation[] = [];
-  const seen = new Set<string>();
-  const normalized = normalizeFullWidthDigits(text);
+type ScannedSourceQuantity = {
+  raw: string;
+  value: NumericValue;
+  resolvedUnit?: { spec: UnitSpec; rawUnit: string };
+  percentEquivalent?: NumericValue;
+};
+
+function scanSourceQuantities(normalized: string): ScannedSourceQuantity[] {
+  const quantities: ScannedSourceQuantity[] = [];
   const consumedSpans: [number, number][] = [];
 
   for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
@@ -1598,14 +1601,10 @@ function extractSourceNumericExpectations(
         index,
         index + full.length + (matchedUnit?.matchedLength ?? 0),
       ]);
-      const unit =
-        matchedUnit?.spec ??
-        matchSourceRangeUpperUnit(normalized, index + full.length, index)?.spec;
-      const key = `${valueKey}|${unit?.id ?? ""}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({ raw: full, acceptedValues: [value], unit });
-      }
+      const resolvedUnit =
+        matchedUnit ??
+        matchSourceRangeUpperUnit(normalized, index + full.length, index);
+      quantities.push({ raw: full, value, resolvedUnit });
     } else {
       consumedSpans.push([index, index + full.length]);
     }
@@ -1634,14 +1633,10 @@ function extractSourceNumericExpectations(
         index,
         index + full.length + (matchedUnit?.matchedLength ?? 0),
       ]);
-      const unit =
-        matchedUnit?.spec ??
-        matchSourceRangeUpperUnit(normalized, index + full.length, index)?.spec;
-      const key = `${valueKey}|${unit?.id ?? ""}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({ raw: full, acceptedValues: [value], unit });
-      }
+      const resolvedUnit =
+        matchedUnit ??
+        matchSourceRangeUpperUnit(normalized, index + full.length, index);
+      quantities.push({ raw: full, value, resolvedUnit });
     } else {
       consumedSpans.push([index, index + full.length]);
     }
@@ -1681,20 +1676,17 @@ function extractSourceNumericExpectations(
       index,
       index + full.length + (matchedUnit?.matchedLength ?? 0),
     ]);
-    const unit =
-      matchedUnit?.spec ??
-      matchSourceRangeUpperUnit(normalized, index + full.length, index)?.spec;
-    const percentEquivalent = unit === undefined ? quotient * 100 : undefined;
-    const key = `${numericValueKey(quotient)}|${unit?.id ?? ""}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      results.push({
-        raw: full,
-        acceptedValues: [quotient],
-        unit,
-        percentEquivalent,
-      });
-    }
+    const resolvedUnit =
+      matchedUnit ??
+      matchSourceRangeUpperUnit(normalized, index + full.length, index);
+    const percentEquivalent =
+      resolvedUnit === undefined ? quotient * 100 : undefined;
+    quantities.push({
+      raw: full,
+      value: quotient,
+      resolvedUnit,
+      percentEquivalent,
+    });
   }
 
   for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
@@ -1707,7 +1699,6 @@ function extractSourceNumericExpectations(
     const parsed = parseSourceNumericMatch(full, scaleWord);
     if (!parsed) continue;
 
-    const acceptedValues: NumericValue[] = [parsed.value];
     const matchedUnit = matchSourceUnit(normalized, index, full, parsed.numStr);
     if (matchedUnit) {
       consumedSpans.push([
@@ -1715,14 +1706,35 @@ function extractSourceNumericExpectations(
         index + full.length + matchedUnit.matchedLength,
       ]);
     }
-    const unit =
-      matchedUnit?.spec ??
-      matchSourceRangeUpperUnit(normalized, index + full.length, index)?.spec;
+    const resolvedUnit =
+      matchedUnit ??
+      matchSourceRangeUpperUnit(normalized, index + full.length, index);
+    quantities.push({ raw: full, value: parsed.value, resolvedUnit });
+  }
 
-    const key = `${acceptedValues.map(numericValueKey).join("|")}|${unit?.id ?? ""}`;
+  return quantities;
+}
+
+function extractSourceNumericExpectations(
+  text: string,
+): SourceNumericExpectation[] {
+  const results: SourceNumericExpectation[] = [];
+  const seen = new Set<string>();
+  const normalized = normalizeFullWidthDigits(text);
+
+  for (const quantity of scanSourceQuantities(normalized)) {
+    const unit = quantity.resolvedUnit?.spec;
+    const key = `${numericValueKey(quantity.value)}|${unit?.id ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
-      results.push({ raw: full, acceptedValues, unit });
+      results.push({
+        raw: quantity.raw,
+        acceptedValues: [quantity.value],
+        unit,
+        ...(quantity.percentEquivalent !== undefined
+          ? { percentEquivalent: quantity.percentEquivalent }
+          : {}),
+      });
     }
   }
 
@@ -1739,165 +1751,18 @@ function extractSourceUnitExpectations(text: string): SourceUnitExpectation[] {
   const results: SourceUnitExpectation[] = [];
   const seen = new Set<string>();
   const normalized = normalizeFullWidthDigits(stripCodeAndLatex(text));
-  const consumedSpans: [number, number][] = [];
 
-  for (const match of normalized.matchAll(SOURCE_SCIENTIFIC_TEN_POWER_RE)) {
-    const full = match[0];
-    const index = match.index ?? 0;
-    const value = parseScientificTenPower(match[1], match[2], match[3]);
-    if (value !== null) {
-      const valueKey = numericValueKey(value);
-      const matchedUnit = matchSourceUnit(
-        normalized,
-        index,
-        full,
-        valueKey,
-      );
-      consumedSpans.push([
-        index,
-        index + full.length + (matchedUnit?.matchedLength ?? 0),
-      ]);
-      const resolvedUnit =
-        matchedUnit ??
-        matchSourceRangeUpperUnit(normalized, index + full.length, index);
-      if (resolvedUnit) {
-        const key = `${resolvedUnit.spec.id}|${valueKey}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          results.push({
-            raw: `${full} ${resolvedUnit.rawUnit}`.trim(),
-            value,
-            unit: resolvedUnit.spec,
-          });
-        }
-      }
-    } else {
-      consumedSpans.push([index, index + full.length]);
-    }
-  }
-
-  for (const match of normalized.matchAll(SOURCE_BARE_TEN_POWER_RE)) {
-    const full = match[0];
-    const index = match.index ?? 0;
-    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
-      continue;
-    }
-    const value = parseScientificTenPower(
-      `${match[1] ?? ""}1`,
-      match[2],
-      match[3],
-    );
-    if (value !== null) {
-      const valueKey = numericValueKey(value);
-      const matchedUnit = matchSourceUnit(
-        normalized,
-        index,
-        full,
-        valueKey,
-      );
-      consumedSpans.push([
-        index,
-        index + full.length + (matchedUnit?.matchedLength ?? 0),
-      ]);
-      const resolvedUnit =
-        matchedUnit ??
-        matchSourceRangeUpperUnit(normalized, index + full.length, index);
-      if (resolvedUnit) {
-        const key = `${resolvedUnit.spec.id}|${valueKey}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          results.push({
-            raw: `${full} ${resolvedUnit.rawUnit}`.trim(),
-            value,
-            unit: resolvedUnit.spec,
-          });
-        }
-      }
-    } else {
-      consumedSpans.push([index, index + full.length]);
-    }
-  }
-
-  for (const match of normalized.matchAll(STANDALONE_SI_EXPONENT_UNIT_RE)) {
-    const index = match.index ?? 0;
-    consumedSpans.push([index, index + match[0].length]);
-  }
-
-  for (const match of normalized.matchAll(SOURCE_FRACTION_RE)) {
-    const full = match[0];
-    const index = match.index ?? 0;
-    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
-      continue;
-    }
-    const parsedNumer = parseSourceNumericMatch(match[1]);
-    const denom = parseSignedArabic(match[2]);
-    if (
-      !parsedNumer ||
-      typeof parsedNumer.value !== "number" ||
-      denom === null ||
-      denom === 0
-    ) {
-      continue;
-    }
-    const quotient = parsedNumer.value / denom;
-    if (!Number.isFinite(quotient)) continue;
-
-    const matchedUnit = matchSourceUnit(
-      normalized,
-      index,
-      full,
-      String(quotient),
-    );
-    consumedSpans.push([
-      index,
-      index + full.length + (matchedUnit?.matchedLength ?? 0),
-    ]);
-    const resolvedUnit =
-      matchedUnit ??
-      matchSourceRangeUpperUnit(normalized, index + full.length, index);
-    if (resolvedUnit) {
-      const key = `${resolvedUnit.spec.id}|${numericValueKey(quotient)}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({
-          raw: `${full} ${resolvedUnit.rawUnit}`.trim(),
-          value: quotient,
-          unit: resolvedUnit.spec,
-        });
-      }
-    }
-  }
-
-  for (const match of normalized.matchAll(SOURCE_NUMERIC_RE)) {
-    const full = match[0];
-    const index = match.index ?? 0;
-    if (overlapsConsumedSpan(index, index + full.length, consumedSpans)) {
-      continue;
-    }
-    const scaleWord = match[1]?.toLowerCase();
-    const parsed = parseSourceNumericMatch(full, scaleWord);
-    if (!parsed) continue;
-
-    const matchedUnit = matchSourceUnit(normalized, index, full, parsed.numStr);
-    if (matchedUnit) {
-      consumedSpans.push([
-        index,
-        index + full.length + matchedUnit.matchedLength,
-      ]);
-    }
-    const resolvedUnit =
-      matchedUnit ??
-      matchSourceRangeUpperUnit(normalized, index + full.length, index);
-    if (resolvedUnit) {
-      const key = `${resolvedUnit.spec.id}|${numericValueKey(parsed.value)}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({
-          raw: `${full} ${resolvedUnit.rawUnit}`.trim(),
-          value: parsed.value,
-          unit: resolvedUnit.spec,
-        });
-      }
+  for (const quantity of scanSourceQuantities(normalized)) {
+    const resolvedUnit = quantity.resolvedUnit;
+    if (!resolvedUnit) continue;
+    const key = `${resolvedUnit.spec.id}|${numericValueKey(quantity.value)}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push({
+        raw: `${quantity.raw} ${resolvedUnit.rawUnit}`.trim(),
+        value: quantity.value,
+        unit: resolvedUnit.spec,
+      });
     }
   }
 
