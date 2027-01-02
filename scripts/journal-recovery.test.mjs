@@ -6644,4 +6644,111 @@ test("deleteQuarantined preserves expectedSourceVersion guard across degraded-mo
   reloaded.close();
 });
 
+test("idb-helpers isQuotaExceededError detects Firefox quota errors, code 1014, and storage-full messages", async () => {
+  const { isQuotaExceededError } = await import(idbHelpersUrl);
+
+  assert.equal(isQuotaExceededError({ name: "QuotaExceededError" }), true);
+  assert.equal(
+    isQuotaExceededError({ name: "NS_ERROR_DOM_QUOTA_REACHED" }),
+    true,
+  );
+  assert.equal(isQuotaExceededError({ code: 22 }), true);
+  assert.equal(isQuotaExceededError({ code: 1014 }), true);
+  assert.equal(
+    isQuotaExceededError(new Error("IndexedDB storage is full")),
+    true,
+  );
+  assert.equal(
+    isQuotaExceededError(new Error("Exceeded storage allocation")),
+    true,
+  );
+  assert.equal(isQuotaExceededError(new Error("Quota reached")), true);
+
+  assert.equal(isQuotaExceededError(new Error("Transaction aborted")), false);
+  assert.equal(isQuotaExceededError({ name: "InvalidStateError", code: 11 }), false);
+  assert.equal(isQuotaExceededError(null), false);
+  assert.equal(isQuotaExceededError(undefined), false);
+  assert.equal(isQuotaExceededError("storage full"), false);
+  assert.equal(isQuotaExceededError(22), false);
+});
+
+test("SegmentJournal backfill preserves DB connection on Firefox NS_ERROR_DOM_QUOTA_REACHED, code 1014, and storage-full errors", async () => {
+  const quotaVariants = [
+    () => {
+      const err = new Error("Firefox quota reached");
+      err.name = "NS_ERROR_DOM_QUOTA_REACHED";
+      return err;
+    },
+    () => Object.assign(new Error("Legacy Firefox quota error"), { code: 1014 }),
+    () => new Error("Browser storage is full"),
+  ];
+
+  for (let i = 0; i < quotaVariants.length; i += 1) {
+    const fakeIdb = createClosableFakeIndexedDB();
+    let now = 80_000 + i * 10_000;
+    const classroomId = `cls-ff-quota-${i}`;
+    const journal = createSegmentJournal(fakeIdb, {
+      now: () => now,
+      initialCooldownMs: 1_000,
+      maxCooldownMs: 10_000,
+    });
+
+    await journal.putPending({
+      key: journalKey(classroomId, "seg-1"),
+      classroomId,
+      segment: { id: "seg-1", offset_ms: 1000, english: "Initial", chinese: "初始" },
+      version: 1,
+      seq: 1,
+      updatedAt: now,
+    });
+    assert.equal(await journal.isDurable(), true);
+
+    // Enter degraded cooldown via transient AbortError (which invalidates and reopens once)
+    const abortErr = new Error("Transient abort");
+    abortErr.name = "AbortError";
+    fakeIdb.failNext("pending", "getAll", abortErr);
+    await journal.listAllPending();
+    assert.equal(await journal.isDurable(), false);
+
+    // Queue a dirty mutation while degraded
+    await journal.putPending({
+      key: journalKey(classroomId, "seg-2"),
+      classroomId,
+      segment: { id: "seg-2", offset_ms: 2000, english: "Dirty", chinese: "脏" },
+      version: 1,
+      seq: 2,
+      updatedAt: now + 10,
+    });
+
+    // Advance past cooldown and fail backfill with the quota error variant
+    now += 1_000;
+    const opensBeforeBackfill = fakeIdb.openCount;
+    fakeIdb.failNext("pending", "put", quotaVariants[i]());
+
+    const rowsAfterQuota = await journal.listPendingForClassroom(classroomId);
+    assert.deepEqual(
+      rowsAfterQuota.map((r) => r.segment.id),
+      ["seg-1", "seg-2"],
+    );
+    assert.equal(await journal.isDurable(), false);
+    const opensAfterQuotaFailure = fakeIdb.openCount;
+    assert.equal(
+      opensAfterQuotaFailure,
+      opensBeforeBackfill + 1,
+      "backfill should open DB once after prior AbortError invalidation",
+    );
+
+    // Advance past cooldown again: DB connection must have been preserved (no extra open)
+    now += 1_000;
+    assert.equal(await journal.isDurable(), true);
+    assert.equal(
+      fakeIdb.openCount,
+      opensAfterQuotaFailure,
+      "quota failure during backfill must preserve the open DB connection without reopening",
+    );
+    journal.close();
+  }
+});
+
+
 

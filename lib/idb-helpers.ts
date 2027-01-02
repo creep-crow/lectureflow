@@ -36,7 +36,16 @@ export function isPermanentStorageError(error: unknown): boolean {
 
 export function isQuotaExceededError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const err = error as { name?: unknown; code?: unknown };
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
   const name = typeof err.name === "string" ? err.name : "";
-  return name === "QuotaExceededError" || err.code === 22;
+  const message = typeof err.message === "string" ? err.message : "";
+  if (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    err.code === 22 ||
+    err.code === 1014
+  ) {
+    return true;
+  }
+  return /quota|storage.*full|exceeded.*storage/i.test(message);
 }

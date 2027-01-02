@@ -6455,3 +6455,47 @@ test("readAudioMetadataWithRetry and hooks/use-classroom.ts retry transient meta
   );
 });
 
+test("audio-store re-exports canonical isQuotaExceededError covering Firefox and message-based quota errors", async () => {
+  const { audioStore } = await loadAudioModules();
+
+  assert.equal(typeof audioStore.isQuotaExceededError, "function");
+
+  assert.equal(
+    audioStore.isQuotaExceededError({ name: "QuotaExceededError" }),
+    true,
+  );
+  assert.equal(
+    audioStore.isQuotaExceededError({ name: "NS_ERROR_DOM_QUOTA_REACHED" }),
+    true,
+  );
+  assert.equal(audioStore.isQuotaExceededError({ code: 22 }), true);
+  assert.equal(audioStore.isQuotaExceededError({ code: 1014 }), true);
+  assert.equal(
+    audioStore.isQuotaExceededError(new Error("Browser storage is full")),
+    true,
+  );
+  assert.equal(
+    audioStore.isQuotaExceededError(new Error("Exceeded storage limit")),
+    true,
+  );
+  assert.equal(
+    audioStore.isQuotaExceededError(new Error("Disk quota reached")),
+    true,
+  );
+
+  // Non-quota errors and non-object/null inputs must return false
+  assert.equal(
+    audioStore.isQuotaExceededError(new Error("Transient network failure")),
+    false,
+  );
+  assert.equal(
+    audioStore.isQuotaExceededError({ name: "AbortError", code: 20 }),
+    false,
+  );
+  assert.equal(audioStore.isQuotaExceededError(null), false);
+  assert.equal(audioStore.isQuotaExceededError(undefined), false);
+  assert.equal(audioStore.isQuotaExceededError("QuotaExceededError"), false);
+  assert.equal(audioStore.isQuotaExceededError(1014), false);
+});
+
+
