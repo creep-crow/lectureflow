@@ -4154,6 +4154,295 @@ test("GeminiLive advances audioFrameSeq on replayed buffered speech frames and s
   }
 });
 
+test("goAway mid-sentence handoff preserves dedupeUntil for deferred replacement final", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  let tokenCall = 0;
+
+  const live = new GeminiLive(
+    {
+      token: () => {
+        tokenCall++;
+        return Promise.resolve({
+          token: `tok-${tokenCall}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        });
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError(err) {
+        throw new Error(err);
+      },
+    },
+    { handoffDrainMs: 200, dedupeWindowMs: 5000 },
+  );
+
+  try {
+    await live.start();
+    const ws1 = env.sockets[0];
+    assert.ok(ws1, "expected initial socket ws1");
+
+    // Mid-sentence unfinalized text on ws1 before goAway rotation.
+    ws1.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "The gradient descent algorithm converges quickly",
+          finished: false,
+        },
+      },
+    });
+    await tick();
+
+    // Trigger proactive handoff; ws2 connects and drains ws1.
+    ws1.emitMessage({ goAway: { timeLeft: "5s" } });
+    const waitWs2Deadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < waitWs2Deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await tick();
+    await tick();
+
+    const ws2 = env.sockets[1];
+    assert.ok(ws2, "expected replacement socket ws2");
+    assert.equal(live.draining.has(ws1), true, "expected ws1 to be draining");
+
+    // Replacement socket emits an overlapping final while ws1 is still draining -> deferred.
+    ws2.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "algorithm converges quickly when learning rate is tuned.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+    assert.deepEqual(finals, [], "ws2 final should be deferred while ws1 drains");
+
+    // Closing ws1 finishes draining, promotes ws1's unfinalized text, and flushes ws2's deferred final.
+    ws1.readyState = 3;
+    ws1.onclose?.({ code: 1000 });
+    await tick();
+    await tick();
+
+    assert.equal(live.draining.size, 0);
+    assert.deepEqual(finals, [
+      "The gradient descent algorithm converges quickly",
+      "when learning rate is tuned.",
+    ]);
+    assert.equal(
+      live.dedupeUntil,
+      0,
+      "dedupeUntil should clear after replacement final commits",
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("goAway mid-sentence handoff preserves dedupeUntil for post-drain replacement final within dedupeWindowMs", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  let tokenCall = 0;
+
+  const live = new GeminiLive(
+    {
+      token: () => {
+        tokenCall++;
+        return Promise.resolve({
+          token: `tok-${tokenCall}`,
+          model: "gemini-3.5-transcribe-live",
+          config: {},
+        });
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError(err) {
+        throw new Error(err);
+      },
+    },
+    { handoffDrainMs: 20, dedupeWindowMs: 5000 },
+  );
+
+  try {
+    await live.start();
+    const ws1 = env.sockets[0];
+    assert.ok(ws1, "expected initial socket ws1");
+
+    ws1.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "In distributed systems consensus requires careful coordination",
+          finished: false,
+        },
+      },
+    });
+    await tick();
+
+    ws1.emitMessage({ goAway: { timeLeft: "5s" } });
+    const waitWs2Deadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < waitWs2Deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await tick();
+    await tick();
+
+    const ws2 = env.sockets[1];
+    assert.ok(ws2, "expected replacement socket ws2");
+    assert.equal(live.draining.has(ws1), true, "expected ws1 to be draining");
+
+    // Wait for handoffDrainMs timeout to finish draining ws1 and promote its unfinalized text.
+    const waitDrainDeadline = performance.now() + 1000;
+    while (live.draining.size > 0 && performance.now() < waitDrainDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(live.draining.size, 0);
+    assert.deepEqual(finals, [
+      "In distributed systems consensus requires careful coordination",
+    ]);
+    assert.ok(
+      live.dedupeUntil > 0,
+      "dedupeUntil must remain armed after draining socket promotes unfinalized text",
+    );
+
+    // Post-drain replacement final within dedupeWindowMs must strip the overlapping prefix.
+    ws2.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "requires careful coordination across all replicas.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "In distributed systems consensus requires careful coordination",
+      "across all replicas.",
+    ]);
+    assert.equal(
+      live.dedupeUntil,
+      0,
+      "dedupeUntil should clear after first non-draining replacement final commits",
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("goAway handoff preserves dedupeUntil when draining socket takes non-OPEN fallback", async () => {
+  const env = setupBrowserEnv();
+  const finals = [];
+  let tokenCall = 0;
+  let releaseStandbyToken;
+
+  const live = new GeminiLive(
+    {
+      token: () => {
+        tokenCall++;
+        if (tokenCall === 1) {
+          return Promise.resolve({
+            token: "tok-1",
+            model: "gemini-3.5-transcribe-live",
+            config: {},
+          });
+        }
+        return new Promise((resolve) => {
+          releaseStandbyToken = () =>
+            resolve({
+              token: `tok-${tokenCall}`,
+              model: "gemini-3.5-transcribe-live",
+              config: {},
+            });
+        });
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError(err) {
+        throw new Error(err);
+      },
+    },
+    { handoffDrainMs: 200, dedupeWindowMs: 5000 },
+  );
+
+  try {
+    await live.start();
+    const ws1 = env.sockets[0];
+    assert.ok(ws1, "expected initial socket ws1");
+
+    ws1.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "Backpropagation computes partial derivatives layer by layer",
+          finished: false,
+        },
+      },
+    });
+    await tick();
+
+    ws1.emitMessage({ goAway: { timeLeft: "5s" } });
+    const waitTokenDeadline = performance.now() + 1000;
+    while (!releaseStandbyToken && performance.now() < waitTokenDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(releaseStandbyToken, "expected standby token fetch to start");
+
+    // Transition ws1 out of OPEN before ws2 completes setup so drainSocket(ws1)
+    // hits the non-OPEN fallback branch without adding ws1 to this.draining.
+    ws1.readyState = 2;
+    releaseStandbyToken();
+
+    const waitWs2Deadline = performance.now() + 1000;
+    while (env.sockets.length < 2 && performance.now() < waitWs2Deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await tick();
+    await tick();
+
+    const ws2 = env.sockets[1];
+    assert.ok(ws2, "expected replacement socket ws2");
+    assert.equal(live.draining.size, 0);
+    assert.deepEqual(finals, [
+      "Backpropagation computes partial derivatives layer by layer",
+    ]);
+    assert.ok(
+      live.dedupeUntil > 0,
+      "dedupeUntil must remain armed after non-OPEN draining fallback promotes unfinalized text",
+    );
+
+    ws2.emitMessage({
+      serverContent: {
+        inputTranscription: {
+          text: "derivatives layer by layer during training.",
+          finished: true,
+        },
+      },
+    });
+    await tick();
+
+    assert.deepEqual(finals, [
+      "Backpropagation computes partial derivatives layer by layer",
+      "during training.",
+    ]);
+    assert.equal(
+      live.dedupeUntil,
+      0,
+      "dedupeUntil should clear after replacement final commits",
+    );
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
 test("useClassroom cancels stale exports on classroom switch and unmount, and binds explicit fallback snapshots to the original classroom", async () => {
   const classroomA = {
     id: "cls-a",
