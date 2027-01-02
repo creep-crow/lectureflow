@@ -654,6 +654,13 @@ export default function Home() {
   const onSummaryTimestampClick = useCallback((offsetMs: number) => {
     handleTimestampJumpRef.current(offsetMs);
   }, []);
+  const exportClassroomRef = useRef(c.exportClassroom);
+  useEffect(() => {
+    exportClassroomRef.current = c.exportClassroom;
+  });
+  const handleExportNotes = useCallback(() => {
+    void exportClassroomRef.current();
+  }, []);
   const analysisTimestampOffsets = useMemo(() => {
     const map = new Map<string, Set<number>>();
     for (const a of c.analyses) {
@@ -661,6 +668,14 @@ export default function Home() {
     }
     return map;
   }, [c.analyses]);
+  const notesTimestampOffsets = useMemo(
+    () => collectSummaryMarkdownTimestampOffsets(c.notes),
+    [c.notes],
+  );
+  const notesActiveTimestampMs =
+    activeTimestampMs !== null && notesTimestampOffsets.has(activeTimestampMs)
+      ? activeTimestampMs
+      : null;
   function handleSearchChange(nextQuery: string) {
     setSearchState({
       sessionKey: announcementSessionKey,
@@ -1888,13 +1903,13 @@ export default function Home() {
                     disabled={c.busy}
                     onSave={c.saveNotes}
                     onDiscard={c.discardNotes}
-                    onExport={() => void c.exportClassroom()}
+                    onExport={handleExportNotes}
                     exporting={c.exporting}
                     getCurrentTimestampMs={getCurrentNotesTimestampMs}
                     bookmarkedSegments={bookmarkedSegments}
                     onBookmarkClick={handleNotesBookmarkClick}
                     onTimestampClick={onSummaryTimestampClick}
-                    activeTimestampMs={activeTimestampMs}
+                    activeTimestampMs={notesActiveTimestampMs}
                     defaultMode="edit"
                     helpText="AI 助手的分析单独保存在“课堂总结”，不会覆盖你的笔记。"
                   />

@@ -1641,6 +1641,13 @@ export default function RecordDetail() {
   const onSummaryTimestampClick = useCallback((offsetMs: number) => {
     handleTimestampJumpRef.current(offsetMs);
   }, []);
+  const exportRecordRef = useRef(exportRecord);
+  useEffect(() => {
+    exportRecordRef.current = exportRecord;
+  });
+  const handleExportNotes = useCallback(() => {
+    void exportRecordRef.current();
+  }, []);
   const registerSummaryTitleRef = useCallback(
     (analysisId: string, node: HTMLHeadingElement | null) => {
       if (node) {
@@ -1658,6 +1665,14 @@ export default function RecordDetail() {
     }
     return map;
   }, [analysesList]);
+  const notesTimestampOffsets = useMemo(
+    () => collectSummaryMarkdownTimestampOffsets(notes.draft),
+    [notes.draft],
+  );
+  const notesActiveTimestampMs =
+    activeTimestampMs !== null && notesTimestampOffsets.has(activeTimestampMs)
+      ? activeTimestampMs
+      : null;
   const summarySearchMeta = useMemo(() => {
     const totalCounts = new Map<string, number>();
     const titleCounts = new Map<string, number>();
@@ -2198,14 +2213,14 @@ export default function RecordDetail() {
                   conflict={notes.conflict}
                   onSave={notes.saveNow}
                   onDiscard={notes.discard}
-                  onExport={() => void exportRecord()}
+                  onExport={handleExportNotes}
                   exporting={exportDisabled}
                   activeMatchRange={notesMatchRange}
                   getCurrentTimestampMs={getCurrentNotesTimestampMs}
                   bookmarkedSegments={bookmarkedSegments}
                   onBookmarkClick={handleTranscriptTimestampClick}
                   onTimestampClick={onSummaryTimestampClick}
-                  activeTimestampMs={activeTimestampMs}
+                  activeTimestampMs={notesActiveTimestampMs}
                   defaultMode="auto"
                   helpText="修改后暂停输入将自动保存，也可按 Ctrl/Cmd + S 立即保存。"
                 />

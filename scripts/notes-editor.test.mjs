@@ -52,6 +52,14 @@ const summaryMarkdownComponentUrl = asModule(
     [
       ["@/lib/summary-markdown", summaryMarkdownLibUrl],
       ["@/lib/transcript-search", transcriptSearchLibUrl],
+      [
+        "const rootRef = useRef<HTMLDivElement>(null);",
+        "if (globalThis.__notesEditorTestSpy) globalThis.__notesEditorTestSpy.summaryMarkdownRenders += 1;\n  const rootRef = useRef<HTMLDivElement>(null);",
+      ],
+      [
+        "return renderBlocks(",
+        "if (globalThis.__notesEditorTestSpy) globalThis.__notesEditorTestSpy.summaryMarkdownAstRenders += 1;\n    return renderBlocks(",
+      ],
     ],
     true,
   ),
@@ -71,11 +79,18 @@ const notesEditorUrl = asModule(
       ["@/lib/classroom-types", classroomTypesUrl],
       ["@/lib/notes-autosave", notesAutosaveStubUrl],
       ["@/lib/summary-markdown", summaryMarkdownLibUrl],
+      [
+        "const textareaRef = useRef<HTMLTextAreaElement>(null);",
+        "if (globalThis.__notesEditorTestSpy) globalThis.__notesEditorTestSpy.notesEditorRenders += 1;\n  const textareaRef = useRef<HTMLTextAreaElement>(null);",
+      ],
     ],
     true,
   ),
 );
 
+const { collectSummaryMarkdownTimestampOffsets } = await import(
+  summaryMarkdownLibUrl
+);
 const { NotesEditor } = await import(notesEditorUrl);
 
 function createFakeDom() {
@@ -703,7 +718,196 @@ test("NotesEditor resets lastSelectionRef on external value replacement and canc
   }
 });
 
-test("Source wiring connects key, onTimestampClick, activeTimestampMs, and defaultMode on both live and archive pages", async () => {
+test("NotesEditor is memoized, skips re-renders on unrelated parent updates and unrelated timestamps, highlights matching gated timestamps, and keeps ref-backed onExport fresh", async () => {
+  const dom = createFakeDom();
+  const restore = installFakeDom(dom);
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.document.createElement("div");
+  dom.document.body.appendChild(container);
+  let root;
+
+  const spy = {
+    notesEditorRenders: 0,
+    summaryMarkdownRenders: 0,
+    summaryMarkdownAstRenders: 0,
+  };
+  globalThis.__notesEditorTestSpy = spy;
+
+  const exportedSegments = [];
+  let api = null;
+
+  function SimulatedHost() {
+    const [activeAudioSegmentId, setActiveAudioSegmentId] =
+      React.useState("seg-0");
+    const [activeTimestampMs, setActiveTimestampMs] = React.useState(null);
+    const [notesValue] = React.useState(
+      "## 复习笔记\n\n- [00:28] 梯度下降\n- [01:30] 泛化误差",
+    );
+
+    const onChange = React.useCallback(() => {}, []);
+    const onSave = React.useCallback(() => {}, []);
+    const onDiscard = React.useCallback(() => {}, []);
+    const onTimestampClick = React.useCallback(() => {}, []);
+    const getCurrentTimestampMs = React.useCallback(() => 0, []);
+    const bookmarkedSegments = React.useMemo(() => [], []);
+    const onBookmarkClick = React.useCallback(() => {}, []);
+
+    const latestExport = () => {
+      exportedSegments.push(activeAudioSegmentId);
+    };
+    const exportRef = React.useRef(latestExport);
+    React.useEffect(() => {
+      exportRef.current = latestExport;
+    });
+    const handleExportNotes = React.useCallback(() => {
+      exportRef.current();
+    }, []);
+
+    const notesTimestampOffsets = React.useMemo(
+      () => collectSummaryMarkdownTimestampOffsets(notesValue),
+      [notesValue],
+    );
+    const notesActiveTimestampMs =
+      activeTimestampMs !== null && notesTimestampOffsets.has(activeTimestampMs)
+        ? activeTimestampMs
+        : null;
+
+    React.useEffect(() => {
+      api = { setActiveAudioSegmentId, setActiveTimestampMs };
+    }, []);
+
+    return React.createElement(
+      "div",
+      { "data-active-seg": activeAudioSegmentId },
+      React.createElement(NotesEditor, {
+        value: notesValue,
+        onChange,
+        saveState: "saved",
+        localDraftState: "unavailable",
+        dirty: false,
+        error: "",
+        onSave,
+        onDiscard,
+        onExport: handleExportNotes,
+        exporting: false,
+        activeMatchRange: null,
+        getCurrentTimestampMs,
+        bookmarkedSegments,
+        onBookmarkClick,
+        onTimestampClick,
+        activeTimestampMs: notesActiveTimestampMs,
+        defaultMode: "auto",
+      }),
+    );
+  }
+
+  try {
+    root = createRoot(container);
+    await act(async () => {
+      root.render(React.createElement(SimulatedHost));
+    });
+    assert.equal(spy.notesEditorRenders, 1, "initial mount renders NotesEditor once");
+    assert.equal(spy.summaryMarkdownRenders, 1, "initial mount renders SummaryMarkdown once");
+    assert.equal(spy.summaryMarkdownAstRenders, 1, "initial mount renders AST once");
+
+    // 1. Unrelated parent state changes (passive audio playback segment updates) -> 0 re-renders.
+    for (let i = 1; i <= 20; i++) {
+      await act(async () => {
+        api.setActiveAudioSegmentId(`seg-${i}`);
+      });
+    }
+    assert.equal(
+      spy.notesEditorRenders,
+      1,
+      "passive playback parent updates must trigger 0 NotesEditor re-renders",
+    );
+    assert.equal(
+      spy.summaryMarkdownRenders,
+      1,
+      "passive playback parent updates must trigger 0 SummaryMarkdown re-renders",
+    );
+
+    // Clicking export with stable ref-backed callback still reads the latest parent state ("seg-20").
+    const exportBtn = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" &&
+        typeof n.textContent === "string" &&
+        n.textContent.includes("导出 Markdown"),
+    )[0];
+    assert.ok(exportBtn, "expected export button when localDraftState is unavailable");
+    await act(async () => {
+      dom.reactPropsOf(exportBtn)?.onClick?.();
+    });
+    assert.deepEqual(
+      exportedSegments,
+      ["seg-20"],
+      "stable ref-backed onExport must invoke latest parent handler",
+    );
+
+    // 2. Unrelated timestamp jumps and null resets -> 0 NotesEditor & 0 SummaryMarkdown re-renders.
+    for (const unrelatedMs of [5_000, null, 45_000, null, 120_000, null]) {
+      await act(async () => {
+        api.setActiveTimestampMs(unrelatedMs);
+      });
+    }
+    assert.equal(
+      spy.notesEditorRenders,
+      1,
+      "unrelated timestamps must trigger 0 NotesEditor re-renders",
+    );
+    assert.equal(
+      spy.summaryMarkdownAstRenders,
+      1,
+      "unrelated timestamps must trigger 0 SummaryMarkdown AST re-renders",
+    );
+
+    // 3. Matching timestamp ([00:28] = 28000ms) -> re-renders once and highlights the matching chip.
+    await act(async () => {
+      api.setActiveTimestampMs(28_000);
+    });
+    assert.equal(spy.notesEditorRenders, 2);
+    assert.equal(spy.summaryMarkdownAstRenders, 2);
+    const chip28 = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" && n.getAttribute("data-timestamp-ms") === "28000",
+    )[0];
+    const chip90 = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" && n.getAttribute("data-timestamp-ms") === "90000",
+    )[0];
+    assert.ok(chip28?.className.includes("is-active"), "matching chip must be highlighted");
+    assert.ok(!chip90?.className.includes("is-active"), "non-matching chip must not be highlighted");
+
+    // 4. Clearing activeTimestampMs back to null -> re-renders once and clears highlight.
+    await act(async () => {
+      api.setActiveTimestampMs(null);
+    });
+    assert.equal(spy.notesEditorRenders, 3);
+    assert.equal(spy.summaryMarkdownAstRenders, 3);
+    const chip28AfterClear = dom.findAll(
+      container,
+      (n) =>
+        n.tagName === "BUTTON" && n.getAttribute("data-timestamp-ms") === "28000",
+    )[0];
+    assert.ok(
+      !chip28AfterClear?.className.includes("is-active"),
+      "clearing activeTimestampMs must remove is-active highlight",
+    );
+  } finally {
+    delete globalThis.__notesEditorTestSpy;
+    if (root) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    restore();
+  }
+});
+
+test("Source wiring connects key, stable onExport, onTimestampClick, gated notesActiveTimestampMs, and defaultMode on both live and archive pages", async () => {
   const [homeSrc, recordSrc] = await Promise.all([
     readFile(path.join(root, "app/page.tsx"), "utf8"),
     readFile(path.join(root, "app/records/[id]/page.tsx"), "utf8"),
@@ -711,10 +915,18 @@ test("Source wiring connects key, onTimestampClick, activeTimestampMs, and defau
 
   assert.match(
     homeSrc,
-    /<NotesEditor[\s\S]*key=\{c\.current\.id\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode="edit"/,
+    /const notesTimestampOffsets = useMemo\(\s*\(\) => collectSummaryMarkdownTimestampOffsets\(c\.notes\),\s*\[c\.notes\],?\s*\);/,
+  );
+  assert.match(
+    homeSrc,
+    /<NotesEditor[\s\S]*key=\{c\.current\.id\}[\s\S]*onExport=\{handleExportNotes\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{notesActiveTimestampMs\}[\s\S]*defaultMode="edit"/,
   );
   assert.match(
     recordSrc,
-    /<NotesEditor[\s\S]*key=\{data\.classroom\.id\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{activeTimestampMs\}[\s\S]*defaultMode="auto"/,
+    /const notesTimestampOffsets = useMemo\(\s*\(\) => collectSummaryMarkdownTimestampOffsets\(notes\.draft\),\s*\[notes\.draft\],?\s*\);/,
+  );
+  assert.match(
+    recordSrc,
+    /<NotesEditor[\s\S]*key=\{data\.classroom\.id\}[\s\S]*onExport=\{handleExportNotes\}[\s\S]*onTimestampClick=\{onSummaryTimestampClick\}[\s\S]*activeTimestampMs=\{notesActiveTimestampMs\}[\s\S]*defaultMode="auto"/,
   );
 });

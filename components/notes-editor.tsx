@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Bookmark,
   ChevronDown,
@@ -76,7 +76,7 @@ export function formatTimestampInsertion(
   };
 }
 
-export function NotesEditor({
+export const NotesEditor = memo(function NotesEditor({
   value,
   onChange,
   saveState,
@@ -539,4 +539,4 @@ export function NotesEditor({
       {helpText && <p className="help-text">{helpText}</p>}
     </div>
   );
-}
+});
