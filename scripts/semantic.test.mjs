@@ -3342,5 +3342,101 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
   }
 });
 
+test("checkTranslationFidelity extracts and masks Chinese verbal fractions with measurement units and ranges", () => {
+  const validCnFractionUnitCases = [
+    {
+      english: "Administer 1/4 mg of the compound.",
+      chinese: "给予四分之一毫克该化合物。",
+    },
+    {
+      english: "The dose is 0.25 mg.",
+      chinese: "剂量为四分之一毫克。",
+    },
+    {
+      english: "The reaction takes 3/4 hour.",
+      chinese: "该反应需要四分之三小时。",
+    },
+    {
+      english: "The sample weighs 1 mg.",
+      chinese: "该样本重千分之一克。",
+    },
+    {
+      english: "The sensor is placed 1/4 km away.",
+      chinese: "传感器放置在四分之一千米处。",
+    },
+    {
+      english: "The probe travels 10/4 km.",
+      chinese: "探测器行进四分之十千米。",
+    },
+    {
+      english: "The temperature dropped by -1/4 °C.",
+      chinese: "温度变化为负四分之一摄氏度。",
+    },
+    {
+      english: "Incubate for 1/4 to 3/4 hour.",
+      chinese: "孵育四分之一到四分之三小时。",
+    },
+    {
+      english: "The range spans 1/4 to 3/4 km.",
+      chinese: "该范围跨越四分之一到四分之三千米。",
+    },
+    {
+      english: "Wait 1/4 to 2 hours before measuring.",
+      chinese: "测量前等待四分之一到两小时。",
+    },
+    {
+      english: "Accuracy improved by 25%.",
+      chinese: "准确率提高了百分之二十五。",
+    },
+  ];
+
+  for (let i = 0; i < validCnFractionUnitCases.length; i++) {
+    const { english, chinese } = validCnFractionUnitCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `cn-frac-ok-${i}`, text: english }],
+        [{ ids: [`cn-frac-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid Chinese fraction unit case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  const mismatchCnFractionUnitCases = [
+    {
+      english: "Administer 1 mg of the compound.",
+      chinese: "给予四分之一毫克该化合物。",
+      reason: "fourfold underdose 1 mg -> 四分之一毫克 must not be read as 一毫克",
+    },
+    {
+      english: "The dose is 3 mg.",
+      chinese: "剂量为四分之三毫克。",
+      reason: "3 mg -> 四分之三毫克 must not be read as 三毫克",
+    },
+    {
+      english: "The sensor is placed 1 km away.",
+      chinese: "传感器放置在四分之一千米处。",
+      reason: "1 km -> 四分之一千米 must not be read as 一千米",
+    },
+    {
+      english: "The dose is 1 mg.",
+      chinese: "剂量为零分之一毫克。",
+      reason: "zero denominator must be skipped safely and fail fidelity",
+    },
+  ];
+
+  for (let i = 0; i < mismatchCnFractionUnitCases.length; i++) {
+    const { english, chinese, reason } = mismatchCnFractionUnitCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `cn-frac-bad-${i}`, text: english }],
+      [{ ids: [`cn-frac-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch (${reason}): "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
 
 
