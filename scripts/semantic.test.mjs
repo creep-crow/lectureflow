@@ -3342,5 +3342,185 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
   }
 });
 
+test("Inline LaTeX delimiter boundaries preserve currency pairs while stripping valid math", () => {
+  // 1. Dropped negation between two currency amounts must be caught (false negative guard)
+  const droppedNegIssues = checkTranslationFidelity(
+    [{ id: "cur-neg-fn", text: "The cost is $50, and we must not exceed $100." }],
+    [{ ids: ["cur-neg-fn"], translation: "费用为$50，且我们可以超过$100。" }],
+  );
+  assert.ok(
+    droppedNegIssues.some((issue) => issue.code === "negation_polarity_loss"),
+    "expected negation_polarity_loss when negation between $50 and $100 is dropped",
+  );
+
+  // 2. 1000x unit mismatch between two currency amounts must be caught (false negative guard)
+  const unitMismatchIssues = checkTranslationFidelity(
+    [
+      {
+        id: "cur-unit-fn",
+        text: "The $50 tier keeps latency under 500 ms compared to $100.",
+      },
+    ],
+    [
+      {
+        ids: ["cur-unit-fn"],
+        translation: "$50档位将延迟控制在500秒以内，而另一档为$100。",
+      },
+    ],
+  );
+  assert.ok(
+    unitMismatchIssues.some((issue) => issue.code === "unit_mismatch"),
+    "expected unit_mismatch for 500 ms vs 500秒 between $50 and $100",
+  );
+
+  // 3. Untranslated English passthrough between two currency amounts must be caught
+  const passthroughIssues = checkTranslationFidelity(
+    [
+      {
+        id: "cur-pass-fn",
+        text: "Starting at $50 the engineering team carefully benchmarks every production workload before $100.",
+      },
+    ],
+    [
+      {
+        ids: ["cur-pass-fn"],
+        translation:
+          "Starting at $50 the engineering team carefully benchmarks every production workload before $100.",
+      },
+    ],
+  );
+  assert.ok(
+    passthroughIssues.some((issue) => issue.code === "untranslated_passthrough"),
+    "expected untranslated_passthrough for English prose between $50 and $100",
+  );
+
+  // 4. Faithful currency-pair Chinese translations (including no space before $100 and full-width digits) pass with zero false positives
+  const faithfulCurrencyCases = [
+    {
+      english: "The cost is $50, and we must not exceed $100.",
+      chinese: "费用为$50，且我们不得超过$100。",
+    },
+    {
+      english: "The cost is 50 dollars, and we must not exceed 100 dollars.",
+      chinese: "费用为$50，且我们不得超过$100。",
+    },
+    {
+      english: "The cost is 50 dollars, and we must not exceed 100 dollars.",
+      chinese: "费用为$５０，且我们不得超过$１００。",
+    },
+    {
+      english: "The 50 dollar tier keeps latency under 500 ms compared to 100 dollars.",
+      chinese: "费用为$50，延迟控制在500毫秒以内，而不是$100。",
+    },
+    {
+      english: "The $50 tier keeps latency under 500 ms compared to $100.",
+      chinese: "$50档位将延迟控制在500毫秒以内，而另一档为$100。",
+    },
+    {
+      english: "The literal \\$50 price is not \\$100.",
+      chinese: "字面上的 \\$50 价格不是 \\$100。",
+    },
+  ];
+  for (let i = 0; i < faithfulCurrencyCases.length; i++) {
+    const { english, chinese } = faithfulCurrencyCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `cur-ok-${i}`, text: english }],
+        [{ ids: [`cur-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected faithful currency case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // 5. Mixed currency and inline LaTeX spans preserve intervening prose/negation/units while stripping inline math
+  const mixedValidCases = [
+    {
+      english: "The $50 kit uses $x + 1$ and must not fail.",
+      chinese: "这个$50套件使用$x + 1$，并且绝不能失败。",
+    },
+    {
+      english: "The $50 kit ($x + 1$) keeps latency at 500 ms and must not fail.",
+      chinese: "这个$50套件（$x + 1$）将延迟保持在500毫秒，且绝不能失败。",
+    },
+    {
+      english: "The 50 dollar kit uses $x + 1$ and must not fail.",
+      chinese: "这个$50套件使用$x + 1$，且我们绝不能失败。",
+    },
+  ];
+  for (let i = 0; i < mixedValidCases.length; i++) {
+    const { english, chinese } = mixedValidCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `mix-ok-${i}`, text: english }],
+        [{ ids: [`mix-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected mixed currency + LaTeX case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Dropping negation in mixed currency + inline LaTeX utterance must still be caught
+  const mixedDroppedNeg = checkTranslationFidelity(
+    [{ id: "mix-neg-bad", text: "The $50 kit uses $x + 1$ and must not fail." }],
+    [{ ids: ["mix-neg-bad"], translation: "这个$50套件使用$x + 1$，并且会失败。" }],
+  );
+  assert.ok(
+    mixedDroppedNeg.some((issue) => issue.code === "negation_polarity_loss"),
+    "expected negation_polarity_loss in mixed currency + inline LaTeX utterance",
+  );
+
+  // Unit mismatch between currency and inline LaTeX must still be caught
+  const mixedUnitBad = checkTranslationFidelity(
+    [
+      {
+        id: "mix-unit-bad",
+        text: "The $50 kit takes 500 ms to compute $x + 1$.",
+      },
+    ],
+    [
+      {
+        ids: ["mix-unit-bad"],
+        translation: "这个$50套件需要500秒来计算$x + 1$。",
+      },
+    ],
+  );
+  assert.ok(
+    mixedUnitBad.some((issue) => issue.code === "unit_mismatch"),
+    "expected unit_mismatch when 500 ms sits between $50 and $x + 1$",
+  );
+
+  // 6. Valid inline and display LaTeX math continues to be stripped cleanly
+  const validLatexCases = [
+    {
+      english: "For any real $x$, evaluate $x^2 + 1$ without rounding.",
+      chinese: "对于任意实数 $x$，直接计算 $x^2 + 1$ 而不要四舍五入。",
+    },
+    {
+      english: "Given $f(x, y) = x^2 + y^2$ and $x + \\$1$, the formula holds.",
+      chinese: "给定 $f(x, y) = x^2 + y^2$ 和 $x + \\$1$，该公式成立。",
+    },
+    {
+      english: "Notice that $$\\sum_{i=1}^{n} x_i = 0$$ and \\(y = x^2 + 1\\) in \\[z = 2^n\\].",
+      chinese: "注意 $$\\sum_{i=1}^{n} x_i = 0$$ 以及 \\(y = x^2 + 1\\) 在 \\[z = 2^n\\] 中成立。",
+    },
+    {
+      english: "Set $not\\_ready = 0$ before running $x^2 + 1$.",
+      chinese: "在运行 $x^2 + 1$ 之前设置 $not\\_ready = 0$。",
+    },
+  ];
+  for (let i = 0; i < validLatexCases.length; i++) {
+    const { english, chinese } = validLatexCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `latex-ok-${i}`, text: english }],
+        [{ ids: [`latex-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected valid LaTeX case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+});
+
 
 

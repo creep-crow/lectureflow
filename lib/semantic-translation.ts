@@ -998,12 +998,110 @@ function normalizeFullWidthDigits(text: string): string {
     .replace(/[−－](?=\d|\.\d)/g, "-");
 }
 
+const INLINE_LATEX_DISALLOWED_CJK_RE =
+  /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff01-\uff60]/;
+
+const INLINE_LATEX_TRAILING_PROSE_PUNCT_RE = /[,;:—–(\[“‘]$/;
+
+const INLINE_LATEX_SENTENCE_PROSE_RE = /[.?!]\s+[A-Za-z]/;
+
+const INLINE_LATEX_CURRENCY_PROSE_RE =
+  /^(?:[0-9０-９]{1,3}(?:[,，][0-9０-９]{3})+|[0-9０-９]+)(?:[.．][0-9０-９]+)?(?:[kKmMbBtT](?![a-zA-Z0-9_]))?\s+[a-zA-Z]{2,}/;
+
+const INLINE_LATEX_MATH_OPERATOR_RE = /[\\=<>^_+*/|]/;
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === "\\"; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function isLikelyInlineLatexContent(content: string): boolean {
+  if (!content) return false;
+  if (INLINE_LATEX_DISALLOWED_CJK_RE.test(content)) return false;
+  if (
+    INLINE_LATEX_TRAILING_PROSE_PUNCT_RE.test(content) &&
+    !isEscapedAt(content, content.length - 1)
+  ) {
+    return false;
+  }
+  if (INLINE_LATEX_SENTENCE_PROSE_RE.test(content)) return false;
+  if (
+    INLINE_LATEX_CURRENCY_PROSE_RE.test(content) &&
+    !INLINE_LATEX_MATH_OPERATOR_RE.test(content)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function stripInlineLatexDollarMath(text: string): string {
+  if (!text.includes("$")) return text;
+
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "$" || isEscapedAt(text, i)) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+
+    // Pandoc opening delimiter rule: must not be followed by whitespace or another '$'
+    const nextChar = text[i + 1];
+    if (!nextChar || /\s/.test(nextChar) || nextChar === "$") {
+      out += "$";
+      i += 1;
+      continue;
+    }
+
+    // Scan to the next unescaped '$' on the same line
+    let j = i + 1;
+    while (j < text.length && text[j] !== "\n" && text[j] !== "\r") {
+      if (text[j] === "$" && !isEscapedAt(text, j)) {
+        break;
+      }
+      j += 1;
+    }
+
+    if (j >= text.length || text[j] !== "$") {
+      out += "$";
+      i += 1;
+      continue;
+    }
+
+    // Pandoc closing delimiter rules:
+    // - must not be preceded by whitespace
+    // - must not be followed by an ASCII or full-width digit
+    const prevChar = text[j - 1];
+    const afterCloseChar = text[j + 1];
+    const content = text.slice(i + 1, j);
+    if (
+      /\s/.test(prevChar) ||
+      (afterCloseChar !== undefined && /[0-9０-９]/.test(afterCloseChar)) ||
+      !isLikelyInlineLatexContent(content)
+    ) {
+      // Preserve this '$' and continue scanning from i + 1 so a later '$...$' can still match
+      out += "$";
+      i += 1;
+      continue;
+    }
+
+    out += " ";
+    i = j + 1;
+  }
+
+  return out;
+}
+
 function stripCodeAndLatex(text: string): string {
-  return text
+  const withoutBlocks = text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]+`/g, " ")
-    .replace(/\$\$[\s\S]*?\$\$/g, " ")
-    .replace(/\$[^$\n]+\$/g, " ")
+    .replace(/\$\$[\s\S]*?\$\$/g, " ");
+  return stripInlineLatexDollarMath(withoutBlocks)
     .replace(/\\\([\s\S]*?\\\)/g, " ")
     .replace(/\\\[[\s\S]*?\\\]/g, " ")
     .replace(/\b[OΘΩ]\([^)]+\)/g, " ")
