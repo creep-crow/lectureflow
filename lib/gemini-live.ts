@@ -1189,13 +1189,13 @@ export class GeminiLive {
     return this.draining.size > 0;
   }
 
-  private commitFinal(text: string, at?: number): void {
+  private commitFinal(text: string, at?: number, isDraining = false): void {
     const trimmed = text.trim();
     if (!trimmed) return;
     const { emitted } = this.deduplicateFinal(trimmed);
     if (!emitted) return;
     this.lastFinalText = trimmed;
-    if (this.draining.size === 0) {
+    if (!isDraining && this.draining.size === 0) {
       this.dedupeUntil = 0;
     }
     this.callbacks.onFinal(emitted, at ?? this.now());
@@ -1254,7 +1254,7 @@ export class GeminiLive {
       this.deferredFinals.push({ text: trimmed, at });
       return;
     }
-    this.commitFinal(trimmed, at);
+    this.commitFinal(trimmed, at, isDraining);
     if (isDraining && !this.hasDrainingUnfinalized()) {
       this.flushDeferredFinals();
     }
@@ -1347,11 +1347,11 @@ export class GeminiLive {
   private finishDrainingSocket(ws: WebSocket, closeSocket: boolean): void {
     const t = this.draining.get(ws);
     if (t !== undefined) clearTimeout(t);
-    this.draining.delete(ws);
     ws.onclose = null;
     ws.onmessage = null;
     ws.onerror = null;
     this.promoteUnfinalized(ws, true);
+    this.draining.delete(ws);
     this.flushSocketUsage(ws, true);
     this.socketState.delete(ws);
     if (!this.hasDrainingUnfinalized()) {
