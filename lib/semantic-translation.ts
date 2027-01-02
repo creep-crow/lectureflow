@@ -980,6 +980,8 @@ const SOURCE_NUMERIC_START_RE =
 const ARABIC_FRACTION_START_RE =
   /^((?:(?:负|負|零下)\s*)?(?:[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+))[/／]((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)(?!\.\d)(?![/／]\d)(?![a-zA-Z]*[_\d])/;
 
+const CN_FRACTION_START_RE = new RegExp(`^${CN_FRACTION_RE.source}`);
+
 const ARABIC_START_RE = new RegExp(
   `^((?:负|負|零下)\\s*)?(?:[+-])?(?:(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?`,
 );
@@ -2029,6 +2031,44 @@ function matchRangeUpperUnit(afterConn: string): RangeUpperMatch | null {
     }
     return null;
   }
+  const cnFracMatch = CN_FRACTION_START_RE.exec(afterConn);
+  if (cnFracMatch) {
+    const denom = parseArabicOrChineseToken(cnFracMatch[2]);
+    if (denom !== null && denom !== 0) {
+      const rawNumer = cnFracMatch[3];
+      const tailFromLastChar = afterConn.slice(cnFracMatch[0].length - 1);
+      if (
+        CN_METRIC_UNIT_START_RE.test(tailFromLastChar) &&
+        rawNumer.length > 1
+      ) {
+        const prefixNumer = parseArabicOrChineseToken(rawNumer.slice(0, -1));
+        if (prefixNumer !== null && Number.isFinite(prefixNumer / denom)) {
+          const unitFromLast = matchZhUnitAtStart(tailFromLastChar);
+          if (unitFromLast) {
+            return {
+              unit: unitFromLast.spec,
+              cnMetricPrefixBase: getCnMetricPrefixBase(
+                unitFromLast.spec,
+                tailFromLastChar,
+              ),
+            };
+          }
+        }
+      }
+      const numer = parseArabicOrChineseToken(rawNumer);
+      if (numer !== null && Number.isFinite(numer / denom)) {
+        const afterNext = afterConn.slice(cnFracMatch[0].length);
+        const direct = matchZhUnitAtStart(afterNext);
+        if (direct) {
+          return {
+            unit: direct.spec,
+            cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+          };
+        }
+      }
+    }
+    return null;
+  }
   const arabicMatch = ARABIC_START_RE.exec(afterConn);
   if (arabicMatch) {
     const upperBase = parseSignedArabicValue(arabicMatch[0]) ?? undefined;
@@ -2318,6 +2358,78 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   if (fractionConsumedSpans.length > 0) {
     const chars = remaining.split("");
     for (const [start, end] of fractionConsumedSpans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        chars[i] = " ";
+      }
+    }
+    remaining = chars.join("");
+  }
+
+  // 5c. Chinese verbal fractions followed by a unit (e.g. 四分之一毫克 -> 0.25 mg, 千分之一克 -> 0.001 g)
+  const cnFractionConsumedSpans: Array<[number, number]> = [];
+  for (const match of remaining.matchAll(CN_FRACTION_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const sign = match[1] ? -1 : 1;
+    const denom = parseArabicOrChineseToken(match[2]);
+    const rawNumer = match[3];
+    const afterFrac = index + full.length;
+    if (denom === null || denom === 0) {
+      if (denom === 0) {
+        cnFractionConsumedSpans.push([index, afterFrac]);
+      }
+      continue;
+    }
+    const tailFromLastChar = remaining.slice(afterFrac - 1);
+    if (
+      CN_METRIC_UNIT_START_RE.test(tailFromLastChar) &&
+      rawNumer.length > 1
+    ) {
+      const prefixNumer = parseArabicOrChineseToken(rawNumer.slice(0, -1));
+      const unitFromLast = matchZhUnitAtStart(tailFromLastChar);
+      if (prefixNumer !== null && unitFromLast) {
+        const quotient = (sign * prefixNumer) / denom;
+        if (Number.isFinite(quotient)) {
+          pairs.push({ value: quotient, unit: unitFromLast.spec });
+          cnFractionConsumedSpans.push([
+            index,
+            afterFrac - 1 + unitFromLast.matchedLength,
+          ]);
+          continue;
+        }
+      }
+    }
+    const numer = parseArabicOrChineseToken(rawNumer);
+    if (numer === null) {
+      continue;
+    }
+    const quotient = (sign * numer) / denom;
+    if (!Number.isFinite(quotient)) {
+      cnFractionConsumedSpans.push([index, afterFrac]);
+      continue;
+    }
+    const tail = remaining.slice(afterFrac);
+    const directUnit = matchZhUnitAtStart(tail);
+    if (directUnit) {
+      pairs.push({ value: quotient, unit: directUnit.spec });
+      cnFractionConsumedSpans.push([
+        index,
+        afterFrac + directUnit.matchedLength,
+      ]);
+    } else {
+      const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+      if (rangeMatch) {
+        const upper = matchRangeUpperUnit(tail.slice(rangeMatch[0].length));
+        if (upper?.unit) {
+          pairs.push({ value: quotient, unit: upper.unit });
+        }
+      }
+      cnFractionConsumedSpans.push([index, afterFrac]);
+    }
+  }
+  if (cnFractionConsumedSpans.length > 0) {
+    const chars = remaining.split("");
+    for (const [start, end] of cnFractionConsumedSpans) {
       for (let i = start; i < end && i < chars.length; i++) {
         chars[i] = " ";
       }
