@@ -35,6 +35,9 @@ const MIN_OVERLAP_WORDS = 2;
 
 type WordToken = { norm: string; start: number };
 
+const LEADING_OUTER_PUNCT_RE = /^(?:(?!!=)[^\p{L}\p{N}+\-±%=<>≤≥≠])+/u;
+const TRAILING_OUTER_PUNCT_RE = /[^\p{L}\p{N}+\-±%=<>≤≥≠]+$/u;
+
 function tokenizeWords(text: string): WordToken[] {
   const tokens: WordToken[] = [];
   const re = /\S+/g;
@@ -42,7 +45,9 @@ function tokenizeWords(text: string): WordToken[] {
   while ((match = re.exec(text)) !== null) {
     const norm = match[0]
       .toLowerCase()
-      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+      .replace(/\u2212/g, "-")
+      .replace(LEADING_OUTER_PUNCT_RE, "")
+      .replace(TRAILING_OUTER_PUNCT_RE, "");
     if (norm) tokens.push({ norm, start: match.index });
   }
   return tokens;
