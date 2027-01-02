@@ -3342,5 +3342,156 @@ test("Fidelity check refines STEM negation compounds, 毋, chemical NO, not only
   }
 });
 
+test("Fidelity check propagates shared trailing units across Chinese scientific notation and bare power-of-10 ranges while guarding mismatches and scale leakage", () => {
+  const validScientificRangeCases = [
+    // Bare powers of 10 (ASCII ^)
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为 10^-3 到 10^-2 mg/L。",
+    },
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为 10^-3 到 10^-2 毫克每升。",
+    },
+    {
+      english: "The frequency spans 10^2 to 10^4 Hz.",
+      chinese: "频率范围为 10^2 至 10^4 Hz。",
+    },
+    {
+      english: "The distance is 10^3 to 10^5 m.",
+      chinese: "距离为 10^3 - 10^5 米。",
+    },
+    // Unicode superscript powers of 10
+    {
+      english: "The concentration ranges from 10⁻³ to 10⁻² mg/L.",
+      chinese: "浓度范围为 10⁻³ 到 10⁻² mg/L。",
+    },
+    {
+      english: "The frequency spans 10² to 10⁴ Hz.",
+      chinese: "频率范围为 10² 至 10⁴ 赫兹。",
+    },
+    // Mantissa scientific notation ranges
+    {
+      english: "The wavelength is 1.5 × 10^3 to 2.5 × 10^3 m.",
+      chinese: "波长为 1.5 × 10^3 到 2.5 × 10^3 米。",
+    },
+    {
+      english: "The pulse lasts 1.5 × 10⁻³ to 3.0 × 10⁻³ s.",
+      chinese: "脉冲持续 1.5 × 10⁻³ 至 3.0 × 10⁻³ 秒。",
+    },
+    {
+      english: "The distance is 10^3 to 2.5 × 10^3 m.",
+      chinese: "距离是 10^3 到 2.5 × 10^3 米。",
+    },
+    // Spoken Chinese scientific and bare power-of-10 ranges
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为十的负三次方到十的负二次方毫克每升。",
+    },
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为10的负3次方到10的负2次方毫克每升。",
+    },
+    {
+      english: "The wavelength is 1.5 × 10^3 to 2.5 × 10^3 m.",
+      chinese: "波长为1.5乘以10的3次方到2.5乘以10的3次方米。",
+    },
+    {
+      english: "The wavelength is 1.5 × 10^3 to 2.5 × 10^3 m.",
+      chinese: "波长为一点五乘以十的三次方到二点五乘以十的三次方米。",
+    },
+    // Mixed Arabic / Chinese numeral / fraction lower bound to scientific upper bound
+    {
+      english: "The distance ranges from 1 to 10^3 m.",
+      chinese: "距离范围为 1 到 10^3 米。",
+    },
+    {
+      english: "The distance ranges from 1 to 10^3 m.",
+      chinese: "距离范围为一到十的三次方米。",
+    },
+    {
+      english: "The distance ranges from 1/2 to 10^3 m.",
+      chinese: "距离范围为 1/2 到 10^3 米。",
+    },
+    // Scientific lower bound to plain Arabic upper bound
+    {
+      english: "The distance ranges from 10^2 to 500 m.",
+      chinese: "距离范围为 10^2 到 500 米。",
+    },
+  ];
+
+  for (let i = 0; i < validScientificRangeCases.length; i++) {
+    const { english, chinese } = validScientificRangeCases[i];
+    assert.deepEqual(
+      checkTranslationFidelity(
+        [{ id: `sci-range-ok-${i}`, text: english }],
+        [{ ids: [`sci-range-ok-${i}`], translation: chinese }],
+      ),
+      [],
+      `expected scientific range case to pass: "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Unit-mismatch guards: wrong trailing unit on scientific ranges must still fail unit_mismatch
+  const wrongUnitSciRangeCases = [
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为 10^-3 到 10^-2 米。",
+    },
+    {
+      english: "The wavelength is 1.5 × 10^3 to 2.5 × 10^3 m.",
+      chinese: "波长为 1.5 × 10^3 到 2.5 × 10^3 秒。",
+    },
+    {
+      english: "The concentration ranges from 10^-3 to 10^-2 mg/L.",
+      chinese: "浓度范围为十的负三次方到十的负二次方秒。",
+    },
+    {
+      english: "The distance ranges from 1 to 10^3 m.",
+      chinese: "距离范围为 1 到 10^3 秒。",
+    },
+  ];
+
+  for (let i = 0; i < wrongUnitSciRangeCases.length; i++) {
+    const { english, chinese } = wrongUnitSciRangeCases[i];
+    const issues = checkTranslationFidelity(
+      [{ id: `sci-range-unit-bad-${i}`, text: english }],
+      [{ ids: [`sci-range-unit-bad-${i}`], translation: chinese }],
+    );
+    assert.ok(
+      issues.some((issue) => issue.code === "unit_mismatch"),
+      `expected unit_mismatch for "${english}" -> "${chinese}"`,
+    );
+  }
+
+  // Scale non-propagation guard: 1 in "1 到 10^3 米" must remain 1 m, NOT be scaled to 1000 m
+  const noScaleLeakIssues = checkTranslationFidelity(
+    [{ id: "sci-range-no-scale", text: "The distance ranges from 1000 to 10^4 m." }],
+    [{ ids: ["sci-range-no-scale"], translation: "距离范围为 1 到 10^4 米。" }],
+  );
+  assert.ok(
+    noScaleLeakIssues.some((issue) => issue.code === "missing_numeric_token"),
+    'lower bound 1 in "1 到 10^4 米" must not be scaled to 1000',
+  );
+  assert.ok(
+    noScaleLeakIssues.some((issue) => issue.code === "unit_mismatch"),
+    'lower bound 1 in "1 到 10^4 米" must not satisfy 1000 m',
+  );
+
+  // Overlap guard: 10^3 inside "1.5 × 10^3 到 2.5 × 10^3 米" must not be extracted separately as 10^3 m
+  const noDoubleExtractIssues = checkTranslationFidelity(
+    [{ id: "sci-range-no-overlap", text: "The values are 10^3 m and 2.5 × 10^3 m." }],
+    [{ ids: ["sci-range-no-overlap"], translation: "值为 1.5 × 10^3 到 2.5 × 10^3 米。" }],
+  );
+  assert.ok(
+    noDoubleExtractIssues.some((issue) => issue.code === "missing_numeric_token"),
+    '10^3 inside "1.5 × 10^3" must not be extracted separately as 10^3',
+  );
+  assert.ok(
+    noDoubleExtractIssues.some((issue) => issue.code === "unit_mismatch"),
+    '10^3 inside "1.5 × 10^3" must not satisfy 10^3 m',
+  );
+});
+
 
 
