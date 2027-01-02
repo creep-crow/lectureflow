@@ -2755,3 +2755,123 @@ test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep r
     ["m-2", "m-3"],
   );
 });
+
+test("isTransientSpeakerPatchError preserves pending speaker edits on 401/408/429/0/5xx and auth recovery errors while permanent 4xx still reverts", async () => {
+  const [hookSrc, clientSrc, typesSrc, pollingSrc, abortSrc, semanticSrc] =
+    await Promise.all([
+      readFile(path.join(root, "hooks/use-classroom.ts"), "utf8"),
+      readFile(path.join(root, "lib/classroom-client.ts"), "utf8"),
+      readFile(path.join(root, "lib/classroom-types.ts"), "utf8"),
+      readFile(path.join(root, "lib/classroom-polling.ts"), "utf8"),
+      readFile(path.join(root, "lib/abortable-sleep.ts"), "utf8"),
+      readFile(path.join(root, "lib/semantic-translation.ts"), "utf8"),
+    ]);
+
+  const typesUrl = transpileToDataUrl(typesSrc);
+  const pollingUrl = transpileToDataUrl(pollingSrc);
+  const abortUrl = transpileToDataUrl(abortSrc);
+  const semanticUrl = transpileToDataUrl(semanticSrc);
+  const clientUrl = transpileToDataUrl(clientSrc, {
+    "./abortable-sleep": abortUrl,
+    "./classroom-types": typesUrl,
+    "./classroom-polling": pollingUrl,
+    "./semantic-translation": semanticUrl,
+  });
+
+  const fnMatch = hookSrc.match(
+    /export function isTransientSpeakerPatchError\([\s\S]*?\n\}/,
+  );
+  assert.ok(
+    fnMatch,
+    "isTransientSpeakerPatchError must be exported from hooks/use-classroom.ts",
+  );
+  const helperUrl = transpileToDataUrl(
+    `import { isAuthRecoveryError, toRecoveryError } from "./classroom-client";\n${fnMatch[0]}`,
+    { "./classroom-client": clientUrl },
+  );
+  const [{ ApiError }, { isTransientSpeakerPatchError }] = await Promise.all([
+    import(clientUrl),
+    import(helperUrl),
+  ]);
+
+  // Transient / recoverable errors must preserve pending speaker edits
+  for (const status of [0, 401, 408, 429, 500, 502, 503, 504]) {
+    assert.equal(
+      isTransientSpeakerPatchError(new ApiError(status, `HTTP ${status}`)),
+      true,
+      `ApiError(${status}) must be treated as transient`,
+    );
+    assert.equal(
+      isTransientSpeakerPatchError({ status }),
+      true,
+      `plain error with status ${status} must be treated as transient`,
+    );
+  }
+
+  // Non-numeric / network / missing status errors are transient
+  assert.equal(isTransientSpeakerPatchError(new TypeError("Failed to fetch")), true);
+  assert.equal(isTransientSpeakerPatchError(new Error("Network offline")), true);
+  assert.equal(isTransientSpeakerPatchError({ status: Number.NaN }), true);
+  assert.equal(isTransientSpeakerPatchError(null), true);
+  assert.equal(isTransientSpeakerPatchError(undefined), true);
+
+  // Auth recovery error codes are transient even if paired with non-401 status
+  for (const code of [
+    "LOCAL_SESSION_EXPIRED",
+    "UNAUTHORIZED",
+    "AUTH_REQUIRED",
+    "SESSION_EXPIRED",
+  ]) {
+    assert.equal(
+      isTransientSpeakerPatchError(new ApiError(403, "Auth expired", { code })),
+      true,
+      `auth recovery code ${code} must be treated as transient`,
+    );
+  }
+
+  // Permanent 4xx errors must NOT be transient so they clear pending edits and revert UI
+  for (const status of [400, 403, 404, 409, 422]) {
+    assert.equal(
+      isTransientSpeakerPatchError(new ApiError(status, `HTTP ${status}`)),
+      false,
+      `ApiError(${status}) must be treated as permanent`,
+    );
+    assert.equal(
+      isTransientSpeakerPatchError({ status }),
+      false,
+      `plain error with status ${status} must be treated as permanent`,
+    );
+  }
+
+  // Verify applySpeakerPatch delegates to isTransientSpeakerPatchError before clearing/reverting
+  const applyIdx = hookSrc.indexOf("const applySpeakerPatch = useCallback(");
+  const launchIdx = hookSrc.indexOf("const launchSpeakerPatch = useCallback(");
+  assert.ok(applyIdx !== -1 && launchIdx > applyIdx);
+  const applySlice = hookSrc.slice(applyIdx, launchIdx);
+  const catchIdx = applySlice.indexOf("} catch (e) {");
+  assert.ok(catchIdx !== -1);
+  const catchSlice = applySlice.slice(catchIdx);
+  assert.match(catchSlice, /if \(isTransientSpeakerPatchError\(e\)\)/);
+  assert.ok(
+    catchSlice.indexOf("isTransientSpeakerPatchError(e)") <
+      catchSlice.indexOf("clearPendingIfMatchingToken()"),
+    "transient check must run before clearPendingIfMatchingToken()",
+  );
+  assert.match(catchSlice, /confirmedSpeakerBySegRef\.current\.has\(segKey\)/);
+  assert.match(catchSlice, /if \(status === 409\) \{\s*void refreshSegmentsForConflict\(anchorId\)/);
+
+  // Verify reauthenticate() flushes pending speaker assignments after setError("")
+  const reauthIdx = hookSrc.indexOf("async function reauthenticate(");
+  const retrySyncIdx = hookSrc.indexOf("const retrySync = async () => {");
+  assert.ok(reauthIdx !== -1 && retrySyncIdx > reauthIdx);
+  const reauthSlice = hookSrc.slice(reauthIdx, retrySyncIdx);
+  assert.match(reauthSlice, /void flush\(\);/);
+  assert.match(reauthSlice, /void flushPendingSpeakerAssignmentsRef\.current\(\);/);
+  assert.match(reauthSlice, /void retryPendingNotes\(\);/);
+  assert.ok(
+    reauthSlice.indexOf('setError("")') <
+      reauthSlice.indexOf("void flushPendingSpeakerAssignmentsRef.current();"),
+    "flushPendingSpeakerAssignmentsRef.current() must run after setError('') in reauthenticate()",
+  );
+});
+

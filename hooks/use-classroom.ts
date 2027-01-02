@@ -143,6 +143,21 @@ export function maxSegmentOffset(
   }
   return maxOffset;
 }
+export function isTransientSpeakerPatchError(error: unknown): boolean {
+  if (isAuthRecoveryError(toRecoveryError(error))) {
+    return true;
+  }
+  const status = (error as { status?: unknown } | null | undefined)?.status;
+  return (
+    typeof status !== "number" ||
+    !Number.isFinite(status) ||
+    status === 0 ||
+    status === 401 ||
+    status === 408 ||
+    status === 429 ||
+    status >= 500
+  );
+}
 export type Settings = {
   geminiKey: string;
   deepseekKey: string;
@@ -3131,6 +3146,7 @@ export function useClassroom() {
         }
       }
       void flush();
+      void flushPendingSpeakerAssignmentsRef.current();
       void retryPendingNotes();
       return true;
     } finally {
@@ -4118,9 +4134,7 @@ export function useClassroom() {
         return true;
       } catch (e) {
         const status = (e as { status?: unknown } | null | undefined)?.status;
-        const isTransient =
-          typeof status !== "number" || status === 0 || status >= 500;
-        if (isTransient) {
+        if (isTransientSpeakerPatchError(e)) {
           report(e);
           return false;
         }
