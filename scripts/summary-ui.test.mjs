@@ -795,6 +795,10 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ['"@/components/connection-settings"', JSON.stringify(connectionSettingsShimUrl)],
         ['"@/components/copy-transcript-button"', JSON.stringify(copyTranscriptShimUrl)],
         ['"@/components/inline-title-rename"', JSON.stringify(inlineTitleRenameShimUrl)],
+        [
+          '"@/components/classroom-metadata-controls"',
+          JSON.stringify(asModule("export function ClassroomMetadataControls() { return null; }")),
+        ],
         ['"@/components/mcp-summary-dialog"', JSON.stringify(mcpDialogShimUrl)],
         ['"@/components/notes-editor"', JSON.stringify(notesEditorShimUrl)],
         ['"@/components/recovery-banner"', JSON.stringify(recoveryBannerShimUrl)],
@@ -813,6 +817,14 @@ test("archived record view blocks summary generation when notes.flush() returns 
         ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-notes-autosave"', JSON.stringify(notesHookShimUrl)],
+        [
+          '"@/hooks/use-folder-catalog"',
+          JSON.stringify(
+            asModule(
+              'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+            ),
+          ),
+        ],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
         [
           '"@/hooks/use-classroom-chat"',
@@ -1247,6 +1259,14 @@ test("live classroom view blocks summary generation when flushNotes() returns fa
         ],
         ['"@/components/transcript-search-bar"', JSON.stringify(transcriptSearchBarShimUrl)],
         ['"@/hooks/use-classroom-summary"', JSON.stringify(useClassroomSummaryUrl)],
+        [
+          '"@/hooks/use-folder-catalog"',
+          JSON.stringify(
+            asModule(
+              'export function useFolderCatalog() { return { status: "ready", folders: [], unfiledCount: 0, availableTags: [], error: null, loading: false, ready: true, retry() {}, refresh() {} }; }',
+            ),
+          ),
+        ],
         [
           '"@/hooks/use-classroom-chat"',
           JSON.stringify(

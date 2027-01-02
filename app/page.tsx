@@ -85,10 +85,10 @@ import {
 } from "@/lib/transcript-announcement";
 import { guardClassroomLeave } from "@/lib/navigation-guard";
 import { useClassroom } from "@/hooks/use-classroom";
-import type { Classroom, Folder, Segment } from "@/lib/classroom-types";
+import { useFolderCatalog } from "@/hooks/use-folder-catalog";
+import type { Classroom, Segment } from "@/lib/classroom-types";
 import { useWebMcp } from "@/hooks/use-webmcp";
 import {
-  api,
   downloadClassroom,
   isAuthRecoveryError,
   isCompleteDurableBackupOptions,
@@ -124,7 +124,6 @@ export default function Home() {
       markBackupExported?: () => void;
     }>({ sessionKey: null, data: null }),
     [newOpen, setNewOpen] = useState(false),
-    [folders, setFolders] = useState<Folder[]>([]),
     [newFolderId, setNewFolderId] = useState(""),
     [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [activeTab, setActiveTab] = useState("summary"),
@@ -739,14 +738,12 @@ export default function Home() {
     );
     return { groups, unfiled };
   }, [c.classrooms]);
+  const folderCatalog = useFolderCatalog({ enabled: newOpen });
   function openNewClassroom() {
     if (hasActiveEdit()) {
       c.setError(segmentEditGuardMessage);
       return;
     }
-    void api<{ folders: Folder[] }>("/api/folders")
-      .then((res) => setFolders(res.folders))
-      .catch(() => {});
     setNewOpen(true);
   }
   async function create() {
@@ -2111,22 +2108,41 @@ export default function Home() {
                 onChange={(e) => setTitle(e.target.value)}
               />
             </label>
-            {folders.length > 0 && (
+            {(folderCatalog.error ||
+              folderCatalog.loading ||
+              folderCatalog.folders.length > 0) && (
               <label className="field">
                 所属课程（可选）
                 <select
                   className="field-select"
-                  value={newFolderId}
+                  value={folderCatalog.ready ? newFolderId : ""}
                   onChange={(e) => setNewFolderId(e.target.value)}
+                  disabled={!folderCatalog.ready}
                 >
-                  <option value="">未归类</option>
-                  {folders.map((folder) => (
+                  <option value="">
+                    {folderCatalog.ready
+                      ? "未归类"
+                      : folderCatalog.error
+                        ? "课程列表加载失败"
+                        : "加载课程中..."}
+                  </option>
+                  {folderCatalog.folders.map((folder) => (
                     <option key={folder.id} value={folder.id}>
                       {folder.name}
                     </option>
                   ))}
                 </select>
               </label>
+            )}
+            {folderCatalog.error && (
+              <RecoveryBanner
+                error={folderCatalog.error}
+                className="dialog-error-banner"
+                reconnectHref="/signin-with-chatgpt?return_to=%2F"
+                retryLabel={folderCatalog.loading ? "重试中…" : "重试"}
+                retryDisabled={folderCatalog.loading}
+                onRetry={folderCatalog.retry}
+              />
             )}
             <button
               className="primary-btn create-btn"

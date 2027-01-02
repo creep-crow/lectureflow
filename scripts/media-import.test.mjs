@@ -13192,6 +13192,22 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
     }
   `);
 
+  const recordsFolderCatalogStubUrl = asModule(`
+    export function useFolderCatalog() {
+      return {
+        status: "ready",
+        folders: [],
+        unfiledCount: 0,
+        availableTags: [],
+        error: null,
+        loading: false,
+        ready: true,
+        retry() {},
+        refresh() {},
+      };
+    }
+  `);
+
   let recordsCode = await compileTsx("../app/records/page.tsx");
   recordsCode = recordsCode
     .replaceAll('from "react/jsx-runtime"', `from ${JSON.stringify(jsxRuntimeStubUrl)}`)
@@ -13210,6 +13226,7 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
     .replaceAll('from "@/lib/classroom-types"', `from ${JSON.stringify(topTypesUrl)}`)
     .replaceAll('from "@/lib/transcript-search"', `from ${JSON.stringify(recordsSearchStubUrl)}`)
     .replaceAll('from "@/hooks/use-classroom"', `from ${JSON.stringify(recordsUseClassroomStubUrl)}`)
+    .replaceAll('from "@/hooks/use-folder-catalog"', `from ${JSON.stringify(recordsFolderCatalogStubUrl)}`)
     .replaceAll('from "@/lib/connection-preferences"', `from ${JSON.stringify(recordsPrefsStubUrl)}`)
     .replaceAll('from "@/lib/records-media-import"', `from ${JSON.stringify(recordsImportMockUrl)}`)
     .replaceAll('from "@/lib/audio-store"', `from ${JSON.stringify(recordsAudioStoreStubUrl)}`)
