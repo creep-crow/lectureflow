@@ -2536,6 +2536,123 @@ test("trimTurnOverlap trims multi-speaker overlaps sequentially, preserves singl
     ),
     [],
   );
+
+  // 8. Rejects partial prefix trim against a non-tail previous turn (preserves genuine speech)
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Do not exceed 0.25 mg." },
+        { speaker: "speaker_2", text: "Confirmed on chart." },
+      ],
+      [
+        { speaker: "speaker_1", text: "0.25 mg is the daily limit." },
+      ],
+      "Do not exceed 0.25 mg. Confirmed on chart.",
+    ),
+    [{ speaker: "speaker_1", text: "0.25 mg is the daily limit." }],
+  );
+
+  // 9. Rejects alignment when a partial match occurs on a non-tail turn mid-alignment
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Check the protocol." },
+        { speaker: "speaker_2", text: "Do not exceed 0.25 mg." },
+        { speaker: "speaker_1", text: "Are you sure?" },
+      ],
+      [
+        { speaker: "speaker_1", text: "the protocol." },
+        { speaker: "speaker_2", text: "0.25 mg is the cap." },
+      ],
+      "Check the protocol. Do not exceed 0.25 mg. Are you sure?",
+    ),
+    [
+      { speaker: "speaker_1", text: "the protocol." },
+      { speaker: "speaker_2", text: "0.25 mg is the cap." },
+    ],
+  );
+
+  // 10. One-word turn at the start of a multi-turn overlap is corroborated by following turn
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "No." },
+        { speaker: "speaker_2", text: "Check the chart before dosing." },
+      ],
+      [
+        { speaker: "speaker_1", text: "No." },
+        { speaker: "speaker_2", text: "Check the chart before dosing. Then record it." },
+      ],
+      "No. Check the chart before dosing.",
+    ),
+    [{ speaker: "speaker_2", text: "Then record it." }],
+  );
+
+  // 11. One-word turn in the middle of a multi-turn overlap does not abort sequential trimming
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Verify the label." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Then start infusion" },
+      ],
+      [
+        { speaker: "speaker_1", text: "the label." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Then start infusion slowly." },
+        { speaker: "speaker_2", text: "Done." },
+      ],
+      "Verify the label. Right. Then start infusion",
+    ),
+    [
+      { speaker: "speaker_1", text: "slowly." },
+      { speaker: "speaker_2", text: "Done." },
+    ],
+  );
+
+  // 12. Two consecutive one-word turns reach MIN_OVERLAP_WORDS (2) and trim cleanly
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "No." },
+        { speaker: "speaker_2", text: "Right." },
+      ],
+      [
+        { speaker: "speaker_1", text: "No." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Let us proceed." },
+      ],
+      "No. Right.",
+    ),
+    [{ speaker: "speaker_1", text: "Let us proceed." }],
+  );
+
+  // 13. Uncorroborated single-word turn (total matchedWords === 1) is not trimmed
+  assert.deepEqual(
+    trimTurnOverlap(
+      [
+        { speaker: "speaker_1", text: "Are you ready?" },
+        { speaker: "speaker_2", text: "No." },
+      ],
+      [
+        { speaker: "speaker_2", text: "No." },
+        { speaker: "speaker_1", text: "Wait for the signal." },
+      ],
+      "Are you ready? No.",
+    ),
+    [
+      { speaker: "speaker_2", text: "No." },
+      { speaker: "speaker_1", text: "Wait for the signal." },
+    ],
+  );
+  assert.deepEqual(
+    trimTurnOverlap(
+      [{ speaker: "speaker_1", text: "Hello world." }],
+      [{ speaker: "speaker_1", text: "World is ready." }],
+      "Hello world.",
+    ),
+    [{ speaker: "speaker_1", text: "World is ready." }],
+  );
 });
 
 test("GeminiChunks and transcribeMediaChunks trim multi-speaker overlaps, keep refinementWindow contiguous, handle relabel fallback, and reset on silence", async () => {

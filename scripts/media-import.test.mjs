@@ -453,6 +453,90 @@ test("transcribeMediaChunks deduplicates overlap, passes prior context, retries 
   assert.equal(authCalls, 1);
 });
 
+test("transcribeMediaChunks anchors partial trims to the tail turn and deduplicates one-word overlap turns", async () => {
+  const pcm = new Uint8Array(60 * IMPORT_BYTES_PER_SECOND);
+  const chunks = slicePcmIntoChunks(pcm);
+  assert.ok(chunks.length >= 4);
+  const testChunks = chunks.slice(0, 4);
+
+  const responses = [
+    {
+      text: "Please administer 0.25 mg. Confirmed on chart.",
+      turns: [
+        { speaker: "speaker_1", text: "Please administer 0.25 mg." },
+        { speaker: "speaker_2", text: "Confirmed on chart." },
+      ],
+    },
+    {
+      // Starts with "0.25 mg" matching non-tail speaker_1 turn from chunk 1;
+      // must NOT trim "0.25 mg". Ends with a one-word turn + multi-word turn.
+      text: "0.25 mg is the cap. No. Do not exceed that limit.",
+      turns: [
+        { speaker: "speaker_1", text: "0.25 mg is the cap." },
+        { speaker: "speaker_2", text: "No." },
+        { speaker: "speaker_1", text: "Do not exceed that limit." },
+      ],
+    },
+    {
+      // Overlap starts with one-word turn "No." corroborated by speaker_1's turn;
+      // must deduplicate without duplicating "No. Do not exceed that limit."
+      text: "No. Do not exceed that limit. Check the monitor. Right. Keep watching",
+      turns: [
+        { speaker: "speaker_2", text: "No." },
+        { speaker: "speaker_1", text: "Do not exceed that limit. Check the monitor." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Keep watching" },
+      ],
+    },
+    {
+      // Overlap contains one-word turn "Right." in the middle of a three-turn window.
+      text: "the monitor. Right. Keep watching the patient.",
+      turns: [
+        { speaker: "speaker_1", text: "the monitor." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Keep watching the patient." },
+      ],
+    },
+  ];
+
+  let callIndex = 0;
+  const emitted = [];
+
+  const summary = await transcribeMediaChunks({
+    chunks: testChunks,
+    transcribe: async () => responses[callIndex++],
+    onChunkTranscript: (result) => {
+      emitted.push(result);
+    },
+  });
+
+  assert.equal(summary.cancelled, false);
+  assert.equal(summary.completedChunks, 4);
+  assert.equal(summary.emittedCount, 4);
+  assert.deepEqual(
+    emitted.map((e) => e.turns),
+    [
+      [
+        { speaker: "speaker_1", text: "Please administer 0.25 mg." },
+        { speaker: "speaker_2", text: "Confirmed on chart." },
+      ],
+      [
+        { speaker: "speaker_1", text: "0.25 mg is the cap." },
+        { speaker: "speaker_2", text: "No." },
+        { speaker: "speaker_1", text: "Do not exceed that limit." },
+      ],
+      [
+        { speaker: "speaker_1", text: "Check the monitor." },
+        { speaker: "speaker_2", text: "Right." },
+        { speaker: "speaker_1", text: "Keep watching" },
+      ],
+      [
+        { speaker: "speaker_1", text: "the patient." },
+      ],
+    ],
+  );
+});
+
 async function loadRecordsMediaImport(options = {}) {
   const typesUrl = asModule(await compile("../lib/classroom-types.ts"));
   const pollingUrl = asModule(await compile("../lib/classroom-polling.ts"));

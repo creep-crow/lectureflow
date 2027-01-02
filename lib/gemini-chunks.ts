@@ -130,21 +130,31 @@ function normalizeWord(token: string): string {
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
 }
 
-export function trimOverlap(
+type OverlapMatch = {
+  matchedWords: number;
+  trimmed: string;
+};
+
+function matchOverlap(
   previous: string,
   current: string,
   options?: { minOverlapWords?: number },
-): string {
+): OverlapMatch {
+  const trimmedCurrent = current.trim();
   const prevTokens = previous.trim().split(/\s+/).filter(Boolean);
-  const currTokens = current.trim().split(/\s+/).filter(Boolean);
-  if (!prevTokens.length || !currTokens.length) return current.trim();
+  const currTokens = trimmedCurrent.split(/\s+/).filter(Boolean);
+  if (!prevTokens.length || !currTokens.length) {
+    return { matchedWords: 0, trimmed: trimmedCurrent };
+  }
   const minLen = Math.max(1, options?.minOverlapWords ?? MIN_OVERLAP_WORDS);
   const maxLen = Math.min(
     prevTokens.length,
     currTokens.length,
     MAX_OVERLAP_WORDS,
   );
-  if (maxLen < minLen) return current.trim();
+  if (maxLen < minLen) {
+    return { matchedWords: 0, trimmed: trimmedCurrent };
+  }
   for (let k = maxLen; k >= minLen; k--) {
     let match = true;
     let hasWordToken = false;
@@ -160,10 +170,18 @@ export function trimOverlap(
       }
     }
     if (match && hasWordToken) {
-      return currTokens.slice(k).join(" ");
+      return { matchedWords: k, trimmed: currTokens.slice(k).join(" ") };
     }
   }
-  return current.trim();
+  return { matchedWords: 0, trimmed: trimmedCurrent };
+}
+
+export function trimOverlap(
+  previous: string,
+  current: string,
+  options?: { minOverlapWords?: number },
+): string {
+  return matchOverlap(previous, current, options).trimmed;
 }
 
 function speakersCompatible(a?: string, b?: string): boolean {
@@ -194,32 +212,13 @@ export function trimTurnOverlap(
     }))
     .filter((turn) => turn.text.length > 0);
 
-  const firstTurn = normalizedCurrent[0];
-  let matchedPrevIdx = -1;
-  let firstTrimmed = firstTurn.text;
-  for (let i = normalizedPrevious.length - 1; i >= 0; i--) {
-    const prevTurn = normalizedPrevious[i];
-    if (!speakersCompatible(prevTurn.speaker, firstTurn.speaker)) continue;
-    const candidate = trimOverlap(prevTurn.text, firstTurn.text);
-    if (candidate !== firstTurn.text) {
-      matchedPrevIdx = i;
-      firstTrimmed = candidate;
-      break;
-    }
-  }
+  for (let startIdx = normalizedPrevious.length - 1; startIdx >= 0; startIdx--) {
+    let prevIdx = startIdx;
+    let currIdx = 0;
+    let totalMatchedWords = 0;
+    let rejected = false;
+    let partialTailResult: ChunkTranscriptTurn[] | null = null;
 
-  if (matchedPrevIdx !== -1) {
-    if (firstTrimmed) {
-      return [
-        {
-          ...(firstTurn.speaker ? { speaker: firstTurn.speaker } : {}),
-          text: firstTrimmed,
-        },
-        ...normalizedCurrent.slice(1),
-      ];
-    }
-    let prevIdx = matchedPrevIdx + 1;
-    let currIdx = 1;
     while (
       prevIdx < normalizedPrevious.length &&
       currIdx < normalizedCurrent.length
@@ -229,25 +228,37 @@ export function trimTurnOverlap(
       if (!speakersCompatible(prevTurn.speaker, currTurn.speaker)) {
         break;
       }
-      const trimmed = trimOverlap(prevTurn.text, currTurn.text);
-      if (trimmed === currTurn.text) {
+      const match = matchOverlap(prevTurn.text, currTurn.text, {
+        minOverlapWords: 1,
+      });
+      if (match.matchedWords === 0) {
         break;
       }
-      if (trimmed) {
-        return [
+      totalMatchedWords += match.matchedWords;
+      if (match.trimmed) {
+        if (prevIdx !== normalizedPrevious.length - 1) {
+          rejected = true;
+          break;
+        }
+        partialTailResult = [
           {
             ...(currTurn.speaker ? { speaker: currTurn.speaker } : {}),
-            text: trimmed,
+            text: match.trimmed,
           },
           ...normalizedCurrent.slice(currIdx + 1),
         ];
+        break;
       }
       prevIdx++;
       currIdx++;
     }
-    return normalizedCurrent.slice(currIdx);
+
+    if (!rejected && totalMatchedWords >= MIN_OVERLAP_WORDS) {
+      return partialTailResult ?? normalizedCurrent.slice(currIdx);
+    }
   }
 
+  const firstTurn = normalizedCurrent[0];
   if (previousTranscript.trim()) {
     const trimmed = trimOverlap(previousTranscript, firstTurn.text);
     if (!trimmed) {
