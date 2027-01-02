@@ -8242,3 +8242,404 @@ test("withSchemaFallbacks caches all four missing features on pre-0011 DB and re
     sqlite.close();
   }
 });
+
+test("searchClassroomsFts consolidates count, page, and snippets into one CTE in a single d1.batch roundtrip with full parity", async () => {
+  const store = await loadClassroomStore();
+  const queries = [];
+  const batches = [];
+  const sqlite = await createMigratedDb(
+    (sql, params) => queries.push({ sql, params }),
+    (batch) => batches.push(batch),
+  );
+  const owner = "fts-cte-owner";
+  const otherOwner = "fts-cte-other";
+
+  try {
+    const folderA = await store.createFolder(owner, "Algorithms");
+    const folderB = await store.createFolder(owner, "Systems");
+
+    // Seed 33 active classrooms matching "photon" (plus 1 non-matching, 1 other-owner, 2 trashed)
+    const roomIds = [];
+    for (let i = 0; i < 33; i++) {
+      const id = `fts-room-${String(i).padStart(2, "0")}`;
+      roomIds.push(id);
+      const createdAt = new Date(Date.UTC(2026, 2, 1, 0, i)).toISOString();
+      const folderId = i < 2 ? folderA.id : i === 2 ? folderB.id : null;
+      const tags = i === 0 ? ["quantum", "optics"] : i === 1 ? ["optics"] : [];
+      sqlite
+        .prepare(
+          "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, deleted_at, folder_id, tags) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+        )
+        .run(
+          id,
+          owner,
+          `Lecture ${i}: Photon Mechanics`,
+          createdAt,
+          i === 0 ? "Notes discussing photon interference patterns." : "",
+          folderId,
+          JSON.stringify(tags),
+        );
+      for (const tag of tags) {
+        sqlite
+          .prepare(
+            "INSERT INTO classroom_tags (owner, classroom_id, tag_lower, display_tag, is_active) VALUES (?, ?, ?, ?, 1)",
+          )
+          .run(owner, id, tag.toLowerCase(), tag);
+      }
+      sqlite
+        .prepare(
+          "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'title', ?, NULL, ?)",
+        )
+        .run(owner, id, id, `Lecture ${i}: Photon Mechanics`);
+    }
+
+    // Room 0 has hits across all 5 source types so we can verify match_count=5 and snippet priority
+    // (english -> chinese -> notes -> summary -> title, capped at 3)
+    sqlite
+      .prepare(
+        "INSERT INTO segments (id, classroom_id, owner, offset_ms, english, chinese, translation_group) VALUES (?, ?, ?, ?, ?, ?, '[]')",
+      )
+      .run(
+        "seg-fts-0",
+        "fts-room-00",
+        owner,
+        12500,
+        "A single photon carries quantized electromagnetic energy.",
+        "单个 photon 携带量子化的电磁能量。",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO analyses (id, classroom_id, owner, title, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "ana-fts-0",
+        "fts-room-00",
+        owner,
+        "Photon Summary",
+        "Summary of photon duality.",
+        "2026-03-01T01:00:00.000Z",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'notes', ?, NULL, ?)",
+      )
+      .run(
+        owner,
+        "fts-room-00",
+        "fts-room-00",
+        "Notes discussing photon interference patterns.",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'english', ?, ?, ?)",
+      )
+      .run(
+        owner,
+        "fts-room-00",
+        "seg-fts-0",
+        12500,
+        "A single photon carries quantized electromagnetic energy.",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'chinese', ?, ?, ?)",
+      )
+      .run(
+        owner,
+        "fts-room-00",
+        "seg-fts-0",
+        12500,
+        "单个 photon 携带量子化的电磁能量。",
+      );
+    sqlite
+      .prepare(
+        "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'summary', ?, NULL, ?)",
+      )
+      .run(
+        owner,
+        "fts-room-00",
+        "ana-fts-0",
+        "Photon Summary\nSummary of photon duality.",
+      );
+
+    // Other-owner classroom and 2 trashed classrooms matching "photon"
+    sqlite
+      .prepare(
+        "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, deleted_at) VALUES (?, ?, ?, ?, '', 0, NULL)",
+      )
+      .run("fts-other", otherOwner, "Other Photon Room", "2026-03-02T00:00:00.000Z");
+    sqlite
+      .prepare(
+        "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'title', ?, NULL, ?)",
+      )
+      .run(otherOwner, "fts-other", "fts-other", "Other Photon Room");
+
+    for (const [tid, deletedAt] of [
+      ["fts-trash-old", "2026-03-02T01:00:00.000Z"],
+      ["fts-trash-new", "2026-03-02T02:00:00.000Z"],
+    ]) {
+      sqlite
+        .prepare(
+          "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, deleted_at) VALUES (?, ?, ?, ?, '', 0, ?)",
+        )
+        .run(tid, owner, "Trashed Photon Lecture", "2026-03-01T00:00:00.000Z", deletedAt);
+      sqlite
+        .prepare(
+          "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'title', ?, NULL, ?)",
+        )
+        .run(owner, tid, tid, "Trashed Photon Lecture");
+    }
+
+    // 1. Page 1: verify single d1.batch, single SQL statement, single MATCH clause, and EXPLAIN QUERY PLAN
+    queries.length = 0;
+    batches.length = 0;
+    const page1 = await store.managedClassrooms(owner, false, "photon", 0, "all");
+    assert.equal(batches.length, 1, "Expected exactly 1 d1.batch roundtrip");
+    assert.equal(batches[0].length, 1, "Expected exactly 1 SQL statement in batch");
+    assert.equal(queries.length, 1, "Expected no standalone SQL queries outside batch");
+
+    const executedSql = batches[0][0].sql;
+    const matchClauses = executedSql.match(/classroom_search_fts\s+MATCH\s+\?/gi) ?? [];
+    assert.equal(
+      matchClauses.length,
+      1,
+      `Expected exactly 1 classroom_search_fts MATCH clause, got ${matchClauses.length}`,
+    );
+
+    const plan = sqlite
+      .prepare("EXPLAIN QUERY PLAN " + executedSql)
+      .all(...batches[0][0].params)
+      .map((r) => r.detail);
+    const ftsScans = plan.filter((line) =>
+      /SCAN classroom_search_fts VIRTUAL TABLE INDEX 0:M6/i.test(line),
+    );
+    assert.equal(
+      ftsScans.length,
+      1,
+      `Expected exactly 1 FTS5 virtual table scan in EXPLAIN QUERY PLAN:\n${plan.join("\n")}`,
+    );
+
+    assert.equal(page1.total, 33);
+    assert.equal(page1.classrooms.length, 30);
+    assert.equal(page1.nextOffset, 30);
+
+    // Room 0 has 5 hits (title + notes + english + chinese + summary), so it ranks #1
+    const topRoom = page1.classrooms[0];
+    assert.equal(topRoom.id, "fts-room-00");
+    assert.equal(topRoom.match_count, 5);
+    assert.equal(topRoom.segment_count, 1);
+    assert.equal(topRoom.analysis_count, 1);
+    assert.equal(
+      topRoom.excerpt,
+      "A single photon carries quantized electromagnetic energy.",
+    );
+    assert.equal(topRoom.folder_id, folderA.id);
+    assert.equal(topRoom.folder_name, "Algorithms");
+    assert.deepEqual(topRoom.tags, ["quantum", "optics"]);
+    assert.deepEqual(
+      topRoom.matches?.map((m) => m.source),
+      ["english", "chinese", "notes"],
+    );
+    assert.equal(topRoom.matches?.[0]?.offset_ms, 12500);
+    assert.equal(topRoom.matches?.[1]?.offset_ms, 12500);
+    assert.equal(topRoom.matches?.[2]?.offset_ms, null);
+
+    // 2. Page 2: remaining 3 classrooms with nextOffset=null
+    queries.length = 0;
+    batches.length = 0;
+    const page2 = await store.managedClassrooms(owner, false, "photon", 30, "all");
+    assert.equal(batches.length, 1);
+    assert.equal(queries.length, 1);
+    assert.equal(page2.total, 33);
+    assert.equal(page2.classrooms.length, 3);
+    assert.equal(page2.nextOffset, null);
+
+    // 3. Out-of-range offset preserves real total with empty classrooms and nextOffset=null
+    queries.length = 0;
+    batches.length = 0;
+    const outOfRange = await store.managedClassrooms(owner, false, "photon", 90, "all");
+    assert.equal(batches.length, 1);
+    assert.equal(queries.length, 1);
+    assert.equal(outOfRange.total, 33);
+    assert.deepEqual(outOfRange.classrooms, []);
+    assert.equal(outOfRange.nextOffset, null);
+
+    // 4. Zero-match query
+    const noMatch = await store.managedClassrooms(owner, false, "nonexistentterm", 0, "all");
+    assert.equal(noMatch.total, 0);
+    assert.deepEqual(noMatch.classrooms, []);
+    assert.equal(noMatch.nextOffset, null);
+
+    // 5. Trash view orders by deleted_at DESC
+    const trashRes = await store.managedClassrooms(owner, true, "photon", 0, "all");
+    assert.equal(trashRes.total, 2);
+    assert.deepEqual(
+      trashRes.classrooms.map((c) => c.id),
+      ["fts-trash-new", "fts-trash-old"],
+    );
+
+    // 6. Scopes: transcript, notes, summary
+    const transcriptRes = await store.managedClassrooms(owner, false, "photon", 0, "transcript");
+    assert.equal(transcriptRes.total, 1);
+    assert.equal(transcriptRes.classrooms[0].id, "fts-room-00");
+    assert.equal(transcriptRes.classrooms[0].match_count, 2);
+    assert.deepEqual(
+      transcriptRes.classrooms[0].matches?.map((m) => m.source),
+      ["english", "chinese"],
+    );
+
+    const notesRes = await store.managedClassrooms(owner, false, "photon", 0, "notes");
+    assert.equal(notesRes.total, 1);
+    assert.equal(notesRes.classrooms[0].id, "fts-room-00");
+    assert.deepEqual(
+      notesRes.classrooms[0].matches?.map((m) => m.source),
+      ["notes"],
+    );
+
+    const summaryRes = await store.managedClassrooms(owner, false, "photon", 0, "summary");
+    assert.equal(summaryRes.total, 1);
+    assert.equal(summaryRes.classrooms[0].id, "fts-room-00");
+    assert.deepEqual(
+      summaryRes.classrooms[0].matches?.map((m) => m.source),
+      ["summary"],
+    );
+
+    // 7. Folder and tag filters
+    const byFolder = await store.managedClassrooms(owner, false, "photon", 0, "all", {
+      folderId: folderA.id,
+    });
+    assert.equal(byFolder.total, 2);
+    assert.deepEqual(
+      byFolder.classrooms.map((c) => c.id),
+      ["fts-room-00", "fts-room-01"],
+    );
+
+    const byFolderAndTag = await store.managedClassrooms(owner, false, "photon", 0, "all", {
+      folderId: folderA.id,
+      tag: "quantum",
+    });
+    assert.equal(byFolderAndTag.total, 1);
+    assert.equal(byFolderAndTag.classrooms[0].id, "fts-room-00");
+
+    const byUnfiled = await store.managedClassrooms(owner, false, "photon", 0, "all", {
+      folderId: "unfiled",
+    });
+    assert.equal(byUnfiled.total, 30);
+    assert.equal(byUnfiled.classrooms.length, 30);
+    assert.equal(byUnfiled.nextOffset, null);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("searchClassroomsFts preserves withSchemaFallbacks parity without folders (pre-0015) and without classroom_tags (pre-0017)", async () => {
+  const store = await loadClassroomStore();
+  const files = await migrationFiles();
+  const owner = "fts-fallback-owner";
+
+  // Case A: Pre-0015 DB (has FTS5 0008, no folders table / folder_id / tags columns)
+  {
+    const upTo0014 = files.filter((f) => f.name < "0015_");
+    const sqlite = new DatabaseSync(":memory:");
+    for (const file of upTo0014) await execMigration(sqlite, file.fullPath);
+
+    const queries = [];
+    const batches = [];
+    activeDb = createD1Adapter(
+      sqlite,
+      (sql) => queries.push(sql),
+      (batch) => batches.push(batch),
+    );
+    try {
+      sqlite
+        .prepare(
+          "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, deleted_at) VALUES (?, ?, ?, ?, ?, 0, NULL)",
+        )
+        .run("pre15-room", owner, "Legacy Quantum Lecture", "2026-01-01T00:00:00.000Z", "Quantum notes");
+      sqlite
+        .prepare(
+          "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'title', ?, NULL, ?)",
+        )
+        .run(owner, "pre15-room", "pre15-room", "Legacy Quantum Lecture");
+
+      const first = await store.managedClassrooms(owner, false, "Quantum", 0, "all");
+      assert.equal(first.total, 1);
+      assert.equal(first.classrooms.length, 1);
+      assert.equal(first.classrooms[0].id, "pre15-room");
+      assert.equal(first.classrooms[0].folder_id, null);
+      assert.deepEqual(first.classrooms[0].tags, []);
+      assert.equal(first.classrooms[0].matches?.[0]?.source, "title");
+
+      // Second call uses cached fallback flags -> 1 batch, 1 SQL statement
+      queries.length = 0;
+      batches.length = 0;
+      const second = await store.managedClassrooms(owner, false, "Quantum", 0, "all");
+      assert.equal(batches.length, 1);
+      assert.equal(queries.length, 1);
+      assert.equal(second.total, 1);
+
+      // Out-of-range offset on pre-0015 DB
+      const outOfRange = await store.managedClassrooms(owner, false, "Quantum", 30, "all");
+      assert.equal(outOfRange.total, 1);
+      assert.deepEqual(outOfRange.classrooms, []);
+      assert.equal(outOfRange.nextOffset, null);
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  // Case B: Pre-0017 DB (has folders + tags JSON column, no classroom_tags table)
+  {
+    const upTo0016 = files.filter((f) => f.name < "0017_");
+    const sqlite = new DatabaseSync(":memory:");
+    for (const file of upTo0016) await execMigration(sqlite, file.fullPath);
+
+    const queries = [];
+    const batches = [];
+    activeDb = createD1Adapter(
+      sqlite,
+      (sql) => queries.push(sql),
+      (batch) => batches.push(batch),
+    );
+    try {
+      sqlite
+        .prepare(
+          "INSERT INTO classrooms (id, owner, title, created_at, notes, revision, deleted_at, folder_id, tags) VALUES (?, ?, ?, ?, '', 0, NULL, NULL, ?)",
+        )
+        .run(
+          "pre17-room",
+          owner,
+          "Compiler Optimization",
+          "2026-01-02T00:00:00.000Z",
+          JSON.stringify(["llvm", "compilers"]),
+        );
+      sqlite
+        .prepare(
+          "INSERT INTO classroom_search_fts (owner, classroom_id, source_type, source_id, offset_ms, content) VALUES (?, ?, 'title', ?, NULL, ?)",
+        )
+        .run(owner, "pre17-room", "pre17-room", "Compiler Optimization");
+
+      const first = await store.managedClassrooms(owner, false, "Compiler", 0, "all", {
+        tag: "LLVM",
+      });
+      assert.equal(first.total, 1);
+      assert.equal(first.classrooms.length, 1);
+      assert.equal(first.classrooms[0].id, "pre17-room");
+      assert.deepEqual(first.classrooms[0].tags, ["llvm", "compilers"]);
+
+      // Second call uses cached classroomTags=false -> 1 batch, 1 SQL statement using json_each fallback
+      queries.length = 0;
+      batches.length = 0;
+      const second = await store.managedClassrooms(owner, false, "Compiler", 0, "all", {
+        tag: "compilers",
+      });
+      assert.equal(batches.length, 1);
+      assert.equal(queries.length, 1);
+      assert.match(batches[0][0].sql, /json_each/i);
+      assert.equal(second.total, 1);
+      assert.equal(second.classrooms[0].id, "pre17-room");
+    } finally {
+      sqlite.close();
+    }
+  }
+});

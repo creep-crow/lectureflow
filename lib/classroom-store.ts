@@ -1190,96 +1190,28 @@ async function searchClassroomsFts(
         ? "c.deleted_at IS NOT NULL"
         : "c.deleted_at IS NULL";
       const orderDate = trash ? "c.deleted_at" : "c.created_at";
+      const rankedOrderDate = trash ? "r.deleted_at" : "r.created_at";
       const extraFilter = buildClassroomFilterSql("c", filters, {
         owner,
         withFolders,
         withTagsTable,
       });
-    const folderColsRanked = withFolders
-      ? ",c.folder_id,f.name AS folder_name,c.tags"
-      : "";
-    const folderColsSelect = withFolders ? ",folder_id,folder_name,tags" : "";
-    const folderJoin = withFolders
-      ? "LEFT JOIN folders AS f ON f.id = c.folder_id AND f.owner = c.owner"
-      : "";
+      const folderColsRanked = withFolders
+        ? ",c.folder_id,f.name AS folder_name,c.tags"
+        : "";
+      const folderColsSelect = withFolders
+        ? ",r.folder_id,r.folder_name,r.tags"
+        : "";
+      const folderJoin = withFolders
+        ? "LEFT JOIN folders AS f ON f.id = c.folder_id AND f.owner = c.owner"
+        : "";
 
-    const countStmt = d1
-      .prepare(
-        `SELECT COUNT(DISTINCT c.id) AS n
-        FROM classroom_search_fts
-        JOIN classrooms AS c
-          ON c.id = classroom_search_fts.classroom_id AND c.owner = classroom_search_fts.owner
-        WHERE classroom_search_fts MATCH ?
-          AND classroom_search_fts.owner = ?
-          AND ${deletedCond}
-          AND classroom_search_fts.source_type IN (${sourcePlaceholders})${extraFilter.sql}`,
-      )
-      .bind(ftsPhrase, owner, ...sources, ...extraFilter.params);
-
-    const pageStmt = d1
-      .prepare(
-        `WITH fts_hits AS MATERIALIZED (
-          SELECT
-            classroom_id,
-            owner,
-            source_type,
-            bm25(classroom_search_fts) AS score
-          FROM classroom_search_fts
-          WHERE classroom_search_fts MATCH ?
-            AND owner = ?
-            AND source_type IN (${sourcePlaceholders})
-        ),
-        ranked AS (
-          SELECT
-            c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsRanked},
-            (length(c.notes)>0) AS has_notes,
-            COUNT(*) AS match_count,
-            SUM(
-              fts_hits.score * CASE fts_hits.source_type
-                WHEN 'title' THEN 3.0
-                WHEN 'notes' THEN 1.5
-                WHEN 'summary' THEN 1.3
-                ELSE 1.0
-              END
-            ) AS rank_score
-          FROM fts_hits
-          JOIN classrooms AS c
-            ON c.id = fts_hits.classroom_id AND c.owner = fts_hits.owner
-          ${folderJoin}
-          WHERE ${deletedCond}${extraFilter.sql}
-          GROUP BY c.id
-          ORDER BY rank_score ASC, ${orderDate} DESC, c.id DESC
-          LIMIT 30 OFFSET ?
-        )
-        SELECT id,title,created_at,revision,segments_revision,deleted_at${folderColsSelect},has_notes,match_count,
-          (SELECT COUNT(*) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id) AS segment_count,
-          (SELECT COUNT(*) FROM analyses WHERE owner=ranked.owner AND classroom_id=ranked.id) AS analysis_count,
-          (SELECT substr(english,1,220) FROM segments WHERE owner=ranked.owner AND classroom_id=ranked.id ORDER BY seq LIMIT 1) AS excerpt
-        FROM ranked`,
-      )
-      .bind(ftsPhrase, owner, ...sources, ...extraFilter.params, offset);
-
-    const [totalResult, rowsResult] = await d1.batch([countStmt, pageStmt]);
-    const total = (totalResult.results[0] as { n: number } | undefined)?.n || 0;
-    const rawClassrooms = (rowsResult.results as RawClassroomRecord[]).map(
-      parseClassroomRecordRow,
-    );
-    if (!rawClassrooms.length) {
-      return {
-        classrooms: rawClassrooms,
-        total,
-        nextOffset: null,
-      };
-    }
-
-    const ids = rawClassrooms.map((c) => c.id);
-    const idPlaceholders = ids.map(() => "?").join(",");
-    const snippetRows = (
-      await d1
+      const searchStmt = d1
         .prepare(
-          `WITH matched AS MATERIALIZED (
+          `WITH fts_hits AS MATERIALIZED (
             SELECT
               classroom_id,
+              owner,
               source_type,
               offset_ms,
               content,
@@ -1287,46 +1219,169 @@ async function searchClassroomsFts(
             FROM classroom_search_fts
             WHERE classroom_search_fts MATCH ?
               AND owner = ?
-              AND classroom_id IN (${idPlaceholders})
               AND source_type IN (${sourcePlaceholders})
           ),
-          numbered AS (
+          grouped AS MATERIALIZED (
             SELECT
-              classroom_id,
-              source_type,
-              offset_ms,
-              content,
+              c.id AS classroom_id,
+              c.owner,
+              COUNT(*) AS match_count,
+              SUM(
+                fts_hits.score * CASE fts_hits.source_type
+                  WHEN 'title' THEN 3.0
+                  WHEN 'notes' THEN 1.5
+                  WHEN 'summary' THEN 1.3
+                  ELSE 1.0
+                END
+              ) AS rank_score
+            FROM fts_hits
+            JOIN classrooms AS c
+              ON c.id = fts_hits.classroom_id AND c.owner = fts_hits.owner
+            WHERE ${deletedCond}${extraFilter.sql}
+            GROUP BY c.id
+          ),
+          total_count AS (
+            SELECT COUNT(*) AS total FROM grouped
+          ),
+          ranked AS MATERIALIZED (
+            SELECT
+              c.id,c.owner,c.title,c.created_at,c.revision,c.segments_revision,c.deleted_at${folderColsRanked},
+              (length(c.notes)>0) AS has_notes,
+              g.match_count,
+              g.rank_score
+            FROM grouped AS g
+            JOIN classrooms AS c
+              ON c.id = g.classroom_id AND c.owner = g.owner
+            ${folderJoin}
+            ORDER BY g.rank_score ASC, ${orderDate} DESC, c.id DESC
+            LIMIT 30 OFFSET ?
+          ),
+          numbered_snippets AS (
+            SELECT
+              h.classroom_id,
+              h.source_type,
+              h.offset_ms,
+              h.content,
               ROW_NUMBER() OVER (
-                PARTITION BY classroom_id
+                PARTITION BY h.classroom_id
                 ORDER BY
-                  CASE source_type
+                  CASE h.source_type
                     WHEN 'english' THEN 1
                     WHEN 'chinese' THEN 2
                     WHEN 'notes' THEN 3
                     WHEN 'summary' THEN 4
                     ELSE 5
                   END ASC,
-                  score ASC,
-                  COALESCE(offset_ms, 0) ASC
+                  h.score ASC,
+                  COALESCE(h.offset_ms, 0) ASC
               ) AS rn
-            FROM matched
+            FROM fts_hits AS h
+            WHERE h.classroom_id IN (SELECT id FROM ranked)
+          ),
+          snippets_by_classroom AS (
+            SELECT
+              classroom_id,
+              json_group_array(
+                json_object(
+                  'source_type', source_type,
+                  'offset_ms', offset_ms,
+                  'content', content
+                ) ORDER BY rn ASC
+              ) AS snippets_json
+            FROM numbered_snippets
+            WHERE rn <= ?
+            GROUP BY classroom_id
           )
-          SELECT classroom_id,source_type,offset_ms,content
-          FROM numbered
-          WHERE rn <= ?
-          ORDER BY classroom_id, rn`,
+          SELECT
+            tc.total AS total_count,
+            r.id,
+            r.title,
+            r.created_at,
+            r.revision,
+            r.segments_revision,
+            r.deleted_at${folderColsSelect},
+            r.has_notes,
+            r.match_count,
+            CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM segments WHERE owner=r.owner AND classroom_id=r.id) END AS segment_count,
+            CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM analyses WHERE owner=r.owner AND classroom_id=r.id) END AS analysis_count,
+            CASE WHEN r.id IS NULL THEN NULL ELSE (SELECT substr(english,1,220) FROM segments WHERE owner=r.owner AND classroom_id=r.id ORDER BY seq LIMIT 1) END AS excerpt,
+            s.snippets_json
+          FROM total_count AS tc
+          LEFT JOIN ranked AS r ON 1=1
+          LEFT JOIN snippets_by_classroom AS s ON s.classroom_id = r.id
+          ORDER BY r.rank_score ASC, ${rankedOrderDate} DESC, r.id DESC`,
         )
-        .bind(ftsPhrase, owner, ...ids, ...sources, MAX_SNIPPETS_PER_CLASSROOM)
-        .all<SnippetRow>()
-    ).results;
+        .bind(
+          ftsPhrase,
+          owner,
+          ...sources,
+          ...extraFilter.params,
+          offset,
+          MAX_SNIPPETS_PER_CLASSROOM,
+        );
 
-    const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
-    return {
-      classrooms,
-      total,
-      nextOffset:
-        offset + classrooms.length < total ? offset + classrooms.length : null,
-    };
+      const [rowsResult] = await d1.batch([searchStmt]);
+      type FtsSearchRow = Omit<RawClassroomRecord, "id"> & {
+        id: string | null;
+        total_count: number;
+        snippets_json: string | null;
+      };
+      const rows = rowsResult.results as FtsSearchRow[];
+      const total = Number(rows[0]?.total_count ?? 0);
+      if (!rows.length || rows[0].id === null) {
+        return {
+          classrooms: [] as ClassroomRecord[],
+          total,
+          nextOffset: null,
+        };
+      }
+
+      const rawClassrooms: ClassroomRecord[] = [];
+      const snippetRows: SnippetRow[] = [];
+      for (const row of rows) {
+        if (row.id === null) continue;
+        const {
+          total_count: _totalCount,
+          snippets_json: snippetsJson,
+          ...classroomFields
+        } = row;
+        void _totalCount;
+        rawClassrooms.push(
+          parseClassroomRecordRow({
+            ...classroomFields,
+            id: row.id,
+          } as RawClassroomRecord),
+        );
+        if (snippetsJson) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(snippetsJson);
+          } catch {
+            continue;
+          }
+          if (!Array.isArray(parsed)) continue;
+          for (const snippet of parsed as Array<{
+            source_type: SearchMatchSource;
+            offset_ms: number | null;
+            content: string;
+          }>) {
+            snippetRows.push({
+              classroom_id: row.id,
+              source_type: snippet.source_type,
+              offset_ms: snippet.offset_ms,
+              content: snippet.content,
+            });
+          }
+        }
+      }
+
+      const classrooms = attachSnippets(rawClassrooms, snippetRows, query);
+      return {
+        classrooms,
+        total,
+        nextOffset:
+          offset + classrooms.length < total ? offset + classrooms.length : null,
+      };
     },
   );
 }
