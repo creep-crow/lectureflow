@@ -404,6 +404,7 @@ export type GeminiLiveOptions = {
   hangoverMs?: number;
   preRollFrames?: number;
   maxSessionReconnects?: number;
+  reconnectDecayMs?: number;
   reconnectWindowMs?: number;
   maxReconnectsPerWindow?: number;
   reconnectBaseDelayMs?: number;
@@ -567,6 +568,7 @@ export class GeminiLive {
   private silenceBytes = 0;
   private preRoll: { bytes: Uint8Array; rawLevel: number }[] = [];
   private sessionReconnects = 0;
+  private healthySince: number | null = null;
   private reconnectTimestamps: number[] = [];
   private tokenAbort?: AbortController;
   private standbyTokenAbort?: AbortController;
@@ -581,6 +583,7 @@ export class GeminiLive {
   private readonly hangoverBytes: number;
   private readonly preRollFrames: number;
   private readonly maxSessionReconnects: number;
+  private readonly reconnectDecayMs: number;
   private readonly reconnectWindowMs: number;
   private readonly maxReconnectsPerWindow: number;
   private readonly reconnectBaseDelayMs: number;
@@ -637,6 +640,7 @@ export class GeminiLive {
       0,
       options.maxSessionReconnects ?? 10,
     );
+    this.reconnectDecayMs = Math.max(0, options.reconnectDecayMs ?? 600_000);
     this.reconnectWindowMs = Math.max(1, options.reconnectWindowMs ?? 60_000);
     this.maxReconnectsPerWindow = Math.max(
       0,
@@ -724,6 +728,25 @@ export class GeminiLive {
     this.speaking = false;
     this.silenceBytes = 0;
     this.preRoll = [];
+    this.activeSpeechSince = null;
+  }
+
+  private decaySessionReconnects(now = this.now()): void {
+    if (
+      this.healthySince !== null &&
+      this.sessionReconnects > 0 &&
+      this.reconnectDecayMs > 0
+    ) {
+      const elapsed = now - this.healthySince;
+      if (elapsed >= this.reconnectDecayMs) {
+        const intervals = Math.floor(elapsed / this.reconnectDecayMs);
+        this.sessionReconnects = Math.max(
+          0,
+          this.sessionReconnects - intervals,
+        );
+      }
+    }
+    this.healthySince = null;
   }
 
   private sendAudioFrame(
@@ -752,6 +775,7 @@ export class GeminiLive {
           }
         }
         if (
+          isSpeech &&
           level >= this.options.speechLevelThreshold &&
           this.activeSpeechSince === null
         ) {
@@ -841,6 +865,7 @@ export class GeminiLive {
           if (this.hangoverBytes <= 0) {
             this.speaking = false;
             this.silenceBytes = 0;
+            this.activeSpeechSince = null;
           } else {
             this.sendAudioFrame(bytes, level, rawLevel, false);
             this.silenceBytes += bytes.length;
@@ -848,6 +873,7 @@ export class GeminiLive {
               this.speaking = false;
               this.silenceBytes = 0;
               this.preRoll = [];
+              this.activeSpeechSince = null;
             }
             return;
           }
@@ -907,6 +933,7 @@ export class GeminiLive {
     if (clearRingBuffer) this.ringBuffer.clear();
     this.resetSilenceGate();
     this.sessionReconnects = 0;
+    this.healthySince = null;
     this.reconnectTimestamps = [];
   }
 
@@ -978,6 +1005,7 @@ export class GeminiLive {
     this.pendingInterim = "";
     this.lastFinalText = "";
     this.dedupeUntil = 0;
+    this.healthySince = null;
     this.resetSilenceGate();
   }
 
@@ -1425,6 +1453,7 @@ export class GeminiLive {
 
       // 1. Check inbound server activity during active speech.
       if (
+        this.speaking &&
         this.activeSpeechSince !== null &&
         now - this.activeSpeechSince >= this.options.stallTimeoutMs &&
         now - this.lastServerMessageAt >= this.options.stallTimeoutMs
@@ -1470,6 +1499,7 @@ export class GeminiLive {
 
   private handleStalledSocket(): void {
     if (!this.active) return;
+    this.decaySessionReconnects();
     this.stopWatchdog();
     this.ready = false;
     const stalled = this.socket;
@@ -1698,6 +1728,7 @@ export class GeminiLive {
                 this.pendingSpeechAt = null;
               }
               this.ready = true;
+              if (this.healthySince === null) this.healthySince = this.now();
               if (!this.stopping) this.startWatchdog();
               if (emitLive && !this.stopping) this.callbacks.onState("live");
               const buffered = this.ringBuffer.drain();
@@ -1760,6 +1791,7 @@ export class GeminiLive {
             return;
           }
           this.ready = false;
+          this.decaySessionReconnects();
           this.stopWatchdog();
           this.socket = undefined;
           this.flushSocketUsage(ws, true);
@@ -1918,6 +1950,7 @@ export class GeminiLive {
               this.standbySocket = undefined;
               this.handoffInProgress = false;
               this.ready = true;
+              if (this.healthySince === null) this.healthySince = this.now();
 
               // If the previous socket already closed and we fell back to a fresh
               // standby session, commit any stashed interim before replaying audio.
@@ -2002,6 +2035,7 @@ export class GeminiLive {
             return;
           }
           this.ready = false;
+          this.decaySessionReconnects();
           this.stopWatchdog();
           this.socket = undefined;
           this.flushSocketUsage(ws, true);
@@ -2087,6 +2121,8 @@ export class GeminiLive {
     this.callbacks.onState("reconnecting");
     const deadline = this.now() + this.options.reconnectBudgetMs;
     const task = (async () => {
+      const currentTime = this.now();
+      this.decaySessionReconnects(currentTime);
       if (this.sessionReconnects >= this.maxSessionReconnects) {
         if (
           !this.stopping &&
@@ -2100,7 +2136,6 @@ export class GeminiLive {
         }
         return;
       }
-      const currentTime = this.now();
       this.reconnectTimestamps = this.reconnectTimestamps.filter(
         (t) => currentTime - t < this.reconnectWindowMs,
       );

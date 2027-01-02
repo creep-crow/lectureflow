@@ -11681,4 +11681,231 @@ test("useClassroom start() resume refresh preserves in-flight speaker label rena
   }
 });
 
+test("GeminiLive silence gate clears activeSpeechSince after brief noise so watchdog keeps healthy silent socket open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let clock = 1000;
+  const env = setupBrowserEnv();
+  const states = [];
+  const errors = [];
+
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-silence-watchdog",
+        model: "gemini-live-test",
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    {
+      watchdogIntervalMs: 1000,
+      stallTimeoutMs: 15000,
+      hangoverMs: 800,
+      silenceThreshold: 0.004,
+      speechLevelThreshold: 0.02,
+      now: () => clock,
+    },
+  );
+
+  try {
+    await live.start();
+    assert.equal(env.sockets.length, 1);
+    assert.equal(env.sockets[0].readyState, 1);
+
+    // Single 128ms noise frame above silenceThreshold latches activeSpeechSince.
+    env.captures[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.005 },
+    });
+    assert.equal(live.speaking, true);
+    assert.notEqual(live.activeSpeechSince, null);
+
+    // 7 silent 128ms frames (28672 bytes >= 25600 hangoverBytes) close the silence gate.
+    for (let i = 0; i < 7; i++) {
+      clock += 128;
+      env.captures[0].port.onmessage({
+        data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0 },
+      });
+    }
+    assert.equal(live.speaking, false);
+    assert.equal(live.activeSpeechSince, null);
+
+    // Trailing non-speech frames must not re-arm activeSpeechSince even if level is high.
+    live.sendAudioFrame(new Uint8Array(4096), 0.5, 0, false);
+    assert.equal(live.activeSpeechSince, null);
+
+    // Advance 20s (> 15s stallTimeoutMs) of silence: healthy socket must stay open.
+    for (let i = 0; i < 20; i++) {
+      clock += 1000;
+      t.mock.timers.tick(1000);
+      await tick();
+    }
+    assert.equal(env.sockets.length, 1);
+    assert.equal(env.sockets[0].closed, false);
+    assert.equal(env.sockets[0].readyState, 1);
+    assert.deepEqual(states, ["connecting", "live"]);
+    assert.deepEqual(errors, []);
+
+    // Mic capture stall health event must also clear activeSpeechSince via resetSilenceGate.
+    env.captures[0].port.onmessage({
+      data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+    });
+    assert.equal(live.speaking, true);
+    assert.notEqual(live.activeSpeechSince, null);
+    live.micCallbacks().onHealth({ state: "stalled", reason: "silence" });
+    assert.equal(live.speaking, false);
+    assert.equal(live.activeSpeechSince, null);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive watchdog still triggers stall recovery during continuous speech without server replies", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let clock = 1000;
+  const env = setupBrowserEnv();
+  const states = [];
+  const errors = [];
+
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-continuous-stall",
+        model: "gemini-live-test",
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    {
+      watchdogIntervalMs: 1000,
+      stallTimeoutMs: 15000,
+      reconnectBaseDelayMs: 0,
+      reconnectMaxDelayMs: 0,
+      sleep: async () => {},
+      now: () => clock,
+    },
+  );
+
+  try {
+    await live.start();
+    assert.equal(env.sockets.length, 1);
+
+    // Stream continuous speech frames with no server replies past stallTimeoutMs.
+    for (let i = 0; i < 16; i++) {
+      env.captures[0].port.onmessage({
+        data: { buffer: new ArrayBuffer(4096), rate: 16000, level: 0.05 },
+      });
+      clock += 1000;
+      t.mock.timers.tick(1000);
+      await tick();
+    }
+    await tick();
+
+    assert.equal(env.sockets[0].closed, true);
+    assert.equal(env.sockets[0].readyState, 3);
+    assert.equal(env.sockets.length, 2);
+    assert.equal(env.sockets[1].readyState, 1);
+    assert.ok(states.includes("reconnecting"));
+    assert.equal(states.at(-1), "live");
+    assert.deepEqual(errors, []);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+test("GeminiLive decays sessionReconnects across sustained healthy intervals while rapid loops still hit caps", async () => {
+  let clock = 1000;
+  const env = setupBrowserEnv();
+  const states = [];
+  const errors = [];
+
+  const live = new GeminiLive(
+    {
+      token: async () => ({
+        token: "tok-reconnect-decay",
+        model: "gemini-live-test",
+      }),
+      onFinal() {},
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+    },
+    {
+      maxSessionReconnects: 3,
+      reconnectDecayMs: 600_000,
+      reconnectWindowMs: 60_000,
+      maxReconnectsPerWindow: 4,
+      reconnectBaseDelayMs: 0,
+      reconnectMaxDelayMs: 0,
+      watchdogIntervalMs: 60_000,
+      sleep: async () => {},
+      now: () => clock,
+    },
+  );
+
+  const disconnectAndAwaitReconnect = async (advanceMs) => {
+    clock += advanceMs;
+    const prevSocket = env.sockets.at(-1);
+    prevSocket.close();
+    await tick();
+    if (live.reconnectPromise) {
+      await live.reconnectPromise;
+    }
+    await tick();
+  };
+
+  try {
+    await live.start();
+    assert.equal(env.sockets.length, 1);
+    assert.equal(live.sessionReconnects, 0);
+
+    // 3 disconnects spaced 70s apart (< 600s decay, > 60s burst window) fill sessionReconnects to cap (3).
+    await disconnectAndAwaitReconnect(70_000);
+    await disconnectAndAwaitReconnect(70_000);
+    await disconnectAndAwaitReconnect(70_000);
+    assert.equal(live.sessionReconnects, 3);
+    assert.equal(env.sockets.length, 4);
+    assert.deepEqual(errors, []);
+
+    // Staying healthy for 2 full decay intervals (1250s >= 2 * 600s) decays 3 -> 1, then reconnect increments to 2.
+    await disconnectAndAwaitReconnect(1_250_000);
+    assert.equal(live.sessionReconnects, 2);
+    assert.equal(env.sockets.length, 5);
+    assert.equal(states.at(-1), "live");
+    assert.deepEqual(errors, []);
+
+    // Staying healthy for 5 decay intervals clamps decay at 0, then reconnect increments to 1.
+    await disconnectAndAwaitReconnect(3_000_000);
+    assert.equal(live.sessionReconnects, 1);
+    assert.equal(env.sockets.length, 6);
+    assert.equal(states.at(-1), "live");
+    assert.deepEqual(errors, []);
+
+    // Rapid loop without healthy decay still exhausts maxSessionReconnects (1 -> 2 -> 3 -> fail).
+    await disconnectAndAwaitReconnect(70_000);
+    assert.equal(live.sessionReconnects, 2);
+    await disconnectAndAwaitReconnect(70_000);
+    assert.equal(live.sessionReconnects, 3);
+    assert.equal(env.sockets.length, 8);
+    assert.deepEqual(errors, []);
+
+    await disconnectAndAwaitReconnect(70_000);
+    assert.equal(env.sockets.length, 8);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /已达到本次会话重连上限/);
+  } finally {
+    await live.cleanup();
+    env.restore();
+  }
+});
+
+
 
