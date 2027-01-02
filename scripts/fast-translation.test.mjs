@@ -4739,3 +4739,525 @@ test("refinementWindow treats whitespace-only chinese as empty and ignores cover
   validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
 });
 
+test("FastTranslator neighbor dirtying includes active rejectedDrafts on backward completion (Case A)", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Do not exceed 0.25 mg",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "when administering the dose.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const onDraftIds = [];
+  const refineWindows = [];
+  let releaseS2Draft;
+  const s2DraftGate = new Promise((resolve) => {
+    releaseS2Draft = resolve;
+  });
+  let s1RefineStartedResolve;
+  const s1RefineStarted = new Promise((resolve) => {
+    s1RefineStartedResolve = resolve;
+  });
+  let releaseS1Refine;
+  const s1RefineGate = new Promise((resolve) => {
+    releaseS1Refine = resolve;
+  });
+  let s2DraftAppliedResolve;
+  const s2DraftApplied = new Promise((resolve) => {
+    s2DraftAppliedResolve = resolve;
+  });
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "s1") {
+          return {
+            translation: "不要超过 2.5 毫克",
+            fidelityPassed: false,
+          };
+        }
+        await s2DraftGate;
+        return "给药时。";
+      },
+      refine: async (window) => {
+        const ids = window.fragments.map((f) => f.id);
+        refineWindows.push(ids);
+        if (refineWindows.length === 1) {
+          s1RefineStartedResolve();
+          await s1RefineGate;
+          return [{ ids: ["s1"], translation: "不要超过 0.25 毫克" }];
+        }
+        return [
+          {
+            ids: ["s1", "s2"],
+            translation: "给药时不要超过 0.25 毫克。",
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        onDraftIds.push(frag.id);
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+        if (frag.id === "s2") s2DraftAppliedResolve();
+      },
+      onRefined: (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg) => {
+        throw new Error(`unexpected error: ${msg}`);
+      },
+    },
+    { debounce: 5, maxWait: 10 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Do not exceed 0.25 mg" });
+    translator.append({ id: "s2", text: "when administering the dose." });
+
+    await s1RefineStarted;
+    releaseS2Draft();
+    await s2DraftApplied;
+    await delay();
+    releaseS1Refine();
+
+    await translator.finish();
+
+    assert.deepEqual(
+      onDraftIds,
+      ["s2"],
+      "withheld rejected draft for s1 must never be exposed to onDraft",
+    );
+    assert.deepEqual(refineWindows, [["s1"], ["s1", "s2"]]);
+    const displayed = displaySegments(rows);
+    assert.equal(displayed.length, 1);
+    assert.deepEqual(displayed[0].translation_group, ["s1", "s2"]);
+    assert.equal(displayed[0].chinese, "给药时不要超过 0.25 毫克。");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator neighbor dirtying includes active rejectedDrafts on forward completion (Case B)", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Do not exceed 0.25 mg",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "when administering the dose.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const onDraftIds = [];
+  const refineWindows = [];
+  let releaseS1Draft;
+  const s1DraftGate = new Promise((resolve) => {
+    releaseS1Draft = resolve;
+  });
+  let s2RefineStartedResolve;
+  const s2RefineStarted = new Promise((resolve) => {
+    s2RefineStartedResolve = resolve;
+  });
+  let releaseS2Refine;
+  const s2RefineGate = new Promise((resolve) => {
+    releaseS2Refine = resolve;
+  });
+  let s1DraftAppliedResolve;
+  const s1DraftApplied = new Promise((resolve) => {
+    s1DraftAppliedResolve = resolve;
+  });
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "s1") {
+          await s1DraftGate;
+          return "不要超过 0.25 毫克";
+        }
+        return {
+          translation: "给药时（坏草稿）。",
+          fidelityPassed: false,
+        };
+      },
+      refine: async (window) => {
+        const ids = window.fragments.map((f) => f.id);
+        refineWindows.push(ids);
+        if (refineWindows.length === 1) {
+          s2RefineStartedResolve();
+          await s2RefineGate;
+          return [{ ids: ["s2"], translation: "在给药时。" }];
+        }
+        return [
+          {
+            ids: ["s1", "s2"],
+            translation: "给药时不要超过 0.25 毫克。",
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        onDraftIds.push(frag.id);
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+        if (frag.id === "s1") s1DraftAppliedResolve();
+      },
+      onRefined: (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg) => {
+        throw new Error(`unexpected error: ${msg}`);
+      },
+    },
+    { debounce: 5, maxWait: 10 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Do not exceed 0.25 mg" });
+    translator.append({ id: "s2", text: "when administering the dose." });
+
+    await s2RefineStarted;
+    releaseS1Draft();
+    await s1DraftApplied;
+    await delay();
+    releaseS2Refine();
+
+    await translator.finish();
+
+    assert.deepEqual(
+      onDraftIds,
+      ["s1"],
+      "withheld rejected draft for s2 must never be exposed to onDraft",
+    );
+    assert.deepEqual(refineWindows, [["s2"], ["s1", "s2"]]);
+    const displayed = displaySegments(rows);
+    assert.equal(displayed.length, 1);
+    assert.deepEqual(displayed[0].translation_group, ["s1", "s2"]);
+    assert.equal(displayed[0].chinese, "给药时不要超过 0.25 毫克。");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator neighbor dirtying merges both-rejected neighbors with zero onDraft calls", async () => {
+  const rows = [
+    {
+      id: "s1",
+      english: "Do not exceed 0.25 mg",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "when administering the dose.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const onDraftIds = [];
+  const refineWindows = [];
+  let releaseS2Draft;
+  const s2DraftGate = new Promise((resolve) => {
+    releaseS2Draft = resolve;
+  });
+  let s1RefineStartedResolve;
+  const s1RefineStarted = new Promise((resolve) => {
+    s1RefineStartedResolve = resolve;
+  });
+  let releaseS1Refine;
+  const s1RefineGate = new Promise((resolve) => {
+    releaseS1Refine = resolve;
+  });
+  let s2DraftSettledResolve;
+  const s2DraftSettled = new Promise((resolve) => {
+    s2DraftSettledResolve = resolve;
+  });
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "s1") {
+          return {
+            translation: "不要超过 2.5 毫克",
+            fidelityPassed: false,
+          };
+        }
+        await s2DraftGate;
+        return {
+          translation: "给药时（坏草稿）。",
+          fidelityPassed: false,
+        };
+      },
+      refine: async (window) => {
+        const ids = window.fragments.map((f) => f.id);
+        refineWindows.push(ids);
+        if (refineWindows.length === 1) {
+          s1RefineStartedResolve();
+          await s1RefineGate;
+          return [{ ids: ["s1"], translation: "不要超过 0.25 毫克" }];
+        }
+        return [
+          {
+            ids: ["s1", "s2"],
+            translation: "给药时不要超过 0.25 毫克。",
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        onDraftIds.push(frag.id);
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+      },
+      onRefined: (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: (count) => {
+        if (count === 0 && refineWindows.length === 1) {
+          s2DraftSettledResolve();
+        }
+      },
+      onError: (msg) => {
+        throw new Error(`unexpected error: ${msg}`);
+      },
+    },
+    { debounce: 5, maxWait: 10 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Do not exceed 0.25 mg" });
+    translator.append({ id: "s2", text: "when administering the dose." });
+
+    await s1RefineStarted;
+    releaseS2Draft();
+    await s2DraftSettled;
+    releaseS1Refine();
+
+    await translator.finish();
+
+    assert.deepEqual(
+      onDraftIds,
+      [],
+      "neither withheld rejected draft may be exposed to onDraft",
+    );
+    assert.deepEqual(refineWindows, [["s1"], ["s1", "s2"]]);
+    const displayed = displaySegments(rows);
+    assert.equal(displayed.length, 1);
+    assert.deepEqual(displayed[0].translation_group, ["s1", "s2"]);
+    assert.equal(displayed[0].chinese, "给药时不要超过 0.25 毫克。");
+  } finally {
+    translator.dispose();
+  }
+});
+
+test("FastTranslator neighbor dirtying ignores failed neighbors and falls back to [row.id] on whitespace chinese with stale translation_group", async () => {
+  // 1. Whitespace-only chinese with stale translation_group must fall back to [row.id]
+  //    so unrelated settled rows are never dirtied.
+  const rows = [
+    {
+      id: "s1",
+      english: "Do not exceed 0.25 mg",
+      chinese: "   ",
+      translation_group: [],
+    },
+    {
+      id: "s2",
+      english: "when administering the dose.",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "settled",
+      english: "This closing sentence is already settled.",
+      chinese: "这句结束语已经整理完成。",
+      translation_group: ["settled"],
+    },
+  ];
+  const refineWindows = [];
+  let releaseS2Draft;
+  const s2DraftGate = new Promise((resolve) => {
+    releaseS2Draft = resolve;
+  });
+  let s1RefineStartedResolve;
+  const s1RefineStarted = new Promise((resolve) => {
+    s1RefineStartedResolve = resolve;
+  });
+  let releaseS1Refine;
+  const s1RefineGate = new Promise((resolve) => {
+    releaseS1Refine = resolve;
+  });
+  let s2DraftAppliedResolve;
+  const s2DraftApplied = new Promise((resolve) => {
+    s2DraftAppliedResolve = resolve;
+  });
+
+  const translator = new FastTranslator(
+    {
+      concurrency: () => 2,
+      snapshot: () => rows,
+      translate: async (frag) => {
+        if (frag.id === "s1") {
+          return {
+            translation: "不要超过 2.5 毫克",
+            fidelityPassed: false,
+          };
+        }
+        await s2DraftGate;
+        return "给药时。";
+      },
+      refine: async (window) => {
+        const ids = window.fragments.map((f) => f.id);
+        refineWindows.push(ids);
+        if (refineWindows.length === 1) {
+          s1RefineStartedResolve();
+          await s1RefineGate;
+          return [{ ids: ["s1"], translation: "不要超过 0.25 毫克" }];
+        }
+        return [
+          {
+            ids: ["s1", "s2"],
+            translation: "给药时不要超过 0.25 毫克。",
+          },
+        ];
+      },
+      onDraft: (frag, translation) => {
+        const idx = rows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          rows[idx] = { ...rows[idx], chinese: translation };
+        }
+        if (frag.id === "s2") s2DraftAppliedResolve();
+      },
+      onRefined: (window, groups) => {
+        const next = applyRefinement(rows, window.expected, groups);
+        rows.splice(0, rows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg) => {
+        throw new Error(`unexpected error: ${msg}`);
+      },
+    },
+    { debounce: 5, maxWait: 10 },
+  );
+
+  try {
+    translator.append({ id: "s1", text: "Do not exceed 0.25 mg" });
+    translator.append({ id: "s2", text: "when administering the dose." });
+
+    await s1RefineStarted;
+    // Inject stale translation_group on whitespace-only s1 while s2 completes,
+    // then restore before s1's refinement commits so snapshotMatches passes.
+    rows[0] = { ...rows[0], translation_group: ["s1", "settled"] };
+    releaseS2Draft();
+    await s2DraftApplied;
+    await delay();
+    rows[0] = { ...rows[0], translation_group: [] };
+    releaseS1Refine();
+
+    await translator.finish();
+
+    assert.deepEqual(
+      refineWindows,
+      [["s1"], ["s1", "s2"]],
+      "stale translation_group on whitespace-only rejected draft must not dirty unrelated settled row",
+    );
+  } finally {
+    translator.dispose();
+  }
+
+  // 2. Failed neighbor with neither visible chinese nor rejectedDraft must not be dirtied.
+  const failedRows = [
+    {
+      id: "f1",
+      english: "Do not exceed 0.25 mg",
+      chinese: "",
+      translation_group: [],
+    },
+    {
+      id: "f2",
+      english: "when administering the dose.",
+      chinese: "",
+      translation_group: [],
+    },
+  ];
+  const failedRefineWindows = [];
+  const failedErrors = [];
+  const failedTranslator = new FastTranslator(
+    {
+      concurrency: () => 1,
+      snapshot: () => failedRows,
+      translate: async (frag) => {
+        if (frag.id === "f1") {
+          const err = new Error("bad request");
+          err.status = 400;
+          throw err;
+        }
+        return "给药时。";
+      },
+      refine: async (window) => {
+        failedRefineWindows.push(window.fragments.map((f) => f.id));
+        return window.fragments.map((f) => ({
+          ids: [f.id],
+          translation: "在给药时。",
+        }));
+      },
+      onDraft: (frag, translation) => {
+        const idx = failedRows.findIndex((r) => r.id === frag.id);
+        if (idx >= 0) {
+          failedRows[idx] = { ...failedRows[idx], chinese: translation };
+        }
+      },
+      onRefined: (window, groups) => {
+        const next = applyRefinement(failedRows, window.expected, groups);
+        failedRows.splice(0, failedRows.length, ...next);
+        return true;
+      },
+      onPending: () => {},
+      onError: (msg, ids, stage) => {
+        failedErrors.push({ msg, ids, stage });
+      },
+    },
+    { debounce: 5, maxWait: 10 },
+  );
+
+  try {
+    failedTranslator.append({ id: "f1", text: "Do not exceed 0.25 mg" });
+    failedTranslator.append({ id: "f2", text: "when administering the dose." });
+    await failedTranslator.finish();
+
+    assert.equal(failedErrors.length, 1);
+    assert.deepEqual(failedErrors[0].ids, ["f1"]);
+    assert.deepEqual(failedRefineWindows, [["f2"]]);
+  } finally {
+    failedTranslator.dispose();
+  }
+});
+
+
