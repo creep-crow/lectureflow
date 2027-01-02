@@ -246,6 +246,7 @@ const transcriptListDataUrl = await compileToDataUrl(
 );
 
 const {
+  HeightFenwickTree,
   buildHeightOffsets,
   computeVirtualRange,
   estimateSegmentHeight,
@@ -622,5 +623,675 @@ test("TranscriptList consumes scrollTarget once per seq without pulling back on 
     });
     globalThis.requestAnimationFrame = origRAF;
     globalThis.cancelAnimationFrame = origCAF;
+  }
+});
+
+function assertFenwickParity(tree, heights, label) {
+  const expected = buildHeightOffsets(heights.length, (i) => heights[i]);
+  assert.equal(tree.length, heights.length, `${label}: length parity`);
+  assert.equal(
+    tree.totalHeight(),
+    expected[heights.length],
+    `${label}: totalHeight parity`,
+  );
+  for (let i = 0; i < heights.length; i++) {
+    const clamped = heights[i] > 0 ? heights[i] : 1;
+    assert.equal(tree.getHeight(i), clamped, `${label}: getHeight(${i})`);
+    assert.equal(tree.getOffset(i), expected[i], `${label}: getOffset(${i})`);
+  }
+  assert.equal(
+    tree.getOffset(heights.length),
+    expected[heights.length],
+    `${label}: getOffset(count)`,
+  );
+
+  const probeOffsets = [
+    -10,
+    0,
+    1,
+    Math.floor(expected[heights.length] / 3),
+    Math.floor(expected[heights.length] / 2),
+    Math.max(0, expected[heights.length] - 1),
+    expected[heights.length],
+    expected[heights.length] + 500,
+    Number.NaN,
+  ];
+  for (let i = 0; i < heights.length; i += Math.max(1, Math.floor(heights.length / 25))) {
+    probeOffsets.push(expected[i], Math.max(0, expected[i] - 1), expected[i] + 1);
+  }
+  for (const px of probeOffsets) {
+    assert.equal(
+      tree.findOffsetIndex(px),
+      findOffsetIndex(expected, px),
+      `${label}: findOffsetIndex(${px})`,
+    );
+  }
+
+  for (const viewportHeight of [0, 320, 600]) {
+    for (const scrollTop of [
+      0,
+      Math.floor(expected[heights.length] * 0.25),
+      Math.floor(expected[heights.length] * 0.5),
+      Math.max(0, expected[heights.length] - viewportHeight),
+      expected[heights.length] + 200,
+    ]) {
+      const fenwickRange = computeVirtualRange({
+        count: heights.length,
+        offsets: tree,
+        scrollTop,
+        viewportHeight,
+        overscan: 5,
+        fallbackCount: 24,
+      });
+      const arrayRange = computeVirtualRange({
+        count: heights.length,
+        offsets: expected,
+        scrollTop,
+        viewportHeight,
+        overscan: 5,
+        fallbackCount: 24,
+      });
+      assert.deepEqual(
+        fenwickRange,
+        arrayRange,
+        `${label}: computeVirtualRange(scrollTop=${scrollTop}, vh=${viewportHeight})`,
+      );
+    }
+  }
+}
+
+test("HeightFenwickTree maintains exact parity with buildHeightOffsets across empty, floor clamping, appends, updates, and resets", () => {
+  const tree = new HeightFenwickTree(16);
+
+  // Empty state parity
+  assertFenwickParity(tree, [], "empty");
+  assert.equal(tree.getHeight(-1), 0);
+  assert.equal(tree.getHeight(0), 0);
+  assert.equal(tree.update(0, 50), false);
+
+  // Append across multiple capacity doublings including <= 0 and NaN floor values
+  const heights = [];
+  for (let i = 0; i < 180; i++) {
+    const raw =
+      i % 29 === 0
+        ? 0
+        : i % 31 === 0
+          ? -12
+          : i % 37 === 0
+            ? Number.NaN
+            : 48 + ((i * 37) % 140);
+    heights.push(raw);
+    tree.append(raw);
+  }
+  assertFenwickParity(tree, heights, "after-appends");
+
+  // Point updates (including no-op, floor clamping, out-of-bounds)
+  assert.equal(tree.update(-1, 100), false);
+  assert.equal(tree.update(heights.length, 100), false);
+  assert.equal(tree.update(5, heights[5]), false);
+  for (let i = 0; i < heights.length; i += 7) {
+    const nextHeight = i % 2 === 0 ? 185 : 0;
+    heights[i] = nextHeight;
+    tree.update(i, nextHeight);
+  }
+  assertFenwickParity(tree, heights, "after-updates");
+
+  // Interleaved append after updates
+  for (let i = 0; i < 20; i++) {
+    const hVal = 64 + i * 3;
+    heights.push(hVal);
+    tree.append(hVal);
+  }
+  assertFenwickParity(tree, heights, "after-interleaved-appends");
+
+  // Shrink via reset
+  const shrunk = heights.slice(0, 42);
+  tree.reset(shrunk.length, (i) => shrunk[i]);
+  assertFenwickParity(tree, shrunk, "after-shrink-reset");
+
+  // Reset to empty
+  tree.reset(0, () => 0);
+  assertFenwickParity(tree, [], "after-empty-reset");
+});
+
+test("TranscriptList incremental Fenwick index handles ResizeObserver, stale entries, mode switches, container width resets, appends, shrinks, reorders, and scrollTarget jumps without O(N) rebuilds", async () => {
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  const origRO = globalThis.ResizeObserver;
+  const origReset = HeightFenwickTree.prototype.reset;
+  const origUpdate = HeightFenwickTree.prototype.update;
+  const origAppend = HeightFenwickTree.prototype.append;
+
+  const pendingFrames = new Map();
+  let nextFrame = 1;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrame++;
+    pendingFrames.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    pendingFrames.delete(id);
+  };
+  const flushFrames = async () => {
+    const cbs = [...pendingFrames.values()];
+    pendingFrames.clear();
+    await act(async () => {
+      for (const cb of cbs) cb(performance.now());
+    });
+  };
+
+  const observers = [];
+  class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.targets = new Set();
+      observers.push(this);
+    }
+    observe(node) {
+      this.targets.add(node);
+    }
+    unobserve(node) {
+      this.targets.delete(node);
+    }
+    disconnect() {
+      this.targets.clear();
+    }
+    trigger(entries) {
+      this.cb(entries, this);
+    }
+  }
+  globalThis.ResizeObserver = MockResizeObserver;
+
+  let resetCalls = 0;
+  let updateCalls = 0;
+  let appendCalls = 0;
+  HeightFenwickTree.prototype.reset = function (...args) {
+    resetCalls++;
+    return origReset.apply(this, args);
+  };
+  HeightFenwickTree.prototype.update = function (...args) {
+    updateCalls++;
+    return origUpdate.apply(this, args);
+  };
+  HeightFenwickTree.prototype.append = function (...args) {
+    appendCalls++;
+    return origAppend.apply(this, args);
+  };
+
+  const segments = makeSegments(500);
+  const scrollEl = doc.createElement("div");
+  scrollEl.clientHeight = 600;
+  scrollEl.clientWidth = 720;
+  scrollEl.scrollTop = 0;
+  const scrollRef = { current: scrollEl };
+
+  let contentResizeCount = 0;
+  const container = doc.createElement("div");
+  const root = createRoot(container);
+
+  const getSpacers = () => {
+    const listEl = container.childNodes[0];
+    const children = listEl.childNodes;
+    const first = children[0];
+    const last = children[children.length - 1];
+    const topSpacer =
+      first?.getAttribute?.("class") === "virtual-transcript-spacer"
+        ? Number.parseFloat(first.style.height) || 0
+        : 0;
+    const bottomSpacer =
+      last?.getAttribute?.("class") === "virtual-transcript-spacer" &&
+      last !== first
+        ? Number.parseFloat(last.style.height) || 0
+        : 0;
+    return { topSpacer, bottomSpacer };
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+
+    assert.equal(resetCalls, 1, "initial mount resets Fenwick tree once");
+    assert.equal(observers.length, 2, "mounts container and row ResizeObservers");
+    const containerRO = observers[0];
+    const rowRO = observers[1];
+
+    // Measure first 3 visible rows via ResizeObserver — must NOT call reset()
+    const rowWrappers = container.querySelectorAll(
+      (el) => el.getAttribute("data-segment-id") !== null,
+    );
+    const measuredByMode = new Map();
+    const row0 = rowWrappers[0];
+    const row1 = rowWrappers[1];
+    const row2 = rowWrappers[2];
+    const resetsBeforeResize = resetCalls;
+    const updatesBeforeResize = updateCalls;
+
+    await act(async () => {
+      rowRO.trigger([
+        { target: row0, borderBoxSize: [{ blockSize: 140 }] },
+        { target: row1, borderBoxSize: [{ blockSize: 165 }] },
+        { target: row2, borderBoxSize: [{ blockSize: 120 }] },
+      ]);
+    });
+    measuredByMode.set("b:seg-0", 140);
+    measuredByMode.set("b:seg-1", 165);
+    measuredByMode.set("b:seg-2", 120);
+
+    assert.equal(
+      resetCalls,
+      resetsBeforeResize,
+      "row ResizeObserver updates must not trigger O(N) tree reset",
+    );
+    assert.equal(
+      updateCalls,
+      updatesBeforeResize + 3,
+      "each measured active row calls O(log N) update",
+    );
+    assert.equal(contentResizeCount, 1);
+
+    // Verify spacers match buildHeightOffsets reference exactly
+    const expectedBilingualOffsets = buildHeightOffsets(segments.length, (i) => {
+      const seg = segments[i];
+      return (
+        measuredByMode.get("b:" + seg.id) ??
+        estimateSegmentHeight(seg, true, "live")
+      );
+    });
+    const expectedRangeAfterMeasure = computeVirtualRange({
+      count: segments.length,
+      offsets: expectedBilingualOffsets,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedRangeAfterMeasure.topSpacer,
+      bottomSpacer: expectedRangeAfterMeasure.bottomSpacer,
+    });
+
+    // <= 1 px jitter is ignored (no update, no onContentResize)
+    const updatesBeforeJitter = updateCalls;
+    const resizesBeforeJitter = contentResizeCount;
+    await act(async () => {
+      rowRO.trigger([{ target: row0, borderBoxSize: [{ blockSize: 141 }] }]);
+    });
+    assert.equal(updateCalls, updatesBeforeJitter);
+    assert.equal(contentResizeCount, resizesBeforeJitter);
+
+    // Verify scrollTarget jump uses measured Fenwick offsets accurately
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+          scrollTarget: { segmentId: "seg-250", seq: 1 },
+        }),
+      );
+    });
+    await flushFrames();
+    const seg250Top = expectedBilingualOffsets[250];
+    const seg250Height = expectedBilingualOffsets[251] - seg250Top;
+    const expectedJump = Math.max(
+      0,
+      seg250Top - Math.max(0, (600 - seg250Height) / 2),
+    );
+    assert.equal(
+      scrollEl.scrollTop,
+      expectedJump,
+      "scrollTarget jump matches buildHeightOffsets after row measurements",
+    );
+
+    // Reset scroll back to top for mode-switch and stale-entry tests
+    scrollEl.scrollTop = 0;
+    await act(async () => {
+      scrollEl.dispatchEvent({ type: "scroll" });
+    });
+    await flushFrames();
+
+    // Switch to English-only mode (showTranslation: false) -> triggers reset
+    const resetsBeforeModeSwitch = resetCalls;
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments,
+          showTranslation: false,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(resetCalls, resetsBeforeModeSwitch + 1);
+
+    // Measure seg-0 in English-only mode and verify exact parity
+    const eRow0 = container.querySelectorAll(
+      (el) => el.getAttribute("data-segment-id") === "seg-0",
+    )[0];
+    await act(async () => {
+      rowRO.trigger([{ target: eRow0, borderBoxSize: [{ blockSize: 82 }] }]);
+    });
+    measuredByMode.set("e:seg-0", 82);
+
+    const expectedEnglishOffsets = buildHeightOffsets(segments.length, (i) => {
+      const seg = segments[i];
+      return (
+        measuredByMode.get("e:" + seg.id) ??
+        estimateSegmentHeight(seg, false, "live")
+      );
+    });
+    const expectedEnglishRange = computeVirtualRange({
+      count: segments.length,
+      offsets: expectedEnglishOffsets,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedEnglishRange.topSpacer,
+      bottomSpacer: expectedEnglishRange.bottomSpacer,
+    });
+
+    // Switch back to bilingual mode -> cached b:seg-0/1/2 heights are restored
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedRangeAfterMeasure.topSpacer,
+      bottomSpacer: expectedRangeAfterMeasure.bottomSpacer,
+    });
+
+    // Incremental tail append + unmeasured row edit must NOT call reset()
+    const resetsBeforeAppend = resetCalls;
+    const appendsBeforeAppend = appendCalls;
+    const updatesBeforeEdit = updateCalls;
+    const editedAndAppended = segments.map((seg, idx) =>
+      idx === 400
+        ? {
+            ...seg,
+            chinese:
+              "这是一段很长很长的新译文，用来验证未测量行的估算高度可以通过增量 update 更新而不重建整棵树。".repeat(
+                3,
+              ),
+          }
+        : seg,
+    );
+    editedAndAppended.push(
+      {
+        id: "seg-500",
+        offset_ms: 500 * 2000,
+        english: "Appended live segment 500.",
+        chinese: "追加的实时片段 500。",
+      },
+      {
+        id: "seg-501",
+        offset_ms: 501 * 2000,
+        english: "Appended live segment 501.",
+        chinese: "追加的实时片段 501。",
+      },
+    );
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: editedAndAppended,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(
+      resetCalls,
+      resetsBeforeAppend,
+      "tail append + in-place edit must not trigger full reset",
+    );
+    assert.equal(appendCalls, appendsBeforeAppend + 2);
+    assert.equal(updateCalls, updatesBeforeEdit + 1);
+
+    const expectedAfterAppendOffsets = buildHeightOffsets(
+      editedAndAppended.length,
+      (i) => {
+        const seg = editedAndAppended[i];
+        return (
+          measuredByMode.get("b:" + seg.id) ??
+          estimateSegmentHeight(seg, true, "live")
+        );
+      },
+    );
+    const expectedAfterAppendRange = computeVirtualRange({
+      count: editedAndAppended.length,
+      offsets: expectedAfterAppendOffsets,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedAfterAppendRange.topSpacer,
+      bottomSpacer: expectedAfterAppendRange.bottomSpacer,
+    });
+
+    // Container width change <= 4px must NOT reset measurements
+    const resetsBeforeSmallWidth = resetCalls;
+    scrollEl.clientWidth = 723;
+    await act(async () => {
+      containerRO.trigger([{ target: scrollEl }]);
+    });
+    assert.equal(resetCalls, resetsBeforeSmallWidth);
+
+    // Container width change > 4px clears measured heights and resets Fenwick tree to estimates
+    scrollEl.clientWidth = 900;
+    await act(async () => {
+      containerRO.trigger([{ target: scrollEl }]);
+    });
+    assert.equal(resetCalls, resetsBeforeSmallWidth + 1);
+    const expectedEstimatedOffsets = buildHeightOffsets(
+      editedAndAppended.length,
+      (i) => estimateSegmentHeight(editedAndAppended[i], true, "live"),
+    );
+    const expectedEstimatedRange = computeVirtualRange({
+      count: editedAndAppended.length,
+      offsets: expectedEstimatedOffsets,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedEstimatedRange.topSpacer,
+      bottomSpacer: expectedEstimatedRange.bottomSpacer,
+    });
+
+    // Shrink list -> triggers reset and preserves parity
+    const resetsBeforeShrink = resetCalls;
+    const shrunkSegments = editedAndAppended.slice(0, 120);
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: shrunkSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(resetCalls, resetsBeforeShrink + 1);
+    const expectedShrunkOffsets = buildHeightOffsets(
+      shrunkSegments.length,
+      (i) => estimateSegmentHeight(shrunkSegments[i], true, "live"),
+    );
+    const expectedShrunkRange = computeVirtualRange({
+      count: shrunkSegments.length,
+      offsets: expectedShrunkOffsets,
+      scrollTop: 0,
+      viewportHeight: 600,
+      overscan: 4,
+    });
+    assert.deepEqual(getSpacers(), {
+      topSpacer: expectedShrunkRange.topSpacer,
+      bottomSpacer: expectedShrunkRange.bottomSpacer,
+    });
+
+    // Stale ResizeObserver entry for a removed/unmounted node must not update the tree
+    const staleNode = doc.createElement("div");
+    const updatesBeforeStale = updateCalls;
+    await act(async () => {
+      rowRO.trigger([{ target: staleNode, borderBoxSize: [{ blockSize: 210 }] }]);
+    });
+    assert.equal(updateCalls, updatesBeforeStale);
+
+    // Reorder list (same length, swapped IDs) -> triggers reset and preserves parity
+    const resetsBeforeReorder = resetCalls;
+    const reorderedSegments = [...shrunkSegments];
+    [reorderedSegments[0], reorderedSegments[1]] = [
+      reorderedSegments[1],
+      reorderedSegments[0],
+    ];
+    await act(async () => {
+      root.render(
+        h(TranscriptList, {
+          segments: reorderedSegments,
+          showTranslation: true,
+          scrollContainerRef: scrollRef,
+          onContentResize: () => {
+            contentResizeCount++;
+          },
+          overscan: 4,
+        }),
+      );
+    });
+    await flushFrames();
+    assert.equal(resetCalls, resetsBeforeReorder + 1);
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    HeightFenwickTree.prototype.reset = origReset;
+    HeightFenwickTree.prototype.update = origUpdate;
+    HeightFenwickTree.prototype.append = origAppend;
+    globalThis.ResizeObserver = origRO;
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});
+
+test("benchmark check: incremental HeightFenwickTree updates maintain parity and record before-and-after timings at 500 to 5,000 segments", (t) => {
+  const sizes = [500, 1500, 5000];
+  const updateCount = 100;
+
+  for (const n of sizes) {
+    const segments = makeSegments(n);
+    const modePrefix = "b:";
+
+    // Seed 50% of rows as measured
+    const baselineMapInit = new Map();
+    const incrementalMap = new Map();
+    for (let i = 0; i < n; i += 2) {
+      const hVal = 92 + (i % 45);
+      baselineMapInit.set(modePrefix + segments[i].id, hVal);
+      incrementalMap.set(modePrefix + segments[i].id, hVal);
+    }
+
+    const tree = new HeightFenwickTree(n);
+    tree.reset(
+      n,
+      (i) =>
+        incrementalMap.get(modePrefix + segments[i].id) ??
+        estimateSegmentHeight(segments[i], true, "live"),
+    );
+
+    // Before: clone full Map + full buildHeightOffsets on each resize update
+    let baselineMap = baselineMapInit;
+    let baselineOffsets = buildHeightOffsets(
+      n,
+      (i) =>
+        baselineMap.get(modePrefix + segments[i].id) ??
+        estimateSegmentHeight(segments[i], true, "live"),
+    );
+    const tBeforeStart = performance.now();
+    for (let u = 0; u < updateCount; u++) {
+      const idx = (u * 37) % n;
+      const nextH = 110 + ((u * 13) % 80);
+      baselineMap = new Map(baselineMap);
+      baselineMap.set(modePrefix + segments[idx].id, nextH);
+      baselineOffsets = buildHeightOffsets(
+        n,
+        (i) =>
+          baselineMap.get(modePrefix + segments[i].id) ??
+          estimateSegmentHeight(segments[i], true, "live"),
+      );
+    }
+    const beforeMs = performance.now() - tBeforeStart;
+
+    // After: mutate Map in place + O(log N) HeightFenwickTree.update
+    const tAfterStart = performance.now();
+    for (let u = 0; u < updateCount; u++) {
+      const idx = (u * 37) % n;
+      const nextH = 110 + ((u * 13) % 80);
+      incrementalMap.set(modePrefix + segments[idx].id, nextH);
+      tree.update(idx, nextH);
+    }
+    const afterMs = performance.now() - tAfterStart;
+
+    // Verify exact parity after all 100 updates
+    assert.equal(tree.totalHeight(), baselineOffsets[n]);
+    const midScroll = Math.floor(baselineOffsets[n] / 2);
+    assert.deepEqual(
+      computeVirtualRange({
+        count: n,
+        offsets: tree,
+        scrollTop: midScroll,
+        viewportHeight: 600,
+        overscan: 6,
+      }),
+      computeVirtualRange({
+        count: n,
+        offsets: baselineOffsets,
+        scrollTop: midScroll,
+        viewportHeight: 600,
+        overscan: 6,
+      }),
+    );
+
+    const speedup = afterMs > 0 ? beforeMs / afterMs : Infinity;
+    t.diagnostic(
+      `n=${n} (${updateCount} updates): before=${beforeMs.toFixed(3)}ms (${(beforeMs / updateCount).toFixed(4)}ms/op) vs after=${afterMs.toFixed(3)}ms (${(afterMs / updateCount).toFixed(5)}ms/op), speedup=${speedup.toFixed(1)}x`,
+    );
   }
 });
