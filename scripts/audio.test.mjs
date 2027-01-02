@@ -4038,20 +4038,23 @@ test("Exceeding the 180-second safety ceiling pauses capture with warning and dr
   const errors = [];
   const finals = [];
   let calls = 0;
-  const recorder = new GeminiChunks({
-    transcribe: () => {
-      calls++;
-      return new Promise((resolve) => {
-        const idx = calls;
-        resolvers.push(() => resolve("Drained " + idx));
-      });
+  const recorder = new GeminiChunks(
+    {
+      transcribe: () => {
+        calls++;
+        return new Promise((resolve) => {
+          const idx = calls;
+          resolvers.push(() => resolve("Drained " + idx));
+        });
+      },
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState() {},
+      onLevel() {},
+      onError: (e) => errors.push(e),
     },
-    onFinal: (text) => finals.push(text),
-    onInterim() {},
-    onState() {},
-    onLevel() {},
-    onError: (e) => errors.push(e),
-  });
+    { softBackpressure: false },
+  );
   try {
     await recorder.start();
     // Feed >186 seconds of continuous speech (~32 forced flushes) while the first transcribe call hangs.

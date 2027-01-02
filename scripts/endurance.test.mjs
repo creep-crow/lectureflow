@@ -3980,3 +3980,148 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 5 (Fault: Stop While Last Segmen
   }
 });
 
+// ---------------------------------------------------------------------------
+// MATRIX 6 (Fault 6): Multi-hour chunked session >180s stall recovery with default options
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Interruption Matrix 6 (Fault: Multi-Hour Chunked >180s Stall With Default Options): verifies soft backpressure pauses intake, never emits stopped, and recovers post-stall speech`, async () => {
+  const clock = installVirtualClock();
+  const fake = installFakeMediaAndWebSocket();
+  const states = [];
+  const errors = [];
+  const finals = [];
+  let stallMode = false;
+  const stalledResolvers = [];
+  let chunkIndex = 0;
+
+  // Deliberately omit GeminiChunksOptions to exercise production defaults.
+  const chunks = new modules.GeminiChunks({
+    transcribe: () => {
+      const idx = ++chunkIndex;
+      if (stallMode) {
+        return new Promise((resolve) => {
+          stalledResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(`Chunked endurance utterance ${idx}.`);
+    },
+    onFinal: (text) => finals.push(text),
+    onInterim() {},
+    onState: (s) => states.push(s),
+    onLevel() {},
+    onError: (e) => errors.push(e),
+  });
+
+  try {
+    await chunks.start();
+    await clock.flushMicrotasks(8);
+    assert.equal(states.at(-1), "live");
+    assert.equal(chunks.isCaptureActive(), true);
+
+    // Simulate 2 hours of periodic chunked speech before injecting a prolonged stall.
+    for (let hourBlock = 0; hourBlock < 24; hourBlock++) {
+      await clock.advance(5 * 60 * 1000); // 5 minutes per block -> 2 hours total
+      // 6 seconds of speech (60 frames * 3200 bytes) triggers a chunk flush.
+      for (let f = 0; f < 60; f++) {
+        fake.emitFrame(0.3, 3200);
+      }
+      await clock.flushMicrotasks(8);
+    }
+    const finalsBeforeStall = finals.length;
+    assert.ok(
+      finalsBeforeStall >= 24,
+      `expected >= 24 transcribed chunks across 2h pre-stall period, got ${finalsBeforeStall}`,
+    );
+
+    // Inject a >180-second transcription stall (200 seconds = 2000 frames * 3200 bytes).
+    stallMode = true;
+    for (let sec = 0; sec < 200; sec++) {
+      await clock.advance(1000);
+      for (let f = 0; f < 10; f++) {
+        fake.emitFrame(0.3, 3200);
+      }
+    }
+    await clock.flushMicrotasks(8);
+
+    assert.equal(
+      chunks.isBackpressurePaused,
+      true,
+      "default soft backpressure must pause intake during >180s stall",
+    );
+    assert.equal(
+      chunks.isCaptureActive(),
+      true,
+      "capture must stay active during >180s stall with default options",
+    );
+    assert.equal(
+      fake.stats().trackStopped,
+      false,
+      "microphone track must stay alive during >180s stall",
+    );
+    assert.equal(
+      states.includes("stopped"),
+      false,
+      "stopped must not be emitted during >180s stall",
+    );
+    assert.ok(
+      errors.some((e) => e.includes("暂缓新音频入队")),
+      "soft backpressure warning must be emitted",
+    );
+
+    // End the stall and drain stalled transcription requests.
+    stallMode = false;
+    while (stalledResolvers.length > 0) {
+      stalledResolvers.shift()(`Recovered stalled chunk ${finals.length + 1}.`);
+      await clock.flushMicrotasks(8);
+    }
+
+    assert.equal(
+      chunks.isBackpressurePaused,
+      false,
+      "soft backpressure must auto-resume once stalled queue drains",
+    );
+    assert.equal(
+      errors.at(-1),
+      "",
+      "soft backpressure error banner must clear after recovery",
+    );
+    assert.equal(
+      states.includes("stopped"),
+      false,
+      "stopped must not be emitted after draining stalled queue",
+    );
+
+    // Continue for another 30 minutes of post-stall speech and confirm recovery.
+    const finalsBeforePostStall = finals.length;
+    for (let block = 0; block < 6; block++) {
+      await clock.advance(5 * 60 * 1000);
+      for (let f = 0; f < 60; f++) {
+        fake.emitFrame(0.3, 3200);
+      }
+      await clock.flushMicrotasks(8);
+    }
+
+    assert.ok(
+      finals.length >= finalsBeforePostStall + 6,
+      `expected >= 6 post-stall chunks transcribed after recovery, got ${finals.length - finalsBeforePostStall}`,
+    );
+    assert.equal(
+      states.includes("stopped"),
+      false,
+      "stopped must not be emitted before explicit stop()",
+    );
+
+    await awaitWithClock(clock, chunks.stop(), { stepMs: 50 });
+    await clock.flushMicrotasks(8);
+    assert.equal(
+      states.filter((s) => s === "stopped").length,
+      1,
+      "stopped must be emitted once upon explicit stop()",
+    );
+  } finally {
+    while (stalledResolvers.length > 0) stalledResolvers.shift()("");
+    await chunks.cleanup();
+    fake.restore();
+    clock.restore();
+  }
+});
+
