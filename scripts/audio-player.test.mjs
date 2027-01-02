@@ -6224,6 +6224,213 @@ test("both createClassroomAudioStore and createMemoryAudioStore enforce strict m
   }
 });
 
+test("createClassroomAudioStore and createMemoryAudioStore produce identical metadata, timeline segments, and limit rejections across appendLiveChunk and saveMediaBlob append/replace paths", async () => {
+  const { audioStore } = await loadAudioModules();
+
+  const maxBytes = 24;
+  const fakeIdb = createPersistentFakeIndexedDB();
+  const idbStore = audioStore.createClassroomAudioStore({
+    indexedDB: fakeIdb.factory,
+    dbName: "lectureflow-write-plan-parity-idb",
+    maxBytes,
+  });
+  const memStore = audioStore.createMemoryAudioStore({ maxBytes });
+
+  const normalizeMeta = (meta) => {
+    assert.ok(meta);
+    assert.equal(typeof meta.createdAt, "number");
+    assert.equal(typeof meta.updatedAt, "number");
+    assert.ok(meta.updatedAt >= meta.createdAt);
+    const rest = { ...meta };
+    delete rest.createdAt;
+    delete rest.updatedAt;
+    return rest;
+  };
+
+  const snapshot = async (store, classroomId) => {
+    const loaded = await store.getClassroomAudio(classroomId);
+    assert.ok(loaded);
+    return {
+      meta: normalizeMeta(loaded.meta),
+      sessions: await Promise.all(
+        loaded.sessions.map(async (session) => ({
+          sessionIndex: session.sessionIndex,
+          mimeType: session.mimeType,
+          fileName: session.fileName,
+          byteLength: session.byteLength,
+          text: await session.blob.text(),
+        })),
+      ),
+    };
+  };
+
+  const runScenario = async (store) => {
+    const classroomId = "cls-write-plan-parity";
+    const handle0 = store.openLiveSession(classroomId);
+
+    // 1. appendLiveChunk: initial chunk with MIME fallback ("audio/webm")
+    const live0 = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["live-000"]), // 8 bytes, empty type
+      mimeType: "",
+      timelineStartMs: 0,
+      timelineEndMs: 5_000,
+      audioStartMs: 0,
+      durationMs: 5_000,
+    });
+
+    // 2. appendLiveChunk: second chunk extending session 0
+    const live1 = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["live-111"], { type: "audio/webm" }), // 8 bytes (total 16)
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 12_000,
+      audioStartMs: 0,
+      durationMs: 12_000,
+    });
+
+    // 3. appendLiveChunk: limit rejection (16 + 10 > 24) must not mutate state
+    const liveLimit = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["0123456789"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 0,
+      timelineEndMs: 18_000,
+      audioStartMs: 0,
+      durationMs: 18_000,
+    });
+    const afterLive = await snapshot(store, classroomId);
+
+    // 4. saveMediaBlob append: clamps timelineStartMs to retainedAudioTimelineEndMs (12_000)
+    const mediaAppend = await store.saveMediaBlob({
+      classroomId,
+      blob: new Blob(["part-2"], { type: "audio/mpeg" }), // 6 bytes (total 22)
+      source: "attached",
+      fileName: "part-2.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 7_500,
+      timelineStartMs: 4_000,
+      append: true,
+    });
+
+    // 5. saveMediaBlob append: limit rejection (22 + 4 > 24) must not mutate state
+    const mediaAppendLimit = await store.saveMediaBlob({
+      classroomId,
+      blob: new Blob(["over"], { type: "audio/mpeg" }),
+      source: "attached",
+      fileName: "over.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 3_000,
+      append: true,
+    });
+    const afterAppend = await snapshot(store, classroomId);
+
+    // 6. saveMediaBlob replace: resets chunks/meta, clamps negative timelineStartMs, invalidates live session
+    const mediaReplace = await store.saveMediaBlob({
+      classroomId,
+      blob: new Blob(["replaced!!"]), // 10 bytes, empty type -> "audio/mpeg" fallback
+      source: "import",
+      fileName: "replaced.mp3",
+      mimeType: "",
+      durationMs: 9_000,
+      timelineStartMs: -500,
+      append: false,
+    });
+
+    // Previous live session handle must be invalidated after replace
+    const staleAfterReplace = await store.appendLiveChunk({
+      classroomId,
+      sessionToken: handle0.sessionToken,
+      blob: new Blob(["stale"], { type: "audio/webm" }),
+      mimeType: "audio/webm",
+      timelineStartMs: 12_000,
+      timelineEndMs: 15_000,
+      audioStartMs: 12_000,
+      durationMs: 3_000,
+    });
+
+    // 7. saveMediaBlob single-file limit rejection (25 > 24) must not mutate state
+    const mediaReplaceLimit = await store.saveMediaBlob({
+      classroomId,
+      blob: new Blob(["x".repeat(25)], { type: "audio/mpeg" }),
+      source: "import",
+      fileName: "too-large.mp3",
+      mimeType: "audio/mpeg",
+      durationMs: 20_000,
+    });
+    const afterReplace = await snapshot(store, classroomId);
+
+    store.close();
+    return {
+      live0,
+      live1,
+      liveLimit,
+      afterLive,
+      mediaAppend,
+      mediaAppendLimit,
+      afterAppend,
+      mediaReplace,
+      staleAfterReplace,
+      mediaReplaceLimit,
+      afterReplace,
+    };
+  };
+
+  const idb = await runScenario(idbStore);
+  const mem = await runScenario(memStore);
+
+  // Successful write results match identically
+  assert.deepEqual(idb.live0, mem.live0);
+  assert.deepEqual(idb.live1, mem.live1);
+  assert.deepEqual(idb.mediaAppend, mem.mediaAppend);
+  assert.deepEqual(idb.mediaReplace, mem.mediaReplace);
+
+  // Metadata, timelineSegments, and loaded sessions match identically at every phase
+  assert.deepEqual(idb.afterLive, mem.afterLive);
+  assert.deepEqual(idb.afterAppend, mem.afterAppend);
+  assert.deepEqual(idb.afterReplace, mem.afterReplace);
+
+  // Verify key invariants on the shared snapshots
+  assert.equal(idb.afterLive.meta.mimeType, "audio/webm");
+  assert.equal(idb.afterLive.meta.totalBytes, 16);
+  assert.equal(idb.afterLive.meta.chunkCount, 2);
+
+  assert.equal(idb.afterAppend.meta.totalBytes, 22);
+  assert.equal(idb.afterAppend.meta.chunkCount, 3);
+  assert.equal(idb.afterAppend.meta.timelineSegments.length, 2);
+  assert.equal(idb.afterAppend.meta.timelineSegments[1].timelineStartMs, 12_000);
+  assert.equal(idb.afterAppend.meta.timelineSegments[1].audioStartMs, 12_000);
+  assert.equal(idb.afterAppend.meta.timelineSegments[1].sessionIndex, 1);
+  assert.equal(idb.afterAppend.meta.timelineSegments[1].fileName, "part-2.mp3");
+
+  assert.equal(idb.afterReplace.meta.mimeType, "audio/mpeg");
+  assert.equal(idb.afterReplace.meta.totalBytes, 10);
+  assert.equal(idb.afterReplace.meta.chunkCount, 1);
+  assert.equal(idb.afterReplace.meta.timelineSegments.length, 1);
+  assert.equal(idb.afterReplace.meta.timelineSegments[0].timelineStartMs, 0);
+  assert.equal(idb.afterReplace.meta.timelineSegments[0].sessionIndex, 0);
+  assert.equal(idb.afterReplace.meta.fileName, "replaced.mp3");
+
+  // Limit and conflict rejections match reason while preserving each backend's existing messages
+  for (const [key, expectedReason] of [
+    ["liveLimit", "limit"],
+    ["mediaAppendLimit", "limit"],
+    ["mediaReplaceLimit", "limit"],
+    ["staleAfterReplace", "conflict"],
+  ]) {
+    assert.equal(idb[key].ok, false, `${key} (idb)`);
+    assert.equal(mem[key].ok, false, `${key} (mem)`);
+    assert.equal(idb[key].reason, expectedReason, `${key} reason (idb)`);
+    assert.equal(mem[key].reason, expectedReason, `${key} reason (mem)`);
+    assert.ok(idb[key].message.length > 0, `${key} message (idb)`);
+    assert.ok(mem[key].message.length > 0, `${key} message (mem)`);
+  }
+});
+
 test("mid-session pause() and resume() with classroom timeline jump appends cleanly to the same store-allocated session", async () => {
   const { audioStore, recorder, timeline } = await loadAudioModules();
 

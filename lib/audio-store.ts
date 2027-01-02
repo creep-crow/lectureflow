@@ -648,6 +648,196 @@ function computeMetaDurationMs(
   return Math.max(maxEnd, Math.max(0, fallbackMs));
 }
 
+type LiveChunkWritePlan = {
+  chunkRecord: AudioChunkRecord;
+  nextMeta: ClassroomAudioMeta;
+  result: Extract<AudioWriteResult, { ok: true }>;
+};
+
+function buildLiveChunkWritePlan(
+  existing: ClassroomAudioMeta | undefined,
+  input: AppendLiveChunkInput,
+  resolved: Extract<ResolvedLiveChunkWrite, { ok: true }>,
+  now: number,
+): LiveChunkWritePlan {
+  const prevBytes = existing?.totalBytes ?? 0;
+  const nextBytes = prevBytes + input.blob.size;
+  const chunkIndex = existing?.chunkCount ?? 0;
+  const chunkRecord: AudioChunkRecord = {
+    classroomId: input.classroomId,
+    chunkIndex,
+    sessionIndex: resolved.sessionIndex,
+    blob: input.blob,
+    byteLength: input.blob.size,
+    createdAt: now,
+  };
+  const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
+  const timelineSegments = mergeLiveChunkTimelineSegments(
+    existing?.timelineSegments ?? [],
+    input,
+    resolved,
+    chunkIndex,
+    resolvedMime,
+  );
+  const nextMeta: ClassroomAudioMeta = {
+    classroomId: input.classroomId,
+    source: existing?.source ?? "live",
+    mimeType: existing?.mimeType || resolvedMime,
+    fileName: existing?.fileName,
+    totalBytes: nextBytes,
+    durationMs: computeMetaDurationMs(timelineSegments),
+    chunkCount: chunkIndex + 1,
+    timelineSegments,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+  return {
+    chunkRecord,
+    nextMeta,
+    result: {
+      ok: true,
+      totalBytes: nextBytes,
+      chunkIndex,
+      sessionIndex: resolved.sessionIndex,
+      audioStartMs: resolved.sessionBaseAudioStartMs,
+    },
+  };
+}
+
+type MediaBlobWritePlan =
+  | {
+      ok: true;
+      mode: "append" | "replace";
+      chunkRecord: AudioChunkRecord;
+      nextMeta: ClassroomAudioMeta;
+      result: Extract<AudioWriteResult, { ok: true }>;
+    }
+  | {
+      ok: false;
+      reason: "limit";
+      message: string;
+    };
+
+function buildMediaBlobWritePlan(
+  existing: ClassroomAudioMeta | undefined,
+  input: SaveMediaBlobInput,
+  now: number,
+  maxBytes: number,
+  appendLimitMessage: string,
+): MediaBlobWritePlan {
+  const mimeType = input.mimeType || input.blob.type || "audio/mpeg";
+  const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
+
+  if (input.append && existing) {
+    const nextBytes = existing.totalBytes + input.blob.size;
+    if (nextBytes > maxBytes) {
+      return {
+        ok: false,
+        reason: "limit",
+        message: appendLimitMessage,
+      };
+    }
+    const chunkIndex = existing.chunkCount;
+    const nextSessionIndex = maxSessionIndex(existing.timelineSegments) + 1;
+    const audioStartMs = computeMetaDurationMs(
+      existing.timelineSegments,
+      existing.durationMs,
+    );
+    const existingTimelineEndMs = retainedAudioTimelineEndMs(
+      existing.timelineSegments,
+    );
+    const timelineStartMs = Math.max(
+      existingTimelineEndMs,
+      Math.round(input.timelineStartMs ?? audioStartMs),
+    );
+    const seg: AudioTimelineSegment = {
+      timelineStartMs,
+      timelineEndMs: timelineStartMs + durationMs,
+      audioStartMs,
+      durationMs,
+      sessionIndex: nextSessionIndex,
+      mimeType,
+      ...(input.fileName ? { fileName: input.fileName } : {}),
+      startChunkIndex: chunkIndex,
+      endChunkIndex: chunkIndex,
+    };
+    const chunkRecord: AudioChunkRecord = {
+      classroomId: input.classroomId,
+      chunkIndex,
+      sessionIndex: nextSessionIndex,
+      blob: input.blob,
+      byteLength: input.blob.size,
+      createdAt: now,
+    };
+    const timelineSegments = [...existing.timelineSegments, seg];
+    const nextMeta: ClassroomAudioMeta = {
+      ...existing,
+      totalBytes: nextBytes,
+      durationMs: computeMetaDurationMs(timelineSegments),
+      chunkCount: chunkIndex + 1,
+      timelineSegments,
+      updatedAt: now,
+    };
+    return {
+      ok: true,
+      mode: "append",
+      chunkRecord,
+      nextMeta,
+      result: {
+        ok: true,
+        totalBytes: nextBytes,
+        chunkIndex,
+        sessionIndex: nextSessionIndex,
+      },
+    };
+  }
+
+  const timelineStartMs = Math.max(0, Math.round(input.timelineStartMs ?? 0));
+  const seg: AudioTimelineSegment = {
+    timelineStartMs,
+    timelineEndMs: timelineStartMs + durationMs,
+    audioStartMs: 0,
+    durationMs,
+    sessionIndex: 0,
+    mimeType,
+    ...(input.fileName ? { fileName: input.fileName } : {}),
+    startChunkIndex: 0,
+    endChunkIndex: 0,
+  };
+  const chunkRecord: AudioChunkRecord = {
+    classroomId: input.classroomId,
+    chunkIndex: 0,
+    sessionIndex: 0,
+    blob: input.blob,
+    byteLength: input.blob.size,
+    createdAt: now,
+  };
+  const nextMeta: ClassroomAudioMeta = {
+    classroomId: input.classroomId,
+    source: input.source,
+    mimeType,
+    fileName: input.fileName,
+    totalBytes: input.blob.size,
+    durationMs,
+    chunkCount: 1,
+    timelineSegments: [seg],
+    createdAt: now,
+    updatedAt: now,
+  };
+  return {
+    ok: true,
+    mode: "replace",
+    chunkRecord,
+    nextMeta,
+    result: {
+      ok: true,
+      totalBytes: input.blob.size,
+      chunkIndex: 0,
+      sessionIndex: 0,
+    },
+  };
+}
+
 export function applySessionDurationUpdate(
   existing: ClassroomAudioMeta,
   sessionIndex: number,
@@ -967,39 +1157,14 @@ export function createClassroomAudioStore(options?: {
               };
             }
 
-            const chunkIndex = existing?.chunkCount ?? 0;
-            const now = Date.now();
-            const chunkRecord: AudioChunkRecord = {
-              classroomId: input.classroomId,
-              chunkIndex,
-              sessionIndex: resolved.sessionIndex,
-              blob: input.blob,
-              byteLength: input.blob.size,
-              createdAt: now,
-            };
-            chunksStore.put(chunkRecord);
-
-            const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
-            const timelineSegments = mergeLiveChunkTimelineSegments(
-              existing?.timelineSegments ?? [],
+            const plan = buildLiveChunkWritePlan(
+              existing,
               input,
               resolved,
-              chunkIndex,
-              resolvedMime,
+              Date.now(),
             );
-            const nextMeta: ClassroomAudioMeta = {
-              classroomId: input.classroomId,
-              source: existing?.source ?? "live",
-              mimeType: existing?.mimeType || resolvedMime,
-              fileName: existing?.fileName,
-              totalBytes: nextBytes,
-              durationMs: computeMetaDurationMs(timelineSegments),
-              chunkCount: chunkIndex + 1,
-              timelineSegments,
-              createdAt: existing?.createdAt ?? now,
-              updatedAt: now,
-            };
-            metaStore.put(nextMeta);
+            chunksStore.put(plan.chunkRecord);
+            metaStore.put(plan.nextMeta);
             await transactionDone(tx);
             if (resolved.pendingAllocation) {
               liveSessions.commitAllocation(
@@ -1007,13 +1172,7 @@ export function createClassroomAudioStore(options?: {
                 resolved.pendingAllocation.allocated,
               );
             }
-            return {
-              ok: true,
-              totalBytes: nextBytes,
-              chunkIndex,
-              sessionIndex: resolved.sessionIndex,
-              audioStartMs: resolved.sessionBaseAudioStartMs,
-            };
+            return plan.result;
           },
           () => ({
             ok: false,
@@ -1051,126 +1210,32 @@ export function createClassroomAudioStore(options?: {
               metaStore.get(input.classroomId),
             )) as ClassroomAudioMeta | undefined;
 
-            const now = Date.now();
-            const mimeType = input.mimeType || input.blob.type || "audio/mpeg";
-            const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
-
-            if (input.append && existing) {
-              const nextBytes = existing.totalBytes + input.blob.size;
-              if (nextBytes > maxBytes) {
-                tx.abort();
-                return {
-                  ok: false,
-                  reason: "limit",
-                  message: `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 本地存储上限，本次未保存本地音频。`,
-                };
-              }
-              const chunkIndex = existing.chunkCount;
-              const nextSessionIndex =
-                existing.timelineSegments.reduce(
-                  (max, s) => Math.max(max, s.sessionIndex),
-                  -1,
-                ) + 1;
-              const audioStartMs = computeMetaDurationMs(
-                existing.timelineSegments,
-                existing.durationMs,
-              );
-              const existingTimelineEndMs = retainedAudioTimelineEndMs(
-                existing.timelineSegments,
-              );
-              const timelineStartMs = Math.max(
-                existingTimelineEndMs,
-                Math.round(input.timelineStartMs ?? audioStartMs),
-              );
-              const seg: AudioTimelineSegment = {
-                timelineStartMs,
-                timelineEndMs: timelineStartMs + durationMs,
-                audioStartMs,
-                durationMs,
-                sessionIndex: nextSessionIndex,
-                mimeType,
-                ...(input.fileName ? { fileName: input.fileName } : {}),
-                startChunkIndex: chunkIndex,
-                endChunkIndex: chunkIndex,
-              };
-              chunksStore.put({
-                classroomId: input.classroomId,
-                chunkIndex,
-                sessionIndex: nextSessionIndex,
-                blob: input.blob,
-                byteLength: input.blob.size,
-                createdAt: now,
-              } satisfies AudioChunkRecord);
-              const timelineSegments = [...existing.timelineSegments, seg];
-              metaStore.put({
-                ...existing,
-                totalBytes: nextBytes,
-                durationMs: computeMetaDurationMs(timelineSegments),
-                chunkCount: chunkIndex + 1,
-                timelineSegments,
-                updatedAt: now,
-              } satisfies ClassroomAudioMeta);
-              await transactionDone(tx);
-              return {
-                ok: true,
-                totalBytes: nextBytes,
-                chunkIndex,
-                sessionIndex: nextSessionIndex,
-              };
+            const plan = buildMediaBlobWritePlan(
+              existing,
+              input,
+              Date.now(),
+              maxBytes,
+              `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 本地存储上限，本次未保存本地音频。`,
+            );
+            if (!plan.ok) {
+              tx.abort();
+              return plan;
             }
-
-            if (existing) {
+            if (plan.mode === "replace" && existing) {
               await deleteAllChunksForClassroom(chunksStore, input.classroomId);
             }
-
-            const timelineStartMs = Math.max(
-              0,
-              Math.round(input.timelineStartMs ?? 0),
-            );
-            const seg: AudioTimelineSegment = {
-              timelineStartMs,
-              timelineEndMs: timelineStartMs + durationMs,
-              audioStartMs: 0,
-              durationMs,
-              sessionIndex: 0,
-              mimeType,
-              ...(input.fileName ? { fileName: input.fileName } : {}),
-              startChunkIndex: 0,
-              endChunkIndex: 0,
-            };
-            chunksStore.put({
-              classroomId: input.classroomId,
-              chunkIndex: 0,
-              sessionIndex: 0,
-              blob: input.blob,
-              byteLength: input.blob.size,
-              createdAt: now,
-            } satisfies AudioChunkRecord);
-            metaStore.put({
-              classroomId: input.classroomId,
-              source: input.source,
-              mimeType,
-              fileName: input.fileName,
-              totalBytes: input.blob.size,
-              durationMs,
-              chunkCount: 1,
-              timelineSegments: [seg],
-              createdAt: now,
-              updatedAt: now,
-            } satisfies ClassroomAudioMeta);
+            chunksStore.put(plan.chunkRecord);
+            metaStore.put(plan.nextMeta);
             await transactionDone(tx);
-            liveSessions.invalidateClassroom(input.classroomId);
-            return {
-              ok: true,
-              totalBytes: input.blob.size,
-              chunkIndex: 0,
-              sessionIndex: 0,
-            };
+            if (plan.mode === "replace") {
+              liveSessions.invalidateClassroom(input.classroomId);
+            }
+            return plan.result;
           },
           () => ({
             ok: false,
             reason: "unsupported",
-            message: "当前浏览器环境不支持本地 IndexedDB 音频存储。",
+            message: UNSUPPORTED_STORAGE_MESSAGE,
           }),
         );
       } catch (err) {
@@ -1337,52 +1402,23 @@ export function createMemoryAudioStore(options?: {
         quotaErr.name = "QuotaExceededError";
         return toWriteFailure(quotaErr);
       }
-      const chunkIndex = existing?.chunkCount ?? 0;
-      const now = Date.now();
-      const list = chunksByClassroom.get(input.classroomId) ?? [];
-      list.push({
-        classroomId: input.classroomId,
-        chunkIndex,
-        sessionIndex: resolved.sessionIndex,
-        blob: input.blob,
-        byteLength: input.blob.size,
-        createdAt: now,
-      });
-      chunksByClassroom.set(input.classroomId, list);
-
-      const resolvedMime = input.mimeType || input.blob.type || "audio/webm";
-      const timelineSegments = mergeLiveChunkTimelineSegments(
-        existing?.timelineSegments ?? [],
+      const plan = buildLiveChunkWritePlan(
+        existing,
         input,
         resolved,
-        chunkIndex,
-        resolvedMime,
+        Date.now(),
       );
-      metas.set(input.classroomId, {
-        classroomId: input.classroomId,
-        source: existing?.source ?? "live",
-        mimeType: existing?.mimeType || resolvedMime,
-        fileName: existing?.fileName,
-        totalBytes: nextBytes,
-        durationMs: computeMetaDurationMs(timelineSegments),
-        chunkCount: chunkIndex + 1,
-        timelineSegments,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      });
+      const list = chunksByClassroom.get(input.classroomId) ?? [];
+      list.push(plan.chunkRecord);
+      chunksByClassroom.set(input.classroomId, list);
+      metas.set(input.classroomId, plan.nextMeta);
       if (resolved.pendingAllocation) {
         liveSessions.commitAllocation(
           resolved.pendingAllocation.record,
           resolved.pendingAllocation.allocated,
         );
       }
-      return {
-        ok: true,
-        totalBytes: nextBytes,
-        chunkIndex,
-        sessionIndex: resolved.sessionIndex,
-        audioStartMs: resolved.sessionBaseAudioStartMs,
-      };
+      return plan.result;
     },
 
     async saveMediaBlob(input) {
@@ -1403,115 +1439,27 @@ export function createMemoryAudioStore(options?: {
         quotaErr.name = "QuotaExceededError";
         return toWriteFailure(quotaErr);
       }
-      const now = Date.now();
-      const mimeType = input.mimeType || input.blob.type || "audio/mpeg";
-      const durationMs = Math.max(0, Math.round(input.durationMs ?? 0));
-
-      if (input.append && existing) {
-        const nextBytes = existing.totalBytes + input.blob.size;
-        if (nextBytes > maxBytes) {
-          return {
-            ok: false,
-            reason: "limit",
-            message: `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 存储上限。`,
-          };
-        }
-        const chunkIndex = existing.chunkCount;
-        const nextSessionIndex =
-          existing.timelineSegments.reduce(
-            (max, s) => Math.max(max, s.sessionIndex),
-            -1,
-          ) + 1;
-        const audioStartMs = computeMetaDurationMs(
-          existing.timelineSegments,
-          existing.durationMs,
-        );
-        const existingTimelineEndMs = retainedAudioTimelineEndMs(
-          existing.timelineSegments,
-        );
-        const timelineStartMs = Math.max(
-          existingTimelineEndMs,
-          Math.round(input.timelineStartMs ?? audioStartMs),
-        );
-        const seg: AudioTimelineSegment = {
-          timelineStartMs,
-          timelineEndMs: timelineStartMs + durationMs,
-          audioStartMs,
-          durationMs,
-          sessionIndex: nextSessionIndex,
-          mimeType,
-          ...(input.fileName ? { fileName: input.fileName } : {}),
-          startChunkIndex: chunkIndex,
-          endChunkIndex: chunkIndex,
-        };
-        const list = chunksByClassroom.get(input.classroomId) ?? [];
-        list.push({
-          classroomId: input.classroomId,
-          chunkIndex,
-          sessionIndex: nextSessionIndex,
-          blob: input.blob,
-          byteLength: input.blob.size,
-          createdAt: now,
-        });
-        chunksByClassroom.set(input.classroomId, list);
-        const timelineSegments = [...existing.timelineSegments, seg];
-        metas.set(input.classroomId, {
-          ...existing,
-          totalBytes: nextBytes,
-          durationMs: computeMetaDurationMs(timelineSegments),
-          chunkCount: chunkIndex + 1,
-          timelineSegments,
-          updatedAt: now,
-        });
-        return {
-          ok: true,
-          totalBytes: nextBytes,
-          chunkIndex,
-          sessionIndex: nextSessionIndex,
-        };
+      const plan = buildMediaBlobWritePlan(
+        existing,
+        input,
+        Date.now(),
+        maxBytes,
+        `追加音频后超出单课堂 ${Math.round(maxBytes / (1024 * 1024))} MB 存储上限。`,
+      );
+      if (!plan.ok) {
+        return plan;
       }
-
-      const timelineStartMs = Math.max(0, Math.round(input.timelineStartMs ?? 0));
-      const seg: AudioTimelineSegment = {
-        timelineStartMs,
-        timelineEndMs: timelineStartMs + durationMs,
-        audioStartMs: 0,
-        durationMs,
-        sessionIndex: 0,
-        mimeType,
-        ...(input.fileName ? { fileName: input.fileName } : {}),
-        startChunkIndex: 0,
-        endChunkIndex: 0,
-      };
-      chunksByClassroom.set(input.classroomId, [
-        {
-          classroomId: input.classroomId,
-          chunkIndex: 0,
-          sessionIndex: 0,
-          blob: input.blob,
-          byteLength: input.blob.size,
-          createdAt: now,
-        },
-      ]);
-      metas.set(input.classroomId, {
-        classroomId: input.classroomId,
-        source: input.source,
-        mimeType,
-        fileName: input.fileName,
-        totalBytes: input.blob.size,
-        durationMs,
-        chunkCount: 1,
-        timelineSegments: [seg],
-        createdAt: now,
-        updatedAt: now,
-      });
+      if (plan.mode === "append") {
+        const list = chunksByClassroom.get(input.classroomId) ?? [];
+        list.push(plan.chunkRecord);
+        chunksByClassroom.set(input.classroomId, list);
+        metas.set(input.classroomId, plan.nextMeta);
+        return plan.result;
+      }
+      chunksByClassroom.set(input.classroomId, [plan.chunkRecord]);
+      metas.set(input.classroomId, plan.nextMeta);
       liveSessions.invalidateClassroom(input.classroomId);
-      return {
-        ok: true,
-        totalBytes: input.blob.size,
-        chunkIndex: 0,
-        sessionIndex: 0,
-      };
+      return plan.result;
     },
 
     async updateSessionDuration(classroomId, sessionIndex, durationMs) {
