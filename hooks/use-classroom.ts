@@ -1578,6 +1578,8 @@ export function useClassroom() {
         speakerPatchInFlightRef.current.size ||
         hasPendingNotes() ||
         recorder.current ||
+        stopPromiseRef.current ||
+        audioStopPromiseRef.current ||
         importingRef.current ||
         pendingRef.current
       ) {
@@ -1960,6 +1962,8 @@ export function useClassroom() {
       (!options?.ignoreImporting && importingRef.current) ||
       hasActiveClassroomBlockingPendingSaves() ||
       hasActiveClassroomPendingSpeakerEdits() ||
+      Boolean(stopPromiseRef.current) ||
+      Boolean(audioStopPromiseRef.current) ||
       pendingRef.current > 0 ||
       translationPending > 0
     );
@@ -2093,6 +2097,11 @@ export function useClassroom() {
     let liveAudioRecorder: LiveAudioRecorder | null = null;
     let reportedError = false;
     try {
+      while (stopPromiseRef.current) {
+        await stopPromiseRef.current;
+        if (startRunRef.current !== runId || cancellingConnectRef.current)
+          return;
+      }
       let c = currentRef.current;
       let fresh = false;
       if (!c || demoRef.current) {
@@ -2296,6 +2305,7 @@ export function useClassroom() {
             (live !== null && recorder.current !== live)
           )
             return;
+          const wasStopping = statusRef.current === "stopping";
           if (s === "stopped") {
             instanceStopped = true;
           }
@@ -2312,7 +2322,23 @@ export function useClassroom() {
             clearCaptureHealth();
             if (recorder.current === live) recorder.current = null;
             void stopAudioRecorder(liveAudioRecorder);
-            void translator.finish();
+            if (!wasStopping && !stopPromiseRef.current) {
+              const run = (async () => {
+                await drainAllSaves();
+                if (
+                  startRunRef.current === runId &&
+                  semantic.current === translator &&
+                  statusRef.current === "idle"
+                ) {
+                  void translator.finish().finally(() => void drainAllSaves());
+                }
+              })().finally(() => {
+                if (stopPromiseRef.current === run) {
+                  stopPromiseRef.current = null;
+                }
+              });
+              stopPromiseRef.current = run;
+            }
           }
         },
       };
@@ -2484,6 +2510,8 @@ export function useClassroom() {
       await audioStop;
       return;
     }
+    const stopRunId = startRunRef.current;
+    const activeTranslator = semantic.current;
     updateStatus("stopping");
     const run = (async () => {
       try {
@@ -2502,7 +2530,13 @@ export function useClassroom() {
         setInterim("");
       }
       await drainAllSaves();
-      void semantic.current?.finish().finally(() => void drainAllSaves());
+      if (
+        startRunRef.current === stopRunId &&
+        semantic.current === activeTranslator &&
+        statusRef.current === "idle"
+      ) {
+        void semantic.current?.finish().finally(() => void drainAllSaves());
+      }
     })().finally(() => {
       if (stopPromiseRef.current === run) stopPromiseRef.current = null;
     });

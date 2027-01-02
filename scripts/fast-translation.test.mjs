@@ -4739,3 +4739,199 @@ test("refinementWindow treats whitespace-only chinese as empty and ignores cover
   validateGroups(unmergedWin.fragments, unmergedWin.drafts, true);
 });
 
+test("stop-epoch guard prevents stale finish() from aborting active 429 retries or forcing premature polish after quick stop-and-resume", async () => {
+  let s2Calls = 0;
+  let refineCalls = 0;
+  let refinedBeforeS2Recovered = false;
+  const f = fixture(
+    {
+      concurrency: () => 2,
+      translate: async (fragment) => {
+        if (fragment.id === "s1") {
+          return "当大气压下降时";
+        }
+        if (fragment.id === "s2") {
+          s2Calls++;
+          if (s2Calls === 1) {
+            const err = new Error("HTTP 429 rate limited");
+            err.status = 429;
+            err.retryAfterMs = 120;
+            throw err;
+          }
+          return "沸点随之降低。";
+        }
+        return `译文 ${fragment.id}。`;
+      },
+      refine: async (window) => {
+        refineCalls++;
+        if (s2Calls < 2) refinedBeforeS2Recovered = true;
+        return [
+          {
+            ids: window.fragments.map((r) => r.id),
+            translation: "当大气压下降时，沸点随之降低。",
+          },
+        ];
+      },
+    },
+    [],
+    {
+      debounce: 200,
+      maxWait: 1000,
+      finishDrainBudgetMs: 40,
+      recoveryBaseMs: 20,
+      recoveryMaxMs: 200,
+    },
+  );
+
+  let releaseSlowSaves;
+  const slowSavesGate = new Promise((resolve) => {
+    releaseSlowSaves = resolve;
+  });
+
+  try {
+    let startRunId = 1;
+    let status = "live";
+    let stopPromise = null;
+    const activeSemantic = f.translator;
+
+    f.append("s1", "When atmospheric pressure drops");
+    f.append("s2", "the boiling point falls.");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(s2Calls, 1, "s2 should hit initial 429 retry");
+
+    // Simulate stop() setting status="idle" before slow drainAllSaves() completes
+    const stopRunId = startRunId;
+    const activeTranslator = activeSemantic;
+    status = "idle";
+    const stopRun = (async () => {
+      await slowSavesGate;
+      if (
+        startRunId === stopRunId &&
+        activeSemantic === activeTranslator &&
+        status === "idle"
+      ) {
+        await activeTranslator.finish();
+      }
+    })().finally(() => {
+      if (stopPromise === stopRun) stopPromise = null;
+    });
+    stopPromise = stopRun;
+
+    // Immediately resume via start(): increments runId, awaits stopPromise, then resumes translator
+    const resumedStart = (async () => {
+      const runId = ++startRunId;
+      while (stopPromise) {
+        await stopPromise;
+        if (startRunId !== runId) return;
+      }
+      status = "live";
+      activeSemantic.resume();
+    })();
+
+    // Release slow saves: stale stop must skip finish() because startRunId moved to 2
+    releaseSlowSaves();
+    await resumedStart;
+    assert.equal(stopPromise, null);
+    assert.equal(status, "live");
+
+    // Wait past s2's 120ms retryAfterMs (> 40ms finishDrainBudgetMs)
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      s2Calls,
+      2,
+      "active 429 retry exceeding finishDrainBudgetMs must complete instead of being aborted by stale stop",
+    );
+    assert.equal(f.errors.length, 0, "no draft error should be emitted");
+    assert.equal(
+      refinedBeforeS2Recovered,
+      false,
+      "unfinished clause must not be prematurely polished before resumed retry completes",
+    );
+
+    // Finalize cleanly on the active run epoch
+    status = "idle";
+    await f.translator.finish();
+    assert.ok(refineCalls >= 1);
+    assert.equal(
+      f.rows().find((r) => r.id === "s1")?.chinese,
+      "当大气压下降时，沸点随之降低。",
+    );
+  } finally {
+    releaseSlowSaves?.();
+    f.translator.dispose();
+  }
+});
+
+test("hooks/use-classroom.ts guards stop/unplanned-stop finish() with run IDs, awaits stopPromiseRef in start(), and blocks unload/transitions while stop or audio drains", async () => {
+  const source = await readFile(
+    new URL("../hooks/use-classroom.ts", import.meta.url),
+    "utf8",
+  );
+
+  // 1. start() awaits stopPromiseRef.current before newClassroom() and refreshClassroomIfStale()
+  const startMatch = source.match(
+    /async function start\(\)\s*\{[\s\S]*?\n\s{2}\}/,
+  );
+  assert.ok(startMatch, "start() must exist in hooks/use-classroom.ts");
+  const startBody = startMatch[0];
+  const stopWaitIdx = startBody.indexOf("while (stopPromiseRef.current)");
+  const newClassroomIdx = startBody.indexOf("await newClassroom(");
+  const refreshIdx = startBody.indexOf("await refreshClassroomIfStale(");
+  assert.ok(stopWaitIdx !== -1, "start() must await stopPromiseRef.current");
+  assert.ok(
+    stopWaitIdx < newClassroomIdx && newClassroomIdx < refreshIdx,
+    "start() must await stopPromiseRef.current before newClassroom() and refreshClassroomIfStale()",
+  );
+  assert.match(
+    startBody.slice(stopWaitIdx, stopWaitIdx + 220),
+    /await stopPromiseRef\.current;[\s\S]*?if \(startRunRef\.current !== runId \|\| cancellingConnectRef\.current\)/,
+  );
+
+  // 2. stop() captures stopRunId and activeTranslator, guards finish() on run epoch/translator/idle
+  const stopMatch = source.match(
+    /async function stop\(\)\s*\{[\s\S]*?\n\s{2}\}/,
+  );
+  assert.ok(stopMatch, "stop() must exist in hooks/use-classroom.ts");
+  const stopBody = stopMatch[0];
+  assert.match(stopBody, /const stopRunId = startRunRef\.current;/);
+  assert.match(stopBody, /const activeTranslator = semantic\.current;/);
+  assert.match(
+    stopBody,
+    /await drainAllSaves\(\);[\s\S]*?if \(\s*startRunRef\.current === stopRunId &&\s*semantic\.current === activeTranslator &&\s*statusRef\.current === "idle"\s*\)\s*\{\s*void semantic\.current\?\.finish\(\)\.finally\(\(\) => void drainAllSaves\(\)\);/,
+  );
+  assert.match(
+    stopBody,
+    /if \(stopPromiseRef\.current === run\) stopPromiseRef\.current = null;/,
+  );
+
+  // 3. Unplanned onState("stopped") tracks stopPromiseRef, drains saves before/after guarded finish()
+  const onStateMatch = source.match(
+    /onState:\s*\(s\)\s*=>\s*\{[\s\S]*?\n\s{8}\},/,
+  );
+  assert.ok(onStateMatch, "onState handler must exist in hooks/use-classroom.ts");
+  const onStateBody = onStateMatch[0];
+  assert.match(onStateBody, /void stopAudioRecorder\(liveAudioRecorder\);/);
+  assert.match(
+    onStateBody,
+    /await drainAllSaves\(\);[\s\S]*?if \(\s*startRunRef\.current === runId &&\s*semantic\.current === translator &&\s*statusRef\.current === "idle"\s*\)\s*\{\s*void translator\.finish\(\)\.finally\(\(\) => void drainAllSaves\(\)\);/,
+  );
+  assert.match(
+    onStateBody,
+    /if \(stopPromiseRef\.current === run\)\s*\{\s*stopPromiseRef\.current = null;\s*\}/,
+  );
+
+  // 4. beforeunload and hasClassroomTransitionBlocker() check stopPromiseRef and audioStopPromiseRef
+  const unloadIdx = source.indexOf("const unload = (e: BeforeUnloadEvent)");
+  assert.ok(unloadIdx !== -1);
+  const unloadSlice = source.slice(unloadIdx, unloadIdx + 480);
+  assert.match(unloadSlice, /stopPromiseRef\.current/);
+  assert.match(unloadSlice, /audioStopPromiseRef\.current/);
+
+  const blockerIdx = source.indexOf("function hasClassroomTransitionBlocker(");
+  assert.ok(blockerIdx !== -1);
+  const blockerSlice = source.slice(blockerIdx, blockerIdx + 550);
+  assert.match(blockerSlice, /stopPromiseRef\.current/);
+  assert.match(blockerSlice, /audioStopPromiseRef\.current/);
+});
+
+

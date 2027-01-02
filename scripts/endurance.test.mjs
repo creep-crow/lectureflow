@@ -3980,3 +3980,278 @@ test(`[${SIMULATION_LABEL}] Interruption Matrix 5 (Fault: Stop While Last Segmen
   }
 });
 
+// ---------------------------------------------------------------------------
+// REGRESSION: Quick stop-and-resume during slow saves must not abort active 429 retries
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Stop-and-resume during slow saves: start() awaits stopPromiseRef, stale stop skips finish(), and active 20s 429 retry completes cleanly`, async () => {
+  let seg2Attempts = 0;
+  const ctx = await createSimulatedMatrixScenario({
+    name: "stop-resume-slow-saves",
+    seed: 0x2006,
+    translationKeys: ["resume-key-1"],
+    translationConcurrency: 2,
+    translateHandler: async ({ fragment }) => {
+      if (fragment.id === "seg-0002") {
+        seg2Attempts++;
+        if (seg2Attempts === 1) {
+          const err = new Error("HTTP 429 Too Many Requests");
+          err.status = 429;
+          err.retryAfterMs = 20_000;
+          throw err;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return `恢复译文：${fragment.text.slice(0, 40)}`;
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    // Emit seg-0001 and seg-0002 (seg-0002 hits a 20s 429 retry > 15s finishDrainBudgetMs)
+    await ctx.clock.advance(400);
+    ctx.fake.emitFrame(0.35);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "When atmospheric pressure drops across high terrain",
+        },
+      },
+    });
+    await ctx.clock.flushMicrotasks(12);
+
+    await ctx.clock.advance(400);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "the boiling point of water falls below one hundred degrees.",
+        },
+      },
+    });
+    await ctx.clock.advance(150);
+    assert.equal(seg2Attempts, 1, "seg-0002 should enter 20s 429 recovery");
+
+    // Simulate slow drainAllSaves() during manual stop() followed by immediate start()
+    let startRunId = 1;
+    let status = "live";
+    let stopPromise = null;
+    let finishCalls = 0;
+    let releaseSlowDrain;
+    const slowDrainGate = new Promise((resolve) => {
+      releaseSlowDrain = resolve;
+    });
+
+    const stopRunId = startRunId;
+    const activeTranslator = ctx.translator;
+    status = "idle";
+    const stopRun = (async () => {
+      await slowDrainGate;
+      await ctx.drainAllSaves();
+      if (
+        startRunId === stopRunId &&
+        ctx.translator === activeTranslator &&
+        status === "idle"
+      ) {
+        finishCalls++;
+        void activeTranslator.finish().finally(() => void ctx.drainAllSaves());
+      }
+    })().finally(() => {
+      if (stopPromise === stopRun) stopPromise = null;
+    });
+    stopPromise = stopRun;
+
+    // Immediate start() increments runId, awaits stopPromise, then resumes translator
+    const startRun = (async () => {
+      const runId = ++startRunId;
+      while (stopPromise) {
+        await stopPromise;
+        if (startRunId !== runId) return;
+      }
+      status = "live";
+      ctx.translator.resume();
+    })();
+
+    // Release slow drain: stale stop must skip finish() and clear stopPromise
+    releaseSlowDrain();
+    await awaitWithClock(ctx.clock, startRun, { stepMs: 100 });
+    assert.equal(stopPromise, null);
+    assert.equal(
+      finishCalls,
+      0,
+      "stale stop must skip finish() after start() advances startRunId",
+    );
+
+    // Advance virtual clock past the 20s retry-after window (beyond 15s finishDrainBudgetMs)
+    await ctx.clock.advance(22_000);
+    assert.equal(
+      seg2Attempts,
+      2,
+      "seg-0002 20s 429 retry must succeed without being aborted by stale finish()",
+    );
+    assert.equal(
+      ctx.translatorErrors.filter((e) => e.stage === "draft").length,
+      0,
+      "no draft translation error should occur when stale stop is suppressed",
+    );
+
+    // Clean stop on the active run epoch
+    status = "idle";
+    await awaitWithClock(ctx.clock, ctx.controller.stop(), { stepMs: 100 });
+    await awaitWithClock(ctx.clock, ctx.translator.finish(), {
+      stepMs: 250,
+      maxVirtualMs: 20_000,
+    });
+    assert.equal(await ctx.drainAllSaves(), true);
+
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    assert.equal(reopen.ok, true, reopen.mismatches.join("; "));
+    assert.equal(reopen.sqliteTotalRows, 2);
+    assert.equal(
+      (await ctx.journal.listPendingForClassroom(ctx.classroom.id)).length,
+      0,
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// REGRESSION: Unplanned onState("stopped") tail-save draining and unload/transition guards
+// ---------------------------------------------------------------------------
+test(`[${SIMULATION_LABEL}] Unplanned onState("stopped") drains tail saves and blocks unload/transitions while stop or audio finalization is active`, async () => {
+  const ctx = await createSimulatedMatrixScenario({
+    name: "unplanned-stop-tail-saves",
+    seed: 0x2007,
+    translationKeys: ["unplanned-key-1"],
+    translationConcurrency: 1,
+    translateHandler: async ({ fragment }) => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return `意外停止译文：${fragment.text.slice(0, 40)}`;
+    },
+  });
+
+  try {
+    await ctx.controller.start();
+    await ctx.clock.flushMicrotasks(12);
+
+    ctx.setSyncPaused(true);
+    await ctx.clock.advance(300);
+    ctx.fake.emitFrame(0.35);
+    ctx.fake.activeSocket().receive({
+      serverContent: {
+        inputTranscription: {
+          text: "Segment captured right before an unplanned stream stop.",
+        },
+      },
+    });
+    await ctx.clock.flushMicrotasks(8);
+
+    // Mirror use-classroom.ts unplanned onState("stopped") lifecycle + guards
+    const runId = 1;
+    const startRunId = 1;
+    const status = "idle";
+    let stopPromise = null;
+    let releaseAudioStop;
+    let audioStopPromise = new Promise((resolve) => {
+      releaseAudioStop = resolve;
+    }).finally(() => {
+      audioStopPromise = null;
+    });
+
+    const isUnloadBlocked = () =>
+      Boolean(stopPromise || audioStopPromise || ctx.saveQueue.size);
+    const isTransitionBlocked = () =>
+      status !== "idle" ||
+      Boolean(stopPromise) ||
+      Boolean(audioStopPromise) ||
+      ctx.saveQueue.size > 0;
+
+    let tailDrainPromise = null;
+    let releaseFirstDrain;
+    const firstDrainGate = new Promise((resolve) => {
+      releaseFirstDrain = resolve;
+    });
+
+    const unplannedRun = (async () => {
+      await firstDrainGate;
+      await ctx.drainAllSaves();
+      if (startRunId === runId && status === "idle") {
+        tailDrainPromise = ctx.translator
+          .finish()
+          .finally(() => ctx.drainAllSaves());
+      }
+    })().finally(() => {
+      if (stopPromise === unplannedRun) stopPromise = null;
+    });
+    stopPromise = unplannedRun;
+
+    // While stopPromise & audioStopPromise are active, both unload and transition must be blocked
+    assert.equal(
+      isUnloadBlocked(),
+      true,
+      "beforeunload must be blocked while stopPromise or audioStopPromise is active",
+    );
+    assert.equal(
+      isTransitionBlocked(),
+      true,
+      "classroom transition must be blocked while stopPromise or audioStopPromise is active",
+    );
+
+    // Resume sync and allow initial drain + translator.finish() + tail drain to run
+    ctx.setSyncPaused(false);
+    releaseFirstDrain();
+    await awaitWithClock(ctx.clock, unplannedRun, { stepMs: 100 });
+    assert.equal(stopPromise, null);
+    assert.ok(tailDrainPromise, "unplanned stop must invoke guarded translator.finish()");
+
+    // Even after stopPromise clears, active audioStopPromise still blocks unload & transition
+    assert.equal(
+      isUnloadBlocked(),
+      true,
+      "beforeunload must remain blocked while audioStopPromise is active",
+    );
+    assert.equal(
+      isTransitionBlocked(),
+      true,
+      "classroom transition must remain blocked while audioStopPromise is active",
+    );
+
+    await awaitWithClock(ctx.clock, tailDrainPromise, {
+      stepMs: 100,
+      maxVirtualMs: 20_000,
+    });
+    releaseAudioStop();
+    await ctx.clock.flushMicrotasks(12);
+
+    assert.equal(isUnloadBlocked(), false);
+    assert.equal(isTransitionBlocked(), false);
+
+    const reopen = await verifyFreshSqliteReopenParity({
+      sqliteSession: ctx.sqliteSession,
+      owner: ctx.owner,
+      classroomId: ctx.classroom.id,
+      captured: ctx.captured,
+      acknowledgedById: ctx.acknowledgedById,
+    });
+    assert.equal(reopen.ok, true, reopen.mismatches.join("; "));
+    assert.equal(reopen.sqliteTotalRows, 1);
+    assert.ok(
+      reopen.dbRows[0].chinese.startsWith("意外停止译文："),
+      'tail save after unplanned onState("stopped") translator.finish() must persist to SQLite',
+    );
+    assert.equal(
+      (await ctx.journal.listPendingForClassroom(ctx.classroom.id)).length,
+      0,
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
