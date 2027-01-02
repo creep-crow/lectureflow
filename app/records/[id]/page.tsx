@@ -30,6 +30,7 @@ import {
   type NotesMatchSelection,
 } from "@/components/notes-editor";
 import { RecoveryBanner } from "@/components/recovery-banner";
+import { QuarantineRecoveryDrawer } from "@/components/quarantine-recovery-drawer";
 import {
   MissingAudioPrompt,
   RecordAudioPlayer,
@@ -44,6 +45,11 @@ import {
   type TranscriptSearchPanelCount,
 } from "@/components/transcript-search-bar";
 import { useNotesAutosave } from "@/hooks/use-notes-autosave";
+import { useArchiveJournal } from "@/hooks/use-archive-journal";
+import {
+  mergeArchiveSegments,
+  mergeSyncedSegmentsIntoServer,
+} from "@/lib/archive-journal";
 import {
   mergeClassroomPreservingSpeakers,
   SpeakerLabelRenameQueue,
@@ -71,6 +77,7 @@ import {
 import {
   readFullClassroom,
   downloadClassroom,
+  downloadGroupedClassroomBackup,
   refreshClassroomIfStale,
   isAuthRecoveryError,
   toRecoveryError,
@@ -137,6 +144,7 @@ export default function RecordDetail() {
       null,
     ),
     [bookmarksOnly, setBookmarksOnly] = useState(false),
+    [recoveryDrawerOpen, setRecoveryDrawerOpen] = useState(false),
     [mcpOpen, setMcpOpen] = useState(false),
     [exportDialog, setExportDialog] = useState<{
       classroomId: string | null;
@@ -216,6 +224,48 @@ export default function RecordDetail() {
     };
   }, [exportController, id]);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasActiveEditRef = useRef<() => boolean>(() => false);
+  const activeEditSegmentIdsRef = useRef<() => ReadonlySet<string> | null>(
+    () => null,
+  );
+  const archiveJournal = useArchiveJournal({
+    classroomId: id,
+    hasActiveEdit: () => hasActiveEditRef.current(),
+    getActiveEditSegmentIds: () => activeEditSegmentIdsRef.current(),
+    onSegmentsSynced: (syncedSegments, syncedRevision) => {
+      if (typeof syncedRevision === "number") {
+        segmentsRevisionRef.current = nextLocalSegmentsRevision(
+          segmentsRevisionRef.current,
+          syncedRevision,
+        );
+      }
+      setData((prev) => {
+        if (!prev || prev.classroom.id !== id) return prev;
+        const nextRev =
+          typeof syncedRevision === "number"
+            ? nextLocalSegmentsRevision(
+                prev.classroom.segments_revision,
+                syncedRevision,
+              )
+            : (prev.classroom.segments_revision ?? 0);
+        return {
+          ...prev,
+          classroom: {
+            ...prev.classroom,
+            segments_revision: nextRev,
+          },
+          segments: mergeSyncedSegmentsIntoServer(
+            prev.segments,
+            syncedSegments,
+          ),
+        };
+      });
+    },
+  });
+  const pruneArchivePendingRef = useRef(archiveJournal.pruneSuperseded);
+  useEffect(() => {
+    pruneArchivePendingRef.current = archiveJournal.pruneSuperseded;
+  }, [archiveJournal.pruneSuperseded]);
   const scrollSeqRef = useRef(0);
   const summaryScrollSeqRef = useRef(0);
   const notesMatchSeqRef = useRef(0);
@@ -542,6 +592,10 @@ export default function RecordDetail() {
             loadNotesForClassroom(result.classroom);
           }
           segmentsRevisionRef.current = result.classroom.segments_revision ?? 0;
+          void pruneArchivePendingRef.current(
+            result.segments,
+            result.retired_segment_ids,
+          );
           setData((prev) =>
             prev && prev.classroom.id === result.classroom.id
               ? {
@@ -589,7 +643,55 @@ export default function RecordDetail() {
     "正在生成课堂总结，请等待完成或停止后再离开当前页面。";
   const segmentEditLeaveBlockedReason =
     "有未保存的转写片段编辑，请先保存或按 Esc 取消后再离开当前页面。";
-  const rawSegments = data?.segments;
+  const rawSegments = useMemo(
+    () =>
+      data
+        ? mergeArchiveSegments(
+            data.segments,
+            archiveJournal.pendingEntries,
+            archiveJournal.quarantinedEntries,
+            archiveJournal.pendingSpeakers,
+            data.retired_segment_ids,
+          )
+        : undefined,
+    [
+      data,
+      archiveJournal.pendingEntries,
+      archiveJournal.quarantinedEntries,
+      archiveJournal.pendingSpeakers,
+    ],
+  );
+  const localOnlySegmentIds = useMemo(() => {
+    const serverIds = new Set((data?.segments ?? []).map((seg) => seg.id));
+    const localOnly = new Set<string>();
+    for (const entry of archiveJournal.pendingEntries) {
+      if (!serverIds.has(entry.segment.id)) {
+        localOnly.add(entry.segment.id);
+      }
+    }
+    for (const entry of archiveJournal.quarantinedEntries) {
+      if (!serverIds.has(entry.segment.id)) {
+        localOnly.add(entry.segment.id);
+      }
+    }
+    return localOnly;
+  }, [
+    data?.segments,
+    archiveJournal.pendingEntries,
+    archiveJournal.quarantinedEntries,
+  ]);
+  const canEditArchiveSegment = useCallback(
+    (segment: Segment) => {
+      if (localOnlySegmentIds.has(segment.id)) return false;
+      if (segment.translation_group?.length) {
+        for (const memberId of segment.translation_group) {
+          if (localOnlySegmentIds.has(memberId)) return false;
+        }
+      }
+      return true;
+    },
+    [localOnlySegmentIds],
+  );
   const visibleSegments = useMemo(
     () => (rawSegments ? displaySegments(rawSegments) : []),
     [rawSegments],
@@ -1322,21 +1424,26 @@ export default function RecordDetail() {
           result.segments_revision,
         );
         segmentsRevisionRef.current = nextRev;
+        const updatedSegments = applyLocalSegmentEdit(
+          prev.segments,
+          result.segment.id,
+          result.segment.english,
+          result.segment.chinese,
+          result.cleared_segment_ids,
+          result.segment.translation_group,
+          result.segment.manually_edited ?? true,
+        );
+        void pruneArchivePendingRef.current(
+          updatedSegments,
+          prev.retired_segment_ids,
+        );
         return {
           ...prev,
           classroom: {
             ...prev.classroom,
             segments_revision: nextRev,
           },
-          segments: applyLocalSegmentEdit(
-            prev.segments,
-            result.segment.id,
-            result.segment.english,
-            result.segment.chinese,
-            result.cleared_segment_ids,
-            result.segment.translation_group,
-            result.segment.manually_edited ?? true,
-          ),
+          segments: updatedSegments,
         };
       });
     },
@@ -1350,6 +1457,18 @@ export default function RecordDetail() {
       return null;
     }
     segmentsRevisionRef.current = fetchedRev;
+    await pruneArchivePendingRef.current(
+      refreshed.segments,
+      refreshed.retired_segment_ids,
+    );
+    const journalSnapshot = archiveJournal.getLatestSnapshot();
+    const mergedRefreshed = mergeArchiveSegments(
+      refreshed.segments,
+      journalSnapshot.pendingEntries,
+      journalSnapshot.quarantinedEntries,
+      journalSnapshot.pendingSpeakers,
+      refreshed.retired_segment_ids,
+    );
     setData((prev) =>
       prev && prev.classroom.id === refreshed.classroom.id
         ? {
@@ -1367,9 +1486,9 @@ export default function RecordDetail() {
     );
     return {
       segmentsRevision: fetchedRev,
-      segments: displaySegments(refreshed.segments),
+      segments: displaySegments(mergedRefreshed),
     };
-  }, [id]);
+  }, [archiveJournal, id]);
   const handleFocusSegment = useCallback((segmentId: string) => {
     scrollSeqRef.current += 1;
     setScrollTarget({ segmentId, seq: scrollSeqRef.current });
@@ -1379,6 +1498,7 @@ export default function RecordDetail() {
     visibleSegments,
     showTranslation: translation,
     enabled: Boolean(data) && !loadingMore && !summary.generating,
+    canEditSegment: canEditArchiveSegment,
     settings,
     onApplyOptimistic: handleApplySegmentOptimistic,
     onCommitSuccess: handleSegmentCommitSuccess,
@@ -1386,6 +1506,13 @@ export default function RecordDetail() {
     onFocusSegment: handleFocusSegment,
   });
   const { hasActiveEdit } = segmentEditor;
+  useEffect(() => {
+    hasActiveEditRef.current = segmentEditor.hasActiveEdit;
+    activeEditSegmentIdsRef.current = () => {
+      const active = segmentEditor.activeEdit;
+      return active ? new Set<string>([active.segmentId]) : null;
+    };
+  }, [segmentEditor.hasActiveEdit, segmentEditor.activeEdit]);
   useEffect(() => {
     const unload = (e: BeforeUnloadEvent) => {
       if (hasPendingWork() || summary.generating || hasActiveEdit()) {
@@ -1433,6 +1560,9 @@ export default function RecordDetail() {
       if (data) {
         void notes.retryPending();
       }
+      if (archiveJournal.pendingCount > 0) {
+        void archiveJournal.retrySync();
+      }
     } finally {
       setReauthenticating(false);
     }
@@ -1456,10 +1586,19 @@ export default function RecordDetail() {
     const snapshot = data;
     const draftNotes = notes.draft;
     const snapshotIncomplete = snapshot.nextCursor !== null;
+    const fallbackJournal = archiveJournal.getLatestSnapshot();
+    const fallbackSegments = mergeArchiveSegments(
+      snapshot.segments,
+      fallbackJournal.pendingEntries,
+      fallbackJournal.quarantinedEntries,
+      fallbackJournal.pendingSpeakers,
+      snapshot.retired_segment_ids,
+    );
     const fallback = {
       data: {
         ...snapshot,
         classroom: { ...snapshot.classroom, notes: draftNotes },
+        segments: fallbackSegments,
       },
       options: { partial: snapshotIncomplete, stale: true },
     };
@@ -1481,6 +1620,20 @@ export default function RecordDetail() {
           if (!isCurrent() || abort.signal.aborted) {
             return fallback;
           }
+          if (refreshed.segmentsReloaded) {
+            await archiveJournal.pruneSuperseded(
+              refreshed.segments,
+              refreshed.retired_segment_ids,
+            );
+          }
+          const latestJournal = archiveJournal.getLatestSnapshot();
+          const exportSegments = mergeArchiveSegments(
+            refreshed.segments,
+            latestJournal.pendingEntries,
+            latestJournal.quarantinedEntries,
+            latestJournal.pendingSpeakers,
+            refreshed.retired_segment_ids,
+          );
           const nextCursor = refreshed.segmentsReloaded
             ? null
             : snapshot.nextCursor;
@@ -1519,7 +1672,7 @@ export default function RecordDetail() {
                 notes: draftNotes,
                 speaker_labels: refreshed.classroom.speaker_labels,
               },
-              segments: refreshed.segments,
+              segments: exportSegments,
               analyses: refreshed.analyses,
               nextCursor,
             },
@@ -1764,6 +1917,48 @@ export default function RecordDetail() {
       : null;
   const exportBannerActive = Boolean(exportError);
   const bannerError = exportError ?? error ?? notesAuthError;
+  const hasJournalIssues =
+    archiveJournal.pendingCount > 0 || archiveJournal.quarantinedCount > 0;
+  const journalBannerError: RecoveryError | null = hasJournalIssues
+    ? {
+        message: (() => {
+          const parts: string[] = [];
+          if (archiveJournal.pendingCount > 0) {
+            parts.push(`${archiveJournal.pendingCount} 段待同步转写`);
+          }
+          if (archiveJournal.quarantinedCount > 0) {
+            parts.push(`${archiveJournal.quarantinedCount} 段异常隔离分段`);
+          }
+          const summaryText = `当前课堂有 ${parts.join("、")}保存在本地，尚未完成服务器同步。`;
+          return archiveJournal.replayError?.message
+            ? `${summaryText}（${archiveJournal.replayError.message}）`
+            : summaryText;
+        })(),
+        status: archiveJournal.replayError?.status,
+        code: archiveJournal.replayError?.code,
+      }
+    : null;
+  const archiveClassroomTitles = useMemo(
+    () => (data ? { [data.classroom.id]: data.classroom.title } : undefined),
+    [data],
+  );
+  const classroomTitle = data?.classroom.title;
+  const exportOrphanedArchiveSegments = useCallback(() => {
+    const items = archiveJournal.orphaned404Quarantined;
+    if (!items.length) return;
+    downloadGroupedClassroomBackup({
+      title: classroomTitle
+        ? `${classroomTitle} (${id})`
+        : `异常分段备份 (${id})`,
+      groups: [
+        {
+          classroomId: id,
+          title: classroomTitle,
+          segments: items.map((item) => item.segment),
+        },
+      ],
+    });
+  }, [archiveJournal.orphaned404Quarantined, classroomTitle, id]);
   const canRetryLoad = Boolean(error && !loadingMore && (!data || isIncomplete));
   const reconnectHref =
     "/signin-with-chatgpt?return_to=" + encodeURIComponent(`/records/${id}`);
@@ -1832,6 +2027,64 @@ export default function RecordDetail() {
           }
         }}
       />
+      <RecoveryBanner
+        className="archive-journal-banner"
+        error={journalBannerError}
+        reconnectHref={reconnectHref}
+        reauthenticating={reauthenticating}
+        onReconnect={() => void handleReauth()}
+        retryLabel={
+          archiveJournal.pendingCount > 0
+            ? archiveJournal.replaying
+              ? "正在同步…"
+              : "重试同步"
+            : "管理异常分段"
+        }
+        retryDisabled={
+          archiveJournal.pendingCount > 0 ? archiveJournal.replaying : false
+        }
+        onRetry={
+          archiveJournal.pendingCount > 0
+            ? () => void archiveJournal.retrySync()
+            : archiveJournal.quarantinedCount > 0
+              ? () => setRecoveryDrawerOpen(true)
+              : undefined
+        }
+        secondaryLabel={
+          archiveJournal.pendingCount > 0 && archiveJournal.quarantinedCount > 0
+            ? `管理异常分段 (${archiveJournal.quarantinedCount})`
+            : data
+              ? "导出本地备份"
+              : undefined
+        }
+        secondaryDisabled={
+          archiveJournal.pendingCount > 0 && archiveJournal.quarantinedCount > 0
+            ? false
+            : exportDisabled
+        }
+        onSecondaryAction={
+          archiveJournal.pendingCount > 0 && archiveJournal.quarantinedCount > 0
+            ? () => setRecoveryDrawerOpen(true)
+            : data
+              ? () => openExportDialog()
+              : undefined
+        }
+        tertiaryLabel={
+          archiveJournal.pendingCount > 0 &&
+          archiveJournal.quarantinedCount > 0 &&
+          data
+            ? "导出本地备份"
+            : undefined
+        }
+        tertiaryDisabled={exportDisabled}
+        onTertiaryAction={
+          archiveJournal.pendingCount > 0 &&
+          archiveJournal.quarantinedCount > 0 &&
+          data
+            ? () => openExportDialog()
+            : undefined
+        }
+      />
       {!data && loading ? (
         <div role="status" className="records-empty">
           正在读取完整课堂…
@@ -1891,7 +2144,7 @@ export default function RecordDetail() {
               </InlineTitleRename>
               <p>
                 {new Date(data.classroom.created_at).toLocaleString("zh-CN")} ·{" "}
-                {data.segments.length} 段原文 · {data.analyses.length} 份总结
+                {(rawSegments ?? []).length} 段原文 · {data.analyses.length} 份总结
                 {loadingMore
                   ? " · 正在继续加载…"
                   : isIncomplete
@@ -1985,7 +2238,7 @@ export default function RecordDetail() {
                     </span>
                   </button>
                   <CopyTranscriptButton
-                    segments={data.segments}
+                    segments={rawSegments ?? []}
                     showTranslation={translation}
                     speakerLabels={speakerLabels}
                     disabled={loadingMore}
@@ -2013,7 +2266,7 @@ export default function RecordDetail() {
                   onAttachFile={audioPlayer.attachLocalFile}
                 />
               )}
-              {data.segments.length ? (
+              {(rawSegments ?? []).length ? (
                 displayedTranscriptSegments.length ? (
                   <div
                     className="record-transcript-scroll"
@@ -2230,6 +2483,29 @@ export default function RecordDetail() {
             }
             defaultLanguage={translation ? "bilingual" : "en"}
             onDownload={downloadClassroom}
+          />
+          <QuarantineRecoveryDrawer
+            open={recoveryDrawerOpen}
+            onClose={() => setRecoveryDrawerOpen(false)}
+            activeRetryableItems={archiveJournal.retryableQuarantined}
+            backgroundRetryableItems={[]}
+            orphaned404Items={archiveJournal.orphaned404Quarantined}
+            classroomTitles={archiveClassroomTitles}
+            onExportActiveClassroom={() => openExportDialog()}
+            exporting={exporting}
+            onRetryActiveGroup={() =>
+              archiveJournal.retryAllRetryableQuarantined()
+            }
+            onExportBackgroundRetryable={() => {}}
+            onRetryBackgroundGroup={() => Promise.resolve(true)}
+            onExportOrphaned404={exportOrphanedArchiveSegments}
+            onDismissOrphaned404={() => archiveJournal.dismissOrphaned404()}
+            onRetryItem={(segmentId) =>
+              archiveJournal.retryQuarantinedItem(segmentId)
+            }
+            onDismissItem={(segmentId) =>
+              archiveJournal.dismissQuarantinedItem(segmentId)
+            }
           />
           <McpSummaryDialog
             open={mcpOpen}

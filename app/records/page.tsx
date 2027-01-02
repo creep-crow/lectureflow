@@ -55,6 +55,7 @@ import {
   type RecordListView,
 } from "@/lib/transcript-search";
 import { initialSettings, type Settings } from "@/hooks/use-classroom";
+import { useArchiveJournalCounts } from "@/hooks/use-archive-journal";
 import {
   clearConnectionSettings,
   readConnectionSettings,
@@ -171,6 +172,10 @@ export default function RecordsPage() {
     [settingsOpen, setSettingsOpen] = useState(false),
     [configured, setConfigured] = useState({ gemini: false, deepseek: false }),
     [importSettings, setImportSettings] = useState<Settings>(initialSettings);
+  const {
+    countsByClassroom: journalCountsByClassroom,
+    mergeForExport: mergeClassroomJournalForExport,
+  } = useArchiveJournalCounts(refresh);
   useEffect(() => {
     void fetch("/api/config")
       .then((r) => (r.ok ? r.json() : null))
@@ -812,7 +817,14 @@ export default function RecordsPage() {
         </div>
       ) : (
         <div className="records-list">
-          {page.classrooms.map((row) => (
+          {page.classrooms.map((row) => {
+            const journalCounts =
+              view === "active" ? journalCountsByClassroom[row.id] : undefined;
+            const hasJournalBadges = Boolean(
+              journalCounts &&
+                (journalCounts.pending > 0 || journalCounts.quarantined > 0),
+            );
+            return (
             <article className="record-card" key={row.id}>
               <div className="record-card-icon">
                 <BookOpen size={23} aria-hidden="true" />
@@ -852,8 +864,20 @@ export default function RecordsPage() {
                     </span>
                   )}
                 </div>
-                {(row.folder_name || (row.tags && row.tags.length > 0)) && (
+                {(row.folder_name ||
+                  (row.tags && row.tags.length > 0) ||
+                  hasJournalBadges) && (
                   <div className="record-badges">
+                    {journalCounts && journalCounts.pending > 0 && (
+                      <span className="record-journal-badge is-pending">
+                        待同步 {journalCounts.pending} 段
+                      </span>
+                    )}
+                    {journalCounts && journalCounts.quarantined > 0 && (
+                      <span className="record-journal-badge is-quarantined">
+                        异常隔离 {journalCounts.quarantined} 段
+                      </span>
+                    )}
                     {row.folder_id && row.folder_name && (
                       <button
                         type="button"
@@ -991,7 +1015,16 @@ export default function RecordsPage() {
                         setAction(true);
                         try {
                           const loaded = await readFullClassroom(row.id);
-                          setExportData(loaded);
+                          const mergedSegments =
+                            await mergeClassroomJournalForExport(
+                              row.id,
+                              loaded.segments,
+                              loaded.retired_segment_ids,
+                            );
+                          setExportData({
+                            ...loaded,
+                            segments: mergedSegments,
+                          });
                         } catch (e) {
                           setError(toRecoveryError(e));
                         } finally {
@@ -1016,7 +1049,8 @@ export default function RecordsPage() {
                 )}
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
       {page.total > 30 && (

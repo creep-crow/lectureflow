@@ -13210,6 +13210,7 @@ test("app/records/page.tsx wires onAudioWarning, renders warning inside ImportMe
     .replaceAll('from "@/lib/classroom-types"', `from ${JSON.stringify(topTypesUrl)}`)
     .replaceAll('from "@/lib/transcript-search"', `from ${JSON.stringify(recordsSearchStubUrl)}`)
     .replaceAll('from "@/hooks/use-classroom"', `from ${JSON.stringify(recordsUseClassroomStubUrl)}`)
+    .replaceAll('from "@/hooks/use-archive-journal"', `from ${JSON.stringify(asModule("export function useArchiveJournalCounts() { return { countsByClassroom: {}, refreshCounts: async () => {}, mergeForExport: async (_id, segs) => segs }; }"))}`)
     .replaceAll('from "@/lib/connection-preferences"', `from ${JSON.stringify(recordsPrefsStubUrl)}`)
     .replaceAll('from "@/lib/records-media-import"', `from ${JSON.stringify(recordsImportMockUrl)}`)
     .replaceAll('from "@/lib/audio-store"', `from ${JSON.stringify(recordsAudioStoreStubUrl)}`)
