@@ -40,3 +40,14 @@ export function isQuotaExceededError(error: unknown): boolean {
   const name = typeof err.name === "string" ? err.name : "";
   return name === "QuotaExceededError" || err.code === 22;
 }
+
+export function isTransientTransactionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: unknown };
+  const name = typeof err.name === "string" ? err.name : "";
+  return (
+    name === "AbortError" ||
+    name === "UnknownError" ||
+    name === "TransactionInactiveError"
+  );
+}

@@ -27,6 +27,7 @@ const semanticUrl = asModule(
   ]),
 );
 const idbHelpersUrl = asModule(await compileTs("../lib/idb-helpers.ts"));
+const { isTransientTransactionError } = await import(idbHelpersUrl);
 const journalUrl = asModule(
   await compileTs("../lib/segment-journal.ts", [
     [/from\s+"\.\/idb-helpers"/g, `from ${JSON.stringify(idbHelpersUrl)}`],
@@ -6642,6 +6643,365 @@ test("deleteQuarantined preserves expectedSourceVersion guard across degraded-mo
   );
   assert.equal(reloadedRows[0].sourceVersion, 2);
   reloaded.close();
+});
+
+test("isTransientTransactionError matches transient IDB errors and rejects permanent, quota, and generic errors", () => {
+  for (const name of ["AbortError", "UnknownError", "TransactionInactiveError"]) {
+    const err = new Error(`Simulated ${name}`);
+    err.name = name;
+    assert.equal(isTransientTransactionError(err), true, `expected ${name} to match`);
+  }
+
+  for (const name of ["QuotaExceededError", "SecurityError", "VersionError", "ConstraintError", "InvalidStateError"]) {
+    const err = new Error(`Simulated ${name}`);
+    err.name = name;
+    assert.equal(isTransientTransactionError(err), false, `expected ${name} not to match`);
+  }
+
+  assert.equal(isTransientTransactionError(new Error("Generic failure")), false);
+  assert.equal(isTransientTransactionError({ code: 22 }), false);
+  assert.equal(isTransientTransactionError(null), false);
+  assert.equal(isTransientTransactionError(undefined), false);
+  assert.equal(isTransientTransactionError("AbortError"), false);
+});
+
+test("durable puts buffer into memory and backfill after closed-handle reopen failures (UnknownError and onblocked)", async () => {
+  // 1. Closed handle + reopen UnknownError across putPending, putPendingSpeaker, and putQuarantined
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 50_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  const classroomId = "cls-reopen-fail";
+  const seedKey = journalKey(classroomId, "seg-seed");
+  await journal.putPending({
+    key: seedKey,
+    classroomId,
+    segment: { id: "seg-seed", offset_ms: 100, english: "Seed", chinese: "种子" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  assert.equal(fakeIdb.openCount, 1);
+
+  // Trigger closed handle + reopen UnknownError on putPending
+  const openUnknownErr = new Error("Internal IndexedDB open error");
+  openUnknownErr.name = "UnknownError";
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "error", error: openUnknownErr });
+
+  const segPendingKey = journalKey(classroomId, "seg-buffered");
+  await journal.putPending({
+    key: segPendingKey,
+    classroomId,
+    segment: { id: "seg-buffered", offset_ms: 200, english: "Buffered pending", chinese: "缓冲" },
+    version: 1,
+    seq: 2,
+    updatedAt: now + 1,
+  });
+  assert.equal(fakeIdb.openCount, 2);
+  assert.equal(await journal.isDurable(), false);
+  assert.deepEqual(
+    (await journal.listPendingForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-seed", "seg-buffered"],
+  );
+
+  // Advance past cooldown and verify backfill persists seg-buffered
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 3);
+
+  // Trigger closed handle + reopen onblocked on putPendingSpeaker
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "blocked" });
+  const spkKey = journalKey(classroomId, "seg-buffered");
+  await journal.putPendingSpeaker({
+    key: spkKey,
+    classroomId,
+    anchorId: "seg-buffered",
+    targetIds: ["seg-buffered"],
+    speaker: "speaker_2",
+    token: 1,
+    updatedAt: now + 10,
+  });
+  assert.equal(fakeIdb.openCount, 4);
+  assert.equal(await journal.isDurable(), false);
+  // Cooldown must be active after onblocked so subsequent writes do not spin reopen attempts
+  const spkKey2 = journalKey(classroomId, "seg-seed");
+  await journal.putPendingSpeaker({
+    key: spkKey2,
+    classroomId,
+    anchorId: "seg-seed",
+    targetIds: ["seg-seed"],
+    speaker: "speaker_1",
+    token: 2,
+    updatedAt: now + 11,
+  });
+  assert.equal(fakeIdb.openCount, 4, "cooldown must prevent reopen spin after onblocked");
+  assert.equal(await journal.isDurable(), false);
+
+  // Advance past cooldown and verify backfill persists both speaker entries
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, 5);
+
+  // Trigger closed handle + reopen onblocked on putQuarantined
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  fakeIdb.queueOpenBehavior({ type: "blocked" });
+  const qKey = journalKey(classroomId, "seg-q1");
+  await journal.putQuarantined({
+    key: qKey,
+    classroomId,
+    segment: { id: "seg-q1", offset_ms: 300, english: "Quarantined", chinese: "隔离" },
+    status: 422,
+    reason: "Validation failed",
+    quarantinedAt: now + 20,
+    sourceVersion: 1,
+  });
+  assert.equal(fakeIdb.openCount, 6);
+  assert.equal(await journal.isDurable(), false);
+  assert.deepEqual(
+    (await journal.listQuarantinedForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-q1"],
+  );
+
+  // Advance past cooldown and verify full durability across reload
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  journal.close();
+
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-seed", "seg-buffered"],
+  );
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom(classroomId)).map((e) => e.anchorId),
+    ["seg-buffered", "seg-seed"],
+  );
+  assert.deepEqual(
+    (await reloaded.listQuarantinedForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-q1"],
+  );
+  reloaded.close();
+});
+
+test("durable puts buffer into memory and backfill on transient transaction errors and double closed-connection errors", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 80_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+
+  const classroomId = "cls-transient-tx";
+
+  // Warm up IDB handle
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-init"),
+    classroomId,
+    segment: { id: "seg-init", offset_ms: 100, english: "Init", chinese: "初始" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+
+  // 1. putPending hits transient AbortError
+  const abortErr = new Error("Transaction aborted by browser");
+  abortErr.name = "AbortError";
+  fakeIdb.failNext("pending", "put", abortErr);
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-abort"),
+    classroomId,
+    segment: { id: "seg-abort", offset_ms: 200, english: "After abort", chinese: "中止后" },
+    version: 1,
+    seq: 2,
+    updatedAt: now + 1,
+  });
+  assert.equal(await journal.isDurable(), false);
+  assert.deepEqual(
+    (await journal.listPendingForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-init", "seg-abort"],
+  );
+
+  // Advance past cooldown -> backfill completes
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+
+  // 2. putPendingSpeaker hits transient UnknownError
+  const unknownErr = new Error("Transient storage I/O error");
+  unknownErr.name = "UnknownError";
+  fakeIdb.failNext("pending_speaker", "put", unknownErr);
+  await journal.putPendingSpeaker({
+    key: journalKey(classroomId, "seg-abort"),
+    classroomId,
+    anchorId: "seg-abort",
+    targetIds: ["seg-abort"],
+    speaker: "speaker_3",
+    token: 1,
+    updatedAt: now + 2,
+  });
+  assert.equal(await journal.isDurable(), false);
+
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+
+  // 3. putQuarantined hits transient TransactionInactiveError
+  const inactiveErr = new Error("Transaction is no longer active");
+  inactiveErr.name = "TransactionInactiveError";
+  fakeIdb.failNext("quarantine", "put", inactiveErr);
+  await journal.putQuarantined({
+    key: journalKey(classroomId, "seg-q-transient"),
+    classroomId,
+    segment: { id: "seg-q-transient", offset_ms: 300, english: "Quarantine transient", chinese: "临时隔离" },
+    status: 422,
+    reason: "Invalid payload",
+    quarantinedAt: now + 3,
+    sourceVersion: 1,
+  });
+  assert.equal(await journal.isDurable(), false);
+
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+
+  // 4. Double closed-connection InvalidStateError (attempt 0 closed + attempt 1 closed)
+  fakeIdb.simulateSilentClose(fakeIdb.latestHandle, "dom");
+  const secondClosedErr = new Error("The database connection is closing.");
+  secondClosedErr.name = "InvalidStateError";
+  fakeIdb.failNext("pending", "put", secondClosedErr);
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-double-close"),
+    classroomId,
+    segment: { id: "seg-double-close", offset_ms: 400, english: "Double close", chinese: "二次关闭" },
+    version: 1,
+    seq: 3,
+    updatedAt: now + 4,
+  });
+  assert.equal(await journal.isDurable(), false);
+
+  now += 2_000;
+  assert.equal(await journal.isDurable(), true);
+  journal.close();
+
+  // Reload confirms all buffered writes were durably persisted to IndexedDB
+  const reloaded = createSegmentJournal(fakeIdb);
+  assert.deepEqual(
+    (await reloaded.listPendingForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-init", "seg-abort", "seg-double-close"],
+  );
+  assert.deepEqual(
+    (await reloaded.listPendingSpeakersForClassroom(classroomId)).map((e) => e.anchorId),
+    ["seg-abort"],
+  );
+  assert.deepEqual(
+    (await reloaded.listQuarantinedForClassroom(classroomId)).map((e) => e.segment.id),
+    ["seg-q-transient"],
+  );
+  reloaded.close();
+});
+
+test("durable puts still reject QuotaExceededError, permanent storage errors, and generic errors, and honor closed guard", async () => {
+  const fakeIdb = createClosableFakeIndexedDB();
+  let now = 90_000;
+  const journal = createSegmentJournal(fakeIdb, {
+    now: () => now,
+    initialCooldownMs: 1_000,
+    maxCooldownMs: 10_000,
+  });
+  const classroomId = "cls-non-transient";
+
+  // Warm up IDB handle
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-ok"),
+    classroomId,
+    segment: { id: "seg-ok", offset_ms: 100, english: "OK", chinese: "好" },
+    version: 1,
+    seq: 1,
+    updatedAt: now,
+  });
+  const opensAfterWarmup = fakeIdb.openCount;
+
+  // 1. QuotaExceededError rejects without fallback or cooldown
+  const quotaErr = new Error("Disk full");
+  quotaErr.name = "QuotaExceededError";
+  fakeIdb.failNext("pending", "put", quotaErr);
+  await assert.rejects(
+    () =>
+      journal.putPending({
+        key: journalKey(classroomId, "seg-quota"),
+        classroomId,
+        segment: { id: "seg-quota", offset_ms: 200, english: "Quota", chinese: "" },
+        version: 1,
+        seq: 2,
+        updatedAt: now + 1,
+      }),
+    (err) => err?.name === "QuotaExceededError",
+  );
+  assert.equal(await journal.isDurable(), true);
+  assert.equal(fakeIdb.openCount, opensAfterWarmup);
+
+  // 2. Generic unrecognized Error rejects without fallback
+  fakeIdb.failNext("pending_speaker", "put", new Error("Unexpected constraint violation"));
+  await assert.rejects(
+    () =>
+      journal.putPendingSpeaker({
+        key: journalKey(classroomId, "seg-ok"),
+        classroomId,
+        anchorId: "seg-ok",
+        targetIds: ["seg-ok"],
+        speaker: "speaker_1",
+        token: 1,
+        updatedAt: now + 2,
+      }),
+    /Unexpected constraint violation/,
+  );
+  assert.equal(await journal.isDurable(), true);
+
+  // 3. Closed guard: once closed, putPending falls back to memory without reopening IDB
+  journal.close();
+  const opensBeforeClosedWrite = fakeIdb.openCount;
+  await journal.putPending({
+    key: journalKey(classroomId, "seg-after-close"),
+    classroomId,
+    segment: { id: "seg-after-close", offset_ms: 300, english: "After close", chinese: "" },
+    version: 1,
+    seq: 3,
+    updatedAt: now + 3,
+  });
+  assert.equal(fakeIdb.openCount, opensBeforeClosedWrite);
+
+  // 4. Permanent storage error (SecurityError) rejects and disables IDB permanently
+  const secIdb = createClosableFakeIndexedDB();
+  const secJournal = createSegmentJournal(secIdb);
+  await secJournal.putQuarantined({
+    key: journalKey(classroomId, "seg-q-init"),
+    classroomId,
+    segment: { id: "seg-q-init", offset_ms: 100, english: "Q init", chinese: "" },
+    status: 422,
+    reason: "Init",
+    quarantinedAt: now,
+  });
+  const secErr = new Error("Storage access denied");
+  secErr.name = "SecurityError";
+  secIdb.failNext("quarantine", "put", secErr);
+  await assert.rejects(
+    () =>
+      secJournal.putQuarantined({
+        key: journalKey(classroomId, "seg-q-sec"),
+        classroomId,
+        segment: { id: "seg-q-sec", offset_ms: 200, english: "Q sec", chinese: "" },
+        status: 422,
+        reason: "Sec",
+        quarantinedAt: now + 1,
+      }),
+    (err) => err?.name === "SecurityError",
+  );
+  assert.equal(await secJournal.isDurable(), false);
+  secJournal.close();
 });
 
 
