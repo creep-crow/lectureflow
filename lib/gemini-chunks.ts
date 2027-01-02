@@ -54,6 +54,7 @@ export type GeminiChunksOptions = {
   retryMaxDelayMs?: number;
   retryAfterMaxMs?: number;
   jitterRatio?: number;
+  softBackpressure?: boolean;
   maxQueuedChunks?: number;
   maxQueuedBytes?: number;
   resumeLowWaterChunks?: number;
@@ -412,9 +413,7 @@ export class GeminiChunks {
       options.retryAfterMaxMs ?? 5_000,
     );
     this.jitterRatio = options.jitterRatio ?? DEFAULT_JITTER_RATIO;
-    this.hasSoftBackpressure =
-      options.maxQueuedChunks !== undefined ||
-      options.maxQueuedBytes !== undefined;
+    this.hasSoftBackpressure = options.softBackpressure ?? true;
     this.maxQueuedChunks = Math.max(
       2,
       options.maxQueuedChunks ?? DEFAULT_MAX_QUEUED_CHUNKS,

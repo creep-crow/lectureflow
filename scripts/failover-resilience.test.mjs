@@ -3593,7 +3593,7 @@ test("Internal chunked stop during fallback (mic disconnect, 180s MAX_BUFFERED_B
         preferredMode: "live",
         maxProbes: 3,
         probeIntervalsMs: [1000],
-        chunkOptions: { coalesce: false },
+        chunkOptions: { coalesce: false, softBackpressure: false },
         sleep: (_ms, signal) => {
           probeSignals.push(signal);
           return new Promise((resolve) => {
@@ -5346,6 +5346,165 @@ test("GeminiFailoverController retryLiveNow emits consistent probeAttempt on man
     assert.equal(modeEvents[1].probeAttempt, 2);
     assert.equal(modeEvents[1].maxProbes, 2);
   } finally {
+    await controller.cleanup();
+    fake.restore();
+  }
+});
+
+test("Default chunkOptions enables soft backpressure during >180s fallback stall, preserves capture/mic/probes, and auto-resumes after draining", async () => {
+  const fake = setupFakeBrowser();
+  const states = [];
+  const errors = [];
+  const finals = [];
+  const streams = [];
+  const probeSignals = [];
+  const transcribeResolvers = [];
+
+  const controller = new GeminiFailoverController(
+    {
+      token: async () => {
+        const err = new Error("503");
+        err.status = 503;
+        throw err;
+      },
+      transcribe: () =>
+        new Promise((resolve) => {
+          transcribeResolvers.push(resolve);
+        }),
+      onFinal: (text) => finals.push(text),
+      onInterim() {},
+      onState: (s) => states.push(s),
+      onLevel() {},
+      onError: (e) => errors.push(e),
+      onStream: (s) => streams.push(s),
+    },
+    {
+      preferredMode: "live",
+      maxProbes: 3,
+      probeIntervalsMs: [1000],
+      // Deliberately omit chunkOptions to verify production defaults.
+      sleep: (_ms, signal) => {
+        probeSignals.push(signal);
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    },
+  );
+
+  try {
+    await controller.start();
+    assert.equal(controller.lifecycleState, "fallback");
+    assert.equal(probeSignals.length, 1);
+
+    const chunks = controller.activeChunks;
+    assert.ok(chunks, "fallback must hold an active GeminiChunks instance");
+
+    // Push > 180 seconds of continuous speech PCM (2000 frames * 3200 bytes = 200s = 6.4 MB).
+    for (let frame = 0; frame < 2000; frame++) {
+      fake.sendSpeechFrames(1, 0x15);
+    }
+
+    assert.equal(
+      chunks.isBackpressurePaused,
+      true,
+      "default soft backpressure must pause queue intake under >180s stall",
+    );
+    assert.equal(
+      chunks.isCaptureActive(),
+      true,
+      "isCaptureActive() must remain true while soft-backpressure paused",
+    );
+    assert.equal(
+      fake.track.stopped,
+      false,
+      "microphone track must remain alive during soft backpressure pause",
+    );
+    assert.notEqual(
+      fake.audio.state,
+      "closed",
+      "AudioContext must remain open during soft backpressure pause",
+    );
+    assert.equal(
+      probeSignals[0].aborted,
+      false,
+      "Live recovery probes must remain active during soft backpressure pause",
+    );
+    assert.equal(
+      states.includes("stopped"),
+      false,
+      "stopped must not be emitted during soft backpressure pause",
+    );
+    assert.ok(
+      errors.some((e) => e.includes("暂缓新音频入队")),
+      "soft backpressure warning must be surfaced",
+    );
+    assert.equal(
+      errors.some((e) => e.includes("暂停采集并处理剩余音频")),
+      false,
+      "hard-stop ceiling error must not trigger under default soft backpressure",
+    );
+
+    const queuedAtPause = chunks.queuedCount;
+    // Extra frames while paused must not grow the queue.
+    fake.sendSpeechFrames(120, 0x22);
+    assert.equal(
+      chunks.queuedCount,
+      queuedAtPause,
+      "queue must stay bounded while backpressurePaused is true",
+    );
+
+    // Drain queued jobs until soft backpressure auto-resumes below the low-water mark.
+    let drainedCount = 0;
+    while (chunks.isBackpressurePaused && transcribeResolvers.length > 0) {
+      transcribeResolvers.shift()(`Stalled chunk ${++drainedCount}`);
+      await tick();
+    }
+
+    assert.equal(
+      chunks.isBackpressurePaused,
+      false,
+      "capture must auto-resume once queue drains below low-water mark",
+    );
+    assert.equal(
+      errors.at(-1),
+      "",
+      "soft backpressure warning must clear upon auto-resume",
+    );
+    assert.equal(chunks.isCaptureActive(), true);
+    assert.equal(probeSignals[0].aborted, false);
+
+    // Finish draining remaining pre-resume jobs.
+    while (transcribeResolvers.length > 0) {
+      transcribeResolvers.shift()(`Stalled chunk ${++drainedCount}`);
+      await tick();
+    }
+
+    // Send post-stall speech (6s = 60 frames) and verify it is captured and transcribed.
+    fake.sendSpeechFrames(60, 0x33);
+    assert.equal(
+      transcribeResolvers.length,
+      1,
+      "post-stall speech must be enqueued after auto-resume",
+    );
+    transcribeResolvers.shift()("Post-stall recovered lecture speech.");
+    await tick();
+
+    assert.ok(
+      finals.includes("Post-stall recovered lecture speech."),
+      "post-stall speech must emit via onFinal after recovery",
+    );
+    assert.equal(
+      states.includes("stopped"),
+      false,
+      "session must remain live without emitting stopped before explicit stop()",
+    );
+
+    await controller.stop();
+    assert.equal(controller.lifecycleState, "stopped");
+    assert.equal(states.at(-1), "stopped");
+  } finally {
+    while (transcribeResolvers.length > 0) transcribeResolvers.shift()("");
     await controller.cleanup();
     fake.restore();
   }
