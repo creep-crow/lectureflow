@@ -206,6 +206,7 @@ export class MicCapture {
   private watchdog?: ReturnType<typeof setInterval>;
   private detachListeners?: () => void;
   private active = false;
+  private rebinding = false;
   private rebindFailed = false;
   private session = 0;
   private callbacks?: MicCaptureCallbacks;
@@ -237,6 +238,14 @@ export class MicCapture {
 
   isRunning(): boolean {
     return this.active && Boolean(this.stream && this.node && this.context);
+  }
+
+  isRebinding(): boolean {
+    return this.active && this.rebinding;
+  }
+
+  isCaptureActive(): boolean {
+    return this.isRunning() || this.isRebinding();
   }
 
   setCallbacks(callbacks: MicCaptureCallbacks, onLevel?: (level: number) => void) {
@@ -495,233 +504,250 @@ export class MicCapture {
     this.callbacks = callbacks;
     this.active = true;
     const session = ++this.session;
-    if (previous.stream) {
-      (previousCallbacks ?? callbacks).onStream?.(null);
-    }
-    if (
-      previous.stream ||
-      previous.node ||
-      previous.context ||
-      previous.watchdog !== undefined ||
-      previous.detachListeners
-    ) {
-      await this.releaseResources(previous);
-      if (!this.isCurrent(session)) return false;
-    }
-    let stream: MediaStream | undefined;
-    let streamNotified = false;
-    let context: AudioContext | undefined;
-    let node: AudioWorkletNode | undefined;
-    let watchdog: ReturnType<typeof setInterval> | undefined;
-    let detachListeners: (() => void) | undefined;
+    this.rebinding = allowRetryOnFailure;
     try {
-      if (!navigator.mediaDevices?.getUserMedia)
-        throw new Error(
-          "浏览器无法使用麦克风，请使用 HTTPS 或 localhost 打开。",
-        );
-      const result = await this.requestStream(deviceId);
-      stream = result.stream;
-      if (!this.isCurrent(session)) {
-        await this.releaseResources({ stream });
-        return false;
+      if (previous.stream) {
+        (previousCallbacks ?? callbacks).onStream?.(null);
       }
-      this.stream = stream;
-      this.activeDeviceId = result.fellBack ? "" : deviceId;
-      streamNotified = true;
-      (this.callbacks ?? callbacks).onStream?.(stream);
-      const audioTracks = stream.getAudioTracks();
-      this.trackMuted = audioTracks.some((t) =>
-        Boolean((t as { muted?: boolean }).muted),
-      );
-      audioTracks.forEach((t) => {
-        t.onended = () => {
-          if (!this.isCurrent(session)) return;
-          this.callbacks?.onEnded();
-        };
-        t.onmute = () => {
-          if (!this.isCurrent(session)) return;
-          this.trackMuted = true;
-          this.emitStalled(
-            session,
-            callbacks,
-            "track-muted",
-            "麦克风输入已静音或中断，正在等待音频恢复…",
+      if (
+        previous.stream ||
+        previous.node ||
+        previous.context ||
+        previous.watchdog !== undefined ||
+        previous.detachListeners
+      ) {
+        await this.releaseResources(previous);
+        if (!this.isCurrent(session)) return false;
+      }
+      let stream: MediaStream | undefined;
+      let streamNotified = false;
+      let context: AudioContext | undefined;
+      let node: AudioWorkletNode | undefined;
+      let watchdog: ReturnType<typeof setInterval> | undefined;
+      let detachListeners: (() => void) | undefined;
+      try {
+        if (!navigator.mediaDevices?.getUserMedia)
+          throw new Error(
+            "浏览器无法使用麦克风，请使用 HTTPS 或 localhost 打开。",
           );
-        };
-        t.onunmute = () => {
-          if (!this.isCurrent(session)) return;
-          this.trackMuted = false;
-          this.lastFrameAt = Date.now();
-          if (this.stalled && context?.state === "running") {
-            this.emitRecovered(session, callbacks, "track-unmuted");
+        const result = await this.requestStream(deviceId);
+        stream = result.stream;
+        if (!this.isCurrent(session)) {
+          await this.releaseResources({ stream });
+          return false;
+        }
+        this.stream = stream;
+        this.activeDeviceId = result.fellBack ? "" : deviceId;
+        streamNotified = true;
+        (this.callbacks ?? callbacks).onStream?.(stream);
+        const audioTracks = stream.getAudioTracks();
+        this.trackMuted = audioTracks.some((t) =>
+          Boolean((t as { muted?: boolean }).muted),
+        );
+        audioTracks.forEach((t) => {
+          t.onended = () => {
+            if (!this.isCurrent(session)) return;
+            this.callbacks?.onEnded();
+          };
+          t.onmute = () => {
+            if (!this.isCurrent(session)) return;
+            this.trackMuted = true;
+            this.emitStalled(
+              session,
+              callbacks,
+              "track-muted",
+              "麦克风输入已静音或中断，正在等待音频恢复…",
+            );
+          };
+          t.onunmute = () => {
+            if (!this.isCurrent(session)) return;
+            this.trackMuted = false;
+            this.lastFrameAt = Date.now();
+            if (this.stalled && context?.state === "running") {
+              this.emitRecovered(session, callbacks, "track-unmuted");
+            }
+          };
+        });
+        context = new AudioContext();
+        this.context = context;
+        context.onstatechange = () => {
+          if (!this.isCurrent(session) || !context) return;
+          const state = context.state as string;
+          if (isSuspendedState(state)) {
+            this.emitStalled(
+              session,
+              callbacks,
+              "context-suspended",
+              "音频采集已暂停，正在尝试自动恢复…",
+            );
+            void this.attemptResume(session, context, callbacks);
+          } else if (
+            state === "running" &&
+            this.stalled &&
+            !this.trackMuted &&
+            this.stallReason !== "frame-stall"
+          ) {
+            this.emitRecovered(session, callbacks, "context-resumed");
           }
         };
-      });
-      context = new AudioContext();
-      this.context = context;
-      context.onstatechange = () => {
-        if (!this.isCurrent(session) || !context) return;
-        const state = context.state as string;
-        if (isSuspendedState(state)) {
-          this.emitStalled(
-            session,
-            callbacks,
-            "context-suspended",
-            "音频采集已暂停，正在尝试自动恢复…",
-          );
-          void this.attemptResume(session, context, callbacks);
-        } else if (
-          state === "running" &&
-          this.stalled &&
-          !this.trackMuted &&
-          this.stallReason !== "frame-stall"
-        ) {
-          this.emitRecovered(session, callbacks, "context-resumed");
-        }
-      };
 
-      const onVisibilityChange = () => {
-        if (!this.isCurrent(session) || !context) return;
+        const onVisibilityChange = () => {
+          if (!this.isCurrent(session) || !context) return;
+          if (
+            typeof document !== "undefined" &&
+            document.visibilityState === "visible" &&
+            isSuspendedState(context.state as string)
+          ) {
+            void this.attemptResume(session, context, callbacks);
+          }
+        };
+        const onWindowFocus = () => {
+          if (!this.isCurrent(session) || !context) return;
+          if (isSuspendedState(context.state as string)) {
+            void this.attemptResume(session, context, callbacks);
+          }
+        };
+        const cleanups: Array<() => void> = [];
         if (
           typeof document !== "undefined" &&
-          document.visibilityState === "visible" &&
-          isSuspendedState(context.state as string)
+          typeof document.addEventListener === "function"
         ) {
-          void this.attemptResume(session, context, callbacks);
+          document.addEventListener("visibilitychange", onVisibilityChange);
+          cleanups.push(() =>
+            document.removeEventListener(
+              "visibilitychange",
+              onVisibilityChange,
+            ),
+          );
         }
-      };
-      const onWindowFocus = () => {
-        if (!this.isCurrent(session) || !context) return;
-        if (isSuspendedState(context.state as string)) {
-          void this.attemptResume(session, context, callbacks);
+        if (
+          typeof window !== "undefined" &&
+          typeof window.addEventListener === "function"
+        ) {
+          window.addEventListener("focus", onWindowFocus);
+          cleanups.push(() =>
+            window.removeEventListener("focus", onWindowFocus),
+          );
         }
-      };
-      const cleanups: Array<() => void> = [];
-      if (
-        typeof document !== "undefined" &&
-        typeof document.addEventListener === "function"
-      ) {
-        document.addEventListener("visibilitychange", onVisibilityChange);
-        cleanups.push(() =>
-          document.removeEventListener("visibilitychange", onVisibilityChange),
-        );
-      }
-      if (
-        typeof window !== "undefined" &&
-        typeof window.addEventListener === "function"
-      ) {
-        window.addEventListener("focus", onWindowFocus);
-        cleanups.push(() => window.removeEventListener("focus", onWindowFocus));
-      }
-      detachListeners = () => {
-        for (const fn of cleanups) fn();
-      };
-      this.detachListeners = detachListeners;
+        detachListeners = () => {
+          for (const fn of cleanups) fn();
+        };
+        this.detachListeners = detachListeners;
 
-      await context.audioWorklet.addModule("/pcm-capture.js");
-      if (!this.isCurrent(session)) {
-        await this.releaseResources({ stream, context, detachListeners });
-        return false;
-      }
-      node = new AudioWorkletNode(context, "pcm-capture");
-      this.node = node;
-      const source = context.createMediaStreamSource(stream);
-      const mute = context.createGain();
-      mute.gain.value = 0;
-      source.connect(node);
-      node.connect(mute);
-      mute.connect(context.destination);
-      node.port.onmessage = (event) => {
-        if (!this.isCurrent(session)) return;
-        if (this.trackMuted) {
-          this.onLevel(0);
-          return;
+        await context.audioWorklet.addModule("/pcm-capture.js");
+        if (!this.isCurrent(session)) {
+          await this.releaseResources({ stream, context, detachListeners });
+          return false;
+        }
+        node = new AudioWorkletNode(context, "pcm-capture");
+        this.node = node;
+        const source = context.createMediaStreamSource(stream);
+        const mute = context.createGain();
+        mute.gain.value = 0;
+        source.connect(node);
+        node.connect(mute);
+        mute.connect(context.destination);
+        node.port.onmessage = (event) => {
+          if (!this.isCurrent(session)) return;
+          if (this.trackMuted) {
+            this.onLevel(0);
+            return;
+          }
+          this.lastFrameAt = Date.now();
+          if (this.stalled) {
+            this.emitRecovered(session, callbacks, "frames-resumed");
+          }
+          const bytes = new Uint8Array(event.data.buffer);
+          const rawLevel = event.data.level;
+          const level = Math.min(1, rawLevel * 5);
+          this.callbacks?.onFrame(bytes, level, rawLevel);
+        };
+        await context.resume();
+        if (!this.isCurrent(session)) {
+          await this.releaseResources({
+            stream,
+            node,
+            context,
+            detachListeners,
+          });
+          return false;
         }
         this.lastFrameAt = Date.now();
-        if (this.stalled) {
-          this.emitRecovered(session, callbacks, "frames-resumed");
+        const checkInterval = Math.min(
+          this.stallCheckIntervalMs,
+          Math.max(20, Math.floor(this.stallThresholdMs / 2)),
+        );
+        watchdog = setInterval(() => {
+          if (!this.isCurrent(session) || !context) return;
+          if (this.trackMuted) return;
+          if (Date.now() - this.lastFrameAt < this.stallThresholdMs) return;
+          if (!this.stalled) {
+            this.emitStalled(
+              session,
+              callbacks,
+              "frame-stall",
+              "未检测到麦克风音频帧，正在尝试恢复采集…",
+              this.autoResumeAttempts >= this.maxAutoRetries,
+            );
+          }
+          if (isSuspendedState(context.state as string)) {
+            void this.attemptResume(session, context, callbacks);
+          } else if (this.autoResumeAttempts < this.maxAutoRetries) {
+            void this.attemptResume(session, context, callbacks);
+          } else if (!this.needsGestureNotified) {
+            this.emitStalled(
+              session,
+              callbacks,
+              "frame-stall",
+              "未检测到麦克风音频帧，自动恢复未成功，请点击“恢复采集”。",
+              true,
+            );
+          }
+        }, checkInterval);
+        this.watchdog = watchdog;
+        if (result.fellBack) {
+          callbacks.onHealth?.({
+            state: "fallback",
+            reason: "device-unavailable",
+            message: "原选定的麦克风不可用，已自动切换为系统默认麦克风。",
+          });
         }
-        const bytes = new Uint8Array(event.data.buffer);
-        const rawLevel = event.data.level;
-        const level = Math.min(1, rawLevel * 5);
-        this.callbacks?.onFrame(bytes, level, rawLevel);
-      };
-      await context.resume();
-      if (!this.isCurrent(session)) {
-        await this.releaseResources({ stream, node, context, detachListeners });
-        return false;
-      }
-      this.lastFrameAt = Date.now();
-      const checkInterval = Math.min(
-        this.stallCheckIntervalMs,
-        Math.max(20, Math.floor(this.stallThresholdMs / 2)),
-      );
-      watchdog = setInterval(() => {
-        if (!this.isCurrent(session) || !context) return;
-        if (this.trackMuted) return;
-        if (Date.now() - this.lastFrameAt < this.stallThresholdMs) return;
-        if (!this.stalled) {
-          this.emitStalled(
-            session,
-            callbacks,
-            "frame-stall",
-            "未检测到麦克风音频帧，正在尝试恢复采集…",
-            this.autoResumeAttempts >= this.maxAutoRetries,
-          );
+        return true;
+      } catch (error) {
+        const current = this.isCurrent(session);
+        const notifyCallbacks = current
+          ? (this.callbacks ?? callbacks)
+          : undefined;
+        if (current) {
+          this.active = false;
+          this.rebindFailed = allowRetryOnFailure;
+          if (!allowRetryOnFailure) {
+            this.callbacks = undefined;
+          }
+          if (this.stream === stream) this.stream = undefined;
+          if (this.node === node) this.node = undefined;
+          if (this.context === context) this.context = undefined;
+          if (this.watchdog === watchdog) this.watchdog = undefined;
+          if (this.detachListeners === detachListeners)
+            this.detachListeners = undefined;
         }
-        if (isSuspendedState(context.state as string)) {
-          void this.attemptResume(session, context, callbacks);
-        } else if (this.autoResumeAttempts < this.maxAutoRetries) {
-          void this.attemptResume(session, context, callbacks);
-        } else if (!this.needsGestureNotified) {
-          this.emitStalled(
-            session,
-            callbacks,
-            "frame-stall",
-            "未检测到麦克风音频帧，自动恢复未成功，请点击“恢复采集”。",
-            true,
-          );
+        if (current && streamNotified) {
+          notifyCallbacks?.onStream?.(null);
         }
-      }, checkInterval);
-      this.watchdog = watchdog;
-      if (result.fellBack) {
-        callbacks.onHealth?.({
-          state: "fallback",
-          reason: "device-unavailable",
-          message: "原选定的麦克风不可用，已自动切换为系统默认麦克风。",
+        await this.releaseResources({
+          stream,
+          node,
+          context,
+          watchdog,
+          detachListeners,
         });
+        if (!current) return false;
+        throw error;
       }
-      return true;
-    } catch (error) {
-      const current = this.isCurrent(session);
-      const notifyCallbacks = current
-        ? (this.callbacks ?? callbacks)
-        : undefined;
-      if (current) {
-        this.active = false;
-        this.rebindFailed = allowRetryOnFailure;
-        if (!allowRetryOnFailure) {
-          this.callbacks = undefined;
-        }
-        if (this.stream === stream) this.stream = undefined;
-        if (this.node === node) this.node = undefined;
-        if (this.context === context) this.context = undefined;
-        if (this.watchdog === watchdog) this.watchdog = undefined;
-        if (this.detachListeners === detachListeners)
-          this.detachListeners = undefined;
+    } finally {
+      if (this.session === session) {
+        this.rebinding = false;
       }
-      if (current && streamNotified) {
-        notifyCallbacks?.onStream?.(null);
-      }
-      await this.releaseResources({
-        stream,
-        node,
-        context,
-        watchdog,
-        detachListeners,
-      });
-      if (!current) return false;
-      throw error;
     }
   }
 
@@ -739,6 +765,7 @@ export class MicCapture {
   async release() {
     const prevCallbacks = this.callbacks;
     this.active = false;
+    this.rebinding = false;
     this.rebindFailed = false;
     this.callbacks = undefined;
     this.session++;
