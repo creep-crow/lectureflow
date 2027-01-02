@@ -202,9 +202,9 @@ function isExplicitClauseRevision(diff: ClauseDiff): boolean {
   } = diff;
 
   // Contraction expansion or contraction edit with identical surrounding tokens
-  // (e.g. "Don't exceed 0.25 mg." <-> "Do not exceed 0.25 mg.").
+  // (e.g. "Don't exceed 0.25 mg." <-> "Do not exceed 0.25 mg.", or standalone
+  // "Don't." <-> "Do not.", "Can't." <-> "Cannot.").
   if (
-    shared >= 1 &&
     isContractionEdit(
       prevDiffTokens.map((t) => t.norm),
       nextDiffTokens.map((t) => t.norm),
@@ -315,19 +315,15 @@ export function mergeIncremental(prev: string, next: string): string {
       return next;
     }
   } else if (
-    prevTokens.length >= 2 &&
-    nextTokens.length >= 2 &&
+    prevTokens.length >= 1 &&
+    nextTokens.length >= 1 &&
     isExplicitClauseRevision(computeClauseDiff(prevTokens, nextTokens, lcp))
   ) {
     return next;
   }
 
   if (prevTokens.length === 1 && lcp === 1) {
-    if (nextTokens.length > 1) return next;
-    if (
-      nextTrimmed !== prevTrimmed &&
-      isWordBoundaryPrefix(nextTrimmed, prevTrimmed)
-    ) {
+    if (nextTokens.length > 1 || nextTrimmed !== prevTrimmed) {
       return next;
     }
   }
