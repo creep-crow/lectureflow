@@ -1118,9 +1118,16 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
 
   // Trailing decimals join cleanly while preserving spaces after list markers, reference nouns, and sentence-final periods
   assert.equal(joinEnglishFragments(["0.", "25"]), "0.25");
+  assert.equal(joinEnglishFragments(["1.", "5"]), "1.5");
+  assert.equal(joinEnglishFragments(["$0.", "50"]), "$0.50");
+  assert.equal(joinEnglishFragments(["2024.", "5"]), "2024.5");
   assert.equal(
     joinEnglishFragments(["Do not exceed 0.", "25 mg."]),
     "Do not exceed 0.25 mg.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The dose is 5.", "25 mg."]),
+    "The dose is 5.25 mg.",
   );
   assert.equal(
     joinEnglishFragments(["The value is -0.", "5 units."]),
@@ -1134,6 +1141,34 @@ test("joinEnglishFragments handles contractions, leading hyphens, percent signs,
   assert.equal(
     joinEnglishFragments(["1.", "25 students"]),
     "1. 25 students",
+  );
+  assert.equal(
+    joinEnglishFragments(["0.25.", "2 mg is too high."]),
+    "0.25. 2 mg is too high.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The dose is 0.25.", "2 mg is too high."]),
+    "The dose is 0.25. 2 mg is too high.",
+  );
+  assert.equal(
+    joinEnglishFragments(["2024.", "500 students enrolled in the course."]),
+    "2024. 500 students enrolled in the course.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The study ended in 2024.", "500 students enrolled in the course."]),
+    "The study ended in 2024. 500 students enrolled in the course.",
+  );
+  assert.equal(
+    joinEnglishFragments(["5.", "20 patients were tested."]),
+    "5. 20 patients were tested.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The sample size was 5.", "20 patients were tested."]),
+    "The sample size was 5. 20 patients were tested.",
+  );
+  assert.equal(
+    joinEnglishFragments(["The count is 0.", "20 patients were tested."]),
+    "The count is 0. 20 patients were tested.",
   );
   assert.equal(
     joinEnglishFragments(["See section 2.", "30 minutes later"]),
@@ -1210,6 +1245,40 @@ test("checkTranslationFidelity joins split decimals and thousands before numeric
     checkTranslationFidelity(splitTrailingDecimalFragments, [
       { ids: ["td1", "td2"], translation: "不要超过 2.5 毫克。" },
     ]).some((issue) => issue.code === "missing_numeric_token"),
+  );
+
+  // Sentence-final numbers before a new sentence keep an inter-sentence space and do not fabricate decimals
+  const sentenceFinalDecimalFragments = [
+    { id: "sfd1", text: "The dose is 0.25." },
+    { id: "sfd2", text: "2 mg is too high." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(sentenceFinalDecimalFragments, [
+      { ids: ["sfd1", "sfd2"], translation: "剂量是 0.25。2 毫克太高了。" },
+    ]),
+    [],
+  );
+
+  const sentenceFinalYearFragments = [
+    { id: "sfy1", text: "The study ended in 2024." },
+    { id: "sfy2", text: "500 students enrolled in the course." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(sentenceFinalYearFragments, [
+      { ids: ["sfy1", "sfy2"], translation: "这项研究于 2024 年结束。有 500 名学生选修了这门课程。" },
+    ]),
+    [],
+  );
+
+  const sentenceFinalIntFragments = [
+    { id: "sfi1", text: "The sample size was 5." },
+    { id: "sfi2", text: "20 patients were tested." },
+  ];
+  assert.deepEqual(
+    checkTranslationFidelity(sentenceFinalIntFragments, [
+      { ids: ["sfi1", "sfi2"], translation: "样本量是 5。共有 20 名患者接受了测试。" },
+    ]),
+    [],
   );
 
   const splitThousandsFragments = [

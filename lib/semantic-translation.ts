@@ -41,7 +41,13 @@ const NO_SPACE_BEFORE =
 const LEADING_DECIMAL = /^\.\d/;
 const TRAILING_DIGIT = /\d$/;
 const TRAILING_DECIMAL_DOT = /(?:^|[\s\d])\.$/;
+const TRAILING_BARE_DECIMAL_DOT = /(?:^|\s)\.$/;
+const TRAILING_ALREADY_DECIMAL = /\.\d+\.$/;
+const TRAILING_YEAR_TOKEN = /(?:^|[^\d.,$€£¥])(?:1\d{3}|2\d{3})\.$/;
 const LEADING_DIGIT = /^\d/;
+const LEADING_BARE_FRACTION = /^\d+%?[,.;:?!)}\]"”’']*$/;
+const LEADING_FRACTION_WITH_UNIT =
+  /^\d+\s*(?:%|°[CFK]?|[a-zμ]{1,3}(?:\/[a-zμ]{1,3})?|mmol|kcal|units?|grams?|meters?|metres?|liters?|litres?|percent|degrees?|seconds?|minutes?|hours?|dollars?|bytes?|volts?|watts?|amps?|hertz|ohms?|joules?|newtons?|pascals?|kelvin|celsius|fahrenheit)[,.;:?!)}\]"”’']*$/i;
 const BARE_NUMBERED_LIST_MARKER = /(?:^|\n)\s*[1-9]\d*\.$/;
 const TRAILING_REFERENCE_MARKER =
   /\b(?:section|chapter|step|part|figure|fig\.?|table|equation|eq\.?|page|lesson|module|item|question|problem|example|slide|theorem|lemma|appendix|exercise|lecture|week|day|phase|stage)\s+\d+\.$/i;
@@ -60,11 +66,18 @@ export function shouldJoinEnglishBoundary(
   const noSpaceBeforeQuote = quoteOpen && next.startsWith('"');
   const isSplitDecimal =
     TRAILING_DIGIT.test(prev) && LEADING_DECIMAL.test(next);
+  const isBareFraction = LEADING_BARE_FRACTION.test(next);
+  const isFractionalContinuation =
+    isBareFraction || LEADING_FRACTION_WITH_UNIT.test(next);
   const isSplitTrailingDecimal =
     TRAILING_DECIMAL_DOT.test(prev) &&
     LEADING_DIGIT.test(next) &&
-    !BARE_NUMBERED_LIST_MARKER.test(prev) &&
-    !TRAILING_REFERENCE_MARKER.test(prev);
+    !TRAILING_ALREADY_DECIMAL.test(prev) &&
+    !TRAILING_REFERENCE_MARKER.test(prev) &&
+    (TRAILING_BARE_DECIMAL_DOT.test(prev) ||
+      (TRAILING_YEAR_TOKEN.test(prev) || BARE_NUMBERED_LIST_MARKER.test(prev)
+        ? isBareFraction
+        : isFractionalContinuation));
   const isSplitThousandsComma =
     TRAILING_THOUSANDS_COMMA.test(prev) && LEADING_THOUSANDS_GROUP.test(next);
   const isSplitPostApostropheContraction =
