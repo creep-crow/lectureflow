@@ -60,7 +60,11 @@ function findAnchorIndex(
   return rejectedDrafts?.has(row.id) ? index : -1;
 }
 
-function previousDisplayUnit(rows: Segment[], targetId: string) {
+function previousDisplayUnit(
+  rows: Segment[],
+  targetId: string,
+  rejectedDrafts?: ReadonlyMap<string, string>,
+) {
   let targetIndex = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     if (rows[i].id === targetId) {
@@ -69,23 +73,27 @@ function previousDisplayUnit(rows: Segment[], targetId: string) {
     }
   }
   if (targetIndex <= 0) return undefined;
-  const anchorIndex = findAnchorIndex(rows, targetIndex);
+  const anchorIndex = findAnchorIndex(rows, targetIndex, rejectedDrafts);
   const currentStart = anchorIndex >= 0 ? anchorIndex : targetIndex;
   if (currentStart <= 0) return undefined;
   const prevIndex = currentStart - 1;
-  const prevAnchor = findAnchorIndex(rows, prevIndex);
+  const prevAnchor = findAnchorIndex(rows, prevIndex, rejectedDrafts);
   if (prevAnchor < 0) {
     const row = rows[prevIndex];
     return {
       english: row.english,
-      chinese: row.chinese,
+      hasTranslation: false,
       ids: [row.id],
     };
   }
   const anchor = rows[prevAnchor];
-  const ids = anchor.translation_group?.length
-    ? anchor.translation_group
-    : [anchor.id];
+  const hasVisibleChinese = Boolean(anchor.chinese.trim());
+  const hasTranslation =
+    hasVisibleChinese || Boolean(rejectedDrafts?.has(anchor.id));
+  const ids =
+    hasVisibleChinese && anchor.translation_group?.length
+      ? anchor.translation_group
+      : [anchor.id];
   const byId = new Map<string, Segment>();
   for (let i = prevAnchor; i <= prevIndex; i++) {
     byId.set(rows[i].id, rows[i]);
@@ -96,7 +104,7 @@ function previousDisplayUnit(rows: Segment[], targetId: string) {
       : anchor.english;
   return {
     english,
-    chinese: anchor.chinese,
+    hasTranslation,
     ids,
   };
 }
@@ -123,7 +131,11 @@ function isAlreadyRefinedInRows(rows: Segment[], targetId: string): boolean {
   return false;
 }
 
-function nextDisplayUnit(rows: Segment[], targetId: string) {
+function nextDisplayUnit(
+  rows: Segment[],
+  targetId: string,
+  rejectedDrafts?: ReadonlyMap<string, string>,
+) {
   let targetIndex = -1;
   for (let i = rows.length - 1; i >= 0; i--) {
     if (rows[i].id === targetId) {
@@ -133,11 +145,11 @@ function nextDisplayUnit(rows: Segment[], targetId: string) {
   }
   if (targetIndex < 0) return undefined;
   let nextIndex = targetIndex + 1;
-  const anchorIndex = findAnchorIndex(rows, targetIndex);
+  const anchorIndex = findAnchorIndex(rows, targetIndex, rejectedDrafts);
   if (anchorIndex >= 0) {
     const anchor = rows[anchorIndex];
     const ids = anchor.translation_group;
-    if (ids?.length && ids[0] === anchor.id) {
+    if (anchor.chinese.trim() && ids?.length && ids[0] === anchor.id) {
       const covered = new Set(ids);
       while (nextIndex < rows.length && covered.has(rows[nextIndex].id)) {
         nextIndex++;
@@ -146,14 +158,18 @@ function nextDisplayUnit(rows: Segment[], targetId: string) {
   }
   if (nextIndex >= rows.length) return undefined;
   const nextRow = rows[nextIndex];
-  if (!nextRow.chinese) return undefined;
+  const hasVisibleChinese = Boolean(nextRow.chinese.trim());
+  const hasTranslation =
+    hasVisibleChinese || Boolean(rejectedDrafts?.has(nextRow.id));
+  if (!hasTranslation) return undefined;
   const ids =
+    hasVisibleChinese &&
     nextRow.translation_group?.length &&
     nextRow.translation_group[0] === nextRow.id
       ? nextRow.translation_group
       : [nextRow.id];
   return {
-    chinese: nextRow.chinese,
+    hasTranslation: true,
     ids,
   };
 }
@@ -1020,7 +1036,11 @@ export class FastTranslator {
             this.rejectedDrafts.delete(item.fragment.id);
             return;
           }
-          const prev = previousDisplayUnit(rows, item.fragment.id);
+          const prev = previousDisplayUnit(
+            rows,
+            item.fragment.id,
+            this.rejectedDrafts,
+          );
           const prevUnfinished = Boolean(
             prev && !hasCompleteSentenceEnding(prev.english),
           );
@@ -1028,12 +1048,12 @@ export class FastTranslator {
             item.fragment.text,
           );
           const next = currentUnfinished
-            ? nextDisplayUnit(rows, item.fragment.id)
+            ? nextDisplayUnit(rows, item.fragment.id, this.rejectedDrafts)
             : undefined;
           let dirtied = false;
           if (prevUnfinished) {
             if (
-              prev?.chinese &&
+              prev?.hasTranslation &&
               !prev.ids.some((id) => this.pinnedEdited.has(id))
             ) {
               prev.ids.forEach((id) => this.markDirty(id));
@@ -1049,7 +1069,7 @@ export class FastTranslator {
             }
           }
           if (
-            next?.chinese &&
+            next?.hasTranslation &&
             !next.ids.some((id) => this.pinnedEdited.has(id))
           ) {
             next.ids.forEach((id) => this.markDirty(id));
