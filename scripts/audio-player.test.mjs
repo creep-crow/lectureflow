@@ -445,6 +445,7 @@ test("RecordAudioPlayer, MissingAudioPrompt, and BilingualTranscriptRow render a
     export const Download = icon("download");
     export const Trash2 = icon("trash-2");
     export const Upload = icon("upload");
+    export const UserPlus = icon("user-plus");
     export const VolumeX = icon("volume-x");
     export const X = icon("x");
   `);
@@ -2006,6 +2007,7 @@ test("archive BilingualTranscriptRow separates timestamp seek from text edit and
     export const Download = icon("download");
     export const Trash2 = icon("trash-2");
     export const Upload = icon("upload");
+    export const UserPlus = icon("user-plus");
     export const VolumeX = icon("volume-x");
     export const X = icon("x");
   `);
@@ -2160,7 +2162,10 @@ export function PopoverAnchor({ children }) { return children; }`,
       },
     }),
   );
-  assert.match(editingHtml, /class="record-transcript is-audio-active is-editing"/);
+  assert.match(
+    editingHtml,
+    /class="record-transcript is-audio-active is-editing has-row-actions"/,
+  );
   assert.match(editingHtml, /data-segment-edit-control="true"/);
   assert.match(editingHtml, /Gradient descent converges cleanly\./);
   assert.equal(committed, 0);

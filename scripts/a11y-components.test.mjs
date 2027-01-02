@@ -1399,27 +1399,38 @@ test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision
   assert.match(attributedHtml, /data-slot="popover-trigger"/);
   assert.match(attributedHtml, /aria-haspopup="dialog"/);
   assert.match(attributedHtml, /aria-expanded="false"/);
+  assert.match(attributedHtml, /class="speaker-control-wrap"/);
   assert.match(attributedHtml, /class="speaker-badge is-speaker-1 is-interactive"/);
   assert.match(attributedHtml, />Speaker 2<\/button>/);
+  assert.doesNotMatch(attributedHtml, /class="speaker-add-trigger"/);
 
-  const unattributedHtml = renderToStaticMarkup(
-    React.createElement(BilingualTranscriptRow, {
-      segment: {
-        id: "seg-speaker-2",
-        offset_ms: 110000,
-        english: "Unattributed sentence.",
-        chinese: "未分配发言人的句子。",
-      },
-      showTranslation: true,
-      variant: "live",
-      speakerEditable: true,
-      onAssignSpeaker: async () => {},
-      onRenameSpeaker: async () => {},
-    }),
-  );
-  assert.match(unattributedHtml, /class="speaker-add-trigger"/);
-  assert.match(unattributedHtml, /aria-haspopup="dialog"/);
-  assert.match(unattributedHtml, /aria-expanded="false"/);
+  for (const variant of ["live", "archive"]) {
+    const unattributedHtml = renderToStaticMarkup(
+      React.createElement(BilingualTranscriptRow, {
+        segment: {
+          id: `seg-speaker-unassigned-${variant}`,
+          offset_ms: 110000,
+          english: "Unattributed sentence.",
+          chinese: "未分配发言人的句子。",
+        },
+        showTranslation: true,
+        variant,
+        speakerEditable: true,
+        onAssignSpeaker: async () => {},
+        onRenameSpeaker: async () => {},
+      }),
+    );
+    assert.doesNotMatch(
+      unattributedHtml,
+      /class="speaker-control-wrap"/,
+      `Unassigned ${variant} row must omit .speaker-control-wrap above English text`,
+    );
+    assert.match(unattributedHtml, /has-row-actions/);
+    assert.match(
+      unattributedHtml,
+      /<div class="segment-row-actions"><button[^>]*class="speaker-add-trigger"[^>]*aria-label="为本段指定发言人"[^>]*title="为本段指定发言人"[^>]*data-segment-edit-control="true"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"[^>]*>.*lucide-user-plus/,
+    );
+  }
 
   const [rowSource, popoverSource, cssSource, recordsSource, hookSource] =
     await Promise.all([
@@ -1448,7 +1459,10 @@ test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision
 
   // SpeakerBadgeControl configures collision-aware portaled PopoverContent with blur guard.
   assert.match(rowSource, /<PopoverContent[\s\S]*?side="bottom"/);
-  assert.match(rowSource, /<PopoverContent[\s\S]*?align="start"/);
+  assert.match(
+    rowSource,
+    /<PopoverContent[\s\S]*?align=\{currentSpeaker \? "start" : "end"\}/,
+  );
   assert.match(rowSource, /<PopoverContent[\s\S]*?sideOffset=\{6\}/);
   assert.match(rowSource, /<PopoverContent[\s\S]*?collisionPadding=\{8\}/);
   assert.match(rowSource, /<PopoverContent[\s\S]*?avoidCollisions=\{true\}/);
@@ -1488,6 +1502,12 @@ test("SpeakerBadgeControl uses Radix Popover trigger semantics, portal collision
   const popoverListCssBlock = cssSource.match(/\.speaker-popover-list\s*\{[^}]*\}/);
   assert.ok(popoverListCssBlock, "Expected .speaker-popover-list CSS rule");
   assert.match(popoverListCssBlock[0], /padding:\s*[^;]+;/);
+
+  // Coarse-pointer media query reveals .speaker-add-trigger alongside .segment-bookmark-btn.
+  assert.match(
+    cssSource,
+    /@media \(hover: none\), \(pointer: coarse\)\s*\{[^}]*\.speaker-add-trigger[^}]*opacity:\s*0\.88;/,
+  );
 
   // Archive and live speaker save handlers propagate errors after rollback + reporting.
   assert.match(recordsSource, /setError\(toRecoveryError\(e\)\);\s*throw e;\s*\}\s*finally/);
@@ -2051,6 +2071,74 @@ test("SpeakerBadgeControl interactive flows: assign/add/rename failure retries, 
       resolveDeferredRename();
     });
     assert.equal(getPopover(), undefined, "Popover closes after deferred rename succeeds");
+
+    // 5. Clearing speaker moves trigger into .segment-row-actions and removes .speaker-control-wrap;
+    //    adding a new speaker from the unassigned row transitions back to .speaker-badge while keeping popover open and focusing rename.
+    assignImpl = async () => {};
+    await act(async () => {
+      getReactProps(getTrigger()).onClick({});
+    });
+    const clearBtn = findAll(
+      container,
+      (el) =>
+        el.className.includes("speaker-popover-action-btn") &&
+        el.textContent.includes("清除"),
+    )[0];
+    assert.ok(clearBtn, "Clear speaker button must exist when speaker is assigned");
+    await act(async () => {
+      getReactProps(clearBtn).onClick({});
+    });
+    assert.equal(getPopover(), undefined, "Popover closes after clearing speaker");
+    assert.equal(
+      findAll(container, (el) => el.className.includes("speaker-control-wrap")).length,
+      0,
+      "Unassigned row must not render .speaker-control-wrap above English text",
+    );
+    const rowActionsEl = findAll(container, (el) =>
+      el.className.includes("segment-row-actions"),
+    )[0];
+    assert.ok(rowActionsEl, "Unassigned row must render .segment-row-actions");
+    const addTriggerEl = findAll(rowActionsEl, (el) =>
+      el.className.includes("speaker-add-trigger"),
+    )[0];
+    assert.ok(
+      addTriggerEl,
+      "Unassigned row must render .speaker-add-trigger inside .segment-row-actions",
+    );
+    assert.equal(addTriggerEl.getAttribute("aria-label"), "为本段指定发言人");
+
+    await act(async () => {
+      getReactProps(addTriggerEl).onClick({});
+    });
+    assert.ok(getPopover(), "Popover must open from .speaker-add-trigger in .segment-row-actions");
+    const addFromUnassignedBtn = findAll(
+      container,
+      (el) =>
+        el.className.includes("speaker-popover-action-btn") &&
+        el.textContent.includes("新增发言人"),
+    )[0];
+    await act(async () => {
+      getReactProps(addFromUnassignedBtn).onClick({});
+    });
+    assert.ok(
+      getPopover(),
+      "Popover must remain open when adding a speaker from an unassigned row",
+    );
+    assert.equal(
+      findAll(container, (el) => el.className.includes("speaker-badge")).length,
+      1,
+      "Assigned row must render .speaker-badge inside .segment-row-content",
+    );
+    assert.equal(
+      findAll(container, (el) => el.className.includes("speaker-add-trigger")).length,
+      0,
+      "Assigned row must remove .speaker-add-trigger from .segment-row-actions",
+    );
+    assert.equal(
+      fakeDoc.activeElement,
+      getRenameInput(),
+      "Rename input must be focused after adding a speaker from an unassigned row",
+    );
   } finally {
     if (root) {
       await act(async () => {
@@ -2092,7 +2180,7 @@ test("BilingualTranscriptRow renders focusable edit triggers inside .segment-row
   );
   assert.match(
     editableLiveHtml,
-    /<article class="transcript-row" data-editable="true" data-has-actions="true">/,
+    /<article class="transcript-row has-row-actions" data-editable="true" data-has-actions="true">/,
   );
   assert.match(
     editableLiveHtml,
@@ -2174,7 +2262,7 @@ test("BilingualTranscriptRow renders focusable edit triggers inside .segment-row
   );
   assert.match(
     editableArchiveHtml,
-    /<article class="record-transcript" data-editable="true" data-has-actions="true">/,
+    /<article class="record-transcript has-row-actions" data-editable="true" data-has-actions="true">/,
   );
   assert.match(
     editableArchiveHtml,
